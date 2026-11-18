@@ -281,6 +281,14 @@ func (ctx *rollDPoSCtx) Start(c context.Context) (err error) {
 	if err != nil {
 		return err
 	}
+	// a runtime abstention persisted before this start still holds
+	if eManager != nil && ctx.startupAbstention && ctx.roundCalc.enforceRoundLock {
+		if until := eManager.RuntimeAbstainUntil(); until.After(ctx.abstainUntil) {
+			ctx.abstainUntil = until
+			log.L().Warn("restored runtime abstention: not signing in rounds starting before the cutoff",
+				zap.Time("until", until))
+		}
+	}
 	// decided afresh on every start, from what this start could read back
 	ctx.abstainHeight, ctx.abstainRound = 0, 0
 	if ctx.startupAbstention && ctx.roundCalc.enforceRoundLock && len(ctx.priKeys) > 0 && !eManager.signingStateKnown() {
@@ -993,6 +1001,16 @@ func (ctx *rollDPoSCtx) abstainAfterRuntimeChange(cause string) {
 	until := ctx.clock.Now().Add(_abstainRounds * ctx.BlockInterval(height))
 	if until.After(ctx.abstainUntil) {
 		ctx.abstainUntil = until
+	}
+	// Persist it, so that a restart before the cutoff still sits out: the
+	// consensus DB may hold an older readable signing record, which says
+	// nothing about what this key signed elsewhere. A failed write keeps the
+	// in-memory cutoff and does not block the activation or key change; it
+	// only matters if the node also restarts before the cutoff.
+	if ctx.round != nil && ctx.round.eManager != nil {
+		if err := ctx.round.eManager.SetRuntimeAbstainUntil(ctx.abstainUntil); err != nil {
+			log.L().Error("failed to persist runtime abstention", zap.Error(err), zap.Time("until", ctx.abstainUntil))
+		}
 	}
 	log.L().Warn("signed votes of this node's keys elsewhere are unknown: not signing in rounds starting before the cutoff",
 		zap.String("cause", cause), zap.Time("until", ctx.abstainUntil))

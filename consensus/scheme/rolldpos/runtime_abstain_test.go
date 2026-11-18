@@ -6,6 +6,7 @@
 package rolldpos
 
 import (
+	"context"
 	"path/filepath"
 	"testing"
 	"time"
@@ -125,5 +126,86 @@ func TestRuntimeAbstentionNotApplied(t *testing.T) {
 			require.True(t, n.ctx.abstainUntil.IsZero())
 			require.False(t, n.ctx.abstaining())
 		})
+	}
+}
+
+// The runtime cutoff is persisted: a restart before it, on a consensus DB
+// whose older signing record is readable, still sits out.
+func TestRuntimeAbstentionSurvivesRestart(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		idx     int // the key that changes node
+		trigger func(n *rlNode, keys []crypto.PrivateKey)
+	}{
+		{"stand-by activated", 1, func(n *rlNode, _ []crypto.PrivateKey) {
+			n.ctx.Activate(false)
+			n.ctx.Activate(true)
+		}},
+		{"producer key added", 2, func(n *rlNode, keys []crypto.PrivateKey) {
+			n.ctx.UpdateProducerKeys([]crypto.PrivateKey{keys[2]})
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			require := require.New(t)
+			keys, delegates := roundLockKeys()
+			round0 := time.Unix(rlRound0TS, 0)
+
+			// the key's previous holder signs A in round 0 and stops
+			old := newRLNode(t, identityset.PrivateKey(25), delegates, keys, c.idx)
+			old.setClock(round0)
+			old.prepare(51, 0)
+			hashA, propA := mintProposal(t, old.cm, old.chain.TipHash(), keys[3], round0)
+			res, err := old.ctx.NewProposalEndorsement(old.deliverProposal(propA))
+			require.NoError(err)
+			require.Equal(hashA[:], voteOf(t, res).BlockHash())
+
+			// the new node: its consensus DB holds an older, readable record
+			dbPath := filepath.Join(t.TempDir(), "consensus.db")
+			putConsensusDB(t, dbPath, _signedVotesKey, signedVotesRecord(t))
+			n := newRLNodeWithDB(t, identityset.PrivateKey(25), delegates, keys, 1, dbPath, WithStartupAbstention(true))
+			n.setClock(round0)
+			n.prepare(51, 0)
+			c.trigger(n, keys)
+			require.True(n.ctx.abstaining())
+			require.NoError(n.ctx.Stop(context.Background()))
+
+			// restart before the cutoff, configured with the key
+			r := newRLNodeWithDB(t, identityset.PrivateKey(25), delegates, keys, c.idx, dbPath, WithStartupAbstention(true))
+			r.setClock(round0)
+			r.prepare(51, 0)
+			hashB, propB := mintProposal(t, r.cm, r.chain.TipHash(), keys[3], round0.Add(time.Second))
+			require.NotEqual(hashA, hashB)
+			res, err = r.ctx.NewProposalEndorsement(r.deliverProposal(propB))
+			require.Error(err, "a restart inside the runtime cutoff must not sign B")
+			require.Contains(err.Error(), "runtime activation")
+			require.Nil(res)
+
+			r.setClock(time.Unix(statelostRound3TS, 0))
+			r.prepare(51, 3)
+			require.False(r.ctx.abstaining(), "signs again after the cutoff")
+		})
+	}
+}
+
+// An unreadable runtime cutoff leaves the signing state unknown: the start
+// abstains as the startup abstention does.
+func TestRuntimeAbstentionUnreadableRecord(t *testing.T) {
+	keys, delegates := roundLockKeys()
+	dbPath := filepath.Join(t.TempDir(), "consensus.db")
+	putConsensusDB(t, dbPath, _signedVotesKey, signedVotesRecord(t))
+	putConsensusDB(t, dbPath, _runtimeAbstainKey, []byte{0xff})
+	n := newRLNodeWithDB(t, identityset.PrivateKey(25), delegates, keys, 1, dbPath, WithStartupAbstention(true))
+	requireAbstains(t, n)
+}
+
+func TestRuntimeAbstainSerialization(t *testing.T) {
+	require := require.New(t)
+	until := time.Unix(rlRound0TS, 123456789)
+	got, err := deserializeRuntimeAbstain(serializeRuntimeAbstain(until))
+	require.NoError(err)
+	require.True(until.Equal(got))
+	for _, bad := range [][]byte{nil, {0x02, 0, 0, 0, 0, 0, 0, 0, 0}, serializeRuntimeAbstain(until)[:5]} {
+		_, err := deserializeRuntimeAbstain(bad)
+		require.Error(err)
 	}
 }
