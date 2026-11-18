@@ -115,6 +115,12 @@ type (
 		// rounds up to abstainRound at abstainHeight; abstainHeight 0 is none
 		abstainHeight uint64
 		abstainRound  uint32
+		// abstainUntil: rounds starting at or before it are sat out because a
+		// key started signing here at runtime (a stand-by node activated, or
+		// a producer key added) and what it signed elsewhere is unknown; zero
+		// is none. It is a time, not a height, because the key's previous
+		// holder may have been ahead of this node's chain.
+		abstainUntil time.Time
 		// checkLogsBloom withholds the PROPOSAL endorsement from a proposal
 		// whose header logs bloom does not match its receipts
 		checkLogsBloom bool
@@ -940,6 +946,11 @@ func (ctx *rollDPoSCtx) Activate(active bool) {
 	ctx.mutex.Lock()
 	defer ctx.mutex.Unlock()
 
+	if active && !ctx.active {
+		// a stand-by node taking over: its keys may have just signed on the
+		// node it replaces, which this node's consensus DB knows nothing of
+		ctx.abstainAfterRuntimeChange("stand-by node activated")
+	}
 	ctx.active = active
 }
 
@@ -957,9 +968,34 @@ func (ctx *rollDPoSCtx) UpdateProducerKeys(priKeys []crypto.PrivateKey) {
 	}
 
 	ctx.mutex.Lock()
+	defer ctx.mutex.Unlock()
+	if slices.ContainsFunc(encodedAddrs, func(addr string) bool {
+		return !slices.Contains(ctx.encodedAddrs, addr)
+	}) {
+		// a key moved here from another node may have just signed there
+		ctx.abstainAfterRuntimeChange("producer key added")
+	}
 	ctx.priKeys = append([]crypto.PrivateKey(nil), priKeys...)
 	ctx.encodedAddrs = encodedAddrs
-	ctx.mutex.Unlock()
+}
+
+// abstainAfterRuntimeChange makes this node sit out the rounds that started
+// before now plus a margin of _abstainRounds rounds, at any height: a key that
+// starts signing here at runtime may have signed in those rounds elsewhere,
+// and the node it came from was not necessarily at the same height. A round
+// that starts later cannot have been signed by the previous holder, assuming
+// it stopped before the change. Callers hold ctx.mutex.
+func (ctx *rollDPoSCtx) abstainAfterRuntimeChange(cause string) {
+	if !ctx.startupAbstention || !ctx.roundCalc.enforceRoundLock {
+		return
+	}
+	height := ctx.chain.TipHeight() + 1
+	until := ctx.clock.Now().Add(_abstainRounds * ctx.BlockInterval(height))
+	if until.After(ctx.abstainUntil) {
+		ctx.abstainUntil = until
+	}
+	log.L().Warn("signed votes of this node's keys elsewhere are unknown: not signing in rounds starting before the cutoff",
+		zap.String("cause", cause), zap.Time("until", ctx.abstainUntil))
 }
 
 ///////////////////////////////////////////
@@ -1069,17 +1105,28 @@ func (ctx *rollDPoSCtx) loggerWithStats() *zap.Logger {
 // height could not be restored. It still signs when the other delegates cannot
 // form a quorum without it, since sitting out would then stop the chain.
 func (ctx *rollDPoSCtx) abstaining() bool {
+	return ctx.abstainCause() != ""
+}
+
+// abstainCause tells why this node must not sign in the current round, or ""
+func (ctx *rollDPoSCtx) abstainCause() string {
 	if !ctx.startupAbstention {
-		return false
+		return ""
 	}
 	height, num := ctx.round.Height(), ctx.round.Number()
 	if height == 0 {
-		return false
+		return ""
 	}
+	var cause string
 	lostHeight, lostRound := ctx.round.eManager.LockLost()
-	if !(height == ctx.abstainHeight && num <= ctx.abstainRound) &&
-		!(height == lostHeight && num <= lostRound) {
-		return false
+	switch {
+	case height == ctx.abstainHeight && num <= ctx.abstainRound,
+		height == lostHeight && num <= lostRound:
+		cause = "votes signed there before this start are unknown"
+	case !ctx.abstainUntil.IsZero() && !ctx.round.StartTime().After(ctx.abstainUntil):
+		cause = "votes this node's keys signed elsewhere before a runtime activation are unknown"
+	default:
+		return ""
 	}
 	// count each delegate once: the same key may be configured twice
 	mine := map[string]struct{}{}
@@ -1089,7 +1136,10 @@ func (ctx *rollDPoSCtx) abstaining() bool {
 		}
 	}
 	n := int(ctx.round.numOfDelegates)
-	return 3*(n-len(mine)) > 2*n
+	if 3*(n-len(mine)) > 2*n {
+		return cause
+	}
+	return ""
 }
 
 type lockMove int
@@ -1258,11 +1308,8 @@ func (ctx *rollDPoSCtx) newEndorsement(
 	topic ConsensusVoteTopic,
 	timestamp time.Time,
 ) ([]*EndorsedConsensusMessage, error) {
-	if ctx.abstaining() {
-		return nil, errors.Errorf(
-			"not signing at height %d: votes signed there before this start are unknown",
-			ctx.round.Height(),
-		)
+	if cause := ctx.abstainCause(); cause != "" {
+		return nil, errors.Errorf("not signing at height %d: %s", ctx.round.Height(), cause)
 	}
 	if err := ctx.round.recordSigning(topic, blkHash); err != nil {
 		return nil, err
