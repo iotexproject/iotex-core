@@ -105,12 +105,17 @@ var (
 
 // ConsensusFSM wraps over the general purpose FSM and implements the consensus logic
 type ConsensusFSM struct {
-	fsm   fsm.FSM
-	evtq  chan *ConsensusEvent
-	close chan interface{}
-	clock clock.Clock
-	ctx   Context
-	wg    sync.WaitGroup
+	fsm     fsm.FSM
+	evtq    chan *ConsensusEvent
+	close   chan interface{}
+	clock   clock.Clock
+	ctx     Context
+	wg      sync.WaitGroup
+	mu      sync.Mutex
+	stopped bool
+	delayed chan struct{} // limits deferred peer events
+	// followups is used only by the event consumer.
+	followups []*ConsensusEvent
 	// prepareFailStreak counts consecutive failed prepare attempts to drive
 	// the exponential backoff. Only touched by the single event-consuming
 	// goroutine, no lock needed.
@@ -119,11 +124,13 @@ type ConsensusFSM struct {
 
 // NewConsensusFSM returns a new fsm
 func NewConsensusFSM(ctx Context, clock clock.Clock) (*ConsensusFSM, error) {
+	queueSize := ctx.EventChanSize()
 	cm := &ConsensusFSM{
-		evtq:  make(chan *ConsensusEvent, ctx.EventChanSize()),
-		close: make(chan interface{}),
-		ctx:   ctx,
-		clock: clock,
+		evtq:    make(chan *ConsensusEvent, queueSize),
+		delayed: make(chan struct{}, max(4, queueSize)),
+		close:   make(chan interface{}),
+		ctx:     ctx,
+		clock:   clock,
 	}
 	b := fsm.NewBuilder().
 		AddInitialState(sPrepare).
@@ -248,28 +255,39 @@ func NewConsensusFSM(ctx Context, clock clock.Clock) (*ConsensusFSM, error) {
 func (m *ConsensusFSM) Start(c context.Context) error {
 	m.wg.Add(1)
 	go func() {
-		running := true
-		for running {
+		defer m.wg.Done()
+		for {
 			select {
 			case <-m.close:
-				running = false
-			case evt := <-m.evtq:
-				if err := m.handle(evt); err != nil {
-					m.ctx.Logger().Error(
-						"consensus state transition fails",
-						zap.Error(err),
-					)
+				return
+			default:
+			}
+			var evt *ConsensusEvent
+			if len(m.followups) > 0 {
+				evt = m.followups[0]
+				m.followups[0] = nil
+				m.followups = m.followups[1:]
+			} else {
+				select {
+				case <-m.close:
+					return
+				case evt = <-m.evtq:
 				}
 			}
+			if err := m.handle(evt); err != nil {
+				m.ctx.Logger().Error("consensus state transition fails", zap.Error(err))
+			}
 		}
-		m.wg.Done()
 	}()
 	return nil
 }
 
 // Stop stops the consensus fsm
 func (m *ConsensusFSM) Stop(_ context.Context) error {
+	m.mu.Lock()
+	m.stopped = true
 	close(m.close)
+	m.mu.Unlock()
 	m.wg.Wait()
 	return nil
 }
@@ -292,6 +310,16 @@ func (m *ConsensusFSM) Calibrate(height uint64) {
 // BackToPrepare produces an ePrepare event after delay
 func (m *ConsensusFSM) BackToPrepare(delay time.Duration) (fsm.State, error) {
 	// If the node is not active in consensus, stay at sPrepare and no need to produce ePrepare
+	if m.ctx.Active() {
+		for _, evt := range m.ctx.NewConsensusEvent(ePrepare, nil) {
+			m.produceOne(evt, delay)
+		}
+	}
+	return sPrepare, nil
+}
+
+// backToPrepare schedules the next prepare from the event consumer.
+func (m *ConsensusFSM) backToPrepare(delay time.Duration) (fsm.State, error) {
 	if m.ctx.Active() {
 		m.produceConsensusEvent(ePrepare, delay)
 	}
@@ -319,12 +347,23 @@ func (m *ConsensusFSM) ProduceReceivePreCommitEndorsementEvent(vote interface{})
 }
 
 func (m *ConsensusFSM) produceConsensusEvent(et fsm.EventType, delay time.Duration) {
-	m.delayProduce(delay, m.ctx.NewConsensusEvent(et, nil)...)
+	m.produceFollowups(delay, m.ctx.NewConsensusEvent(et, nil)...)
 }
 
-func (m *ConsensusFSM) delayProduce(delay time.Duration, evts ...*ConsensusEvent) {
+// produceFollowups schedules internal events from the event consumer.
+func (m *ConsensusFSM) produceFollowups(delay time.Duration, evts ...*ConsensusEvent) {
 	for _, evt := range evts {
-		m.produceOne(evt, delay)
+		if delay > 0 {
+			m.produceOne(evt, delay)
+		} else if evt != nil {
+			_consensusEvtsMtc.WithLabelValues(string(evt.Type()), "produced").Inc()
+			select {
+			case <-m.close:
+			case m.evtq <- evt:
+			default:
+				m.followups = append(m.followups, evt)
+			}
+		}
 	}
 }
 
@@ -334,24 +373,64 @@ func (m *ConsensusFSM) instantProduce(evts ...*ConsensusEvent) {
 	}
 }
 
-// produceOne adds an event into the queue for the consensus FSM to process
+// delayProduce defers peer events subject to the deferred-event budget.
+func (m *ConsensusFSM) delayProduce(delay time.Duration, evts ...*ConsensusEvent) {
+	for _, evt := range evts {
+		if delay > 0 {
+			m.scheduleEvent(evt, delay, true)
+		} else {
+			m.produceFollowups(delay, evt)
+		}
+	}
+}
+
+// produceOne adds an event into the queue for the consensus FSM to process.
 func (m *ConsensusFSM) produceOne(evt *ConsensusEvent, delay time.Duration) {
+	m.scheduleEvent(evt, delay, false)
+}
+
+// scheduleEvent optionally reserves a deferred peer-event slot until delivery or shutdown.
+func (m *ConsensusFSM) scheduleEvent(evt *ConsensusEvent, delay time.Duration, deferred bool) {
 	if evt == nil {
 		return
 	}
 	_consensusEvtsMtc.WithLabelValues(string(evt.Type()), "produced").Inc()
 	if delay > 0 {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.stopped {
+			return
+		}
+		if deferred {
+			select {
+			case m.delayed <- struct{}{}:
+			default:
+				_consensusEvtsMtc.WithLabelValues(string(evt.Type()), "discarded").Inc()
+				return
+			}
+		}
+		timer := m.clock.Timer(delay)
 		m.wg.Add(1)
 		go func() {
+			defer m.wg.Done()
+			if deferred {
+				defer func() { <-m.delayed }()
+			}
+			defer timer.Stop()
 			select {
 			case <-m.close:
-			case <-m.clock.After(delay):
-				m.evtq <- evt
+			case <-timer.C:
+				select {
+				case <-m.close:
+				case m.evtq <- evt:
+				}
 			}
-			m.wg.Done()
 		}()
 	} else {
-		m.evtq <- evt
+		select {
+		case <-m.close:
+		case m.evtq <- evt:
+		}
 	}
 }
 
@@ -426,7 +505,7 @@ func (m *ConsensusFSM) calibrate(evt fsm.Event) (fsm.State, error) {
 		zap.Uint64("consensusHeight", consensusHeight),
 		zap.Uint64("height", height),
 	)
-	return m.BackToPrepare(0)
+	return m.backToPrepare(0)
 }
 
 // prepareBackoffDelay returns the retry delay after n consecutive failed
@@ -451,14 +530,14 @@ func (m *ConsensusFSM) prepare(evt fsm.Event) (fsm.State, error) {
 	if err := m.ctx.Prepare(); err != nil {
 		m.ctx.Logger().Error("Error during prepare", zap.Error(err))
 		m.prepareFailStreak++
-		return m.BackToPrepare(prepareBackoffDelay(m.prepareFailStreak))
+		return m.backToPrepare(prepareBackoffDelay(m.prepareFailStreak))
 	}
 	m.prepareFailStreak = 0
 	m.ctx.Logger().Debug("Start a new round")
 	proposal, err := m.ctx.Proposal()
 	if err != nil {
 		m.ctx.Logger().Error("failed to generate block proposal", zap.Error(err))
-		return m.BackToPrepare(0)
+		return m.backToPrepare(0)
 	}
 
 	overtime := m.ctx.WaitUntilRoundStart()
@@ -467,10 +546,10 @@ func (m *ConsensusFSM) prepare(evt fsm.Event) (fsm.State, error) {
 		m.ctx.Broadcast(proposal)
 	}
 	if !m.ctx.HasDelegate() {
-		return m.BackToPrepare(0)
+		return m.backToPrepare(0)
 	}
 	if proposal != nil {
-		m.ProduceReceiveBlockEvent(proposal)
+		m.produceFollowups(0, m.ctx.NewConsensusEvent(eReceiveBlock, proposal)...)
 	}
 
 	h := m.ctx.Height()
@@ -479,11 +558,11 @@ func (m *ConsensusFSM) prepare(evt fsm.Event) (fsm.State, error) {
 	if preCommitEndorsements := m.ctx.PreCommitEndorsement(); preCommitEndorsements != nil {
 		height := m.ctx.Height()
 		cEvt := m.ctx.NewConsensusEvent(eBroadcastPreCommitEndorsement, preCommitEndorsements)
-		m.delayProduce(ttl, cEvt...)
+		m.produceFollowups(ttl, cEvt...)
 		ttl += m.ctx.AcceptProposalEndorsementTTL(height)
-		m.delayProduce(ttl, cEvt...)
+		m.produceFollowups(ttl, cEvt...)
 		ttl += m.ctx.AcceptLockEndorsementTTL(height)
-		m.delayProduce(ttl, cEvt...)
+		m.produceFollowups(ttl, cEvt...)
 		ttl += m.ctx.CommitTTL(height)
 		m.produceConsensusEvent(eStopReceivingPreCommitEndorsement, ttl)
 		return sAcceptPreCommitEndorsement, nil
@@ -517,7 +596,7 @@ func (m *ConsensusFSM) processBlock(block interface{}) error {
 	if err != nil {
 		return err
 	}
-	m.ProduceReceiveProposalEndorsementEvent(en)
+	m.produceFollowups(0, m.ctx.NewConsensusEvent(eReceiveProposalEndorsement, en)...)
 	m.ctx.Broadcast(en)
 	return nil
 }
@@ -552,7 +631,7 @@ func (m *ConsensusFSM) onReceiveProposalEndorsement(evt fsm.Event, currentState 
 	if lockEndorsement == nil {
 		return currentState, nil
 	}
-	m.ProduceReceiveLockEndorsementEvent(lockEndorsement)
+	m.produceFollowups(0, m.ctx.NewConsensusEvent(eReceiveLockEndorsement, lockEndorsement)...)
 	m.ctx.Broadcast(lockEndorsement)
 
 	return sAcceptLockEndorsement, err
@@ -576,7 +655,7 @@ func (m *ConsensusFSM) onReceiveLockEndorsement(evt fsm.Event) (fsm.State, error
 	if preCommitEndorsement == nil {
 		return sAcceptLockEndorsement, nil
 	}
-	m.ProduceReceivePreCommitEndorsementEvent(preCommitEndorsement)
+	m.produceFollowups(0, m.ctx.NewConsensusEvent(eReceivePreCommitEndorsement, preCommitEndorsement)...)
 	m.ctx.Broadcast(preCommitEndorsement)
 
 	return sAcceptPreCommitEndorsement, nil
@@ -596,7 +675,7 @@ func (m *ConsensusFSM) onBroadcastPreCommitEndorsement(evt fsm.Event) (fsm.State
 func (m *ConsensusFSM) onStopReceivingLockEndorsement(evt fsm.Event) (fsm.State, error) {
 	m.ctx.Logger().Warn("Not enough lock endorsements")
 
-	return m.BackToPrepare(0)
+	return m.backToPrepare(0)
 }
 
 func (m *ConsensusFSM) onReceivePreCommitEndorsement(evt fsm.Event) (fsm.State, error) {
@@ -608,13 +687,13 @@ func (m *ConsensusFSM) onReceivePreCommitEndorsement(evt fsm.Event) (fsm.State, 
 	if err != nil || !committed {
 		return sAcceptPreCommitEndorsement, err
 	}
-	return m.BackToPrepare(0)
+	return m.backToPrepare(0)
 }
 
 func (m *ConsensusFSM) onStopReceivingPreCommitEndorsement(evt fsm.Event) (fsm.State, error) {
 	m.ctx.Logger().Warn("Not enough pre-commit endorsements")
 
-	return m.BackToPrepare(0)
+	return m.backToPrepare(0)
 }
 
 // handleBackdoorEvt takes the dst state from the event and move the FSM into it

@@ -16,6 +16,7 @@ import (
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
@@ -631,4 +632,93 @@ func TestNewProposalEndorsementRejectsFutureTimestamp(t *testing.T) {
 		require.Error(err)
 		require.NotContains(err.Error(), "in the future")
 	})
+}
+
+type commitRetryChain struct {
+	ChainManager
+	commit func(*block.Block) error
+}
+
+func (c *commitRetryChain) CommitBlock(blk *block.Block) error {
+	return c.commit(blk)
+}
+
+func TestCommitRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "paused", err: blockchain.ErrPaused},
+		{name: "commit_error", err: errors.New("commit error")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require := require.New(t)
+			key := identityset.PrivateKey(0)
+			now := time.Unix(1600000000, 0)
+			blk, err := block.NewTestingBuilder().SetHeight(1).SetTimeStamp(now).SignAndBuild(key)
+			require.NoError(err)
+			manager, err := newEndorsementManager(nil, block.NewDeserializer(0))
+			require.NoError(err)
+			round := &roundCtx{
+				height:         1,
+				numOfDelegates: 1,
+				delegates:      []string{identityset.Address(0).String()},
+				roundStartTime: now,
+				eManager:       manager,
+			}
+			require.NoError(round.AddBlock(&blk))
+			blkHash := blk.HashBlock()
+			vote := NewConsensusVote(blkHash[:], COMMIT)
+			ens, err := endorsement.Endorse(vote, now, key)
+			require.NoError(err)
+			msg := NewEndorsedConsensusMessage(1, vote, ens[0])
+			g := genesis.TestDefault()
+			cfg := consensusfsm.NewConsensusConfig(DefaultConfig.FSM, consensusfsm.DefaultDardanellesUpgradeConfig, consensusfsm.DefaultWakeUpgradeConfig, g, DefaultConfig.Delay)
+			commitTime := now.Add(cfg.AcceptBlockTTL(1) + cfg.AcceptProposalEndorsementTTL(1) + cfg.AcceptLockEndorsementTTL(1))
+			attempts := 0
+			var committed *block.Block
+			chain := &commitRetryChain{commit: func(candidate *block.Block) error {
+				attempts++
+				require.NotSame(&blk, candidate)
+				require.Equal(blkHash, candidate.HashBlock())
+				require.Len(candidate.Endorsements(), 1)
+				require.Equal(commitTime, candidate.CommitTime())
+				if attempts == 1 {
+					return tc.err
+				}
+				committed = candidate
+				return nil
+			}}
+			broadcasts := 0
+			ctx := &rollDPoSCtx{
+				ConsensusConfig: cfg,
+				round:           round,
+				chain:           chain,
+				broadcastHandler: func(message proto.Message) error {
+					broadcasts++
+					broadcast, ok := message.(*iotextypes.Block)
+					require.True(ok)
+					require.True(proto.Equal(committed.ConvertToBlockPb(), broadcast))
+					return nil
+				},
+			}
+			done, err := ctx.Commit(msg)
+			if tc.err == blockchain.ErrPaused {
+				require.NoError(err)
+			} else {
+				require.ErrorIs(err, tc.err)
+			}
+			require.False(done)
+			require.Empty(blk.Endorsements())
+			require.True(blk.CommitTime().IsZero())
+			require.Same(&blk, round.Block(blkHash[:]))
+			require.Zero(broadcasts)
+			done, err = ctx.Commit(msg)
+			require.NoError(err)
+			require.True(done)
+			require.Equal(2, attempts)
+			require.Equal(1, broadcasts)
+			require.Empty(blk.Endorsements())
+		})
+	}
 }
