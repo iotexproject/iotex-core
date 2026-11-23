@@ -10,9 +10,11 @@ import (
 	"errors"
 	"strconv"
 	"testing"
+	"time"
 
-	"github.com/agiledragon/gomonkey/v2"
 	"github.com/iotexproject/go-pkgs/crypto"
+	"github.com/iotexproject/go-pkgs/hash"
+	"github.com/iotexproject/iotex-address/address"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -25,6 +27,12 @@ import (
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
 	"github.com/iotexproject/iotex-core/v2/test/mock/mock_blockdao"
 )
+
+type publicKeyWithoutAddress struct {
+	crypto.PublicKey
+}
+
+func (publicKeyWithoutAddress) Address() address.Address { return nil }
 
 func TestCheckIndexer(t *testing.T) {
 
@@ -269,20 +277,15 @@ func TestBlockIndexerChecker_CheckIndexer(t *testing.T) {
 			err := bic.CheckIndexer(ctx, indexer, 0, nil)
 			r.ErrorContains(err, "failed to get pubkey")
 		})
-
-		pubkey, _ := crypto.HexStringToPublicKey("04806b217cb0b6a675974689fd99549e525d967287eee9a62dc4e598eea981b8158acfe026da7bf58397108abd0607672832c28ef3bc7b5855077f6e67ab5fc096")
-
 		t.Run("FailedToGetAddress", func(t *testing.T) {
 			indexer.EXPECT().Height().Return(tipHeight, nil).Times(1)
 			store.EXPECT().Height().Return(daoTip, nil).Times(1)
-			store.EXPECT().GetBlockByHeight(gomock.Any()).Return(&block.Block{}, nil).Times(2)
+			// Supply a real header with a key that cannot produce an address.
+			// Patching Header.PublicKey is unreliable when the compiler inlines it.
+			blk := block.NewBlockDeprecated(0, daoTip, hash.ZeroHash256, time.Time{},
+				publicKeyWithoutAddress{identityset.PrivateKey(1).PublicKey()}, nil)
+			store.EXPECT().GetBlockByHeight(gomock.Any()).Return(blk, nil).Times(2)
 			store.EXPECT().GetReceipts(gomock.Any()).Return([]*action.Receipt{}, nil).Times(1)
-
-			p := gomonkey.NewPatches()
-			defer p.Reset()
-
-			p.ApplyMethodReturn(&block.Header{}, "PublicKey", pubkey)
-			p.ApplyMethodReturn(pubkey, "Address", nil)
 
 			err := bic.CheckIndexer(ctx, indexer, 0, nil)
 			r.ErrorContains(err, "failed to get producer address")

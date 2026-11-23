@@ -20,6 +20,7 @@ import (
 
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
+	"github.com/iotexproject/iotex-core/v2/blockchain/filedao"
 	"github.com/iotexproject/iotex-core/v2/db"
 	"github.com/iotexproject/iotex-core/v2/pkg/lifecycle"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
@@ -439,7 +440,7 @@ func (dao *blockDAO) TransactionLogs(height uint64) (*iotextypes.TransactionLogs
 
 func (dao *blockDAO) PutBlock(ctx context.Context, blk *block.Block) error {
 	timer := dao.timerFactory.NewTimer("put_block")
-	if err := dao.blockStore.PutBlock(ctx, blk); err != nil {
+	if err := dao.blockStore.PutBlock(ctx, blk); err != nil && errors.Cause(err) != filedao.ErrAlreadyExist {
 		timer.End()
 		return err
 	}
@@ -449,7 +450,11 @@ func (dao *blockDAO) PutBlock(ctx context.Context, blk *block.Block) error {
 			return err
 		}
 	}
-	atomic.StoreUint64(&dao.tipHeight, blk.Height())
+	for tip := atomic.LoadUint64(&dao.tipHeight); tip < blk.Height(); tip = atomic.LoadUint64(&dao.tipHeight) {
+		if atomic.CompareAndSwapUint64(&dao.tipHeight, tip, blk.Height()) {
+			break
+		}
+	}
 	timer.End()
 	defer func() {
 		header := blk.Header
@@ -464,6 +469,13 @@ func (dao *blockDAO) PutBlock(ctx context.Context, blk *block.Block) error {
 	timer = dao.timerFactory.NewTimer("index_block")
 	defer timer.End()
 	for _, indexer := range dao.indexers {
+		height, err := indexer.Height()
+		if err != nil {
+			return err
+		}
+		if height >= blk.Height() {
+			continue
+		}
 		if err := indexer.PutBlock(ctx, blk); err != nil {
 			return err
 		}

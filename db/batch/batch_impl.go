@@ -6,6 +6,7 @@
 package batch
 
 import (
+	"bytes"
 	"sync"
 
 	"github.com/pkg/errors"
@@ -214,8 +215,8 @@ func (b *baseKVStoreBatch) batch(op WriteType, namespace string, key, value []by
 		&WriteInfo{
 			writeType:    op,
 			namespace:    namespace,
-			key:          key,
-			value:        value,
+			key:          bytes.Clone(key),
+			value:        bytes.Clone(value),
 			errorMessage: errorMessage,
 		})
 }
@@ -240,6 +241,8 @@ func NewCachedBatch() CachedBatch {
 }
 
 func (cb *cachedBatch) Translate(wit WriteInfoTranslate) KVStoreBatch {
+	cb.lock.RLock()
+	defer cb.lock.RUnlock()
 	return cb.kvStoreBatch.Translate(wit)
 }
 
@@ -248,6 +251,8 @@ func (cb *cachedBatch) Entry(i int) (*WriteInfo, error) {
 }
 
 func (cb *cachedBatch) SerializeQueue(serialize WriteInfoSerialize, filter WriteInfoFilter) []byte {
+	cb.lock.RLock()
+	defer cb.lock.RUnlock()
 	return cb.kvStoreBatch.SerializeQueue(serialize, filter)
 }
 
@@ -310,7 +315,7 @@ func (cb *cachedBatch) Put(namespace string, key, value []byte, errorMessage str
 func (cb *cachedBatch) put(namespace string, key, value []byte, errorMessage string) {
 	h := cb.hash(namespace, key)
 	cb.touchKey(h)
-	cb.currentCache().Write(&h, value)
+	cb.currentCache().Write(&h, bytes.Clone(value))
 	cb.kvStoreBatch.batch(Put, namespace, key, value, errorMessage)
 }
 
@@ -376,7 +381,7 @@ func (cb *cachedBatch) Get(namespace string, key []byte) ([]byte, error) {
 			break
 		}
 	}
-	return v, err
+	return bytes.Clone(v), err
 }
 
 // Snapshot takes a snapshot of current cached batch
