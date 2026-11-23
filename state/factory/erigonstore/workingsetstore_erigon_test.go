@@ -3,10 +3,8 @@ package erigonstore
 import (
 	"context"
 	"math/big"
-	"os"
 	"testing"
 
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -23,8 +21,7 @@ import (
 
 func TestErigonStoreNativeState(t *testing.T) {
 	r := require.New(t)
-	dbpath := "./data/erigonstore_testdb"
-	r.NoError(os.RemoveAll(dbpath))
+	dbpath := t.TempDir()
 	edb := NewErigonDB(dbpath)
 	r.NoError(edb.Start(context.Background()))
 	defer func() {
@@ -183,13 +180,11 @@ func TestErigonStoreNativeState(t *testing.T) {
 		store, err = edb.NewErigonStore(ctx, height)
 		r.NoError(err)
 		defer store.Close()
-		empty := crypto.Keccak256Hash(nil)
 		acctPb := &accountpb.Account{
-			Type:     accountpb.AccountType_DEFAULT,
-			Balance:  "1000000000000000000",
-			Nonce:    10,
-			Root:     []byte("root"),
-			CodeHash: empty[:],
+			Type:    accountpb.AccountType_DEFAULT,
+			Balance: "1000000000000000000",
+			Nonce:   10,
+			Root:    []byte("root"),
 		}
 		acct := &state.Account{}
 		acct.FromProto(acctPb)

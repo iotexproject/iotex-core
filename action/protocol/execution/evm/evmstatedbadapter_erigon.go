@@ -11,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 
@@ -21,6 +22,8 @@ import (
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 	"github.com/iotexproject/iotex-core/v2/state"
 )
+
+var _ vm.StateDB = (*ErigonStateDBAdapter)(nil)
 
 // ErigonStateDBAdapter is an adapter for persisted both in erigon intra block state and statedb
 // reads are based on statedb
@@ -143,8 +146,8 @@ func (s *ErigonStateDBAdapter) SelfDestruct(evmAddr common.Address) uint256.Int 
 	return prev
 }
 
-// Selfdestruct6780 marks the given address for self-destruction
-func (s *ErigonStateDBAdapter) Selfdestruct6780(evmAddr common.Address) (uint256.Int, bool) {
+// SelfDestruct6780 marks the given address for self-destruction
+func (s *ErigonStateDBAdapter) SelfDestruct6780(evmAddr common.Address) (uint256.Int, bool) {
 	prev, ok := s.StateDBAdapter.SelfDestruct6780(evmAddr)
 	s.intra.Selfdestruct6780(libcommon.Address(evmAddr))
 	return prev, ok

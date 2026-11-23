@@ -126,6 +126,9 @@ func (db *ErigonDB) NewErigonStoreDryrun(ctx context.Context, height uint64) (*E
 
 // BatchPrune prunes the ErigonWorkingSetStore in batches
 func (db *ErigonDB) BatchPrune(ctx context.Context, from, to, batch uint64) error {
+	if batch == 0 {
+		return errors.New("prune batch must be greater than zero")
+	}
 	if from >= to {
 		return errors.Errorf("invalid prune range: from %d >= to %d", from, to)
 	}
@@ -146,7 +149,7 @@ func (db *ErigonDB) BatchPrune(ctx context.Context, from, to, batch uint64) erro
 		return nil
 	}
 
-	for batchFrom := base; batchFrom < from; batchFrom += batch {
+	for batchFrom := base; batchFrom < from; {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -156,6 +159,10 @@ func (db *ErigonDB) BatchPrune(ctx context.Context, from, to, batch uint64) erro
 		if err = db.Prune(ctx, nil, batchFrom, to); err != nil {
 			return err
 		}
+		if batch >= from-batchFrom {
+			break
+		}
+		batchFrom += batch
 	}
 	log.L().Info("batch prune", zap.Uint64("from", from), zap.Uint64("to", to))
 	return db.Prune(ctx, nil, from, to)
@@ -386,6 +393,9 @@ func (store *ErigonWorkingSetStore) States(ns string, obj any, keys [][]byte, sc
 	if scan != nil {
 		return nil, errors.Wrap(db.ErrNotSupported, "erigon store does not support ordered range scan")
 	}
+	if keys != nil && len(keys) == 0 {
+		return NewGenericValueObjectIterator(nil, nil, nil)
+	}
 	st := store
 	if store.closed() {
 		sr, err := store.newDryrun()
@@ -408,7 +418,7 @@ func (store *ErigonWorkingSetStore) States(ns string, obj any, keys [][]byte, sc
 	if storage == nil {
 		return nil, errors.Errorf("unsupported object type %T in ns %s", obj, ns)
 	}
-	if len(keys) == 0 {
+	if keys == nil {
 		return storage.List()
 	}
 	return storage.Batch(keys)
