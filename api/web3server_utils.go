@@ -659,15 +659,70 @@ func newAPICache(expireTime time.Duration, remoteURL string) apiCache {
 	if redisClient.Ping(context.Background()).Err() != nil {
 		log.L().Info("local cache is used as API cache")
 		filterCache, _ := ttl.NewCache(ttl.AutoExpireOption(expireTime))
-		return &localCache{
-			ttlCache: filterCache,
-		}
+		return newFilterCache(&localCache{ttlCache: filterCache}, expireTime)
 	}
 	log.L().Info("remote cache is used as API cache")
-	return &remoteCache{
+	return newFilterCache(&remoteCache{
 		redisCache: redisClient,
 		expireTime: expireTime,
+	}, expireTime)
+}
+
+const maxFilterCacheSize = 4096
+
+type filterCache struct {
+	mu    sync.Mutex
+	cache apiCache
+	// expires tracks per-node capacity, including when Redis is shared across nodes.
+	expires    map[string]time.Time
+	expireTime time.Duration
+}
+
+func newFilterCache(cache apiCache, expireTime time.Duration) *filterCache {
+	return &filterCache{cache: cache, expires: make(map[string]time.Time), expireTime: expireTime}
+}
+
+func (c *filterCache) Set(key string, data []byte) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, exists := c.expires[key]; !exists && len(c.expires) >= maxFilterCacheSize {
+		now := time.Now()
+		var oldestKey string
+		var earliestExpiry time.Time
+		for key, expires := range c.expires {
+			if !now.Before(expires) {
+				c.cache.Del(key)
+				delete(c.expires, key)
+				continue
+			}
+			if earliestExpiry.IsZero() || expires.Before(earliestExpiry) {
+				oldestKey, earliestExpiry = key, expires
+			}
+		}
+		if len(c.expires) >= maxFilterCacheSize {
+			c.cache.Del(oldestKey)
+			delete(c.expires, oldestKey)
+		}
 	}
+	if err := c.cache.Set(key, data); err != nil {
+		return err
+	}
+	c.expires[key] = time.Now().Add(c.expireTime)
+	return nil
+}
+
+func (c *filterCache) Del(key string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	deleted := c.cache.Del(key)
+	if deleted {
+		delete(c.expires, key)
+	}
+	return deleted
+}
+
+func (c *filterCache) Get(key string) ([]byte, bool) {
+	return c.cache.Get(key)
 }
 
 type apiCache interface {

@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"sync/atomic"
 
-	"github.com/iotexproject/go-pkgs/cache/ttl"
+	lru "github.com/hashicorp/golang-lru"
 	"github.com/iotexproject/go-pkgs/hash"
 	"go.uber.org/zap"
 
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 )
+
+const _readCacheCapacity = 4096
 
 type (
 	// ReadKey represents a read key
@@ -23,7 +25,7 @@ type (
 	// ReadCache stores read results
 	ReadCache struct {
 		total, hit atomic.Int64
-		c          *ttl.Cache
+		c          *lru.Cache
 	}
 )
 
@@ -35,7 +37,7 @@ func (k *ReadKey) Hash() hash.Hash160 {
 
 // NewReadCache returns a new read cache
 func NewReadCache() *ReadCache {
-	c, _ := ttl.NewCache()
+	c, _ := lru.New(_readCacheCapacity)
 	return &ReadCache{
 		c: c,
 	}
@@ -56,10 +58,10 @@ func (rc *ReadCache) Get(key hash.Hash160) ([]byte, bool) {
 
 // Put writes according to key
 func (rc *ReadCache) Put(key hash.Hash160, value []byte) {
-	rc.c.Set(key, value)
+	rc.c.Add(key, value)
 }
 
 // Clear clears the cache
 func (rc *ReadCache) Clear() {
-	rc.c.Reset()
+	rc.c.Purge()
 }

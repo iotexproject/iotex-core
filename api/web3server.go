@@ -165,17 +165,45 @@ func (svr *web3Handler) HandlePOSTReq(ctx context.Context, reader io.Reader, wri
 	return batchWriter.Flush()
 }
 
+func web3MethodLabel(method string) string {
+	switch method {
+	case "eth_accounts", "eth_gasPrice", "eth_maxPriorityFeePerGas",
+		"eth_feeHistory", "eth_blobBaseFee", "eth_getBlockByHash",
+		"eth_chainId", "eth_blockNumber", "eth_getBalance",
+		"eth_getTransactionCount", "eth_call", "eth_getCode",
+		"eth_protocolVersion", "web3_clientVersion", "net_version",
+		"net_peerCount", "net_listening", "eth_syncing",
+		"eth_mining", "eth_hashrate", "eth_getLogs",
+		"eth_getBlockTransactionCountByHash", "eth_getBlockByNumber", "eth_estimateGas",
+		"eth_sendBundle", "eth_sendRawTransaction", "eth_getTransactionByHash",
+		"eth_getTransactionByBlockNumberAndIndex", "eth_getTransactionByBlockHashAndIndex", "eth_getBlockTransactionCountByNumber",
+		"eth_getTransactionReceipt", "eth_getBlockReceipts", "eth_getStorageAt",
+		"eth_getFilterLogs", "eth_getFilterChanges", "eth_uninstallFilter",
+		"eth_newFilter", "eth_newBlockFilter", "eth_subscribe",
+		"eth_unsubscribe", "eth_getBlobSidecars", "debug_traceTransaction",
+		"debug_traceCall", "debug_traceBlockByNumber", "debug_traceBlockByHash",
+		"eth_coinbase", "eth_getUncleCountByBlockHash", "eth_getUncleCountByBlockNumber",
+		"eth_sign", "eth_signTransaction", "eth_sendTransaction",
+		"eth_getUncleByBlockHashAndIndex", "eth_getUncleByBlockNumberAndIndex", "eth_pendingTransactions",
+		"eth_deleteBundle":
+		return method
+	default:
+		return "unknown"
+	}
+}
+
 func (svr *web3Handler) handleWeb3Req(ctx context.Context, web3Req *gjson.Result, writer apitypes.Web3ResponseWriter) error {
 	var (
-		res       interface{}
-		err, err1 error
-		method    = web3Req.Get("method").Value()
-		size      int
+		res         interface{}
+		err, err1   error
+		method      = web3Req.Get("method").Value()
+		size        int
+		methodLabel = web3MethodLabel(web3Req.Get("method").String())
 	)
-	defer func(start time.Time) { svr.coreService.Track(ctx, start, method.(string), int64(size), err == nil) }(time.Now())
+	defer func(start time.Time) { svr.coreService.Track(ctx, start, methodLabel, int64(size), err == nil) }(time.Now())
 
 	log.T(ctx).Debug("handleWeb3Req", zap.String("method", method.(string)), zap.String("requestParams", fmt.Sprintf("%+v", web3Req)))
-	_web3ServerMtc.WithLabelValues(method.(string)).Inc()
+	_web3ServerMtc.WithLabelValues(methodLabel).Inc()
 	_web3ServerMtc.WithLabelValues("requests_total").Inc()
 	switch method {
 	case "eth_accounts":

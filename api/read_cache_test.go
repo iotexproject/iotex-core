@@ -1,6 +1,7 @@
 package api
 
 import (
+	"strconv"
 	"sync"
 	"testing"
 
@@ -63,6 +64,56 @@ func TestReadCache(t *testing.T) {
 		r.False(ok)
 		r.Nil(d)
 	}
+}
+
+func TestReadCacheCapacity(t *testing.T) {
+	c := NewReadCache()
+	key := func(i int) hash.Hash160 { return hash.Hash160b([]byte(strconv.Itoa(i))) }
+	for i := 0; i < _readCacheCapacity; i++ {
+		c.Put(key(i), []byte{1})
+	}
+	_, ok := c.Get(key(0))
+	require.True(t, ok)
+	c.Put(key(_readCacheCapacity), []byte{2})
+	require.Equal(t, _readCacheCapacity, c.c.Len())
+	_, ok = c.Get(key(1))
+	require.False(t, ok)
+	value, ok := c.Get(key(0))
+	require.True(t, ok)
+	require.Equal(t, []byte{1}, value)
+	c.Put(key(0), []byte{3})
+	value, ok = c.Get(key(0))
+	require.True(t, ok)
+	require.Equal(t, []byte{3}, value)
+	require.Equal(t, _readCacheCapacity, c.c.Len())
+	c.Clear()
+	require.Zero(t, c.c.Len())
+	c.Put(key(0), []byte{4})
+	value, ok = c.Get(key(0))
+	require.True(t, ok)
+	require.Equal(t, []byte{4}, value)
+}
+
+func TestReadCacheConcurrent(t *testing.T) {
+	c := NewReadCache()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for j := 0; j < 512; j++ {
+				key := hash.Hash160b([]byte(strconv.Itoa(i*512 + j)))
+				c.Put(key, []byte{1})
+				c.Get(key)
+				if j%100 == 0 {
+					c.Clear()
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	require.EqualValues(t, 8*512, c.total.Load())
+	require.LessOrEqual(t, c.c.Len(), _readCacheCapacity)
 }
 
 func TestReadCacheConcurrentGet(t *testing.T) {
