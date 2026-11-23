@@ -493,9 +493,11 @@ func (ap *actPool) validate(ctx context.Context, selp *action.SealedEnvelope) er
 		// waved through on the strength of a cached container, or SanityCheck
 		// would be skipped on the block-validation path and the block would be
 		// accepted here but rejected by a node without the container cached.
+		// Blob sidecars are outside the transaction hash and require validation
+		// for each envelope, including cache hits.
 		if prev, ok := cached.(*action.SealedEnvelope); ok &&
 			address.Equal(prev.SenderAddress(), caller) &&
-			prev.Encoding() == selp.Encoding() {
+			prev.Encoding() == selp.Encoding() && len(selp.BlobHashes()) == 0 {
 			return nil
 		}
 	}
