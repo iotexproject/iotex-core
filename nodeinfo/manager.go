@@ -163,7 +163,13 @@ func (dm *InfoManager) MayHaveBlock(peerID string, start uint64) bool {
 	info := value.(Info)
 	duration := max(time.Now().Sub(info.Timestamp), 0)
 
-	return int64(info.Height)+duration.Milliseconds()/dm.blockInterval.Milliseconds() > int64(start)
+	if info.Height > start {
+		return true
+	}
+	if dm.blockInterval <= 0 {
+		return false
+	}
+	return uint64(duration/dm.blockInterval) > start-info.Height
 }
 
 // HandleNodeInfo handle node info message

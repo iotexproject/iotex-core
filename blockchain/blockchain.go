@@ -266,6 +266,11 @@ func (bc *blockchain) Start(ctx context.Context) error {
 
 // Stop stops the blockchain.
 func (bc *blockchain) Stop(ctx context.Context) error {
+	if bc.pubSubManager != nil {
+		if err := bc.pubSubManager.Stop(ctx); err != nil {
+			return err
+		}
+	}
 	bc.mu.Lock()
 	defer bc.mu.Unlock()
 	return bc.lifecycle.OnStop(ctx)

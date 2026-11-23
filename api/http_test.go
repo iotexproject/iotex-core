@@ -73,6 +73,65 @@ func TestServeHTTPRequestBodyLimit(t *testing.T) {
 	}
 }
 
+func TestHTTPServerStopWithActiveRequest(t *testing.T) {
+	for _, name := range []string{"Background", "Deadline", "Canceled"} {
+		t.Run(name, func(t *testing.T) {
+			require := require.New(t)
+			started := make(chan struct{})
+			release := make(chan struct{})
+			svr := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				close(started)
+				<-release
+			}))
+			defer svr.Close()
+			defer close(release)
+
+			requestDone := make(chan error, 1)
+			go func() {
+				client := &http.Client{Timeout: 15 * time.Second}
+				resp, err := client.Get(svr.URL)
+				if resp != nil {
+					resp.Body.Close()
+				}
+				requestDone <- err
+			}()
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("request handler did not start")
+			}
+
+			ctx := context.Background()
+			switch name {
+			case "Deadline":
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 50*time.Millisecond)
+				defer cancel()
+			case "Canceled":
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+			stopDone := make(chan error, 1)
+			go func() {
+				stopDone <- (&HTTPServer{svr: svr.Config}).Stop(ctx)
+			}()
+			select {
+			case err := <-stopDone:
+				require.NoError(err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("HTTP server stop did not complete")
+			}
+			select {
+			case err := <-requestDone:
+				require.Error(err)
+			case <-time.After(3 * time.Second):
+				t.Fatal("active connection was not closed")
+			}
+		})
+	}
+}
+
 func TestServerStartStop(t *testing.T) {
 	require := require.New(t)
 	ctrl := gomock.NewController(t)

@@ -147,7 +147,9 @@ type (
 		lifecycle.Readiness
 		lifecycle.Lifecycle
 		// queue manager
-		queueMgr *msgQueueMgr
+		queueMgr    *msgQueueMgr
+		lifecycleMu sync.Mutex
+		stopped     bool
 		// event stats
 		eventAudit     map[iotexrpc.MessageType]int
 		eventAuditLock sync.RWMutex
@@ -217,6 +219,11 @@ func (d *IotxDispatcher) AddSubscriber(
 
 // Start starts the dispatcher.
 func (d *IotxDispatcher) Start(ctx context.Context) error {
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
+	if d.IsReady() || d.stopped {
+		return lifecycle.ErrWrongState
+	}
 	log.L().Info("Starting dispatcher.")
 	if err := d.OnStart(ctx); err != nil {
 		return err
@@ -226,10 +233,13 @@ func (d *IotxDispatcher) Start(ctx context.Context) error {
 
 // Stop gracefully shuts down the dispatcher by stopping all handlers and waiting for them to finish.
 func (d *IotxDispatcher) Stop(ctx context.Context) error {
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
 	if err := d.TurnOff(); err != nil {
 		log.L().Warn("Dispatcher already in the process of shutting down.")
 		return err
 	}
+	d.stopped = true
 	log.L().Info("Dispatcher is shutting down.")
 	return d.OnStop(ctx)
 }

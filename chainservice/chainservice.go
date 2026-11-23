@@ -7,6 +7,7 @@ package chainservice
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -93,14 +94,26 @@ type ChainService struct {
 
 	lastReceivedBlockHeight uint64
 	paused                  atomic.Bool
+	lifecycleMu             sync.Mutex
+	progressCancel          context.CancelFunc
+	progressWG              sync.WaitGroup
+	producerKeysMu          sync.Mutex
 }
 
 // Start starts the server
 func (cs *ChainService) Start(ctx context.Context) error {
+	cs.lifecycleMu.Lock()
+	defer cs.lifecycleMu.Unlock()
+	if cs.progressCancel != nil {
+		return lifecycle.ErrWrongState
+	}
 	if err := cs.lifecycle.OnStartSequentially(ctx); err != nil {
 		return errors.Wrap(err, "failed to start chain service")
 	}
+	ctx, cs.progressCancel = context.WithCancel(ctx)
+	cs.progressWG.Add(1)
 	go func() {
+		defer cs.progressWG.Done()
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
 
@@ -149,6 +162,13 @@ func (cs *ChainService) monitorChainProgress(ctx context.Context, ticks <-chan t
 
 // Stop stops the server
 func (cs *ChainService) Stop(ctx context.Context) error {
+	cs.lifecycleMu.Lock()
+	defer cs.lifecycleMu.Unlock()
+	if cs.progressCancel != nil {
+		cs.progressCancel()
+		cs.progressWG.Wait()
+		cs.progressCancel = nil
+	}
 	return cs.lifecycle.OnStopSequentially(ctx)
 }
 
@@ -326,6 +346,8 @@ func (cs *ChainService) Consensus() consensus.Consensus {
 
 // UpdateProducerKeys refreshes consensus and node-info producer keys without restarting the process.
 func (cs *ChainService) UpdateProducerKeys(keys []crypto.PrivateKey) error {
+	cs.producerKeysMu.Lock()
+	defer cs.producerKeysMu.Unlock()
 	updater, ok := cs.consensus.(interface {
 		UpdateProducerKeys([]crypto.PrivateKey) error
 	})

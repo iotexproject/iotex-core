@@ -8,8 +8,11 @@ import (
 	"github.com/iotexproject/iotex-proto/golang/iotexrpc"
 	"go.uber.org/zap"
 
+	"github.com/iotexproject/iotex-core/v2/pkg/lifecycle"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 )
+
+var _ lifecycle.Stopper = (*msgQueueMgr)(nil)
 
 const (
 	actionQ    = "action"
@@ -31,6 +34,7 @@ type (
 		wg                sync.WaitGroup
 		handleMsg         func(msg *message)
 		quit              chan struct{}
+		stopOnce          sync.Once
 	}
 	msgQueue       chan *message
 	msgQueueConfig struct {
@@ -109,8 +113,8 @@ func (m *msgQueueMgr) Start(ctx context.Context) error {
 	return nil
 }
 
-func (m *msgQueueMgr) Stop() error {
-	close(m.quit)
+func (m *msgQueueMgr) Stop(context.Context) error {
+	m.stopOnce.Do(func() { close(m.quit) })
 	m.wg.Wait()
 	return nil
 }

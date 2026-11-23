@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -55,7 +56,19 @@ func (hSvr *HTTPServer) Start(_ context.Context) error {
 
 // Stop stops the http server
 func (hSvr *HTTPServer) Stop(ctx context.Context) error {
-	return hSvr.svr.Shutdown(ctx)
+	shutdownCtx := ctx
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		shutdownCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+	}
+	if err := hSvr.svr.Shutdown(shutdownCtx); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			return hSvr.svr.Close()
+		}
+		return err
+	}
+	return nil
 }
 
 // newHTTPHandler creates a new http handler

@@ -49,6 +49,7 @@ type Server struct {
 	pauseMgr             *PauseMgr
 	initializedSubChains map[uint32]bool
 	mutex                sync.RWMutex
+	producerKeysMu       sync.Mutex
 	subModuleCancel      context.CancelFunc
 }
 
@@ -156,36 +157,57 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 }
 
 // Start starts the server
-func (s *Server) Start(ctx context.Context) error {
+func (s *Server) Start(ctx context.Context) (err error) {
+	var started []func(context.Context) error
 	cctx, cancel := context.WithCancel(ctx)
 	s.subModuleCancel = cancel
-	for id, cs := range s.chainservices {
+	defer func() {
+		if err == nil {
+			return
+		}
+		cancel()
+		for i := len(started) - 1; i >= 0; i-- {
+			if stopErr := started[i](context.WithoutCancel(ctx)); stopErr != nil {
+				log.L().Error("Failed to stop component after startup error.", zap.Error(stopErr))
+			}
+		}
+	}()
+	for id, cs := range s.chainServicesSnapshot() {
 		if err := cs.Start(cctx); err != nil {
 			return errors.Wrap(err, "error when starting blockchain")
 		}
-		if as, ok := s.apiServers[id]; ok {
+		started = append(started, cs.Stop)
+		if as := s.APIServer(id); as != nil {
 			if err := as.Start(cctx); err != nil {
 				return errors.Wrapf(err, "failed to start api server for chain %d", id)
 			}
+			started = append(started, as.Stop)
 		}
 	}
 	if err := s.p2pAgent.Start(cctx); err != nil {
 		return errors.Wrap(err, "error when starting P2P agent")
 	}
+	started = append(started, s.p2pAgent.Stop)
 	if err := s.dispatcher.Start(cctx); err != nil {
 		return errors.Wrap(err, "error when starting dispatcher")
 	}
+	started = append(started, s.dispatcher.Stop)
 	if err := s.nodeStats.Start(cctx); err != nil {
 		return errors.Wrap(err, "error when starting node stats")
 	}
+	started = append(started, s.nodeStats.Stop)
 	return nil
 }
 
 // Stop stops the server
 func (s *Server) Stop(ctx context.Context) error {
-	defer s.subModuleCancel()
-	if err := s.nodeStats.Stop(ctx); err != nil {
-		return errors.Wrap(err, "error when stopping node stats")
+	if s.subModuleCancel != nil {
+		defer s.subModuleCancel()
+	}
+	if s.nodeStats != nil {
+		if err := s.nodeStats.Stop(ctx); err != nil {
+			return errors.Wrap(err, "error when stopping node stats")
+		}
 	}
 	if err := s.p2pAgent.Stop(ctx); err != nil {
 		// notest
@@ -195,8 +217,8 @@ func (s *Server) Stop(ctx context.Context) error {
 		// notest
 		return errors.Wrap(err, "error when stopping dispatcher")
 	}
-	for id, cs := range s.chainservices {
-		if as, ok := s.apiServers[id]; ok {
+	for id, cs := range s.chainServicesSnapshot() {
+		if as := s.APIServer(id); as != nil {
 			if err := as.Stop(ctx); err != nil {
 				return errors.Wrapf(err, "error when stopping api server")
 			}
@@ -241,6 +263,12 @@ func (s *Server) Config() config.Config {
 
 // UpdateProducerKeys refreshes the root chain producer keys in memory and updates the cached config copy.
 func (s *Server) UpdateProducerKeys(keys []crypto.PrivateKey) ([]string, error) {
+	s.producerKeysMu.Lock()
+	defer s.producerKeysMu.Unlock()
+	return s.updateProducerKeys(keys)
+}
+
+func (s *Server) updateProducerKeys(keys []crypto.PrivateKey) ([]string, error) {
 	if err := s.rootChainService.UpdateProducerKeys(keys); err != nil {
 		return nil, err
 	}
@@ -378,4 +406,14 @@ func StartServer(ctx context.Context, svr *Server, probeSvr *probe.Server, cfg c
 			log.L().Panic("Failed to turn off probe server.", zap.Error(err))
 		}
 	}
+}
+
+func (s *Server) chainServicesSnapshot() map[uint32]*chainservice.ChainService {
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	services := make(map[uint32]*chainservice.ChainService, len(s.chainservices))
+	for id, cs := range s.chainservices {
+		services[id] = cs
+	}
+	return services
 }

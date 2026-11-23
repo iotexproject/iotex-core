@@ -121,7 +121,7 @@ func (h *HeartbeatHandler) Log() {
 	_heartbeatMtc.WithLabelValues("numConnectedPeers", "node").Set(float64(numPeers))
 	_heartbeatMtc.WithLabelValues("pendingDispatcherEvents", "node").Set(float64(totalDPEventNumber))
 	// chain service
-	for _, c := range h.s.chainservices {
+	for _, c := range h.s.chainServicesSnapshot() {
 		// Consensus metrics
 		cs, ok := c.Consensus().(*consensus.IotxConsensus)
 		if !ok {
