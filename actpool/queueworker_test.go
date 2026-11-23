@@ -116,7 +116,7 @@ func TestQueueWorker_GetConfirmedState(t *testing.T) {
 		tsf, err := action.SignedTransfer(_addr2, _priKey1, 3, big.NewInt(1), nil, uint64(0), big.NewInt(0))
 		r.NoError(err)
 		// seed a queue for _addr1 with confirmed nonce 3 / balance 777
-		r.NoError(w.putAction(_addr1, tsf, 3, big.NewInt(777)))
+		r.NoError(w.putAction(context.Background(), _addr1, tsf, 3, big.NewInt(777)))
 		addr, err := address.FromString(_addr1)
 		r.NoError(err)
 		nonce, balance, err := w.getConfirmedState(context.Background(), addr)
@@ -166,8 +166,8 @@ func TestQueueWorker_PendingNonceAndAllActions(t *testing.T) {
 	r.NoError(err)
 	tsf2, err := action.SignedTransfer(_addr2, _priKey1, 2, big.NewInt(1), nil, uint64(0), big.NewInt(0))
 	r.NoError(err)
-	r.NoError(w.putAction(_addr1, tsf1, 1, big.NewInt(maxBalance)))
-	r.NoError(w.putAction(_addr1, tsf2, 1, big.NewInt(maxBalance)))
+	r.NoError(w.putAction(context.Background(), _addr1, tsf1, 1, big.NewInt(maxBalance)))
+	r.NoError(w.putAction(context.Background(), _addr1, tsf2, 1, big.NewInt(maxBalance)))
 
 	nonce, ok := w.PendingNonce(addr)
 	r.True(ok)
@@ -191,8 +191,8 @@ func TestQueueWorker_ResetAccount(t *testing.T) {
 	r.NoError(err)
 	tsf2, err := action.SignedTransfer(_addr2, _priKey1, 2, big.NewInt(1), nil, uint64(0), big.NewInt(0))
 	r.NoError(err)
-	r.NoError(w.putAction(_addr1, tsf1, 1, big.NewInt(maxBalance)))
-	r.NoError(w.putAction(_addr1, tsf2, 1, big.NewInt(maxBalance)))
+	r.NoError(w.putAction(context.Background(), _addr1, tsf1, 1, big.NewInt(maxBalance)))
+	r.NoError(w.putAction(context.Background(), _addr1, tsf2, 1, big.NewInt(maxBalance)))
 
 	pending := w.ResetAccount(addr)
 	r.ElementsMatch([]*action.SealedEnvelope{tsf1, tsf2}, pending)
@@ -213,7 +213,7 @@ func TestQueueWorker_RemoveEmptyAccounts(t *testing.T) {
 
 	tsf, err := action.SignedTransfer(_addr2, _priKey1, 1, big.NewInt(1), nil, uint64(0), big.NewInt(0))
 	r.NoError(err)
-	r.NoError(w.putAction(_addr1, tsf, 1, big.NewInt(maxBalance)))
+	r.NoError(w.putAction(context.Background(), _addr1, tsf, 1, big.NewInt(maxBalance)))
 	// drain the queue so the account becomes empty, then mark it
 	r.Equal(tsf, w.accountActs.PopPeek())
 	r.True(w.accountActs.Account(_addr1).Empty())
@@ -253,7 +253,7 @@ func TestQueueWorker_ResetAccountConcurrentWithPendingActions(t *testing.T) {
 		tsf, err := action.SignedTransfer(_addr2, identityset.PrivateKey(i), 1, big.NewInt(1), nil, uint64(0), big.NewInt(0))
 		r.NoError(err)
 		acts[i] = tsf
-		r.NoError(w.putAction(addrs[i].String(), tsf, 1, big.NewInt(maxBalance)))
+		r.NoError(w.putAction(context.Background(), addrs[i].String(), tsf, 1, big.NewInt(maxBalance)))
 	}
 
 	var (
@@ -273,7 +273,7 @@ func TestQueueWorker_ResetAccountConcurrentWithPendingActions(t *testing.T) {
 			idx := i % numAccounts
 			w.ResetAccount(addrs[idx])
 			// put the account back so the next round has something to remove
-			_ = w.putAction(addrs[idx].String(), acts[idx], 1, big.NewInt(maxBalance))
+			_ = w.putAction(context.Background(), addrs[idx].String(), acts[idx], 1, big.NewInt(maxBalance))
 		}
 	}()
 	wg.Wait()

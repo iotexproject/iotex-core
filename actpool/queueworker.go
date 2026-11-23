@@ -104,22 +104,8 @@ func (worker *queueWorker) Handle(job workerJob) error {
 			return err
 		}
 	}
-	if err := worker.putAction(sender, act, nonce, balance); err != nil {
+	if err := worker.putAction(ctx, sender, act, nonce, balance); err != nil {
 		return err
-	}
-
-	worker.ap.onAdded(ctx, act)
-	isBlobTx := len(act.BlobHashes()) > 0 // only store blob tx
-	if worker.ap.store != nil && isBlobTx {
-		if err := worker.ap.store.Put(act); err != nil {
-			log.L().Warn("failed to store action", zap.Error(err), log.Hex("hash", actHash[:]))
-		}
-	}
-
-	if desAddress, ok := act.Destination(); ok && !strings.EqualFold(sender, desAddress) {
-		if err := worker.ap.accountDesActs.addAction(act); err != nil {
-			log.L().Debug("fail to add destination map", zap.Error(err))
-		}
 	}
 
 	// Eviction acquires all worker locks, so no worker lock is held here.
@@ -235,7 +221,7 @@ func (worker *queueWorker) checkSelpWithState(act *action.SealedEnvelope, pendin
 	return nil
 }
 
-func (worker *queueWorker) putAction(sender string, act *action.SealedEnvelope, pendingNonce uint64, confirmedBalance *big.Int) error {
+func (worker *queueWorker) putAction(ctx context.Context, sender string, act *action.SealedEnvelope, pendingNonce uint64, confirmedBalance *big.Int) error {
 	actHash, err := act.Hash()
 	if err != nil {
 		return err
@@ -267,6 +253,20 @@ func (worker *queueWorker) putAction(sender string, act *action.SealedEnvelope, 
 		// reach this queue only under the same lock, so they cannot remove
 		// the action before it is counted.
 		worker.ap.trackAction(actHash, act, intrinsicGas)
+		// Complete registration before eviction can acquire this worker lock.
+		worker.ap.onAdded(ctx, act)
+		isBlobTx := len(act.BlobHashes()) > 0 // only store blob tx
+		if worker.ap.store != nil && isBlobTx {
+			if err := worker.ap.store.Put(act); err != nil {
+				log.L().Warn("failed to store action", zap.Error(err), log.Hex("hash", actHash[:]))
+			}
+		}
+
+		if desAddress, ok := act.Destination(); ok && !strings.EqualFold(sender, desAddress) {
+			if err := worker.ap.accountDesActs.addAction(act); err != nil {
+				log.L().Debug("fail to add destination map", zap.Error(err))
+			}
+		}
 	}
 	worker.mu.Unlock()
 	if err != nil {
