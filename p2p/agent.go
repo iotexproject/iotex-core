@@ -293,7 +293,7 @@ func (p *agent) duplicateActions(msg *iotexrpc.BroadcastMsg) bool {
 	return false
 }
 
-func (p *agent) Start(ctx context.Context) error {
+func (p *agent) Start(ctx context.Context) (err error) {
 	ready := make(chan interface{})
 	p2p.SetLogger(log.L())
 	opts := []p2p.Option{
@@ -322,6 +322,23 @@ func (p *agent) Start(ctx context.Context) error {
 	if err != nil {
 		return errors.Wrap(err, "error when instantiating Agent host")
 	}
+
+	defer func() {
+		close(ready)
+		if err != nil {
+			if p.reconnectTask != nil {
+				if stopErr := p.reconnectTask.Stop(ctx); stopErr != nil {
+					log.L().Warn("error when stopping reconnect task", zap.Error(stopErr))
+				}
+			}
+			if closeErr := host.Close(); closeErr != nil {
+				log.L().Warn("error when closing Agent host", zap.Error(closeErr))
+			}
+			p.host = nil
+			p.bootNodeAddr = nil
+			p.reconnectTask = nil
+		}
+	}()
 
 	// Unlike the delivery callback below, a pubsub validator receives the
 	// immediate forwarding peer as pid. Do not use it to attribute block authorship.
@@ -533,8 +550,6 @@ func (p *agent) Start(ctx context.Context) error {
 		return err
 	}
 
-	close(ready)
-
 	// check network connectivity every 60 blocks, and reconnect in case of disconnection
 	p.reconnectTask = routine.NewRecurringTask(p.reconnect, p.reconnectTimeout)
 	return p.reconnectTask.Start(ctx)
@@ -545,8 +560,10 @@ func (p *agent) Stop(ctx context.Context) error {
 		return ErrAgentNotStarted
 	}
 	log.L().Info("p2p is shutting down.", zap.Error(ctx.Err()))
-	if err := p.reconnectTask.Stop(ctx); err != nil {
-		return err
+	if p.reconnectTask != nil {
+		if err := p.reconnectTask.Stop(ctx); err != nil {
+			return err
+		}
 	}
 	if err := p.host.Close(); err != nil {
 		return errors.Wrap(err, "error when closing Agent host")
@@ -721,19 +738,22 @@ func (p *agent) ReceiveBlock(blk *block.Block) error {
 }
 
 func (p *agent) connectBootNode(ctx context.Context) error {
-	if len(p.cfg.BootstrapNodes) == 0 {
+	if len(p.bootNodeAddr) == 0 {
 		return nil
 	}
-	var errNum, connNum, desiredConnNum int
-	conn := make(chan struct{}, len(p.cfg.BootstrapNodes))
-	connErrChan := make(chan error, len(p.cfg.BootstrapNodes))
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	host := p.host
+	conn := make(chan struct{}, len(p.bootNodeAddr))
+	connErrChan := make(chan error, len(p.bootNodeAddr))
 
 	// try to connect to all bootstrap node beside itself.
 	for i := range p.bootNodeAddr {
 		bootAddr := p.bootNodeAddr[i]
 		go func() {
 			if err := exponentialRetry(
-				func() error { return p.host.ConnectWithMultiaddr(ctx, bootAddr) },
+				ctx,
+				func() error { return host.ConnectWithMultiaddr(ctx, bootAddr) },
 				_dialRetryInterval,
 				_numDialRetries,
 			); err != nil {
@@ -746,22 +766,24 @@ func (p *agent) connectBootNode(ctx context.Context) error {
 		}()
 	}
 
-	// wait until half+1 bootnodes get connected
-	desiredConnNum = len(p.bootNodeAddr)/2 + 1
-	for {
+	return waitForBootNodes(ctx, len(p.bootNodeAddr), conn, connErrChan)
+}
+
+func waitForBootNodes(ctx context.Context, total int, conn <-chan struct{}, connErr <-chan error) error {
+	desiredConnNum := total/2 + 1
+	var errNum, connNum int
+	for connNum < desiredConnNum {
 		select {
-		case err := <-connErrChan:
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-connErr:
 			log.L().Info("Connection failed.", zap.Error(err))
 			errNum++
-			if errNum == len(p.bootNodeAddr) {
-				return errors.New("failed to connect to any bootstrap node")
+			if total-errNum < desiredConnNum {
+				return errors.New("failed to connect to enough bootstrap nodes")
 			}
 		case <-conn:
 			connNum++
-		}
-		// can add more condition later
-		if connNum >= desiredConnNum {
-			break
 		}
 	}
 	return nil
@@ -801,14 +823,23 @@ func convertAppMsg(msg proto.Message) (iotexrpc.MessageType, []byte, error) {
 	return msgType, msgBody, nil
 }
 
-func exponentialRetry(f func() error, retryInterval time.Duration, numRetries int) (err error) {
+func exponentialRetry(ctx context.Context, f func() error, retryInterval time.Duration, numRetries int) (err error) {
 	for i := 0; i < numRetries; i++ {
+		if err = ctx.Err(); err != nil {
+			return
+		}
 		if err = f(); err == nil {
 			return
 		}
 		// expected during cold start (e.g. bootnode not yet reachable), will retry
 		log.L().Warn("Error happens, will retry.", zap.Error(err))
-		time.Sleep(retryInterval)
+		timer := time.NewTimer(retryInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 		retryInterval *= 2
 	}
 	return

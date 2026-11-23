@@ -142,6 +142,9 @@ func NewBlockSyncer(
 	blockP2pPeer BlockPeer,
 	nodeInfoManager *nodeinfo.InfoManager,
 ) (BlockSync, error) {
+	if cfg.RepeatDecayStep <= 0 {
+		return nil, errors.New("RepeatDecayStep must be greater than zero")
+	}
 	bs := &blockSyncer{
 		cfg:                  cfg,
 		lastTipTime:          time.Time{},
