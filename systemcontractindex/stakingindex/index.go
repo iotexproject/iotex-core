@@ -150,7 +150,7 @@ func (s *Indexer) CreateEventProcessor(ctx context.Context, handler staking.Even
 func (s *Indexer) DeductBucket(addr address.Address, id uint64) (*contractstaking.Bucket, error) {
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
-	if s.ContractAddress().String() != addr.String() {
+	if s.common.ContractAddress().String() != addr.String() {
 		return nil, errors.Wrap(contractstaking.ErrBucketNotExist, "contract address not match")
 	}
 	bkt := s.cache.Bucket(id)
@@ -180,7 +180,7 @@ func (s *Indexer) LoadStakeView(ctx context.Context, sr protocol.StateReader) (s
 	cfg := &VoteViewConfig{
 		ContractAddr: s.common.ContractAddress(),
 	}
-	mgr := NewCandidateVotesManager(s.ContractAddress())
+	mgr := NewCandidateVotesManager(s.common.ContractAddress())
 	processorBuilder := newEventProcessorBuilder(s.common.ContractAddress(), s.timestamped, s.muteHeight)
 	return NewVoteView(s, cfg, s.common.Height(), s.createCandidateVotes(s.cache.buckets), processorBuilder, mgr, s.calculateContractVoteWeight), nil
 }

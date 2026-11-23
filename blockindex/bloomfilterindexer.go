@@ -128,12 +128,29 @@ func (bfx *bloomfilterIndexer) initRangeBloomFilter(height uint64) error {
 		return err
 	}
 	if height > 0 {
-		bfx.currRangeBfKey, err = bfx.totalRange.Get(height)
+		bfx.currRangeBfKey, err = bfx.totalRange.Get(height + 1)
 		if err != nil {
 			return err
 		}
 		if err := bfx.loadBloomRangeFromDB(bfx.curRangeBloomfilter, bfx.currRangeBfKey); err != nil {
-			return err
+			if errors.Cause(err) != db.ErrNotExist {
+				return err
+			}
+			bfx.curRangeBloomfilter.SetStart(height + 1)
+		} else if bfx.curRangeBloomfilter.NumElements() >= bfx.rangeSize {
+			// Complete range selection for databases written before batched rollover.
+			nextKey := byteutil.Uint64ToBytesBigEndian(byteutil.BytesToUint64BigEndian(bfx.currRangeBfKey) + 1)
+			b := batch.NewBatch()
+			b.Put(string(TotalBloomFilterNamespace), byteutil.Uint64ToBytesBigEndian(height), bfx.currRangeBfKey, "failed to put bloom range boundary")
+			b.Put(string(TotalBloomFilterNamespace), db.MaxKey, nextKey, "failed to put next bloom range")
+			if err := bfx.kvStore.WriteBatch(b); err != nil {
+				return err
+			}
+			bfx.currRangeBfKey = nextKey
+			if bfx.curRangeBloomfilter, err = newBloomRange(bfx.bfSize, bfx.bfNumHash); err != nil {
+				return err
+			}
+			bfx.curRangeBloomfilter.SetStart(height + 1)
 		}
 	} else {
 		bfx.curRangeBloomfilter.SetStart(1)
@@ -166,17 +183,6 @@ func (bfx *bloomfilterIndexer) PutBlock(ctx context.Context, blk *block.Block) (
 	if err := bfx.commit(blk.Height(), bfx.calculateBlockBloomFilter(ctx, blk.Receipts)); err != nil {
 		return err
 	}
-	if bfx.curRangeBloomfilter.NumElements() >= bfx.rangeSize {
-		nextIndex := byteutil.BytesToUint64BigEndian(bfx.currRangeBfKey) + 1
-		bfx.currRangeBfKey = byteutil.Uint64ToBytesBigEndian(nextIndex)
-		if err := bfx.totalRange.Insert(blk.Height()+1, bfx.currRangeBfKey); err != nil {
-			return errors.Wrapf(err, "failed to write next bloomfilter index")
-		}
-		if bfx.curRangeBloomfilter, err = newBloomRange(bfx.bfSize, bfx.bfNumHash); err != nil {
-			return err
-		}
-		bfx.curRangeBloomfilter.SetStart(blk.Height() + 1)
-	}
 	return nil
 }
 
@@ -185,10 +191,22 @@ func (bfx *bloomfilterIndexer) DeleteTipBlock(_ context.Context, blk *block.Bloc
 	bfx.mutex.Lock()
 	defer bfx.mutex.Unlock()
 	height := blk.Height()
+	key, err := bfx.totalRange.Get(height)
+	if err != nil {
+		return err
+	}
+	br, err := newBloomRange(bfx.bfSize, bfx.bfNumHash)
+	if err != nil {
+		return err
+	}
+	if err := bfx.loadBloomRangeFromDB(br, key); err != nil {
+		return err
+	}
 	if err := bfx.kvStore.Delete(BlockBloomFilterNamespace, byteutil.Uint64ToBytesBigEndian(height)); err != nil {
 		return err
 	}
-	bfx.curRangeBloomfilter = nil
+	bfx.currRangeBfKey = key
+	bfx.curRangeBloomfilter = br
 	return nil
 }
 
@@ -313,9 +331,28 @@ func (bfx *bloomfilterIndexer) commit(blockNumber uint64, blkBloomfilter bloom.B
 	b.Put(RangeBloomFilterNamespace, bfx.currRangeBfKey, bfBytes, "failed to put range bloom filter")
 	b.Put(BlockBloomFilterNamespace, byteutil.Uint64ToBytesBigEndian(blockNumber), blkBloomfilter.Bytes(), "failed to put block bloom filter")
 	b.Put(RangeBloomFilterNamespace, []byte(CurrentHeightKey), byteutil.Uint64ToBytesBigEndian(blockNumber), "failed to put current height")
+	var nextRange *bloomRange
+	var nextKey []byte
+	if bfx.curRangeBloomfilter.NumElements() >= bfx.rangeSize {
+		nextKey = byteutil.Uint64ToBytesBigEndian(byteutil.BytesToUint64BigEndian(bfx.currRangeBfKey) + 1)
+		if nextRange, err = newBloomRange(bfx.bfSize, bfx.bfNumHash); err != nil {
+			return err
+		}
+		nextRange.SetStart(blockNumber + 1)
+		// RangeIndex stores the preceding value at the inclusive end boundary.
+		b.Put(string(TotalBloomFilterNamespace), byteutil.Uint64ToBytesBigEndian(blockNumber), bfx.currRangeBfKey, "failed to put bloom range boundary")
+		b.Put(string(TotalBloomFilterNamespace), db.MaxKey, nextKey, "failed to put next bloom range")
+	}
 	b.AddFillPercent(RangeBloomFilterNamespace, 1.0)
 	b.AddFillPercent(BlockBloomFilterNamespace, 1.0)
-	return bfx.kvStore.WriteBatch(b)
+	if err := bfx.kvStore.WriteBatch(b); err != nil {
+		return err
+	}
+	if nextRange != nil {
+		bfx.currRangeBfKey = nextKey
+		bfx.curRangeBloomfilter = nextRange
+	}
+	return nil
 }
 
 // TODO: improve performance
