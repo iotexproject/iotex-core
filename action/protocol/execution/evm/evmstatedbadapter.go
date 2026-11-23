@@ -63,6 +63,9 @@ type (
 		lastAddBalanceAmount       *big.Int
 		refund                     uint64
 		refundSnapshot             map[int]uint64
+		snapshotJournal            mutationJournal
+		contractChanges            map[common.Address]struct{}
+		lastContractSnapshot       contractMap
 		cachedContract             contractMap
 		contractSnapshot           map[int]contractMap   // snapshots of contracts
 		selfDestructed             deleteAccount         // account/contract calling SelfDestruct
@@ -70,9 +73,9 @@ type (
 		preimages                  preimageMap
 		preimageSnapshot           map[int]preimageMap
 		accessList                 *accessList // per-transaction access list
-		accessListSnapshot         map[int]*accessList
+		accessListSnapshot         map[int]*journalRevision
 		transientStorage           transientStorage // Transient storage
-		transientStorageSnapshot   map[int]transientStorage
+		transientStorageSnapshot   map[int]*journalRevision
 		createdAccount             createdAccount
 		createdAccountSnapshot     map[int]createdAccount
 		logsSnapshot               map[int]int // logs is an array, save len(logs) at time of snapshot suffices
@@ -277,13 +280,14 @@ func NewStateDBAdapter(
 		lastAddBalanceAmount:   new(big.Int),
 		refundSnapshot:         make(map[int]uint64),
 		cachedContract:         make(contractMap),
+		contractChanges:        make(map[common.Address]struct{}),
 		contractSnapshot:       make(map[int]contractMap),
 		selfDestructed:         make(deleteAccount),
 		selfDestructedSnapshot: make(map[int]deleteAccount),
 		preimages:              make(preimageMap),
 		preimageSnapshot:       make(map[int]preimageMap),
 		accessList:             newAccessList(),
-		accessListSnapshot:     make(map[int]*accessList),
+		accessListSnapshot:     make(map[int]*journalRevision),
 		logsSnapshot:           make(map[int]int),
 		txLogsSnapshot:         make(map[int]int),
 		ctx:                    context.Background(),
@@ -299,7 +303,7 @@ func NewStateDBAdapter(
 	}
 	if s.enableCancun {
 		s.transientStorage = newTransientStorage()
-		s.transientStorageSnapshot = make(map[int]transientStorage)
+		s.transientStorageSnapshot = make(map[int]*journalRevision)
 		s.createdAccount = make(createdAccount)
 		s.createdAccountSnapshot = make(map[int]createdAccount)
 	}
@@ -394,6 +398,7 @@ func (stateDB *StateDBAdapter) SubBalance(evmAddr common.Address, a256 *uint256.
 	if stateDB.assertError(err, "Failed to get account.", zap.Error(err), zap.String("address", evmAddr.Hex())) {
 		return *common.U2560
 	}
+	stateDB.markContractChanged(evmAddr)
 	err = state.SubBalance(amount)
 	if stateDB.assertError(err, "Failed to sub balance.", zap.Error(err), zap.String("amount", amount.String())) {
 		return *uint256.MustFromBig(state.Balance)
@@ -446,6 +451,7 @@ func (stateDB *StateDBAdapter) AddBalance(evmAddr common.Address, a256 *uint256.
 			return *common.U2560
 		}
 	}
+	stateDB.markContractChanged(evmAddr)
 	err = state.AddBalance(amount)
 	if stateDB.assertError(err, "Failed to add balance.", zap.Error(err), zap.String("amount", amount.String())) {
 		return *uint256.MustFromBig(state.Balance)
@@ -520,6 +526,7 @@ func (stateDB *StateDBAdapter) GetNonce(evmAddr common.Address) uint64 {
 
 // SetNonce sets the nonce of account
 func (stateDB *StateDBAdapter) SetNonce(evmAddr common.Address, nonce uint64, _ tracing.NonceChangeReason) {
+	stateDB.markContractChanged(evmAddr)
 	addr, err := address.FromBytes(evmAddr.Bytes())
 	if stateDB.assertError(err, "Failed to convert evm address.", zap.Error(err)) {
 		return
@@ -572,6 +579,7 @@ func (stateDB *StateDBAdapter) GetRefund() uint64 {
 
 // SelfDestruct kills the contract
 func (stateDB *StateDBAdapter) SelfDestruct(evmAddr common.Address) uint256.Int {
+	stateDB.markContractChanged(evmAddr)
 	var prevBalance uint256.Int
 	if !stateDB.Exist(evmAddr) {
 		log.T(stateDB.ctx).Debug("Account does not exist.", zap.String("address", evmAddr.Hex()))
@@ -640,6 +648,7 @@ func (stateDB *StateDBAdapter) SetTransientState(addr common.Address, key, value
 	if prev == value {
 		return
 	}
+	stateDB.snapshotJournal.append(stateDB, storageChange(addr, key, prev, value))
 	stateDB.transientStorage.Set(addr, key, value)
 }
 
@@ -718,13 +727,18 @@ func (stateDB *StateDBAdapter) SlotInAccessList(addr common.Address, slot common
 // AddAddressToAccessList adds the given address to the access list. This operation is safe to perform
 // even if the feature/fork is not active yet
 func (stateDB *StateDBAdapter) AddAddressToAccessList(addr common.Address) {
-	stateDB.accessList.AddAddress(addr)
+	if stateDB.accessList.AddAddress(addr) {
+		stateDB.snapshotJournal.append(stateDB, accessChange(addr, common.Hash{}, true, false))
+	}
 }
 
 // AddSlotToAccessList adds the given (address,slot) to the access list. This operation is safe to perform
 // even if the feature/fork is not active yet
 func (stateDB *StateDBAdapter) AddSlotToAccessList(addr common.Address, slot common.Hash) {
-	stateDB.accessList.AddSlot(addr, slot)
+	a, s := stateDB.accessList.AddSlot(addr, slot)
+	if a || s {
+		stateDB.snapshotJournal.append(stateDB, accessChange(addr, slot, a, s))
+	}
 }
 
 // Empty returns true if the contract is empty
@@ -771,7 +785,7 @@ func (stateDB *StateDBAdapter) RevertToSnapshot(snapshot int) {
 		}
 	}
 	// restore access list
-	stateDB.accessList = stateDB.accessListSnapshot[snapshot]
+	stateDB.snapshotJournal.revert(stateDB, stateDB.accessListSnapshot[snapshot])
 	{
 		for i := deleteSnapshot; ; i++ {
 			if _, ok := stateDB.accessListSnapshot[i]; ok {
@@ -782,8 +796,7 @@ func (stateDB *StateDBAdapter) RevertToSnapshot(snapshot int) {
 		}
 	}
 	if stateDB.enableCancun {
-		//restore transientStorage
-		stateDB.transientStorage = stateDB.transientStorageSnapshot[snapshot]
+		// Transient storage is restored by the shared mutation journal above.
 		{
 			for i := deleteSnapshot; ; i++ {
 				if _, ok := stateDB.transientStorageSnapshot[i]; ok {
@@ -836,7 +849,15 @@ func (stateDB *StateDBAdapter) RevertToSnapshot(snapshot int) {
 		}
 	}
 	// restore modified contracts
-	stateDB.cachedContract = stateDB.contractSnapshot[snapshot]
+	// Give the retained snapshot its own live objects before loading roots.
+	// Unchanged snapshots may share immutable contract copies.
+	stateDB.lastContractSnapshot = stateDB.contractSnapshot[snapshot]
+	stateDB.cachedContract = cloneContractMap(stateDB.lastContractSnapshot)
+	stateDB.contractSnapshot[snapshot] = stateDB.cachedContract
+	clear(stateDB.contractChanges)
+	for addr := range stateDB.cachedContract {
+		stateDB.trackContract(addr, stateDB.cachedContract[addr])
+	}
 	for _, addr := range stateDB.cachedContractAddrs() {
 		c := stateDB.cachedContract[addr]
 		if err := c.LoadRoot(); err != nil {
@@ -880,11 +901,9 @@ func (stateDB *StateDBAdapter) cachedContractAddrs() []common.Address {
 // Snapshot returns the snapshot id
 func (stateDB *StateDBAdapter) Snapshot() int {
 	// save a copy of modified contracts
-	c := make(contractMap)
+	var c contractMap
 	if stateDB.fixSnapshotOrder {
-		for _, addr := range stateDB.cachedContractAddrs() {
-			c[addr] = stateDB.cachedContract[addr].Snapshot()
-		}
+		c = stateDB.snapshotContracts()
 	}
 	sn := stateDB.sm.Snapshot()
 	if _, ok := stateDB.selfDestructedSnapshot[sn]; ok {
@@ -909,20 +928,18 @@ func (stateDB *StateDBAdapter) Snapshot() int {
 	maps.Copy(sa, stateDB.selfDestructed)
 	stateDB.selfDestructedSnapshot[sn] = sa
 	if !stateDB.fixSnapshotOrder {
-		for _, addr := range stateDB.cachedContractAddrs() {
-			c[addr] = stateDB.cachedContract[addr].Snapshot()
-		}
+		c = stateDB.snapshotContracts()
 	}
 	stateDB.contractSnapshot[sn] = c
 	// save a copy of preimages
 	p := make(preimageMap)
 	maps.Copy(p, stateDB.preimages)
 	stateDB.preimageSnapshot[sn] = p
-	// save a copy of access list
-	stateDB.accessListSnapshot[sn] = stateDB.accessList.Copy()
+	// Record an O(1) revision for access-list and transient-storage mutations.
+	stateDB.accessListSnapshot[sn] = stateDB.snapshotJournal.snapshot()
 	if stateDB.enableCancun {
-		// save a copy of transient storage
-		stateDB.transientStorageSnapshot[sn] = stateDB.transientStorage.Copy()
+		// Both maps use the same revision so retained snapshots stay live together.
+		stateDB.transientStorageSnapshot[sn] = stateDB.accessListSnapshot[sn]
 		// save a copy of created account map
 		ca := make(createdAccount)
 		maps.Copy(ca, stateDB.createdAccount)
@@ -1326,12 +1343,17 @@ func (stateDB *StateDBAdapter) getNewContract(evmAddr common.Address) (Contract,
 	}
 	// add to contract cache
 	stateDB.cachedContract[evmAddr] = contract
+	stateDB.contractChanges[evmAddr] = struct{}{}
+	stateDB.trackContract(evmAddr, contract)
 	return contract, nil
 }
 
 // clear clears local changes
 func (stateDB *StateDBAdapter) clear() {
 	stateDB.refundSnapshot = make(map[int]uint64)
+	stateDB.snapshotJournal = mutationJournal{}
+	stateDB.contractChanges = make(map[common.Address]struct{})
+	stateDB.lastContractSnapshot = nil
 	stateDB.cachedContract = make(contractMap)
 	stateDB.contractSnapshot = make(map[int]contractMap)
 	stateDB.selfDestructed = make(deleteAccount)
@@ -1339,14 +1361,14 @@ func (stateDB *StateDBAdapter) clear() {
 	stateDB.preimages = make(preimageMap)
 	stateDB.preimageSnapshot = make(map[int]preimageMap)
 	stateDB.accessList = newAccessList()
-	stateDB.accessListSnapshot = make(map[int]*accessList)
+	stateDB.accessListSnapshot = make(map[int]*journalRevision)
 	stateDB.logsSnapshot = make(map[int]int)
 	stateDB.txLogsSnapshot = make(map[int]int)
 	stateDB.logs = []*action.Log{}
 	stateDB.transactionLogs = []*action.TransactionLog{}
 	if stateDB.enableCancun {
 		stateDB.transientStorage = newTransientStorage()
-		stateDB.transientStorageSnapshot = make(map[int]transientStorage)
+		stateDB.transientStorageSnapshot = make(map[int]*journalRevision)
 		stateDB.createdAccount = make(createdAccount)
 		stateDB.createdAccountSnapshot = make(map[int]createdAccount)
 	}

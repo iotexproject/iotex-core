@@ -303,6 +303,7 @@ func (store *ErigonWorkingSetStore) closed() bool {
 
 // Snapshot creates a snapshot of the ErigonWorkingSetStore
 func (store *ErigonWorkingSetStore) Snapshot() int {
+	// Erigon appends only a revision ID and journal offset; state is not copied.
 	return store.backend.intraBlockState.Snapshot()
 }
 
