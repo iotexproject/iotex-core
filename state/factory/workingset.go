@@ -1349,6 +1349,14 @@ func (ws *workingSet) validateAndRun(
 		// without a sender there is nobody to evict
 		return true, nextAction.SenderAddress() != nil, nil, nil
 	}
+	// a blob tx whose fee cap does not cover the parent block's blob price,
+	// and the rest of its sender's actions, wait for a later block
+	if len(nextAction.BlobHashes()) > 0 {
+		if price := protocol.CalcBlobFee(protocol.MustGetBlockchainCtx(ctx).Tip.ExcessBlobGas); nextAction.BlobGasFeeCap().Cmp(price) < 0 {
+			countMintSkip("blob_fee_cap", nextAction)
+			return true, false, nil, nil
+		}
+	}
 	// after a candidate's owner or operator changed in this block, later
 	// candidate actions, and the rest of their senders' actions, wait
 	if ws.mintOwnerOrOpChanged && isCandidateAction(nextAction.Action()) {
