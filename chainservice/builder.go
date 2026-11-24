@@ -307,6 +307,15 @@ func (builder *Builder) buildActionPool() error {
 		options = append(options, actpool.WithPrivateValidator(
 			actpool.NewProtocolValidator(builder.cs.registry, builder.cs.factory),
 		))
+		if builder.cfg.Chain.RejectSetCodeTx {
+			// Admission-only EIP-7702 filter: refuse type-4 SetCode txs as they
+			// enter the mempool. Private (Add-only) on purpose -- block validation
+			// must keep accepting committed type-4 blocks. See
+			// actpool.NewSetCodeRejectValidator.
+			options = append(options, actpool.WithPrivateValidator(
+				actpool.NewSetCodeRejectValidator(),
+			))
+		}
 		ac, err := actpool.NewActPool(builder.cfg.Genesis, builder.cs.factory, builder.cfg.ActPool, options...)
 		if err != nil {
 			return errors.Wrap(err, "failed to create actpool")

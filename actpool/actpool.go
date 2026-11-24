@@ -376,8 +376,17 @@ func (ap *actPool) checkSelpWithoutState(ctx context.Context, selp *action.Seale
 		_actpoolMtc.WithLabelValues("blacklisted").Inc()
 		return errors.Wrap(action.ErrAddress, "action source address is blacklisted")
 	}
-	validators := append(ap.privateValidators, ap.actionEnvelopeValidators...)
-	for _, ev := range validators {
+	// Iterate the two validator slices in place. Do NOT append them into one
+	// slice: privateValidators can have spare capacity, so append() would write
+	// the envelope validators into its shared backing array and data-race across
+	// concurrent admissions.
+	for _, ev := range ap.privateValidators {
+		span.AddEvent("ev.Validate")
+		if err := ev.Validate(ctx, selp); err != nil {
+			return err
+		}
+	}
+	for _, ev := range ap.actionEnvelopeValidators {
 		span.AddEvent("ev.Validate")
 		if err := ev.Validate(ctx, selp); err != nil {
 			return err

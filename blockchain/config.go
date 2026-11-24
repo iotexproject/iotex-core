@@ -103,6 +103,13 @@ type (
 		FactoryDBType string `yaml:"factoryDBType"`
 		// MintTimeout is the timeout for minting
 		MintTimeout time.Duration `yaml:"-"`
+		// RejectSetCodeTx, when true, registers an admission-only validator that
+		// rejects EIP-7702 SetCode (type-4) transactions as they enter the
+		// mempool (actpool.Add / eth_sendRawTransaction / p2p gossip). It never
+		// runs during actPool.Validate / block validation, so committed blocks
+		// are unaffected: resync-safe and consensus-neutral (no coordination, no
+		// activation height). Default true.
+		RejectSetCodeTx bool `yaml:"rejectSetCodeTx"`
 	}
 )
 
@@ -147,6 +154,7 @@ var (
 		StreamingBlockBufferSize:      200,
 		FactoryDBType:                 db.DBAuto,
 		MintTimeout:                   700 * time.Millisecond,
+		RejectSetCodeTx:               true,
 	}
 
 	// ErrConfig config error
