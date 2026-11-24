@@ -801,9 +801,11 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 		// process contract
 		ret, remainingGas, evmErr = evm.Call(executor, *evmParams.contract, evmParams.data, remainingGas, amount)
 	}
-	if scrypt != nil && scrypt.tripped && scrypt.phase == "mint" {
-		// this producer leaves the action out of its block; other nodes still
-		// run it with the stock precompile when it comes in someone else's
+	if scrypt.failsExecution() {
+		// in mint this producer leaves the action out of its block (other
+		// nodes still run it with the stock precompile when it comes in
+		// someone else's); a trace replay stops rather than go on from a
+		// state the chain never had
 		return nil, evmParams.gas, remainingGas, action.EmptyAddress, iotextypes.ReceiptStatus_Failure, errScryptOverBudget
 	}
 	if evmErr != nil {

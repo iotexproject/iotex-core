@@ -38,7 +38,7 @@ func TestScryptCost(t *testing.T) {
 		ok                        bool
 	}{
 		{"small", 8, 4, 1 << 10, 1, 1, 32, true},
-		{"64 MiB with xy, b and output", 8, 4, 1<<16 - 4, 8, 1, 32, true},
+		{"under 64 MiB with every buffer", 8, 4, 1<<16 - 1024, 8, 1, 32, true},
 		{"over 64 MiB", 8, 4, 1 << 16, 8, 1, 32, false},
 		{"keyLen over the memory bound", 8, 4, 1 << 10, 1, 1, 64 << 20, false},
 		{"N·r overflow", 8, 4, 1 << 63, 4, 1, 32, false},
@@ -84,6 +84,22 @@ func TestScryptGuardRun(t *testing.T) {
 	r.Equal(stock.RequiredGas(in), g.RequiredGas(in))
 	r.False(g.tripped)
 
+	// parameters the stock precompile refuses before allocating are passed
+	// through unchanged and cost nothing
+	for _, bad := range [][]byte{
+		scryptInput(t, 1, 1, 1, 64<<20),         // N must be > 1
+		scryptInput(t, 3, 1, 1, 32),             // N must be a power of 2
+		scryptInput(t, 1<<10, 0, 1, 32),         // r must be non-zero
+		scryptInput(t, 1<<10, 1<<16, 1<<16, 32), // r·p too large
+	} {
+		_, wantErr := stock.Run(bad)
+		r.Error(wantErr)
+		_, err = g.Run(bad)
+		r.EqualError(err, wantErr.Error())
+		r.False(g.tripped)
+	}
+	r.Equal(uint64(1<<10+(2+4*4)+(2+1*6)), g.work)
+
 	// malformed input fails as the stock precompile does
 	_, wantErr := stock.Run([]byte{1, 2, 3})
 	_, err = g.Run([]byte{1, 2, 3})
@@ -120,15 +136,17 @@ func TestExecuteContractScryptGuard(t *testing.T) {
 		name    string
 		mint    bool
 		sim     bool
+		trace   bool
 		input   func(*testing.T) []byte
 		wantErr bool
 		status  iotextypes.ReceiptStatus
 	}{
-		{"mint drops an over-budget call", true, false, heavy, true, 0},
-		{"mint runs a call within the budget", true, false, light, false, iotextypes.ReceiptStatus_Success},
-		{"API simulation fails an over-budget call", false, true, heavy, false, iotextypes.ReceiptStatus_ErrUnknown},
-		{"API simulation counts the output pass", false, true, longKey, false, iotextypes.ReceiptStatus_ErrUnknown},
-		{"validation keeps the stock precompile", false, false, longKey, false, iotextypes.ReceiptStatus_Success},
+		{"mint drops an over-budget call", true, false, false, heavy, true, 0},
+		{"mint runs a call within the budget", true, false, false, light, false, iotextypes.ReceiptStatus_Success},
+		{"API simulation fails an over-budget call", false, true, false, heavy, false, iotextypes.ReceiptStatus_ErrUnknown},
+		{"API simulation counts the output pass", false, true, false, longKey, false, iotextypes.ReceiptStatus_ErrUnknown},
+		{"trace replay stops on an over-budget call", false, false, true, longKey, true, 0},
+		{"validation keeps the stock precompile", false, false, false, longKey, false, iotextypes.ReceiptStatus_Success},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := require.New(t)
@@ -159,6 +177,9 @@ func TestExecuteContractScryptGuard(t *testing.T) {
 			}
 			if tc.sim {
 				ctx = WithAPISimulationCtx(ctx)
+			}
+			if tc.trace {
+				ctx = WithTraceReplayCtx(ctx)
 			}
 			to, err := address.FromBytes(_scryptAddress.Bytes())
 			r.NoError(err)

@@ -7,6 +7,7 @@ package evm
 
 import (
 	"context"
+	"math"
 	"math/bits"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -52,7 +53,7 @@ var (
 	_scryptGuardMtc = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "iotex_evm_scrypt_guard_refusals",
-			Help: "Number of scrypt precompile calls refused over the node's execution budget, by phase: mint (block production), simulate (API calls)",
+			Help: "Number of scrypt precompile calls refused over the node's execution budget, by phase: mint (block production), simulate (API calls), trace (API replays)",
 		},
 		[]string{"phase"},
 	)
@@ -88,6 +89,10 @@ func (g *scryptGuard) Run(input []byte) ([]byte, error) {
 	r, _ := values[3].(uint32)
 	p, _ := values[4].(uint32)
 	keyLen, _ := values[5].(uint32)
+	if !scryptParamsAccepted(n, uint64(r), uint64(p), uint64(keyLen)) {
+		// the stock precompile refuses these before it allocates or hashes
+		return g.inner.Run(input)
+	}
 	work, ok := scryptCost(uint64(len(password)), uint64(len(salt)), n, uint64(r), uint64(p), uint64(keyLen))
 	if !ok || work > _scryptMaxWork-g.work {
 		g.tripped = true
@@ -98,12 +103,30 @@ func (g *scryptGuard) Run(input []byte) ([]byte, error) {
 	return g.inner.Run(input)
 }
 
+// scryptParamsAccepted mirrors the parameter checks the stock scrypt Key runs
+// before it allocates or hashes anything.
+func scryptParamsAccepted(n, r, p, keyLen uint64) bool {
+	const maxInt = uint64(math.MaxInt)
+	if r == 0 || p == 0 || keyLen == 0 || n > maxInt || r > maxInt || p > maxInt || keyLen > maxInt {
+		return false
+	}
+	if n <= 1 || n&(n-1) != 0 {
+		return false
+	}
+	return r*p < 1<<30 && r <= maxInt/128/p && r <= maxInt/256 && n <= maxInt/128/r
+}
+
+// _scryptFixedMemory covers the PBKDF2 and HMAC state besides the buffers
+// scryptCost counts.
+const _scryptFixedMemory = 64 << 10
+
 // scryptCost returns the work of one call, in units of one N·r·p step of the
 // mix (about one SHA-256 block): N·r·p plus the two single-iteration PBKDF2
 // passes Key runs, the first over salt into 128·r·p bytes, the second over
 // those bytes into keyLen bytes. It returns false when the call would
-// allocate more than _scryptMaxMemory (v, b, xy and the rounded output), or
-// on overflow.
+// allocate more than _scryptMaxMemory (v, b, xy, the rounded output, two
+// copies of the password per PBKDF2 pass and fixed PBKDF2 state), or on
+// overflow.
 func scryptCost(passwordLen, saltLen, n, r, p, keyLen uint64) (uint64, bool) {
 	var c checked
 	nr := c.mul(n, r)
@@ -111,6 +134,7 @@ func scryptCost(passwordLen, saltLen, n, r, p, keyLen uint64) (uint64, bool) {
 	blen := c.mul(rp, 128)
 	outLen := c.mul(c.add(keyLen, 31)/32, 32)
 	mem := c.add(c.add(c.mul(nr, 128), blen), c.add(c.mul(r, 256), outLen))
+	mem = c.add(mem, c.add(c.mul(passwordLen, 4), _scryptFixedMemory))
 	work := c.add(c.mul(nr, p), c.add(pbkdf2Cost(&c, passwordLen, saltLen, blen), pbkdf2Cost(&c, passwordLen, blen, keyLen)))
 	if c.overflow || mem > _scryptMaxMemory {
 		return 0, false
@@ -142,36 +166,58 @@ func (c *checked) add(a, b uint64) uint64 {
 	return sum
 }
 
-type apiSimulationCtxKey struct{}
+type (
+	apiSimulationCtxKey struct{}
+	traceReplayCtxKey   struct{}
+)
 
 // WithAPISimulationCtx marks ctx as an API simulation (eth_call, gas
-// estimation, trace replay): its result is not consensus, so the scrypt
-// precompile is bounded. Protocol code that reads contracts while validating
-// a block must not carry this mark.
+// estimation): its result is not consensus, so the scrypt precompile is
+// bounded, and a call over the bound fails like any precompile error.
+// Protocol code that reads contracts while validating a block must not carry
+// this mark.
 func WithAPISimulationCtx(ctx context.Context) context.Context {
 	return context.WithValue(ctx, apiSimulationCtxKey{}, struct{}{})
 }
 
-func isAPISimulation(ctx context.Context) bool {
-	_, ok := ctx.Value(apiSimulationCtxKey{}).(struct{})
+// WithTraceReplayCtx marks ctx as an API replay of confirmed actions (debug
+// traces): the scrypt precompile is bounded, and a call over the bound fails
+// the replay with an error, since going on would report a state the chain
+// never had.
+func WithTraceReplayCtx(ctx context.Context) context.Context {
+	return context.WithValue(ctx, traceReplayCtxKey{}, struct{}{})
+}
+
+func hasCtxMark(ctx context.Context, key any) bool {
+	_, ok := ctx.Value(key).(struct{})
 	return ok
 }
 
 // guardScrypt installs a bounded scrypt precompile on evm when this execution
-// is an API simulation or part of a block this node produces, and returns the
-// guard, or nil when the stock precompile stays (block validation, sync, and
-// protocol contract reads, which also run as read-only simulations).
+// is part of a block this node produces, an API simulation or a trace replay,
+// and returns the guard, or nil when the stock precompile stays (block
+// validation, sync, and protocol contract reads, which also run as read-only
+// simulations).
 func guardScrypt(ctx context.Context, evm *vm.EVM) *scryptGuard {
 	var phase string
 	switch {
 	case isBlockProduction(ctx):
 		phase = "mint"
-	case isAPISimulation(ctx):
+	case hasCtxMark(ctx, traceReplayCtxKey{}):
+		phase = "trace"
+	case hasCtxMark(ctx, apiSimulationCtxKey{}):
 		phase = "simulate"
 	default:
 		return nil
 	}
 	return installScryptGuard(evm, phase)
+}
+
+// failsExecution reports whether a tripped guard fails the whole execution
+// rather than only the precompile call: in mint the action is left out of the
+// block, and a trace replay stops.
+func (g *scryptGuard) failsExecution() bool {
+	return g != nil && g.tripped && g.phase != "simulate"
 }
 
 func installScryptGuard(evm *vm.EVM, phase string) *scryptGuard {
