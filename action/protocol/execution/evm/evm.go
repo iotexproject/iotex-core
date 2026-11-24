@@ -709,6 +709,9 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 	)
 	evm := vm.NewEVM(evmParams.context, stateDB, chainConfig, evmParams.evmConfig)
 	evm.SetTxContext(evmParams.txCtx)
+	// bound the scrypt precompile on API simulations and on blocks this node
+	// produces; block validation and sync keep the stock precompile
+	scrypt := guardScrypt(ctx, evm, evmParams)
 	// during a traced simulation, register this EVM so the trace-timeout
 	// watchdog can abort opcode execution (see TraceCanceller); never set on
 	// the consensus path
@@ -797,6 +800,11 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 
 		// process contract
 		ret, remainingGas, evmErr = evm.Call(executor, *evmParams.contract, evmParams.data, remainingGas, amount)
+	}
+	if scrypt != nil && scrypt.tripped && scrypt.phase == "mint" {
+		// this producer leaves the action out of its block; other nodes still
+		// run it with the stock precompile when it comes in someone else's
+		return nil, evmParams.gas, remainingGas, action.EmptyAddress, iotextypes.ReceiptStatus_Failure, errScryptOverBudget
 	}
 	if evmErr != nil {
 		log.T(ctx).Debug("evm error", zap.Error(evmErr), log.Hex("actionHash", evmParams.actionCtx.ActionHash[:]))
