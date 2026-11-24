@@ -248,19 +248,21 @@ func (cu *CandidateUpdate) SanityCheck() error {
 
 // EthData returns the ABI-encoded data for converting to eth tx
 func (cu *CandidateUpdate) EthData() ([]byte, error) {
-	if cu.operatorAddress == nil {
-		return nil, ErrAddress
+	operatorAddressEth, err := ethAddress(cu.operatorAddress)
+	if err != nil {
+		return nil, err
 	}
-	if cu.rewardAddress == nil {
-		return nil, ErrAddress
+	rewardAddressEth, err := ethAddress(cu.rewardAddress)
+	if err != nil {
+		return nil, err
 	}
 	switch {
 	case cu.WithBLS() && len(cu.blsPop) > 0:
 		// Post-fork path: rotate the BLS pubkey with a fresh PoP. V2
 		// selector signals the calldata carries proof-of-possession.
 		data, err := _candidateUpdateWithBLSAndPoPMethod.Inputs.Pack(cu.name,
-			common.BytesToAddress(cu.operatorAddress.Bytes()),
-			common.BytesToAddress(cu.rewardAddress.Bytes()), cu.blsPubKey, cu.blsPop)
+			operatorAddressEth,
+			rewardAddressEth, cu.blsPubKey, cu.blsPop)
 		if err != nil {
 			return nil, err
 		}
@@ -269,16 +271,16 @@ func (cu *CandidateUpdate) EthData() ([]byte, error) {
 		// Legacy WithBLS without PoP — works pre-fork; post-fork the
 		// handler rejects this for lacking proof-of-possession.
 		data, err := _candidateUpdateWithBLSMethod.Inputs.Pack(cu.name,
-			common.BytesToAddress(cu.operatorAddress.Bytes()),
-			common.BytesToAddress(cu.rewardAddress.Bytes()), cu.blsPubKey)
+			operatorAddressEth,
+			rewardAddressEth, cu.blsPubKey)
 		if err != nil {
 			return nil, err
 		}
 		return append(_candidateUpdateWithBLSMethod.ID, data...), nil
 	default:
 		data, err := _candidateUpdateMethod.Inputs.Pack(cu.name,
-			common.BytesToAddress(cu.operatorAddress.Bytes()),
-			common.BytesToAddress(cu.rewardAddress.Bytes()))
+			operatorAddressEth,
+			rewardAddressEth)
 		if err != nil {
 			return nil, err
 		}

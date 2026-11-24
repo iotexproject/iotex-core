@@ -384,14 +384,17 @@ func (cr *CandidateRegister) SanityCheck() error {
 
 // EthData returns the ABI-encoded data for converting to eth tx
 func (cr *CandidateRegister) EthData() ([]byte, error) {
-	if cr.operatorAddress == nil {
-		return nil, ErrAddress
+	operatorAddressEth, err := ethAddress(cr.operatorAddress)
+	if err != nil {
+		return nil, err
 	}
-	if cr.rewardAddress == nil {
-		return nil, ErrAddress
+	rewardAddressEth, err := ethAddress(cr.rewardAddress)
+	if err != nil {
+		return nil, err
 	}
-	if cr.ownerAddress == nil {
-		return nil, ErrAddress
+	ownerAddressEth, err := ethAddress(cr.ownerAddress)
+	if err != nil {
+		return nil, err
 	}
 	switch {
 	case cr.WithBLS() && len(cr.blsPop) > 0:
@@ -400,9 +403,9 @@ func (cr *CandidateRegister) EthData() ([]byte, error) {
 		// "PoP-carrying registration" to all decoders.
 		data, err := _candidateRegisterWithBLSAndPoPMethod.Inputs.Pack(
 			cr.name,
-			common.BytesToAddress(cr.operatorAddress.Bytes()),
-			common.BytesToAddress(cr.rewardAddress.Bytes()),
-			common.BytesToAddress(cr.ownerAddress.Bytes()),
+			operatorAddressEth,
+			rewardAddressEth,
+			ownerAddressEth,
 			cr.duration,
 			cr.autoStake,
 			cr.blsPubKey,
@@ -417,9 +420,9 @@ func (cr *CandidateRegister) EthData() ([]byte, error) {
 		// handler rejects this for lacking proof-of-possession.
 		data, err := _candidateRegisterWithBLSMethod.Inputs.Pack(
 			cr.name,
-			common.BytesToAddress(cr.operatorAddress.Bytes()),
-			common.BytesToAddress(cr.rewardAddress.Bytes()),
-			common.BytesToAddress(cr.ownerAddress.Bytes()),
+			operatorAddressEth,
+			rewardAddressEth,
+			ownerAddressEth,
 			cr.duration,
 			cr.autoStake,
 			cr.blsPubKey,
@@ -431,9 +434,9 @@ func (cr *CandidateRegister) EthData() ([]byte, error) {
 	default:
 		data, err := _candidateRegisterMethod.Inputs.Pack(
 			cr.name,
-			common.BytesToAddress(cr.operatorAddress.Bytes()),
-			common.BytesToAddress(cr.rewardAddress.Bytes()),
-			common.BytesToAddress(cr.ownerAddress.Bytes()),
+			operatorAddressEth,
+			rewardAddressEth,
+			ownerAddressEth,
 			cr.amount,
 			cr.duration,
 			cr.autoStake,

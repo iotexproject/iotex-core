@@ -142,7 +142,10 @@ func (tsf *Transfer) EthTo() (*common.Address, error) {
 	if err != nil {
 		return nil, err
 	}
-	ethAddr := common.BytesToAddress(addr.Bytes())
+	ethAddr, err := ethAddress(addr)
+	if err != nil {
+		return nil, err
+	}
 	return &ethAddr, nil
 }
 
