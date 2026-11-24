@@ -483,13 +483,16 @@ func NewSlotReader(ctx context.Context, sm protocol.StateManager) (*SlotReader, 
 	return &SlotReader{db: db}, nil
 }
 
-// GetSlot returns the 32-byte value stored at (contract, key). Never
-// panics: unset slots return a zero-filled slice. key must be 32 bytes;
+// GetSlot returns the 32-byte value stored at (contract, key). Unset
+// slots return a zero-filled slice with no error. key must be 32 bytes;
 // shorter keys are left-padded, longer keys are truncated to the last 32
 // bytes (matching common.BytesToHash).
-func (r *SlotReader) GetSlot(contract address.Address, key []byte) []byte {
+func (r *SlotReader) GetSlot(contract address.Address, key []byte) ([]byte, error) {
 	res := r.db.GetState(common.BytesToAddress(contract.Bytes()), common.BytesToHash(key))
-	return res[:]
+	if err := r.db.Error(); err != nil {
+		return nil, err
+	}
+	return res[:], nil
 }
 
 // ReadContractCode reads contract's code

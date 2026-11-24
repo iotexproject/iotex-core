@@ -736,3 +736,51 @@ func TestNewParamsMalformedContract(t *testing.T) {
 	require.Nil(ps)
 	require.ErrorContains(err, "invalid contract address")
 }
+
+type slotReaderStateDB struct {
+	stateDB
+	value   common.Hash
+	readErr error
+}
+
+func (db slotReaderStateDB) GetState(common.Address, common.Hash) common.Hash { return db.value }
+func (db slotReaderStateDB) Error() error                                     { return db.readErr }
+
+func TestSlotReaderGetSlot(t *testing.T) {
+	readErr := errors.New("storage read failed")
+	for _, value := range []common.Hash{{}, common.HexToHash("0x2a")} {
+		reader := &SlotReader{db: slotReaderStateDB{value: value}}
+		got, err := reader.GetSlot(identityset.Address(1), nil)
+		require.NoError(t, err)
+		require.Equal(t, value[:], got)
+
+		reader.db = slotReaderStateDB{value: value, readErr: readErr}
+		got, err = reader.GetSlot(identityset.Address(1), nil)
+		require.ErrorIs(t, err, readErr)
+		require.Nil(t, got)
+	}
+}
+
+func TestSlotReaderStorageErrorPropagates(t *testing.T) {
+	sm := mock_chainmanager.NewMockStateManager(gomock.NewController(t))
+	readErr := errors.New("storage read failed")
+	sm.EXPECT().State(gomock.Any(), gomock.Any()).Return(uint64(0), readErr)
+	db, err := NewStateDBAdapter(sm, 1, hash.ZeroHash256)
+	require.NoError(t, err)
+	reader := &SlotReader{db: db}
+	got, err := reader.GetSlot(identityset.Address(1), nil)
+	require.ErrorIs(t, err, readErr)
+	require.Nil(t, got)
+	require.ErrorIs(t, db.Error(), readErr)
+}
+
+func TestSlotReaderUnsetSlot(t *testing.T) {
+	sm := mock_chainmanager.NewMockStateManager(gomock.NewController(t))
+	sm.EXPECT().State(gomock.Any(), gomock.Any()).Return(uint64(0), state.ErrStateNotExist).AnyTimes()
+	db, err := NewStateDBAdapter(sm, 1, hash.ZeroHash256)
+	require.NoError(t, err)
+	got, err := (&SlotReader{db: db}).GetSlot(identityset.Address(1), nil)
+	require.NoError(t, err)
+	require.Equal(t, make([]byte, 32), got)
+	require.NoError(t, db.Error())
+}
