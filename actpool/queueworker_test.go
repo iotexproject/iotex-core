@@ -67,7 +67,7 @@ func TestQueueWorker_Lifecycle(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // Handle must return ctx.Err() before touching any state
 	errCh := make(chan error, 1)
-	ch <- workerJob{ctx: ctx, act: tsf, rep: false, err: errCh}
+	ch <- workerJob{ctx: ctx, act: tsf, err: errCh}
 	r.ErrorIs(<-errCh, context.Canceled)
 
 	r.NoError(w.Stop())

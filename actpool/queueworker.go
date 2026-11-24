@@ -33,7 +33,6 @@ type (
 	workerJob struct {
 		ctx context.Context
 		act *action.SealedEnvelope
-		rep bool
 		err chan error
 	}
 
@@ -88,7 +87,6 @@ func (worker *queueWorker) Handle(job workerJob) error {
 		sender          = act.SenderAddress().String()
 		actHash, _      = act.Hash()
 		intrinsicGas, _ = act.IntrinsicGas()
-		replace         = job.rep
 	)
 	defer span.End()
 
@@ -128,24 +126,19 @@ func (worker *queueWorker) Handle(job workerJob) error {
 
 	atomic.AddUint64(&worker.ap.gasInPool, intrinsicGas)
 
-	if replace {
-		// Pick the eviction victim across *all* shards, not just this sender's
-		// shard. Per-shard PopPeek lets an attacker who saturates one shard
-		// force honest senders in every other shard to evict each other.
-		// popLowestPriorityAcrossWorkers locks all workers in index order, so
-		// we must release no other worker mu before calling it. Handle's other
-		// state mutations happen via putAction / accountActs which take the
-		// lock internally, so it's safe to call here without holding mu.
+	// Eviction acquires all worker locks, so no worker lock is held here.
+	// Bound eviction by the number of actions present after insertion.
+	for remaining := worker.ap.GetSize(); remaining > 0 &&
+		(worker.ap.GetGasSize() > worker.ap.GetGasCapacity() || worker.ap.GetSize() > worker.ap.GetCapacity()); remaining-- {
 		actToReplace := worker.ap.popLowestPriorityAcrossWorkers()
 		if actToReplace == nil {
-			log.L().Warn("UNEXPECTED ERROR: action pool is full, but no action to drop")
-		} else {
-			worker.ap.removeInvalidActs([]*action.SealedEnvelope{actToReplace})
-			if actToReplace.SenderAddress().String() == sender && actToReplace.Nonce() == act.Nonce() {
-				err = action.ErrTxPoolOverflow
-				_actpoolMtc.WithLabelValues("overMaxNumActsPerPool").Inc()
-			}
+			break
 		}
+		worker.ap.removeInvalidActs([]*action.SealedEnvelope{actToReplace})
+	}
+	if _, exists := worker.ap.allActions.Get(actHash); !exists {
+		err = action.ErrTxPoolOverflow
+		_actpoolMtc.WithLabelValues("overMaxNumActsPerPool").Inc()
 	}
 
 	worker.mu.Lock()

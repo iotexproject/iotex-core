@@ -42,7 +42,7 @@ var (
 		Name: "iotex_actpool_rejection_metrics",
 		Help: "actpool metrics.",
 	}, []string{"type"})
-	// ErrGasTooHigh error when the intrinsic gas of an action is too high
+	// ErrGasTooHigh indicates that an action exceeds a gas limit
 	ErrGasTooHigh = errors.New("action gas is too high")
 )
 
@@ -308,6 +308,10 @@ func (ap *actPool) add(ctx context.Context, act *action.SealedEnvelope) error {
 		return err
 	}
 
+	if act.Gas() > ap.g.BlockGasLimitByHeight(ap.getBlockHeight(ctx)) {
+		return ErrGasTooHigh
+	}
+
 	intrinsicGas, err := act.IntrinsicGas()
 	if err != nil {
 		return err
@@ -317,12 +321,7 @@ func (ap *actPool) add(ctx context.Context, act *action.SealedEnvelope) error {
 		return ErrGasTooHigh
 	}
 
-	return ap.enqueue(
-		ctx,
-		act,
-		atomic.LoadUint64(&ap.gasInPool) > ap.cfg.MaxGasLimitPerPool-intrinsicGas ||
-			uint64(ap.allActions.Count()) >= ap.cfg.MaxNumActsPerPool,
-	)
+	return ap.enqueue(ctx, act)
 }
 
 func checkSelpData(act *action.SealedEnvelope) error {
@@ -552,12 +551,11 @@ func (ap *actPool) getBlockHeight(ctx context.Context) uint64 {
 	return height + 1
 }
 
-func (ap *actPool) enqueue(ctx context.Context, act *action.SealedEnvelope, replace bool) error {
+func (ap *actPool) enqueue(ctx context.Context, act *action.SealedEnvelope) error {
 	var errChan = make(chan error, 1) // unused errChan will be garbage-collected
 	ap.jobQueue[ap.allocatedWorker(act.SenderAddress())] <- workerJob{
 		ctx,
 		act,
-		replace,
 		errChan,
 	}
 

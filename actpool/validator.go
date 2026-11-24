@@ -13,14 +13,14 @@ import (
 
 type blobValidator struct {
 	blobCntLimitPerAcc uint64
-	blobCntPerAcc      map[string]uint64
+	blobNoncesPerAcc   map[string]map[uint64]struct{}
 	mutex              sync.RWMutex
 }
 
 func newBlobValidator(blobCntLimitPerAcc uint64) *blobValidator {
 	return &blobValidator{
 		blobCntLimitPerAcc: blobCntLimitPerAcc,
-		blobCntPerAcc:      make(map[string]uint64),
+		blobNoncesPerAcc:   make(map[string]map[uint64]struct{}),
 	}
 }
 
@@ -32,7 +32,10 @@ func (v *blobValidator) Validate(ctx context.Context, act *action.SealedEnvelope
 	defer v.mutex.RUnlock()
 	// check max number of blob txs per account
 	sender := act.SenderAddress().String()
-	if v.blobCntPerAcc[sender] >= v.blobCntLimitPerAcc {
+	if _, exists := v.blobNoncesPerAcc[sender][act.Nonce()]; exists {
+		return nil
+	}
+	if uint64(len(v.blobNoncesPerAcc[sender])) >= v.blobCntLimitPerAcc {
 		return errors.Wrap(action.ErrNonceTooHigh, "too many blob txs in the queue")
 	}
 	return nil
@@ -45,7 +48,10 @@ func (v *blobValidator) OnAdded(ctx context.Context, act *action.SealedEnvelope)
 	v.mutex.Lock()
 	defer v.mutex.Unlock()
 	sender := act.SenderAddress().String()
-	v.blobCntPerAcc[sender]++
+	if v.blobNoncesPerAcc[sender] == nil {
+		v.blobNoncesPerAcc[sender] = make(map[uint64]struct{})
+	}
+	v.blobNoncesPerAcc[sender][act.Nonce()] = struct{}{}
 }
 
 func (v *blobValidator) OnRemoved(act *action.SealedEnvelope) {
@@ -55,9 +61,12 @@ func (v *blobValidator) OnRemoved(act *action.SealedEnvelope) {
 	v.mutex.Lock()
 	defer v.mutex.Unlock()
 	sender := act.SenderAddress().String()
-	if v.blobCntPerAcc[sender] == 0 {
-		log.L().Warn("blob count per account is already 0", zap.String("sender", sender))
+	if _, exists := v.blobNoncesPerAcc[sender][act.Nonce()]; !exists {
+		log.L().Warn("blob nonce is not tracked", zap.String("sender", sender))
 		return
 	}
-	v.blobCntPerAcc[sender]--
+	delete(v.blobNoncesPerAcc[sender], act.Nonce())
+	if len(v.blobNoncesPerAcc[sender]) == 0 {
+		delete(v.blobNoncesPerAcc, sender)
+	}
 }
