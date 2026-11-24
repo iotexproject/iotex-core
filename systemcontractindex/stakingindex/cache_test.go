@@ -53,6 +53,7 @@ func TestBase(t *testing.T) {
 		cache.PutBucket(1, bkt1)
 		cache.PutBucket(2, bkt2)
 		require.Equal(2, len(cache.BucketIdxs()))
+		require.Equal(uint64(2), cache.TotalBucketCount())
 		require.Equal(bkt1, cache.Bucket(1))
 		require.Equal(bkt2, cache.Bucket(2))
 		bkts := cache.Buckets([]uint64{1, 2, 3})
@@ -65,6 +66,7 @@ func TestBase(t *testing.T) {
 		t.Run("delete bucket", func(t *testing.T) {
 			cache.DeleteBucket(1)
 			require.Nil(cache.Bucket(1))
+			require.Equal(uint64(2), cache.TotalBucketCount())
 			require.Equal(1, len(cache.BucketIdxs()))
 			t.Run("commit", func(t *testing.T) {
 				sm := mock_chainmanager.NewMockStateManager(ctrl)

@@ -22,7 +22,7 @@ type (
 		Buckets(indices []uint64) []*Bucket
 		BucketIdsByCandidate(candidate address.Address) []uint64
 		TotalBucketCount() uint64
-		AddBucketCount(uint64)
+		raiseTotalBucketCount(uint64)
 		Clone() indexerCache
 		Commit(context.Context, address.Address, bool, protocol.StateManager) (indexerCache, error)
 		IsDirty() bool
@@ -109,6 +109,7 @@ func (s *base) PutBucket(id uint64, bkt *Bucket) {
 }
 
 func (s *base) putBucket(id uint64, bkt *Bucket) {
+	s.totalBucketCount = max(s.totalBucketCount, id)
 	cand := bkt.Candidate.String()
 	if s.buckets[id] != nil {
 		prevCand := s.buckets[id].Candidate.String()
@@ -193,10 +194,11 @@ func (s *base) TotalBucketCount() uint64 {
 	return s.totalBucketCount
 }
 
-func (s *base) AddBucketCount(count uint64) {
+// raiseTotalBucketCount preserves the highest minted ID, including deleted buckets.
+func (s *base) raiseTotalBucketCount(count uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.totalBucketCount += count
+	s.totalBucketCount = max(s.totalBucketCount, count)
 }
 
 func (s *base) IsDirty() bool {

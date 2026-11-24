@@ -11,18 +11,19 @@ import (
 
 type wrappedCache struct {
 	cache              indexerCache
+	totalBucketCount   uint64
 	bucketsByCandidate map[string]map[uint64]bool // buckets by candidate in current block
 	updatedBuckets     map[uint64]*Bucket         // updated buckets in current block
 
 	mu              sync.RWMutex
 	commitWithClone bool // whether to commit with deep clone
 	readOnly        bool
-	newBucketCount  uint64
 }
 
 func newWrappedCache(cache indexerCache) *wrappedCache {
 	return &wrappedCache{
 		cache:              cache,
+		totalBucketCount:   cache.TotalBucketCount(),
 		bucketsByCandidate: make(map[string]map[uint64]bool),
 		updatedBuckets:     make(map[uint64]*Bucket),
 	}
@@ -31,6 +32,7 @@ func newWrappedCache(cache indexerCache) *wrappedCache {
 func newWrappedCacheWithCloneInCommit(cache indexerCache) *wrappedCache {
 	return &wrappedCache{
 		cache:              cache,
+		totalBucketCount:   cache.TotalBucketCount(),
 		bucketsByCandidate: make(map[string]map[uint64]bool),
 		updatedBuckets:     make(map[uint64]*Bucket),
 		commitWithClone:    true,
@@ -54,6 +56,7 @@ func (w *wrappedCache) PutBucket(id uint64, bkt *Bucket) {
 		}
 		w.bucketsByCandidate[oldCand][id] = false
 	}
+	w.totalBucketCount = max(w.totalBucketCount, id)
 	w.updatedBuckets[id] = bkt
 	cand := bkt.Candidate.String()
 	if w.bucketsByCandidate[cand] == nil {
@@ -161,16 +164,16 @@ func (w *wrappedCache) BucketIdsByCandidate(candidate address.Address) []uint64 
 func (w *wrappedCache) TotalBucketCount() uint64 {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
-	return w.cache.TotalBucketCount() + w.newBucketCount
+	return max(w.totalBucketCount, w.cache.TotalBucketCount())
 }
 
-func (w *wrappedCache) AddBucketCount(count uint64) {
+func (w *wrappedCache) raiseTotalBucketCount(count uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.readOnly {
 		panic("cannot update bucket count in read-only mode")
 	}
-	w.newBucketCount += count
+	w.totalBucketCount = max(w.totalBucketCount, count)
 }
 
 func (w *wrappedCache) IsDirty() bool {
@@ -197,9 +200,9 @@ func (w *wrappedCache) Clone() indexerCache {
 			wc.bucketsByCandidate[cand][id] = keep
 		}
 	}
+	wc.totalBucketCount = w.totalBucketCount
 	wc.commitWithClone = w.commitWithClone
 	wc.readOnly = w.readOnly
-	wc.newBucketCount = w.newBucketCount
 	return wc
 }
 
@@ -217,8 +220,7 @@ func (w *wrappedCache) Commit(ctx context.Context, ca address.Address, timestamp
 				w.cache.PutBucket(id, bkt)
 			}
 		}
-		w.cache.AddBucketCount(w.newBucketCount)
-		w.newBucketCount = 0
+		w.cache.raiseTotalBucketCount(w.totalBucketCount)
 		w.updatedBuckets = make(map[uint64]*Bucket)
 		w.bucketsByCandidate = make(map[string]map[uint64]bool)
 	}
@@ -227,5 +229,5 @@ func (w *wrappedCache) Commit(ctx context.Context, ca address.Address, timestamp
 }
 
 func (w *wrappedCache) isDirty() bool {
-	return w.newBucketCount > 0 || len(w.updatedBuckets) > 0 || len(w.bucketsByCandidate) > 0
+	return len(w.updatedBuckets) > 0 || len(w.bucketsByCandidate) > 0 || w.totalBucketCount > w.cache.TotalBucketCount()
 }

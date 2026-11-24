@@ -353,6 +353,7 @@ func (s *Indexer) IndexerAt(sr protocol.StateReader) staking.ContractStakingInde
 
 func (s *Indexer) commit(ctx context.Context, handler *eventHandler, height uint64) error {
 	delta, dirty := handler.Finalize()
+	// Persist the bucket high-water mark atomically with the buckets and height.
 	delta.Put(s.ns, stakingTotalBucketCountKey, byteutil.Uint64ToBytesBigEndian(dirty.TotalBucketCount()), "failed to put total bucket count")
 	// update db
 	if err := s.common.Commit(height, delta); err != nil {
@@ -372,12 +373,12 @@ func (s *Indexer) commit(ctx context.Context, handler *eventHandler, height uint
 }
 
 func (s *Indexer) checkHeight(height uint64) (unstart bool, err error) {
-	if height < s.common.StartHeight() {
-		return true, nil
-	}
 	// means latest height
 	if height == 0 {
 		return false, nil
+	}
+	if height < s.common.StartHeight() {
+		return true, nil
 	}
 	tipHeight := s.common.Height()
 	if height > tipHeight {
