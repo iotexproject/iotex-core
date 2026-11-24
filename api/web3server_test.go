@@ -24,6 +24,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/iotexproject/go-pkgs/hash"
@@ -1189,7 +1191,7 @@ func TestSubscribe(t *testing.T) {
 	})
 
 	t.Run("logs subscription", func(t *testing.T) {
-		in := gjson.Parse(`{"params":["logs",{"fromBlock":"1","fromBlock":"2","address":["0x0000000000000000000000000000000000000001"],"topics":[["0x5f746f70696331"]]}]}`)
+		in := gjson.Parse(`{"params":["logs",{"fromBlock":"1","fromBlock":"2","address":["0x0000000000000000000000000000000000000001"],"topics":[["0x000000000000000000000000000000000000000000000000005f746f70696331"]]}]}`)
 		sc, _ := StreamFromContext(WithStreamContext(context.Background()))
 		ret, err := web3svr.subscribe(sc, &in, writer)
 		require.NoError(err)
@@ -1197,11 +1199,18 @@ func TestSubscribe(t *testing.T) {
 	})
 
 	t.Run("logs topic not array", func(t *testing.T) {
-		in := gjson.Parse(`{"params":["logs",{"fromBlock":"1","fromBlock":"2","address":["0x0000000000000000000000000000000000000001"],"topics":["0x5f746f70696331"]}]}`)
+		in := gjson.Parse(`{"params":["logs",{"fromBlock":"1","fromBlock":"2","address":["0x0000000000000000000000000000000000000001"],"topics":["0x000000000000000000000000000000000000000000000000005f746f70696331"]}]}`)
 		sc, _ := StreamFromContext(WithStreamContext(context.Background()))
 		ret, err := web3svr.subscribe(sc, &in, writer)
 		require.NoError(err)
 		require.Equal("streamid_1", ret.(string))
+	})
+
+	t.Run("logs filter over limit", func(t *testing.T) {
+		in := gjson.Parse(`{"params":["logs",{"topics":[null,null,null,null,null]}]}`)
+		sc, _ := StreamFromContext(WithStreamContext(context.Background()))
+		_, err := web3svr.subscribe(sc, &in, writer)
+		require.Equal(codes.InvalidArgument, status.Code(err))
 	})
 
 	t.Run("nil params", func(t *testing.T) {

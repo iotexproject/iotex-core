@@ -7,7 +7,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/iotexproject/go-pkgs/cache/ttl"
 	"github.com/iotexproject/iotex-address/address"
@@ -109,7 +108,6 @@ func (worker *queueWorker) Handle(job workerJob) error {
 		return err
 	}
 
-	worker.ap.allActions.Set(actHash, act)
 	worker.ap.onAdded(ctx, act)
 	isBlobTx := len(act.BlobHashes()) > 0 // only store blob tx
 	if worker.ap.store != nil && isBlobTx {
@@ -124,17 +122,40 @@ func (worker *queueWorker) Handle(job workerJob) error {
 		}
 	}
 
-	atomic.AddUint64(&worker.ap.gasInPool, intrinsicGas)
-
 	// Eviction acquires all worker locks, so no worker lock is held here.
-	// Bound eviction by the number of actions present after insertion.
-	for remaining := worker.ap.GetSize(); remaining > 0 &&
-		(worker.ap.GetGasSize() > worker.ap.GetGasCapacity() || worker.ap.GetSize() > worker.ap.GetCapacity()); remaining-- {
-		actToReplace := worker.ap.popLowestPriorityAcrossWorkers()
-		if actToReplace == nil {
+	// Only the room taken by this action has to be made: if the pool was
+	// within its limits before, evicting at least one action and at least
+	// intrinsicGas gas brings it back within both. Needing more means the
+	// counters disagree with the queues; stop instead of draining the pool.
+	var (
+		evictedCnt uint64
+		evictedGas uint64
+	)
+	for worker.ap.GetGasSize() > worker.ap.GetGasCapacity() || worker.ap.GetSize() > worker.ap.GetCapacity() {
+		if evictedCnt > 0 && evictedGas >= intrinsicGas {
+			log.L().Warn("actpool still over capacity after making room for the new action",
+				zap.Uint64("size", worker.ap.GetSize()), zap.Uint64("gasSize", worker.ap.GetGasSize()),
+				zap.Uint64("evicted", evictedCnt), zap.Uint64("evictedGas", evictedGas))
 			break
 		}
-		worker.ap.removeInvalidActs([]*action.SealedEnvelope{actToReplace})
+		actToReplace := worker.ap.popLowestPriorityAcrossWorkers()
+		if actToReplace == nil {
+			log.L().Warn("actpool is over capacity but has no action to evict",
+				zap.Uint64("size", worker.ap.GetSize()), zap.Uint64("gasSize", worker.ap.GetGasSize()))
+			break
+		}
+		gas, tracked := worker.ap.removeInvalidAct(actToReplace)
+		if h, _ := actToReplace.Hash(); h == actHash {
+			// the new action has the lowest priority; the pool is as it was
+			break
+		}
+		if !tracked {
+			log.L().Warn("evicted an action that the pool did not count",
+				zap.Uint64("size", worker.ap.GetSize()), zap.Uint64("gasSize", worker.ap.GetGasSize()))
+			break
+		}
+		evictedCnt++
+		evictedGas += gas
 	}
 	if _, exists := worker.ap.allActions.Get(actHash); !exists {
 		err = action.ErrTxPoolOverflow
@@ -215,18 +236,40 @@ func (worker *queueWorker) checkSelpWithState(act *action.SealedEnvelope, pendin
 }
 
 func (worker *queueWorker) putAction(sender string, act *action.SealedEnvelope, pendingNonce uint64, confirmedBalance *big.Int) error {
+	actHash, err := act.Hash()
+	if err != nil {
+		return err
+	}
+	intrinsicGas, err := act.IntrinsicGas()
+	if err != nil {
+		return err
+	}
 	worker.mu.Lock()
-	err := worker.accountActs.PutAction(
-		sender,
-		worker.ap,
-		pendingNonce,
-		confirmedBalance,
-		worker.ap.cfg.ActionExpiry,
-		act,
-	)
+	// Recheck under the worker lock: every action with this hash has this
+	// sender, so its admission is serialized here. A hash stays indexed until
+	// its removal has finished (see removeInvalidAct), even when the action
+	// has already left the queue, so a resubmitted copy is refused here.
+	if _, exists := worker.ap.allActions.Get(actHash); exists {
+		err = action.ErrExistedInPool
+		_actpoolMtc.WithLabelValues("existedAction").Inc()
+	} else {
+		err = worker.accountActs.PutAction(
+			sender,
+			worker.ap,
+			pendingNonce,
+			confirmedBalance,
+			worker.ap.cfg.ActionExpiry,
+			act,
+		)
+	}
+	if err == nil {
+		// Track under the worker lock: Reset, PendingActions and eviction
+		// reach this queue only under the same lock, so they cannot remove
+		// the action before it is counted.
+		worker.ap.trackAction(actHash, act, intrinsicGas)
+	}
 	worker.mu.Unlock()
 	if err != nil {
-		actHash, _ := act.Hash()
 		_actpoolMtc.WithLabelValues("failedPutActQueue").Inc()
 		log.L().Debug("failed put action into ActQueue",
 			zap.String("actionHash", hex.EncodeToString(actHash[:])),
@@ -261,7 +304,9 @@ func (worker *queueWorker) Reset(ctx context.Context) {
 		confirmedState, err := accountutil.AccountState(ctx, worker.ap.sf, addr)
 		if err != nil {
 			log.L().Error("Error when removing confirmed actions", zap.Error(err))
+			acts := queue.AllActs()
 			queue.Reset()
+			worker.ap.removeInvalidActs(acts)
 			worker.emptyAccounts.Set(from, struct{}{})
 			return
 		}

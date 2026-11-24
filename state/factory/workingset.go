@@ -1176,6 +1176,10 @@ func (ws *workingSet) pickAndRunActions(
 				actionIterator.SkipAccount(nextAction.SenderAddress())
 				continue
 			}
+			// Unfold replaces fields on the envelope during validation; the
+			// iterator hands out the actpool's own objects, so work on a copy.
+			cloned := *nextAction
+			nextAction = &cloned
 			popAccount, deleteAction, receipt, err := ws.validateAndRun(ctxWithBlockContext, reg, nextAction, blkCtx.GasLimit, blobCnt, uint64(blobLimit), true)
 			if popAccount {
 				actionIterator.SkipAccount(nextAction.SenderAddress())

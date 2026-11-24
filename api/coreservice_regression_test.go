@@ -8,6 +8,7 @@ import (
 
 	"github.com/agiledragon/gomonkey/v2"
 	"github.com/iotexproject/iotex-address/address"
+	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -66,6 +67,42 @@ func TestLatestStateWorkingSet(t *testing.T) {
 			require.True(t, ws.closed)
 		})
 	}
+}
+
+// ReadContractStorage closes its working set; on an erigon archive node the
+// working set holds a read-only DB transaction.
+func TestReadContractStorageClosesWorkingSet(t *testing.T) {
+	for _, readErr := range []error{nil, errors.New("read failed")} {
+		ctrl := gomock.NewController(t)
+		bc := mock_blockchain.NewMockBlockchain(ctrl)
+		sf := mock_factory.NewMockFactory(ctrl)
+		core := &coreService{bc: bc, sf: sf}
+		ws := &accountReadWorkingSet{}
+		bc.EXPECT().Context(gomock.Any()).Return(readTestContext(10), nil)
+		sf.EXPECT().WorkingSet(gomock.Any()).Return(ws, nil)
+		patches := gomonkey.ApplyFunc(evm.ReadContractStorage, func(_ context.Context, sm protocol.StateManager, _ address.Address, _ []byte) ([]byte, error) {
+			require.Same(t, ws, sm)
+			require.False(t, ws.closed, "working set closed before the read")
+			return []byte{1}, readErr
+		})
+		_, err := core.ReadContractStorage(context.Background(), identityset.Address(0), make([]byte, 32))
+		patches.Reset()
+		require.Equal(t, readErr, err)
+		require.True(t, ws.closed)
+	}
+}
+
+func TestReaderWithHeightClosesWorkingSet(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	bc := mock_blockchain.NewMockBlockchain(ctrl)
+	sf := mock_factory.NewMockFactory(ctrl)
+	core := &coreServiceReaderWithHeight{cs: &coreService{bc: bc, sf: sf}, height: 10}
+	ws := &accountReadWorkingSet{}
+	bc.EXPECT().Genesis().Return(genesis.Default)
+	sf.EXPECT().WorkingSetAtHeight(gomock.Any(), uint64(10)).Return(ws, nil)
+	_, _, err := core.stateAndNonce(identityset.Address(0))
+	require.NoError(t, err)
+	require.True(t, ws.closed)
 }
 
 func TestStateWorkingSetExplicitHeight(t *testing.T) {

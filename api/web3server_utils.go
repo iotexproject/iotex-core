@@ -28,6 +28,8 @@ import (
 	"github.com/pkg/errors"
 	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
@@ -364,6 +366,41 @@ func hexToBytes(str string) ([]byte, error) {
 	return hex.DecodeString(str)
 }
 
+// Limits on a log filter, as in go-ethereum's eth/filters. A filter is parsed
+// from unauthenticated requests and eth_newFilter keeps it in the filter
+// cache, so its size has to be bounded before it is stored.
+const (
+	_maxFilterTopics    = 4    // topic positions: an event log has at most 4 topics
+	_maxFilterSubTopics = 1000 // alternatives per topic position
+	_maxFilterAddresses = 1000 // contract addresses, bounded like the topic alternatives
+	// _maxFilterBlockLen bounds fromBlock/toBlock text: a block tag, or a
+	// block number of up to 32 bytes in hex. Numbers are stored normalized.
+	_maxFilterBlockLen = 2 + 2*common.HashLength
+	// _maxFilterJSONSize bounds a filter kept by eth_newFilter: every topic
+	// is stored as 64 hex characters and every address passes IsHexAddress
+	// (at most 42 characters), each plus quotes and a comma, and 1KB covers
+	// the block numbers, filter type and JSON framing.
+	_maxFilterJSONSize = _maxFilterTopics*_maxFilterSubTopics*(2*common.HashLength+3) +
+		_maxFilterAddresses*(2+2*common.AddressLength+3) + 1024
+)
+
+// parseFilterBlock bounds a fromBlock/toBlock value and rewrites an explicit
+// block number in its shortest hex form, so leading zeros are not stored.
+// Values that are not block numbers are left for parseBlockNumber to reject.
+func parseFilterBlock(str string) (string, error) {
+	if len(str) > _maxFilterBlockLen {
+		return "", status.Errorf(codes.InvalidArgument, "invalid block number in filter: %d characters, at most %d", len(str), _maxFilterBlockLen)
+	}
+	switch str {
+	case "", _earliestBlockNumber, _pendingBlockNumber, _latestBlockNumber, _safeBlockNumber, _finalizedBlockNumber:
+		return str, nil
+	}
+	if num, err := hexStringToNumber(str); err == nil {
+		return uint64ToHex(num), nil
+	}
+	return str, nil
+}
+
 func parseLogRequest(in gjson.Result) (*filterObject, error) {
 	if !in.Exists() {
 		return nil, errInvalidFormat
@@ -371,8 +408,13 @@ func parseLogRequest(in gjson.Result) (*filterObject, error) {
 	var logReq filterObject
 	if len(in.Array()) > 0 {
 		req := in.Array()[0]
-		logReq.FromBlock = req.Get("fromBlock").String()
-		logReq.ToBlock = req.Get("toBlock").String()
+		var err error
+		if logReq.FromBlock, err = parseFilterBlock(req.Get("fromBlock").String()); err != nil {
+			return nil, err
+		}
+		if logReq.ToBlock, err = parseFilterBlock(req.Get("toBlock").String()); err != nil {
+			return nil, err
+		}
 		logReq.BlockHash = req.Get("blockHash").String()
 		// same as geth's FilterCriteria: blockHash selects a single block, so it
 		// cannot be combined with a block range
@@ -384,22 +426,64 @@ func parseLogRequest(in gjson.Result) (*filterObject, error) {
 				return nil, err
 			}
 		}
-		for _, addr := range req.Get("address").Array() {
+		addrs := req.Get("address").Array()
+		if len(addrs) > _maxFilterAddresses {
+			return nil, status.Errorf(codes.InvalidArgument, "too many addresses in filter: %d > %d", len(addrs), _maxFilterAddresses)
+		}
+		for _, addr := range addrs {
 			logReq.Address = append(logReq.Address, addr.String())
 		}
-		for _, topics := range req.Get("topics").Array() {
+		positions := req.Get("topics").Array()
+		if len(positions) > _maxFilterTopics {
+			return nil, status.Errorf(codes.InvalidArgument, "too many topics in filter: %d > %d", len(positions), _maxFilterTopics)
+		}
+		for _, topics := range positions {
 			var topicArr []string
 			if topics.IsArray() {
-				for _, topic := range topics.Array() {
-					topicArr = append(topicArr, util.Remove0xPrefix(topic.String()))
+				subs := topics.Array()
+				if len(subs) > _maxFilterSubTopics {
+					return nil, status.Errorf(codes.InvalidArgument, "too many sub-topics in filter: %d > %d", len(subs), _maxFilterSubTopics)
+				}
+				for _, topic := range subs {
+					if topic.Type == gjson.Null {
+						// kept as before: an empty alternative that matches no topic
+						topicArr = append(topicArr, "")
+						continue
+					}
+					str, err := parseFilterTopic(topic)
+					if err != nil {
+						return nil, err
+					}
+					topicArr = append(topicArr, str)
 				}
 			} else if str := topics.String(); str != "" {
-				topicArr = append(topicArr, util.Remove0xPrefix(str))
+				str, err := parseFilterTopic(topics)
+				if err != nil {
+					return nil, err
+				}
+				topicArr = append(topicArr, str)
 			}
 			logReq.Topics = append(logReq.Topics, topicArr)
 		}
 	}
 	return &logReq, nil
+}
+
+// parseFilterTopic returns the topic without the 0x prefix. A log topic is
+// always a 32-byte hash and is matched by exact bytes, so any other length can
+// never match a log.
+func parseFilterTopic(topic gjson.Result) (string, error) {
+	if topic.Type != gjson.String {
+		return "", status.Errorf(codes.InvalidArgument, "invalid topic in filter: got %s, expected a hex string", topic.Type)
+	}
+	str := util.Remove0xPrefix(topic.Str)
+	if len(str) != 2*common.HashLength {
+		return "", status.Errorf(codes.InvalidArgument, "invalid topic in filter: hex has %d characters, expected %d", len(str), 2*common.HashLength)
+	}
+	if _, err := hex.DecodeString(str); err != nil {
+		return "", status.Errorf(codes.InvalidArgument, "invalid topic in filter: %v", err)
+	}
+	return str, nil
 }
 
 type callMsg struct {

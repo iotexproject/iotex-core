@@ -1280,6 +1280,11 @@ func (svr *web3Handler) newFilter(filter *filterObject) (interface{}, error) {
 	}
 	filter.FilterType = "log"
 	objInByte, _ := json.Marshal(*filter)
+	// backstop for the per-field limits in parseLogRequest: the filter is
+	// kept in the filter cache
+	if len(objInByte) > _maxFilterJSONSize {
+		return nil, status.Errorf(codes.InvalidArgument, "filter too large: %d bytes, at most %d", len(objInByte), _maxFilterJSONSize)
+	}
 	return svr.installFilter(objInByte)
 }
 

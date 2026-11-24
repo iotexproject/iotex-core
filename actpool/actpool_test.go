@@ -233,7 +233,9 @@ func TestActPool_AddActs(t *testing.T) {
 		ap2.allActions.Set(nTsfHash, nTsf)
 	}
 	require.Equal(uint64(ap2.allActions.Count()), apConfig.MaxNumActsPerPool)
-	// The pool is at capacity.
+	// The pool is at capacity and the counted entries are in no queue, so the
+	// only evictable action is the new one: it is rejected and nothing else is
+	// touched.
 	require.ErrorIs(ap2.Add(ctx, tsf1), action.ErrTxPoolOverflow)
 	require.Equal(uint64(ap2.allActions.Count()), apConfig.MaxNumActsPerPool)
 	require.ErrorIs(ap2.Add(ctx, tsf4), action.ErrTxPoolOverflow)
@@ -248,10 +250,9 @@ func TestActPool_AddActs(t *testing.T) {
 		require.NoError(err)
 		nTsfHash, err := nTsf.Hash()
 		require.NoError(err)
-		ap3.allActions.Set(nTsfHash, nTsf)
 		intrinsicGas, err := nTsf.IntrinsicGas()
 		require.NoError(err)
-		ap3.gasInPool += intrinsicGas
+		ap3.trackAction(nTsfHash, nTsf, intrinsicGas)
 	}
 	tsf10, err := action.SignedTransfer(_addr2, _priKey2, uint64(apConfig.MaxGasLimitPerPool/10000), big.NewInt(50), []byte{1, 2, 3}, uint64(20000), big.NewInt(0))
 	require.NoError(err)

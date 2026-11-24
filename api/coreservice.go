@@ -1621,6 +1621,9 @@ func (core *coreService) actionToApiProto(selp *action.SealedEnvelope) (*iotexap
 		if err != nil {
 			return nil, err
 		}
+		// selp may be the actpool's own object: unfold a copy
+		cloned := *selp
+		selp = &cloned
 		if err := container.Unfold(selp, ctx, core.checkContract); err != nil {
 			return nil, err
 		}
@@ -2132,6 +2135,8 @@ func (core *coreService) ReadContractStorage(ctx context.Context, addr address.A
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	// on an erigon archive node the working set holds a read-only DB transaction
+	defer ws.Close()
 	return evm.ReadContractStorage(ctx, ws, addr, key)
 }
 
