@@ -23,8 +23,13 @@ func TestUniQueueCompleteBlockDeduplication(t *testing.T) {
 	act, err := action.SignedTransfer(identityset.Address(1).String(), identityset.PrivateKey(0),
 		1, big.NewInt(1), nil, 100000, big.NewInt(1))
 	require.NoError(t, err)
-	base, err := block.NewTestingBuilder().SetHeight(12).AddActions(act).SignAndBuild(identityset.PrivateKey(0))
-	require.NoError(t, err)
+	newBlock := func(t *testing.T) block.Block {
+		t.Helper()
+		b, err := block.NewTestingBuilder().SetHeight(12).AddActions(act).SignAndBuild(identityset.PrivateKey(0))
+		require.NoError(t, err)
+		return b
+	}
+	base := newBlock(t)
 	ts := time.Unix(1, 0)
 	en := endorsement.NewEndorsement(ts, identityset.PrivateKey(0).PublicKey(), []byte{1})
 	require.NoError(t, base.Finalize([]*endorsement.Endorsement{en}, ts))
@@ -33,18 +38,19 @@ func TestUniQueueCompleteBlockDeduplication(t *testing.T) {
 		name   string
 		change func(*testing.T, *block.Block)
 	}{
-		{name: "body", change: func(t *testing.T, b *block.Block) { b.Actions = nil }},
+		{name: "body", change: func(t *testing.T, b *block.Block) {
+			require.NoError(t, b.Finalize([]*endorsement.Endorsement{en}, ts))
+			b.Actions = nil
+		}},
 		{name: "footer timestamp", change: func(t *testing.T, b *block.Block) {
-			b.Footer = block.Footer{}
 			require.NoError(t, b.Finalize([]*endorsement.Endorsement{en}, ts.Add(time.Second)))
 		}},
 		{name: "endorsements", change: func(t *testing.T, b *block.Block) {
-			b.Footer = block.Footer{}
 			require.NoError(t, b.Finalize(nil, ts))
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			variant := base
+			variant := newBlock(t)
 			tc.change(t, &variant)
 			require.Equal(t, base.HashBlock(), variant.HashBlock())
 			q := newUniQueue()
