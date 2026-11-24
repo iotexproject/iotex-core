@@ -40,6 +40,7 @@ type WebsocketHandler struct {
 var upgrader = websocket.Upgrader{
 	ReadBufferSize:  1024,
 	WriteBufferSize: 1024,
+	CheckOrigin:     func(_ *http.Request) bool { return true },
 }
 
 // type safeWebsocketConn wraps websocket.Conn with a mutex
@@ -90,8 +91,6 @@ func NewWebsocketHandler(coreService CoreService, web3Handler Web3Handler, limit
 }
 
 func (wsSvr *WebsocketHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
-	upgrader.CheckOrigin = func(_ *http.Request) bool { return true }
-
 	// upgrade this connection to a WebSocket connection
 	ws, err := upgrader.Upgrade(w, req, nil)
 	if err != nil {

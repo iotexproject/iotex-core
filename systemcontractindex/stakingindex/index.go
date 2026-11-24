@@ -17,6 +17,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/db"
 	"github.com/iotexproject/iotex-core/v2/pkg/lifecycle"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
+	"github.com/iotexproject/iotex-core/v2/pkg/util/byteutil"
 	"github.com/iotexproject/iotex-core/v2/systemcontractindex"
 )
 
@@ -352,6 +353,7 @@ func (s *Indexer) IndexerAt(sr protocol.StateReader) staking.ContractStakingInde
 
 func (s *Indexer) commit(ctx context.Context, handler *eventHandler, height uint64) error {
 	delta, dirty := handler.Finalize()
+	delta.Put(s.ns, stakingTotalBucketCountKey, byteutil.Uint64ToBytesBigEndian(dirty.TotalBucketCount()), "failed to put total bucket count")
 	// update db
 	if err := s.common.Commit(height, delta); err != nil {
 		return err

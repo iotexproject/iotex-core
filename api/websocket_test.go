@@ -226,3 +226,21 @@ func TestWebsocketHandlerServeHTTPParseError(t *testing.T) {
 // ensure the apitypes ResponseWriter used by the handler compiles against the
 // expected constructor signature (guards against silent API drift).
 var _ = apitypes.NewResponseWriter
+
+func TestConcurrentWebsocketUpgradeRequests(t *testing.T) {
+	handler := NewWebsocketHandler(nil, nil, nil)
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
+			if response.Code != http.StatusBadRequest {
+				t.Errorf("status = %d", response.Code)
+			}
+		}()
+	}
+	wg.Wait()
+	require.True(t, upgrader.CheckOrigin(httptest.NewRequest(http.MethodGet, "/", nil)))
+}

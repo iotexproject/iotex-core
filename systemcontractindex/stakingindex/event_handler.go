@@ -50,6 +50,9 @@ func (eh *eventHandler) PutBucket(_ context.Context, _ address.Address, id uint6
 	if err != nil {
 		return errors.Wrap(err, "failed to serialize bucket")
 	}
+	if eh.dirty.Bucket(id) == nil {
+		eh.dirty.AddBucketCount(1)
+	}
 	eh.dirty.PutBucket(id, bkt)
 	eh.delta.Put(eh.stakingBucketNS, byteutil.Uint64ToBytesBigEndian(id), data, "failed to put bucket")
 	return nil

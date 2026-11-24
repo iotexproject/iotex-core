@@ -203,3 +203,21 @@ func TestLogFilter_ExistInBloomFilterv2(t *testing.T) {
 		}
 	}
 }
+
+func TestWildcardTopicsBloomFilter(t *testing.T) {
+	bf, err := bloom.NewBloomFilter(2048, 3)
+	require.NoError(t, err)
+	for _, topics := range [][]*iotexapi.Topics{
+		nil, {nil}, {{}}, {nil, {}},
+	} {
+		filter := NewLogFilter(&iotexapi.LogsFilter{Topics: topics})
+		require.True(t, filter.ExistInBloomFilter(bf))
+		require.True(t, filter.ExistInBloomFilterv2(bf))
+		require.Equal(t, []uint64{1, 2}, filter.SelectBlocksFromRangeBloomFilter(bf, 1, 2))
+	}
+	filter := NewLogFilter(&iotexapi.LogsFilter{Topics: []*iotexapi.Topics{nil, {Topic: [][]byte{[]byte("topic")}}}})
+	require.False(t, filter.ExistInBloomFilter(bf))
+	require.Empty(t, filter.SelectBlocksFromRangeBloomFilter(bf, 1, 2))
+	bf.Add([]byte("topic"))
+	require.True(t, filter.ExistInBloomFilter(bf))
+}

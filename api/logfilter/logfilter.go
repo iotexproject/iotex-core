@@ -98,17 +98,19 @@ func (l *LogFilter) ExistInBloomFilter(bf bloom.BloomFilter) bool {
 		return true
 	}
 
+	hasTopics := false
 	for _, e := range l.pbFilter.Topics {
 		if e == nil || len(e.Topic) == 0 {
 			continue
 		}
 
+		hasTopics = true
 		if slices.ContainsFunc(e.Topic, bf.Exist) {
 			return true
 		}
 	}
 	// {} or nil matches any address or topic list
-	return len(l.pbFilter.Topics) == 0
+	return !hasTopics
 }
 
 // ExistInBloomFilterv2 returns true if addresses and topics of filter exist in the range bloom filter (topic: position-sensitive)
@@ -168,11 +170,13 @@ func (l *LogFilter) SelectBlocksFromRangeBloomFilter(bf bloom.BloomFilter, start
 		}
 		if len(l.pbFilter.Topics) > 0 {
 			flag := false
+			hasTopics := false
 		checkTopic:
 			for _, e := range l.pbFilter.Topics {
 				if e == nil || len(e.Topic) == 0 {
 					continue
 				}
+				hasTopics = true
 				for _, v := range e.Topic {
 					if bf.Exist(append(Heightkey, v...)) {
 						flag = true
@@ -180,7 +184,7 @@ func (l *LogFilter) SelectBlocksFromRangeBloomFilter(bf bloom.BloomFilter, start
 					}
 				}
 			}
-			if !flag {
+			if hasTopics && !flag {
 				continue
 			}
 		}

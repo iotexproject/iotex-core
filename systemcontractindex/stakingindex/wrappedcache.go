@@ -17,6 +17,7 @@ type wrappedCache struct {
 	mu              sync.RWMutex
 	commitWithClone bool // whether to commit with deep clone
 	readOnly        bool
+	newBucketCount  uint64
 }
 
 func newWrappedCache(cache indexerCache) *wrappedCache {
@@ -117,8 +118,8 @@ func (w *wrappedCache) Buckets(indices []uint64) []*Bucket {
 			} else {
 				buckets = append(buckets, bkt.Clone())
 			}
-		} else if bkt := w.cache.Bucket(idx); bkt != nil {
-			buckets = append(buckets, bkt.Clone())
+		} else {
+			buckets = append(buckets, w.cache.Bucket(idx))
 		}
 	}
 	return buckets
@@ -160,8 +161,16 @@ func (w *wrappedCache) BucketIdsByCandidate(candidate address.Address) []uint64 
 func (w *wrappedCache) TotalBucketCount() uint64 {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
-	// TODO: update total bucket count based on current block changes
-	return w.cache.TotalBucketCount()
+	return w.cache.TotalBucketCount() + w.newBucketCount
+}
+
+func (w *wrappedCache) AddBucketCount(count uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.readOnly {
+		panic("cannot update bucket count in read-only mode")
+	}
+	w.newBucketCount += count
 }
 
 func (w *wrappedCache) IsDirty() bool {
@@ -190,6 +199,7 @@ func (w *wrappedCache) Clone() indexerCache {
 	}
 	wc.commitWithClone = w.commitWithClone
 	wc.readOnly = w.readOnly
+	wc.newBucketCount = w.newBucketCount
 	return wc
 }
 
@@ -207,6 +217,8 @@ func (w *wrappedCache) Commit(ctx context.Context, ca address.Address, timestamp
 				w.cache.PutBucket(id, bkt)
 			}
 		}
+		w.cache.AddBucketCount(w.newBucketCount)
+		w.newBucketCount = 0
 		w.updatedBuckets = make(map[uint64]*Bucket)
 		w.bucketsByCandidate = make(map[string]map[uint64]bool)
 	}
@@ -215,5 +227,5 @@ func (w *wrappedCache) Commit(ctx context.Context, ca address.Address, timestamp
 }
 
 func (w *wrappedCache) isDirty() bool {
-	return len(w.updatedBuckets) > 0 || len(w.bucketsByCandidate) > 0
+	return w.newBucketCount > 0 || len(w.updatedBuckets) > 0 || len(w.bucketsByCandidate) > 0
 }
