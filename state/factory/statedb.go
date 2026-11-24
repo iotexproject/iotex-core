@@ -60,6 +60,9 @@ type (
 		ps                       *patchStore
 		erigonDB                 *erigonstore.ErigonDB
 		dependencies             []blockdao.BlockIndexer
+		// noMintHoldBack is set once at construction, see
+		// DisableMintGasDebitRiskCheckOption
+		noMintHoldBack bool
 	}
 )
 
@@ -86,6 +89,16 @@ func RegistryStateDBOption(reg *protocol.Registry) StateDBOption {
 func SkipBlockValidationStateDBOption() StateDBOption {
 	return func(sdb *stateDB, cfg *Config) error {
 		sdb.skipBlockValidationOnPut = true
+		return nil
+	}
+}
+
+// DisableMintGasDebitRiskCheckOption has Mint include the actions it
+// otherwise holds back: SetCode txs and actions from senders with code. It is
+// for tests of EIP-7702 that need such actions minted; nodes do not use it.
+func DisableMintGasDebitRiskCheckOption() StateDBOption {
+	return func(sdb *stateDB, cfg *Config) error {
+		sdb.noMintHoldBack = true
 		return nil
 	}
 }
@@ -404,6 +417,7 @@ func (sdb *stateDB) Mint(
 	if err != nil {
 		return nil, err
 	}
+	ws.noMintHoldBack = sdb.noMintHoldBack
 	sign := func(elp action.Envelope) (*action.SealedEnvelope, error) {
 		return action.Sign(elp, pk)
 	}

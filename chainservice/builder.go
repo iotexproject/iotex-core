@@ -58,6 +58,7 @@ type Builder struct {
 	cs            *ChainService
 	rewardingOpts []rewarding.Option
 	stakingOpts   []staking.Option
+	factoryOpts   []factory.StateDBOption
 }
 
 // BuildOption customizes a Builder before it registers protocols. It exists so
@@ -77,6 +78,13 @@ func WithRewardingOptions(opts ...rewarding.Option) BuildOption {
 func WithStakingOptions(opts ...staking.Option) BuildOption {
 	return func(builder *Builder) {
 		builder.stakingOpts = append(builder.stakingOpts, opts...)
+	}
+}
+
+// WithFactoryOptions supplies extra options to factory.NewStateDB.
+func WithFactoryOptions(opts ...factory.StateDBOption) BuildOption {
+	return func(builder *Builder) {
+		builder.factoryOpts = append(builder.factoryOpts, opts...)
 	}
 }
 
@@ -204,12 +212,13 @@ func (builder *Builder) createFactory(forTest bool) (factory.Factory, error) {
 	factoryDBCfg := builder.cfg.DB
 	factoryDBCfg.DBType = builder.cfg.Chain.FactoryDBType
 	if forTest {
-		return factory.NewStateDB(factoryCfg, db.NewMemKVStore(), factory.RegistryStateDBOption(builder.cs.registry))
+		return factory.NewStateDB(factoryCfg, db.NewMemKVStore(), append([]factory.StateDBOption{factory.RegistryStateDBOption(builder.cs.registry)}, builder.factoryOpts...)...)
 	}
 	opts := []factory.StateDBOption{
 		factory.RegistryStateDBOption(builder.cs.registry),
 		factory.DefaultPatchOption(),
 	}
+	opts = append(opts, builder.factoryOpts...)
 	if builder.cfg.Chain.EnableStateDBCaching {
 		dao, err = db.CreateKVStoreWithCache(factoryDBCfg, builder.cfg.Chain.TrieDBPath, builder.cfg.Chain.StateDBCacheSize)
 	} else {

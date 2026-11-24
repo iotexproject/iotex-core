@@ -35,7 +35,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/test/mock/mock_actpool"
 )
 
-func newExecCapFactory(t *testing.T, cfg Config) Factory {
+func newExecCapFactory(t *testing.T, cfg Config, opts ...StateDBOption) Factory {
 	r := require.New(t)
 	registry := protocol.NewRegistry()
 	r.NoError(account.NewProtocol(rewarding.DepositGas).Register(registry))
@@ -45,7 +45,7 @@ func newExecCapFactory(t *testing.T, cfg Config) Factory {
 		func(uint64) (time.Time, error) { return time.Time{}, nil },
 		nil,
 	).Register(registry))
-	f, err := NewStateDB(cfg, db.NewMemKVStore(), RegistryStateDBOption(registry))
+	f, err := NewStateDB(cfg, db.NewMemKVStore(), append([]StateDBOption{RegistryStateDBOption(registry)}, opts...)...)
 	r.NoError(err)
 	startCtx := protocol.WithFeatureCtx(protocol.WithFeatureWithHeightCtx(protocol.WithBlockCtx(
 		genesis.WithGenesisContext(context.Background(), cfg.Genesis),
@@ -54,6 +54,13 @@ func newExecCapFactory(t *testing.T, cfg Config) Factory {
 	r.NoError(f.Start(startCtx))
 	t.Cleanup(func() { r.NoError(f.Stop(startCtx)) })
 	return f
+}
+
+// mintSetCodeTxs has a proposer mint SetCode txs and actions from delegated
+// senders, which it otherwise holds back; these tests are about how
+// such actions move nonces within a block
+func mintSetCodeTxs() StateDBOption {
+	return DisableMintGasDebitRiskCheckOption()
 }
 
 // mintBundles has the proposer mint the next block from bundles alone and
@@ -122,12 +129,10 @@ func (c *capChain) setCodeTo(signer, authority int, nonce, authNonce uint64, del
 // the state at the start of the block, which block validation uses, rather
 // than against the state left by earlier bundles.
 func TestMint_BundleNoncesAgainstBlockStart(t *testing.T) {
-	// these mint SetCode txs, which the mint otherwise holds back
-	defer SetMintSkipsGasDebitRiskForTest(false)()
 
 	newChain := func(t *testing.T) (*capChain, uint64) {
 		cfg := capConfig() // forks through Zanzibar Gamma, incl. Yap, from height 1
-		c := &capChain{t: t, cfg: cfg, proposer: newExecCapFactory(t, cfg), validator: newExecCapFactory(t, cfg)}
+		c := &capChain{t: t, cfg: cfg, proposer: newExecCapFactory(t, cfg, mintSetCodeTxs()), validator: newExecCapFactory(t, cfg)}
 		st, err := accountutil.AccountState(c.ctx(), c.validator, identityset.Address(11))
 		require.NoError(t, err)
 		return c, st.PendingNonceConsideringFreshAccount()
@@ -170,12 +175,10 @@ func TestMint_BundleNoncesAgainstBlockStart(t *testing.T) {
 // the block are left out, and an action that leaves nonces alone holds nobody
 // back.
 func TestMint_PoolNoncesAgainstBlockStart(t *testing.T) {
-	// these mint SetCode txs, which the mint otherwise holds back
-	defer SetMintSkipsGasDebitRiskForTest(false)()
 
 	newChain := func(t *testing.T) (*capChain, uint64) {
 		cfg := capConfig()
-		c := &capChain{t: t, cfg: cfg, proposer: newExecCapFactory(t, cfg), validator: newExecCapFactory(t, cfg)}
+		c := &capChain{t: t, cfg: cfg, proposer: newExecCapFactory(t, cfg, mintSetCodeTxs()), validator: newExecCapFactory(t, cfg)}
 		return c, c.pendingNonce(11)
 	}
 	transferFrom := func(c *capChain, signer int, nonce uint64, price int64) *action.SealedEnvelope {

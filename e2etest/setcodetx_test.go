@@ -20,6 +20,7 @@ import (
 
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
+	"github.com/iotexproject/iotex-core/v2/chainservice"
 	"github.com/iotexproject/iotex-core/v2/config"
 	"github.com/iotexproject/iotex-core/v2/pkg/unit"
 	"github.com/iotexproject/iotex-core/v2/pkg/util/assertions"
@@ -28,9 +29,13 @@ import (
 	"github.com/iotexproject/iotex-core/v2/testutil"
 )
 
+// mintSetCodeTxs has the node mint SetCode txs and actions from delegated
+// senders, which it otherwise holds back
+func mintSetCodeTxs() chainservice.BuildOption {
+	return chainservice.WithFactoryOptions(factory.DisableMintGasDebitRiskCheckOption())
+}
+
 func TestSetCodeTx_E2E(t *testing.T) {
-	// these mint SetCode txs, which the mint otherwise holds back
-	defer factory.SetMintSkipsGasDebitRiskForTest(false)()
 	r := require.New(t)
 	sender := identityset.Address(10).String()
 	senderSK := identityset.PrivateKey(10)
@@ -55,7 +60,7 @@ func TestSetCodeTx_E2E(t *testing.T) {
 	// the node-local admission list must not affect the execution check
 	cfg.ActPool.BlackList = nil
 	testutil.NormalizeGenesisHeights(&cfg.Genesis.Blockchain)
-	test := newE2ETest(t, cfg)
+	test := newE2ETest(t, cfg, mintSetCodeTxs())
 	defer test.teardown()
 	chainID := cfg.Chain.ID
 	evmNetworkID := cfg.Chain.EVMNetworkID
@@ -328,8 +333,6 @@ func TestSetCodeTx_E2E(t *testing.T) {
 // TestSetCodeTx_BatchTransfer tests the batch transfer scenario using EIP-7702 with Multicall
 // This demonstrates one of the key use cases of EIP-7702: executing multiple native token transfers in a single transaction
 func TestSetCodeTx_BatchTransfer(t *testing.T) {
-	// these mint SetCode txs, which the mint otherwise holds back
-	defer factory.SetMintSkipsGasDebitRiskForTest(false)()
 	r := require.New(t)
 	sender := identityset.Address(10).String()
 	senderSK := identityset.PrivateKey(10)
@@ -346,7 +349,7 @@ func TestSetCodeTx_BatchTransfer(t *testing.T) {
 	cfg.Genesis.YapBlockHeight = 1 // enable setcode tx from the start
 	cfg.Genesis.InitBalanceMap[sender] = unit.ConvertIotxToRau(1000000).String()
 	testutil.NormalizeGenesisHeights(&cfg.Genesis.Blockchain)
-	test := newE2ETest(t, cfg)
+	test := newE2ETest(t, cfg, mintSetCodeTxs())
 	defer test.teardown()
 	chainID := cfg.Chain.ID
 	evmNetworkID := cfg.Chain.EVMNetworkID
@@ -499,8 +502,6 @@ func TestSetCodeTx_BatchTransfer(t *testing.T) {
 // TestSetCodeTx_ERC20ApproveAndTransfer tests EIP-7702 with ERC20 approve + transfer in one transaction
 // This demonstrates the classic DEX use case: approve tokens and transfer them atomically
 func TestSetCodeTx_ERC20ApproveAndTransfer(t *testing.T) {
-	// these mint SetCode txs, which the mint otherwise holds back
-	defer factory.SetMintSkipsGasDebitRiskForTest(false)()
 	r := require.New(t)
 	sender := identityset.Address(10).String()
 	senderSK := identityset.PrivateKey(10)
@@ -517,7 +518,7 @@ func TestSetCodeTx_ERC20ApproveAndTransfer(t *testing.T) {
 	cfg.Genesis.YapBlockHeight = 1 // enable setcode tx from the start
 	cfg.Genesis.InitBalanceMap[sender] = unit.ConvertIotxToRau(1000000).String()
 	testutil.NormalizeGenesisHeights(&cfg.Genesis.Blockchain)
-	test := newE2ETest(t, cfg)
+	test := newE2ETest(t, cfg, mintSetCodeTxs())
 	defer test.teardown()
 	chainID := cfg.Chain.ID
 	evmNetworkID := cfg.Chain.EVMNetworkID
@@ -736,8 +737,6 @@ func TestSetCodeTx_ERC20ApproveAndTransfer(t *testing.T) {
 // TestSetCodeTx_GasSponsorship tests EIP-7702 gas sponsorship scenario
 // This demonstrates that a sponsor can pay gas fees for an EOA's transaction
 func TestSetCodeTx_GasSponsorship(t *testing.T) {
-	// these mint SetCode txs, which the mint otherwise holds back
-	defer factory.SetMintSkipsGasDebitRiskForTest(false)()
 	r := require.New(t)
 	cfg := initCfg(r)
 	cfg.API.GRPCPort = testutil.RandomPort()
@@ -762,7 +761,7 @@ func TestSetCodeTx_GasSponsorship(t *testing.T) {
 	tokenHolderEth := common.BytesToAddress(tokenHolder.Bytes())
 
 	testutil.NormalizeGenesisHeights(&cfg.Genesis.Blockchain)
-	test := newE2ETest(t, cfg)
+	test := newE2ETest(t, cfg, mintSetCodeTxs())
 	defer test.teardown()
 	chainID := cfg.Chain.ID
 	evmNetworkID := cfg.Chain.EVMNetworkID

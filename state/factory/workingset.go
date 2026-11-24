@@ -128,6 +128,9 @@ type (
 		mintOwnerOrOpChanged   bool            // a candidate's owner or operator changed in this block (mint only)
 		mintDeferred           map[string]bool // senders held back to the next block (mint only)
 		mintHoldBackSkips      int             // actions left out of the draft by mintHoldBackReason (mint only)
+		// mint only: do not leave out the actions mintHoldBackReason finds,
+		// set from DisableMintGasDebitRiskCheckOption
+		noMintHoldBack bool
 	}
 )
 
@@ -1401,24 +1404,8 @@ func (ws *workingSet) validateAndRun(
 	return true, true, nil, nil
 }
 
-var (
-	// _emptyCodeHash is the code hash an account keeps once its code is
-	// removed
-	_emptyCodeHash = hash.Hash256b(nil)
-	// _mintSkipsGasDebitRisk turns mintHoldBackReason on. Only tests of the
-	// mint with SetCode txs turn it off (see SetMintSkipsGasDebitRiskForTest).
-	_mintSkipsGasDebitRisk = true
-)
-
-// SetMintSkipsGasDebitRiskForTest sets whether the mint holds back SetCode txs
-// and actions from senders with code, and returns a function that restores
-// the previous setting. It is for tests of EIP-7702
-// that need SetCode txs minted; nodes never call it.
-func SetMintSkipsGasDebitRiskForTest(on bool) (restore func()) {
-	prev := _mintSkipsGasDebitRisk
-	_mintSkipsGasDebitRisk = on
-	return func() { _mintSkipsGasDebitRisk = prev }
-}
+// _emptyCodeHash is the code hash an account keeps once its code is removed
+var _emptyCodeHash = hash.Hash256b(nil)
 
 // mintHoldBackReason returns why the mint holds selp back from the draft
 // without running it, or "" if it can run it. The mint holds back
@@ -1431,7 +1418,7 @@ func SetMintSkipsGasDebitRiskForTest(on bool) (restore func()) {
 // delegation the chain did not already have. Block validation is unchanged:
 // blocks that include such actions stay valid.
 func (ws *workingSet) mintHoldBackReason(ctx context.Context, selp *action.SealedEnvelope) string {
-	if !_mintSkipsGasDebitRisk {
+	if ws.noMintHoldBack {
 		return ""
 	}
 	if selp.TxType() == action.SetCodeTxType || len(selp.Envelope.SetCodeAuthorizations()) > 0 {

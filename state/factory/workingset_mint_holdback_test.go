@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"math/big"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -507,4 +508,46 @@ func reflectName(selp *action.SealedEnvelope) string {
 		t = t.Elem()
 	}
 	return t.Name()
+}
+
+// TestMint_HoldBackOption checks that the hold-back is set per factory
+// at construction: a factory built with DisableMintGasDebitRiskCheckOption
+// mints a SetCode tx that a default factory leaves out, while both mint at
+// the same time.
+func TestMint_HoldBackOption(t *testing.T) {
+	r := require.New(t)
+	cfg := capConfig()
+	chains := []*capChain{
+		{t: t, cfg: cfg, proposer: newExecCapFactory(t, cfg), validator: newExecCapFactory(t, cfg)},
+		{t: t, cfg: cfg, proposer: newExecCapFactory(t, cfg, DisableMintGasDebitRiskCheckOption()), validator: newExecCapFactory(t, cfg)},
+	}
+	setCodes := make([]*action.SealedEnvelope, len(chains))
+	pools := make([]*mock_actpool.MockActPool, len(chains))
+	for i, c := range chains {
+		setCodes[i] = c.setCodeTo(_gdSponsor, _gdDelegated, c.pendingNonce(_gdSponsor), c.pendingNonce(_gdDelegated), common.BytesToAddress(identityset.Address(12).Bytes()))
+		pending := map[string][]*action.SealedEnvelope{identityset.Address(_gdSponsor).String(): {setCodes[i]}}
+		ap := mock_actpool.NewMockActPool(gomock.NewController(t))
+		ap.EXPECT().BundlePool().Return(nil).AnyTimes()
+		ap.EXPECT().PendingActionMap().Return(pending).AnyTimes()
+		pools[i] = ap
+	}
+	var (
+		wg   sync.WaitGroup
+		blks = make([]*block.Block, len(chains))
+		errs = make([]error, len(chains))
+	)
+	for i, c := range chains {
+		wg.Add(1)
+		go func(i int, c *capChain) {
+			defer wg.Done()
+			blks[i], errs[i] = c.proposer.Mint(c.ctx(), pools[i], _ccProducer)
+		}(i, c)
+	}
+	wg.Wait()
+	for i := range chains {
+		r.NoError(errs[i])
+		chains[i].commit(blks[i])
+	}
+	r.Empty(blockHashes(t, blks[0]), "left out by default")
+	r.Equal([]hash.Hash256{hashOf(t, setCodes[1])}, blockHashes(t, blks[1]), "minted with the option")
 }
