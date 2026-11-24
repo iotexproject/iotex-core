@@ -36,6 +36,7 @@ import (
 	accountutil "github.com/iotexproject/iotex-core/v2/action/protocol/account/util"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rewarding"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/staking"
 	"github.com/iotexproject/iotex-core/v2/actpool"
 	"github.com/iotexproject/iotex-core/v2/actpool/actioniterator"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
@@ -1351,6 +1352,17 @@ func (ws *workingSet) validateAndRun(
 	// after a candidate's owner or operator changed in this block, later
 	// candidate actions, and the rest of their senders' actions, wait
 	if ws.mintOwnerOrOpChanged && isCandidateAction(nextAction.Action()) {
+		if sender := nextAction.SenderAddress(); sender != nil {
+			ws.mintDeferred[sender.String()] = true
+		}
+		return false, false, nil, nil
+	}
+	// a same-block stake and unstake of a native bucket, and the rest of its
+	// sender's actions, wait for a later block
+	if reason, err := staking.MintSameBlockUnstakeRisk(ws, nextAction.Action(), protocol.MustGetBlockCtx(ctx).BlockTimeStamp); err != nil {
+		return true, false, nil, errors.Wrap(err, "failed to check a staking action during mint")
+	} else if reason != "" {
+		countMintSkip(reason, nextAction)
 		if sender := nextAction.SenderAddress(); sender != nil {
 			ws.mintDeferred[sender.String()] = true
 		}
