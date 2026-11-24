@@ -8,6 +8,7 @@ package staking
 import (
 	"time"
 
+	"github.com/iotexproject/iotex-address/address"
 	"github.com/pkg/errors"
 
 	"github.com/iotexproject/iotex-core/v2/action"
@@ -33,7 +34,7 @@ const (
 // held back to a later block by producers, together with later actions on
 // that bucket; validation is unchanged, so blocks from other producers are
 // still accepted.
-func MintSameBlockUnstakeRisk(sr protocol.StateReader, act action.Action, blockTime time.Time) (string, error) {
+func MintSameBlockUnstakeRisk(sr protocol.StateReader, caller address.Address, act action.Action, blockTime time.Time) (string, error) {
 	var (
 		index     uint64
 		isUnstake bool
@@ -63,14 +64,18 @@ func MintSameBlockUnstakeRisk(sr protocol.StateReader, act action.Action, blockT
 	if !bucket.isNative() {
 		return "", nil
 	}
-	unstaked := !bucket.UnstakeStartTime.IsZero() && !bucket.UnstakeStartTime.Equal(time.Unix(0, 0))
-	if unstaked && bucket.UnstakeStartTime.Equal(bucket.StakeStartTime) {
+	// an earlier same-block unstake set the unstake time equal to the stake
+	// time (a bucket restaked after an old unstake keeps an earlier one)
+	unstakeSet := !bucket.UnstakeStartTime.IsZero() && !bucket.UnstakeStartTime.Equal(time.Unix(0, 0))
+	if unstakeSet && bucket.UnstakeStartTime.Equal(bucket.StakeStartTime) {
 		return SameBlockUnstakedBucket, nil
 	}
 	// only an unstake that would go through leaves the bucket that way: one
-	// that is auto-staked or not mature yet fails as usual
-	if isUnstake && !unstaked && bucket.StakeStartTime.Equal(blockTime.UTC()) &&
-		!bucket.AutoStake && !blockTime.Before(bucket.StakeStartTime.Add(bucket.StakedDuration)) {
+	// by someone other than the owner, on an auto-staked, unstaked or not yet
+	// mature bucket fails as usual
+	if isUnstake && caller != nil && address.Equal(bucket.Owner, caller) && !bucket.isUnstaked() &&
+		bucket.StakeStartTime.Equal(blockTime.UTC()) && !bucket.AutoStake &&
+		!blockTime.Before(bucket.StakeStartTime.Add(bucket.StakedDuration)) {
 		return SameBlockUnstake, nil
 	}
 	return "", nil

@@ -1359,7 +1359,7 @@ func (ws *workingSet) validateAndRun(
 	}
 	// a same-block stake and unstake of a native bucket, and the rest of its
 	// sender's actions, wait for a later block
-	if reason, err := staking.MintSameBlockUnstakeRisk(ws, nextAction.Action(), protocol.MustGetBlockCtx(ctx).BlockTimeStamp); err != nil {
+	if reason, err := staking.MintSameBlockUnstakeRisk(ws, nextAction.SenderAddress(), nextAction.Action(), protocol.MustGetBlockCtx(ctx).BlockTimeStamp); err != nil {
 		return true, false, nil, errors.Wrap(err, "failed to check a staking action during mint")
 	} else if reason != "" {
 		countMintSkip(reason, nextAction)
