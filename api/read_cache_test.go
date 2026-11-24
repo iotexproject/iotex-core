@@ -112,8 +112,48 @@ func TestReadCacheConcurrent(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-	require.EqualValues(t, 8*512, c.total.Load())
+	require.Equal(t, 8*512, c.total)
 	require.LessOrEqual(t, c.c.Len(), _readCacheCapacity)
+}
+
+func TestReadCacheGeneration(t *testing.T) {
+	cache := NewReadCache()
+	key := hash.Hash160b([]byte("key"))
+	generation := cache.Generation()
+	cache.PutIfGeneration(key, []byte("value"), generation)
+	value, ok := cache.Get(key)
+	require.True(t, ok)
+	require.Equal(t, []byte("value"), value)
+	cache.Clear()
+	cache.PutIfGeneration(key, []byte("previous"), generation)
+	_, ok = cache.Get(key)
+	require.False(t, ok)
+	cache.PutIfGeneration(key, []byte("current"), cache.Generation())
+	value, ok = cache.Get(key)
+	require.True(t, ok)
+	require.Equal(t, []byte("current"), value)
+}
+
+func TestReadCacheConcurrentOperations(t *testing.T) {
+	cache := NewReadCache()
+	key := hash.Hash160b([]byte("key"))
+	var workers sync.WaitGroup
+	for range 4 {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for range 100 {
+				generation := cache.Generation()
+				cache.Get(key)
+				cache.PutIfGeneration(key, []byte("value"), generation)
+				cache.Clear()
+			}
+		}()
+	}
+	workers.Wait()
+	cache.Clear()
+	_, ok := cache.Get(key)
+	require.False(t, ok)
 }
 
 func TestReadCacheConcurrentGet(t *testing.T) {
@@ -140,6 +180,6 @@ func TestReadCacheConcurrentGet(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	r.EqualValues(2*workers*rounds, c.total.Load())
-	r.EqualValues(workers*rounds, c.hit.Load())
+	r.EqualValues(2*workers*rounds, c.total)
+	r.EqualValues(workers*rounds, c.hit)
 }

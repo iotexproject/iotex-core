@@ -1008,6 +1008,60 @@ func TestReverseActionsInBlock(t *testing.T) {
 	})
 }
 
+func TestReverseActionsInBlockPagination(t *testing.T) {
+	var (
+		actions  []*action.SealedEnvelope
+		receipts []*action.Receipt
+	)
+	for nonce := uint64(1); nonce <= 4; nonce++ {
+		selp, err := action.SignedTransfer(identityset.Address(1).String(), identityset.PrivateKey(0), nonce, big.NewInt(1), nil, 100000, big.NewInt(1))
+		require.NoError(t, err)
+		actHash, err := selp.Hash()
+		require.NoError(t, err)
+		actions = append(actions, selp)
+		receipts = append(receipts, &action.Receipt{ActionHash: actHash, GasConsumed: 10000})
+	}
+	blk, err := block.NewTestingBuilder().SetHeight(1).AddActions(actions...).SignAndBuild(identityset.PrivateKey(0))
+	require.NoError(t, err)
+	empty, err := block.NewTestingBuilder().SetHeight(2).SignAndBuild(identityset.PrivateKey(0))
+	require.NoError(t, err)
+
+	for _, test := range []struct {
+		name         string
+		blk          *block.Block
+		reverseStart uint64
+		count        uint64
+		indices      []uint32
+	}{
+		{name: "two actions", blk: &blk, count: 2, indices: []uint32{2, 3}},
+		{name: "two actions with offset", blk: &blk, reverseStart: 1, count: 2, indices: []uint32{1, 2}},
+		{name: "all actions", blk: &blk, count: 4, indices: []uint32{0, 1, 2, 3}},
+		{name: "count exceeds remaining actions", blk: &blk, reverseStart: 2, count: 4, indices: []uint32{0, 1}},
+		{name: "maximum count with offset", blk: &blk, reverseStart: 1, count: ^uint64(0), indices: []uint32{0, 1, 2}},
+		{name: "empty block", blk: &empty, count: 2},
+		{name: "reverse start equals size", blk: &blk, reverseStart: 4, count: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dao := mock_blockdao.NewMockBlockDAO(gomock.NewController(t))
+			core := &coreService{dao: dao}
+			if len(test.indices) > 0 {
+				dao.EXPECT().GetReceipts(test.blk.Height()).Return(receipts, nil)
+			}
+			result := core.reverseActionsInBlock(test.blk, test.reverseStart, test.count)
+			if len(test.indices) == 0 {
+				require.Nil(t, result)
+				return
+			}
+			require.Len(t, result, len(test.indices))
+			for i, index := range test.indices {
+				require.Equal(t, index, result[i].Index)
+				require.Equal(t, hex.EncodeToString(receipts[index].ActionHash[:]), result[i].ActHash)
+				require.True(t, proto.Equal(actions[index].Proto(), result[i].Action))
+			}
+		})
+	}
+}
+
 func TestActions(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()

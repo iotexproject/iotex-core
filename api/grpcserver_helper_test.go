@@ -106,6 +106,14 @@ func TestActionsInBlock(t *testing.T) {
 		r.Len(res, 5)
 	})
 
+	t.Run("count addition overflow", func(t *testing.T) {
+		res, err := actionsInBlock(blk, receipts, 3, math.MaxUint64-1)
+		require.NoError(t, err)
+		require.Len(t, res, 2)
+		require.Equal(t, uint32(3), res[0].Index)
+		require.Equal(t, uint32(4), res[1].Index)
+	})
+
 	t.Run("fewer receipts than actions does not panic", func(t *testing.T) {
 		// 5 actions but only the first 2 have receipts; the actions lacking a
 		// receipt must be skipped instead of triggering an index-out-of-range.

@@ -1091,6 +1091,7 @@ func TestGetFilterChanges(t *testing.T) {
 			{BlockHeight: 1, ActionHash: tsfhash},
 			{BlockHeight: 2, ActionHash: tsfhash},
 		}
+		core.EXPECT().RangeQueryLimit().Return(uint64(1000))
 		core.EXPECT().BlockByHeightRange(gomock.Any(), gomock.Any()).Return(
 			[]*apitypes.BlockWithReceipts{
 				{

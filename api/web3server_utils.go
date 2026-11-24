@@ -544,6 +544,10 @@ func (svr *web3Handler) blockNumberOrHashToHeight(bn rpc.BlockNumberOrHash) (uin
 		return uint64(blk.Block.Height()), true, nil
 	}
 
+	if bn.BlockNumber == nil {
+		return 0, false, errInvalidBlock
+	}
+
 	switch *bn.BlockNumber {
 	case rpc.SafeBlockNumber, rpc.FinalizedBlockNumber, rpc.LatestBlockNumber, rpc.PendingBlockNumber:
 		return 0, false, nil
@@ -636,6 +640,16 @@ func (svr *web3Handler) getLogQueryRange(fromStr, toStr string, logHeight uint64
 		hasNewLogs = true
 		return
 	}
+}
+
+// filterLocks bound lock storage while serializing operations on each filter ID.
+var filterLocks [256]sync.Mutex
+
+func lockFilter(filterID string) func() {
+	h := hash.Hash256b([]byte(filterID))
+	mu := &filterLocks[h[0]]
+	mu.Lock()
+	return mu.Unlock
 }
 
 func loadFilterFromCache(c apiCache, filterID string) (filterObject, error) {

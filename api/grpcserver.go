@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"math"
 	"math/big"
 	"net"
 	"strconv"
@@ -262,15 +261,8 @@ func actionsInBlock(blk *block.Block, receipts []*action.Receipt, start, count u
 	blkHash := hex.EncodeToString(h[:])
 	blkHeight := blk.Height()
 
+	count = min(count, uint64(len(blk.Actions))-start)
 	lastAction := start + count
-	if count == math.MaxUint64 {
-		// count = -1 means to get all actions
-		lastAction = uint64(len(blk.Actions))
-	} else {
-		if lastAction >= uint64(len(blk.Actions)) {
-			lastAction = uint64(len(blk.Actions))
-		}
-	}
 	for i := start; i < lastAction; i++ {
 		if i >= uint64(len(receipts)) {
 			// defensive guard: an action without a corresponding receipt is

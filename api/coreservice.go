@@ -170,6 +170,8 @@ type (
 		ActionsInActPool(actHashes []string) ([]*action.SealedEnvelope, error)
 		// BlockByHeightRange returns blocks within the height range
 		BlockByHeightRange(uint64, uint64) ([]*apitypes.BlockWithReceipts, error)
+		// RangeQueryLimit returns the maximum number of blocks per range query.
+		RangeQueryLimit() uint64
 		// BlockByHeight returns the block and its receipt from block height
 		BlockByHeight(uint64) (*apitypes.BlockWithReceipts, error)
 		// BlockByHash returns the block and its receipt
@@ -232,7 +234,7 @@ type (
 
 		// Historical methods
 		BalanceAt(ctx context.Context, addr address.Address, height uint64) (string, error)
-		// PendingNonceAt returns the pending nonce of an account at a specific height
+		// PendingNonceAt returns the next confirmed nonce of an account at a specific height
 		PendingNonceAt(ctx context.Context, addr address.Address, height uint64) (uint64, error)
 		// CodeAt returns the code at a specific address at a specific height
 		CodeAt(ctx context.Context, addr address.Address, height uint64) ([]byte, error)
@@ -410,19 +412,6 @@ func (core *coreService) BalanceAt(ctx context.Context, addr address.Address, he
 	ctx, span := tracer.NewSpan(context.Background(), "coreService.BalanceAt")
 	defer span.End()
 	addrStr := addr.String()
-	if height == 0 {
-		height = core.bc.TipHeight()
-	}
-	ctx, err := core.bc.ContextAtHeight(ctx, height)
-	if err != nil {
-		return "", status.Error(codes.Internal, err.Error())
-	}
-	bcCtx := protocol.MustGetBlockchainCtx(ctx)
-	ctx = protocol.WithBlockCtx(ctx, protocol.BlockCtx{
-		BlockHeight:    bcCtx.Tip.Height,
-		BlockTimeStamp: bcCtx.Tip.Timestamp,
-	})
-	ctx = protocol.WithFeatureCtx(ctx)
 	if addrStr == address.RewardingPoolAddr || addrStr == address.StakingBucketPoolAddr ||
 		addrStr == address.RewardingProtocol || addrStr == address.StakingProtocolAddr {
 		acc, _, err := core.getProtocolAccount(ctx, addrStr)
@@ -432,11 +421,12 @@ func (core *coreService) BalanceAt(ctx context.Context, addr address.Address, he
 		return acc.Balance, nil
 	}
 
-	ws, err := core.sf.WorkingSetAtHeight(ctx, height)
+	ctx, ws, err := core.workingSetAt(ctx, height)
 	if err != nil {
-		return "", status.Error(codes.Internal, err.Error())
+		return "", err
 	}
 	defer ws.Close()
+
 	state, err := accountutil.AccountState(ctx, ws, addr)
 	if err != nil {
 		return "", status.Error(codes.NotFound, err.Error())
@@ -698,9 +688,6 @@ func (core *coreService) PendingNonce(addr address.Address) (uint64, error) {
 }
 
 func (core *coreService) PendingNonceAt(ctx context.Context, addr address.Address, height uint64) (uint64, error) {
-	if height == 0 {
-		return core.ap.GetPendingNonce(addr.String())
-	}
 	ctx, err := core.bc.ContextAtHeight(ctx, height)
 	if err != nil {
 		return 0, status.Error(codes.Internal, err.Error())
@@ -774,6 +761,7 @@ func (core *coreService) readContract(
 	callerAddr address.Address,
 	elp action.Envelope) (string, *iotextypes.Receipt, error) {
 	// TODO: either moving readcache into the upper layer or change the storage format
+	generation := core.readCache.Generation()
 	if d, ok := core.readCache.Get(key); ok {
 		res := iotexapi.ReadContractResponse{}
 		if err := proto.Unmarshal(d, &res); err == nil {
@@ -795,8 +783,8 @@ func (core *coreService) readContract(
 		Data:    hex.EncodeToString(retval),
 		Receipt: receipt.ConvertToReceiptPb(),
 	}
-	if d, err := proto.Marshal(&res); err == nil {
-		core.readCache.Put(key, d)
+	if d, err := proto.Marshal(&res); err == nil && (archive || core.bc.TipHeight() == height) {
+		core.readCache.PutIfGeneration(key, d, generation)
 	}
 	return res.Data, res.Receipt, nil
 }
@@ -892,6 +880,10 @@ func (core *coreService) EpochMeta(epochNum uint64) (*iotextypes.EpochData, uint
 	if epochNum < 1 {
 		return nil, 0, nil, status.Error(codes.InvalidArgument, "epoch number cannot be less than one")
 	}
+	currentEpoch := rp.GetEpochNum(core.bc.TipHeight())
+	if epochNum > currentEpoch {
+		return nil, 0, nil, status.Errorf(codes.NotFound, "epoch number %d is larger than current epoch number %d", epochNum, currentEpoch)
+	}
 	epochHeight := rp.GetEpochHeight(epochNum)
 	gravityChainStartHeight, err := core.getGravityChainStartHeight(epochHeight)
 	if err != nil {
@@ -911,7 +903,13 @@ func (core *coreService) EpochMeta(epochNum uint64) (*iotextypes.EpochData, uint
 	methodName := []byte("ActiveBlockProducersByEpoch")
 	arguments := [][]byte{[]byte(strconv.FormatUint(epochNum, 10))}
 	height := strconv.FormatUint(epochHeight, 10)
-	data, _, err := core.readState(context.Background(), pp, height, methodName, arguments...)
+	if epochNum == currentEpoch || !core.archiveSupported {
+		height = ""
+	}
+	data, readHeight, err := core.readState(context.Background(), pp, height, methodName, arguments...)
+	if err == nil && !core.archiveSupported && epochNum < currentEpoch && rp.GetEpochNum(readHeight) != epochNum {
+		err = ErrArchiveNotSupported
+	}
 	if err != nil {
 		return nil, 0, nil, status.Error(codes.NotFound, err.Error())
 	}
@@ -927,7 +925,10 @@ func (core *coreService) EpochMeta(epochNum uint64) (*iotextypes.EpochData, uint
 	}
 
 	methodName = []byte("BlockProducersByEpoch")
-	data, _, err = core.readState(context.Background(), pp, height, methodName, arguments...)
+	data, readHeight, err = core.readState(context.Background(), pp, height, methodName, arguments...)
+	if err == nil && !core.archiveSupported && epochNum < currentEpoch && rp.GetEpochNum(readHeight) != epochNum {
+		err = ErrArchiveNotSupported
+	}
 	if err != nil {
 		return nil, 0, nil, status.Error(codes.NotFound, err.Error())
 	}
@@ -1179,6 +1180,7 @@ func (core *coreService) Stop(_ context.Context) error {
 }
 
 func (core *coreService) readState(ctx context.Context, p protocol.Protocol, height string, methodName []byte, arguments ...[]byte) ([]byte, uint64, error) {
+	generation := core.readCache.Generation()
 	key := ReadKey{
 		Name:   p.Name(),
 		Height: height,
@@ -1226,16 +1228,16 @@ func (core *coreService) readState(ctx context.Context, p protocol.Protocol, hei
 			d, h, err := p.ReadState(ctx, historySR, methodName, arguments...)
 			if err == nil {
 				key.Height = strconv.FormatUint(h, 10)
-				core.readCache.Put(key.Hash(), d)
+				core.readCache.PutIfGeneration(key.Hash(), d, generation)
 			}
 			return d, h, err
 		}
 	}
 	// TODO: need to distinguish user error and system error
 	d, h, err := p.ReadState(ctx, core.sf, methodName, arguments...)
-	if err == nil {
+	if err == nil && core.bc.TipHeight() == tipHeight {
 		key.Height = strconv.FormatUint(h, 10)
-		core.readCache.Put(key.Hash(), d)
+		core.readCache.PutIfGeneration(key.Hash(), d, generation)
 	}
 	return d, h, err
 }
@@ -1449,6 +1451,11 @@ func (core *coreService) BlockByHash(blkHash string) (*apitypes.BlockWithReceipt
 		Block:    blk,
 		Receipts: receipts,
 	}, nil
+}
+
+// RangeQueryLimit returns the maximum number of blocks per range query.
+func (core *coreService) RangeQueryLimit() uint64 {
+	return core.cfg.RangeQueryLimit
 }
 
 // BlockByHeightRange returns blocks within the height range
@@ -1677,15 +1684,15 @@ func (core *coreService) reverseActionsInBlock(blk *block.Block, reverseStart, c
 	blkHeight := blk.Height()
 
 	size := uint64(len(blk.Actions))
-	if reverseStart > size || count == 0 {
+	if reverseStart >= size || count == 0 {
 		return nil
 	}
 	start := uint64(0)
-	if size > reverseStart+count {
+	if size-reverseStart > count {
 		start = size - (reverseStart + count)
 	}
 	end := size - 1 - reverseStart
-	res := make([]*iotexapi.ActionInfo, 0, start-end+1)
+	res := make([]*iotexapi.ActionInfo, 0, end-start+1)
 	receipts, err := core.dao.GetReceipts(blkHeight)
 	if err != nil {
 		log.Logger("api").Debug("Skipping action due to failing to get receipt", zap.Error(err))
@@ -2434,20 +2441,26 @@ func (core *coreService) simulateExecution(
 }
 
 func (core *coreService) workingSetAt(ctx context.Context, height uint64) (context.Context, protocol.StateManagerWithCloser, error) {
+	var err error
 	if height == 0 {
-		height = core.bc.TipHeight()
+		ctx, err = core.bc.Context(ctx)
+	} else {
+		ctx, err = core.bc.ContextAtHeight(ctx, height)
 	}
-	ctx, err := core.bc.ContextAtHeight(ctx, height)
 	if err != nil {
 		return ctx, nil, status.Error(codes.Internal, err.Error())
 	}
 	bcCtx := protocol.MustGetBlockchainCtx(ctx)
-	ctx = protocol.WithBlockCtx(ctx, protocol.BlockCtx{
+	ctx = protocol.WithFeatureCtx(protocol.WithBlockCtx(ctx, protocol.BlockCtx{
 		BlockHeight:    bcCtx.Tip.Height,
 		BlockTimeStamp: bcCtx.Tip.Timestamp,
-	})
-	ctx = protocol.WithFeatureCtx(ctx)
-	ws, err := core.sf.WorkingSetAtHeight(ctx, height)
+	}))
+	var ws protocol.StateManagerWithCloser
+	if height == 0 {
+		ws, err = core.sf.WorkingSet(ctx)
+	} else {
+		ws, err = core.sf.WorkingSetAtHeight(ctx, height)
+	}
 	if err != nil {
 		return ctx, nil, status.Error(codes.Internal, err.Error())
 	}
@@ -2455,6 +2468,15 @@ func (core *coreService) workingSetAt(ctx context.Context, height uint64) (conte
 }
 
 func (core *coreService) traceBlock(ctx context.Context, blk *block.Block, config *tracers.TraceConfig) ([][]byte, []*action.Receipt, any, error) {
+	if blk == nil {
+		return nil, nil, nil, status.Error(codes.InvalidArgument, "block is nil")
+	}
+	if blk.Height() == 0 {
+		return nil, nil, nil, status.Error(codes.InvalidArgument, "tracing genesis block is not supported")
+	}
+	if blk.PublicKey() == nil {
+		return nil, nil, nil, status.Error(codes.InvalidArgument, "block public key is nil")
+	}
 	release, err := acquireTraceSlot()
 	if err != nil {
 		return nil, nil, nil, err

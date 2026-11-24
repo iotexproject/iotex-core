@@ -569,6 +569,20 @@ func (mr *MockCoreServiceMockRecorder) PendingNonceAt(ctx, addr, height any) *go
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PendingNonceAt", reflect.TypeOf((*MockCoreService)(nil).PendingNonceAt), ctx, addr, height)
 }
 
+// RangeQueryLimit mocks base method.
+func (m *MockCoreService) RangeQueryLimit() uint64 {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RangeQueryLimit")
+	ret0, _ := ret[0].(uint64)
+	return ret0
+}
+
+// RangeQueryLimit indicates an expected call of RangeQueryLimit.
+func (mr *MockCoreServiceMockRecorder) RangeQueryLimit() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RangeQueryLimit", reflect.TypeOf((*MockCoreService)(nil).RangeQueryLimit))
+}
+
 // RawBlocks mocks base method.
 func (m *MockCoreService) RawBlocks(startHeight, count uint64, withReceipts, withTransactionLogs bool) ([]*iotexapi.BlockInfo, error) {
 	m.ctrl.T.Helper()

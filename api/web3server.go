@@ -512,9 +512,19 @@ func (svr *web3Handler) getTransactionCount(in *gjson.Result) (interface{}, erro
 	if err != nil {
 		return nil, err
 	}
-	height, _, err := svr.blockNumberOrHashToHeight(rpc.BlockNumberOrHashWithNumber(bn))
+	height, explicit, err := svr.blockNumberOrHashToHeight(rpc.BlockNumberOrHashWithNumber(bn))
 	if err != nil {
 		return nil, err
+	}
+	if bn == rpc.PendingBlockNumber {
+		nonce, err := svr.coreService.PendingNonce(ioAddr)
+		if err != nil {
+			return nil, err
+		}
+		return uint64ToHex(nonce), nil
+	}
+	if !explicit {
+		height = svr.coreService.TipHeight()
 	}
 	pendingNonce, err := svr.coreService.PendingNonceAt(context.Background(), ioAddr, height)
 	if err != nil {
@@ -1069,9 +1079,13 @@ func (svr *web3Handler) getBlockReceipts(in *gjson.Result) (interface{}, error) 
 	if err != nil {
 		return nil, err
 	}
-	height, _, err := svr.blockNumberOrHashToHeight(bn)
+	height, explicit, err := svr.blockNumberOrHashToHeight(bn)
 	if err != nil {
 		return nil, err
+	}
+
+	if !explicit {
+		height = svr.coreService.TipHeight()
 	}
 
 	blk, err := svr.coreService.BlockByHeight(height)
@@ -1163,13 +1177,13 @@ func (svr *web3Handler) getTransactionByBlockHashAndIndex(in *gjson.Result) (int
 	}
 	blkHashHex := util.Remove0xPrefix(blkHashStr.String())
 	blk, err := svr.coreService.BlockByHash(blkHashHex)
-	if errors.Cause(err) == ErrNotFound {
-		return nil, nil
-	}
 	if err != nil {
+		if errors.Cause(err) == ErrNotFound {
+			return nil, nil
+		}
 		return nil, err
 	}
-	if idx >= uint64(len(blk.Receipts)) {
+	if blk == nil || blk.Block == nil || idx >= uint64(len(blk.Receipts)) || idx >= uint64(len(blk.Block.Actions)) {
 		return nil, nil
 	}
 	blkHash, err := hash.HexStringToHash256(blkHashHex)
@@ -1193,13 +1207,13 @@ func (svr *web3Handler) getTransactionByBlockNumberAndIndex(in *gjson.Result) (i
 		return nil, err
 	}
 	blk, err := svr.coreService.BlockByHeight(num)
-	if errors.Cause(err) == ErrNotFound {
-		return nil, nil
-	}
 	if err != nil {
+		if errors.Cause(err) == ErrNotFound {
+			return nil, nil
+		}
 		return nil, err
 	}
-	if idx >= uint64(len(blk.Receipts)) {
+	if blk == nil || blk.Block == nil || idx >= uint64(len(blk.Receipts)) || idx >= uint64(len(blk.Block.Actions)) {
 		return nil, nil
 	}
 	return svr.assembleConfirmedTransaction(blk.Block.HashBlock(), blk.Block.Actions[idx], blk.Receipts[idx])
@@ -1239,7 +1253,8 @@ func (svr *web3Handler) newFilter(filter *filterObject) (interface{}, error) {
 	if filter == nil {
 		return nil, errNullPointer
 	}
-	if _, err := svr.parseBlockNumber(filter.FromBlock); err != nil {
+	from, err := svr.parseBlockNumber(filter.FromBlock)
+	if err != nil {
 		return nil, errors.Wrapf(errUnkownType, "from: %s", filter.FromBlock)
 	}
 	if _, err := svr.parseBlockNumber(filter.ToBlock); err != nil {
@@ -1259,6 +1274,10 @@ func (svr *web3Handler) newFilter(filter *filterObject) (interface{}, error) {
 	}
 
 	// cache filter and return a random filter id
+	switch filter.FromBlock {
+	case "", _latestBlockNumber, _pendingBlockNumber, _safeBlockNumber, _finalizedBlockNumber:
+		filter.FromBlock = uint64ToHex(from)
+	}
 	filter.FilterType = "log"
 	objInByte, _ := json.Marshal(*filter)
 	return svr.installFilter(objInByte)
@@ -1299,7 +1318,9 @@ func (svr *web3Handler) uninstallFilter(in *gjson.Result) (interface{}, error) {
 	if !id.Exists() {
 		return nil, errInvalidFormat
 	}
-	return svr.cache.Del(util.Remove0xPrefix(id.String())), nil
+	filterID := util.Remove0xPrefix(id.String())
+	defer lockFilter(filterID)()
+	return svr.cache.Del(filterID), nil
 }
 
 func (svr *web3Handler) getFilterChanges(in *gjson.Result) (interface{}, error) {
@@ -1308,6 +1329,7 @@ func (svr *web3Handler) getFilterChanges(in *gjson.Result) (interface{}, error) 
 		return nil, errInvalidFormat
 	}
 	filterID := util.Remove0xPrefix(id.String())
+	defer lockFilter(filterID)()
 	filterObj, err := loadFilterFromCache(svr.cache, filterID)
 	if err != nil {
 		return nil, err
@@ -1342,16 +1364,17 @@ func (svr *web3Handler) getFilterChanges(in *gjson.Result) (interface{}, error) 
 		if !hasNewLogs {
 			return []*getLogsResult{}, nil
 		}
+		to = min(to, tipHeight)
 		logs, err := svr.getLogsWithFilter(from, to, filterObj.Address, filterObj.Topics)
 		if err != nil {
 			return nil, err
 		}
-		ret, newLogHeight = logs, tipHeight+1
+		ret, newLogHeight = logs, to+1
 	case "block":
 		if filterObj.LogHeight > tipHeight {
 			return []string{}, nil
 		}
-		queryCount := tipHeight - filterObj.LogHeight + 1
+		queryCount := min(tipHeight-filterObj.LogHeight+1, svr.coreService.RangeQueryLimit())
 		blkStores, err := svr.coreService.BlockByHeightRange(filterObj.LogHeight, queryCount)
 		if err != nil {
 			return nil, err
@@ -1381,6 +1404,7 @@ func (svr *web3Handler) getFilterLogs(in *gjson.Result) (interface{}, error) {
 		return nil, errInvalidFormat
 	}
 	filterID := util.Remove0xPrefix(id.String())
+	defer lockFilter(filterID)()
 	filterObj, err := loadFilterFromCache(svr.cache, filterID)
 	if err != nil {
 		return nil, err
@@ -1516,9 +1540,12 @@ func (svr *web3Handler) traceBlockByNumber(ctx context.Context, in *gjson.Result
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to parse block number")
 	}
-	height, _, err := svr.blockNumberOrHashToHeight(blkNum)
+	height, explicit, err := svr.blockNumberOrHashToHeight(blkNum)
 	if err != nil {
 		return nil, err
+	}
+	if !explicit {
+		height = svr.coreService.TipHeight()
 	}
 	tracer := parseTracerConfig(&tracerParam)
 	_, _, results, err := svr.coreService.TraceBlockByNumber(ctx, height, tracer)

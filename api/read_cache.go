@@ -2,7 +2,7 @@ package api
 
 import (
 	"encoding/json"
-	"sync/atomic"
+	"sync"
 
 	lru "github.com/hashicorp/golang-lru"
 	"github.com/iotexproject/go-pkgs/hash"
@@ -24,7 +24,9 @@ type (
 
 	// ReadCache stores read results
 	ReadCache struct {
-		total, hit atomic.Int64
+		mu         sync.Mutex
+		generation uint64
+		total, hit int
 		c          *lru.Cache
 	}
 )
@@ -45,23 +47,47 @@ func NewReadCache() *ReadCache {
 
 // Get reads according to key
 func (rc *ReadCache) Get(key hash.Hash160) ([]byte, bool) {
-	total := rc.total.Add(1)
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	rc.total++
 	d, ok := rc.c.Get(key)
 	if !ok {
 		return nil, false
 	}
-	if hit := rc.hit.Add(1); hit%100 == 0 {
-		log.Logger("api").Info("API cache hit", zap.Int64("total", total), zap.Int64("hit", hit))
+	rc.hit++
+	if rc.hit%100 == 0 {
+		log.Logger("api").Info("API cache hit", zap.Int("total", rc.total), zap.Int("hit", rc.hit))
 	}
 	return d.([]byte), true
 }
 
 // Put writes according to key
 func (rc *ReadCache) Put(key hash.Hash160, value []byte) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
 	rc.c.Add(key, value)
 }
 
 // Clear clears the cache
 func (rc *ReadCache) Clear() {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	rc.generation++
 	rc.c.Purge()
+}
+
+// Generation returns the current cache generation.
+func (rc *ReadCache) Generation() uint64 {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	return rc.generation
+}
+
+// PutIfGeneration stores a result if the cache has not been cleared since the read began.
+func (rc *ReadCache) PutIfGeneration(key hash.Hash160, value []byte, generation uint64) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if rc.generation == generation {
+		rc.c.Add(key, value)
+	}
 }
