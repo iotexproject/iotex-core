@@ -524,7 +524,11 @@ func (svr *web3Handler) getTransactionCount(in *gjson.Result) (interface{}, erro
 		return uint64ToHex(nonce), nil
 	}
 	if !explicit {
-		height = svr.coreService.TipHeight()
+		nonce, err := svr.coreService.ConfirmedNonce(context.Background(), ioAddr)
+		if err != nil {
+			return nil, err
+		}
+		return uint64ToHex(nonce), nil
 	}
 	pendingNonce, err := svr.coreService.PendingNonceAt(context.Background(), ioAddr, height)
 	if err != nil {

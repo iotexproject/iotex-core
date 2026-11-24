@@ -236,6 +236,8 @@ type (
 		BalanceAt(ctx context.Context, addr address.Address, height uint64) (string, error)
 		// PendingNonceAt returns the next confirmed nonce of an account at a specific height
 		PendingNonceAt(ctx context.Context, addr address.Address, height uint64) (uint64, error)
+		// ConfirmedNonce returns the next confirmed nonce of an account in the latest state
+		ConfirmedNonce(ctx context.Context, addr address.Address) (uint64, error)
 		// CodeAt returns the code at a specific address at a specific height
 		CodeAt(ctx context.Context, addr address.Address, height uint64) ([]byte, error)
 		// ReadContractStorageAt reads contract's storage at a specific height
@@ -685,6 +687,26 @@ func (core *coreService) SendAction(ctx context.Context, in *iotextypes.Action) 
 
 func (core *coreService) PendingNonce(addr address.Address) (uint64, error) {
 	return core.ap.GetPendingNonce(addr.String())
+}
+
+// ConfirmedNonce returns the next confirmed nonce of an account in the latest
+// state, the state that BalanceAt serves for "latest". It does not go through
+// TipHeight, which is capped at the action indexer's height: while the indexer
+// lags the state, a non-archive node rejects that height as historical.
+func (core *coreService) ConfirmedNonce(ctx context.Context, addr address.Address) (uint64, error) {
+	ctx, ws, err := core.workingSetAt(ctx, 0)
+	if err != nil {
+		return 0, err
+	}
+	defer ws.Close()
+	confirmedState, err := accountutil.AccountState(ctx, ws, addr)
+	if err != nil {
+		return 0, status.Error(codes.Internal, err.Error())
+	}
+	if protocol.MustGetFeatureCtx(ctx).UseZeroNonceForFreshAccount {
+		return confirmedState.PendingNonceConsideringFreshAccount(), nil
+	}
+	return confirmedState.PendingNonce(), nil
 }
 
 func (core *coreService) PendingNonceAt(ctx context.Context, addr address.Address, height uint64) (uint64, error) {

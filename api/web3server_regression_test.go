@@ -69,13 +69,16 @@ func TestGetTransactionCountBlockTags(t *testing.T) {
 				height = 5
 			case "0x0":
 				height = 0
-			default:
-				core.EXPECT().TipHeight().Return(height)
 			}
-			if tag == "pending" {
+			switch tag {
+			case "pending":
 				core.EXPECT().PendingNonce(gomock.Any()).Return(nonce, nil)
-			} else {
+			case "0x5", "0x0":
 				core.EXPECT().PendingNonceAt(gomock.Any(), gomock.Any(), height).Return(nonce, nil)
+			default:
+				// latest-like tags read the latest state directly, not the
+				// indexer-capped TipHeight
+				core.EXPECT().ConfirmedNonce(gomock.Any(), gomock.Any()).Return(nonce, nil)
 			}
 			params := `"0xDa7e12Ef57c236a06117c5e0d04a228e7181CF36"`
 			if tag != "" {

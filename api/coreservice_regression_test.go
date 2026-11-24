@@ -236,6 +236,23 @@ func TestReadContractCacheDuringCommit(t *testing.T) {
 	}
 }
 
+// "latest" is served from the latest working set, never from a height: the
+// API tip is capped at the indexer height, which a non-archive node rejects as
+// historical while the indexer lags the state.
+func TestConfirmedNonceReadsLatestState(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	bc := mock_blockchain.NewMockBlockchain(ctrl)
+	sf := mock_factory.NewMockFactory(ctrl)
+	core := &coreService{bc: bc, sf: sf}
+	ws := &accountReadWorkingSet{}
+	bc.EXPECT().Context(gomock.Any()).Return(readTestContext(10), nil)
+	sf.EXPECT().WorkingSet(gomock.Any()).Return(ws, nil)
+	nonce, err := core.ConfirmedNonce(context.Background(), identityset.Address(0))
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), nonce)
+	require.True(t, ws.closed)
+}
+
 func TestConfirmedNonceAtGenesis(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	bc := mock_blockchain.NewMockBlockchain(ctrl)
