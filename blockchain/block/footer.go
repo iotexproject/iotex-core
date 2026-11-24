@@ -36,26 +36,28 @@ func (f *Footer) Proto() *iotextypes.BlockFooter {
 // ConvertFromBlockFooterPb converts BlockFooter to BlockFooter
 func (f *Footer) ConvertFromBlockFooterPb(pb *iotextypes.BlockFooter) error {
 	if pb == nil {
+		*f = Footer{}
 		return nil
 	}
+	var next Footer
 	if err := pb.GetTimestamp().CheckValid(); err != nil {
 		return err
 	}
 	commitTime := pb.GetTimestamp().AsTime()
-	f.commitTime = commitTime
+	next.commitTime = commitTime
 	pbEndorsements := pb.GetEndorsements()
-	if pbEndorsements == nil {
-		return nil
+	if pbEndorsements != nil {
+		next.endorsements = make([]*endorsement.Endorsement, 0, len(pbEndorsements))
 	}
-	f.endorsements = []*endorsement.Endorsement{}
 	for _, ePb := range pbEndorsements {
 		e := &endorsement.Endorsement{}
 		if err := e.LoadProto(ePb); err != nil {
 			return err
 		}
-		f.endorsements = append(f.endorsements, e)
+		next.endorsements = append(next.endorsements, e)
 	}
 
+	*f = next
 	return nil
 }
 
@@ -66,7 +68,7 @@ func (f *Footer) CommitTime() time.Time {
 
 // Endorsements returns the number of commit endorsements froms delegates
 func (f *Footer) Endorsements() []*endorsement.Endorsement {
-	return f.endorsements
+	return append([]*endorsement.Endorsement(nil), f.endorsements...)
 }
 
 // Serialize returns the serialized byte stream of the block footer

@@ -158,7 +158,11 @@ func (act *AbstractAction) fromProto(pb *iotextypes.ActionCore) error {
 		}
 	}
 	if acl := pb.GetAccessList(); acl != nil {
-		act.accessList = fromAccessListProto(acl)
+		accessList, err := fromAccessListProto(acl)
+		if err != nil {
+			return err
+		}
+		act.accessList = accessList
 	}
 	return nil
 }

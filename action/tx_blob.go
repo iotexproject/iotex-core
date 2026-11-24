@@ -205,7 +205,11 @@ func (tx *BlobTx) fromProto(pb *iotextypes.ActionCore) error {
 	tx.chainID = pb.GetChainID()
 	tx.gasFeeCap = feeCap
 	tx.gasTipCap = tipCap
-	tx.accessList = fromAccessListProto(pb.GetAccessList())
+	accessList, err := fromAccessListProto(pb.GetAccessList())
+	if err != nil {
+		return err
+	}
+	tx.accessList = accessList
 	tx.blob = blobData
 	return nil
 }

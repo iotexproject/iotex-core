@@ -282,7 +282,7 @@ func (etx *txContainer) Unfold(selp *SealedEnvelope, ctx context.Context, checke
 	}
 	selp.Envelope = elp
 	selp.encoding = encoding
-	selp.hash = hash.ZeroHash256
+	selp.hash = nil
 	selp.srcAddress = nil
 	return nil
 }

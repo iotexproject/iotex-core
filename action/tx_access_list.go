@@ -136,12 +136,15 @@ func toAccessListProto(list types.AccessList) []*iotextypes.AccessTuple {
 	return proto
 }
 
-func fromAccessListProto(list []*iotextypes.AccessTuple) types.AccessList {
+func fromAccessListProto(list []*iotextypes.AccessTuple) (types.AccessList, error) {
 	if len(list) == 0 {
-		return nil
+		return nil, nil
 	}
 	accessList := make(types.AccessList, len(list))
 	for i, v := range list {
+		if v == nil {
+			return nil, errors.Wrap(ErrInvalidProto, "nil access tuple")
+		}
 		accessList[i].Address = common.HexToAddress(v.Address)
 		if numKey := len(v.StorageKeys); numKey > 0 {
 			accessList[i].StorageKeys = make([]common.Hash, numKey)
@@ -152,7 +155,7 @@ func fromAccessListProto(list []*iotextypes.AccessTuple) types.AccessList {
 			accessList[i].StorageKeys = []common.Hash{}
 		}
 	}
-	return accessList
+	return accessList, nil
 }
 
 func (tx *AccessListTx) fromProto(pb *iotextypes.ActionCore) error {
@@ -169,7 +172,11 @@ func (tx *AccessListTx) fromProto(pb *iotextypes.ActionCore) error {
 	tx.nonce = pb.GetNonce()
 	tx.gasLimit = pb.GetGasLimit()
 	tx.gasPrice = &gasPrice
-	tx.accessList = fromAccessListProto(pb.GetAccessList())
+	accessList, err := fromAccessListProto(pb.GetAccessList())
+	if err != nil {
+		return err
+	}
+	tx.accessList = accessList
 	return nil
 }
 

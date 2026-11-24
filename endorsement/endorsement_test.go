@@ -50,3 +50,14 @@ func TestEndorsement_LoadProto_InvalidEndorser(t *testing.T) {
 	})
 	r.Error(err)
 }
+
+func TestVerifyEndorsementNilInputs(t *testing.T) {
+	require.False(t, VerifyEndorsement(nil, nil))
+	require.False(t, VerifyEndorsement(nil, &Endorsement{}))
+	require.False(t, VerifyEndorsement(testDocument{}, nil))
+	require.False(t, VerifyEndorsement(testDocument{}, &Endorsement{}))
+}
+
+type testDocument struct{}
+
+func (testDocument) Hash() ([]byte, error) { return []byte("document"), nil }

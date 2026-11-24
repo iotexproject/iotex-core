@@ -7,6 +7,7 @@ package poll
 
 import (
 	"context"
+	"strconv"
 
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-address/address"
@@ -115,12 +116,28 @@ func (p *lifeLongDelegatesProtocol) ReadState(
 	}
 	switch string(method) {
 	case "CandidatesByEpoch":
-		fallthrough
-	case "BlockProducersByEpoch":
-		fallthrough
-	case "ActiveBlockProducersByEpoch":
-		bp, err := p.readBlockProducers()
+		bp, err := p.delegates.Serialize()
 		return bp, height, err
+	case "BlockProducersByEpoch":
+		rp := rolldpos.MustGetProtocol(protocol.MustGetRegistry(ctx))
+		producers := p.delegates[:min(len(p.delegates), int(rp.NumCandidateDelegates()))]
+		bp, err := producers.Serialize()
+		return bp, height, err
+	case "ActiveBlockProducersByEpoch":
+		rp := rolldpos.MustGetProtocol(protocol.MustGetRegistry(ctx))
+		epoch := rp.GetEpochNum(height)
+		if len(args) > 1 {
+			return nil, height, errors.New("invalid number of arguments")
+		}
+		if len(args) == 1 {
+			epoch, err = strconv.ParseUint(string(args[0]), 10, 64)
+			if err != nil {
+				return nil, height, err
+			}
+		}
+		bp := p.activeBlockProducers(ctx, rp.GetEpochHeight(epoch))
+		data, err := bp.Serialize()
+		return data, height, err
 	case "GetGravityChainStartHeight":
 		if len(args) != 1 {
 			return nil, uint64(0), errors.Errorf("invalid number of arguments %d", len(args))
@@ -146,11 +163,22 @@ func (p *lifeLongDelegatesProtocol) Name() string {
 	return _protocolID
 }
 
-func (p *lifeLongDelegatesProtocol) readBlockProducers() ([]byte, error) {
-	return p.delegates.Serialize()
+func (p *lifeLongDelegatesProtocol) readActiveBlockProducers(ctx context.Context, sr protocol.StateReader, readFromNext bool) (state.CandidateList, error) {
+	rp := rolldpos.MustGetProtocol(protocol.MustGetRegistry(ctx))
+	targetHeight, err := sr.Height()
+	if err != nil {
+		return nil, err
+	}
+	// make sure it's epochStartHeight
+	targetEpochStartHeight := rp.GetEpochHeight(rp.GetEpochNum(targetHeight))
+	if readFromNext {
+		targetEpochNum := rp.GetEpochNum(targetEpochStartHeight) + 1
+		targetEpochStartHeight = rp.GetEpochHeight(targetEpochNum) // next epoch start height
+	}
+	return p.activeBlockProducers(ctx, targetEpochStartHeight), nil
 }
 
-func (p *lifeLongDelegatesProtocol) readActiveBlockProducers(ctx context.Context, sr protocol.StateReader, readFromNext bool) (state.CandidateList, error) {
+func (p *lifeLongDelegatesProtocol) activeBlockProducers(ctx context.Context, targetEpochStartHeight uint64) state.CandidateList {
 	var blockProducerList []string
 	rp := rolldpos.MustGetProtocol(protocol.MustGetRegistry(ctx))
 	blockProducerMap := make(map[string]*state.Candidate)
@@ -162,16 +190,6 @@ func (p *lifeLongDelegatesProtocol) readActiveBlockProducers(ctx context.Context
 		blockProducerList = append(blockProducerList, bp.Address)
 		blockProducerMap[bp.Address] = bp
 	}
-	targetHeight, err := sr.Height()
-	if err != nil {
-		return nil, err
-	}
-	// make sure it's epochStartHeight
-	targetEpochStartHeight := rp.GetEpochHeight(rp.GetEpochNum(targetHeight))
-	if readFromNext {
-		targetEpochNum := rp.GetEpochNum(targetEpochStartHeight) + 1
-		targetEpochStartHeight = rp.GetEpochHeight(targetEpochNum) // next epoch start height
-	}
 	crypto.SortCandidates(blockProducerList, targetEpochStartHeight, crypto.CryptoSeed)
 	// TODO: if the number of delegates is smaller than expected, should it return error or not?
 	length := min(len(blockProducerList), int(rp.NumDelegates()))
@@ -180,5 +198,5 @@ func (p *lifeLongDelegatesProtocol) readActiveBlockProducers(ctx context.Context
 	for i := 0; i < length; i++ {
 		activeBlockProducers = append(activeBlockProducers, blockProducerMap[blockProducerList[i]])
 	}
-	return activeBlockProducers, nil
+	return activeBlockProducers
 }

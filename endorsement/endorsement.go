@@ -91,6 +91,9 @@ func VerifyEndorsedDocument(endorsedDoc EndorsedDocument) bool {
 
 // VerifyEndorsement checks the signature in an endorsement against a document
 func VerifyEndorsement(doc Document, en *Endorsement) bool {
+	if doc == nil || en == nil || en.endorser == nil {
+		return false
+	}
 	hash, err := hashDocWithTime(doc, en.Timestamp())
 	if err != nil {
 		return false

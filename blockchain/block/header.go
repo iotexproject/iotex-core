@@ -83,7 +83,19 @@ func (h *Header) ReceiptRoot() hash.Hash256 { return h.receiptRoot }
 func (h *Header) HashBlock() hash.Hash256 { return h.HashHeader() }
 
 // LogsBloomfilter return the bloom filter for all contract log events
-func (h *Header) LogsBloomfilter() bloom.BloomFilter { return h.logsBloom }
+func (h *Header) LogsBloomfilter() bloom.BloomFilter {
+	if h.logsBloom == nil {
+		return nil
+	}
+	filter, err := bloom.NewBloomFilterLegacy(uint(h.logsBloom.Size()), uint(h.logsBloom.NumHash()))
+	if err != nil {
+		panic(err)
+	}
+	if err := filter.FromBytes(h.logsBloom.Bytes()); err != nil {
+		panic(err)
+	}
+	return filter
+}
 
 // BaseFee returns the baseFee of the block
 func (h *Header) BaseFee() *big.Int {
@@ -111,7 +123,7 @@ func (h *Header) Proto() *iotextypes.BlockHeader {
 
 	if h.height > 0 {
 		header.ProducerPubkey = h.pubkey.Bytes()
-		header.Signature = h.blockSig
+		header.Signature = append([]byte(nil), h.blockSig...)
 	}
 	return &header
 }
@@ -124,15 +136,15 @@ func (h *Header) BlockHeaderCoreProto() *iotextypes.BlockHeaderCore {
 		Height:           h.height,
 		GasUsed:          h.gasUsed,
 		Timestamp:        ts,
-		PrevBlockHash:    h.prevBlockHash[:],
-		TxRoot:           h.txRoot[:],
-		DeltaStateDigest: h.deltaStateDigest[:],
-		ReceiptRoot:      h.receiptRoot[:],
+		PrevBlockHash:    append([]byte(nil), h.prevBlockHash[:]...),
+		TxRoot:           append([]byte(nil), h.txRoot[:]...),
+		DeltaStateDigest: append([]byte(nil), h.deltaStateDigest[:]...),
+		ReceiptRoot:      append([]byte(nil), h.receiptRoot[:]...),
 		BlobGasUsed:      h.blobGasUsed,
 		ExcessBlobGas:    h.excessBlobGas,
 	}
 	if h.logsBloom != nil {
-		header.LogsBloom = h.logsBloom.Bytes()
+		header.LogsBloom = append([]byte(nil), h.logsBloom.Bytes()...)
 	}
 	if h.baseFee != nil {
 		header.BaseFee = h.baseFee.Bytes()
@@ -142,17 +154,19 @@ func (h *Header) BlockHeaderCoreProto() *iotextypes.BlockHeaderCore {
 
 // LoadFromBlockHeaderProto loads from protobuf
 func (h *Header) LoadFromBlockHeaderProto(pb *iotextypes.BlockHeader) error {
-	if err := h.loadFromBlockHeaderCoreProto(pb.GetCore()); err != nil {
+	var next Header
+	if err := next.loadFromBlockHeaderCoreProto(pb.GetCore()); err != nil {
 		return err
 	}
 	sig := pb.GetSignature()
-	h.blockSig = make([]byte, len(sig))
-	copy(h.blockSig, sig)
+	next.blockSig = make([]byte, len(sig))
+	copy(next.blockSig, sig)
 	pubKey, err := crypto.BytesToPublicKey(pb.GetProducerPubkey())
 	if err != nil {
 		return err
 	}
-	h.pubkey = pubKey
+	next.pubkey = pubKey
+	*h = next
 	return nil
 }
 

@@ -92,8 +92,16 @@ func (tx *SetCodeTx) fromProto(pb *iotextypes.ActionCore) error {
 	tx.chainID = pb.GetChainID()
 	tx.gasFeeCap = feeCap
 	tx.gasTipCap = tipCap
-	tx.accessList = fromAccessListProto(pb.GetAccessList())
+	accessList, err := fromAccessListProto(pb.GetAccessList())
+	if err != nil {
+		return err
+	}
+	tx.accessList = accessList
+	tx.authList = nil
 	for _, authProto := range pb.GetSetCodeAuthList() {
+		if authProto == nil {
+			return errors.Wrap(ErrInvalidProto, "nil set code authorization")
+		}
 		auth := types.SetCodeAuthorization{
 			ChainID: *uint256.NewInt(uint64(authProto.ChainID)),
 			Address: common.BytesToAddress(authProto.Address),

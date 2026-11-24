@@ -3,6 +3,8 @@ package action
 import (
 	"bytes"
 	"encoding/hex"
+	"sync/atomic"
+	"unsafe"
 
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/iotexproject/go-pkgs/crypto"
@@ -24,8 +26,11 @@ type SealedEnvelope struct {
 	evmNetworkID uint32
 	srcPubkey    crypto.PublicKey
 	signature    []byte
-	srcAddress   address.Address
-	hash         hash.Hash256
+
+	// Cache pointers publish immutable values. Use pointer operations rather than
+	// atomic.Pointer fields, whose noCopy marker would prevent envelope copies.
+	srcAddress *address.Address
+	hash       *hash.Hash256
 }
 
 // envelopeHash returns the raw hash of embedded Envelope (this is the hash to be signed)
@@ -66,14 +71,17 @@ func (sealed *SealedEnvelope) envelopeHash() (hash.Hash256, error) {
 // Hash returns the hash value of SealedEnvelope.
 // an all-0 return value means the transaction is invalid
 func (sealed *SealedEnvelope) Hash() (hash.Hash256, error) {
-	if sealed.hash == hash.ZeroHash256 {
-		hashVal, hashErr := sealed.calcHash()
-		if hashErr == nil {
-			sealed.hash = hashVal
-		}
-		return sealed.hash, hashErr
+	if cached := (*hash.Hash256)(atomic.LoadPointer((*unsafe.Pointer)(unsafe.Pointer(&sealed.hash)))); cached != nil {
+		return *cached, nil
 	}
-	return sealed.hash, nil
+	hashVal, err := sealed.calcHash()
+	if err != nil {
+		return hash.ZeroHash256, err
+	}
+	if hashVal != hash.ZeroHash256 {
+		atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&sealed.hash)), unsafe.Pointer(&hashVal))
+	}
+	return hashVal, nil
 }
 
 func (sealed *SealedEnvelope) calcHash() (hash.Hash256, error) {
@@ -106,10 +114,14 @@ func (sealed *SealedEnvelope) SrcPubkey() crypto.PublicKey { return sealed.srcPu
 
 // SenderAddress returns address of the source public key
 func (sealed *SealedEnvelope) SenderAddress() address.Address {
-	if sealed.srcAddress == nil {
-		sealed.srcAddress = sealed.srcPubkey.Address()
+	if cached := (*address.Address)(atomic.LoadPointer((*unsafe.Pointer)(unsafe.Pointer(&sealed.srcAddress)))); cached != nil {
+		return *cached
 	}
-	return sealed.srcAddress
+	addr := sealed.srcPubkey.Address()
+	if addr != nil {
+		atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&sealed.srcAddress)), unsafe.Pointer(&addr))
+	}
+	return addr
 }
 
 // Signature returns signature bytes
@@ -134,7 +146,7 @@ func (sealed *SealedEnvelope) Proto() *iotextypes.Action {
 	return &iotextypes.Action{
 		Core:         sealed.Envelope.Proto(),
 		SenderPubKey: sealed.srcPubkey.Bytes(),
-		Signature:    sealed.signature,
+		Signature:    sealed.Signature(),
 		Encoding:     sealed.encoding,
 	}
 }
@@ -143,7 +155,7 @@ func (sealed *SealedEnvelope) protoForHash() *iotextypes.Action {
 	return &iotextypes.Action{
 		Core:         sealed.Envelope.ProtoForHash(),
 		SenderPubKey: sealed.srcPubkey.Bytes(),
-		Signature:    sealed.signature,
+		Signature:    sealed.Signature(),
 		Encoding:     sealed.encoding,
 	}
 }
@@ -215,8 +227,8 @@ func (sealed *SealedEnvelope) loadProto(pbAct *iotextypes.Action, evmID uint32) 
 	sealed.signature = make([]byte, sigSize)
 	copy(sealed.signature, pbAct.GetSignature())
 	sealed.encoding = encoding
-	sealed.hash = hash.ZeroHash256
-	sealed.srcAddress = nil
+	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&sealed.hash)), nil)
+	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&sealed.srcAddress)), nil)
 	return nil
 }
 

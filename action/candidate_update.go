@@ -35,8 +35,8 @@ var (
 	// fields. Required post-fork (EnforceBLSPoP gate) — the handler rejects
 	// updates that rotate the blsPubKey without a fresh PoP.
 	_candidateUpdateWithBLSAndPoPMethod abi.Method
-	_candidateUpdateWithBLSEvent  abi.Event
-	_                             EthCompatibleAction = (*CandidateUpdate)(nil)
+	_candidateUpdateWithBLSEvent        abi.Event
+	_                                   EthCompatibleAction = (*CandidateUpdate)(nil)
 )
 
 // CandidateUpdate is the action to update a candidate
@@ -202,15 +202,16 @@ func (cu *CandidateUpdate) LoadProto(pbAct *iotextypes.CandidateBasicInfo) error
 	if pbAct == nil {
 		return ErrNilProto
 	}
+	var next CandidateUpdate
 
-	cu.name = pbAct.GetName()
+	next.name = pbAct.GetName()
 
 	if len(pbAct.GetOperatorAddress()) > 0 {
 		operatorAddr, err := address.FromString(pbAct.GetOperatorAddress())
 		if err != nil {
 			return err
 		}
-		cu.operatorAddress = operatorAddr
+		next.operatorAddress = operatorAddr
 	}
 
 	if len(pbAct.GetRewardAddress()) > 0 {
@@ -218,16 +219,17 @@ func (cu *CandidateUpdate) LoadProto(pbAct *iotextypes.CandidateBasicInfo) error
 		if err != nil {
 			return err
 		}
-		cu.rewardAddress = rewardAddr
+		next.rewardAddress = rewardAddr
 	}
 	if len(pbAct.GetBlsPubKey()) > 0 {
-		cu.blsPubKey = make([]byte, len(pbAct.GetBlsPubKey()))
-		copy(cu.blsPubKey, pbAct.GetBlsPubKey())
+		next.blsPubKey = make([]byte, len(pbAct.GetBlsPubKey()))
+		copy(next.blsPubKey, pbAct.GetBlsPubKey())
 		if pop := pbAct.GetBlsPop(); len(pop) > 0 {
-			cu.blsPop = make([]byte, len(pop))
-			copy(cu.blsPop, pop)
+			next.blsPop = make([]byte, len(pop))
+			copy(next.blsPop, pop)
 		}
 	}
+	*cu = next
 	return nil
 }
 
