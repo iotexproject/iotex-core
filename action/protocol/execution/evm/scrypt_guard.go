@@ -24,8 +24,8 @@ const (
 	// _scryptMaxMemory bounds the 128·N·r + 128·r·p + keyLen bytes one call
 	// allocates.
 	_scryptMaxMemory = 64 << 20
-	// _scryptMaxWork bounds the sum of N·r·p over all calls in one execution;
-	// 2^20 takes about 0.3 s on one core.
+	// _scryptMaxWork bounds the work of all calls in one execution (see
+	// scryptCost); 2^20 N·r·p steps take about 0.3 s on one core.
 	_scryptMaxWork = 1 << 20
 )
 
@@ -82,11 +82,13 @@ func (g *scryptGuard) Run(input []byte) ([]byte, error) {
 		// the stock precompile fails the same way, before allocating
 		return g.inner.Run(input)
 	}
+	password, _ := values[0].([]byte)
+	salt, _ := values[1].([]byte)
 	n, _ := values[2].(uint64)
 	r, _ := values[3].(uint32)
 	p, _ := values[4].(uint32)
 	keyLen, _ := values[5].(uint32)
-	work, ok := scryptCost(n, uint64(r), uint64(p), uint64(keyLen))
+	work, ok := scryptCost(uint64(len(password)), uint64(len(salt)), n, uint64(r), uint64(p), uint64(keyLen))
 	if !ok || work > _scryptMaxWork-g.work {
 		g.tripped = true
 		_scryptGuardMtc.WithLabelValues(g.phase).Inc()
@@ -96,42 +98,75 @@ func (g *scryptGuard) Run(input []byte) ([]byte, error) {
 	return g.inner.Run(input)
 }
 
-// scryptCost returns N·r·p, and false when that or the memory the call
-// allocates is over the bounds, or overflows.
-func scryptCost(n, r, p, keyLen uint64) (uint64, bool) {
-	nr, overflow := mul(n, r)
-	if overflow {
-		return 0, false
-	}
-	work, overflow := mul(nr, p)
-	if overflow {
-		return 0, false
-	}
-	rp, overflow := mul(r, p)
-	if overflow {
-		return 0, false
-	}
-	mem, overflow := mul(nr+rp, 128)
-	if overflow || nr+rp < nr || mem+keyLen < mem || mem+keyLen > _scryptMaxMemory {
+// scryptCost returns the work of one call, in units of one N·r·p step of the
+// mix (about one SHA-256 block): N·r·p plus the two single-iteration PBKDF2
+// passes Key runs, the first over salt into 128·r·p bytes, the second over
+// those bytes into keyLen bytes. It returns false when the call would
+// allocate more than _scryptMaxMemory (v, b, xy and the rounded output), or
+// on overflow.
+func scryptCost(passwordLen, saltLen, n, r, p, keyLen uint64) (uint64, bool) {
+	var c checked
+	nr := c.mul(n, r)
+	rp := c.mul(r, p)
+	blen := c.mul(rp, 128)
+	outLen := c.mul(c.add(keyLen, 31)/32, 32)
+	mem := c.add(c.add(c.mul(nr, 128), blen), c.add(c.mul(r, 256), outLen))
+	work := c.add(c.mul(nr, p), c.add(pbkdf2Cost(&c, passwordLen, saltLen, blen), pbkdf2Cost(&c, passwordLen, blen, keyLen)))
+	if c.overflow || mem > _scryptMaxMemory {
 		return 0, false
 	}
 	return work, true
 }
 
-func mul(a, b uint64) (uint64, bool) {
+// pbkdf2Cost is the SHA-256 blocks of a one-iteration PBKDF2-HMAC-SHA256
+// deriving outLen bytes from a message of msgLen bytes: hashing a long key
+// twice, then per 32-byte output block the inner hash of key pad, message and
+// counter, and the outer hash of key pad and digest.
+func pbkdf2Cost(c *checked, keyLen, msgLen, outLen uint64) uint64 {
+	blocks := c.add(outLen, 31) / 32
+	inner := 1 + c.add(msgLen, 4+9+63)/64
+	return c.add(2*(keyLen/64+1), c.mul(blocks, inner+2))
+}
+
+type checked struct{ overflow bool }
+
+func (c *checked) mul(a, b uint64) uint64 {
 	hi, lo := bits.Mul64(a, b)
-	return lo, hi != 0
+	c.overflow = c.overflow || hi != 0
+	return lo
+}
+
+func (c *checked) add(a, b uint64) uint64 {
+	sum, carry := bits.Add64(a, b, 0)
+	c.overflow = c.overflow || carry != 0
+	return sum
+}
+
+type apiSimulationCtxKey struct{}
+
+// WithAPISimulationCtx marks ctx as an API simulation (eth_call, gas
+// estimation, trace replay): its result is not consensus, so the scrypt
+// precompile is bounded. Protocol code that reads contracts while validating
+// a block must not carry this mark.
+func WithAPISimulationCtx(ctx context.Context) context.Context {
+	return context.WithValue(ctx, apiSimulationCtxKey{}, struct{}{})
+}
+
+func isAPISimulation(ctx context.Context) bool {
+	_, ok := ctx.Value(apiSimulationCtxKey{}).(struct{})
+	return ok
 }
 
 // guardScrypt installs a bounded scrypt precompile on evm when this execution
 // is an API simulation or part of a block this node produces, and returns the
-// guard, or nil when the stock precompile stays (block validation and sync).
-func guardScrypt(ctx context.Context, evm *vm.EVM, ps *Params) *scryptGuard {
+// guard, or nil when the stock precompile stays (block validation, sync, and
+// protocol contract reads, which also run as read-only simulations).
+func guardScrypt(ctx context.Context, evm *vm.EVM) *scryptGuard {
 	var phase string
 	switch {
 	case isBlockProduction(ctx):
 		phase = "mint"
-	case ps.actionCtx.ReadOnly || ps.blkCtx.Simulate:
+	case isAPISimulation(ctx):
 		phase = "simulate"
 	default:
 		return nil

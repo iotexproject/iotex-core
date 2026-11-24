@@ -711,7 +711,7 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 	evm.SetTxContext(evmParams.txCtx)
 	// bound the scrypt precompile on API simulations and on blocks this node
 	// produces; block validation and sync keep the stock precompile
-	scrypt := guardScrypt(ctx, evm, evmParams)
+	scrypt := guardScrypt(ctx, evm)
 	// during a traced simulation, register this EVM so the trace-timeout
 	// watchdog can abort opcode execution (see TraceCanceller); never set on
 	// the consensus path

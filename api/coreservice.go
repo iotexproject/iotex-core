@@ -2247,6 +2247,8 @@ func (core *coreService) TraceTransaction(ctx context.Context, actHash string, c
 		Producer:       blk.PublicKey().Address(),
 		Simulate:       true,
 	})
+	// a trace replay: bound the scrypt precompile (see evm.WithAPISimulationCtx)
+	ctx = evm.WithAPISimulationCtx(ctx)
 	ctx = protocol.WithRegistry(ctx, core.registry)
 	ctx = protocol.WithFeatureCtx(ctx)
 	ws, err := core.sf.WorkingSetAtTransaction(ctx, actInfo.BlkHeight, preActs...)
@@ -2464,7 +2466,8 @@ func (core *coreService) simulateExecution(
 		GetBlockTime:   bcCtx.GetBlockTime,
 		DepositGasFunc: rewarding.DepositGas,
 	})
-	return evm.SimulateExecution(ctx, ws, addr, elp, opts...)
+	// an API call: bound the scrypt precompile (see evm.WithAPISimulationCtx)
+	return evm.SimulateExecution(evm.WithAPISimulationCtx(ctx), ws, addr, elp, opts...)
 }
 
 func (core *coreService) workingSetAt(ctx context.Context, height uint64) (context.Context, protocol.StateManagerWithCloser, error) {
@@ -2521,6 +2524,8 @@ func (core *coreService) traceBlock(ctx context.Context, blk *block.Block, confi
 		Producer:       blk.PublicKey().Address(),
 		Simulate:       true,
 	})
+	// a trace replay: bound the scrypt precompile (see evm.WithAPISimulationCtx)
+	ctx = evm.WithAPISimulationCtx(ctx)
 	ctx = protocol.WithRegistry(ctx, core.registry)
 	ctx = protocol.WithFeatureCtx(ctx)
 	bcCtx := protocol.MustGetBlockchainCtx(ctx)

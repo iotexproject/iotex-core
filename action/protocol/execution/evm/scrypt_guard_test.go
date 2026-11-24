@@ -33,24 +33,34 @@ func scryptInput(t *testing.T, n uint64, r, p, keyLen uint32) []byte {
 
 func TestScryptCost(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		n, r, p, key uint64
-		ok           bool
-		work         uint64
+		name                      string
+		pw, salt, n, r, p, keyLen uint64
+		ok                        bool
 	}{
-		{"small", 1 << 10, 1, 1, 32, true, 1 << 10},
-		{"exactly 64 MiB", 1<<16 - 1, 8, 1, 0, true, (1<<16 - 1) * 8},
-		{"64 MiB plus r·p", 1 << 16, 8, 1, 0, false, 0},
-		{"keyLen over", 1 << 10, 1, 1, 64 << 20, false, 0},
-		{"N·r overflow", 1 << 63, 4, 1, 32, false, 0},
-		{"N·r·p overflow", 1 << 40, 1 << 20, 1 << 10, 32, false, 0},
+		{"small", 8, 4, 1 << 10, 1, 1, 32, true},
+		{"64 MiB with xy, b and output", 8, 4, 1<<16 - 4, 8, 1, 32, true},
+		{"over 64 MiB", 8, 4, 1 << 16, 8, 1, 32, false},
+		{"keyLen over the memory bound", 8, 4, 1 << 10, 1, 1, 64 << 20, false},
+		{"N·r overflow", 8, 4, 1 << 63, 4, 1, 32, false},
+		{"N·r·p overflow", 8, 4, 1 << 40, 1 << 20, 1 << 10, 32, false},
+		{"keyLen overflow", 8, 4, 2, 1, 1, 1<<64 - 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			work, ok := scryptCost(tc.n, tc.r, tc.p, tc.key)
+			_, ok := scryptCost(tc.pw, tc.salt, tc.n, tc.r, tc.p, tc.keyLen)
 			require.Equal(t, tc.ok, ok)
-			require.Equal(t, tc.work, work)
 		})
 	}
+	// the mix dominates small parameters
+	work, ok := scryptCost(8, 4, 1<<10, 1, 1, 32)
+	require.True(t, ok)
+	require.Equal(t, uint64(1<<10+(2+4*4)+(2+1*6)), work) // mix, salt pass (4 blocks), output pass (1 block)
+	// both PBKDF2 passes count: a long output, or a long salt, alone is over the budget
+	work, ok = scryptCost(8, 4, 2, 1, 1, 8<<20)
+	require.True(t, ok)
+	require.Greater(t, work, uint64(_scryptMaxWork))
+	work, ok = scryptCost(8, 1<<20, 2, 1, 1<<10, 32)
+	require.True(t, ok)
+	require.Greater(t, work, uint64(_scryptMaxWork))
 }
 
 func stockScrypt(t *testing.T) vm.PrecompiledContract {
@@ -91,13 +101,12 @@ func TestScryptGuardRun(t *testing.T) {
 
 	// calls within the memory bound share one work budget
 	g = &scryptGuard{inner: stock, phase: "simulate"}
-	half := scryptInput(t, 1<<14, 8, 4, 32) // N·r·p = 2^19
-	_, err = g.Run(half)
-	r.NoError(err)
-	_, err = g.Run(half)
-	r.NoError(err)
-	r.Equal(uint64(_scryptMaxWork), g.work)
-	_, err = g.Run(in)
+	third := scryptInput(t, 1<<14, 8, 2, 32) // N·r·p = 2^18, plus PBKDF2
+	for i := 0; i < 3; i++ {
+		_, err = g.Run(third)
+		r.NoError(err)
+	}
+	_, err = g.Run(third)
 	r.ErrorIs(err, errScryptOverBudget)
 	r.True(g.tripped)
 }
@@ -105,6 +114,8 @@ func TestScryptGuardRun(t *testing.T) {
 func TestExecuteContractScryptGuard(t *testing.T) {
 	heavy := func(t *testing.T) []byte { return scryptInput(t, 1<<20, 8, 1, 32) } // 1 GiB
 	light := func(t *testing.T) []byte { return scryptInput(t, 1<<10, 1, 1, 32) }
+	// over the work budget through the output PBKDF2 pass, yet quick to run
+	longKey := func(t *testing.T) []byte { return scryptInput(t, 2, 1, 1, 8<<20) }
 	for _, tc := range []struct {
 		name    string
 		mint    bool
@@ -115,8 +126,9 @@ func TestExecuteContractScryptGuard(t *testing.T) {
 	}{
 		{"mint drops an over-budget call", true, false, heavy, true, 0},
 		{"mint runs a call within the budget", true, false, light, false, iotextypes.ReceiptStatus_Success},
-		{"simulation fails an over-budget call", false, true, heavy, false, iotextypes.ReceiptStatus_ErrUnknown},
-		{"validation keeps the stock precompile", false, false, light, false, iotextypes.ReceiptStatus_Success},
+		{"API simulation fails an over-budget call", false, true, heavy, false, iotextypes.ReceiptStatus_ErrUnknown},
+		{"API simulation counts the output pass", false, true, longKey, false, iotextypes.ReceiptStatus_ErrUnknown},
+		{"validation keeps the stock precompile", false, false, longKey, false, iotextypes.ReceiptStatus_Success},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := require.New(t)
@@ -124,7 +136,8 @@ func TestExecuteContractScryptGuard(t *testing.T) {
 			r.NoError(err)
 			g := genesis.TestDefault()
 			ctx := genesis.WithGenesisContext(context.Background(), g)
-			ctx = protocol.WithActionCtx(ctx, protocol.ActionCtx{Caller: identityset.Address(27), ReadOnly: tc.sim})
+			// protocol contract reads during validation are read-only too
+			ctx = protocol.WithActionCtx(ctx, protocol.ActionCtx{Caller: identityset.Address(27), ReadOnly: true})
 			ctx = protocol.WithBlockCtx(ctx, protocol.BlockCtx{
 				BlockHeight:    g.VanuatuBlockHeight,
 				BlockTimeStamp: time.Unix(1_800_000_000, 0),
@@ -143,6 +156,9 @@ func TestExecuteContractScryptGuard(t *testing.T) {
 			})
 			if tc.mint {
 				ctx = WithBlockProductionCtx(ctx)
+			}
+			if tc.sim {
+				ctx = WithAPISimulationCtx(ctx)
 			}
 			to, err := address.FromBytes(_scryptAddress.Bytes())
 			r.NoError(err)
