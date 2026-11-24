@@ -2646,11 +2646,14 @@ func TestChainlinkErrIntegrity(t *testing.T) {
 func TestGrpcServer_TraceTransactionStructLogsIntegrity(t *testing.T) {
 	require := require.New(t)
 	cfg := newConfig()
+	// Replaying a committed transaction requires historical parent state.
+	cfg.chain.HistoryIndexPath = t.TempDir()
 	cfg.api.GRPCPort = testutil.RandomPort()
 	svr, bc, _, _, _, actPool, bfIndexFile, err := createServerV2(cfg, true)
 	require.NoError(err)
 	grpcHandler := newGRPCHandler(svr.core)
 	defer func() {
+		require.NoError(bc.Stop(context.Background()))
 		testutil.CleanupPath(bfIndexFile)
 	}()
 

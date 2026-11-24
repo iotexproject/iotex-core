@@ -117,13 +117,33 @@ func (tx *BlobTx) AccessList() types.AccessList {
 	return tx.accessList
 }
 
-func (tx *BlobTx) BlobGas() uint64 { return tx.blob.gas() }
+func (tx *BlobTx) BlobGas() uint64 {
+	if tx.blob == nil {
+		return 0
+	}
+	return tx.blob.gas()
+}
 
-func (tx *BlobTx) BlobGasFeeCap() *big.Int { return tx.blob.gasFeeCap().ToBig() }
+func (tx *BlobTx) BlobGasFeeCap() *big.Int {
+	if tx.blob == nil {
+		return new(big.Int)
+	}
+	return tx.blob.gasFeeCap().ToBig()
+}
 
-func (tx *BlobTx) BlobHashes() []common.Hash { return tx.blob.hashes() }
+func (tx *BlobTx) BlobHashes() []common.Hash {
+	if tx.blob == nil {
+		return nil
+	}
+	return tx.blob.hashes()
+}
 
-func (tx *BlobTx) BlobTxSidecar() *types.BlobTxSidecar { return tx.blob.sidecar }
+func (tx *BlobTx) BlobTxSidecar() *types.BlobTxSidecar {
+	if tx.blob == nil {
+		return nil
+	}
+	return tx.blob.sidecar
+}
 
 func (tx *BlobTx) SanityCheck() error {
 	if tx.gasTipCap == nil || tx.gasFeeCap == nil {
@@ -138,10 +158,18 @@ func (tx *BlobTx) SanityCheck() error {
 	if tx.gasFeeCap.Cmp(tx.gasTipCap) < 0 {
 		return ErrGasTipOverFeeCap
 	}
+	if tx.blob == nil {
+		return ErrMissingBlobData
+	}
 	return tx.blob.SanityCheck()
 }
 
-func (tx *BlobTx) ValidateSidecar() error { return tx.blob.ValidateSidecar() }
+func (tx *BlobTx) ValidateSidecar() error {
+	if tx.blob == nil {
+		return ErrMissingBlobData
+	}
+	return tx.blob.ValidateSidecar()
+}
 
 func (tx *BlobTx) SetCodeAuthorizations() []types.SetCodeAuthorization { return nil }
 

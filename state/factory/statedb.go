@@ -105,8 +105,10 @@ func NewStateDB(cfg Config, dao db.KVStore, opts ...StateDBOption) (Factory, err
 		currentChainHeight: 0,
 		registry:           protocol.NewRegistry(),
 		protocolViews:      protocol.NewViews(),
-		workingsets:        cache.NewThreadSafeLruCache(int(cfg.Chain.WorkingSetCacheSize)),
-		dependencies:       []blockdao.BlockIndexer{},
+		workingsets: cache.NewThreadSafeLruCacheWithOnEvicted(int(cfg.Chain.WorkingSetCacheSize), func(_ cache.Key, value interface{}) {
+			value.(*workingSet).evict()
+		}),
+		dependencies: []blockdao.BlockIndexer{},
 	}
 	for _, opt := range opts {
 		if err := opt(&sdb, &cfg); err != nil {
@@ -169,9 +171,6 @@ func (sdb *stateDB) Start(ctx context.Context) error {
 		}
 	case db.ErrNotExist:
 		sdb.currentChainHeight = 0
-		if err = sdb.dao.putHeight(0); err != nil {
-			return errors.Wrap(err, "failed to init statedb's height")
-		}
 		ctx = protocol.WithBlockCtx(
 			ctx,
 			protocol.BlockCtx{
@@ -233,7 +232,7 @@ func (sdb *stateDB) Stop(ctx context.Context) error {
 func (sdb *stateDB) Height() (uint64, error) {
 	sdb.mutex.RLock()
 	defer sdb.mutex.RUnlock()
-	return sdb.dao.getHeight()
+	return sdb.currentChainHeight, nil
 }
 
 func (sdb *stateDB) AddDependency(indexer blockdao.BlockIndexer) {
@@ -350,19 +349,24 @@ func (sdb *stateDB) Validate(ctx context.Context, blk *block.Block) error {
 	if err != nil {
 		return err
 	}
-	if !isExist {
-		if err = ws.ValidateBlock(ctx, blk); err != nil {
-			ws.Close()
-			return errors.Wrap(err, "failed to validate block with workingset in statedb")
-		}
-		if existed := sdb.addWorkingSetIfNotExist(blkHash, ws); existed != nil {
-			log.L().Debug("WorkingSet already exists, skip adding it to cache", log.Hex("hash", blkHash[:]))
-		}
+	if isExist {
+		defer ws.unpin()
+	} else if err = ws.ValidateBlock(ctx, blk); err != nil {
+		ws.Close()
+		return errors.Wrap(err, "failed to validate block with workingset in statedb")
 	}
 	receipts, err := ws.Receipts()
 	if err != nil {
-		ws.Close()
+		if !isExist {
+			ws.Close()
+		}
 		return err
+	}
+	if !isExist {
+		if existed := sdb.addWorkingSetIfNotExist(blkHash, ws); existed != nil {
+			ws.Close()
+			log.L().Debug("WorkingSet already exists, skip adding it to cache", log.Hex("hash", blkHash[:]))
+		}
 	}
 	blk.Receipts = receipts
 	return nil
@@ -387,10 +391,11 @@ func (sdb *stateDB) Mint(
 	switch {
 	case currHeight+1 < expectedBlockHeight:
 		parent, ok := sdb.workingsets.Get(bcCtx.Tip.Hash)
-		if !ok {
+		if !ok || !parent.(*workingSet).pin() {
 			return nil, errors.Wrapf(ErrNotSupported, "failed to create block at height %d, current height is %d", expectedBlockHeight, sdb.currentChainHeight)
 		}
 		ws, err = parent.(*workingSet).NewWorkingSet(ctx)
+		parent.(*workingSet).unpin()
 	case currHeight+1 > expectedBlockHeight:
 		return nil, errors.Wrapf(ErrNotSupported, "cannot create block at height %d, current height is %d", expectedBlockHeight, sdb.currentChainHeight)
 	default:
@@ -418,6 +423,7 @@ func (sdb *stateDB) Mint(
 	}
 	blkHash := blk.HashBlock()
 	if existed := sdb.addWorkingSetIfNotExist(blkHash, ws); existed != nil {
+		ws.Close()
 		log.L().Debug("WorkingSet already exists, skip adding it to cache", log.Hex("hash", blkHash[:]))
 	}
 	return &blk, nil
@@ -431,10 +437,14 @@ func (sdb *stateDB) WorkingSet(ctx context.Context) (protocol.StateManagerWithCl
 }
 
 func (sdb *stateDB) WorkingSetAtTransaction(ctx context.Context, height uint64, acts ...*action.SealedEnvelope) (_ protocol.StateManagerWithCloser, err error) {
-	ws, err := sdb.newReadOnlyWorkingSet(ctx, height-1)
+	if height == 0 {
+		return nil, errors.Wrap(ErrNotSupported, "transaction state at height 0 is not available")
+	}
+	sm, err := sdb.WorkingSetAtHeight(ctx, height-1)
 	if err != nil {
 		return nil, err
 	}
+	ws := sm.(*workingSet)
 	// handle panic to ensure workingset is closed, and an error is returned
 	defer func() {
 		if r := recover(); r != nil {
@@ -499,7 +509,12 @@ func (sdb *stateDB) PutBlock(ctx context.Context, blk *block.Block) error {
 	if err != nil {
 		return err
 	}
-	defer ws.Close()
+	if isExist {
+		defer ws.unpin()
+		defer sdb.workingsets.Remove(blk.HashBlock())
+	} else {
+		defer ws.Close()
+	}
 	if !isExist {
 		if !sdb.skipBlockValidationOnPut {
 			err = ws.ValidateBlock(ctx, blk)
@@ -701,14 +716,17 @@ func (sdb *stateDB) createGenesisStates(ctx context.Context) error {
 	return nil
 }
 
-// getFromWorkingSets returns (workingset, true) if it exists in a cache, otherwise generates new workingset and return (ws, false)
+// getFromWorkingSets returns a pinned cached working set, or a new caller-owned working set.
+// The caller must unpin a cached result or close a new result.
 func (sdb *stateDB) getFromWorkingSets(ctx context.Context, key hash.Hash256) (*workingSet, bool, error) {
 	if data, ok := sdb.workingsets.Get(key); ok {
-		if ws, ok := data.(*workingSet); ok {
-			// if it is already validated, return workingset
+		ws, ok := data.(*workingSet)
+		if !ok {
+			return nil, false, errors.New("type assertion failed to be WorkingSet")
+		}
+		if ws.pin() {
 			return ws, true, nil
 		}
-		return nil, false, errors.New("type assertion failed to be WorkingSet")
 	}
 	sdb.mutex.RLock()
 	currHeight := sdb.currentChainHeight

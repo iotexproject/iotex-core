@@ -671,9 +671,13 @@ func TestTraceTransaction(t *testing.T) {
 	require := require.New(t)
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
-	svr, bc, _, ap, cleanCallback := setupTestCoreService()
+	chainCfg := newConfig()
+	// Replaying a committed transaction requires historical parent state.
+	chainCfg.chain.HistoryIndexPath = t.TempDir()
+	svr, bc, _, ap, cleanCallback := setupTestCoreServiceWithConfig(chainCfg)
 	defer cleanCallback()
 	ctx := context.Background()
+	defer func() { require.NoError(bc.Stop(ctx)) }()
 	tsf, err := action.SignedExecution(identityset.Address(29).String(),
 		identityset.PrivateKey(29), 1, big.NewInt(0), testutil.TestGasLimit,
 		big.NewInt(testutil.TestGasPriceInt64), []byte{})

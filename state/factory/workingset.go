@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"runtime/debug"
 	"slices"
+	"sync"
 	"time"
 
 	erigonstate "github.com/erigontech/erigon/core/state"
@@ -107,6 +108,12 @@ type (
 		CreateWorkingSetStore(context.Context, uint64, db.KVStore) (workingSetStore, error)
 	}
 	workingSet struct {
+		lifecycle struct {
+			sync.Mutex
+			pins    uint64
+			evicted bool
+			closed  bool
+		}
 		workingSetStoreFactory WorkingSetStoreFactory
 		height                 uint64
 		views                  protocol.Views
@@ -1087,7 +1094,11 @@ func (ws *workingSet) pickAndRunActions(
 					// this path, so a proposer that skips a bundle carries on
 					// from the state it held before the bundle ran.
 					si, ownerOrOpChanged, deferred := ws.Snapshot(), ws.mintOwnerOrOpChanged, maps.Clone(ws.mintDeferred)
+					bActions := make([]*action.SealedEnvelope, 0, bundle.Len())
 					if err := bundle.ForEach(func(selp *action.SealedEnvelope) error {
+						// Unfold replaces fields on the envelope during validation.
+						cloned := *selp
+						selp = &cloned
 						_, _, receipt, err := ws.validateAndRun(ctxWithBlockContext, reg, selp, bGasLimit, bBlobCnt, uint64(blobLimit), false)
 						if err != nil {
 							return errors.Wrapf(err, "failed to run action in bundle %s at height %d", bids[i], ws.height)
@@ -1105,6 +1116,7 @@ func (ws *workingSet) pickAndRunActions(
 						}
 						ctxWithBlockContext = protocol.WithBlockCtx(ctx, bBlkCtx)
 						bReceipts = append(bReceipts, receipt)
+						bActions = append(bActions, selp)
 						bBlobCnt += uint64(len(selp.BlobHashes()))
 
 						return nil
@@ -1133,11 +1145,10 @@ func (ws *workingSet) pickAndRunActions(
 						receipts = append(receipts, receipt)
 					}
 					ctxWithBlockContext = protocol.WithBlockCtx(ctx, blkCtx)
-					bundle.ForEach(func(selp *action.SealedEnvelope) error {
+					for _, selp := range bActions {
 						executedActions = append(executedActions, selp)
 						blobCnt += uint64(len(selp.BlobHashes()))
-						return nil
-					})
+					}
 					log.L().Info("processed bundle", zap.String("hash", hex.EncodeToString(bh[:])), zap.Uint64("height", ws.height))
 				}
 			case actpool.ErrNoBundlesForHeight:
@@ -1637,8 +1648,47 @@ func (ws *workingSet) NewWorkingSet(ctx context.Context) (*workingSet, error) {
 	return newWorkingSet(ws.height+1, views, store, ws.workingSetStoreFactory), nil
 }
 
+// Close releases a working set owned by its caller.
 func (ws *workingSet) Close() {
-	ws.store.Close()
+	ws.lifecycle.Lock()
+	defer ws.lifecycle.Unlock()
+	if !ws.lifecycle.closed {
+		ws.lifecycle.closed = true
+		ws.store.Close()
+	}
+}
+
+// pin retains a cached working set while it is in use.
+func (ws *workingSet) pin() bool {
+	ws.lifecycle.Lock()
+	defer ws.lifecycle.Unlock()
+	if ws.lifecycle.evicted || ws.lifecycle.closed {
+		return false
+	}
+	ws.lifecycle.pins++
+	return true
+}
+
+func (ws *workingSet) unpin() {
+	ws.lifecycle.Lock()
+	defer ws.lifecycle.Unlock()
+	ws.lifecycle.pins--
+	ws.closeIfEvicted()
+}
+
+func (ws *workingSet) evict() {
+	ws.lifecycle.Lock()
+	defer ws.lifecycle.Unlock()
+	ws.lifecycle.evicted = true
+	ws.closeIfEvicted()
+}
+
+// closeIfEvicted requires the lifecycle lock.
+func (ws *workingSet) closeIfEvicted() {
+	if ws.lifecycle.evicted && ws.lifecycle.pins == 0 && !ws.lifecycle.closed {
+		ws.lifecycle.closed = true
+		ws.store.Close()
+	}
 }
 
 func (ws *workingSet) Erigon() (*erigonstate.IntraBlockState, bool) {

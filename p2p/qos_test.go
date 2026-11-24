@@ -6,11 +6,44 @@
 package p2p
 
 import (
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestQosConcurrentUnicast(t *testing.T) {
+	q := NewQoS(time.Now(), time.Second)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 1000 {
+				q.updateSendUnicast("peer", time.Now(), true)
+				q.updateRecvUnicast("peer", time.Now())
+			}
+		}()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 1000 {
+				q.UnicastSendTotal("peer")
+				q.UnicastSendSuccessRate("peer")
+				q.UnicastRecvTotal("peer")
+				q.lostConnection()
+			}
+		}()
+	}
+	wg.Wait()
+	sent, ok := q.UnicastSendTotal("peer")
+	require.True(t, ok)
+	require.EqualValues(t, 4000, sent)
+	received, ok := q.UnicastRecvTotal("peer")
+	require.True(t, ok)
+	require.EqualValues(t, 4000, received)
+}
 
 func TestQos(t *testing.T) {
 	r := require.New(t)

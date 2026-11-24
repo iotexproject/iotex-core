@@ -75,10 +75,10 @@ func (q *Qos) updateSendUnicast(peername string, t time.Time, success bool) {
 		peer = new(transmitMetric)
 		q.metrics[peername] = peer
 	}
-	peer.unicastSendCount++
+	atomic.AddUint64(&peer.unicastSendCount, 1)
 	if success {
-		peer.unicastSendSuccess++
-		q.lastActiveUnicastTs = t.UnixNano()
+		atomic.AddUint64(&peer.unicastSendSuccess, 1)
+		atomic.StoreInt64(&q.lastActiveUnicastTs, t.UnixNano())
 	}
 }
 
@@ -90,8 +90,8 @@ func (q *Qos) updateRecvUnicast(peername string, t time.Time) {
 		peer = new(transmitMetric)
 		q.metrics[peername] = peer
 	}
-	peer.unicastRecvCount++
-	q.lastActiveUnicastTs = t.UnixNano()
+	atomic.AddUint64(&peer.unicastRecvCount, 1)
+	atomic.StoreInt64(&q.lastActiveUnicastTs, t.UnixNano())
 }
 
 // BroadcastSendTotal returns the total amount of broadcast sent
