@@ -220,6 +220,15 @@ func (ws *workingSet) runAction(
 	selp *action.SealedEnvelope,
 	revertAllSnapshots bool,
 ) (*action.Receipt, error) {
+	return ws.runActionWithReceiptCheck(ctx, selp, revertAllSnapshots, nil)
+}
+
+func (ws *workingSet) runActionWithReceiptCheck(
+	ctx context.Context,
+	selp *action.SealedEnvelope,
+	revertAllSnapshots bool,
+	checkReceipt func(*action.Receipt) error,
+) (*action.Receipt, error) {
 	actCtx := protocol.MustGetActionCtx(ctx)
 	if protocol.MustGetBlockCtx(ctx).GasLimit < actCtx.IntrinsicGas {
 		return nil, action.ErrGasLimit
@@ -305,6 +314,11 @@ func (ws *workingSet) runAction(
 			if err := pp.HandleReceipt(ctx, selp.Envelope, ws, receipt); err != nil {
 				return nil, errors.Wrapf(err, "error when handle action %x receipt", selpHash)
 			}
+		}
+	}
+	if checkReceipt != nil {
+		if err := checkReceipt(receipt); err != nil {
+			return nil, err
 		}
 	}
 	succeeded = true
@@ -1426,7 +1440,14 @@ func (ws *workingSet) runActionDuringMint(ctx context.Context, selp *action.Seal
 			err = errors.Wrapf(errMintActionPanic, "%x: %v", actHash, r)
 		}
 	}()
-	return ws.runAction(ctx, selp, revertAllSnapshots)
+	return ws.runActionWithReceiptCheck(ctx, selp, revertAllSnapshots, func(receipt *action.Receipt) error {
+		// Check before FinalizeTx clears the revert journal so validateAndRun
+		// can roll back an unserializable receipt with revertDuringMint.
+		if _, err := receipt.Serialize(); err != nil {
+			return errors.Wrap(err, "failed to serialize receipt during mint")
+		}
+		return nil
+	})
 }
 
 func (ws *workingSet) generateSignedSystemActions(ctx context.Context, sign func(elp action.Envelope) (*action.SealedEnvelope, error)) ([]*action.SealedEnvelope, error) {

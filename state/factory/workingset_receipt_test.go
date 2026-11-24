@@ -58,10 +58,12 @@ const (
 	cancelHandle
 	// expireHandle waits in Handle for the mint deadline to pass, then fails
 	expireHandle
+	// invalidReceipt returns a receipt containing a non-UTF-8 string
+	invalidReceipt
 )
 
 func (p *poisonProtocol) Handle(ctx context.Context, _ action.Envelope, sm protocol.StateManager) (*action.Receipt, error) {
-	if p.stage == failReceipt || !p.isBad(ctx) {
+	if p.stage == failReceipt || p.stage == invalidReceipt || !p.isBad(ctx) {
 		return nil, nil
 	}
 	if err := p.touchState(sm); err != nil {
@@ -92,12 +94,16 @@ func (p *poisonProtocol) ForceRegister(r *protocol.Registry) error {
 
 func (p *poisonProtocol) Name() string { return "poison" }
 
-func (p *poisonProtocol) HandleReceipt(ctx context.Context, _ action.Envelope, sm protocol.StateManager, _ *action.Receipt) error {
-	if p.stage != failReceipt || !p.isBad(ctx) {
+func (p *poisonProtocol) HandleReceipt(ctx context.Context, _ action.Envelope, sm protocol.StateManager, receipt *action.Receipt) error {
+	if (p.stage != failReceipt && p.stage != invalidReceipt) || !p.isBad(ctx) {
 		return nil
 	}
 	if err := p.touchState(sm); err != nil {
 		return err
+	}
+	if p.stage == invalidReceipt {
+		receipt.SetExecutionRevertMsg("\xff\xfe")
+		return nil
 	}
 	return errors.New("injected receipt handling failure")
 }
@@ -150,6 +156,7 @@ func TestWorkingSet_Mint_DropsFailingAction(t *testing.T) {
 		reason string
 	}{
 		{"receipt", failReceipt, "run_failed"},
+		{"unserializable receipt", invalidReceipt, "run_failed"},
 		{"handle", failHandle, "run_failed"},
 		{"panic", panicHandle, "panic"},
 	} {
