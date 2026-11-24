@@ -333,6 +333,9 @@ func (ctx *roundCtx) EndorsedByMajority(
 }
 
 func (ctx *roundCtx) AddBlock(blk *block.Block) error {
+	if err := validateProposalFooter(blk); err != nil {
+		return err
+	}
 	return ctx.eManager.RegisterBlock(blk)
 }
 

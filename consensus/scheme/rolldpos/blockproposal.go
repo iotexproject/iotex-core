@@ -6,6 +6,8 @@
 package rolldpos
 
 import (
+	"github.com/pkg/errors"
+
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/endorsement"
@@ -17,6 +19,15 @@ import (
 type blockProposal struct {
 	block       *block.Block
 	proofOfLock []*endorsement.Endorsement
+}
+
+// validateProposalFooter requires proposals to leave finalization to consensus.
+// Proof-of-lock endorsements belong to blockProposal.proofOfLock, not the footer.
+func validateProposalFooter(blk *block.Block) error {
+	if len(blk.Endorsements()) > 0 || !blk.CommitTime().IsZero() {
+		return errors.New("block proposal must have an empty footer")
+	}
+	return nil
 }
 
 func newBlockProposal(blk *block.Block, pol []*endorsement.Endorsement) *blockProposal {

@@ -340,6 +340,9 @@ func (ctx *rollDPoSCtx) CheckBlockProposer(
 ) error {
 	ctx.mutex.RLock()
 	defer ctx.mutex.RUnlock()
+	if err := validateProposalFooter(proposal.block); err != nil {
+		return err
+	}
 	if height != proposal.block.Height() {
 		return errors.Errorf(
 			"block height %d different from expected %d",
@@ -594,6 +597,9 @@ func (ctx *rollDPoSCtx) NewProposalEndorsement(msg interface{}) (interface{}, er
 		proposal, ok := ecm.Document().(*blockProposal)
 		if !ok {
 			return nil, errors.New("invalid endorsed block")
+		}
+		if err := validateProposalFooter(proposal.block); err != nil {
+			return nil, err
 		}
 		// Refuse to endorse a proposal stamped too far into the future. This is
 		// node-local policy, not a block validity rule: the endorser simply

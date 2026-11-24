@@ -186,7 +186,8 @@ func (r *RollDPoS) ValidateBlockFooter(blk *block.Block) error {
 			blk.ProducerAddress(),
 		)
 	}
-	if err := round.AddBlock(blk); err != nil {
+	// Footer validation registers an already finalized block, not a proposal.
+	if err := round.eManager.RegisterBlock(blk); err != nil {
 		return err
 	}
 	blkHash := blk.HashBlock()
