@@ -1266,16 +1266,8 @@ func (stateDB *StateDBAdapter) CommitContracts() error {
 	sort.Slice(contractAddrs, func(i, j int) bool { return bytes.Compare(contractAddrs[i][:], contractAddrs[j][:]) < 0 })
 
 	for _, addr := range contractAddrs {
-		if _, ok := stateDB.selfDestructed[addr]; ok {
-			// no need to update a SelfDestruct account/contract
-			continue
-		}
 		contract := stateDB.cachedContract[addr]
-		if stateDB.skipWriteCleanContract && !contract.Dirty() {
-			// a read-only contract (loaded by GetState/GetCommittedState but never
-			// modified by SetState/SetCode) does not need Commit or PutState;
-			// skipping it avoids writing back a stale Root that was recomputed by
-			// Snapshot() on an empty storage trie
+		if !stateDB.writesBack(addr, contract) {
 			continue
 		}
 		err := contract.Commit()
@@ -1321,6 +1313,23 @@ func (stateDB *StateDBAdapter) CommitContracts() error {
 		}
 	}
 	return nil
+}
+
+// writesBack reports whether CommitContracts writes the cached contract of
+// addr back to the state.
+func (stateDB *StateDBAdapter) writesBack(addr common.Address, contract Contract) bool {
+	if _, ok := stateDB.selfDestructed[addr]; ok {
+		// no need to update a SelfDestruct account/contract
+		return false
+	}
+	if stateDB.skipWriteCleanContract && !contract.Dirty() {
+		// a read-only contract (loaded by GetState/GetCommittedState but never
+		// modified by SetState/SetCode) does not need Commit or PutState;
+		// skipping it avoids writing back a stale Root that was recomputed by
+		// Snapshot() on an empty storage trie
+		return false
+	}
+	return true
 }
 
 // getContract returns the contract of addr

@@ -390,6 +390,8 @@ func ExecuteContract(
 		}
 	}
 
+	// only observes, see observeOriginWrittenBack
+	observeOriginWrittenBack(ctx, stateDB, ps)
 	if err := stateDB.CommitContracts(); err != nil {
 		return nil, nil, errors.Wrap(err, "failed to commit contracts to underlying db")
 	}

@@ -122,6 +122,9 @@ func (c *capChain) setCodeTo(signer, authority int, nonce, authNonce uint64, del
 // the state at the start of the block, which block validation uses, rather
 // than against the state left by earlier bundles.
 func TestMint_BundleNoncesAgainstBlockStart(t *testing.T) {
+	// these mint SetCode txs, which the mint otherwise holds back
+	defer SetMintSkipsGasDebitRiskForTest(false)()
+
 	newChain := func(t *testing.T) (*capChain, uint64) {
 		cfg := capConfig() // forks through Zanzibar Gamma, incl. Yap, from height 1
 		c := &capChain{t: t, cfg: cfg, proposer: newExecCapFactory(t, cfg), validator: newExecCapFactory(t, cfg)}
@@ -167,6 +170,9 @@ func TestMint_BundleNoncesAgainstBlockStart(t *testing.T) {
 // the block are left out, and an action that leaves nonces alone holds nobody
 // back.
 func TestMint_PoolNoncesAgainstBlockStart(t *testing.T) {
+	// these mint SetCode txs, which the mint otherwise holds back
+	defer SetMintSkipsGasDebitRiskForTest(false)()
+
 	newChain := func(t *testing.T) (*capChain, uint64) {
 		cfg := capConfig()
 		c := &capChain{t: t, cfg: cfg, proposer: newExecCapFactory(t, cfg), validator: newExecCapFactory(t, cfg)}

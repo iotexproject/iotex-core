@@ -6,6 +6,7 @@
 package factory
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"fmt"
@@ -75,6 +76,7 @@ var (
 	errMintDeadline = errors.New("mint deadline passed while running an action")
 	// errMintActionPanic marks an action that panicked while running during mint
 	errMintActionPanic = errors.New("recovered from panic while running action")
+	errBundleHeldBack  = errors.New("bundle has an action the mint holds back")
 )
 
 // _mintDropLogLimit caps the actions a draft logs in detail when it drops
@@ -125,6 +127,7 @@ type (
 		mintDrops              int             // actions dropped from the draft for failing to run
 		mintOwnerOrOpChanged   bool            // a candidate's owner or operator changed in this block (mint only)
 		mintDeferred           map[string]bool // senders held back to the next block (mint only)
+		mintHoldBackSkips      int             // actions left out of the draft by mintHoldBackReason (mint only)
 	}
 )
 
@@ -1076,6 +1079,13 @@ func (ws *workingSet) pickAndRunActions(
 						log.L().Info("Skip bundle exceeds gas limit", zap.String("hash", hex.EncodeToString(bh[:])), zap.Uint64("height", ws.height), zap.Uint64("gas", bundle.Gas()), zap.Uint64("blkGasLimit", bGasLimit))
 						continue
 					}
+					// see mintHoldBackReason; the bundle goes in whole or
+					// not at all
+					if reason := ws.bundleMintHoldBackReason(ctxWithBlockContext, bundle); reason != "" {
+						log.L().Info("Skip bundle held back by the mint policy", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height), zap.String("reason", reason))
+						_mintSkipMtc.WithLabelValues(reason, "Bundle").Inc()
+						continue
+					}
 					// Block validation runs checkNonceContinuity over the whole
 					// block, while the per-action mint check only rejects a nonce
 					// that is too low. Check the bundle's nonces the way block
@@ -1173,6 +1183,17 @@ func (ws *workingSet) pickAndRunActions(
 			// the live check below only rejects a nonce that is too low
 			if nonceGate.pastNext(nextAction) {
 				countMintSkip("nonce_gap", nextAction)
+				actionIterator.SkipAccount(nextAction.SenderAddress())
+				continue
+			}
+			// see mintHoldBackReason; the action stays in the pool
+			if reason := ws.mintHoldBackReason(ctxWithBlockContext, nextAction); reason != "" {
+				countMintSkip(reason, nextAction)
+				if ws.mintHoldBackSkips < _mintDropLogLimit {
+					h, _ := nextAction.Hash()
+					log.L().Info("leaving out an action held back by the mint policy", zap.Uint64("height", ws.height), log.Hex("action", h[:]), zap.Stringer("sender", nextAction.SenderAddress()), zap.String("reason", reason))
+				}
+				ws.mintHoldBackSkips++
 				actionIterator.SkipAccount(nextAction.SenderAddress())
 				continue
 			}
@@ -1339,7 +1360,8 @@ func (ws *workingSet) validateAndRun(
 	if revertAllSnapshots {
 		defer ws.store.ResetSnapshots()
 	}
-	receipt, err := ws.runActionDuringMint(actionCtx, nextAction, false)
+	// the mark only labels what the evm reports (see evm.WithBlockProductionCtx)
+	receipt, err := ws.runActionDuringMint(evm.WithBlockProductionCtx(actionCtx), nextAction, false)
 	switch {
 	case err == nil:
 		if receipt.Status == uint64(iotextypes.ReceiptStatus_Success) && changesOwnerOrOperator(nextAction.Action()) {
@@ -1377,6 +1399,77 @@ func (ws *workingSet) validateAndRun(
 	}
 	countMintSkip(reason, nextAction)
 	return true, true, nil, nil
+}
+
+var (
+	// _emptyCodeHash is the code hash an account keeps once its code is
+	// removed
+	_emptyCodeHash = hash.Hash256b(nil)
+	// _mintSkipsGasDebitRisk turns mintHoldBackReason on. Only tests of the
+	// mint with SetCode txs turn it off (see SetMintSkipsGasDebitRiskForTest).
+	_mintSkipsGasDebitRisk = true
+)
+
+// SetMintSkipsGasDebitRiskForTest sets whether the mint holds back SetCode txs
+// and actions from senders with code, and returns a function that restores
+// the previous setting. It is for tests of EIP-7702
+// that need SetCode txs minted; nodes never call it.
+func SetMintSkipsGasDebitRiskForTest(on bool) (restore func()) {
+	prev := _mintSkipsGasDebitRisk
+	_mintSkipsGasDebitRisk = on
+	return func() { _mintSkipsGasDebitRisk = prev }
+}
+
+// mintHoldBackReason returns why the mint holds selp back from the draft
+// without running it, or "" if it can run it. The mint holds back
+//   - SetCode (type 4) txs, and
+//   - actions whose sender already has code, i.e. an EIP-7702 delegation, in
+//     the draft's state.
+//
+// Both are known before the action runs, so nothing needs to be run and
+// reverted. Since SetCode txs are held back, the draft's state never gains a
+// delegation the chain did not already have. Block validation is unchanged:
+// blocks that include such actions stay valid.
+func (ws *workingSet) mintHoldBackReason(ctx context.Context, selp *action.SealedEnvelope) string {
+	if !_mintSkipsGasDebitRisk {
+		return ""
+	}
+	if selp.TxType() == action.SetCodeTxType || len(selp.Envelope.SetCodeAuthorizations()) > 0 {
+		return "setcode_tx"
+	}
+	sender := selp.SenderAddress()
+	if sender == nil {
+		return ""
+	}
+	acc, err := accountutil.AccountState(ctx, ws, sender)
+	if err != nil {
+		// cannot tell: hold it back
+		log.L().Warn("failed to read the sender of an action during mint", zap.Uint64("height", ws.height), zap.Stringer("sender", sender), zap.Error(err))
+		return "delegated_sender"
+	}
+	// an account whose delegation was cleared keeps the empty code hash,
+	// and has no code to run
+	if len(acc.CodeHash) > 0 && !bytes.Equal(acc.CodeHash, _emptyCodeHash[:]) {
+		return "delegated_sender"
+	}
+	return ""
+}
+
+// bundleMintHoldBackReason is mintHoldBackReason for a bundle: it returns the
+// reason for the first action the mint holds back, or "". It checks every
+// action against the draft's state before the bundle: an earlier action of
+// the bundle could only give a later sender code by being a SetCode tx,
+// which is held back itself.
+func (ws *workingSet) bundleMintHoldBackReason(ctx context.Context, bundle *action.Bundle) string {
+	reason := ""
+	_ = bundle.ForEach(func(selp *action.SealedEnvelope) error {
+		reason = ws.mintHoldBackReason(ctx, selp)
+		if reason != "" {
+			return errBundleHeldBack
+		}
+		return nil
+	})
+	return reason
 }
 
 // countMintSkip counts an action left out of a draft block.
