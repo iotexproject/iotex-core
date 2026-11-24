@@ -1351,7 +1351,7 @@ func (ws *workingSet) validateAndRun(
 	}
 	// a blob tx whose fee cap does not cover the parent block's blob price,
 	// and the rest of its sender's actions, wait for a later block
-	if len(nextAction.BlobHashes()) > 0 {
+	if len(nextAction.BlobHashes()) > 0 && protocol.MustGetFeatureCtx(ctx).EnableBlobTransaction {
 		if price := protocol.CalcBlobFee(protocol.MustGetBlockchainCtx(ctx).Tip.ExcessBlobGas); nextAction.BlobGasFeeCap().Cmp(price) < 0 {
 			countMintSkip("blob_fee_cap", nextAction)
 			return true, false, nil, nil
