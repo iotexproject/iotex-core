@@ -631,11 +631,15 @@ func (ctx *rollDPoSCtx) NewProposalEndorsement(msg interface{}) (interface{}, er
 		}
 		// Once a proposal of the round was refused for its logs bloom, the
 		// rest of the round's proposals are dropped here, before validating or
-		// storing anything, unless a proof of lock backs them.
+		// storing anything, unless a proof of lock backs them; a block already
+		// refused for its bloom at the height is not validated again.
+		bloomKnown := false
 		if ctx.checkLogsBloom {
-			if err := ctx.admitAfterLogsBloomRefusal(proposal, blockHash); err != nil {
+			known, err := ctx.admitAfterLogsBloomRefusal(proposal, blockHash)
+			if err != nil {
 				return nil, err
 			}
+			bloomKnown = known
 		}
 		// The round lock is checked next: it is cheap and has no side effect.
 		lockMove, moveRound, lockErr := ctx.checkRoundLock(proposal, blockHash)
@@ -645,7 +649,7 @@ func (ctx *rollDPoSCtx) NewProposalEndorsement(msg interface{}) (interface{}, er
 			// polka on it can still be observed and move the lock. Further
 			// refused proposals of the round are neither validated nor stored,
 			// so an equivocating proposer cannot grow the endorsement manager.
-			if !ctx.round.refusedProposal {
+			if !ctx.round.refusedProposal && !bloomKnown {
 				ctx.round.refusedProposal = true
 				if err := ctx.chain.ValidateBlock(proposal.block); err == nil {
 					if err := ctx.round.AddBlock(proposal.block); err != nil {
@@ -658,25 +662,31 @@ func (ctx *rollDPoSCtx) NewProposalEndorsement(msg interface{}) (interface{}, er
 		if abstaining {
 			ctx.round.abstainedProposal = true
 		}
-		if err := ctx.chain.ValidateBlock(proposal.block); err != nil {
-			return nil, errors.Wrapf(err, "error when validating the proposed block")
+		if !bloomKnown {
+			if err := ctx.chain.ValidateBlock(proposal.block); err != nil {
+				return nil, errors.Wrapf(err, "error when validating the proposed block")
+			}
 		}
 		// Withhold the endorsement from a proposal whose header logs bloom does
 		// not match its receipts. A block this node is locked on, or moves its
 		// lock to, is never refused: a polka of it exists, so refusing would
 		// only cost liveness, and when no proposal arrives the lock is endorsed
 		// anyway (see the locked branch below).
+		// A known block was validated, refused and registered before: its
+		// verdict stands, and its registered (validated) block is kept.
 		refuseBloom := ctx.checkLogsBloom && lockMove != _relock &&
 			!(ctx.round.IsLocked() && bytes.Equal(blockHash, ctx.round.HashOfBlockInLock())) &&
-			ctx.verifyProposalLogsBloom(proposal.block) != nil
+			(bloomKnown || ctx.verifyProposalLogsBloom(proposal.block) != nil)
 		if refuseBloom {
 			// the round's budget is spent; the block is registered within the
 			// height's bound, so that this node follows a quorum on it
 			if err := ctx.keepLogsBloomRefused(proposal, blockHash); err != nil {
 				return nil, err
 			}
-		} else if err := ctx.round.AddBlock(proposal.block); err != nil {
-			return nil, err
+		} else if !bloomKnown {
+			if err := ctx.round.AddBlock(proposal.block); err != nil {
+				return nil, err
+			}
 		}
 		switch lockMove {
 		case _relock:
@@ -690,7 +700,10 @@ func (ctx *rollDPoSCtx) NewProposalEndorsement(msg interface{}) (interface{}, er
 			}
 		}
 		if refuseBloom {
-			ctx.logLogsBloomRefusal(proposal.block, blockHash)
+			if !bloomKnown {
+				// counted once per block, not per replay
+				ctx.logLogsBloomRefusal(proposal.block, blockHash)
+			}
 			return nil, errLogsBloomMismatch
 		}
 		if err := ctx.prepareNextProposal(proposal.block.Height(), blkHash); err != nil {

@@ -645,4 +645,121 @@ func TestLogsBloomBudgetOffUnchanged(t *testing.T) {
 	r.Equal(1, cc.validated)
 	r.Nil(n.ctx.round.bloomRefused)
 	r.Zero(n.ctx.round.bloomRefusedKept)
+	r.Nil(n.ctx.round.bloomRefusedBlocks)
+}
+
+// Blocks of the height already refused for their bloom are not validated
+// again, whatever proof they come back with: replaying two of them with their
+// real old proofs of lock, alternately, executes nothing.
+func TestLogsBloomKnownBlockReplay(t *testing.T) {
+	r := require.New(t)
+	keys, _ := roundLockKeys()
+	// rounds 0, 4 and 8 of height 51 are all proposed by delegate 3
+	r0 := time.Unix(rlRound0TS, 0)
+	r4, r8 := r0.Add(80*time.Second), r0.Add(160*time.Second)
+	n, cc, kv := newBudgetNode(t, 2, true)
+	x := withLogsBloom(t, mintBlock(t, n, 3, r0, false), keys[3], filledBloom(t, 0xff))
+	y := withLogsBloom(t, mintBlock(t, n, 3, r4, false), keys[3], filledBloom(t, 0xff))
+	z := withLogsBloom(t, mintBlock(t, n, 3, r8, false), keys[3], filledBloom(t, 0xff))
+	hx, hy := x.HashBlock(), y.HashBlock()
+
+	n.setClock(r8)
+	n.prepare(51, 8)
+	blocks0, puts0, refused0 := n.ctx.round.eManager.SizeWithBlock(), kv.puts, refusedCount(t)
+	_, err := n.ctx.NewProposalEndorsement(n.deliverProposal(proposalOf(t, z, keys[3], r8)))
+	r.ErrorIs(err, errLogsBloomMismatch)
+	// x and y had real polkas in rounds 0 and 4 among the others
+	px := reProposal(t, proposalOf(t, x, keys[3], r0), keys[3], r8, proposalPOL(t, keys, []int{0, 1, 3}, hx[:], r0))
+	py := reProposal(t, proposalOf(t, y, keys[3], r4), keys[3], r8, proposalPOL(t, keys, []int{0, 1, 3}, hy[:], r4))
+	for i := 0; i < 5; i++ {
+		_, err = n.ctx.NewProposalEndorsement(n.deliverProposal(px))
+		r.ErrorIs(err, errLogsBloomMismatch)
+		_, err = n.ctx.NewProposalEndorsement(n.deliverProposal(py))
+		r.ErrorIs(err, errLogsBloomMismatch)
+	}
+	// z, x and y each validated once, then registered and known
+	r.Equal(3, cc.validated)
+	r.Equal(blocks0+3, n.ctx.round.eManager.SizeWithBlock())
+	r.Equal(puts0+3, kv.puts)
+	r.Equal(refused0+3, refusedCount(t))
+	r.False(n.ctx.round.IsLocked())
+	r.Len(n.ctx.round.bloomRefusedBlocks, 3)
+	r.NotNil(n.ctx.round.Block(hx[:]))
+	r.NotNil(n.ctx.round.Block(hy[:]))
+}
+
+// A known refused block that comes back with a new proof of lock moves the
+// lock to it without being validated again, is endorsed, and is committed with
+// the block registered when it was validated.
+func TestLogsBloomKnownBlockProofMovesLock(t *testing.T) {
+	r := require.New(t)
+	keys, _ := roundLockKeys()
+	// node 2: the proposers of rounds 0, 1, 2, 3 are delegates 3, 0, 1, 2
+	const node = 2
+	round0, round1, round2 := time.Unix(rlRound0TS, 0), time.Unix(rlRound1TS, 0), time.Unix(roundLockRound2TS, 0)
+	round3 := round2.Add(20 * time.Second)
+	n, cc, _ := newBudgetNode(t, node, true)
+	x := withLogsBloom(t, mintBlock(t, n, 3, round0, false), keys[3], filledBloom(t, 0xff))
+	hashX := x.HashBlock()
+	propX := proposalOf(t, x, keys[3], round0)
+	honestA := mintBlock(t, n, 0, round1, false)
+	hashA := honestA.HashBlock()
+
+	// round 0: x refused for its bloom, unlocked: validated, kept, known
+	n.setClock(round0)
+	n.prepare(51, 0)
+	_, err := n.ctx.NewProposalEndorsement(n.deliverProposal(propX))
+	r.ErrorIs(err, errLogsBloomMismatch)
+	r.True(n.ctx.round.isLogsBloomRefused(hashX[:]))
+	r.Equal(1, cc.validated)
+
+	// round 1: honest A endorsed, and a polka on it locks the node on A
+	n.setClock(round1)
+	n.prepare(51, 1)
+	_, err = n.ctx.NewProposalEndorsement(n.deliverProposal(proposalOf(t, honestA, keys[0], round1)))
+	r.NoError(err)
+	for _, idx := range []int{0, 1, 3} {
+		n.feedVote(keys, idx, hashA[:], PROPOSAL, round1)
+	}
+	r.Equal(hashA[:], n.ctx.round.HashOfBlockInLock())
+	r.Equal(uint32(1), n.ctx.round.LockRound())
+	r.Equal(2, cc.validated)
+
+	// round 2: x again with its round-0 polka, older than the lock: refused
+	// by the lock, not validated again
+	n.setClock(round2)
+	n.prepare(51, 2)
+	_, err = n.ctx.NewProposalEndorsement(n.deliverProposal(
+		reProposal(t, propX, keys[1], round2, proposalPOL(t, keys, []int{0, 1, 3}, hashX[:], round0))))
+	r.Error(err)
+	r.NotErrorIs(err, errLogsBloomMismatch)
+	r.Equal(hashA[:], n.ctx.round.HashOfBlockInLock())
+	r.Equal(2, cc.validated)
+
+	// round 3: x with the others' round-2 polka, newer than the lock: the lock
+	// moves to x and x is endorsed, without validating it again; a repeat of
+	// it is endorsed the same way
+	n.setClock(round3)
+	n.prepare(51, 3)
+	pol := proposalPOL(t, keys, []int{0, 1, 3}, hashX[:], round2)
+	for i := 0; i < 2; i++ {
+		res, err := n.ctx.NewProposalEndorsement(n.deliverProposal(reProposal(t, propX, keys[2], round3, pol)))
+		r.NoError(err)
+		r.Equal(hashX[:], endorsedHash(t, res))
+		r.Equal(hashX[:], n.ctx.round.HashOfBlockInLock())
+		r.Equal(uint32(2), n.ctx.round.LockRound())
+	}
+	r.Equal(2, cc.validated)
+
+	// the others commit x: this node commits it, from the block it validated
+	var committed bool
+	for _, idx := range []int{0, 1, 3} {
+		committed, err = n.ctx.Commit(rlEndorse(t, keys, idx, hashX[:], COMMIT, round3))
+		r.NoError(err)
+		if committed {
+			break
+		}
+	}
+	r.True(committed)
+	r.Equal(hashX, n.chain.TipHash())
 }

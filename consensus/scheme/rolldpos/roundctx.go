@@ -69,7 +69,12 @@ type roundCtx struct {
 	// bloomRefusedKept counts the blocks refused for their logs bloom that
 	// were registered at this height without a proof of lock
 	bloomRefusedKept int
-	eManager         *endorsementManager
+	// bloomRefusedBlocks holds the blocks of this height this node validated,
+	// refused for their logs bloom and kept registered; a proposal of one of
+	// them is not validated again. Its bound is that of the registrations:
+	// _maxLogsBloomRefusedKept plus the blocks a proof of lock backs.
+	bloomRefusedBlocks map[string]struct{}
+	eManager           *endorsementManager
 }
 
 func (ctx *roundCtx) Log(l *zap.Logger) *zap.Logger {

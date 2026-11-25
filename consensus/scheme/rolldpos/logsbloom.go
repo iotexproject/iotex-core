@@ -1,7 +1,6 @@
 package rolldpos
 
 import (
-	"bytes"
 	"time"
 
 	"github.com/pkg/errors"
@@ -58,27 +57,38 @@ func WithLogsBloomCheck(enabled bool, g genesis.Blockchain) Option {
 	}
 }
 
-// admitAfterLogsBloomRefusal is the entry check of the round's budget for
-// proposals refused for their logs bloom. It runs before the proposal is
-// validated or stored. Only the round proposer can propose, so after it had a
-// proposal refused it gets nothing more executed or stored in the round: a
-// repeat of the refused block and any other block are dropped here. A proposal
-// that a valid proof of lock backs is still taken in, so that a block the
-// others bring to a quorum can be followed; producing one takes a polka of the
-// delegates, and a bad one fails at its first signature.
-func (ctx *rollDPoSCtx) admitAfterLogsBloomRefusal(proposal *blockProposal, blkHash []byte) error {
-	refused := ctx.round.bloomRefused
-	if refused == nil {
-		return nil
+// admitAfterLogsBloomRefusal is the entry check for proposals refused for
+// their logs bloom. It runs before the proposal is validated or stored.
+//
+// A block of the height this node already validated, refused and kept is
+// known: it is taken in without being validated again (known is true), so
+// that a proof of lock that comes with it can still move the lock, and
+// replaying it, with whatever proof, costs no execution.
+//
+// Otherwise the round's budget applies. Only the round proposer can propose,
+// so after it had a proposal refused it gets nothing more executed or stored
+// in the round: any other block is dropped here. A proposal that a valid proof
+// of lock backs is still taken in, so that a block the others bring to a
+// quorum can be followed; producing one takes a polka of the delegates, and a
+// bad one fails at its first signature.
+func (ctx *rollDPoSCtx) admitAfterLogsBloomRefusal(proposal *blockProposal, blkHash []byte) (known bool, err error) {
+	if ctx.round.isLogsBloomRefused(blkHash) {
+		return true, nil
 	}
-	if bytes.Equal(refused, blkHash) && ctx.round.Block(blkHash) != nil {
-		// already refused and registered: nothing left to do for it
-		return errors.Wrapf(errLogsBloomMismatch, "proposal %x already refused in the round", blkHash)
+	if ctx.round.bloomRefused == nil {
+		return false, nil
 	}
 	if ctx.proofOfLockBacked(proposal) {
-		return nil
+		return false, nil
 	}
-	return errors.Wrapf(errLogsBloomRoundSpent, "drop proposal %x of round %d", blkHash, ctx.round.Number())
+	return false, errors.Wrapf(errLogsBloomRoundSpent, "drop proposal %x of round %d", blkHash, ctx.round.Number())
+}
+
+// isLogsBloomRefused reports whether this node validated the block, refused it
+// for its logs bloom and keeps it registered at this height
+func (round *roundCtx) isLogsBloomRefused(blkHash []byte) bool {
+	_, ok := round.bloomRefusedBlocks[string(blkHash)]
+	return ok && round.Block(blkHash) != nil
 }
 
 // proofOfLockBacked reports whether the proposal carries a valid proof of lock
@@ -97,21 +107,25 @@ func (ctx *rollDPoSCtx) proofOfLockBacked(proposal *blockProposal) bool {
 func (ctx *rollDPoSCtx) keepLogsBloomRefused(proposal *blockProposal, blkHash []byte) error {
 	round := ctx.round
 	round.bloomRefused = blkHash
-	if round.Block(blkHash) != nil {
-		return nil
+	if round.Block(blkHash) == nil {
+		backed := ctx.proofOfLockBacked(proposal)
+		if !backed && round.bloomRefusedKept >= _maxLogsBloomRefusedKept {
+			ctx.logger().Debug("not registering the block refused for its logs bloom: the height's bound is reached",
+				log.Hex("block", blkHash))
+			return nil
+		}
+		if err := round.AddBlock(proposal.block); err != nil {
+			return err
+		}
+		if !backed {
+			round.bloomRefusedKept++
+		}
 	}
-	backed := ctx.proofOfLockBacked(proposal)
-	if !backed && round.bloomRefusedKept >= _maxLogsBloomRefusedKept {
-		ctx.logger().Debug("not registering the block refused for its logs bloom: the height's bound is reached",
-			log.Hex("block", blkHash))
-		return nil
+	// registered: a proposal of it is not validated again at this height
+	if round.bloomRefusedBlocks == nil {
+		round.bloomRefusedBlocks = make(map[string]struct{})
 	}
-	if err := round.AddBlock(proposal.block); err != nil {
-		return err
-	}
-	if !backed {
-		round.bloomRefusedKept++
-	}
+	round.bloomRefusedBlocks[string(blkHash)] = struct{}{}
 	return nil
 }
 
