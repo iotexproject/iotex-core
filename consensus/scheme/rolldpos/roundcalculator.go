@@ -124,10 +124,16 @@ func (c *roundCalculator) UpdateRound(round *roundCtx, height uint64, blockInter
 		lockRound:          lockRound,
 		enforceLock:        c.enforceRoundLock,
 	}
+	if height == round.Height() {
+		// blocks refused for their logs bloom stay registered through the
+		// height, so their bound does too
+		newRound.bloomRefusedKept = round.bloomRefusedKept
+	}
 	if height == round.Height() && roundNum == round.roundNum {
 		// the same round rebuilt: its proposal bounds still hold
 		newRound.refusedProposal = round.refusedProposal
 		newRound.abstainedProposal = round.abstainedProposal
+		newRound.bloomRefused = round.bloomRefused
 	}
 	if persisted != nil {
 		if newRound.restoreLock(persisted) {

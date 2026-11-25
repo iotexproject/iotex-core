@@ -629,6 +629,14 @@ func (ctx *rollDPoSCtx) NewProposalEndorsement(msg interface{}) (interface{}, er
 			ctx.loggerWithStats().Warn("refuse to endorse a second proposal in the round", zap.Error(err), log.Hex("block", blockHash))
 			return nil, err
 		}
+		// Once a proposal of the round was refused for its logs bloom, the
+		// rest of the round's proposals are dropped here, before validating or
+		// storing anything, unless a proof of lock backs them.
+		if ctx.checkLogsBloom {
+			if err := ctx.admitAfterLogsBloomRefusal(proposal, blockHash); err != nil {
+				return nil, err
+			}
+		}
 		// The round lock is checked next: it is cheap and has no side effect.
 		lockMove, moveRound, lockErr := ctx.checkRoundLock(proposal, blockHash)
 		if lockErr != nil {
@@ -653,7 +661,21 @@ func (ctx *rollDPoSCtx) NewProposalEndorsement(msg interface{}) (interface{}, er
 		if err := ctx.chain.ValidateBlock(proposal.block); err != nil {
 			return nil, errors.Wrapf(err, "error when validating the proposed block")
 		}
-		if err := ctx.round.AddBlock(proposal.block); err != nil {
+		// Withhold the endorsement from a proposal whose header logs bloom does
+		// not match its receipts. A block this node is locked on, or moves its
+		// lock to, is never refused: a polka of it exists, so refusing would
+		// only cost liveness, and when no proposal arrives the lock is endorsed
+		// anyway (see the locked branch below).
+		refuseBloom := ctx.checkLogsBloom && lockMove != _relock &&
+			!(ctx.round.IsLocked() && bytes.Equal(blockHash, ctx.round.HashOfBlockInLock())) &&
+			ctx.verifyProposalLogsBloom(proposal.block) != nil
+		if refuseBloom {
+			// the round's budget is spent; the block is registered within the
+			// height's bound, so that this node follows a quorum on it
+			if err := ctx.keepLogsBloomRefused(proposal, blockHash); err != nil {
+				return nil, err
+			}
+		} else if err := ctx.round.AddBlock(proposal.block); err != nil {
 			return nil, err
 		}
 		switch lockMove {
@@ -667,18 +689,9 @@ func (ctx *rollDPoSCtx) NewProposalEndorsement(msg interface{}) (interface{}, er
 				return nil, err
 			}
 		}
-		// Withhold the endorsement from a proposal whose header logs bloom does
-		// not match its receipts. The block is registered above, so if others
-		// still bring it to a quorum this node follows the LOCK and COMMIT votes
-		// and commits it as usual; and its lock moved above as without the
-		// check. A block this node is locked on is never refused: a polka of
-		// it exists, so refusing would only cost liveness, and when no proposal
-		// arrives the lock is endorsed anyway (see the locked branch below).
-		if ctx.checkLogsBloom && !(ctx.round.IsLocked() && bytes.Equal(blockHash, ctx.round.HashOfBlockInLock())) {
-			if err := ctx.verifyProposalLogsBloom(proposal.block); err != nil {
-				ctx.logLogsBloomRefusal(proposal.block, blockHash)
-				return nil, err
-			}
+		if refuseBloom {
+			ctx.logLogsBloomRefusal(proposal.block, blockHash)
+			return nil, errLogsBloomMismatch
 		}
 		if err := ctx.prepareNextProposal(proposal.block.Height(), blkHash); err != nil {
 			ctx.loggerWithStats().Warn("failed to prepare next proposal", zap.Error(err), zap.Uint64("prevHeight", proposal.block.Height()))

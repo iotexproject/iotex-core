@@ -61,7 +61,15 @@ type roundCtx struct {
 	// abstainedProposal tells whether a proposal was taken in while this node
 	// sits out after a start; it takes in one per round
 	abstainedProposal bool
-	eManager          *endorsementManager
+	// bloomRefused is the hash of the proposal of this round that this node
+	// refused for its logs bloom (see WithLogsBloomCheck); once set, further
+	// proposals of the round are dropped before validation unless a proof of
+	// lock backs them
+	bloomRefused []byte
+	// bloomRefusedKept counts the blocks refused for their logs bloom that
+	// were registered at this height without a proof of lock
+	bloomRefusedKept int
+	eManager         *endorsementManager
 }
 
 func (ctx *roundCtx) Log(l *zap.Logger) *zap.Logger {

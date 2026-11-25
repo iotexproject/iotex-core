@@ -17,9 +17,11 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
+	"github.com/iotexproject/iotex-core/v2/db"
 	"github.com/iotexproject/iotex-core/v2/endorsement"
 	"github.com/iotexproject/iotex-core/v2/pkg/unit"
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
+	"github.com/iotexproject/iotex-core/v2/testutil"
 )
 
 // _bloomTopic is the topic the test contract emits from its constructor
@@ -130,8 +132,6 @@ func mintBlock(t *testing.T, n *rlNode, proposer int, ts time.Time, withLog bool
 	require.Equal(t, uint64(51), blk.Height())
 	if withLog {
 		require.True(t, hasTopicLog(blk), "the minted block must carry the deploy log")
-	} else {
-		require.False(t, hasTopicLog(blk))
 	}
 	return blk
 }
@@ -180,6 +180,7 @@ func TestLogsBloomCheckProposal(t *testing.T) {
 			r := require.New(t)
 			n := newBloomNode(t, node, c.aleutian, true)
 			blk := mintBlock(t, n, proposer, round0, c.withLog)
+			r.Equal(c.withLog, hasTopicLog(blk))
 			// the honest header is what production writes
 			r.Equal(c.aleutian <= 51, blk.LogsBloomfilter() != nil)
 			if c.withLog && c.aleutian <= 51 {
@@ -438,4 +439,210 @@ func TestLogsBloomMismatchedBlockValidatesAndCommits(t *testing.T) {
 			r.Equal(want, gatherCounter(t, "iotex_block_logs_bloom_mismatch_total"))
 		})
 	}
+}
+
+// countingChain counts the proposals this node executes
+type countingChain struct {
+	ChainManager
+	validated int
+}
+
+func (c *countingChain) ValidateBlock(blk *block.Block) error {
+	c.validated++
+	return c.ChainManager.ValidateBlock(blk)
+}
+
+// countingKV counts the writes of the endorsement manager to the consensus DB
+type countingKV struct {
+	db.KVStore
+	puts, bytes int
+}
+
+func (c *countingKV) Put(ns string, k, v []byte) error {
+	c.puts++
+	c.bytes += len(v)
+	return c.KVStore.Put(ns, k, v)
+}
+
+// newBudgetNode builds a node with the check on, a consensus DB, and counters
+// on execution and on consensus DB writes
+func newBudgetNode(t *testing.T, nodeIdx int, enabled bool) (*rlNode, *countingChain, *countingKV) {
+	keys, delegates := roundLockKeys()
+	dbPath, err := testutil.PathOfTempFile("consensus.db")
+	require.NoError(t, err)
+	t.Cleanup(func() { testutil.CleanupPath(dbPath) })
+	n := newRLNodeWithMods(t, identityset.PrivateKey(25), delegates, keys, nodeIdx, dbPath, aleutianAt(1), bloomCheck(enabled))
+	cc := &countingChain{ChainManager: n.ctx.chain}
+	n.ctx.chain = cc
+	kv := &countingKV{KVStore: n.ctx.round.eManager.eManagerDB}
+	n.ctx.round.eManager.eManagerDB = kv
+	return n, cc, kv
+}
+
+// A round proposer that had a proposal refused for its bloom gets nothing more
+// executed or stored in the round: other blooms, other blocks and repeats are
+// dropped before validation, and the consensus DB is written once.
+func TestLogsBloomRoundBudget(t *testing.T) {
+	r := require.New(t)
+	keys, _ := roundLockKeys()
+	const node, proposer = 1, 3
+	round0, round1 := time.Unix(rlRound0TS, 0), time.Unix(rlRound1TS, 0)
+	n, cc, kv := newBudgetNode(t, node, true)
+	honest := mintBlock(t, n, proposer, round0, true)
+	honest1 := mintBlock(t, n, 0, round1, false)
+
+	n.setClock(round0)
+	n.prepare(51, 0)
+	blocks0, puts0, refused0 := n.ctx.round.eManager.SizeWithBlock(), kv.puts, refusedCount(t)
+	first := withLogsBloom(t, honest, keys[proposer], filledBloom(t, 0x00))
+	firstHash := first.HashBlock()
+	_, err := n.ctx.NewProposalEndorsement(n.deliverProposal(proposalOf(t, first, keys[proposer], round0)))
+	r.ErrorIs(err, errLogsBloomMismatch)
+	r.Equal(1, cc.validated)
+	r.Equal(blocks0+1, n.ctx.round.eManager.SizeWithBlock())
+	r.Equal(puts0+1, kv.puts, "registering the refused block writes the consensus DB once")
+
+	// the same proposer re-signs the block with other blooms, and sends the
+	// honest block and a repeat of the refused one: all dropped unexecuted
+	for _, fill := range []byte{0xff, 0x01, 0x80, 0x7f} {
+		mismatched := withLogsBloom(t, honest, keys[proposer], filledBloom(t, fill))
+		_, err = n.ctx.NewProposalEndorsement(n.deliverProposal(proposalOf(t, mismatched, keys[proposer], round0)))
+		r.ErrorIs(err, errLogsBloomRoundSpent)
+		r.Nil(n.ctx.round.Block(func() []byte { h := mismatched.HashBlock(); return h[:] }()))
+	}
+	_, err = n.ctx.NewProposalEndorsement(n.deliverProposal(proposalOf(t, honest, keys[proposer], round0)))
+	r.ErrorIs(err, errLogsBloomRoundSpent)
+	for i := 0; i < 3; i++ {
+		_, err = n.ctx.NewProposalEndorsement(n.deliverProposal(proposalOf(t, first, keys[proposer], round0)))
+		r.ErrorIs(err, errLogsBloomMismatch)
+	}
+	r.Equal(1, cc.validated, "nothing else of the round is executed")
+	r.Equal(blocks0+1, n.ctx.round.eManager.SizeWithBlock(), "nothing else of the round is stored")
+	r.Equal(puts0+1, kv.puts, "nothing else of the round is written")
+	r.Equal(refused0+1, refusedCount(t))
+	r.Equal(firstHash[:], n.ctx.round.bloomRefused)
+
+	// the proposal phase times out: the node endorses the empty block, and
+	// the next round takes in a proposal again
+	res, err := n.ctx.NewProposalEndorsement(nil)
+	r.NoError(err)
+	r.Empty(endorsedHash(t, res))
+	n.setClock(round1)
+	n.prepare(51, 1)
+	r.Nil(n.ctx.round.bloomRefused)
+	h1 := honest1.HashBlock()
+	res, err = n.ctx.NewProposalEndorsement(n.deliverProposal(proposalOf(t, honest1, keys[0], round1)))
+	r.NoError(err)
+	r.Equal(h1[:], endorsedHash(t, res))
+	r.Equal(2, cc.validated)
+}
+
+// Blocks refused for their bloom stay registered within a bound per height;
+// past it they are refused unregistered. A block the others locked on is still
+// taken in on its proof of lock, registered past the bound, and committed.
+func TestLogsBloomHeightBoundAndProofOfLock(t *testing.T) {
+	r := require.New(t)
+	keys, _ := roundLockKeys()
+	// node 2: the proposers of rounds 0, 1, 2 are delegates 3, 0, 1
+	const node = 2
+	round0, round1, round2 := time.Unix(rlRound0TS, 0), time.Unix(rlRound1TS, 0), time.Unix(roundLockRound2TS, 0)
+	n, cc, kv := newBudgetNode(t, node, true)
+	base0 := mintBlock(t, n, 3, round0, true)
+	f0 := withLogsBloom(t, base0, keys[3], filledBloom(t, 0x00))
+	// x: what the round-0 proposer sent the others, who endorse it
+	x := withLogsBloom(t, base0, keys[3], filledBloom(t, 0xff))
+	xHash := x.HashBlock()
+	f1 := withLogsBloom(t, mintBlock(t, n, 0, round1, false), keys[0], filledBloom(t, 0xff))
+	f2 := withLogsBloom(t, mintBlock(t, n, 1, round2, false), keys[1], filledBloom(t, 0xff))
+	blocks0 := n.ctx.round.eManager.SizeWithBlock()
+
+	// round 0: f0 refused and kept; x dropped unexecuted
+	n.setClock(round0)
+	n.prepare(51, 0)
+	_, err := n.ctx.NewProposalEndorsement(n.deliverProposal(proposalOf(t, f0, keys[3], round0)))
+	r.ErrorIs(err, errLogsBloomMismatch)
+	_, err = n.ctx.NewProposalEndorsement(n.deliverProposal(proposalOf(t, x, keys[3], round0)))
+	r.ErrorIs(err, errLogsBloomRoundSpent)
+	r.Nil(n.ctx.round.Block(xHash[:]))
+	// round 1: f1 refused and kept
+	n.setClock(round1)
+	n.prepare(51, 1)
+	_, err = n.ctx.NewProposalEndorsement(n.deliverProposal(proposalOf(t, f1, keys[0], round1)))
+	r.ErrorIs(err, errLogsBloomMismatch)
+	r.Equal(blocks0+2, n.ctx.round.eManager.SizeWithBlock())
+	// round 2: f2 refused, past the height's bound: not kept
+	n.setClock(round2)
+	n.prepare(51, 2)
+	puts := kv.puts
+	_, err = n.ctx.NewProposalEndorsement(n.deliverProposal(proposalOf(t, f2, keys[1], round2)))
+	r.ErrorIs(err, errLogsBloomMismatch)
+	f2Hash := f2.HashBlock()
+	r.Nil(n.ctx.round.Block(f2Hash[:]))
+	r.Equal(blocks0+2, n.ctx.round.eManager.SizeWithBlock())
+	r.Equal(puts, kv.puts)
+	r.Equal(3, cc.validated)
+	// a repeat of f2 is dropped unexecuted
+	_, err = n.ctx.NewProposalEndorsement(n.deliverProposal(proposalOf(t, f2, keys[1], round2)))
+	r.Error(err)
+	r.Equal(3, cc.validated)
+	// a proof of lock that does not back the block buys no execution: on a
+	// re-proposal CheckBlockProposer already rejects it on receipt, and on the
+	// proposer's own new block (where it does not look) the budget check does
+	bad := proposalPOL(t, keys, []int{0, 1, 3}, f2Hash[:], round0)
+	ecm := &EndorsedConsensusMessage{}
+	r.NoError(ecm.LoadProto(reProposal(t, proposalOf(t, x, keys[3], round0), keys[1], round2, bad), n.deser))
+	r.Error(n.ctx.CheckBlockProposer(ecm.Height(), ecm.Document().(*blockProposal), ecm.Endorsement()))
+	f2b := withLogsBloom(t, f2, keys[1], filledBloom(t, 0x01))
+	_, err = n.ctx.NewProposalEndorsement(n.deliverProposal(reProposal(t, proposalOf(t, f2b, keys[1], round2), keys[1], round2, bad)))
+	r.ErrorIs(err, errLogsBloomRoundSpent)
+	r.Equal(3, cc.validated)
+
+	// the others had a round-0 polka on x; the round-2 proposer re-proposes x
+	// with it: taken in although the round's budget is spent, registered
+	// although the height's bound is reached, refused (not locked on it)
+	pol := proposalPOL(t, keys, []int{0, 1, 3}, xHash[:], round0)
+	_, err = n.ctx.NewProposalEndorsement(n.deliverProposal(reProposal(t, proposalOf(t, x, keys[3], round0), keys[1], round2, pol)))
+	r.ErrorIs(err, errLogsBloomMismatch)
+	r.Equal(4, cc.validated)
+	r.NotNil(n.ctx.round.Block(xHash[:]))
+	r.Equal(blocks0+3, n.ctx.round.eManager.SizeWithBlock())
+
+	// the others commit x in round 2: this node follows and commits it
+	var committed bool
+	for _, idx := range []int{0, 1, 3} {
+		committed, err = n.ctx.Commit(rlEndorse(t, keys, idx, xHash[:], COMMIT, round2))
+		r.NoError(err)
+		if committed {
+			break
+		}
+	}
+	r.True(committed)
+	r.Equal(xHash, n.chain.TipHash())
+}
+
+// With the check off, several proposals of a round behave as on the base: the
+// first is endorsed and signed, a different one is refused by the signing
+// record, and no bloom state is kept.
+func TestLogsBloomBudgetOffUnchanged(t *testing.T) {
+	r := require.New(t)
+	keys, _ := roundLockKeys()
+	round0 := time.Unix(rlRound0TS, 0)
+	n, cc, _ := newBudgetNode(t, 1, false)
+	honest := mintBlock(t, n, 3, round0, true)
+	f0 := withLogsBloom(t, honest, keys[3], filledBloom(t, 0x00))
+	f1 := withLogsBloom(t, honest, keys[3], filledBloom(t, 0xff))
+	n.setClock(round0)
+	n.prepare(51, 0)
+	h0 := f0.HashBlock()
+	res, err := n.ctx.NewProposalEndorsement(n.deliverProposal(proposalOf(t, f0, keys[3], round0)))
+	r.NoError(err)
+	r.Equal(h0[:], endorsedHash(t, res))
+	_, err = n.ctx.NewProposalEndorsement(n.deliverProposal(proposalOf(t, f1, keys[3], round0)))
+	r.Error(err)
+	r.NotErrorIs(err, errLogsBloomMismatch)
+	r.NotErrorIs(err, errLogsBloomRoundSpent)
+	r.Contains(err.Error(), "already signed")
+	r.Equal(1, cc.validated)
+	r.Nil(n.ctx.round.bloomRefused)
+	r.Zero(n.ctx.round.bloomRefusedKept)
 }

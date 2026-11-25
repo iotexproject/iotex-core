@@ -1,6 +1,7 @@
 package rolldpos
 
 import (
+	"bytes"
 	"time"
 
 	"github.com/pkg/errors"
@@ -13,9 +14,23 @@ import (
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 )
 
-// errLogsBloomMismatch is returned, instead of an endorsement, for a proposal
-// whose header logs bloom differs from the one its receipts give
-var errLogsBloomMismatch = errors.New("proposal header logs bloom does not match its receipts")
+var (
+	// errLogsBloomMismatch is returned, instead of an endorsement, for a
+	// proposal whose header logs bloom differs from the one its receipts give
+	errLogsBloomMismatch = errors.New("proposal header logs bloom does not match its receipts")
+	// errLogsBloomRoundSpent is returned for a proposal dropped unvalidated
+	// because a proposal of the round was already refused for its logs bloom
+	errLogsBloomRoundSpent = errors.New("a proposal of the round was already refused for its logs bloom")
+)
+
+// _maxLogsBloomRefusedKept bounds the blocks refused for their logs bloom that
+// stay registered at a height without a proof of lock. Each registration adds
+// a block to the endorsement manager (and writes it to the consensus DB), and
+// only the round proposer can propose, so one per round is spent at most; the
+// bound keeps a height that runs many rounds from piling them up. A refused
+// block that is not registered, and that the others still commit, reaches
+// this node as the committed block they broadcast, or through block sync.
+const _maxLogsBloomRefusedKept = 2
 
 var (
 	_logsBloomRefusedMtc = prometheus.NewCounter(prometheus.CounterOpts{
@@ -41,6 +56,63 @@ func WithLogsBloomCheck(enabled bool, g genesis.Blockchain) Option {
 		ctx.checkLogsBloom = enabled
 		ctx.bloomGenesis = g
 	}
+}
+
+// admitAfterLogsBloomRefusal is the entry check of the round's budget for
+// proposals refused for their logs bloom. It runs before the proposal is
+// validated or stored. Only the round proposer can propose, so after it had a
+// proposal refused it gets nothing more executed or stored in the round: a
+// repeat of the refused block and any other block are dropped here. A proposal
+// that a valid proof of lock backs is still taken in, so that a block the
+// others bring to a quorum can be followed; producing one takes a polka of the
+// delegates, and a bad one fails at its first signature.
+func (ctx *rollDPoSCtx) admitAfterLogsBloomRefusal(proposal *blockProposal, blkHash []byte) error {
+	refused := ctx.round.bloomRefused
+	if refused == nil {
+		return nil
+	}
+	if bytes.Equal(refused, blkHash) && ctx.round.Block(blkHash) != nil {
+		// already refused and registered: nothing left to do for it
+		return errors.Wrapf(errLogsBloomMismatch, "proposal %x already refused in the round", blkHash)
+	}
+	if ctx.proofOfLockBacked(proposal) {
+		return nil
+	}
+	return errors.Wrapf(errLogsBloomRoundSpent, "drop proposal %x of round %d", blkHash, ctx.round.Number())
+}
+
+// proofOfLockBacked reports whether the proposal carries a valid proof of lock
+// (a polka, or 2/3 COMMIT) on its block
+func (ctx *rollDPoSCtx) proofOfLockBacked(proposal *blockProposal) bool {
+	if len(proposal.proofOfLock) == 0 {
+		return false
+	}
+	_, _, err := ctx.verifyProofOfLock(proposal.block, proposal.proofOfLock)
+	return err == nil
+}
+
+// keepLogsBloomRefused spends the round's budget on a proposal refused for its
+// logs bloom, and registers its block so that a quorum on it can be followed:
+// within the bound of the height, or whenever a proof of lock backs it
+func (ctx *rollDPoSCtx) keepLogsBloomRefused(proposal *blockProposal, blkHash []byte) error {
+	round := ctx.round
+	round.bloomRefused = blkHash
+	if round.Block(blkHash) != nil {
+		return nil
+	}
+	backed := ctx.proofOfLockBacked(proposal)
+	if !backed && round.bloomRefusedKept >= _maxLogsBloomRefusedKept {
+		ctx.logger().Debug("not registering the block refused for its logs bloom: the height's bound is reached",
+			log.Hex("block", blkHash))
+		return nil
+	}
+	if err := round.AddBlock(proposal.block); err != nil {
+		return err
+	}
+	if !backed {
+		round.bloomRefusedKept++
+	}
+	return nil
 }
 
 // verifyProposalLogsBloom compares the header logs bloom of a proposal that

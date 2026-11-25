@@ -19,6 +19,12 @@ import (
 // pre-filtering on it never drops a matching log. The chain listener hands the same block to
 // every subscriber in turn, so the single slot derives the bloom once per
 // block, not once per subscriber.
+//
+// It is block.ReceiptsLogsBloom, the derivation of block production without
+// its Aleutian gate, on purpose: the pre-filter only needs a bloom without
+// false negatives over the receipts it matches, which this is at any height.
+// Before Aleutian a header carries no bloom and the listeners matched every
+// block in full; a derived bloom there only skips blocks that cannot match.
 var _receiptsBloom receiptsBloomCache
 
 type receiptsBloomCache struct {
