@@ -24,6 +24,11 @@ import (
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
 )
 
+// runtimeMargin is the runtime cutoff margin under the fixture's 20s interval:
+// two rounds plus the assumed clock skew, so a change at a round start sits
+// out that round and the next two
+const runtimeMargin = 2*20*time.Second + _runtimeAbstainClockSkew
+
 // newIntactNode starts delegate idx on a consensus DB that holds a signed
 // votes record, so startup abstention does not apply, and prepares round 0
 // of height 51
@@ -107,7 +112,7 @@ func TestRuntimeAbstentionAnyHeight(t *testing.T) {
 	require.NoError(n.ctx.Activate(false))
 	require.NoError(n.ctx.Activate(true))
 	until := n.ctx.abstainUntil
-	require.Equal(time.Unix(roundLockRound2TS, 0), until, "round 0 start + 2 rounds")
+	require.Equal(time.Unix(rlRound0TS, 0).Add(runtimeMargin), until, "round 0 start + 2 rounds + clock skew")
 
 	n.ctx.round.height = 52
 	n.ctx.round.roundStartTime = until
@@ -298,7 +303,7 @@ func TestRuntimeAbstentionWriteFailure(t *testing.T) {
 			f.fail = false
 			require.NoError(c.change(n))
 			c.check(t, n, true)
-			until := time.Unix(roundLockRound2TS, 0)
+			until := time.Unix(rlRound0TS, 0).Add(runtimeMargin)
 			require.Equal(until, n.ctx.abstainUntil)
 			require.Equal(until, persistedRuntimeAbstain(t, n))
 			require.True(n.ctx.abstaining())
@@ -501,7 +506,8 @@ func TestRuntimeAbstentionIgnoresPeerMessages(t *testing.T) {
 func TestRuntimeAbstentionUnreadableRecordAnyHeight(t *testing.T) {
 	keys, delegates := roundLockKeys()
 	round0 := time.Unix(rlRound0TS, 0)
-	// height 52 starts at rlRound1TS; the fresh cutoff is two rounds later
+	// height 52 starts at rlRound1TS; the fresh cutoff is the margin later,
+	// between the starts of its rounds 2 and 3
 	h52Round := func(r int64) time.Time { return time.Unix(rlRound1TS+20*r, 0) }
 
 	newUnreadable := func(t *testing.T, dbPath string, opts ...Option) *rlNode {
@@ -523,7 +529,7 @@ func TestRuntimeAbstentionUnreadableRecordAnyHeight(t *testing.T) {
 		n := newUnreadable(t, dbPath, WithStartupAbstention(true))
 		n.prepare(52, 0)
 		require.Zero(n.ctx.abstainHeight, "the one-height startup abstention is gone")
-		cutoff := h52Round(2)
+		cutoff := h52Round(0).Add(runtimeMargin)
 		require.Equal(cutoff, n.ctx.abstainUntil)
 		require.Equal(cutoff, persistedRuntimeAbstain(t, n), "the fresh cutoff replaces the unreadable record")
 		for r := int64(0); r <= 2; r++ {
@@ -555,7 +561,7 @@ func TestRuntimeAbstentionUnreadableRecordAnyHeight(t *testing.T) {
 		require.True(r.ctx.round.eManager.RuntimeAbstainUnreadable())
 		r.setClock(time.Unix(rlRound1TS, 0))
 		r.prepare(51, 1)
-		require.Equal(time.Unix(rlRound1TS+40, 0), r.ctx.abstainUntil)
+		require.Equal(time.Unix(rlRound1TS, 0).Add(runtimeMargin), r.ctx.abstainUntil)
 		require.True(r.ctx.abstaining())
 	})
 
@@ -611,8 +617,249 @@ func TestRuntimeAbstentionConcurrentActivation(t *testing.T) {
 		}
 	}
 	require.True(n.ctx.Active())
-	require.Equal(time.Unix(roundLockRound2TS, 0), n.ctx.abstainUntil)
-	require.Equal(time.Unix(roundLockRound2TS, 0), persistedRuntimeAbstain(t, n))
+	require.Equal(time.Unix(rlRound0TS, 0).Add(runtimeMargin), n.ctx.abstainUntil)
+	require.Equal(time.Unix(rlRound0TS, 0).Add(runtimeMargin), persistedRuntimeAbstain(t, n))
 	_, err := n.ctx.NewProposalEndorsement(nil)
 	require.ErrorContains(err, "runtime activation")
+}
+
+// blockingPremint holds a pre-mint inside MintNewBlock, before anything is
+// signed, until released, and then mints for real with the key it was given
+type blockingPremint struct {
+	ChainManager
+	started chan struct{}
+	release chan struct{}
+	done    chan premintResult
+}
+
+type premintResult struct {
+	blk *block.Block
+	err error
+}
+
+type blockingPremintFork struct {
+	ForkChain
+	b *blockingPremint
+}
+
+func (b *blockingPremint) Fork(h hash.Hash256) (ForkChain, error) {
+	f, err := b.ChainManager.Fork(h)
+	if err != nil {
+		return nil, err
+	}
+	return &blockingPremintFork{ForkChain: f, b: b}, nil
+}
+
+func (f *blockingPremintFork) MintNewBlock(ts time.Time, pk crypto.PrivateKey, prevHash hash.Hash256) (*block.Block, error) {
+	f.b.started <- struct{}{}
+	<-f.b.release
+	blk, err := f.ForkChain.MintNewBlock(ts, pk, prevHash)
+	f.b.done <- premintResult{blk, err}
+	return blk, err
+}
+
+// A pre-mint already running when the node's signing state changes signs
+// nothing after the change: it is checked again at each signature, under the
+// same lock the change takes.
+func TestRuntimeAbstentionPremintInFlight(t *testing.T) {
+	keys, _ := roundLockKeys()
+	round0 := time.Unix(rlRound0TS, 0)
+	for _, c := range []struct {
+		name    string
+		change  func(t *testing.T, n *rlNode)
+		revoked bool
+	}{
+		{"no change", func(*testing.T, *rlNode) {}, false},
+		{"same keys again", func(t *testing.T, n *rlNode) {
+			require.NoError(t, n.ctx.UpdateProducerKeys([]crypto.PrivateKey{keys[0]}))
+		}, false},
+		{"stand-by and activated again", func(t *testing.T, n *rlNode) {
+			require.NoError(t, n.ctx.Activate(false))
+			require.NoError(t, n.ctx.Activate(true))
+		}, true},
+		{"going stand-by", func(t *testing.T, n *rlNode) {
+			require.NoError(t, n.ctx.Activate(false))
+		}, true},
+		{"key added", func(t *testing.T, n *rlNode) {
+			require.NoError(t, n.ctx.UpdateProducerKeys([]crypto.PrivateKey{keys[0], identityset.PrivateKey(20)}))
+		}, true},
+		{"key removed", func(t *testing.T, n *rlNode) {
+			require.NoError(t, n.ctx.UpdateProducerKeys(nil))
+		}, true},
+		{"stop", func(t *testing.T, n *rlNode) {
+			require.NoError(t, n.ctx.Stop(context.Background()))
+		}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			require := require.New(t)
+			n := newIntactNode(t, 0, WithStartupAbstention(true))
+			withPremint(n) // pre-mint on, post-Bering round timing
+			b := &blockingPremint{
+				ChainManager: n.cm, // the real chain manager under the spy
+				started:      make(chan struct{}, 1),
+				release:      make(chan struct{}),
+				done:         make(chan premintResult, 1),
+			}
+			n.ctx.chain = b
+			_, propA := mintProposal(t, n.cm, n.chain.TipHash(), keys[3], round0)
+			_, err := n.ctx.NewProposalEndorsement(n.deliverProposal(propA))
+			require.NoError(err)
+			select {
+			case <-b.started: // the pre-mint of height 52 passed its checks
+			case <-time.After(5 * time.Second):
+				require.FailNow("no pre-mint started")
+			}
+
+			c.change(t, n)
+			close(b.release)
+			var res premintResult
+			select {
+			case res = <-b.done:
+			case <-time.After(30 * time.Second):
+				require.FailNow("pre-mint did not finish")
+			}
+			if c.revoked {
+				require.Error(res.err, "nothing signed after the change")
+				require.Nil(res.blk)
+				return
+			}
+			require.NoError(res.err)
+			require.Equal(uint64(52), res.blk.Height())
+			require.True(res.blk.VerifySignature())
+		})
+	}
+}
+
+// The cutoff covers every round the key's previous holder can have signed:
+// with its clock up to _runtimeAbstainClockSkew ahead, its current round may
+// start up to an interval after its clock, and it pre-mints the round after,
+// so the furthest starts less than two intervals plus the skew after this
+// node's now. That holds for the block intervals in use.
+func TestRuntimeAbstentionMarginCoversPremintAndSkew(t *testing.T) {
+	require := require.New(t)
+	n := newIntactNode(t, 1, WithStartupAbstention(true))
+	for _, interval := range []time.Duration{20 * time.Second, 10 * time.Second, 5 * time.Second, 2500 * time.Millisecond} {
+		margin := _abstainRounds*interval + _runtimeAbstainClockSkew
+		require.GreaterOrEqual(margin, 2*interval+_runtimeAbstainClockSkew, interval)
+	}
+	require.Equal(runtimeMargin, n.ctx.runtimeAbstainMargin(51))
+}
+
+// Two nodes, the previous holder's clock the assumed skew ahead and at the
+// worst point: just past round 0's start plus the tolerated overtime, where
+// its current round is round 1, starting an interval later, and it pre-mints
+// round 2. It stops, its key moves to the other node, which sits out round 2
+// and signs again from round 3. A margin of two intervals without the skew
+// would let the other node sign round 2.
+func TestRuntimeAbstentionPreviousHolderPremintedAhead(t *testing.T) {
+	require := require.New(t)
+	keys, delegates := roundLockKeys()
+	round0 := time.Unix(rlRound0TS, 0)
+	oldNow := round0.Add(time.Second) // the fixture tolerates 1s overtime
+	newNow := oldNow.Add(-_runtimeAbstainClockSkew)
+
+	// the previous holder of key 1, round 2's proposer
+	old := newIntactNode(t, 1, WithStartupAbstention(true))
+	minted := withPremint(old)
+	old.setClock(oldNow)
+	old.prepare(51, 1)
+	_, err := old.ctx.NewProposalEndorsement(nil)
+	require.NoError(err)
+	var target int64
+	select {
+	case got := <-minted:
+		_, err := fmt.Sscanf(got, "%d by", &target)
+		require.NoError(err)
+	case <-time.After(5 * time.Second):
+		require.FailNow("the previous holder did not pre-mint")
+	}
+	require.Equal(int64(roundLockRound2TS), target, "round 2, almost two intervals ahead of its clock")
+	require.NoError(old.ctx.Stop(context.Background()))
+
+	// the node key 1 moves to
+	dbPath := filepath.Join(t.TempDir(), "consensus.db")
+	putConsensusDB(t, dbPath, _signedVotesKey, signedVotesRecord(t))
+	n := newRLNodeWithDB(t, identityset.PrivateKey(25), delegates, keys, 2, dbPath, WithStartupAbstention(true))
+	n.setClock(newNow)
+	n.prepare(51, 0)
+	require.NoError(n.ctx.UpdateProducerKeys([]crypto.PrivateKey{keys[1]}))
+	require.False(time.Unix(target, 0).After(n.ctx.abstainUntil), "the pre-minted round is sat out")
+	n.setClock(time.Unix(roundLockRound2TS, 0))
+	n.prepare(51, 2)
+	require.True(n.ctx.abstaining())
+	res, err := n.ctx.Proposal()
+	require.NoError(err)
+	require.Nil(res, "no proposal of round 2 with the moved key")
+	n.setClock(time.Unix(statelostRound3TS, 0))
+	n.prepare(51, 3)
+	require.False(n.ctx.abstaining(), "signs again after the cutoff")
+}
+
+// A well-formed cutoff further ahead than any this node can have set (a
+// damaged record, or a clock far off) is replaced by a fresh one when the
+// first round starts, instead of stopping the node for as long. One within
+// the margin plus the skew, as after a clock set back, is kept.
+func TestRuntimeAbstentionImplausibleRecord(t *testing.T) {
+	keys, delegates := roundLockKeys()
+	round0 := time.Unix(rlRound0TS, 0)
+	fresh := round0.Add(runtimeMargin)
+	bound := fresh.Add(_runtimeAbstainClockSkew)
+	for _, c := range []struct {
+		name   string
+		record []byte
+		want   time.Time
+	}{
+		{"year 2262", []byte{0x01, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, fresh},
+		{"just past the bound", serializeRuntimeAbstain(bound.Add(time.Nanosecond)), fresh},
+		{"at the bound", serializeRuntimeAbstain(bound), bound},
+		{"within the margin", serializeRuntimeAbstain(round0.Add(30 * time.Second)), round0.Add(30 * time.Second)},
+		{"in the past", serializeRuntimeAbstain(round0.Add(-time.Hour)), round0.Add(-time.Hour)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			require := require.New(t)
+			dbPath := filepath.Join(t.TempDir(), "consensus.db")
+			putConsensusDB(t, dbPath, _signedVotesKey, signedVotesRecord(t))
+			putConsensusDB(t, dbPath, _runtimeAbstainKey, c.record)
+			n := newRLNodeWithDB(t, identityset.PrivateKey(25), delegates, keys, 1, dbPath, WithStartupAbstention(true))
+			n.setClock(round0)
+			n.prepare(51, 0)
+			require.True(c.want.Equal(n.ctx.abstainUntil), "got %s", n.ctx.abstainUntil)
+			if c.want.Equal(fresh) {
+				require.Equal(fresh, persistedRuntimeAbstain(t, n), "the record is replaced")
+				n.setClock(time.Unix(statelostRound3TS, 0))
+				n.prepare(51, 3)
+				require.False(n.ctx.abstaining(), "signs again after the fresh cutoff")
+				// and a later change sets a cutoff from now, not from the record
+				require.NoError(n.ctx.Activate(false))
+				require.NoError(n.ctx.Activate(true))
+				require.Equal(time.Unix(statelostRound3TS, 0).Add(runtimeMargin), n.ctx.abstainUntil)
+			}
+		})
+	}
+}
+
+// A cutoff set before a restart whose clock was set back by up to the assumed
+// skew is kept whole: the protection is not cut short.
+func TestRuntimeAbstentionClockSetBack(t *testing.T) {
+	require := require.New(t)
+	keys, delegates := roundLockKeys()
+	round0 := time.Unix(rlRound0TS, 0)
+	dbPath := filepath.Join(t.TempDir(), "consensus.db")
+	putConsensusDB(t, dbPath, _signedVotesKey, signedVotesRecord(t))
+
+	n := newRLNodeWithDB(t, identityset.PrivateKey(25), delegates, keys, 1, dbPath, WithStartupAbstention(true))
+	n.setClock(round0)
+	n.prepare(51, 0)
+	require.NoError(n.ctx.Activate(false))
+	require.NoError(n.ctx.Activate(true))
+	until := n.ctx.abstainUntil
+	require.NoError(n.ctx.Stop(context.Background()))
+
+	r := newRLNodeWithDB(t, identityset.PrivateKey(25), delegates, keys, 1, dbPath, WithStartupAbstention(true))
+	r.setClock(round0.Add(-_runtimeAbstainClockSkew))
+	r.prepare(51, 0)
+	require.Equal(until, r.ctx.abstainUntil)
+	r.setClock(time.Unix(roundLockRound2TS, 0))
+	r.prepare(51, 2)
+	require.True(r.ctx.abstaining())
 }

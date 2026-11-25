@@ -129,6 +129,16 @@ type (
 		checkLogsBloom bool
 		bloomGenesis   genesis.Blockchain
 		mutex          sync.RWMutex
+		// A pre-mint signs outside mutex, in its own goroutine. premintMu
+		// guards what each of its signatures is checked against: premintGen
+		// moves on whenever the node's signing state changes in a way that
+		// may put the pre-minted round off limits (a new or later runtime
+		// cutoff, going active or stand-by, a new lost lock, Stop), and
+		// premintAddrs are the keys the node still holds. Lock order: mutex
+		// before premintMu.
+		premintMu    sync.RWMutex
+		premintGen   uint64
+		premintAddrs []string
 	}
 )
 
@@ -248,6 +258,7 @@ func NewRollDPoSCtx(
 		ConsensusConfig:   cfg,
 		active:            active,
 		encodedAddrs:      encodedAddrs,
+		premintAddrs:      encodedAddrs,
 		priKeys:           priKeys,
 		chain:             chain,
 		blockDeserializer: blockDeserializer,
@@ -323,6 +334,9 @@ func (ctx *rollDPoSCtx) Start(c context.Context) (err error) {
 }
 
 func (ctx *rollDPoSCtx) Stop(c context.Context) error {
+	// a pre-mint still running signs nothing from here on; one signing now
+	// finishes before this returns
+	ctx.revokePremints()
 	if ctx.eManagerDB != nil {
 		return ctx.eManagerDB.Stop(c)
 	}
@@ -479,9 +493,15 @@ func (ctx *rollDPoSCtx) Prepare() error {
 	ctx.mutex.Lock()
 	defer ctx.mutex.Unlock()
 	height := ctx.chain.TipHeight() + 1
+	lostHeight, lostRound := ctx.round.eManager.LockLost()
 	newRound, err := ctx.roundCalc.UpdateRound(ctx.round, height, ctx.BlockInterval(height), ctx.clock.Now(), ctx.toleratedOvertime)
 	if err != nil {
 		return err
+	}
+	if h, r := newRound.eManager.LockLost(); h != lostHeight || r != lostRound {
+		// a lock that could not be restored opens a window a pre-mint
+		// started before did not check against
+		ctx.revokePremints()
 	}
 	ctx.logger().Debug(
 		"new round",
@@ -504,12 +524,12 @@ func (ctx *rollDPoSCtx) Prepare() error {
 			ctx.abstainHeight = 0
 		}
 	}
-	if ctx.round.height == 0 && ctx.abstainUntilLost {
-		// The first round after a start that could not read the runtime
-		// cutoff back. Unlike the height bound above, this cutoff also holds
+	if ctx.round.height == 0 {
+		// The first round after the start: the clock is now the one rounds
+		// are timed by, so the runtime cutoff read back at start is checked
+		// here. Unlike the height bound above, a cutoff set here also holds
 		// when the tip moved before the first round, e.g. by block sync.
-		ctx.abstainUntilLost = false
-		ctx.setLostRuntimeCutoff(newRound.height)
+		ctx.settleRuntimeCutoff(newRound.height)
 	}
 	ctx.round = newRound
 	_consensusHeightMtc.WithLabelValues().Set(float64(ctx.round.height))
@@ -595,7 +615,9 @@ func (ctx *rollDPoSCtx) prepareNextProposal(prevHeight uint64, prevHash hash.Has
 	if idx < 0 {
 		return nil
 	}
-	privateKey := ctx.priKeys[idx]
+	// the key signs only while nothing changed since the checks above,
+	// which hold ctx.mutex; see premintKey
+	privateKey := ctx.newPremintKey(ctx.priKeys[idx], nextProposer)
 	ctx.logger().Debug("prepare next proposal", log.Hex("prevHash", prevHash[:]), zap.Uint64("height", ctx.round.height+1), zap.Time("timestamp", startTime), zap.String("nextproposer", nextProposer))
 	go func() {
 		blk, err := fork.MintNewBlock(startTime, privateKey, prevHash)
@@ -996,6 +1018,10 @@ func (ctx *rollDPoSCtx) Activate(active bool) error {
 			return err
 		}
 	}
+	if active != ctx.active {
+		// taking over opened a window; going stand-by hands the keys over
+		ctx.revokePremints()
+	}
 	ctx.active = active
 	return nil
 }
@@ -1017,25 +1043,74 @@ func (ctx *rollDPoSCtx) UpdateProducerKeys(priKeys []crypto.PrivateKey) error {
 
 	ctx.mutex.Lock()
 	defer ctx.mutex.Unlock()
-	if slices.ContainsFunc(encodedAddrs, func(addr string) bool {
+	added := slices.ContainsFunc(encodedAddrs, func(addr string) bool {
 		return !slices.Contains(ctx.encodedAddrs, addr)
-	}) {
+	})
+	if added {
 		// a key moved here from another node may have just signed there
 		if err := ctx.abstainAfterRuntimeChange("producer key added"); err != nil {
 			return err
 		}
 	}
+	// a pre-mint stops signing once its key is gone; a key added that opened
+	// a window revoked the pre-mints already above
+	ctx.premintMu.Lock()
+	ctx.premintAddrs = encodedAddrs
+	ctx.premintMu.Unlock()
 	ctx.priKeys = append([]crypto.PrivateKey(nil), priKeys...)
 	ctx.encodedAddrs = encodedAddrs
 	return nil
 }
 
-// abstainAfterRuntimeChange makes this node sit out the rounds that started
-// before now plus a margin of _abstainRounds rounds, at any height: a key that
-// starts signing here at runtime may have signed in those rounds elsewhere,
-// and the node it came from was not necessarily at the same height. A round
-// that starts later cannot have been signed by the previous holder, assuming
-// it stopped before the change. Callers hold ctx.mutex.
+// revokePremints makes every pre-mint started so far sign nothing more. A
+// signature in progress finishes first, so none is made after it returns.
+func (ctx *rollDPoSCtx) revokePremints() {
+	ctx.premintMu.Lock()
+	ctx.premintGen++
+	ctx.premintMu.Unlock()
+}
+
+// errPremintRevoked refuses a signature of a pre-mint started before a change
+// that may put its round off limits
+var errPremintRevoked = errors.New("pre-mint revoked by a change of the node's signing state")
+
+// premintKey is the producer key handed to a pre-mint. The pre-mint is checked
+// against the abstention windows when it starts, under ctx.mutex, but signs
+// later, in its own goroutine. Each signature it makes (the block, and the
+// system actions in it) is checked again, under premintMu, against what may
+// have changed since: nothing opened a new window and the node still holds
+// the key. A change takes premintMu to apply, so it either waits for a
+// signature in progress or is seen by it.
+type premintKey struct {
+	crypto.PrivateKey
+	ctx  *rollDPoSCtx
+	gen  uint64
+	addr string
+}
+
+// newPremintKey wraps pk for a pre-mint starting now. Callers hold ctx.mutex.
+func (ctx *rollDPoSCtx) newPremintKey(pk crypto.PrivateKey, addr string) *premintKey {
+	ctx.premintMu.RLock()
+	defer ctx.premintMu.RUnlock()
+	return &premintKey{PrivateKey: pk, ctx: ctx, gen: ctx.premintGen, addr: addr}
+}
+
+func (k *premintKey) Sign(h []byte) ([]byte, error) {
+	k.ctx.premintMu.RLock()
+	defer k.ctx.premintMu.RUnlock()
+	if k.gen != k.ctx.premintGen || !slices.Contains(k.ctx.premintAddrs, k.addr) {
+		return nil, errPremintRevoked
+	}
+	return k.PrivateKey.Sign(h)
+}
+
+// abstainAfterRuntimeChange makes this node sit out the rounds that start
+// before now plus runtimeAbstainMargin, at any height: a key that starts
+// signing here at runtime may have signed in those rounds elsewhere, and the
+// node it came from was not necessarily at the same height. A round that
+// starts later cannot have been signed by the previous holder, assuming it
+// stopped before the change and its clock was at most _runtimeAbstainClockSkew
+// ahead of this node's. Callers hold ctx.mutex.
 //
 // The cutoff is persisted before it takes effect, so that a restart before it
 // still sits out: the consensus DB may hold an older readable signing record,
@@ -1047,7 +1122,7 @@ func (ctx *rollDPoSCtx) abstainAfterRuntimeChange(cause string) error {
 		return nil
 	}
 	height := ctx.chain.TipHeight() + 1
-	until := ctx.clock.Now().Add(_abstainRounds * ctx.BlockInterval(height))
+	until := ctx.clock.Now().Add(ctx.runtimeAbstainMargin(height))
 	if ctx.abstainUntil.After(until) {
 		until = ctx.abstainUntil
 	}
@@ -1059,29 +1134,66 @@ func (ctx *rollDPoSCtx) abstainAfterRuntimeChange(cause string) error {
 			return errors.Wrapf(err, "failed to persist the abstention after a runtime change (%s)", cause)
 		}
 	}
+	if !until.Equal(ctx.abstainUntil) {
+		// a pre-mint already running was checked against the old cutoff
+		ctx.revokePremints()
+	}
 	ctx.abstainUntil = until
 	log.L().Warn("signed votes of this node's keys elsewhere are unknown: not signing in rounds starting before the cutoff",
 		zap.String("cause", cause), zap.Time("until", ctx.abstainUntil))
 	return nil
 }
 
-// setLostRuntimeCutoff replaces a runtime cutoff that could not be read back
-// at start with a fresh one: now plus the margin, which is no earlier than the
-// lost cutoff, set before the start. It is persisted over the unreadable
-// record; if that fails, it still holds in memory, and the record stays
-// unreadable, so the next start sets a fresh cutoff again. Callers hold
-// ctx.mutex.
-func (ctx *rollDPoSCtx) setLostRuntimeCutoff(height uint64) {
-	until := ctx.clock.Now().Add(_abstainRounds * ctx.BlockInterval(height))
-	if ctx.abstainUntil.After(until) {
-		until = ctx.abstainUntil
+// _runtimeAbstainClockSkew is the largest clock difference assumed between
+// this node and the node a key comes from: the same bound honest delegates are
+// assumed to keep for maxFutureProposalTimestamp.
+const _runtimeAbstainClockSkew = maxFutureProposalTimestamp
+
+// runtimeAbstainMargin is how far past now the runtime cutoff lies. The node a
+// key comes from signs for its current round, which may start up to one
+// interval after its clock (roundInfo moves to the next round once the
+// tolerated overtime has passed), and pre-mints the round after that: every
+// round it signs starts less than two intervals after its clock. Its clock is
+// at most _runtimeAbstainClockSkew ahead of this node's, and it stopped before
+// the change, so every round it signed starts before now + 2 intervals +
+// skew, which is the cutoff.
+func (ctx *rollDPoSCtx) runtimeAbstainMargin(height uint64) time.Duration {
+	return _abstainRounds*ctx.BlockInterval(height) + _runtimeAbstainClockSkew
+}
+
+// settleRuntimeCutoff checks, when the first round after a start begins, the
+// runtime cutoff read back at start, and replaces it with a fresh one, now
+// plus the margin, if the record was unreadable or the cutoff lies further
+// ahead than any this node could have set before the start: one is set at
+// most a margin ahead of its clock, and the clock may since have been set
+// back by up to _runtimeAbstainClockSkew. The fresh cutoff is no earlier than
+// a valid lost one, as that was set before the start with the same margin; a
+// cutoff further ahead is a damaged record, or was set by a clock wrong by
+// more than the assumed skew, and keeping it would stop this node signing for
+// as long. The fresh cutoff is persisted over the record; if that fails, it
+// still holds in memory, and the record is left as it was, so the next start
+// replaces it again. Callers hold ctx.mutex.
+func (ctx *rollDPoSCtx) settleRuntimeCutoff(height uint64) {
+	fresh := ctx.clock.Now().Add(ctx.runtimeAbstainMargin(height))
+	var cause string
+	switch {
+	case ctx.abstainUntilLost:
+		cause = "persisted runtime abstention was unreadable"
+		if ctx.abstainUntil.After(fresh) && !ctx.abstainUntil.After(fresh.Add(_runtimeAbstainClockSkew)) {
+			fresh = ctx.abstainUntil
+		}
+	case ctx.abstainUntil.After(fresh.Add(_runtimeAbstainClockSkew)):
+		cause = "persisted runtime abstention lies implausibly far ahead"
+		log.L().Error(cause, zap.Time("until", ctx.abstainUntil), zap.Time("fresh", fresh))
+	default:
+		return
 	}
-	ctx.abstainUntil = until
-	if err := ctx.round.eManager.SetRuntimeAbstainUntil(until); err != nil {
-		log.L().Error("failed to persist the fresh runtime abstention over the unreadable one", zap.Error(err), zap.Time("until", until))
+	ctx.abstainUntilLost = false
+	ctx.abstainUntil = fresh
+	if err := ctx.round.eManager.SetRuntimeAbstainUntil(fresh); err != nil {
+		log.L().Error("failed to persist the fresh runtime abstention", zap.Error(err), zap.Time("until", fresh))
 	}
-	log.L().Warn("persisted runtime abstention was unreadable: not signing in rounds starting before a fresh cutoff",
-		zap.Time("until", until))
+	log.L().Warn(cause+": not signing in rounds starting before a fresh cutoff", zap.Time("until", fresh))
 }
 
 ///////////////////////////////////////////
