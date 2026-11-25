@@ -572,6 +572,8 @@ func (bc *blockchain) commitBlock(blk *block.Block) error {
 	default:
 		return err
 	}
+	// observation only, after the block is stored: never fails the commit
+	monitorLogsBloom(&bc.genesis.Blockchain, blk)
 	blkHash := blk.HashBlock()
 	if blk.Height()%100 == 0 {
 		blk.HeaderLogger(log.L()).Info("Committed a block.", log.Hex("tipHash", blkHash[:]))

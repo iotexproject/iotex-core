@@ -24,6 +24,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rolldpos"
 	"github.com/iotexproject/iotex-core/v2/blockchain"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
+	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/consensus/consensusfsm"
 	"github.com/iotexproject/iotex-core/v2/consensus/scheme"
 	"github.com/iotexproject/iotex-core/v2/db"
@@ -114,7 +115,11 @@ type (
 		// rounds up to abstainRound at abstainHeight; abstainHeight 0 is none
 		abstainHeight uint64
 		abstainRound  uint32
-		mutex         sync.RWMutex
+		// checkLogsBloom withholds the PROPOSAL endorsement from a proposal
+		// whose header logs bloom does not match its receipts
+		checkLogsBloom bool
+		bloomGenesis   genesis.Blockchain
+		mutex          sync.RWMutex
 	}
 )
 
@@ -659,6 +664,19 @@ func (ctx *rollDPoSCtx) NewProposalEndorsement(msg interface{}) (interface{}, er
 			}
 		case _unlockByProof:
 			if err := ctx.round.unlock(proposal.proofOfLock); err != nil {
+				return nil, err
+			}
+		}
+		// Withhold the endorsement from a proposal whose header logs bloom does
+		// not match its receipts. The block is registered above, so if others
+		// still bring it to a quorum this node follows the LOCK and COMMIT votes
+		// and commits it as usual; and its lock moved above as without the
+		// check. A block this node is locked on is never refused: a polka of
+		// it exists, so refusing would only cost liveness, and when no proposal
+		// arrives the lock is endorsed anyway (see the locked branch below).
+		if ctx.checkLogsBloom && !(ctx.round.IsLocked() && bytes.Equal(blockHash, ctx.round.HashOfBlockInLock())) {
+			if err := ctx.verifyProposalLogsBloom(proposal.block); err != nil {
+				ctx.logLogsBloomRefusal(proposal.block, blockHash)
 				return nil, err
 			}
 		}

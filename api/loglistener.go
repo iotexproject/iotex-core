@@ -1,12 +1,41 @@
 package api
 
 import (
+	"sync"
+
+	"github.com/iotexproject/go-pkgs/bloom"
 	"github.com/iotexproject/iotex-proto/golang/iotexapi"
 
 	"github.com/iotexproject/iotex-core/v2/api/logfilter"
 	apitypes "github.com/iotexproject/iotex-core/v2/api/types"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 )
+
+// _receiptsBloom holds the logs bloom of the latest block handed to the log
+// listeners, derived from the block's receipts.
+//
+// The listeners pre-filter on a bloom derived from the receipts they match
+// against rather than on the header bloom: a bloom has no false negatives, so
+// pre-filtering on it never drops a matching log. The chain listener hands the same block to
+// every subscriber in turn, so the single slot derives the bloom once per
+// block, not once per subscriber.
+var _receiptsBloom receiptsBloomCache
+
+type receiptsBloomCache struct {
+	mu  sync.Mutex
+	blk *block.Block
+	bf  bloom.BloomFilter
+}
+
+func (c *receiptsBloomCache) get(blk *block.Block) bloom.BloomFilter {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.blk != blk {
+		c.bf = block.ReceiptsLogsBloom(blk.Receipts)
+		c.blk = blk
+	}
+	return c.bf
+}
 
 type gRPCLogListener struct {
 	logFilter *logfilter.LogFilter
@@ -24,7 +53,7 @@ func NewGRPCLogListener(in *logfilter.LogFilter, handler streamHandler, errChan 
 // Respond to new block. Matching logs are queued, not written inline; see
 // streamSender for why the write must not happen on this goroutine.
 func (ll *gRPCLogListener) Respond(_ string, blk *block.Block) error {
-	if !ll.logFilter.ExistInBloomFilter(blk.LogsBloomfilter()) {
+	if !ll.logFilter.ExistInBloomFilter(_receiptsBloom.get(blk)) {
 		return nil
 	}
 	blkHash := blk.HashBlock()
@@ -71,7 +100,7 @@ func newWeb3LogListener(filter *logfilter.LogFilter, handler streamHandler) *web
 // Respond to new block. Matching logs are queued as one group, not written
 // inline; see streamSender.
 func (ll *web3LogListener) Respond(id string, blk *block.Block) error {
-	if !ll.logFilter.ExistInBloomFilter(blk.LogsBloomfilter()) {
+	if !ll.logFilter.ExistInBloomFilter(_receiptsBloom.get(blk)) {
 		return nil
 	}
 	blkHash := blk.HashBlock()

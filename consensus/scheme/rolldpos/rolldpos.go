@@ -48,6 +48,11 @@ type (
 		// Keep it enabled; disabling restores the legacy behaviour and is only
 		// an operational escape hatch.
 		EnforceRoundLock bool `yaml:"enforceRoundLock"`
+		// RefuseLogsBloomMismatch withholds this node's PROPOSAL endorsement
+		// from a proposal whose header logs bloom does not match the receipts
+		// this node computed for it. Off by default. It is endorsement policy
+		// only: block validation, commit and block sync are unchanged.
+		RefuseLogsBloomMismatch bool `yaml:"refuseLogsBloomMismatch"`
 	}
 )
 
@@ -66,6 +71,8 @@ var DefaultConfig = Config{
 	Delay:             5 * time.Second,
 	ConsensusDBPath:   "/var/data/consensus.db",
 	EnforceRoundLock:  true,
+	// RefuseLogsBloomMismatch is off by default
+	RefuseLogsBloomMismatch: false,
 }
 
 // RollDPoS is Roll-DPoS consensus main entrance
@@ -360,6 +367,7 @@ func (b *Builder) Build() (*RollDPoS, error) {
 	b.cfg.DB.DbPath = b.cfg.Consensus.ConsensusDBPath
 	opts := []Option{
 		WithRoundLockEnforcement(b.cfg.Consensus.EnforceRoundLock),
+		WithLogsBloomCheck(b.cfg.Consensus.RefuseLogsBloomMismatch, b.cfg.Genesis.Blockchain),
 		WithStartupAbstention(true),
 	}
 	// Premint forks a previous workingset to mint a block ahead of the committed chain tip.

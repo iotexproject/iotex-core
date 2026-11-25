@@ -1,0 +1,441 @@
+package rolldpos
+
+import (
+	"context"
+	"math/big"
+	"testing"
+	"time"
+
+	"github.com/iotexproject/go-pkgs/bloom"
+	"github.com/iotexproject/go-pkgs/crypto"
+	"github.com/iotexproject/go-pkgs/hash"
+	"github.com/iotexproject/iotex-proto/golang/iotextypes"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
+	"github.com/stretchr/testify/require"
+
+	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/blockchain/block"
+	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
+	"github.com/iotexproject/iotex-core/v2/endorsement"
+	"github.com/iotexproject/iotex-core/v2/pkg/unit"
+	"github.com/iotexproject/iotex-core/v2/test/identityset"
+)
+
+// _bloomTopic is the topic the test contract emits from its constructor
+var _bloomTopic = hash.Hash256b([]byte("logs-bloom-check-test-topic"))
+
+// logEmittingInitCode is EVM init code that emits one LOG1 with _bloomTopic
+// and deploys empty code: PUSH32 topic, PUSH1 0, PUSH1 0, LOG1, STOP
+func logEmittingInitCode() []byte {
+	code := append([]byte{0x7f}, _bloomTopic[:]...)
+	return append(code, 0x60, 0x00, 0x60, 0x00, 0xa1, 0x00)
+}
+
+func aleutianAt(h uint64) chain4Mods {
+	return chain4Mods{
+		genesis: func(g *genesis.Genesis) { g.AleutianBlockHeight = h },
+		evm:     true,
+	}
+}
+
+func bloomCheck(enabled bool) func(genesis.Genesis) []Option {
+	return func(g genesis.Genesis) []Option {
+		return []Option{WithLogsBloomCheck(enabled, g.Blockchain)}
+	}
+}
+
+func newBloomNode(t *testing.T, nodeIdx int, aleutian uint64, enabled bool) *rlNode {
+	keys, delegates := roundLockKeys()
+	return newRLNodeWithMods(t, identityset.PrivateKey(25), delegates, keys, nodeIdx, "", aleutianAt(aleutian), bloomCheck(enabled))
+}
+
+// addLogEmittingDeploy puts into the node's actpool a contract deployment whose
+// receipt carries one log, so the next minted block has a log
+func addLogEmittingDeploy(t *testing.T, n *rlNode) {
+	tx, err := action.SignedExecution(action.EmptyAddress, identityset.PrivateKey(20), 1, big.NewInt(0), 200000,
+		new(big.Int).Mul(big.NewInt(10), big.NewInt(unit.Qev)), logEmittingInitCode())
+	require.NoError(t, err)
+	require.NoError(t, n.ap.Add(genesis.WithGenesisContext(context.Background(), n.g), tx))
+}
+
+// hasTopicLog reports whether a receipt of blk has a log with _bloomTopic
+func hasTopicLog(blk *block.Block) bool {
+	for _, r := range blk.Receipts {
+		for _, l := range r.Logs() {
+			for _, tp := range l.Topics {
+				if tp == _bloomTopic {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func filledBloom(t *testing.T, fill byte) bloom.BloomFilter {
+	bf, err := bloom.NewBloomFilterLegacy(2048, 3)
+	require.NoError(t, err)
+	buf := make([]byte, 256)
+	for i := range buf {
+		buf[i] = fill
+	}
+	require.NoError(t, bf.FromBytes(buf))
+	return bf
+}
+
+// withLogsBloom rebuilds blk with every header field kept but the logs bloom,
+// and signs it with the producer key
+func withLogsBloom(t *testing.T, blk *block.Block, key crypto.PrivateKey, bf bloom.BloomFilter) *block.Block {
+	b := block.NewBuilder(blk.RunnableActions()).
+		SetVersion(blk.Version()).
+		SetHeight(blk.Height()).
+		SetTimestamp(blk.Timestamp()).
+		SetPrevBlockHash(blk.PrevHash()).
+		SetDeltaStateDigest(blk.DeltaStateDigest()).
+		SetReceipts(blk.Receipts).
+		SetReceiptRoot(blk.ReceiptRoot()).
+		SetLogsBloom(bf).
+		SetGasUsed(blk.GasUsed()).
+		SetBlobGasUsed(blk.BlobGasUsed()).
+		SetExcessBlobGas(blk.ExcessBlobGas())
+	if blk.BaseFee() != nil {
+		b.SetBaseFee(blk.BaseFee())
+	}
+	mismatched, err := b.SignAndBuild(key)
+	require.NoError(t, err)
+	require.NotEqual(t, blk.HashBlock(), mismatched.HashBlock())
+	return &mismatched
+}
+
+// proposalOf wraps blk as a proposal endorsed by key at ts, in wire form
+func proposalOf(t *testing.T, blk *block.Block, key crypto.PrivateKey, ts time.Time) *iotextypes.ConsensusMessage {
+	bp := newBlockProposal(blk, nil)
+	ens, err := endorsement.Endorse(bp, ts, key)
+	require.NoError(t, err)
+	cmsg, err := NewEndorsedConsensusMessage(blk.Height(), bp, ens[0]).Proto()
+	require.NoError(t, err)
+	return cmsg
+}
+
+// mintBlock mints a height-51 block by keys[proposer] at ts, with a log in it
+// when withLog is set
+func mintBlock(t *testing.T, n *rlNode, proposer int, ts time.Time, withLog bool) *block.Block {
+	keys, _ := roundLockKeys()
+	if withLog {
+		addLogEmittingDeploy(t, n)
+	}
+	blk, err := n.cm.MintNewBlock(ts, keys[proposer], n.chain.TipHash())
+	require.NoError(t, err)
+	require.Equal(t, uint64(51), blk.Height())
+	if withLog {
+		require.True(t, hasTopicLog(blk), "the minted block must carry the deploy log")
+	} else {
+		require.False(t, hasTopicLog(blk))
+	}
+	return blk
+}
+
+func endorsedHash(t *testing.T, res interface{}) []byte {
+	vote := voteOf(t, res)
+	require.Equal(t, PROPOSAL, vote.Topic())
+	return vote.BlockHash()
+}
+
+// With the check on, honest proposals are endorsed (with and without logs,
+// before and after Aleutian), and a proposal with a mismatched bloom is not.
+func TestLogsBloomCheckProposal(t *testing.T) {
+	const (
+		node     = 1
+		proposer = 3 // round-0 proposer
+	)
+	keys, _ := roundLockKeys()
+	round0 := time.Unix(rlRound0TS, 0)
+
+	type tc struct {
+		name     string
+		aleutian uint64
+		withLog  bool
+		mismatch func(t *testing.T) bloom.BloomFilter // nil: the honest block
+		wantErr  bool
+	}
+	none := func(*testing.T) bloom.BloomFilter { return nil }
+	zeros := func(t *testing.T) bloom.BloomFilter { return filledBloom(t, 0x00) }
+	ones := func(t *testing.T) bloom.BloomFilter { return filledBloom(t, 0xff) }
+	cases := []tc{
+		{"post-Aleutian honest with log", 1, true, nil, false},
+		{"post-Aleutian honest without log", 1, false, nil, false},
+		{"pre-Aleutian honest with log", 52, true, nil, false},
+		{"pre-Aleutian honest without log", 52, false, nil, false},
+		{"post-Aleutian empty bloom over a log", 1, true, zeros, true},
+		{"post-Aleutian full bloom", 1, true, ones, true},
+		{"post-Aleutian full bloom without log", 1, false, ones, true},
+		{"post-Aleutian bloom left out", 1, true, none, true},
+		{"post-Aleutian bloom left out without log", 1, false, none, true},
+		{"pre-Aleutian bloom set", 52, true, zeros, true},
+		{"pre-Aleutian full bloom without log", 52, false, ones, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := require.New(t)
+			n := newBloomNode(t, node, c.aleutian, true)
+			blk := mintBlock(t, n, proposer, round0, c.withLog)
+			// the honest header is what production writes
+			r.Equal(c.aleutian <= 51, blk.LogsBloomfilter() != nil)
+			if c.withLog && c.aleutian <= 51 {
+				r.True(blk.LogsBloomfilter().Exist(_bloomTopic[:]))
+			}
+			if c.mismatch != nil {
+				blk = withLogsBloom(t, blk, keys[proposer], c.mismatch(t))
+			}
+			blkHash := blk.HashBlock()
+			n.setClock(round0)
+			n.prepare(51, 0)
+			before := refusedCount(t)
+			res, err := n.ctx.NewProposalEndorsement(n.deliverProposal(proposalOf(t, blk, keys[proposer], round0)))
+			if !c.wantErr {
+				r.NoError(err)
+				r.Equal(blkHash[:], endorsedHash(t, res))
+				r.Equal(before, refusedCount(t))
+				return
+			}
+			r.ErrorIs(err, errLogsBloomMismatch)
+			r.Nil(res)
+			r.Equal(before+1, refusedCount(t))
+			// the block passed validation and is registered, so the node can
+			// still follow a quorum on it; nothing was locked
+			r.NotNil(n.ctx.round.Block(blkHash[:]))
+			r.False(n.ctx.round.IsLocked())
+			// the proposal phase times out: the node endorses the empty block
+			res, err = n.ctx.NewProposalEndorsement(nil)
+			r.NoError(err)
+			r.Empty(endorsedHash(t, res))
+		})
+	}
+}
+
+// With the check off, a mismatched bloom is endorsed exactly as before.
+func TestLogsBloomCheckDisabled(t *testing.T) {
+	r := require.New(t)
+	keys, _ := roundLockKeys()
+	round0 := time.Unix(rlRound0TS, 0)
+	for _, n := range []*rlNode{
+		newBloomNode(t, 1, 1, false),
+		// the harness default: no WithLogsBloomCheck at all
+		newRLNodeWithMods(t, identityset.PrivateKey(25), func() []string { _, d := roundLockKeys(); return d }(), keys, 1, "", aleutianAt(1), nil),
+	} {
+		r.False(n.ctx.checkLogsBloom)
+		blk := withLogsBloom(t, mintBlock(t, n, 3, round0, true), keys[3], filledBloom(t, 0x00))
+		blkHash := blk.HashBlock()
+		n.setClock(round0)
+		n.prepare(51, 0)
+		before := refusedCount(t)
+		res, err := n.ctx.NewProposalEndorsement(n.deliverProposal(proposalOf(t, blk, keys[3], round0)))
+		r.NoError(err)
+		r.Equal(blkHash[:], endorsedHash(t, res))
+		r.Equal(before, refusedCount(t))
+	}
+	r.False(DefaultConfig.RefuseLogsBloomMismatch, "the check is off by default")
+}
+
+func refusedCount(t *testing.T) float64 {
+	var m dto.Metric
+	require.NoError(t, _logsBloomRefusedMtc.Write(&m))
+	return m.GetCounter().GetValue()
+}
+
+func gatherCounter(t *testing.T, name string) float64 {
+	mfs, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+	for _, mf := range mfs {
+		if mf.GetName() == name {
+			return mf.GetMetric()[0].GetCounter().GetValue()
+		}
+	}
+	t.Fatalf("metric %s not registered", name)
+	return 0
+}
+
+// A node that refused a mismatched proposal still follows the others' quorum: it
+// locks on the polka, signs LOCK and COMMIT, and commits the block; the commit
+// monitor counts the mismatch and the commit succeeds.
+func TestLogsBloomRefusedProposalCommittedByQuorum(t *testing.T) {
+	r := require.New(t)
+	keys, _ := roundLockKeys()
+	const node, proposer = 1, 3
+	round0 := time.Unix(rlRound0TS, 0)
+	n := newBloomNode(t, node, 1, true)
+	blk := withLogsBloom(t, mintBlock(t, n, proposer, round0, true), keys[proposer], filledBloom(t, 0x00))
+	blkHash := blk.HashBlock()
+
+	n.setClock(round0)
+	n.prepare(51, 0)
+	_, err := n.ctx.NewProposalEndorsement(n.deliverProposal(proposalOf(t, blk, keys[proposer], round0)))
+	r.ErrorIs(err, errLogsBloomMismatch)
+
+	// PROPOSAL stage: the three others endorse it, which is a polka
+	var lockRes interface{}
+	for _, idx := range []int{0, 2, 3} {
+		lockRes, err = n.ctx.NewLockEndorsement(rlEndorse(t, keys, idx, blkHash[:], PROPOSAL, round0))
+		r.NoError(err)
+	}
+	// LOCK stage: the node locks on it and signs LOCK
+	r.True(n.ctx.round.IsLocked())
+	r.Equal(blkHash[:], n.ctx.round.HashOfBlockInLock())
+	r.NotNil(lockRes)
+	r.Equal(LOCK, voteOf(t, lockRes).Topic())
+	r.Equal(blkHash[:], voteOf(t, lockRes).BlockHash())
+	// COMMIT stage: it signs COMMIT on 2/3 LOCK
+	var commitRes interface{}
+	for _, idx := range []int{0, 2, 3} {
+		commitRes, err = n.ctx.NewPreCommitEndorsement(rlEndorse(t, keys, idx, blkHash[:], LOCK, round0))
+		r.NoError(err)
+	}
+	r.NotNil(commitRes)
+	r.Equal(COMMIT, voteOf(t, commitRes).Topic())
+
+	mismatches := gatherCounter(t, "iotex_block_logs_bloom_mismatch_total")
+	var committed bool
+	for _, idx := range []int{0, 2, 3} {
+		committed, err = n.ctx.Commit(rlEndorse(t, keys, idx, blkHash[:], COMMIT, round0))
+		r.NoError(err)
+		if committed {
+			break
+		}
+	}
+	r.True(committed)
+	r.Equal(uint64(51), n.chain.TipHeight())
+	r.Equal(blkHash, n.chain.TipHash())
+	r.Equal(mismatches+1, gatherCounter(t, "iotex_block_logs_bloom_mismatch_total"))
+}
+
+// A node locked on a mismatched block (a polka formed without it) never refuses it
+// afterwards: a re-proposal of the locked block is endorsed, and so is the lock
+// when no proposal arrives.
+func TestLogsBloomCheckNeverRefusesTheLockedBlock(t *testing.T) {
+	r := require.New(t)
+	keys, _ := roundLockKeys()
+	const node, proposer0, proposer1 = 1, 3, 0
+	round0, round1 := time.Unix(rlRound0TS, 0), time.Unix(rlRound1TS, 0)
+	n := newBloomNode(t, node, 1, true)
+	blk := withLogsBloom(t, mintBlock(t, n, proposer0, round0, true), keys[proposer0], filledBloom(t, 0xff))
+	blkHash := blk.HashBlock()
+	prop := proposalOf(t, blk, keys[proposer0], round0)
+
+	n.setClock(round0)
+	n.prepare(51, 0)
+	_, err := n.ctx.NewProposalEndorsement(n.deliverProposal(prop))
+	r.ErrorIs(err, errLogsBloomMismatch)
+	for _, idx := range []int{0, 2, 3} {
+		n.feedVote(keys, idx, blkHash[:], PROPOSAL, round0)
+	}
+	r.True(n.ctx.round.IsLocked())
+	r.Equal(blkHash[:], n.ctx.round.HashOfBlockInLock())
+
+	// round 1: no commit happened; the round-1 proposer re-proposes the block
+	// with its round-0 polka
+	n.setClock(round1)
+	n.prepare(51, 1)
+	r.True(n.ctx.round.IsLocked())
+	pol := proposalPOL(t, keys, []int{0, 2, 3}, blkHash[:], round0)
+	before := refusedCount(t)
+	res, err := n.ctx.NewProposalEndorsement(n.deliverProposal(reProposal(t, prop, keys[proposer1], round1, pol)))
+	r.NoError(err, "the locked block must not be refused")
+	r.Equal(blkHash[:], endorsedHash(t, res))
+	r.Equal(before, refusedCount(t))
+
+	// and with no proposal at all the lock is endorsed
+	res, err = n.ctx.NewProposalEndorsement(nil)
+	r.NoError(err)
+	r.Equal(blkHash[:], endorsedHash(t, res))
+}
+
+// A proposal carrying a proof of lock that moves this node's lock to it is not
+// refused either: the node locks on it and endorses it.
+func TestLogsBloomCheckFollowsProofOfLock(t *testing.T) {
+	r := require.New(t)
+	keys, _ := roundLockKeys()
+	const node = 1
+	round0, round1, round2 := time.Unix(rlRound0TS, 0), time.Unix(rlRound1TS, 0), time.Unix(roundLockRound2TS, 0)
+	n := newBloomNode(t, node, 1, true)
+	honestA := mintBlock(t, n, 3, round0, false)
+	hashA := honestA.HashBlock()
+	mismatchB := withLogsBloom(t, mintBlock(t, n, 0, round1, false), keys[0], filledBloom(t, 0xff))
+	hashB := mismatchB.HashBlock()
+	propB := proposalOf(t, mismatchB, keys[0], round1)
+
+	// round 0: lock on A
+	n.setClock(round0)
+	n.prepare(51, 0)
+	_, err := n.ctx.NewProposalEndorsement(n.deliverProposal(proposalOf(t, honestA, keys[3], round0)))
+	r.NoError(err)
+	for _, idx := range []int{0, 2, 3} {
+		n.feedVote(keys, idx, hashA[:], PROPOSAL, round0)
+	}
+	r.Equal(hashA[:], n.ctx.round.HashOfBlockInLock())
+
+	// round 1: mismatched B conflicts with the lock and is refused by the lock
+	n.setClock(round1)
+	n.prepare(51, 1)
+	_, err = n.ctx.NewProposalEndorsement(n.deliverProposal(propB))
+	r.Error(err)
+
+	// round 2: B is re-proposed with a round-1 polka of B: the lock moves to B
+	// and B is endorsed, bloom or not
+	n.setClock(round2)
+	n.prepare(51, 2)
+	pol := proposalPOL(t, keys, []int{0, 2, 3}, hashB[:], round1)
+	res, err := n.ctx.NewProposalEndorsement(n.deliverProposal(reProposal(t, propB, keys[1], round2, pol)))
+	r.NoError(err)
+	r.Equal(hashB[:], endorsedHash(t, res))
+	r.Equal(hashB[:], n.ctx.round.HashOfBlockInLock())
+}
+
+// Validation, commit and block sync take a block with a mismatched bloom as
+// before: a node that never saw the proposal (block sync: ValidateBlock, then
+// CommitBlock) validates and commits it, and only the monitor counts it; an
+// honest block is not counted.
+func TestLogsBloomMismatchedBlockValidatesAndCommits(t *testing.T) {
+	keys, _ := roundLockKeys()
+	round0 := time.Unix(rlRound0TS, 0)
+	for _, c := range []struct {
+		name     string
+		aleutian uint64
+		withLog  bool
+		mismatch bool
+		fill     byte
+	}{
+		{"post-Aleutian honest with log", 1, true, false, 0},
+		{"pre-Aleutian honest with log", 52, true, false, 0},
+		{"post-Aleutian empty bloom over a log", 1, true, true, 0x00},
+		{"post-Aleutian full bloom", 1, false, true, 0xff},
+		{"pre-Aleutian bloom set", 52, true, true, 0x00},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := require.New(t)
+			// the producer builds the block, with a mismatched bloom, on its own node
+			src := newBloomNode(t, 3, c.aleutian, true)
+			mismatched := mintBlock(t, src, 3, round0, c.withLog)
+			if c.mismatch {
+				mismatched = withLogsBloom(t, mismatched, keys[3], filledBloom(t, c.fill))
+			}
+			r.NoError(mismatched.Finalize(nil, round0))
+			pb := mismatched.ConvertToBlockPb()
+
+			// a syncing node with the check on: the block from the wire
+			// validates and commits
+			dst := newBloomNode(t, 1, c.aleutian, true)
+			blk, err := dst.deser.FromBlockProto(pb)
+			r.NoError(err)
+			r.NoError(dst.chain.ValidateBlock(blk))
+			mismatches := gatherCounter(t, "iotex_block_logs_bloom_mismatch_total")
+			r.NoError(dst.chain.CommitBlock(blk))
+			r.Equal(mismatched.HashBlock(), dst.chain.TipHash())
+			want := mismatches
+			if c.mismatch {
+				want++
+			}
+			r.Equal(want, gatherCounter(t, "iotex_block_logs_bloom_mismatch_total"))
+		})
+	}
+}

@@ -32,6 +32,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/account"
 	accountutil "github.com/iotexproject/iotex-core/v2/action/protocol/account/util"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/execution"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/poll"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rewarding"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rolldpos"
@@ -73,6 +74,19 @@ const (
 // producer so two separately-built chains are byte-identical (same block hashes
 // at every height); a nil key means "generate a fresh one".
 func makeChain4(t *testing.T, producerKey crypto.PrivateKey) (blockchain.Blockchain, factory.Factory, actpool.ActPool, *rolldpos.Protocol, genesis.Genesis) {
+	return makeChain4WithMods(t, producerKey, chain4Mods{})
+}
+
+// chain4Mods adjusts the chain makeChain4 builds
+type chain4Mods struct {
+	// genesis, when not nil, is applied to the genesis before the chain is built
+	genesis func(*genesis.Genesis)
+	// evm registers the execution protocol, so contracts can run
+	evm bool
+}
+
+// makeChain4WithMods is makeChain4 with mods applied
+func makeChain4WithMods(t *testing.T, producerKey crypto.PrivateKey, mods chain4Mods) (blockchain.Blockchain, factory.Factory, actpool.ActPool, *rolldpos.Protocol, genesis.Genesis) {
 	require := require.New(t)
 	cfg := blockchain.DefaultConfig
 
@@ -118,6 +132,9 @@ func makeChain4(t *testing.T, producerKey crypto.PrivateKey) (blockchain.Blockch
 			})
 		}
 	}
+	if mods.genesis != nil {
+		mods.genesis(&g)
+	}
 
 	registry := protocol.NewRegistry()
 	factoryCfg := factory.GenerateConfig(cfg, g)
@@ -147,6 +164,10 @@ func makeChain4(t *testing.T, producerKey crypto.PrivateKey) (blockchain.Blockch
 	require.NoError(rewarding.NewProtocol(g.Rewarding).Register(registry))
 	require.NoError(account.NewProtocol(rewarding.DepositGas).Register(registry))
 	require.NoError(poll.NewLifeLongDelegatesProtocol(g.Delegates).Register(registry))
+	if mods.evm {
+		require.NoError(execution.NewProtocol(dao.GetBlockHash, rewarding.DepositGas,
+			func(uint64) (time.Time, error) { return time.Time{}, nil }, nil).Register(registry))
+	}
 	require.NoError(chain.Start(context.Background()))
 	t.Cleanup(func() { chain.Stop(context.Background()) })
 	for i := 0; i < 50; i++ {
@@ -169,6 +190,8 @@ type rlNode struct {
 	cm    ChainManager
 	clk   *clock.Mock
 	deser *block.Deserializer
+	ap    actpool.ActPool
+	g     genesis.Genesis
 }
 
 func (n *rlNode) setClock(ts time.Time) { n.clk.Add(ts.Sub(n.clk.Now())) }
@@ -214,10 +237,29 @@ func newRLNode(t *testing.T, producerKey crypto.PrivateKey, delegates []string, 
 // newRLNodeWithDB is newRLNode with the consensus (endorsement manager) DB
 // persisted at dbPath; an empty path keeps it in memory.
 func newRLNodeWithDB(t *testing.T, producerKey crypto.PrivateKey, delegates []string, keys []crypto.PrivateKey, nodeIdx int, dbPath string, opts ...Option) *rlNode {
+	return newRLNodeWithMods(t, producerKey, delegates, keys, nodeIdx, dbPath, chain4Mods{}, nil, opts...)
+}
+
+// newRLNodeWithMods is newRLNodeWithDB with mods applied to the chain, and
+// with the options genesisOpts derives from the resulting genesis added to opts
+func newRLNodeWithMods(
+	t *testing.T,
+	producerKey crypto.PrivateKey,
+	delegates []string,
+	keys []crypto.PrivateKey,
+	nodeIdx int,
+	dbPath string,
+	mods chain4Mods,
+	genesisOpts func(genesis.Genesis) []Option,
+	opts ...Option,
+) *rlNode {
 	require := require.New(t)
 	dbCfg := db.DefaultConfig
 	dbCfg.DbPath = dbPath
-	b, sf, ap, rp, g := makeChain4(t, producerKey)
+	b, sf, ap, rp, g := makeChain4WithMods(t, producerKey, mods)
+	if genesisOpts != nil {
+		opts = append(opts, genesisOpts(g)...)
+	}
 	delegatesByEpoch := func(uint64, []byte) ([]string, error) { return delegates, nil }
 	clk := clock.NewMock()
 	cm := NewChainManager(b, sf, factory.NewMinter(sf, ap))
@@ -242,7 +284,7 @@ func newRLNodeWithDB(t *testing.T, producerKey crypto.PrivateKey, delegates []st
 	ctx := rdctx.(*rollDPoSCtx)
 	require.NoError(ctx.Start(context.Background()))
 	t.Cleanup(func() { ctx.Stop(context.Background()) })
-	return &rlNode{t: t, ctx: ctx, chain: b, cm: cm, clk: clk, deser: block.NewDeserializer(0)}
+	return &rlNode{t: t, ctx: ctx, chain: b, cm: cm, clk: clk, deser: block.NewDeserializer(0), ap: ap, g: g}
 }
 
 // rlEndorse returns an endorsement of (blkHash, topic) by keys[idx] at ts,
