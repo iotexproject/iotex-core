@@ -89,11 +89,12 @@ func (db *ErigonDB) Stop(ctx context.Context) {
 }
 
 // NewErigonStore creates a new ErigonWorkingSetStore
-func (db *ErigonDB) NewErigonStore(ctx context.Context, height uint64) (*ErigonWorkingSetStore, error) {
+func (db *ErigonDB) NewErigonStore(ctx context.Context, height uint64) (store *ErigonWorkingSetStore, err error) {
 	tx, err := db.rw.BeginRo(ctx)
 	if err != nil {
 		return nil, err
 	}
+	defer rollbackIfNotBuilt(tx, &store)
 	r := erigonstate.NewPlainStateReader(tx)
 	intraBlockState := erigonstate.New(r)
 	g := genesis.MustExtractGenesisContext(ctx)
@@ -107,11 +108,12 @@ func (db *ErigonDB) NewErigonStore(ctx context.Context, height uint64) (*ErigonW
 }
 
 // NewErigonStoreDryrun creates a new ErigonWorkingSetStore for dryrun
-func (db *ErigonDB) NewErigonStoreDryrun(ctx context.Context, height uint64) (*ErigonWorkingSetStore, error) {
+func (db *ErigonDB) NewErigonStoreDryrun(ctx context.Context, height uint64) (store *ErigonWorkingSetStore, err error) {
 	tx, err := db.rw.BeginRo(ctx)
 	if err != nil {
 		return nil, err
 	}
+	defer rollbackIfNotBuilt(tx, &store)
 	tsw := erigonstate.NewPlainState(tx, height, nil)
 	intraBlockState := erigonstate.New(tsw)
 	g := genesis.MustExtractGenesisContext(ctx)
@@ -301,6 +303,17 @@ func (store *ErigonWorkingSetStore) close() {
 	if store.tx != nil {
 		store.tx.Rollback()
 		store.tx = nil
+	}
+}
+
+// rollbackIfNotBuilt rolls back a read transaction opened for a new store when
+// the store was not built, i.e. its constructor returned an error or panicked
+// (e.g. on a context without a block context). An open read transaction pins
+// an MDBX snapshot and takes a reader slot until it is rolled back, and nothing
+// rolls it back at garbage collection.
+func rollbackIfNotBuilt(tx kv.Tx, store **ErigonWorkingSetStore) {
+	if *store == nil {
+		tx.Rollback()
 	}
 }
 
@@ -538,11 +551,12 @@ func (store *ErigonWorkingSetStore) ErigonStore() (any, error) {
 	return store, nil
 }
 
-func (store *ErigonWorkingSetStore) newDryrun() (*ErigonWorkingSetStore, error) {
+func (store *ErigonWorkingSetStore) newDryrun() (dryrun *ErigonWorkingSetStore, err error) {
 	tx, err := store.db.rw.BeginRo(context.Background())
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to begin erigon working set store dryrun transaction")
 	}
+	defer rollbackIfNotBuilt(tx, &dryrun)
 	height := store.backend.height + 1
 	tsw := erigonstate.NewPlainState(tx, height, nil)
 	intraBlockState := erigonstate.New(tsw)

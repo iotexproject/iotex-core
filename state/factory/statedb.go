@@ -106,9 +106,20 @@ func DisableMintGasDebitRiskCheckOption() StateDBOption {
 // DisableWorkingSetCacheOption disable workingset cache
 func DisableWorkingSetCacheOption() StateDBOption {
 	return func(sdb *stateDB, cfg *Config) error {
-		sdb.workingsets = cache.NewDummyLruCache()
+		sdb.workingsets = noWorkingSetCache{cache.NewDummyLruCache()}
 		return nil
 	}
+}
+
+// noWorkingSetCache stands in for the working set cache when it is disabled.
+// It keeps nothing, so a working set handed to it is evicted, and closed, at
+// once instead of being dropped with its erigon read transaction still open.
+type noWorkingSetCache struct {
+	cache.LRUCache
+}
+
+func (noWorkingSetCache) Add(_ cache.Key, value interface{}) {
+	value.(*workingSet).evict()
 }
 
 // NewStateDB creates a new state db
@@ -417,25 +428,32 @@ func (sdb *stateDB) Mint(
 	if err != nil {
 		return nil, err
 	}
+	// a working set that is not handed on to the cache holds an open read
+	// transaction on the erigon history store; close it on every other exit,
+	// including a panic while drafting, which the block preparer recovers from
+	handedToCache := false
+	defer func() {
+		if !handedToCache {
+			ws.Close()
+		}
+	}()
 	ws.noMintHoldBack = sdb.noMintHoldBack
 	sign := func(elp action.Envelope) (*action.SealedEnvelope, error) {
 		return action.Sign(elp, pk)
 	}
 	blkBuilder, err := ws.CreateBuilder(ctx, ap, sign, sdb.cfg.Chain.AllowedBlockGasResidue)
 	if err != nil {
-		// a working set that is not handed on to the cache holds an open
-		// read transaction on the erigon history store; close it so the
-		// transaction is not left open when minting fails, mirroring Validate.
-		ws.Close()
 		return nil, err
 	}
 
 	blk, err := blkBuilder.SignAndBuild(pk)
 	if err != nil {
-		ws.Close()
 		return nil, errors.Wrapf(err, "failed to create block builder at new block height %d", expectedBlockHeight)
 	}
 	blkHash := blk.HashBlock()
+	// from here ws is either cached, and closed by the cache on eviction, or
+	// closed below as a duplicate
+	handedToCache = true
 	if existed := sdb.addWorkingSetIfNotExist(blkHash, ws); existed != nil {
 		ws.Close()
 		log.L().Debug("WorkingSet already exists, skip adding it to cache", log.Hex("hash", blkHash[:]))
@@ -719,6 +737,9 @@ func (sdb *stateDB) createGenesisStates(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// the genesis working set is never cached; close it on every exit, as
+	// PutBlock does, so its erigon read transaction is not left open
+	defer ws.Close()
 	if err := ws.CreateGenesisStates(ctx); err != nil {
 		return err
 	}

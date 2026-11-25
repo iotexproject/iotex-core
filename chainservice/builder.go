@@ -908,6 +908,8 @@ func (builder *Builder) registerRollDPoSProtocol() error {
 			if err != nil {
 				return nil, err
 			}
+			// on an erigon archive node the working set holds a read-only DB transaction
+			defer ws.Close()
 			data, _, err := evm.SimulateExecution(ctx, ws, addr, elp)
 			return data, err
 		},
