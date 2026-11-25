@@ -241,13 +241,17 @@ func (r *RollDPoS) CurrentState() fsm.State {
 }
 
 // Activate activates or pauses the roll-DPoS consensus. When it is deactivated, the node will finish the current
-// consensus round if it is doing the work and then return the initial state
-func (r *RollDPoS) Activate(active bool) {
-	r.ctx.Activate(active)
+// consensus round if it is doing the work and then return the initial state.
+// An activation that fails leaves the node as it was.
+func (r *RollDPoS) Activate(active bool) error {
+	if err := r.ctx.Activate(active); err != nil {
+		return err
+	}
 	// reactivate cfsm if the node is reactivated
 	if _, err := r.cfsm.BackToPrepare(0); err != nil {
 		log.L().Panic("Failed to reactivate cfsm", zap.Error(err))
 	}
+	return nil
 }
 
 // Active is true if the roll-DPoS consensus is active, or false if it is stand-by
@@ -257,8 +261,7 @@ func (r *RollDPoS) Active() bool {
 
 // UpdateProducerKeys refreshes the in-memory producer key set without restarting the node.
 func (r *RollDPoS) UpdateProducerKeys(keys []crypto.PrivateKey) error {
-	r.ctx.UpdateProducerKeys(keys)
-	return nil
+	return r.ctx.UpdateProducerKeys(keys)
 }
 
 type (

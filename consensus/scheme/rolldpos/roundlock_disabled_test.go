@@ -253,6 +253,30 @@ func newRLNodeWithMods(
 	genesisOpts func(genesis.Genesis) []Option,
 	opts ...Option,
 ) *rlNode {
+	n := newUnstartedRLNodeWithMods(t, producerKey, delegates, keys, nodeIdx, dbPath, mods, genesisOpts, opts...)
+	require.NoError(t, n.ctx.Start(context.Background()))
+	t.Cleanup(func() { n.ctx.Stop(context.Background()) })
+	return n
+}
+
+// newUnstartedRLNode is newRLNodeWithDB without starting the consensus context
+func newUnstartedRLNode(t *testing.T, producerKey crypto.PrivateKey, delegates []string, keys []crypto.PrivateKey, nodeIdx int, dbPath string, opts ...Option) *rlNode {
+	return newUnstartedRLNodeWithMods(t, producerKey, delegates, keys, nodeIdx, dbPath, chain4Mods{}, nil, opts...)
+}
+
+// newUnstartedRLNodeWithMods is newRLNodeWithMods without starting the
+// consensus context
+func newUnstartedRLNodeWithMods(
+	t *testing.T,
+	producerKey crypto.PrivateKey,
+	delegates []string,
+	keys []crypto.PrivateKey,
+	nodeIdx int,
+	dbPath string,
+	mods chain4Mods,
+	genesisOpts func(genesis.Genesis) []Option,
+	opts ...Option,
+) *rlNode {
 	require := require.New(t)
 	dbCfg := db.DefaultConfig
 	dbCfg.DbPath = dbPath
@@ -282,8 +306,6 @@ func newRLNodeWithMods(
 	)
 	require.NoError(err)
 	ctx := rdctx.(*rollDPoSCtx)
-	require.NoError(ctx.Start(context.Background()))
-	t.Cleanup(func() { ctx.Stop(context.Background()) })
 	return &rlNode{t: t, ctx: ctx, chain: b, cm: cm, clk: clk, deser: block.NewDeserializer(0), ap: ap, g: g}
 }
 

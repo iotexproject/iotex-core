@@ -86,7 +86,7 @@ type (
 		Clock() clock.Clock
 		CheckBlockProposer(uint64, *blockProposal, *endorsement.Endorsement) error
 		CheckVoteEndorser(uint64, *ConsensusVote, *endorsement.Endorsement) error
-		UpdateProducerKeys([]crypto.PrivateKey)
+		UpdateProducerKeys([]crypto.PrivateKey) error
 	}
 
 	// Option configures a rollDPoSCtx at construction time.
@@ -121,6 +121,9 @@ type (
 		// is none. It is a time, not a height, because the key's previous
 		// holder may have been ahead of this node's chain.
 		abstainUntil time.Time
+		// abstainUntilLost: the persisted runtime cutoff could not be read
+		// back at start, so a fresh one is set when the first round starts
+		abstainUntilLost bool
 		// checkLogsBloom withholds the PROPOSAL endorsement from a proposal
 		// whose header logs bloom does not match its receipts
 		checkLogsBloom bool
@@ -282,11 +285,26 @@ func (ctx *rollDPoSCtx) Start(c context.Context) (err error) {
 		return err
 	}
 	// a runtime abstention persisted before this start still holds
+	ctx.abstainUntilLost = false
 	if eManager != nil && ctx.startupAbstention && ctx.roundCalc.enforceRoundLock {
-		if until := eManager.RuntimeAbstainUntil(); until.After(ctx.abstainUntil) {
+		switch until := eManager.RuntimeAbstainUntil(); {
+		case eManager.RuntimeAbstainUnreadable():
+			// The cutoff it held is unknown and may lie at any height, so the
+			// one-height startup abstention below is not enough: a fresh
+			// cutoff is set when the first round starts. It is no earlier
+			// than the lost one, which was set before this start.
+			ctx.abstainUntilLost = true
+			log.L().Warn("persisted runtime abstention is unreadable: not signing in the first rounds after the start, at any height")
+		case until.After(ctx.abstainUntil):
 			ctx.abstainUntil = until
 			log.L().Warn("restored runtime abstention: not signing in rounds starting before the cutoff",
 				zap.Time("until", until))
+		case ctx.abstainUntil.After(until):
+			// set by a runtime change before this start; persist it before
+			// any round starts, or a restart would lose it
+			if err := eManager.SetRuntimeAbstainUntil(ctx.abstainUntil); err != nil {
+				return errors.Wrap(err, "failed to persist the runtime abstention")
+			}
 		}
 	}
 	// decided afresh on every start, from what this start could read back
@@ -486,6 +504,13 @@ func (ctx *rollDPoSCtx) Prepare() error {
 			ctx.abstainHeight = 0
 		}
 	}
+	if ctx.round.height == 0 && ctx.abstainUntilLost {
+		// The first round after a start that could not read the runtime
+		// cutoff back. Unlike the height bound above, this cutoff also holds
+		// when the tip moved before the first round, e.g. by block sync.
+		ctx.abstainUntilLost = false
+		ctx.setLostRuntimeCutoff(newRound.height)
+	}
 	ctx.round = newRound
 	_consensusHeightMtc.WithLabelValues().Set(float64(ctx.round.height))
 	_timeSlotMtc.WithLabelValues().Set(float64(ctx.round.roundNum))
@@ -522,7 +547,7 @@ func (ctx *rollDPoSCtx) Proposal() (interface{}, error) {
 		return nil, nil
 	}
 	if ctx.abstaining() {
-		ctx.logger().Info("skip proposing: votes signed at this height before the start are unknown")
+		ctx.logger().Info("skip proposing: not signing in this round", zap.String("cause", ctx.abstainCause()))
 		return nil, nil
 	}
 	if ctx.round.IsLocked() {
@@ -552,6 +577,13 @@ func (ctx *rollDPoSCtx) prepareNextProposal(prevHeight uint64, prevHash hash.Has
 		startTime = ctx.round.StartTime().Add(interval)
 		err       error
 	)
+	// Minting signs the block, so it must not run ahead of the abstention
+	// that Proposal applies once the round starts.
+	if cause := ctx.premintAbstainCause(height, startTime); cause != "" {
+		ctx.logger().Debug("skip preparing next proposal: not signing in that round",
+			zap.Uint64("height", height), zap.Time("timestamp", startTime), zap.String("cause", cause))
+		return nil
+	}
 	fork, err := ctx.chain.Fork(prevHash)
 	if err != nil {
 		return errors.Wrapf(err, "failed to check fork at block %d, hash %x", prevHeight, prevHash[:])
@@ -950,16 +982,22 @@ func (ctx *rollDPoSCtx) Height() uint64 {
 	return ctx.round.Height()
 }
 
-func (ctx *rollDPoSCtx) Activate(active bool) {
+// Activate switches the node between active and stand-by. Activating a
+// stand-by node fails, and leaves it stand-by, if the abstention it requires
+// cannot be persisted.
+func (ctx *rollDPoSCtx) Activate(active bool) error {
 	ctx.mutex.Lock()
 	defer ctx.mutex.Unlock()
 
 	if active && !ctx.active {
 		// a stand-by node taking over: its keys may have just signed on the
 		// node it replaces, which this node's consensus DB knows nothing of
-		ctx.abstainAfterRuntimeChange("stand-by node activated")
+		if err := ctx.abstainAfterRuntimeChange("stand-by node activated"); err != nil {
+			return err
+		}
 	}
 	ctx.active = active
+	return nil
 }
 
 func (ctx *rollDPoSCtx) Active() bool {
@@ -969,7 +1007,9 @@ func (ctx *rollDPoSCtx) Active() bool {
 	return ctx.active
 }
 
-func (ctx *rollDPoSCtx) UpdateProducerKeys(priKeys []crypto.PrivateKey) {
+// UpdateProducerKeys replaces the producer keys. Adding a key fails, and leaves
+// the keys unchanged, if the abstention it requires cannot be persisted.
+func (ctx *rollDPoSCtx) UpdateProducerKeys(priKeys []crypto.PrivateKey) error {
 	encodedAddrs := make([]string, 0, len(priKeys))
 	for _, pk := range priKeys {
 		encodedAddrs = append(encodedAddrs, pk.PublicKey().Address().String())
@@ -981,10 +1021,13 @@ func (ctx *rollDPoSCtx) UpdateProducerKeys(priKeys []crypto.PrivateKey) {
 		return !slices.Contains(ctx.encodedAddrs, addr)
 	}) {
 		// a key moved here from another node may have just signed there
-		ctx.abstainAfterRuntimeChange("producer key added")
+		if err := ctx.abstainAfterRuntimeChange("producer key added"); err != nil {
+			return err
+		}
 	}
 	ctx.priKeys = append([]crypto.PrivateKey(nil), priKeys...)
 	ctx.encodedAddrs = encodedAddrs
+	return nil
 }
 
 // abstainAfterRuntimeChange makes this node sit out the rounds that started
@@ -993,27 +1036,52 @@ func (ctx *rollDPoSCtx) UpdateProducerKeys(priKeys []crypto.PrivateKey) {
 // and the node it came from was not necessarily at the same height. A round
 // that starts later cannot have been signed by the previous holder, assuming
 // it stopped before the change. Callers hold ctx.mutex.
-func (ctx *rollDPoSCtx) abstainAfterRuntimeChange(cause string) {
+//
+// The cutoff is persisted before it takes effect, so that a restart before it
+// still sits out: the consensus DB may hold an older readable signing record,
+// which says nothing about what this key signed elsewhere. A failed write is
+// returned, and the caller must not go on with the change: a retry of the same
+// change then writes again, instead of finding it already done.
+func (ctx *rollDPoSCtx) abstainAfterRuntimeChange(cause string) error {
 	if !ctx.startupAbstention || !ctx.roundCalc.enforceRoundLock {
-		return
+		return nil
 	}
 	height := ctx.chain.TipHeight() + 1
 	until := ctx.clock.Now().Add(_abstainRounds * ctx.BlockInterval(height))
-	if until.After(ctx.abstainUntil) {
-		ctx.abstainUntil = until
+	if ctx.abstainUntil.After(until) {
+		until = ctx.abstainUntil
 	}
-	// Persist it, so that a restart before the cutoff still sits out: the
-	// consensus DB may hold an older readable signing record, which says
-	// nothing about what this key signed elsewhere. A failed write keeps the
-	// in-memory cutoff and does not block the activation or key change; it
-	// only matters if the node also restarts before the cutoff.
+	// before Start there is no endorsement manager yet; Start persists it
 	if ctx.round != nil && ctx.round.eManager != nil {
-		if err := ctx.round.eManager.SetRuntimeAbstainUntil(ctx.abstainUntil); err != nil {
-			log.L().Error("failed to persist runtime abstention", zap.Error(err), zap.Time("until", ctx.abstainUntil))
+		if err := ctx.round.eManager.SetRuntimeAbstainUntil(until); err != nil {
+			log.L().Error("failed to persist runtime abstention", zap.Error(err),
+				zap.String("cause", cause), zap.Time("until", until))
+			return errors.Wrapf(err, "failed to persist the abstention after a runtime change (%s)", cause)
 		}
 	}
+	ctx.abstainUntil = until
 	log.L().Warn("signed votes of this node's keys elsewhere are unknown: not signing in rounds starting before the cutoff",
 		zap.String("cause", cause), zap.Time("until", ctx.abstainUntil))
+	return nil
+}
+
+// setLostRuntimeCutoff replaces a runtime cutoff that could not be read back
+// at start with a fresh one: now plus the margin, which is no earlier than the
+// lost cutoff, set before the start. It is persisted over the unreadable
+// record; if that fails, it still holds in memory, and the record stays
+// unreadable, so the next start sets a fresh cutoff again. Callers hold
+// ctx.mutex.
+func (ctx *rollDPoSCtx) setLostRuntimeCutoff(height uint64) {
+	until := ctx.clock.Now().Add(_abstainRounds * ctx.BlockInterval(height))
+	if ctx.abstainUntil.After(until) {
+		until = ctx.abstainUntil
+	}
+	ctx.abstainUntil = until
+	if err := ctx.round.eManager.SetRuntimeAbstainUntil(until); err != nil {
+		log.L().Error("failed to persist the fresh runtime abstention over the unreadable one", zap.Error(err), zap.Time("until", until))
+	}
+	log.L().Warn("persisted runtime abstention was unreadable: not signing in rounds starting before a fresh cutoff",
+		zap.Time("until", until))
 }
 
 ///////////////////////////////////////////
@@ -1156,6 +1224,32 @@ func (ctx *rollDPoSCtx) abstainCause() string {
 	n := int(ctx.round.numOfDelegates)
 	if 3*(n-len(mine)) > 2*n {
 		return cause
+	}
+	return ""
+}
+
+// premintAbstainCause tells why this node must not mint ahead for the round
+// of height that starts at startTime, or "": that round falls in one of the
+// windows abstainCause sits out. Unlike abstainCause, it makes no exception
+// for a missing quorum: the delegates of that round would come from a
+// proposed, uncommitted block, and skipping the pre-mint costs no more than
+// minting when the round starts, which Proposal does after its own check.
+func (ctx *rollDPoSCtx) premintAbstainCause(height uint64, startTime time.Time) string {
+	if !ctx.startupAbstention {
+		return ""
+	}
+	if !ctx.abstainUntil.IsZero() && !startTime.After(ctx.abstainUntil) {
+		return "votes this node's keys signed elsewhere before a runtime activation are unknown"
+	}
+	if height != ctx.round.Height() {
+		// the startup windows below bound rounds of the current height
+		return ""
+	}
+	num := ctx.round.Number() + 1
+	lostHeight, lostRound := ctx.round.eManager.LockLost()
+	if (height == ctx.abstainHeight && num <= ctx.abstainRound) ||
+		(height == lostHeight && num <= lostRound) {
+		return "votes signed there before this start are unknown"
 	}
 	return ""
 }

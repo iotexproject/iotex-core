@@ -625,7 +625,14 @@ func (m *endorsementManager) RuntimeAbstainUntil() time.Time {
 	return m.runtimeAbstainUntil
 }
 
-// SetRuntimeAbstainUntil persists the cutoff of a runtime abstention
+// RuntimeAbstainUnreadable tells that a runtime abstention was persisted but
+// could not be read back, so its cutoff is unknown
+func (m *endorsementManager) RuntimeAbstainUnreadable() bool {
+	return m.runtimeAbstainUnreadable
+}
+
+// SetRuntimeAbstainUntil persists the cutoff of a runtime abstention; the
+// in-memory cutoff changes only once the write succeeded
 func (m *endorsementManager) SetRuntimeAbstainUntil(until time.Time) error {
 	if m.eManagerDB != nil {
 		if err := m.eManagerDB.Put(_eManagerNS, _runtimeAbstainKey, serializeRuntimeAbstain(until)); err != nil {

@@ -36,7 +36,7 @@ type Scheme interface {
 	Calibrate(uint64)
 	ValidateBlockFooter(*block.Block) error
 	Metrics() (ConsensusMetrics, error)
-	Activate(bool)
+	Activate(bool) error
 	Active() bool
 }
 
