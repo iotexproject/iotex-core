@@ -1383,8 +1383,11 @@ func (ws *workingSet) validateAndRun(
 	if revertAllSnapshots {
 		defer ws.store.ResetSnapshots()
 	}
-	// the mark only labels what the evm reports (see evm.WithBlockProductionCtx)
-	receipt, err := ws.runActionDuringMint(evm.WithBlockProductionCtx(actionCtx), nextAction, false)
+	// the evm mark only labels what the evm reports (see
+	// evm.WithBlockProductionCtx); the staking mark leaves out contract
+	// bucket events that delegate to an unregistered candidate
+	mintCtx := staking.WithMintUnregisteredDelegateCheck(evm.WithBlockProductionCtx(actionCtx))
+	receipt, err := ws.runActionDuringMint(mintCtx, nextAction, false)
 	switch {
 	case err == nil:
 		if receipt.Status == uint64(iotextypes.ReceiptStatus_Success) && changesOwnerOrOperator(nextAction.Action()) {
@@ -1417,8 +1420,11 @@ func (ws *workingSet) validateAndRun(
 		return true, true, nil, errors.Wrapf(rerr, "failed to revert action %x", nextActionHash)
 	}
 	reason := "run_failed"
-	if errors.Is(err, errMintActionPanic) {
+	switch {
+	case errors.Is(err, errMintActionPanic):
 		reason = "panic"
+	case errors.Is(err, staking.ErrMintUnregisteredDelegate):
+		reason = "unregistered_delegate"
 	}
 	countMintSkip(reason, nextAction)
 	return true, true, nil, nil
