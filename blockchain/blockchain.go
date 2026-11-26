@@ -128,7 +128,7 @@ type (
 
 	// blockchain implements the Blockchain interface
 	blockchain struct {
-		mu             sync.RWMutex // mutex to protect utk, tipHeight and tipHash
+		mu             sync.RWMutex // mutex to protect utk, tipHeight, tipHash, notifiedHeight and unnotified
 		dao            blockdao.BlockDAO
 		config         Config
 		genesis        genesis.Genesis
@@ -141,6 +141,17 @@ type (
 		// used by account-based model
 		bbf   BlockMinter
 		pause bool
+
+		// notifiedHeight is the height of the last block sent to subscribers,
+		// starting from the block store tip at Start (blocks stored before Start
+		// are not replayed). A block is sent only after every block stored below
+		// it in this process has been sent, so stored blocks reach subscribers
+		// once each, in height order. Guarded by mu.
+		notifiedHeight uint64
+		// unnotified is a block whose PutBlock failed after the block store may
+		// have written it, so subscribers have not been sent it. It is finished
+		// and sent before any higher block is committed. Guarded by mu.
+		unnotified *block.Block
 	}
 )
 
@@ -261,7 +272,15 @@ func (bc *blockchain) Start(ctx context.Context) error {
 				GetBlockTime: bc.getBlockTime,
 			},
 		), bc.genesis))
-	return bc.lifecycle.OnStart(ctx)
+	if err := bc.lifecycle.OnStart(ctx); err != nil {
+		return err
+	}
+	tipHeight, err := bc.dao.Height()
+	if err != nil {
+		return err
+	}
+	bc.notifiedHeight = tipHeight
+	return nil
 }
 
 // Stop stops the blockchain.
@@ -550,9 +569,84 @@ func (bc *blockchain) tipInfo(tipHeight uint64) (*protocol.TipInfo, error) {
 
 // commitBlock commits a block to the chain
 func (bc *blockchain) commitBlock(blk *block.Block) error {
+	if err := bc.finishUnnotified(blk.Height()); err != nil {
+		return err
+	}
+	return bc.putBlock(blk)
+}
+
+// finishUnnotified completes and sends to subscribers the stored block whose
+// earlier commit failed part-way, before a block above it is committed, so no
+// stored block is skipped and subscribers see blocks in height order. If it
+// fails, the higher block is not committed; its next commit attempt (block sync
+// or consensus retry it, since the tip has not moved past it) tries again.
+func (bc *blockchain) finishUnnotified(height uint64) error {
+	u := bc.unnotified
+	if u == nil || u.Height() >= height {
+		return nil
+	}
+	stored, err := bc.storesBlock(u)
+	if err != nil {
+		return errors.Wrapf(err, "failed to check unfinished block %d before block %d", u.Height(), height)
+	}
+	if !stored {
+		// the failed commit never reached the block store: nothing to send
+		bc.unnotified = nil
+		return nil
+	}
+	if err := bc.putBlock(u); err != nil {
+		return errors.Wrapf(err, "failed to finish block %d before block %d", u.Height(), height)
+	}
+	return nil
+}
+
+// storesBlock reports whether the block store holds this exact block.
+func (bc *blockchain) storesBlock(blk *block.Block) (bool, error) {
+	tipHeight, err := bc.dao.Height()
+	if err != nil {
+		return false, err
+	}
+	if tipHeight < blk.Height() {
+		return false, nil
+	}
+	h, err := bc.dao.GetBlockHash(blk.Height())
+	if err != nil {
+		return false, err
+	}
+	return h == blk.HashBlock(), nil
+}
+
+// recordUnnotified remembers a block whose PutBlock failed, so that it is
+// finished before any higher block if the block store did write it.
+func (bc *blockchain) recordUnnotified(blk *block.Block) {
+	if blk.Height() <= bc.notifiedHeight {
+		return
+	}
+	if u := bc.unnotified; u != nil && u.HashBlock() != blk.HashBlock() {
+		if u.Height() != blk.Height() {
+			return
+		}
+		// keep a different block at this height that the store holds, or may
+		// hold, e.g. when a fork block is rejected after the canonical one failed
+		if stored, err := bc.storesBlock(u); err != nil || stored {
+			return
+		}
+	}
+	bc.unnotified = blk
+}
+
+// putBlock writes the block through the block DAO, which catches up anything a
+// previous attempt left behind, and sends it to subscribers unless they have
+// already been sent this height.
+func (bc *blockchain) putBlock(blk *block.Block) error {
 	tipHeight, err := bc.dao.Height()
 	if err != nil {
 		return err
+	}
+	if tipHeight >= blk.Height() && blk.Height() > 0 {
+		// the block is already stored (a retry or a duplicate): its indexers
+		// must still see its own parent as the tip
+		tipHeight = blk.Height() - 1
 	}
 	ctx, err := bc.context(context.Background(), tipHeight)
 	if err != nil {
@@ -565,14 +659,19 @@ func (bc *blockchain) commitBlock(blk *block.Block) error {
 	err = bc.dao.PutBlock(ctx, blk)
 	putTimer.End()
 	switch errors.Cause(err) {
-	case filedao.ErrAlreadyExist, blockdao.ErrAlreadyExist:
-		// already fully committed (e.g. by both consensus and block sync):
-		// subscribers have been notified, so do not emit again
-		return nil
-	case nil:
-		// do nothing
+	case nil, filedao.ErrAlreadyExist, blockdao.ErrAlreadyExist:
+		// the block is stored and complete
 	default:
+		bc.recordUnnotified(blk)
 		return err
+	}
+	if u := bc.unnotified; u != nil && u.Height() <= blk.Height() {
+		bc.unnotified = nil
+	}
+	if blk.Height() <= bc.notifiedHeight {
+		// subscribers already have this height, e.g. the block was committed
+		// by both consensus and block sync
+		return nil
 	}
 	// observation only, after the block is stored: never fails the commit
 	monitorLogsBloom(&bc.genesis.Blockchain, blk)
@@ -590,6 +689,7 @@ func (bc *blockchain) commitBlock(blk *block.Block) error {
 	_blockMtc.WithLabelValues("gasUsed").Set(float64(blk.GasUsed()))
 	// emit block to all block subscribers
 	bc.emitToSubscribers(blk)
+	bc.notifiedHeight = blk.Height()
 	return nil
 }
 

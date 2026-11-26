@@ -67,10 +67,8 @@ func TestPutBlockRetriesStoresAndIndexers(t *testing.T) {
 			first.EXPECT().Height().Return(uint64(1), nil)
 			second.EXPECT().Height().Return(uint64(1), nil)
 			require.ErrorIs(t, dao.PutBlock(ctx, blk), expected)
-			// the retry completes the block, so it reports a new write
 			require.NoError(t, dao.PutBlock(ctx, blk))
-			// the block is now complete: a further call reports it already exists
-			require.ErrorIs(t, dao.PutBlock(ctx, blk), filedao.ErrAlreadyExist)
+			require.NoError(t, dao.PutBlock(ctx, blk))
 			sidecars, _, err := dao.GetBlobsByHeight(1)
 			require.NoError(t, err)
 			require.NotEmpty(t, sidecars)
@@ -85,7 +83,7 @@ func TestPutBlockRetryPreservesTip(t *testing.T) {
 	store.EXPECT().PutBlock(gomock.Any(), blk).Return(filedao.ErrAlreadyExist)
 	store.EXPECT().GetBlockHash(uint64(0)).Return(blk.HashBlock(), nil)
 	dao := &blockDAO{blockStore: store, tipHeight: 10}
-	require.ErrorIs(t, dao.PutBlock(context.Background(), blk), filedao.ErrAlreadyExist)
+	require.NoError(t, dao.PutBlock(context.Background(), blk))
 	require.EqualValues(t, 10, dao.tipHeight)
 }
 

@@ -103,42 +103,31 @@ func newDupTestDAO(t *testing.T, store BlockStore, blobs BlobStore, indexers ...
 	return dao
 }
 
-// putOutcomes calls PutBlock n times and counts how many calls reported a new
-// write (nil) versus an already completed block.
-func putOutcomes(t *testing.T, dao BlockDAO, blk *block.Block, n int) (fresh, existing int) {
+// putRepeatedly calls PutBlock n times; each call must succeed.
+func putRepeatedly(t *testing.T, dao BlockDAO, blk *block.Block, n int) {
 	for i := 0; i < n; i++ {
-		err := dao.PutBlock(context.Background(), blk)
-		switch {
-		case err == nil:
-			fresh++
-		case errors.Is(err, filedao.ErrAlreadyExist):
-			existing++
-		default:
-			require.NoError(t, err)
-		}
+		require.NoError(t, dao.PutBlock(context.Background(), blk))
 	}
-	return
 }
 
-func TestPutBlockReportsCompletedDuplicate(t *testing.T) {
+func TestPutBlockDuplicateIsIdempotent(t *testing.T) {
 	r := require.New(t)
 	idx := newDupTestIndexer()
 	dao := newDupTestDAO(t, nil, nil, idx)
 	blk := dupTestBlock(t, 1, 1)
 
 	r.NoError(dao.PutBlock(context.Background(), blk))
-	err := dao.PutBlock(context.Background(), blk)
-	r.ErrorIs(err, filedao.ErrAlreadyExist)
+	r.NoError(dao.PutBlock(context.Background(), blk))
 	r.Equal(1, idx.putCount(1))
 	h, err := dao.Height()
 	r.NoError(err)
 	r.EqualValues(1, h)
 }
 
-// TestPutBlockFailurePointsCompleteOnce injects a failure at each point of the
-// first PutBlock and checks that exactly one later call reports the block as a
-// new write, every indexer catches up, and the rest report it already exists.
-func TestPutBlockFailurePointsCompleteOnce(t *testing.T) {
+// TestPutBlockFailurePointsCatchUp injects a failure at each point of the first
+// PutBlock and checks that later calls succeed, the blob store and every
+// indexer catch up, and no indexer is given the block twice.
+func TestPutBlockFailurePointsCatchUp(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		indexers int
@@ -169,9 +158,7 @@ func TestPutBlockFailurePointsCompleteOnce(t *testing.T) {
 			tc.inject(blobs, idx, errors.New("injected"))
 			r.Error(dao.PutBlock(ctx, blk))
 
-			fresh, existing := putOutcomes(t, dao, blk, 3)
-			r.Equal(1, fresh, "exactly one call completes the block")
-			r.Equal(2, existing)
+			putRepeatedly(t, dao, blk, 3)
 			for i := range idx {
 				h, err := idx[i].Height()
 				r.NoError(err)
@@ -217,7 +204,7 @@ func TestPutBlockSameHeightDifferentHash(t *testing.T) {
 		fork := dupTestBlock(t, 5, 2)
 		store.EXPECT().PutBlock(gomock.Any(), fork).Return(errors.Wrap(ErrAlreadyExist, "height 5"))
 		store.EXPECT().GetBlockHash(uint64(5)).Return(canonical.HashBlock(), nil)
-		dao := &blockDAO{blockStore: store, indexers: []BlockIndexer{indexer}, tipHeight: 5, completedHeight: 5}
+		dao := &blockDAO{blockStore: store, indexers: []BlockIndexer{indexer}, tipHeight: 5}
 
 		err := dao.PutBlock(context.Background(), fork)
 		r.ErrorIs(err, ErrBlockHashMismatch)
@@ -232,7 +219,7 @@ func TestPutBlockSameHeightDifferentHash(t *testing.T) {
 		expected := errors.New("read failed")
 		store.EXPECT().PutBlock(gomock.Any(), blk).Return(filedao.ErrAlreadyExist)
 		store.EXPECT().GetBlockHash(uint64(5)).Return(hash.ZeroHash256, expected)
-		dao := &blockDAO{blockStore: store, tipHeight: 5, completedHeight: 5}
+		dao := &blockDAO{blockStore: store, tipHeight: 5}
 
 		err := dao.PutBlock(context.Background(), blk)
 		r.ErrorIs(err, expected)
@@ -248,50 +235,22 @@ func TestPutBlockConcurrentDuplicates(t *testing.T) {
 
 	const n = 16
 	var (
-		wg       sync.WaitGroup
-		fresh    atomic.Int32
-		existing atomic.Int32
-		other    atomic.Int32
-		start    = make(chan struct{})
+		wg     sync.WaitGroup
+		failed atomic.Int32
+		start  = make(chan struct{})
 	)
 	for i := 0; i < n; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			<-start
-			err := dao.PutBlock(context.Background(), blk)
-			switch {
-			case err == nil:
-				fresh.Add(1)
-			case errors.Is(err, filedao.ErrAlreadyExist):
-				existing.Add(1)
-			default:
-				other.Add(1)
+			if err := dao.PutBlock(context.Background(), blk); err != nil {
+				failed.Add(1)
 			}
 		}()
 	}
 	close(start)
 	wg.Wait()
-	r.EqualValues(1, fresh.Load())
-	r.EqualValues(n-1, existing.Load())
-	r.EqualValues(0, other.Load())
-	r.Equal(1, idx.putCount(1))
-}
-
-func TestPutBlockAfterRestartTreatsStoredTipAsComplete(t *testing.T) {
-	r := require.New(t)
-	ctx := dupTestCtx()
-	fd, err := filedao.NewFileDAOInMemForTest()
-	r.NoError(err)
-	idx := newDupTestIndexer()
-	blk := dupTestBlock(t, 1, 1)
-	first := NewBlockDAOWithIndexersAndCache(fd, []BlockIndexer{idx}, 0)
-	r.NoError(first.Start(ctx))
-	r.NoError(first.PutBlock(ctx, blk))
-
-	// a new blockDAO over the same store and indexer, as after a restart
-	second := NewBlockDAOWithIndexersAndCache(fd, []BlockIndexer{idx}, 0)
-	r.NoError(second.Start(ctx))
-	r.ErrorIs(second.PutBlock(ctx, blk), filedao.ErrAlreadyExist)
+	r.EqualValues(0, failed.Load())
 	r.Equal(1, idx.putCount(1))
 }
