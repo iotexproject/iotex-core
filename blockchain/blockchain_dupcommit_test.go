@@ -120,14 +120,43 @@ func newCommitTestStore(t *testing.T) filedao.FileDAO {
 	return store
 }
 
+// flakyHashDAO fails the next failHash GetBlockHash calls made through it.
+type flakyHashDAO struct {
+	blockdao.BlockDAO
+	mu       sync.Mutex
+	failHash int
+}
+
+func (d *flakyHashDAO) GetBlockHash(height uint64) (hash.Hash256, error) {
+	d.mu.Lock()
+	if d.failHash > 0 {
+		d.failHash--
+		d.mu.Unlock()
+		return hash.ZeroHash256, errors.New("hash read failed")
+	}
+	d.mu.Unlock()
+	return d.BlockDAO.GetBlockHash(height)
+}
+
+func (d *flakyHashDAO) failNextHashReads(n int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.failHash = n
+}
+
 func newCommitTestBlockchain(t *testing.T, store filedao.FileDAO, indexers ...*commitTestIndexer) (blockchain.Blockchain, *recordingSubscriber) {
+	bc, sub, _ := newCommitTestBlockchainWithDAO(t, store, indexers...)
+	return bc, sub
+}
+
+func newCommitTestBlockchainWithDAO(t *testing.T, store filedao.FileDAO, indexers ...*commitTestIndexer) (blockchain.Blockchain, *recordingSubscriber, *flakyHashDAO) {
 	r := require.New(t)
 	ctx := context.Background()
 	idx := make([]blockdao.BlockIndexer, len(indexers))
 	for i := range indexers {
 		idx[i] = indexers[i]
 	}
-	dao := blockdao.NewBlockDAOWithIndexersAndCache(store, idx, 16)
+	dao := &flakyHashDAO{BlockDAO: blockdao.NewBlockDAOWithIndexersAndCache(store, idx, 16)}
 	bc := blockchain.NewBlockchain(blockchain.DefaultConfig, genesis.TestDefault(), dao, nil)
 	r.NoError(bc.Start(ctx))
 	t.Cleanup(func() {
@@ -138,7 +167,7 @@ func newCommitTestBlockchain(t *testing.T, store filedao.FileDAO, indexers ...*c
 	})
 	sub := &recordingSubscriber{}
 	r.NoError(bc.AddSubscriber(sub))
-	return bc, sub
+	return bc, sub, dao
 }
 
 func newCommitTestBlockchainWith(t *testing.T, indexers ...*commitTestIndexer) (blockchain.Blockchain, *recordingSubscriber) {
@@ -244,6 +273,76 @@ func TestCommitBlockSkippedHeightStillFinishesFailedBlock(t *testing.T) {
 	r.NoError(bc.CommitBlock(blks[1]))
 	r.NoError(bc.CommitBlock(blks[2]))
 	requireReceived(t, sub, blks[0], blks[1], blks[2])
+}
+
+// TestCommitBlockRejectedHigherBlockDoesNotHideLaterFailure: a block that the
+// store rejected (h+2 while the tip is h) must not hide a block that fails
+// part-way after it. Sequence: h fails part-way, h+2 is rejected, h+1 fails
+// part-way, h+2 again, h+3, then a late retry of h+1.
+func TestCommitBlockRejectedHigherBlockDoesNotHideLaterFailure(t *testing.T) {
+	for _, tc := range indexerFailures {
+		t.Run(tc.name, func(t *testing.T) {
+			r := require.New(t)
+			first, second := &commitTestIndexer{}, &commitTestIndexer{}
+			bc, sub := newCommitTestBlockchainWith(t, first, second)
+			blks := commitTestChain(t, 4)
+
+			tc.setup(first, second)
+			r.Error(bc.CommitBlock(blks[0]))
+			r.ErrorIs(bc.CommitBlock(blks[2]), blockchain.ErrInvalidTipHeight)
+			tc.setup(first, second)
+			r.Error(bc.CommitBlock(blks[1]))
+			r.EqualValues(2, bc.TipHeight())
+			r.NoError(bc.CommitBlock(blks[2]))
+			r.NoError(bc.CommitBlock(blks[3]))
+			r.NoError(bc.CommitBlock(blks[1]))
+			r.EqualValues(4, first.heightNow())
+			r.EqualValues(4, second.heightNow())
+			requireReceived(t, sub, blks[0], blks[1], blks[2], blks[3])
+		})
+	}
+}
+
+// TestCommitBlockFinishesStoredBlockWithoutCache: when the store cannot be
+// checked after a part-way failure, the block is not cached, and the next
+// height reads it back from the store, finishes it and sends it first.
+func TestCommitBlockFinishesStoredBlockWithoutCache(t *testing.T) {
+	for _, tc := range indexerFailures {
+		t.Run(tc.name, func(t *testing.T) {
+			r := require.New(t)
+			first, second := &commitTestIndexer{}, &commitTestIndexer{}
+			bc, sub, dao := newCommitTestBlockchainWithDAO(t, newCommitTestStore(t), first, second)
+			blks := commitTestChain(t, 3)
+
+			tc.setup(first, second)
+			dao.failNextHashReads(1)
+			r.Error(bc.CommitBlock(blks[0]))
+			r.NoError(bc.CommitBlock(blks[1]))
+			r.NoError(bc.CommitBlock(blks[0]))
+			r.NoError(bc.CommitBlock(blks[2]))
+			r.EqualValues(3, first.heightNow())
+			r.EqualValues(3, second.heightNow())
+			requireReceived(t, sub, blks[0], blks[1], blks[2])
+		})
+	}
+}
+
+// TestCommitBlockHashReadFailureHoldsNextHeight: if the stored block below
+// cannot be read, the higher block is not committed, and goes through once the
+// read works again.
+func TestCommitBlockHashReadFailureHoldsNextHeight(t *testing.T) {
+	r := require.New(t)
+	idx := &commitTestIndexer{failAfter: 1}
+	bc, sub, dao := newCommitTestBlockchainWithDAO(t, newCommitTestStore(t), idx)
+	blks := commitTestChain(t, 2)
+
+	r.Error(bc.CommitBlock(blks[0]))
+	dao.failNextHashReads(1)
+	r.Error(bc.CommitBlock(blks[1]))
+	r.EqualValues(1, bc.TipHeight())
+	r.Empty(sub.received())
+	r.NoError(bc.CommitBlock(blks[1]))
+	requireReceived(t, sub, blks[0], blks[1])
 }
 
 // TestCommitBlockFinishFailureHoldsNextHeight: when the failed block still

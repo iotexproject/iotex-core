@@ -144,13 +144,19 @@ type (
 
 		// notifiedHeight is the height of the last block sent to subscribers,
 		// starting from the block store tip at Start (blocks stored before Start
-		// are not replayed). A block is sent only after every block stored below
-		// it in this process has been sent, so stored blocks reach subscribers
-		// once each, in height order. Guarded by mu.
+		// are not replayed). The stored blocks above it are the ones whose commit
+		// failed part-way; they are finished and sent before any higher block is
+		// committed, so stored blocks reach subscribers once each, in height
+		// order. notifyReady is set once Start has set notifiedHeight. Guarded by
+		// mu.
 		notifiedHeight uint64
-		// unnotified is a block whose PutBlock failed after the block store may
-		// have written it, so subscribers have not been sent it. It is finished
-		// and sent before any higher block is committed. Guarded by mu.
+		notifyReady    bool
+		// unnotified caches the block object of a stored block whose commit
+		// failed part-way: unlike the copy read back from the store, it carries
+		// the receipts and blob sidecars the commit was given. It is only a
+		// cache: which heights still need sending is decided by the store tip and
+		// notifiedHeight, and it is used only if its hash matches the stored
+		// block at its height. Guarded by mu.
 		unnotified *block.Block
 	}
 )
@@ -280,6 +286,8 @@ func (bc *blockchain) Start(ctx context.Context) error {
 		return err
 	}
 	bc.notifiedHeight = tipHeight
+	bc.notifyReady = true
+	bc.unnotified = nil
 	return nil
 }
 
@@ -569,68 +577,77 @@ func (bc *blockchain) tipInfo(tipHeight uint64) (*protocol.TipInfo, error) {
 
 // commitBlock commits a block to the chain
 func (bc *blockchain) commitBlock(blk *block.Block) error {
-	if err := bc.finishUnnotified(blk.Height()); err != nil {
+	if err := bc.finishStored(blk.Height()); err != nil {
 		return err
 	}
 	return bc.putBlock(blk)
 }
 
-// finishUnnotified completes and sends to subscribers the stored block whose
-// earlier commit failed part-way, before a block above it is committed, so no
-// stored block is skipped and subscribers see blocks in height order. If it
-// fails, the higher block is not committed; its next commit attempt (block sync
-// or consensus retry it, since the tip has not moved past it) tries again.
-func (bc *blockchain) finishUnnotified(height uint64) error {
-	u := bc.unnotified
-	if u == nil || u.Height() >= height {
+// finishStored completes and sends to subscribers, in height order, every
+// block below height that is in the block store but has not been sent (its
+// commit failed part-way), so no stored block is skipped or sent after a
+// higher one. If it fails, the block at height is not committed; its next
+// commit attempt (block sync or consensus offer it again, since the tip has
+// not moved past it) tries again.
+func (bc *blockchain) finishStored(height uint64) error {
+	if !bc.notifyReady {
 		return nil
 	}
-	stored, err := bc.storesBlock(u)
+	tipHeight, err := bc.dao.Height()
 	if err != nil {
-		return errors.Wrapf(err, "failed to check unfinished block %d before block %d", u.Height(), height)
+		return err
 	}
-	if !stored {
-		// the failed commit never reached the block store: nothing to send
-		bc.unnotified = nil
-		return nil
-	}
-	if err := bc.putBlock(u); err != nil {
-		return errors.Wrapf(err, "failed to finish block %d before block %d", u.Height(), height)
+	for h := bc.notifiedHeight + 1; h < height && h <= tipHeight; h++ {
+		blk, err := bc.storedBlock(h)
+		if err != nil {
+			return errors.Wrapf(err, "failed to load unfinished block %d before block %d", h, height)
+		}
+		if err := bc.putBlock(blk); err != nil {
+			return errors.Wrapf(err, "failed to finish block %d before block %d", h, height)
+		}
 	}
 	return nil
 }
 
-// storesBlock reports whether the block store holds this exact block.
-func (bc *blockchain) storesBlock(blk *block.Block) (bool, error) {
-	tipHeight, err := bc.dao.Height()
+// storedBlock returns the block stored at height, preferring the cached object
+// of its failed commit, which carries its receipts and blob sidecars.
+func (bc *blockchain) storedBlock(height uint64) (*block.Block, error) {
+	h, err := bc.dao.GetBlockHash(height)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	if tipHeight < blk.Height() {
-		return false, nil
+	if u := bc.unnotified; u != nil && u.Height() == height && u.HashBlock() == h {
+		return u, nil
 	}
-	h, err := bc.dao.GetBlockHash(blk.Height())
+	stored, err := bc.dao.GetBlockByHeight(height)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	return h == blk.HashBlock(), nil
+	// copy: the DAO may return a cached object shared with readers
+	blk := *stored
+	if blk.Receipts == nil {
+		if blk.Receipts, err = bc.dao.GetReceipts(height); err != nil {
+			return nil, err
+		}
+	}
+	return &blk, nil
 }
 
-// recordUnnotified remembers a block whose PutBlock failed, so that it is
-// finished before any higher block if the block store did write it.
+// recordUnnotified caches a block whose PutBlock failed, if the block store
+// holds it, so finishStored can reuse the object. A block the store does not
+// hold (or that cannot be checked) is not cached; if it is stored after all,
+// finishStored reads it back from the store.
 func (bc *blockchain) recordUnnotified(blk *block.Block) {
-	if blk.Height() <= bc.notifiedHeight {
+	if !bc.notifyReady || blk.Height() <= bc.notifiedHeight {
 		return
 	}
-	if u := bc.unnotified; u != nil && u.HashBlock() != blk.HashBlock() {
-		if u.Height() != blk.Height() {
-			return
-		}
-		// keep a different block at this height that the store holds, or may
-		// hold, e.g. when a fork block is rejected after the canonical one failed
-		if stored, err := bc.storesBlock(u); err != nil || stored {
-			return
-		}
+	tipHeight, err := bc.dao.Height()
+	if err != nil || tipHeight < blk.Height() {
+		return
+	}
+	h, err := bc.dao.GetBlockHash(blk.Height())
+	if err != nil || h != blk.HashBlock() {
+		return
 	}
 	bc.unnotified = blk
 }

@@ -47,10 +47,13 @@ Block lifecycle: **Propose → Validate → Commit → Finalize**.
   part-way.
 - Whether to notify subscribers is decided in `blockchain.commitBlock`,
   not by `PutBlock`'s return value: a block is sent only if its height is
-  above the last one sent (`notifiedHeight`), and a stored block whose commit
-  failed part-way (`unnotified`) is finished and sent before any higher block
-  is committed. So within one process, every block stored after a successful
-  `Start` is sent exactly once and in height order. Blocks stored before
+  above the last one sent (`notifiedHeight`). Before a block is committed,
+  every stored block between `notifiedHeight` and it (a commit that failed
+  part-way) is finished and sent first. The block store decides which heights
+  are pending; the in-memory `unnotified` block is only a cache of the
+  original object and is used only if its hash matches the stored block. So
+  within one process, every block stored after a successful `Start` is sent
+  exactly once and in height order. Blocks stored before
   `Start` are not replayed, so a block whose notification was cut off by a
   crash is not sent after the restart.
 - A different block at a stored height is rejected (not stored, not sent) with
