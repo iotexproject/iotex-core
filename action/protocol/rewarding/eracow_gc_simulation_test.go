@@ -17,6 +17,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action/protocol/staking/eracow"
 	"github.com/iotexproject/iotex-core/v2/db"
 	"github.com/iotexproject/iotex-core/v2/state"
+	"github.com/iotexproject/iotex-core/v2/test/identityset"
 )
 
 // rangeScanRefusingSM behaves like the erigon simulation store: everything
@@ -139,4 +140,21 @@ func TestCreatePreStatesEraCOWGarbageSimulationMatchesRealBlock(t *testing.T) {
 	if rErr == nil {
 		r.Equal(rIter.Size(), sIter.Size())
 	}
+}
+
+// The garbage collection is the only range scan a simulation may skip. The
+// voter drain scans the frozen voter index to decide who is paid, so skipping it
+// would change rewards and every later state: on a store that cannot scan, a
+// simulated drain must fail with the store's error, not go on.
+func TestSimulatedVoterDrainFailsOnRangeScanlessStore(t *testing.T) {
+	r := require.New(t)
+	ctx, sm, p, _, _ := newVoterRewardCtx(t, true)
+	delegate := identityset.Address(4)
+	newDrainScenario(t, ctx, sm, p, make([]byte, 20), 1_000_000,
+		[]iip59NativeSeed{{delegate: delegate, voter: voterWithPrefix(0x20, 0), amount: 1_000_000_000_000_000_000}}, nil)
+
+	wrapped := &rangeScanRefusingSM{StateManager: sm, scanErr: erigonLikeScanErr()}
+	_, _, err := p.GrantVoterRewardChunk(evm.WithTraceReplayCtx(ctx), wrapped)
+	r.ErrorIs(err, db.ErrNotSupported)
+	r.Contains(err.Error(), "scan voter range")
 }

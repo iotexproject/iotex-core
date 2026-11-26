@@ -2219,6 +2219,16 @@ func (core *coreService) TraceTransaction(ctx context.Context, actHash string, c
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	// Hold a trace slot before the historical working set is built and the
+	// preceding actions are replayed: that replay is the expensive part of the
+	// request, so it must count against the same bound as the trace itself.
+	// The slot is shared by every transport (HTTP, WS, gRPC) and released when
+	// the request ends.
+	release, err := acquireTraceSlot()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer release()
 	preActs := make([]*action.SealedEnvelope, 0)
 	hash, err := act.Hash()
 	if err != nil {
@@ -2251,7 +2261,7 @@ func (core *coreService) TraceTransaction(ctx context.Context, actHash string, c
 	ctx = evm.WithTraceReplayCtx(ctx)
 	ctx = protocol.WithRegistry(ctx, core.registry)
 	ctx = protocol.WithFeatureCtx(ctx)
-	ws, err := core.sf.WorkingSetAtTransaction(ctx, actInfo.BlkHeight, preActs...)
+	ws, err := core.replayPrecedingActs(ctx, config, actInfo.BlkHeight, preActs)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -2271,7 +2281,7 @@ func (core *coreService) TraceTransaction(ctx context.Context, actHash string, c
 		},
 	)
 	bcCtx := protocol.MustGetBlockchainCtx(ctx)
-	retval, receipt, tracer, err := core.traceTx(ctx, new(tracers.Context), config, func(ctx context.Context) ([]byte, *action.Receipt, error) {
+	retval, receipt, tracer, err := core.traceTxLocked(ctx, new(tracers.Context), config, func(ctx context.Context) ([]byte, *action.Receipt, error) {
 		ctx = evm.WithHelperCtx(ctx, evm.HelperContext{
 			GetBlockHash:   bcCtx.GetBlockHash,
 			GetBlockTime:   bcCtx.GetBlockTime,
@@ -2364,12 +2374,44 @@ func (core *coreService) Track(ctx context.Context, start time.Time, method stri
 	_web3ServerLatency.WithLabelValues(method).Observe(float64(elapsed.Milliseconds()))
 }
 
+// replayPrecedingActs builds the working set just before a traced transaction
+// by replaying the actions ahead of it in its block. The whole replay shares
+// one trace timeout (see traceTimeout): when it passes, the in-flight EVM is
+// aborted, EVMs created afterwards abort at once, and the request fails. An
+// aborted replay never yields a working set, since going on would trace
+// against a state the chain never had.
+func (core *coreService) replayPrecedingActs(ctx context.Context, config *tracers.TraceConfig, height uint64, preActs []*action.SealedEnvelope) (protocol.StateManagerWithCloser, error) {
+	timeout, err := traceTimeout(config)
+	if err != nil {
+		return nil, err
+	}
+	canceller := evm.NewTraceCanceller()
+	watch, stop := context.WithTimeout(context.Background(), timeout)
+	defer stop()
+	stopWatch := context.AfterFunc(watch, canceller.Cancel)
+	defer stopWatch()
+	ws, err := core.sf.WorkingSetAtTransaction(evm.WithTraceCanceller(ctx, canceller), height, preActs...)
+	if watch.Err() != nil {
+		if err == nil {
+			ws.Close()
+		}
+		return nil, errors.Wrapf(errTraceReplayTimeout, "replaying %d preceding actions, limit %s", len(preActs), timeout)
+	}
+	return ws, err
+}
+
+// traceTx traces one simulated execution under a trace slot.
 func (core *coreService) traceTx(ctx context.Context, txctx *tracers.Context, config *tracers.TraceConfig, simulateFn func(ctx context.Context) ([]byte, *action.Receipt, error)) ([]byte, *action.Receipt, any, error) {
 	release, err := acquireTraceSlot()
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	defer release()
+	return core.traceTxLocked(ctx, txctx, config, simulateFn)
+}
+
+// traceTxLocked is traceTx for a caller that already holds a trace slot.
+func (core *coreService) traceTxLocked(ctx context.Context, txctx *tracers.Context, config *tracers.TraceConfig, simulateFn func(ctx context.Context) ([]byte, *action.Receipt, error)) ([]byte, *action.Receipt, any, error) {
 	ctx, tracer, cleanup, err := core.traceContext(ctx, txctx, config)
 	if err != nil {
 		return nil, nil, nil, err

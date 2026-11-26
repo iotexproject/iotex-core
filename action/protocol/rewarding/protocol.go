@@ -197,6 +197,12 @@ const _eraCOWGarbagePerBlock = 256
 // reads, and it runs before any action and spends no gas. A real block (mint,
 // validate, sync, commit) never carries the simulation marks, so there the
 // same error still fails the block.
+//
+// This exception is for the garbage collection only. Other ordered range scans
+// in a block (the voter drain's ScanFrozenVoters, the era boundary's pending
+// pool freeze) decide who is paid and what the next state is; skipping them
+// would change rewards and later state, so they keep failing on a store that
+// cannot scan, and a trace of such a whole block reports that error.
 func (p *Protocol) collectEraCOWGarbage(ctx context.Context, sm protocol.StateManager) error {
 	n, err := staking.CollectEraCOWGarbage(ctx, sm, _eraCOWGarbagePerBlock)
 	if err != nil {
