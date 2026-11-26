@@ -9,6 +9,8 @@ import (
 	"context"
 	"math"
 	"math/big"
+	"os"
+	"os/exec"
 	"testing"
 
 	"github.com/iotexproject/iotex-address/address"
@@ -44,7 +46,8 @@ func TestMintUnregisteredDelegate(t *testing.T) {
 		mint         = WithMintUnregisteredDelegateCheck(context.Background())
 		plain        = context.Background()
 	)
-	zero, err := address.FromString(address.ZeroAddress)
+	// as the event decoders do; FromString(address.ZeroAddress) fails on testnet
+	zero, err := address.FromBytes(make([]byte, 20))
 	require.NoError(err)
 	newBucket := func(delegate address.Address) *contractstaking.Bucket {
 		return &contractstaking.Bucket{
@@ -102,4 +105,17 @@ func TestMintUnregisteredDelegate(t *testing.T) {
 	require.NoError(err)
 	bkt.Candidate = unregistered
 	require.True(isMintErr(handler.PutBucket(mint, contract, 3, bkt)))
+}
+
+// TestMintUnregisteredDelegateTestnetPrefix runs TestMintUnregisteredDelegate
+// in a process with IOTEX_NETWORK_TYPE=testnet, where addresses print with
+// the "it" prefix, so the zero address must still be recognised.
+func TestMintUnregisteredDelegateTestnetPrefix(t *testing.T) {
+	if os.Getenv("IOTEX_NETWORK_TYPE") != "" {
+		t.Skip("already running with a network type")
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestMintUnregisteredDelegate$", "-test.count=1")
+	cmd.Env = append(os.Environ(), "IOTEX_NETWORK_TYPE=testnet")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(out))
 }

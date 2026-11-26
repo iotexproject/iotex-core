@@ -6,6 +6,7 @@
 package staking
 
 import (
+	"bytes"
 	"context"
 
 	"github.com/iotexproject/iotex-address/address"
@@ -18,6 +19,8 @@ import (
 // a block, for a contract bucket event that would delegate a bucket to an
 // address that is not a registered candidate.
 var ErrMintUnregisteredDelegate = errors.New("contract bucket delegated to an unregistered candidate")
+
+var _zeroAddressBytes = make([]byte, 20)
 
 type mintUnregisteredDelegateCheckKey struct{}
 
@@ -46,7 +49,9 @@ func MintUnregisteredDelegateCheck(ctx context.Context) bool {
 // keeps its delegate is not checked, so buckets delegated before this check
 // can still be unlocked, unstaked, withdrawn, transferred or merged.
 func (handler *nftEventHandler) checkMintDelegate(contractAddr address.Address, id uint64, bkt *contractstaking.Bucket) error {
-	if bkt.Candidate == nil || bkt.Candidate.String() == address.ZeroAddress {
+	// compare bytes: the string form of an address depends on the network
+	// prefix (IOTEX_NETWORK_TYPE), address.ZeroAddress does not
+	if bkt.Candidate == nil || bytes.Equal(bkt.Candidate.Bytes(), _zeroAddressBytes) {
 		return nil
 	}
 	if handler.csm.GetByIdentifier(bkt.Candidate) != nil {
@@ -58,7 +63,7 @@ func (handler *nftEventHandler) checkMintDelegate(contractAddr address.Address, 
 		// a new bucket
 	case err != nil:
 		return errors.Wrap(err, "failed to get bucket")
-	case prev.Candidate != nil && prev.Candidate.String() == bkt.Candidate.String():
+	case prev.Candidate != nil && bytes.Equal(prev.Candidate.Bytes(), bkt.Candidate.Bytes()):
 		return nil
 	}
 	return errors.Wrapf(ErrMintUnregisteredDelegate, "bucket %d of contract %s, delegate %s", id, contractAddr.String(), bkt.Candidate.String())
