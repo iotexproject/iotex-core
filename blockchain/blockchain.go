@@ -566,6 +566,8 @@ func (bc *blockchain) commitBlock(blk *block.Block) error {
 	putTimer.End()
 	switch errors.Cause(err) {
 	case filedao.ErrAlreadyExist, blockdao.ErrAlreadyExist:
+		// already fully committed (e.g. by both consensus and block sync):
+		// subscribers have been notified, so do not emit again
 		return nil
 	case nil:
 		// do nothing

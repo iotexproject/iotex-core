@@ -41,9 +41,13 @@ Block lifecycle: **Propose → Validate → Commit → Finalize**.
 
 ### `CommitBlock()` is idempotent
 
-- If a block at the same height/hash already exists, `dao.PutBlock()`
-  returns nil and the commit proceeds without re-emitting subscriber
-  events. See `blockchain.go`.
+- If the same block (same hash) was already fully committed,
+  `dao.PutBlock()` returns `filedao.ErrAlreadyExist` (or
+  `blockdao.ErrAlreadyExist`) and `commitBlock` returns nil without
+  re-emitting subscriber events. A retry that finishes a block whose earlier
+  `PutBlock` failed part-way returns nil, so subscribers get it exactly once.
+  A different block at a committed height is an error. Any `PutBlock` change
+  must keep this contract; see `blockdao.PutBlock` and `commitBlock`.
 
 ### Receipts are not in the block file
 

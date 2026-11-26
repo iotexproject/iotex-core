@@ -47,6 +47,7 @@ func TestPutBlockRetriesStoresAndIndexers(t *testing.T) {
 			dao := NewBlockDAOWithIndexersAndCache(store, []BlockIndexer{first, second}, 0, WithBlobStore(blobs))
 			store.EXPECT().PutBlock(ctx, blk).Return(nil)
 			store.EXPECT().PutBlock(ctx, blk).Return(errors.Wrap(filedao.ErrAlreadyExist, "stored")).Times(2)
+			store.EXPECT().GetBlockHash(uint64(1)).Return(blk.HashBlock(), nil).Times(2)
 			if stage == "BlobStore" {
 				blobs.err = expected
 				first.EXPECT().Height().Return(uint64(0), nil)
@@ -66,8 +67,10 @@ func TestPutBlockRetriesStoresAndIndexers(t *testing.T) {
 			first.EXPECT().Height().Return(uint64(1), nil)
 			second.EXPECT().Height().Return(uint64(1), nil)
 			require.ErrorIs(t, dao.PutBlock(ctx, blk), expected)
+			// the retry completes the block, so it reports a new write
 			require.NoError(t, dao.PutBlock(ctx, blk))
-			require.NoError(t, dao.PutBlock(ctx, blk))
+			// the block is now complete: a further call reports it already exists
+			require.ErrorIs(t, dao.PutBlock(ctx, blk), filedao.ErrAlreadyExist)
 			sidecars, _, err := dao.GetBlobsByHeight(1)
 			require.NoError(t, err)
 			require.NotEmpty(t, sidecars)
@@ -80,8 +83,9 @@ func TestPutBlockRetryPreservesTip(t *testing.T) {
 	store := mock_blockdao.NewMockBlockDAO(ctrl)
 	blk := &block.Block{}
 	store.EXPECT().PutBlock(gomock.Any(), blk).Return(filedao.ErrAlreadyExist)
+	store.EXPECT().GetBlockHash(uint64(0)).Return(blk.HashBlock(), nil)
 	dao := &blockDAO{blockStore: store, tipHeight: 10}
-	require.NoError(t, dao.PutBlock(context.Background(), blk))
+	require.ErrorIs(t, dao.PutBlock(context.Background(), blk), filedao.ErrAlreadyExist)
 	require.EqualValues(t, 10, dao.tipHeight)
 }
 

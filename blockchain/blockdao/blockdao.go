@@ -8,6 +8,7 @@ package blockdao
 import (
 	"context"
 	"math/big"
+	"sync"
 	"sync/atomic"
 
 	"github.com/ethereum/go-ethereum/core/types"
@@ -78,8 +79,20 @@ type (
 		txLogCache     cache.LRUCache
 		tipHeight      uint64
 		stopAtHeight   uint64
+		// putMu serializes PutBlock so that deciding whether a block is new and
+		// recording it as complete happen atomically with the writes.
+		putMu sync.Mutex
+		// completedHeight is the highest height whose PutBlock fully succeeded
+		// (block store, blob store and every indexer) in this process, or the
+		// store tip at Start (when startup indexer catch-up has run). Guarded by
+		// putMu.
+		completedHeight uint64
 	}
 )
+
+// ErrBlockHashMismatch is returned by PutBlock when the block store already
+// holds a different block at the same height.
+var ErrBlockHashMismatch = errors.New("a different block already exists at this height")
 
 type Option func(*blockDAO)
 
@@ -171,6 +184,9 @@ func (dao *blockDAO) Start(ctx context.Context) error {
 		return err
 	}
 	atomic.StoreUint64(&dao.tipHeight, tipHeight)
+	dao.putMu.Lock()
+	dao.completedHeight = tipHeight
+	dao.putMu.Unlock()
 
 	checker := NewBlockIndexerChecker(dao)
 	if err := dao.lifecycle.OnStartSequentially(
@@ -438,11 +454,31 @@ func (dao *blockDAO) TransactionLogs(height uint64) (*iotextypes.TransactionLogs
 	return txLogs, nil
 }
 
+// PutBlock writes the block to the block store, blob store and indexers.
+//
+// It returns nil when this call is the first in this process to complete the
+// block, including a retry that finishes a block whose earlier PutBlock failed
+// part-way (the block store already had it, but a blob store or indexer write
+// did not complete). It returns an error wrapping filedao.ErrAlreadyExist or
+// ErrAlreadyExist when the block had already been completed, so callers can skip
+// side effects such as notifying subscribers. Lagging stores and indexers are
+// still caught up in that case. It returns ErrBlockHashMismatch when the block
+// store already holds a different block at the same height.
 func (dao *blockDAO) PutBlock(ctx context.Context, blk *block.Block) error {
+	dao.putMu.Lock()
+	defer dao.putMu.Unlock()
 	timer := dao.timerFactory.NewTimer("put_block")
-	if err := dao.blockStore.PutBlock(ctx, blk); err != nil && errors.Cause(err) != filedao.ErrAlreadyExist {
+	storeErr := dao.blockStore.PutBlock(ctx, blk)
+	switch errors.Cause(storeErr) {
+	case nil:
+	case filedao.ErrAlreadyExist, ErrAlreadyExist:
+		if err := dao.checkStoredHash(blk); err != nil {
+			timer.End()
+			return err
+		}
+	default:
 		timer.End()
-		return err
+		return storeErr
 	}
 	if dao.blobStore != nil {
 		if err := dao.blobStore.PutBlock(blk); err != nil {
@@ -479,6 +515,27 @@ func (dao *blockDAO) PutBlock(ctx context.Context, blk *block.Block) error {
 		if err := indexer.PutBlock(ctx, blk); err != nil {
 			return err
 		}
+	}
+	if storeErr != nil && blk.Height() <= dao.completedHeight {
+		// an earlier call already completed this block
+		return storeErr
+	}
+	if blk.Height() > dao.completedHeight {
+		dao.completedHeight = blk.Height()
+	}
+	return nil
+}
+
+// checkStoredHash verifies that the block the store reported as existing is
+// the same block, so a different block at the same height is never treated as
+// already written.
+func (dao *blockDAO) checkStoredHash(blk *block.Block) error {
+	stored, err := dao.blockStore.GetBlockHash(blk.Height())
+	if err != nil {
+		return errors.Wrapf(err, "failed to get stored block hash at height %d", blk.Height())
+	}
+	if h := blk.HashBlock(); stored != h {
+		return errors.Wrapf(ErrBlockHashMismatch, "height %d, stored %x, new %x", blk.Height(), stored[:], h[:])
 	}
 	return nil
 }
