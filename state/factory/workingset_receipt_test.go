@@ -8,6 +8,7 @@ package factory
 import (
 	"context"
 	"math/big"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -311,6 +312,14 @@ type (
 		// onDisk keeps state in a file-backed store, which unlike the
 		// in-memory one supports the range reads staking needs
 		onDisk bool
+		// validatorHistory has the validator write history to erigon too
+		validatorHistory bool
+		// historyRoot, if set, holds the erigon directories, which then
+		// outlive the factories' cleanup
+		historyRoot string
+		// historyDirs receives the erigon directory of the proposer and,
+		// with validatorHistory, of the validator, in that order
+		historyDirs []string
 	}
 	// poisonEnvOption registers more protocols or adjusts the config of a
 	// poison mint env; the poison and account protocols are registered first.
@@ -355,6 +364,12 @@ func newPoisonMintEnv(t *testing.T, poison *poisonProtocol, withHistory bool, pa
 		cfg := cfg
 		if withHistory {
 			cfg.Chain.HistoryIndexPath = t.TempDir()
+			if env.historyRoot != "" {
+				dir, err := os.MkdirTemp(env.historyRoot, "history")
+				require.NoError(err)
+				cfg.Chain.HistoryIndexPath = dir
+			}
+			env.historyDirs = append(env.historyDirs, cfg.Chain.HistoryIndexPath)
 		}
 		var kv db.KVStore = db.NewMemKVStore()
 		if env.onDisk {
@@ -395,7 +410,8 @@ func newPoisonMintEnv(t *testing.T, poison *poisonProtocol, withHistory bool, pa
 		protocol.BlockchainCtx{ChainID: 1},
 	)
 	ctx = protocol.WithFeatureCtx(protocol.WithFeatureWithHeightCtx(ctx))
-	return newFactory(withHistory), newFactory(false), ctx
+	proposer := newFactory(withHistory)
+	return proposer, newFactory(env.validatorHistory), ctx
 }
 
 // newPoisonActPool returns a pool holding one action from the poison sender

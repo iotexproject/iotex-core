@@ -697,7 +697,15 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 		g            = evmParams.genesis
 		remainingGas = evmParams.gas
 		chainConfig  = evmParams.chainConfig
+		rules        = chainConfig.Rules(evmParams.context.BlockNumber, g.IsSumatra(blockHeight), evmParams.context.Time)
 	)
+	// Prepare the access list before this tx writes any state, so that journal
+	// entries refer to the active list. The deposit below does not read or touch
+	// the access list of the statedb adapter that the EVM charges gas from, so
+	// gas and state are unchanged.
+	if rules.IsBerlin {
+		stateDB.Prepare(rules, evmParams.txCtx.Origin, evmParams.context.Coinbase, evmParams.contract, vm.ActivePrecompiles(rules), evmParams.accessList)
+	}
 	if err := securityDeposit(evmParams, stateDB, gasLimit); err != nil {
 		log.T(ctx).Warn("unexpected error: not enough security deposit", zap.Error(err),
 			log.Hex("actionHash", evmParams.actionCtx.ActionHash[:]))
@@ -740,11 +748,6 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 	traceGasChange(remainingGas, remainingGas-intriGas, tracing.GasChangeTxIntrinsicGas)
 	remainingGas -= intriGas
 
-	// Set up the initial access list
-	rules := chainConfig.Rules(evm.Context.BlockNumber, g.IsSumatra(evmParams.blkCtx.BlockHeight), evmParams.context.Time)
-	if rules.IsBerlin {
-		stateDB.Prepare(rules, evmParams.txCtx.Origin, evmParams.context.Coinbase, evmParams.contract, vm.ActivePrecompiles(rules), evmParams.accessList)
-	}
 	if rules.IsPrague {
 		floorDataGas, err = action.FloorDataGas(evmParams.data)
 		if err != nil {
