@@ -19,6 +19,7 @@ import (
 
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
+	"github.com/iotexproject/iotex-core/v2/db"
 )
 
 // newSingleReaderErigonDB opens an ErigonDB that allows one read transaction
@@ -86,4 +87,21 @@ func TestErigonStoreCloseReleasesReadTx(t *testing.T) {
 	// a second Close is a no-op
 	store.Close()
 	requireNoOpenReadTx(t, edb)
+}
+
+// TestErigonDryrunStoreRangeScanIsErrNotSupported pins the error a trace replay
+// sees from the era copy-on-write collection (rewarding.collectEraCOWGarbage
+// treats exactly this sentinel as "skip" for simulations).
+func TestErigonDryrunStoreRangeScanIsErrNotSupported(t *testing.T) {
+	r := require.New(t)
+	edb := newSingleReaderErigonDB(t)
+	ctx := genesis.WithGenesisContext(context.Background(), genesis.TestDefault())
+	ctx = protocol.WithBlockchainCtx(ctx, protocol.BlockchainCtx{})
+	ctx = protocol.WithBlockCtx(ctx, protocol.BlockCtx{BlockHeight: 1})
+	ctx = protocol.WithFeatureCtx(ctx)
+	store, err := edb.NewErigonStoreDryrun(ctx, 1)
+	r.NoError(err)
+	defer store.Close()
+	_, err = store.States("Staking", nil, nil, &db.RangeScan{Min: []byte{8}, Max: []byte{9}, Limit: 1})
+	r.ErrorIs(err, db.ErrNotSupported)
 }

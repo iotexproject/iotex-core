@@ -20,12 +20,14 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	accountutil "github.com/iotexproject/iotex-core/v2/action/protocol/account/util"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rewarding/autodeposit"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rewarding/rewardingpb"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rolldpos"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/staking"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/staking/stakingpb"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
+	"github.com/iotexproject/iotex-core/v2/db"
 	"github.com/iotexproject/iotex-core/v2/pkg/enc"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 	"github.com/iotexproject/iotex-core/v2/state"
@@ -187,9 +189,22 @@ const _eraCOWGarbagePerBlock = 256
 //
 // No-op pre-activation and whenever the backlog is empty; the staking side
 // checks the fork gate before touching state.
+//
+// One exception, API simulations and trace replays only: the erigon store such
+// a replay runs on cannot do the ordered range scan the collection needs and
+// answers db.ErrNotSupported. The collection is then skipped. It is safe
+// because it only deletes copies older than the open window, which nothing
+// reads, and it runs before any action and spends no gas. A real block (mint,
+// validate, sync, commit) never carries the simulation marks, so there the
+// same error still fails the block.
 func (p *Protocol) collectEraCOWGarbage(ctx context.Context, sm protocol.StateManager) error {
 	n, err := staking.CollectEraCOWGarbage(ctx, sm, _eraCOWGarbagePerBlock)
 	if err != nil {
+		if errors.Is(err, db.ErrNotSupported) && evm.IsSimulationCtx(ctx) {
+			log.L().Debug("skip era copy-on-write garbage collection: store cannot scan ranges",
+				zap.Uint64("height", protocol.MustGetBlockCtx(ctx).BlockHeight), zap.Error(err))
+			return nil
+		}
 		return errors.Wrap(err, "failed to collect era copy-on-write garbage")
 	}
 	if n > 0 {

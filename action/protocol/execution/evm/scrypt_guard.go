@@ -188,6 +188,14 @@ func WithTraceReplayCtx(ctx context.Context) context.Context {
 	return context.WithValue(ctx, traceReplayCtxKey{}, struct{}{})
 }
 
+// IsSimulationCtx reports whether ctx carries WithAPISimulationCtx or
+// WithTraceReplayCtx, i.e. the work is an API call whose result is never
+// committed to the chain. Block production, validation and sync never carry
+// either mark.
+func IsSimulationCtx(ctx context.Context) bool {
+	return hasCtxMark(ctx, apiSimulationCtxKey{}) || hasCtxMark(ctx, traceReplayCtxKey{})
+}
+
 func hasCtxMark(ctx context.Context, key any) bool {
 	_, ok := ctx.Value(key).(struct{})
 	return ok

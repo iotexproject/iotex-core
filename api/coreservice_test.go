@@ -705,6 +705,50 @@ func TestTraceTransaction(t *testing.T) {
 	require.Empty(receipt.ExecutionRevertMsg())
 }
 
+// TestTraceTransactionAfterIIP59 replays a block on the erigon simulation store
+// once IIP-59 is active. The replay runs the era copy-on-write collection from
+// the rewarding pre-states, whose ordered range scan the erigon store refuses;
+// the trace must still succeed.
+func TestTraceTransactionAfterIIP59(t *testing.T) {
+	require := require.New(t)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	chainCfg := newConfig()
+	chainCfg.genesis.ZanzibarBlockHeight = 1
+	chainCfg.genesis.ZanzibarBetaBlockHeight = 1
+	// Replaying a committed transaction requires historical parent state.
+	chainCfg.chain.HistoryIndexPath = t.TempDir()
+	svr, bc, _, ap, cleanCallback := setupTestCoreServiceWithConfig(chainCfg)
+	defer cleanCallback()
+	ctx := context.Background()
+	defer func() { require.NoError(bc.Stop(ctx)) }()
+	tsf, err := action.SignedExecution(identityset.Address(29).String(),
+		identityset.PrivateKey(29), 1, big.NewInt(0), testutil.TestGasLimit,
+		big.NewInt(testutil.TestGasPriceInt64), []byte{})
+	require.NoError(err)
+	tsfhash, err := tsf.Hash()
+
+	blk1Time := testutil.TimestampNow()
+	require.NoError(ap.Add(ctx, tsf))
+	blk, err := bc.MintNewBlock(blk1Time)
+	require.NoError(err)
+	require.NoError(bc.CommitBlock(blk))
+	cfg := &tracers.TraceConfig{
+		Config: &logger.Config{
+			EnableMemory:     true,
+			DisableStack:     false,
+			DisableStorage:   false,
+			EnableReturnData: true,
+		},
+	}
+	retval, receipt, _, err := svr.TraceTransaction(ctx, hex.EncodeToString(tsfhash[:]), cfg)
+	require.NoError(err)
+	require.Equal("0x", byteToHex(retval))
+	require.Equal(uint64(1), receipt.Status)
+	require.Equal(uint64(0x2710), receipt.GasConsumed)
+	require.Empty(receipt.ExecutionRevertMsg())
+}
+
 func TestTraceCall(t *testing.T) {
 	require := require.New(t)
 	ctrl := gomock.NewController(t)
