@@ -141,9 +141,14 @@ func (en *Endorsement) LoadProto(ePb *iotextypes.Endorsement) (err error) {
 	en.ts = ePb.Timestamp.AsTime()
 	eb := make([]byte, len(ePb.Endorser))
 	copy(eb, ePb.Endorser)
-	if en.endorser, err = crypto.BytesToPublicKey(eb); err != nil {
+	endorser, err := crypto.BytesToPublicKey(eb)
+	if err != nil {
 		return err
 	}
+	if endorser == nil || len(endorser.Hash()) == 0 || endorser.Address() == nil {
+		return errors.New("invalid endorser public key")
+	}
+	en.endorser = endorser
 	en.signature = make([]byte, len(ePb.Signature))
 	copy(en.signature, ePb.Signature)
 

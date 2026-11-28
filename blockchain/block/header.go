@@ -165,6 +165,9 @@ func (h *Header) LoadFromBlockHeaderProto(pb *iotextypes.BlockHeader) error {
 	if err != nil {
 		return err
 	}
+	if pubKey == nil || len(pubKey.Hash()) == 0 || pubKey.Address() == nil {
+		return errors.New("invalid producer public key")
+	}
 	next.pubkey = pubKey
 	*h = next
 	return nil

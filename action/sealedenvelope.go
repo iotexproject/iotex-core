@@ -182,6 +182,9 @@ func (sealed *SealedEnvelope) loadProto(pbAct *iotextypes.Action, evmID uint32) 
 	if err != nil {
 		return err
 	}
+	if srcPub == nil || len(srcPub.Hash()) == 0 || srcPub.Address() == nil {
+		return errors.Wrap(ErrInvalidSender, "invalid sender public key")
+	}
 	encoding := pbAct.GetEncoding()
 	switch encoding {
 	case iotextypes.Encoding_TX_CONTAINER:

@@ -342,7 +342,13 @@ func (p *agent) Start(ctx context.Context) (err error) {
 
 	// Unlike the delivery callback below, a pubsub validator receives the
 	// immediate forwarding peer as pid. Do not use it to attribute block authorship.
-	validateBroadcast := func(ctx context.Context, pid peer.ID, msg *pubsub.Message, allowType func(iotexrpc.MessageType) bool) pubsub.ValidationResult {
+	validateBroadcast := func(ctx context.Context, pid peer.ID, msg *pubsub.Message, allowType func(iotexrpc.MessageType) bool) (res pubsub.ValidationResult) {
+		defer func() {
+			if r := recover(); r != nil {
+				log.L().Error("panic recovered in broadcast validator", zap.Any("panic", r), zap.String("peer", pid.String()), zap.Stack("stack"))
+				res = pubsub.ValidationReject
+			}
+		}()
 		if pid.String() == host.HostIdentity() {
 			return pubsub.ValidationAccept
 		}
