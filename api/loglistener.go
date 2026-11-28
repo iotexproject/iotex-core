@@ -5,6 +5,7 @@ import (
 
 	"github.com/iotexproject/go-pkgs/bloom"
 	"github.com/iotexproject/iotex-proto/golang/iotexapi"
+	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 
 	"github.com/iotexproject/iotex-core/v2/api/logfilter"
 	apitypes "github.com/iotexproject/iotex-core/v2/api/types"
@@ -43,6 +44,36 @@ func (c *receiptsBloomCache) get(blk *block.Block) bloom.BloomFilter {
 	return c.bf
 }
 
+// _streamLogs shares the latest block's immutable log protobufs across all
+// gRPC subscribers, including during filtering. Committed blocks must not be
+// mutated, and replacing the cache slot leaves queued logs intact.
+var _streamLogs streamLogsCache
+
+type streamLogsCache struct {
+	mu   sync.Mutex
+	blk  *block.Block
+	logs []*iotextypes.Log
+}
+
+func (c *streamLogsCache) get(blk *block.Block) []*iotextypes.Log {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.blk != blk {
+		var logs []*iotextypes.Log
+		blkHash := blk.HashBlock()
+		for _, receipt := range blk.Receipts {
+			for _, log := range receipt.Logs() {
+				pb := log.ConvertToLogPb()
+				pb.BlkHash = blkHash[:]
+				logs = append(logs, pb)
+			}
+		}
+		c.logs = logs
+		c.blk = blk
+	}
+	return c.logs
+}
+
 type gRPCLogListener struct {
 	logFilter *logfilter.LogFilter
 	sender    *streamSender
@@ -62,19 +93,14 @@ func (ll *gRPCLogListener) Respond(_ string, blk *block.Block) error {
 	if !ll.logFilter.ExistInBloomFilter(_receiptsBloom.get(blk)) {
 		return nil
 	}
-	blkHash := blk.HashBlock()
-	logs := ll.logFilter.MatchLogs(blk.Receipts)
-	if len(logs) == 0 {
-		return nil
-	}
-	// enqueue one block's matched logs as a single group so a block with many
-	// matching logs occupies one queue slot, not one per log — a legal per-block
-	// burst must not be mistaken for a slow consumer.
-	msgs := make([]interface{}, 0, len(logs))
-	for _, e := range logs {
-		logPb := e.ConvertToLogPb()
-		logPb.BlkHash = blkHash[:]
-		msgs = append(msgs, &iotexapi.StreamLogsResponse{Log: logPb})
+	// Protobuf log items (including their data) are shared across subscribers.
+	// The sender enforces the item budget only when a backlog already exists.
+	var msgs []interface{}
+	for _, e := range _streamLogs.get(blk) {
+		if !ll.logFilter.MatchesLog(e) {
+			continue
+		}
+		msgs = append(msgs, &iotexapi.StreamLogsResponse{Log: e})
 	}
 	return ll.sender.enqueue(msgs...)
 }

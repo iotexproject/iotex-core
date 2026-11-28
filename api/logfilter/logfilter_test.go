@@ -7,6 +7,7 @@ import (
 	"github.com/iotexproject/go-pkgs/bloom"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-proto/golang/iotexapi"
+	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/stretchr/testify/require"
 
 	"github.com/iotexproject/iotex-core/v2/action"
@@ -179,6 +180,13 @@ func TestLogFilter_MatchBlock(t *testing.T) {
 			require.Equal(f.ExistInBloomFilter(bloom), v.exist[i])
 			log := v.log.ConvertToLogPb()
 			require.Equal(f.match(log), v.match[i])
+			matched := f.MatchLogsPb([]*iotextypes.Log{log})
+			if v.match[i] {
+				require.Len(matched, 1)
+				require.Same(log, matched[0])
+			} else {
+				require.Empty(matched)
+			}
 		}
 	}
 }
@@ -201,6 +209,13 @@ func TestLogFilter_ExistInBloomFilterv2(t *testing.T) {
 			require.Equal(v.exist2[i], f.ExistInBloomFilterv2(bloom))
 			log := v.log.ConvertToLogPb()
 			require.Equal(f.match(log), v.match[i])
+			matched := f.MatchLogsPb([]*iotextypes.Log{log})
+			if v.match[i] {
+				require.Len(matched, 1)
+				require.Same(log, matched[0])
+			} else {
+				require.Empty(matched)
+			}
 		}
 	}
 }

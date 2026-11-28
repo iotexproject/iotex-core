@@ -54,6 +54,21 @@ func (l *LogFilter) MatchLogs(receipts []*action.Receipt) []*action.Log {
 	return res
 }
 
+// MatchLogsPb returns matching protobuf logs in input order without copying or
+// modifying them. Callers must treat the input and returned logs as read-only.
+func (l *LogFilter) MatchLogsPb(logs []*iotextypes.Log) []*iotextypes.Log {
+	var res []*iotextypes.Log
+	for _, log := range logs {
+		if l.match(log) {
+			res = append(res, log)
+		}
+	}
+	return res
+}
+
+// MatchesLog tests one immutable protobuf without allocating a result slice.
+func (l *LogFilter) MatchesLog(log *iotextypes.Log) bool { return l.match(log) }
+
 // match checks if a given log matches the filter
 // TODO: replace iotextypes.Log with action.log
 func (l *LogFilter) match(log *iotextypes.Log) bool {

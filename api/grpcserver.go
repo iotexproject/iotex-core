@@ -13,6 +13,7 @@ import (
 	"math/big"
 	"net"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/erigontech/erigon/core/vm"
@@ -59,7 +60,8 @@ type (
 
 	// GRPCHandler contains the pointer to api coreservice
 	gRPCHandler struct {
-		coreService CoreService
+		coreService   CoreService
+		activeStreams atomic.Int32
 	}
 )
 
@@ -93,6 +95,7 @@ func NewGRPCServer(core CoreService, bds *blockDAOService, grpcPort int, limit i
 	sem := semaphore.NewWeighted(int64(limit))
 	gSvr := grpc.NewServer(
 		grpc.MaxSendMsgSize(maxGRPCSendMsgBytes),
+		grpc.MaxConcurrentStreams(100),
 		grpc.StreamInterceptor(grpc_middleware.ChainStreamServer(
 			grpc_prometheus.StreamServerInterceptor,
 			otelgrpc.StreamServerInterceptor(),
@@ -585,8 +588,35 @@ func toLogPb(lg *action.Log, blkHash hash.Hash256) *iotextypes.Log {
 	return logPb
 }
 
+// maxActiveStreams is shared by block and log RPCs across every connection.
+// A slot remains occupied until the writer exits, including after RPC teardown.
+const maxActiveStreams = 256
+
+func (svr *gRPCHandler) acquireStream() bool {
+	for {
+		n := svr.activeStreams.Load()
+		if n >= maxActiveStreams {
+			return false
+		}
+		if svr.activeStreams.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
+func (svr *gRPCHandler) releaseStream(sender *streamSender) {
+	sender.fail(nil)
+	go func() {
+		<-sender.done
+		svr.activeStreams.Add(-1)
+	}()
+}
+
 // StreamBlocks streams blocks
 func (svr *gRPCHandler) StreamBlocks(_ *iotexapi.StreamBlocksRequest, stream iotexapi.APIService_StreamBlocksServer) error {
+	if !svr.acquireStream() {
+		return status.Error(codes.ResourceExhausted, "too many active block/log streams")
+	}
 	// buffered and never closed: the subscription reports its outcome with a
 	// non-blocking send, which must not race a close() from this goroutine
 	errChan := make(chan error, 1)
@@ -597,6 +627,7 @@ func (svr *gRPCHandler) StreamBlocks(_ *iotexapi.StreamBlocksRequest, stream iot
 		},
 		errChan,
 	)
+	defer svr.releaseStream(responder.(*gRPCBlockListener).sender)
 	id, err := chainListener.AddResponder(responder)
 	if err != nil {
 		// registration failed: the responder's sender goroutine is already
@@ -611,6 +642,9 @@ func (svr *gRPCHandler) StreamBlocks(_ *iotexapi.StreamBlocksRequest, stream iot
 	select {
 	case err = <-errChan:
 		if err != nil {
+			if errors.Is(err, errSlowStreamConsumer) {
+				return status.Error(codes.ResourceExhausted, err.Error())
+			}
 			return status.Error(codes.Aborted, err.Error())
 		}
 		return nil
@@ -624,6 +658,9 @@ func (svr *gRPCHandler) StreamLogs(in *iotexapi.StreamLogsRequest, stream iotexa
 	if err := validateLogsFilter(in.GetFilter()); err != nil {
 		return err
 	}
+	if !svr.acquireStream() {
+		return status.Error(codes.ResourceExhausted, "too many active block/log streams")
+	}
 	// buffered and never closed: the subscription reports its outcome with a
 	// non-blocking send, which must not race a close() from this goroutine
 	errChan := make(chan error, 1)
@@ -635,6 +672,7 @@ func (svr *gRPCHandler) StreamLogs(in *iotexapi.StreamLogsRequest, stream iotexa
 		},
 		errChan,
 	)
+	defer svr.releaseStream(responder.(*gRPCLogListener).sender)
 	id, err := chainListener.AddResponder(responder)
 	if err != nil {
 		// registration failed: tear down the already-running sender goroutine
@@ -647,6 +685,9 @@ func (svr *gRPCHandler) StreamLogs(in *iotexapi.StreamLogsRequest, stream iotexa
 	select {
 	case err = <-errChan:
 		if err != nil {
+			if errors.Is(err, errSlowStreamConsumer) {
+				return status.Error(codes.ResourceExhausted, err.Error())
+			}
 			return status.Error(codes.Aborted, err.Error())
 		}
 		return nil
