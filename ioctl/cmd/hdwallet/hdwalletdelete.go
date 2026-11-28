@@ -6,12 +6,11 @@
 package hdwallet
 
 import (
-	"os"
-
 	"github.com/spf13/cobra"
 
 	"github.com/iotexproject/iotex-core/v2/ioctl/config"
 	"github.com/iotexproject/iotex-core/v2/ioctl/output"
+	"github.com/iotexproject/iotex-core/v2/ioctl/util"
 )
 
 // Multi-language support
@@ -45,5 +44,5 @@ func hdwalletDelete() error {
 		return nil
 	}
 
-	return os.Remove(_hdWalletConfigFile)
+	return util.RemoveHdwallet(_hdWalletConfigFile)
 }
