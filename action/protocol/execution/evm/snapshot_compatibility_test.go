@@ -113,6 +113,6 @@ func TestAsyncSnapshotAccountRootAfterDoubleRevert(t *testing.T) {
 	require.Equal(t, hash.ZeroHash256, c.SelfState().Root)
 	next := s.Snapshot()
 	require.NotEqual(t, hash.ZeroHash256, c.SelfState().Root)
-	require.Equal(t, c.SelfState().Root, s.contractSnapshot[next][addr].SelfState().Root)
+	require.Equal(t, c.SelfState().Root, snapshotContract(s.contractSnapshot[next], addr).SelfState().Root)
 	require.False(t, c.Dirty())
 }

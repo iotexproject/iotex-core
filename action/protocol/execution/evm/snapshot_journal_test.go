@@ -5,6 +5,7 @@ package evm
 
 import (
 	"encoding/binary"
+	"fmt"
 	"runtime"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/holiman/uint256"
 	"github.com/iotexproject/go-pkgs/hash"
+	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	"github.com/iotexproject/iotex-core/v2/db/trie"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -141,14 +143,14 @@ func TestSnapshotCopiesOnlyChangedContracts(t *testing.T) {
 	s.SetCode(b, []byte{2})
 	first := s.Snapshot()
 	second := s.Snapshot()
-	require.Same(t, s.contractSnapshot[first][a], s.contractSnapshot[second][a])
+	require.Same(t, snapshotContract(s.contractSnapshot[first], a), snapshotContract(s.contractSnapshot[second], a))
 	s.SetState(a, common.Hash{1}, common.Hash{2})
 	c := s.cachedContract[a].(*contract)
 	require.True(t, c.triePending)
 	third := s.Snapshot()
 	require.False(t, c.triePending)
-	require.NotSame(t, s.contractSnapshot[first][a], s.contractSnapshot[third][a])
-	require.Same(t, s.contractSnapshot[first][b], s.contractSnapshot[third][b])
+	require.NotSame(t, snapshotContract(s.contractSnapshot[first], a), snapshotContract(s.contractSnapshot[third], a))
+	require.Same(t, snapshotContract(s.contractSnapshot[first], b), snapshotContract(s.contractSnapshot[third], b))
 	s.RevertToSnapshot(first)
 	require.Equal(t, common.Hash{}, s.GetState(a, common.Hash{1}))
 }
@@ -220,4 +222,284 @@ func TestSnapshotFlushesOnlyPendingTries(t *testing.T) {
 			require.Equal(t, 1, counters[1].calls)
 		})
 	}
+}
+
+// Resolve a contract in a revision without materializing its entire cache.
+func snapshotContract(revision *journalRevision, addr common.Address) Contract {
+	for m := revision.head; m != nil; m = m.parent {
+		if m.kind == contractMutation && m.addr == addr {
+			return m.afterContract
+		}
+	}
+	return nil
+}
+
+// Warm writes must allocate independently of the number of unchanged contracts,
+// accounts, and preimages retained by the adapter.
+func TestSnapshotJournalWarmWriteAllocation(t *testing.T) {
+	measure := func(contracts, snapshots int) uint64 {
+		s := snapshotTestAdapter(t, false, true)
+		for i := 0; i < contracts; i++ {
+			var addr common.Address
+			binary.BigEndian.PutUint64(addr[:8], uint64(i+1))
+			s.SetState(addr, common.Hash{1}, common.Hash{1})
+			s.CreateAccount(addr)
+			s.SelfDestruct6780(addr)
+			s.AddPreimage(common.BytesToHash(addr[:]), []byte{1})
+		}
+		s.Snapshot()
+		var addr common.Address
+		binary.BigEndian.PutUint64(addr[:8], 1)
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		for i := 0; i < snapshots; i++ {
+			var value common.Hash
+			binary.BigEndian.PutUint64(value[:8], uint64(i+2))
+			s.SetState(addr, common.Hash{1}, value)
+			s.Snapshot()
+		}
+		runtime.ReadMemStats(&after)
+		runtime.KeepAlive(s)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	small := measure(16, 512)
+	large := measure(512, 512)
+	double := measure(512, 1024)
+	t.Logf("warm SetState + Snapshot bytes: 16x512=%d, 512x512=%d, 512x1024=%d", small, large, double)
+	// Whole-map copies of any of the four caches exceed this allowance.
+	require.Less(t, large, 2*small+uint64(1<<20))
+	require.Less(t, double, 3*large)
+	require.Less(t, double, uint64(24<<20))
+}
+
+func TestSnapshotJournalNestedContractAndAccountReverts(t *testing.T) {
+	for _, fixed := range []bool{false, true} {
+		for _, retained := range []bool{false, true} {
+			t.Run(fmt.Sprintf("fixed=%t/retained=%t", fixed, retained), func(t *testing.T) {
+				sm, err := initMockStateManager(gomock.NewController(t))
+				require.NoError(t, err)
+				opts := []StateDBAdapterOption{EnableCancunEVMOption()}
+				if fixed {
+					opts = append(opts, FixSnapshotOrderOption())
+				}
+				if retained {
+					opts = append(opts, FixRevertSnapshotOption())
+				}
+				s, err := NewStateDBAdapter(sm, 1, hash.ZeroHash256, opts...)
+				require.NoError(t, err)
+				a, b, c, key := common.Address{1}, common.Address{2}, common.Address{3}, common.Hash{1}
+				write := func(addr common.Address, v byte) {
+					s.SetCode(addr, []byte{v})
+					s.SetState(addr, key, common.Hash{v})
+					s.CreateAccount(addr)
+					s.AddPreimage(common.Hash{v}, []byte{v})
+				}
+				check := func(addr common.Address, v byte) {
+					require.Equal(t, []byte{v}, s.GetCode(addr))
+					require.Equal(t, common.Hash{v}, s.GetState(addr, key))
+				}
+				write(a, 1)
+				first := s.Snapshot()
+				write(a, 2)
+				write(b, 3)
+				s.SelfDestruct(a)
+				second := s.Snapshot()
+				write(a, 4)
+				write(c, 5)
+				s.SelfDestruct6780(b)
+				s.AddPreimage(common.Hash{1}, []byte{99}) // first value wins
+				s.RevertToSnapshot(second)
+				check(a, 2)
+				check(b, 3)
+				require.NotContains(t, s.cachedContract, c)
+				require.Equal(t, createdAccount{a: {}, b: {}}, s.createdAccount)
+				require.Equal(t, deleteAccount{a: {}}, s.selfDestructed)
+				require.Equal(t, preimageMap{{1}: {1}, {2}: {2}, {3}: {3}}, s.preimages)
+				// Branch from the reverted state and take a further snapshot.
+				write(a, 6)
+				write(c, 7)
+				s.SelfDestruct6780(c)
+				branch := s.Snapshot()
+				write(a, 8)
+				root := s.cachedContract[a].SelfState().Root
+				s.RevertToSnapshot(branch)
+				check(a, 6)
+				check(c, 7)
+				if retained || !fixed {
+					// The earlier reverted revision remains live, including writes
+					// after the branch snapshot, until another revert detaches it.
+					s.RevertToSnapshot(second)
+					require.Equal(t, []byte{8}, s.GetCode(a))
+					require.Equal(t, root, s.cachedContract[a].SelfState().Root)
+					require.Equal(t, []byte{7}, s.GetCode(c))
+					// The retained account root stays live, while the backing
+					// state manager has reverted its later trie node writes.
+					require.Contains(t, s.selfDestructed, c)
+					if retained {
+						require.Contains(t, s.createdAccount, c)
+					} else {
+						require.Nil(t, s.createdAccount)
+					}
+					// LoadRoot fails for the live root whose nodes were undone;
+					// preimages retain the preceding successful revert's contents.
+					require.NotContains(t, s.preimages, common.Hash{8})
+					require.Equal(t, []byte{7}, []byte(s.preimages[common.Hash{7}]))
+				}
+				s.RevertToSnapshot(first)
+				check(a, 1)
+				require.Len(t, s.cachedContract, 1)
+				require.Equal(t, createdAccount{a: {}}, s.createdAccount)
+				require.Empty(t, s.selfDestructed)
+				require.Equal(t, preimageMap{{1}: {1}}, s.preimages)
+				require.NoError(t, s.Error())
+			})
+		}
+	}
+}
+
+// Record the boundary between contract root flushing and the backing snapshot.
+type snapshotOrderManager struct {
+	protocol.StateManager
+	events *[]int
+}
+
+func (s snapshotOrderManager) Snapshot() int {
+	*s.events = append(*s.events, 0)
+	return s.StateManager.Snapshot()
+}
+
+type snapshotOrderTrie struct {
+	trie.Trie
+	events *[]int
+	addr   int
+}
+
+func (s snapshotOrderTrie) RootHash() ([]byte, error) {
+	*s.events = append(*s.events, s.addr)
+	return s.Trie.RootHash()
+}
+
+func TestSnapshotJournalFlushOrder(t *testing.T) {
+	for _, fixed := range []bool{false, true} {
+		for _, unsorted := range []bool{false, true} {
+			t.Run(fmt.Sprintf("fixed=%t/unsorted=%t", fixed, unsorted), func(t *testing.T) {
+				sm, err := initMockStateManager(gomock.NewController(t))
+				require.NoError(t, err)
+				var events []int
+				opts := []StateDBAdapterOption{AsyncContractTrieOption()}
+				if fixed {
+					opts = append(opts, FixSnapshotOrderOption())
+				}
+				if unsorted {
+					opts = append(opts, DisableSortCachedContractsOption())
+				}
+				s, err := NewStateDBAdapter(snapshotOrderManager{sm, &events}, 1, hash.ZeroHash256, opts...)
+				require.NoError(t, err)
+				for _, i := range []byte{3, 2, 1} {
+					raw, err := s.getContract(common.Address{i})
+					require.NoError(t, err)
+					c := raw.(*contract)
+					c.trie = snapshotOrderTrie{c.trie, &events, int(i)}
+				}
+				s.Snapshot()
+				events = nil
+				s.SetState(common.Address{3}, common.Hash{1}, common.Hash{1})
+				s.SetState(common.Address{1}, common.Hash{1}, common.Hash{1})
+				s.Snapshot()
+				if fixed {
+					require.Equal(t, 0, events[len(events)-1])
+					events = events[:len(events)-1]
+				} else {
+					require.Equal(t, 0, events[0])
+					events = events[1:]
+				}
+				if unsorted {
+					require.ElementsMatch(t, []int{1, 3}, events)
+				} else {
+					require.Equal(t, []int{1, 3}, events)
+				}
+			})
+		}
+	}
+}
+
+func TestSnapshotJournalLegacyUnsortedFlushOrder(t *testing.T) {
+	// Load A, B, C into cachedContract in order (1, 2, 3), then dirty them in
+	// reverse order (3, 2, 1). Legacy unsorted mode must traverse cachedContract
+	// (cyclic rotations of 1, 2, 3), never contractChanges (rotations of 3, 2, 1).
+	validLegacyOrder := map[[3]int]bool{
+		{1, 2, 3}: true,
+		{2, 3, 1}: true,
+		{3, 1, 2}: true,
+	}
+	for range 200 {
+		sm, err := initMockStateManager(gomock.NewController(t))
+		require.NoError(t, err)
+		var events []int
+		s, err := NewStateDBAdapter(snapshotOrderManager{sm, &events}, 1, hash.ZeroHash256,
+			AsyncContractTrieOption(), DisableSortCachedContractsOption())
+		require.NoError(t, err)
+		for _, i := range []byte{1, 2, 3} {
+			raw, err := s.getContract(common.Address{i})
+			require.NoError(t, err)
+			c := raw.(*contract)
+			c.trie = snapshotOrderTrie{c.trie, &events, int(i)}
+		}
+		s.Snapshot()
+		events = nil
+		for _, i := range []byte{3, 2, 1} {
+			s.SetState(common.Address{i}, common.Hash{1}, common.Hash{i})
+		}
+		s.Snapshot()
+		require.Len(t, events, 4)
+		require.Equal(t, 0, events[0])
+		got := [3]int{events[1], events[2], events[3]}
+		require.True(t, validLegacyOrder[got], "unexpected legacy flush order %v (expected rotation of [1 2 3])", got)
+	}
+}
+
+// Multiple snapshot map copies can separate D and E in the final flush order.
+// Replaying contract mutations into one persistent map loses this legacy history.
+func TestSnapshotJournalLegacyMultiSnapshotRevertOrders(t *testing.T) {
+	orders := make(map[[5]int]bool)
+	for range 1000 {
+		sm, err := initMockStateManager(gomock.NewController(t))
+		require.NoError(t, err)
+		var events []int
+		s, err := NewStateDBAdapter(snapshotOrderManager{sm, &events}, 1, hash.ZeroHash256,
+			DisableSortCachedContractsOption(), AsyncContractTrieOption())
+		require.NoError(t, err)
+		load := func(i byte) {
+			raw, err := s.getContract(common.Address{i})
+			require.NoError(t, err)
+			c := raw.(*contract)
+			c.trie = snapshotOrderTrie{c.trie, &events, int(i)}
+		}
+		load(1)
+		load(2)
+		load(3)
+		s.Snapshot()
+		load(4)
+		s.Snapshot()
+		load(5)
+		last := s.Snapshot()
+		s.RevertToSnapshot(last)
+		for i := byte(1); i <= 5; i++ {
+			s.SetState(common.Address{i}, common.Hash{1}, common.Hash{i})
+		}
+		events = nil
+		s.Snapshot()
+		require.NoError(t, s.Error())
+		require.Len(t, events, 6)
+		require.Equal(t, 0, events[0])
+		require.ElementsMatch(t, []int{1, 2, 3, 4, 5}, events[1:])
+		orders[[5]int(events[1:])] = true
+		require.Empty(t, s.contractSnapshot)
+		require.Nil(t, s.contractJournal.head)
+		require.Nil(t, s.contractJournal.live)
+	}
+	require.True(t, orders[[5]int{1, 2, 3, 5, 4}], "missing legacy flush order [1 2 3 5 4]")
+	require.Greater(t, len(orders), 30, "legacy snapshot map copies must preserve flush-order diversity")
+	t.Logf("distinct legacy flush orders over 1000 runs: %d", len(orders))
 }

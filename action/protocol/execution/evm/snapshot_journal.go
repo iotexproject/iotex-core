@@ -14,12 +14,27 @@ import (
 // Journal branches are retained because a reverted-to snapshot remains live:
 // mutations to its objects must be visible on a subsequent revert to that ID.
 // A revision costs one pointer, independent of the size of the live maps.
+// Separate journals preserve the adapter's restoration stages: a failed
+// LoadRoot must leave preimages at their previous state.
 type journalRevision struct{ head *mutation }
 type mutationJournal struct {
 	head *mutation
 	live *journalRevision
 }
+type mutationKind uint8
+
+const (
+	accessMutation mutationKind = iota
+	selfDestructMutation
+	createdAccountMutation
+	preimageMutation
+	contractMutation
+)
+
 type mutation struct {
+	kind                                                   mutationKind
+	beforeContract, afterContract                          Contract
+	preimage                                               []byte
 	parent                                                 *mutation
 	depth                                                  int
 	addr                                                   common.Address
@@ -51,6 +66,38 @@ func (j *mutationJournal) append(s *StateDBAdapter, m mutation) {
 }
 func (j *mutationJournal) snapshot() *journalRevision { return &journalRevision{head: j.head} }
 func (m *mutation) apply(s *StateDBAdapter, undo bool) {
+	switch m.kind {
+	case contractMutation:
+		c := m.afterContract
+		if undo {
+			c = m.beforeContract
+		}
+		if c == nil {
+			delete(s.lastContractSnapshot, m.addr)
+		} else {
+			s.lastContractSnapshot[m.addr] = c
+		}
+		return
+	case preimageMutation:
+		if undo {
+			delete(s.preimages, m.key)
+		} else {
+			s.preimages[m.key] = m.preimage
+		}
+		return
+	case selfDestructMutation, createdAccountMutation:
+		accounts := s.selfDestructed
+		if m.kind == createdAccountMutation {
+			accounts = deleteAccount(s.createdAccount)
+		}
+		if undo {
+			delete(accounts, m.addr)
+		} else {
+			accounts[m.addr] = struct{}{}
+		}
+		return
+	}
+
 	if m.transient {
 		if !undo {
 			s.transientStorage.Set(m.addr, m.key, m.after)
@@ -142,6 +189,48 @@ func cloneContract(c Contract) Contract {
 		panic("unsupported contract snapshot type")
 	}
 }
+
+// journalContracts records only changed contracts. flush is false when detaching
+// live objects before a revert: flushing there would change legacy async behavior.
+func (s *StateDBAdapter) journalContracts(flush bool) {
+	if len(s.contractChanges) == 0 {
+		return
+	}
+	addrs := make([]common.Address, 0, len(s.contractChanges))
+	for addr := range s.contractChanges {
+		addrs = append(addrs, addr)
+	}
+	sort.Slice(addrs, func(i, j int) bool { return bytes.Compare(addrs[i][:], addrs[j][:]) < 0 })
+	for _, addr := range addrs {
+		c := s.cachedContract[addr]
+		var next Contract
+		if flush {
+			next = c.Snapshot()
+		} else {
+			next = cloneContract(c)
+		}
+		s.contractJournal.append(s, mutation{kind: contractMutation, addr: addr,
+			beforeContract: s.lastContractSnapshot[addr], afterContract: next})
+		s.lastContractSnapshot[addr] = next
+	}
+	// clear would retain (and scan) the capacity of a formerly large dirty
+	// set on every later snapshot. Start a set sized by the next changes.
+	s.contractChanges = make(map[common.Address]struct{})
+}
+
+func (s *StateDBAdapter) snapshotContractJournal() *journalRevision {
+	s.journalContracts(true)
+	return s.contractJournal.snapshot()
+}
+
+func (s *StateDBAdapter) markSelfDestructed(addr common.Address) {
+	if _, ok := s.selfDestructed[addr]; !ok {
+		s.selfDestructJournal.append(s, mutation{kind: selfDestructMutation, addr: addr})
+		s.selfDestructed[addr] = struct{}{}
+	}
+}
+
+// Preserve the base map construction history for legacy unsorted trie writes.
 func cloneContractMap(src contractMap) contractMap {
 	dst := make(contractMap, len(src))
 	for addr, c := range src {
