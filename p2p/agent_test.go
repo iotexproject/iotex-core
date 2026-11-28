@@ -13,9 +13,14 @@ import (
 	"testing"
 	"time"
 
+	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	pubsubpb "github.com/libp2p/go-libp2p-pubsub/pb"
+	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/iotexproject/go-p2p"
 	"github.com/iotexproject/go-pkgs/hash"
@@ -204,5 +209,153 @@ func TestMsgTypeLabel(t *testing.T) {
 	}
 	for _, v := range []int32{-1, 10, 10000, 10003, math.MaxInt32, math.MinInt32} {
 		r.Equal(_unknownMsgTypeLabel, msgTypeLabel(iotexrpc.MessageType(v)), v)
+	}
+}
+
+func ingressPeer(t *testing.T) peer.ID {
+	t.Helper()
+	_, pub, err := crypto.GenerateKeyPair(crypto.Ed25519, -1)
+	require.NoError(t, err)
+	pid, err := peer.IDFromPublicKey(pub)
+	require.NoError(t, err)
+	return pid
+}
+
+func TestValidateBroadcastBlockedPublisher(t *testing.T) {
+	calls := 0
+	a := NewAgent(DefaultConfig, 1, hash.ZeroHash256, func(proto.Message) (bool, error) {
+		calls++
+		return false, nil
+	}, nil, nil).(*agent)
+	blocked, honest := ingressPeer(t), ingressPeer(t)
+	a.BlockPeer(blocked.String())
+	body, err := proto.Marshal(&testingpb.TestPayload{MsgBody: []byte("hello")})
+	require.NoError(t, err)
+	data, err := proto.Marshal(&iotexrpc.BroadcastMsg{ChainId: 1, MsgType: iotexrpc.MessageType_TEST, MsgBody: body})
+	require.NoError(t, err)
+	msg := &pubsub.Message{Message: &pubsubpb.Message{From: []byte(blocked), Data: data}}
+	// Even the self-forwarder shortcut must not bypass a publisher ban.
+	for _, self := range []string{"", honest.String()} {
+		require.Equal(t, pubsub.ValidationReject, a.validateBroadcast(context.Background(), honest, msg, self, nil))
+	}
+	require.Zero(t, calls)
+	_, cached := a.caches.Get(hash.Hash256b(data))
+	require.False(t, cached)
+	// A nil embedded message makes Data inaccessible: rejection must happen
+	// before unmarshaling (GetFrom safely returns the empty publisher).
+	a.blockedPeers[peer.ID("").String()] = time.Now().Add(time.Hour)
+	require.Equal(t, pubsub.ValidationReject, a.validateBroadcast(context.Background(), honest, &pubsub.Message{}, "", nil))
+	msg.From = []byte(honest)
+	require.Equal(t, pubsub.ValidationAccept, a.validateBroadcast(context.Background(), blocked, msg, "", nil))
+	require.Equal(t, 1, calls)
+	// A rejected action must not poison deduplication for an honest publisher.
+	actionData, err := proto.Marshal(&iotexrpc.BroadcastMsg{ChainId: 1, MsgType: iotexrpc.MessageType_ACTION})
+	require.NoError(t, err)
+	msg.Data, msg.From = actionData, []byte(blocked)
+	require.Equal(t, pubsub.ValidationReject, a.validateBroadcast(context.Background(), honest, msg, "", nil))
+	_, seen := a.dedup.Get(hash.Hash160b(nil))
+	require.False(t, seen)
+	msg.From = []byte(honest)
+	require.Equal(t, pubsub.ValidationAccept, a.validateBroadcast(context.Background(), blocked, msg, "", nil))
+	require.Equal(t, 2, calls)
+}
+
+func TestUnicastIngressLimitsAndBans(t *testing.T) {
+	cfg := DefaultConfig
+	cfg.EnableRateLimit = true
+	cfg.RateLimit.GlobalUnicastAvg = 4
+	cfg.RateLimit.GlobalUnicastBurst = 8
+	calls := 0
+	a := NewAgent(cfg, 1, hash.ZeroHash256, nil, nil, func(context.Context, uint32, peer.AddrInfo, proto.Message) { calls++ }).(*agent)
+	// Zero refill makes budget assertions independent of machine speed.
+	a.unicastGlobalLimiter = rate.NewLimiter(0, 8)
+	peers := make([]peer.ID, 6)
+	for i := range peers {
+		peers[i] = ingressPeer(t)
+		a.unicastPeerLimiters.Add(peers[i].String(), rate.NewLimiter(0, 2))
+	}
+	body, err := proto.Marshal(&testingpb.TestPayload{MsgBody: []byte("hello")})
+	require.NoError(t, err)
+	data, err := proto.Marshal(&iotexrpc.UnicastMsg{ChainId: 1, MsgType: iotexrpc.MessageType_TEST, MsgBody: body, Timestamp: timestamppb.Now()})
+	require.NoError(t, err)
+	receive := func(pid peer.ID, data []byte) error {
+		return a.handleUnicastInbound(context.Background(), peer.AddrInfo{ID: pid}, data)
+	}
+	a.BlockPeer(peers[5].String())
+	require.ErrorContains(t, receive(peers[5], []byte{0xff}), "is blocked")
+	require.ErrorContains(t, receive(peers[5], data), "is blocked")
+	require.Zero(t, calls)
+	require.Equal(t, float64(8), a.unicastGlobalLimiter.Tokens())
+	for i := 0; i < 4; i++ {
+		require.NoError(t, receive(peers[i], data))
+		require.NoError(t, receive(peers[i], data))
+		require.ErrorContains(t, receive(peers[i], []byte{0xff}), "rate limit exceeded")
+		require.Equal(t, float64(8-2*(i+1)), a.unicastGlobalLimiter.Tokens())
+	}
+	// A fresh peer still has its entire local quota, but the global budget is empty.
+	require.ErrorContains(t, receive(peers[4], data), "rate limit exceeded")
+	require.Equal(t, 8, calls)
+}
+
+func TestBlockPeerRefreshAndExpiry(t *testing.T) {
+	a := &agent{blockedPeers: make(map[string]time.Time)}
+	pid := ingressPeer(t).String()
+	for i := 0; i < 1000; i++ {
+		a.blockedPeers[pid] = time.Now().Add(-time.Second)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); <-start; a.isPeerBlocked(pid) }()
+		go func() { defer wg.Done(); <-start; a.BlockPeer(pid) }()
+		close(start)
+		wg.Wait()
+		require.True(t, a.isPeerBlocked(pid), "refresh lost in iteration %d", i)
+	}
+}
+
+func TestBlockPeerSaturationAndExpiry(t *testing.T) {
+	a := &agent{blockedPeers: make(map[string]time.Time)}
+	live := ingressPeer(t).String()
+	a.BlockPeer(live)
+	for i := 1; i < _blockedPeerCacheSize; i++ {
+		a.blockedPeers[strconv.Itoa(i)] = time.Now().Add(-time.Second)
+	}
+	fresh := ingressPeer(t).String()
+	a.BlockPeer(fresh)
+	require.True(t, a.isPeerBlocked(live))
+	require.True(t, a.isPeerBlocked(fresh))
+	require.Len(t, a.blockedPeers, 2)
+	for i := 2; i < _blockedPeerCacheSize; i++ {
+		a.blockedPeers[strconv.Itoa(i)] = time.Now().Add(time.Hour)
+	}
+	// Refresh at capacity must extend the ban without evicting another peer.
+	a.blockedPeers[live] = time.Now().Add(time.Minute)
+	previousExpiry := a.blockedPeers[live]
+	a.BlockPeer(live)
+	require.True(t, a.blockedPeers[live].After(previousExpiry))
+	require.Len(t, a.blockedPeers, _blockedPeerCacheSize)
+	activeBans := make(map[string]time.Time, len(a.blockedPeers))
+	for pid, expiry := range a.blockedPeers {
+		activeBans[pid] = expiry
+	}
+	newPeer := ingressPeer(t).String()
+	a.BlockPeer(newPeer)
+	require.Equal(t, activeBans, a.blockedPeers)
+	require.False(t, a.isPeerBlocked(newPeer))
+	for pid := range activeBans {
+		require.True(t, a.isPeerBlocked(pid), "active ban lost for %s", pid)
+	}
+
+	// Once a ban expires, the rejected peer can occupy the reclaimed slot.
+	a.blockedPeers[fresh] = time.Now().Add(-time.Second)
+	a.BlockPeer(newPeer)
+	require.Len(t, a.blockedPeers, _blockedPeerCacheSize)
+	require.NotContains(t, a.blockedPeers, fresh)
+	require.True(t, a.isPeerBlocked(newPeer))
+	for pid, expiry := range activeBans {
+		if pid != fresh {
+			require.Equal(t, expiry, a.blockedPeers[pid])
+			require.True(t, a.isPeerBlocked(pid))
+		}
 	}
 }
