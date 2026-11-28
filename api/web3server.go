@@ -9,6 +9,7 @@ import (
 	"io"
 	"math/big"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/core/types"
@@ -734,10 +735,13 @@ func parseBundleRequest(in *gjson.Result) (*sendBundleReqest, error) {
 	if uid := in.Get("params.0.replacementUuid"); uid.Exists() && uid.String() != "" {
 		id = uid.String()
 	}
+	if len(id) > 64 {
+		return nil, status.Error(codes.InvalidArgument, "replacementUuid exceeds 64 bytes")
+	}
 	return &sendBundleReqest{
 		txs:    txs,
 		height: height,
-		id:     id,
+		id:     strings.Clone(id),
 	}, nil
 }
 
@@ -745,6 +749,9 @@ func (svr *web3Handler) sendBundle(ctx context.Context, in *gjson.Result) (inter
 	req, err := parseBundleRequest(in)
 	if err != nil {
 		return nil, err
+	}
+	if len(req.txs) == 0 || len(req.txs) > action.MaxBundleActions {
+		return nil, status.Errorf(codes.InvalidArgument, "bundle must contain between 1 and %d transactions", action.MaxBundleActions)
 	}
 	bundle := iotextypes.Bundle{
 		TargetBlockNumber: req.height,

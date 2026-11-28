@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"maps"
+	"math"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -1065,7 +1066,41 @@ func (ws *workingSet) pickAndRunActions(
 				if err := nonceGate.addBundles(ctx, ws, bundles); err != nil {
 					return nil, err
 				}
+				// This deadline only governs proposer selection, never validation.
+				var bundleDeadline *time.Time
+				bCtx := ctx
+				if deadline != nil {
+					now := time.Now()
+					dl := now.Add(deadline.Sub(now) / 2)
+					bundleDeadline = &dl
+					var bCancel context.CancelFunc
+					bCtx, bCancel = context.WithDeadline(ctx, dl)
+					defer bCancel()
+				}
+				rollbackGasBudget := fullGas / 10
+				failedBundles := 0
+				var revertedBundleGas uint64
+				_, erigonErr := ws.store.ErigonStore()
 				for i, bundle := range bundles {
+					// Erigon FinalizeTx discards the journal after each action, so a
+					// multi-action bundle cannot be rolled back atomically without
+					// failing the entire Mint draft.
+					if erigonErr == nil && bundle.Len() > 1 {
+						log.L().Debug("Skip multi-action bundle on erigon store", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height))
+						continue
+					}
+					// Bound work discarded by rollback while leaving time for pending actions.
+					if failedBundles >= 3 || revertedBundleGas >= rollbackGasBudget {
+						break
+					}
+
+					// Reserve the full declared gas before executing even one action.
+					// Oversized bundles consume neither rollback gas nor the failure allowance.
+					if bundle.Gas() > rollbackGasBudget-revertedBundleGas {
+						log.L().Debug("Skip bundle exceeding remaining rollback gas budget", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height), zap.Uint64("gas", bundle.Gas()), zap.Uint64("remainingRollbackGas", rollbackGasBudget-revertedBundleGas))
+						continue
+					}
+
 					bh := bundle.Hash()
 					log.L().Info("processing bundle", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height), zap.String("hash", hex.EncodeToString(bh[:])), zap.Int("size", bundle.Len()), zap.Uint64("gas", bundle.Gas()))
 					bBlkCtx := blkCtx
@@ -1073,9 +1108,9 @@ func (ws *workingSet) pickAndRunActions(
 					// bundle's tips to them in place would also change blkCtx.
 					bBlkCtx.AccumulatedTips = *new(big.Int).Set(&blkCtx.AccumulatedTips)
 					bGasLimit := bBlkCtx.GasLimit
-					if deadline != nil && time.Now().After(*deadline) {
+					if bundleDeadline != nil && !time.Now().Before(*bundleDeadline) {
 						duration := time.Since(bBlkCtx.BlockTimeStamp)
-						log.L().Warn("Stop processing actions due to deadline, please consider increasing hardware", zap.Time("deadline", *deadline), zap.Duration("duration", duration), zap.Int("actions", len(executedActions)), zap.Uint64("gas", fullGas-bGasLimit))
+						log.L().Warn("Stop processing actions due to deadline, please consider increasing hardware", zap.Time("deadline", *bundleDeadline), zap.Duration("duration", duration), zap.Int("actions", len(executedActions)), zap.Uint64("gas", fullGas-bGasLimit))
 						_mintAbility.WithLabelValues("saturation").Set(1)
 						break
 					}
@@ -1109,11 +1144,17 @@ func (ws *workingSet) pickAndRunActions(
 					// from the state it held before the bundle ran.
 					si, ownerOrOpChanged, deferred := ws.Snapshot(), ws.mintOwnerOrOpChanged, maps.Clone(ws.mintDeferred)
 					bActions := make([]*action.SealedEnvelope, 0, bundle.Len())
+					var bundleGas uint64
+					executionStarted := false
 					if err := bundle.ForEach(func(selp *action.SealedEnvelope) error {
+						if bundleDeadline != nil && !time.Now().Before(*bundleDeadline) {
+							return errMintDeadline
+						}
 						// Unfold replaces fields on the envelope during validation.
 						cloned := *selp
 						selp = &cloned
-						_, _, receipt, err := ws.validateAndRun(ctxWithBlockContext, reg, selp, bGasLimit, bBlobCnt, uint64(blobLimit), false)
+						executionStarted = true
+						_, _, receipt, err := ws.validateAndRun(protocol.WithBlockCtx(bCtx, bBlkCtx), reg, selp, bGasLimit, bBlobCnt, uint64(blobLimit), false)
 						if err != nil {
 							return errors.Wrapf(err, "failed to run action in bundle %s at height %d", bids[i], ws.height)
 						}
@@ -1124,6 +1165,7 @@ func (ws *workingSet) pickAndRunActions(
 							}
 							return errors.Errorf("receipt is nil for transaction %x", h)
 						}
+						bundleGas += receipt.GasConsumed
 						bGasLimit = deductBlockGas(fCtx, bGasLimit, receipt.GasConsumed)
 						if fCtx.EnableDynamicFeeTx && receipt.PriorityFee() != nil {
 							(&bBlkCtx.AccumulatedTips).Add(&bBlkCtx.AccumulatedTips, receipt.PriorityFee())
@@ -1135,12 +1177,19 @@ func (ws *workingSet) pickAndRunActions(
 
 						return nil
 					}); err != nil {
+						failedBundles++
+						if executionStarted {
+							// A failed action may have consumed gas without returning a receipt.
+							charge := max(bundleGas, bundle.Gas())
+							if charge > math.MaxUint64-revertedBundleGas {
+								revertedBundleGas = math.MaxUint64
+							} else {
+								revertedBundleGas += charge
+							}
+						}
 						log.L().Warn("failed to process bundle", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height), zap.Error(err))
-						// revertDuringMint, not Revert: a bundle action that ran
-						// through is finalized before the next one runs, and on the
-						// erigon store FinalizeTx drops the revert journal, so
-						// reverting the pre-bundle snapshot can panic;
-						// revertDuringMint returns that as an error.
+						// A rollback failure means the draft cannot safely be kept.
+						// Convert a store panic into an error as for individual actions.
 						if err := ws.revertDuringMint(si); err != nil {
 							return nil, errors.Wrapf(err, "failed to revert snapshot %d for bundle %s at height %d", si, bids[i], ws.height)
 						}

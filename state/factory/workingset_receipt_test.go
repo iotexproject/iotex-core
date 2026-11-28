@@ -41,10 +41,11 @@ import (
 // poisonProtocol fails actions from one sender at a chosen stage, after
 // writing to state, as a handler with a bad input would.
 type poisonProtocol struct {
-	bad     map[string]bool
-	scratch address.Address
-	stage   poisonStage
-	cancel  context.CancelFunc
+	bad           map[string]bool
+	scratch       address.Address
+	stage         poisonStage
+	cancel        context.CancelFunc
+	beforeReceipt func(context.Context)
 }
 
 type poisonStage int
@@ -102,6 +103,9 @@ func (p *poisonProtocol) ForceRegister(r *protocol.Registry) error {
 func (p *poisonProtocol) Name() string { return "poison" }
 
 func (p *poisonProtocol) HandleReceipt(ctx context.Context, _ action.Envelope, sm protocol.StateManager, receipt *action.Receipt) error {
+	if p.beforeReceipt != nil {
+		p.beforeReceipt(ctx)
+	}
 	if p.stage == unregisteredDelegateReceipt {
 		if !p.isBad(ctx) || !staking.MintUnregisteredDelegateCheck(ctx) {
 			return nil

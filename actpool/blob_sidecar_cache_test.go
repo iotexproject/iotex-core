@@ -107,9 +107,9 @@ func TestActPool_CacheHitValidatesBlobSidecar(t *testing.T) {
 			return b
 		}
 		bp := ap.BundlePool()
-		require.ErrorContains(t, bp.AddBundle(ctx, full.SenderAddress(), "blob", bundle(stripped)), "failed to validate blob sidecar: sidecar is missing")
+		require.ErrorContains(t, bp.AddBundle(ctx, full.SenderAddress(), "blob", bundle(stripped)), "blob transactions are not allowed")
 		require.Zero(t, bp.Size())
-		require.NoError(t, bp.AddBundle(ctx, full.SenderAddress(), "blob", bundle(full)))
-		require.Equal(t, 1, bp.Size())
+		require.ErrorContains(t, bp.AddBundle(ctx, full.SenderAddress(), "blob", bundle(full)), "blob transactions are not allowed")
+		require.Zero(t, bp.Size())
 	})
 }

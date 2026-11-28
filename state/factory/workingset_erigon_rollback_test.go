@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"math/big"
 	"testing"
+	"time"
 
 	"github.com/erigontech/erigon-lib/kv"
 	"github.com/erigontech/erigon-lib/kv/mdbx"
@@ -414,15 +415,9 @@ func bundleActPoolAt(t *testing.T, height uint64, bundle []*action.SealedEnvelop
 // TestMint_ErigonBundleRevert has the second action of a bundle fail after
 // the first one ran through, with an honest action in the pool.
 //
-// On statedb the bundle is reverted and left out, and the honest action is
-// minted. On the erigon store the bundle cannot be reverted at all, for a
-// reason that has nothing to do with the access list: the first action was
-// finalized, and erigon's FinalizeTx drops the revert journal (reverting
-// across transactions is not supported), so reverting the pre-bundle
-// snapshot fails. Until that is addressed the erigon producer gives up the
-// draft: Mint returns an error without panicking, nothing of the draft is
-// committed, and a mint without the bundle at the same height succeeds and
-// leaves the same history as an independent validator.
+// Statedb reverts the failed bundle. History stores skip multi-action bundles
+// because FinalizeTx discards the journal needed to roll back earlier actions.
+// Both producers keep the draft and mint the honest pending action.
 func TestMint_ErigonBundleRevert(t *testing.T) {
 	for _, tc := range []string{"drain_then_send", "second_fails_after_evm", "second_reverts_bad_reason"} {
 		t.Run(tc, func(t *testing.T) {
@@ -460,13 +455,6 @@ func TestMint_ErigonBundleRevert(t *testing.T) {
 				ok := signFrom(t, 26, 3, 2*f.price, 1000000, execTo(f.counter, big.NewInt(0), nil))
 				pending := map[string][]*action.SealedEnvelope{_honestSender.String(): {ok}}
 				ap := bundleActPoolAt(t, 2, bundle, pending)
-				if withHistory {
-					_, err := f.tryMint(t, ap)
-					require.ErrorContains(t, err, "cannot be reverted")
-					// the failed draft left nothing behind: the same height
-					// mints from the pool without the bundle
-					ap = newDiffActPool(t, pending)
-				}
 				blk := f.mint(t, ap)
 				requireBlockActions(t, blk, ok)
 				require.Equal(t, uint64(2), blk.Height())
@@ -474,4 +462,37 @@ func TestMint_ErigonBundleRevert(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The native store crosses the bundle deadline after action one finalized.
+// History stores must skip that same bundle before its first action can run.
+func TestMint_ErigonBundleDeadline(t *testing.T) {
+	forEachStore(t, func(t *testing.T, withHistory bool) *block.Block {
+		poison := &poisonProtocol{bad: map[string]bool{}}
+		f := newRollbackFixture(t, poison, withHistory, "")
+		calls := 0
+		poison.beforeReceipt = func(ctx context.Context) {
+			if protocol.MustGetActionCtx(ctx).Caller.String() != identityset.Address(28).String() {
+				return
+			}
+			calls++
+			dl, ok := ctx.Deadline()
+			require.True(t, ok)
+			time.Sleep(time.Until(dl.Add(10 * time.Millisecond)))
+		}
+		f.ctx = mintDeadlineContext{Context: f.ctx, deadline: time.Now().Add(2 * time.Second)}
+		bundle := []*action.SealedEnvelope{
+			signFrom(t, 28, 0, f.price, 100000, execTo(f.counter, big.NewInt(0), nil)),
+			signFrom(t, 28, 1, f.price, 100000, execTo(f.counter, big.NewInt(0), nil)),
+		}
+		honest := signFrom(t, 26, 3, 2*f.price, 100000, execTo(f.counter, big.NewInt(0), nil))
+		blk := f.mint(t, bundleActPoolAt(t, 2, bundle, map[string][]*action.SealedEnvelope{_honestSender.String(): {honest}}))
+		requireBlockActions(t, blk, honest)
+		if withHistory {
+			require.Zero(t, calls)
+		} else {
+			require.Equal(t, 1, calls)
+		}
+		return blk
+	})
 }

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/tracing"
@@ -1757,4 +1758,23 @@ func TestDroppedSubscriptionsFreeConnectionSlots(t *testing.T) {
 			r.NoError(err, "dropped subscriptions must not exhaust the connection permanently")
 		})
 	}
+}
+
+func TestParseBundleRequestUUID(t *testing.T) {
+	for _, n := range []int{64, 65} {
+		in := gjson.Parse(fmt.Sprintf(`{"params":[{"txs":["0x00"],"blockNumber":"0x1","replacementUuid":"%s"}]}`, strings.Repeat("x", n)))
+		req, err := parseBundleRequest(&in)
+		if n > 64 {
+			require.Equal(t, codes.InvalidArgument, status.Code(err))
+		} else {
+			require.NoError(t, err)
+			require.Len(t, req.id, n)
+		}
+	}
+	in := gjson.Parse(`{"params":[{"txs":["` + strings.Repeat("a", 4<<20) + `"],"blockNumber":"0x1","replacementUuid":"id"}]}`)
+	original := in.Get("params.0.replacementUuid").String()
+	req, err := parseBundleRequest(&in)
+	require.NoError(t, err)
+	require.Equal(t, "id", req.id)
+	require.False(t, unsafe.StringData(original) == unsafe.StringData(req.id))
 }
