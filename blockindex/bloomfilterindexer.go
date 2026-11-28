@@ -236,6 +236,17 @@ func (bfx *bloomfilterIndexer) BlockFilterByHeight(height uint64) (bloom.BloomFi
 // FilterBlocksInRange returns the block numbers by given logFilter in range [start, end].
 // Result blocks are limited when pagination is larger than 0
 func (bfx *bloomfilterIndexer) FilterBlocksInRange(l *filter.LogFilter, start, end uint64, pagination uint64) ([]uint64, error) {
+	return bfx.FilterBlocksInRangeWithContext(context.Background(), l, start, end, pagination)
+}
+
+// FilterBlocksInRangeWithContext bounds bloom scanning by the request context and query timeout.
+func (bfx *bloomfilterIndexer) FilterBlocksInRangeWithContext(ctx context.Context, l *filter.LogFilter, start, end uint64, pagination uint64) ([]uint64, error) {
+	ctx, cancel := context.WithTimeout(ctx, _queryTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	if start == 0 || end == 0 || end < start {
 		return nil, errors.New("start/end height should be bigger than zero")
 	}
@@ -254,13 +265,12 @@ func (bfx *bloomfilterIndexer) FilterBlocksInRange(l *filter.LogFilter, start, e
 	}
 
 	var (
-		ctx, cancel = context.WithTimeout(context.Background(), _queryTimeout)
-		blkNums     = make([][]uint64, endIndex-startIndex+1)
-		jobs        = make(chan jobDesc, endIndex-startIndex+1)
-		eg          *errgroup.Group
-		bufPool     sync.Pool
+		blkNums = make([][]uint64, endIndex-startIndex+1)
+		jobs    = make(chan jobDesc, endIndex-startIndex+1)
+		eg      *errgroup.Group
+		bufPool sync.Pool
 	)
-	defer cancel()
+	queryCtx := ctx
 	eg, ctx = errgroup.WithContext(ctx)
 
 	// create pool for BloomRange object reusing
@@ -277,6 +287,9 @@ func (bfx *bloomfilterIndexer) FilterBlocksInRange(l *filter.LogFilter, start, e
 	for w := 0; w < _workerNumbers; w++ {
 		eg.Go(func() error {
 			for {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
@@ -290,7 +303,12 @@ func (bfx *bloomfilterIndexer) FilterBlocksInRange(l *filter.LogFilter, start, e
 						return err
 					}
 					if l.ExistInBloomFilterv2(br.BloomFilter) {
-						blkNums[job.idx] = l.SelectBlocksFromRangeBloomFilter(br.BloomFilter, max(start, br.Start()), min(end, br.End()))
+						blocks, err := l.SelectBlocksFromRangeBloomFilterWithContext(ctx, br.BloomFilter, max(start, br.Start()), min(end, br.End()))
+						if err != nil {
+							bufPool.Put(br)
+							return err
+						}
+						blkNums[job.idx] = blocks
 					}
 					bufPool.Put(br)
 				}
@@ -299,12 +317,21 @@ func (bfx *bloomfilterIndexer) FilterBlocksInRange(l *filter.LogFilter, start, e
 	}
 
 	// send job to job chan
+dispatch:
 	for idx := startIndex; idx <= endIndex; idx++ {
-		jobs <- jobDesc{idx - startIndex, byteutil.Uint64ToBytesBigEndian(idx)}
+		select {
+		case <-ctx.Done():
+			break dispatch
+		case jobs <- jobDesc{idx - startIndex, byteutil.Uint64ToBytesBigEndian(idx)}:
+		}
 	}
 	close(jobs)
 
 	if err := eg.Wait(); err != nil {
+		return nil, err
+	}
+
+	if err := queryCtx.Err(); err != nil {
 		return nil, err
 	}
 

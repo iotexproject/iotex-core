@@ -2,6 +2,7 @@ package logfilter
 
 import (
 	"bytes"
+	"context"
 	"slices"
 
 	"github.com/iotexproject/go-pkgs/bloom"
@@ -153,8 +154,17 @@ func (l *LogFilter) ExistInBloomFilterv2(bf bloom.BloomFilter) bool {
 // SelectBlocksFromRangeBloomFilter filters out RangeBloomFilter for selecting block numbers which have logFilter's topics/address
 // TODO[dorothy]: optimize using goroutine
 func (l *LogFilter) SelectBlocksFromRangeBloomFilter(bf bloom.BloomFilter, start, end uint64) []uint64 {
+	blocks, _ := l.SelectBlocksFromRangeBloomFilterWithContext(context.Background(), bf, start, end)
+	return blocks
+}
+
+// SelectBlocksFromRangeBloomFilterWithContext stops range scanning when ctx is cancelled.
+func (l *LogFilter) SelectBlocksFromRangeBloomFilterWithContext(ctx context.Context, bf bloom.BloomFilter, start, end uint64) ([]uint64, error) {
 	blkNums := make([]uint64, 0)
 	for blockHeight := start; blockHeight <= end; blockHeight++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		Heightkey := append([]byte(BlockHeightPrefix), byteutil.Uint64ToBytes(blockHeight)...)
 		if len(l.pbFilter.Address) > 0 {
 			flag := false
@@ -190,5 +200,5 @@ func (l *LogFilter) SelectBlocksFromRangeBloomFilter(bf bloom.BloomFilter, start
 		}
 		blkNums = append(blkNums, blockHeight)
 	}
-	return blkNums
+	return blkNums, ctx.Err()
 }

@@ -159,6 +159,9 @@ func (svr *web3Handler) HandlePOSTReq(ctx context.Context, reader io.Reader, wri
 	}
 	batchWriter := apitypes.NewBatchWriter(writer)
 	for i := range web3ReqArr {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := svr.handleWeb3Req(ctx, &web3ReqArr[i], batchWriter); err != nil {
 			return err
 		}
@@ -251,7 +254,7 @@ func (svr *web3Handler) handleWeb3Req(ctx context.Context, web3Req *gjson.Result
 		var filter *filterObject
 		filter, err = parseLogRequest(web3Req.Get("params"))
 		if err == nil {
-			res, err = svr.getLogs(filter)
+			res, err = svr.getLogsWithContext(ctx, filter)
 		}
 	case "eth_getBlockTransactionCountByHash":
 		res, err = svr.getBlockTransactionCountByHash(web3Req)
@@ -278,9 +281,9 @@ func (svr *web3Handler) handleWeb3Req(ctx context.Context, web3Req *gjson.Result
 	case "eth_getStorageAt":
 		res, err = svr.getStorageAt(web3Req)
 	case "eth_getFilterLogs":
-		res, err = svr.getFilterLogs(web3Req)
+		res, err = svr.getFilterLogs(ctx, web3Req)
 	case "eth_getFilterChanges":
-		res, err = svr.getFilterChanges(web3Req)
+		res, err = svr.getFilterChanges(ctx, web3Req)
 	case "eth_uninstallFilter":
 		res, err = svr.uninstallFilter(web3Req)
 	case "eth_newFilter":
@@ -971,6 +974,10 @@ func (svr *web3Handler) getTransactionByHash(in *gjson.Result) (interface{}, err
 }
 
 func (svr *web3Handler) getLogs(filter *filterObject) (interface{}, error) {
+	return svr.getLogsWithContext(context.Background(), filter)
+}
+
+func (svr *web3Handler) getLogsWithContext(ctx context.Context, filter *filterObject) (interface{}, error) {
 	if filter.BlockHash != "" {
 		// parseLogRequest has rejected blockHash combined with fromBlock/toBlock
 		return svr.getLogsInBlock(filter.BlockHash, filter.Address, filter.Topics)
@@ -979,7 +986,7 @@ func (svr *web3Handler) getLogs(filter *filterObject) (interface{}, error) {
 	if err != nil {
 		return nil, err
 	}
-	return svr.getLogsWithFilter(from, to, filter.Address, filter.Topics)
+	return svr.getLogsWithFilter(ctx, from, to, filter.Address, filter.Topics)
 }
 
 // TODO: improve the performance of this function
@@ -1333,7 +1340,7 @@ func (svr *web3Handler) uninstallFilter(in *gjson.Result) (interface{}, error) {
 	return svr.cache.Del(filterID), nil
 }
 
-func (svr *web3Handler) getFilterChanges(in *gjson.Result) (interface{}, error) {
+func (svr *web3Handler) getFilterChanges(ctx context.Context, in *gjson.Result) (interface{}, error) {
 	id := in.Get("params.0")
 	if !id.Exists() {
 		return nil, errInvalidFormat
@@ -1375,7 +1382,7 @@ func (svr *web3Handler) getFilterChanges(in *gjson.Result) (interface{}, error) 
 			return []*getLogsResult{}, nil
 		}
 		to = min(to, tipHeight)
-		logs, err := svr.getLogsWithFilter(from, to, filterObj.Address, filterObj.Topics)
+		logs, err := svr.getLogsWithFilter(ctx, from, to, filterObj.Address, filterObj.Topics)
 		if err != nil {
 			return nil, err
 		}
@@ -1408,7 +1415,7 @@ func (svr *web3Handler) getFilterChanges(in *gjson.Result) (interface{}, error) 
 	return ret, nil
 }
 
-func (svr *web3Handler) getFilterLogs(in *gjson.Result) (interface{}, error) {
+func (svr *web3Handler) getFilterLogs(ctx context.Context, in *gjson.Result) (interface{}, error) {
 	id := in.Get("params.0")
 	if !id.Exists() {
 		return nil, errInvalidFormat
@@ -1422,7 +1429,7 @@ func (svr *web3Handler) getFilterLogs(in *gjson.Result) (interface{}, error) {
 	if filterObj.FilterType != "log" {
 		return nil, errInvalidFilterID
 	}
-	return svr.getLogs(&filterObj)
+	return svr.getLogsWithContext(ctx, &filterObj)
 }
 
 func (svr *web3Handler) subscribe(ctx *StreamContext, in *gjson.Result, writer apitypes.Web3ResponseWriter) (interface{}, error) {

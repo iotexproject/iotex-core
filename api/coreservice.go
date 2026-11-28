@@ -805,7 +805,7 @@ func (core *coreService) readContract(
 		Data:    hex.EncodeToString(retval),
 		Receipt: receipt.ConvertToReceiptPb(),
 	}
-	if d, err := proto.Marshal(&res); err == nil && (archive || core.bc.TipHeight() == height) {
+	if d, err := proto.Marshal(&res); err == nil && receipt.Status == uint64(iotextypes.ReceiptStatus_Success) && (archive || core.bc.TipHeight() == height) {
 		core.readCache.PutIfGeneration(key, d, generation)
 	}
 	return res.Data, res.Receipt, nil
@@ -1783,6 +1783,14 @@ func (core *coreService) logsInBlock(filter *logfilter.LogFilter, blockNumber ui
 
 // LogsInRange filter logs among [start, end] blocks
 func (core *coreService) LogsInRange(filter *logfilter.LogFilter, start, end, paginationSize uint64) ([]*action.Log, []hash.Hash256, error) {
+	return core.LogsInRangeWithContext(context.Background(), filter, start, end, paginationSize)
+}
+
+// LogsInRangeWithContext stops scanning when the requesting client leaves.
+func (core *coreService) LogsInRangeWithContext(ctx context.Context, filter *logfilter.LogFilter, start, end, paginationSize uint64) ([]*action.Log, []hash.Hash256, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	start, end, err := core.correctQueryRange(start, end)
 	if err != nil {
 		return nil, nil, err
@@ -1791,17 +1799,27 @@ func (core *coreService) LogsInRange(filter *logfilter.LogFilter, start, end, pa
 		return nil, nil, status.Error(codes.InvalidArgument, "range exceeds the limit")
 	}
 	// getLogs via range Blooom filter [start, end]
-	blockNumbers, err := core.bfIndexer.FilterBlocksInRange(filter, start, end, paginationSize)
+	var blockNumbers []uint64
+	if indexer, ok := core.bfIndexer.(interface {
+		FilterBlocksInRangeWithContext(context.Context, *logfilter.LogFilter, uint64, uint64, uint64) ([]uint64, error)
+	}); ok {
+		blockNumbers, err = indexer.FilterBlocksInRangeWithContext(ctx, filter, start, end, paginationSize)
+	} else {
+		blockNumbers, err = core.bfIndexer.FilterBlocksInRange(filter, start, end, paginationSize)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	var (
-		logs      = []*action.Log{}
-		hashes    = []hash.Hash256{}
-		logsInBlk = make([][]*action.Log, len(blockNumbers))
-		HashInBlk = make([]hash.Hash256, len(blockNumbers))
-		jobs      = make(chan jobDesc, len(blockNumbers))
-		eg, ctx   = errgroup.WithContext(context.Background())
+		logs        = []*action.Log{}
+		hashes      = []hash.Hash256{}
+		logsInBlk   = make([][]*action.Log, len(blockNumbers))
+		HashInBlk   = make([]hash.Hash256, len(blockNumbers))
+		jobs        = make(chan jobDesc, len(blockNumbers))
+		eg, scanCtx = errgroup.WithContext(ctx)
 	)
 	if len(blockNumbers) == 0 {
 		return logs, hashes, nil
@@ -1815,8 +1833,8 @@ func (core *coreService) LogsInRange(filter *logfilter.LogFilter, start, end, pa
 		eg.Go(func() error {
 			for {
 				select {
-				case <-ctx.Done():
-					return ctx.Err()
+				case <-scanCtx.Done():
+					return scanCtx.Err()
 				default:
 					job, ok := <-jobs
 					if !ok {
@@ -1841,6 +1859,9 @@ func (core *coreService) LogsInRange(filter *logfilter.LogFilter, start, end, pa
 	}
 
 	for i := 0; i < len(blockNumbers); i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		for j := range logsInBlk[i] {
 			logs = append(logs, logsInBlk[i][j])
 			hashes = append(hashes, HashInBlk[i])
@@ -1956,6 +1977,11 @@ func (core *coreService) EstimateExecutionGasConsumptionAt(ctx context.Context, 
 }
 
 func (core *coreService) estimateExecutionGasConsumptionAt(ctx context.Context, elp action.Envelope, callerAddr address.Address, height uint64, opts ...protocol.SimulateOption) (uint64, []byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, defaultSimulationTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
 	var (
 		g             = core.bc.Genesis()
 		blockGasLimit = g.BlockGasLimitByHeight(core.bc.TipHeight())
@@ -1987,6 +2013,9 @@ func (core *coreService) estimateExecutionGasConsumptionAt(ctx context.Context, 
 		low, high := estimatedGas, blockGasLimit
 		estimatedGas = high
 		for low <= high {
+			if err := ctx.Err(); err != nil {
+				return 0, nil, err
+			}
 			mid := (low + high) / 2
 			elp.SetGas(mid)
 			enough, _, _, err = core.isGasLimitEnough(ctx, callerAddr, elp, height, opts...)
@@ -2110,19 +2139,34 @@ func (core *coreService) getProtocolAccount(ctx context.Context, addr string) (*
 
 // ActionsInActPool returns all Transaction Identifiers in the actpool
 func (core *coreService) ActionsInActPool(actHashes []string) ([]*action.SealedEnvelope, error) {
+	if len(actHashes) > maxActPoolActions {
+		return nil, status.Error(codes.InvalidArgument, "too many action hashes")
+	}
 	var ret []*action.SealedEnvelope
 	if len(actHashes) == 0 {
 		for _, sealeds := range core.ap.PendingActionMap() {
+			remaining := maxActPoolActions - len(ret)
+			if len(sealeds) > remaining {
+				sealeds = sealeds[:remaining]
+			}
 			ret = append(ret, sealeds...)
+			if len(ret) == maxActPoolActions {
+				break
+			}
 		}
 		return ret, nil
 	}
 
+	seen := make(map[hash.Hash256]struct{}, len(actHashes))
 	for _, hashStr := range actHashes {
 		hs, err := hash.HexStringToHash256(hashStr)
 		if err != nil {
 			return nil, err
 		}
+		if _, ok := seen[hs]; ok {
+			continue
+		}
+		seen[hs] = struct{}{}
 		sealed, err := core.ap.GetActionByHash(hs)
 		if err != nil {
 			return nil, err
@@ -2460,6 +2504,11 @@ func (core *coreService) simulateExecution(
 	addr address.Address,
 	elp action.Envelope,
 	opts ...protocol.SimulateOption) ([]byte, *action.Receipt, error) {
+	ctx, cleanup := simulationContext(ctx)
+	defer cleanup()
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	var (
 		err error
 		ws  protocol.StateManagerWithCloser
@@ -2509,7 +2558,11 @@ func (core *coreService) simulateExecution(
 		DepositGasFunc: rewarding.DepositGas,
 	})
 	// an API call: bound the scrypt precompile (see evm.WithAPISimulationCtx)
-	return evm.SimulateExecution(evm.WithAPISimulationCtx(ctx), ws, addr, elp, opts...)
+	ret, receipt, err := evm.SimulateExecution(evm.WithAPISimulationCtx(ctx), ws, addr, elp, opts...)
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	return ret, receipt, err
 }
 
 func (core *coreService) workingSetAt(ctx context.Context, height uint64) (context.Context, protocol.StateManagerWithCloser, error) {
@@ -2715,4 +2768,21 @@ func isGasTooLowError(err error) bool {
 	return errors.Is(err, action.ErrInsufficientFunds) ||
 		errors.Is(err, action.ErrFloorDataGas) ||
 		errors.Is(err, action.ErrIntrinsicGas)
+}
+
+const defaultSimulationTimeout = 5 * time.Second
+
+// simulationContext bounds API execution and aborts EVM opcode processing.
+func simulationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if canceller := evm.GetTraceCanceller(ctx); canceller != nil {
+		// Tracing has its own watchdog; preserve its caller's deadline.
+		stop := context.AfterFunc(ctx, canceller.Cancel)
+		return ctx, func() { stop() }
+	}
+	ctx, cancel := context.WithTimeout(ctx, defaultSimulationTimeout)
+	canceller := evm.NewTraceCanceller()
+	ctx = evm.WithTraceCanceller(ctx, canceller)
+	done := make(chan struct{})
+	go func() { defer close(done); <-ctx.Done(); canceller.Cancel() }()
+	return ctx, func() { cancel(); <-done }
 }

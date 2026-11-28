@@ -277,7 +277,10 @@ func (svr *web3Handler) checkContractAddr(to string) (bool, error) {
 	return accountMeta.IsContract, nil
 }
 
-func (svr *web3Handler) getLogsWithFilter(from uint64, to uint64, addrs []string, topics [][]string) ([]*getLogsResult, error) {
+func (svr *web3Handler) getLogsWithFilter(ctx context.Context, from uint64, to uint64, addrs []string, topics [][]string) ([]*getLogsResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	filter, err := newLogFilterFrom(addrs, topics)
 	if err != nil {
 		return nil, err
@@ -286,7 +289,17 @@ func (svr *web3Handler) getLogsWithFilter(from uint64, to uint64, addrs []string
 		// empty range, see parseBlockRange
 		return []*getLogsResult{}, nil
 	}
-	logs, hashes, err := svr.coreService.LogsInRange(filter, from, to, 0)
+	var (
+		logs   []*action.Log
+		hashes []hash.Hash256
+	)
+	if withCtx, ok := svr.coreService.(interface {
+		LogsInRangeWithContext(context.Context, *logfilter.LogFilter, uint64, uint64, uint64) ([]*action.Log, []hash.Hash256, error)
+	}); ok {
+		logs, hashes, err = withCtx.LogsInRangeWithContext(ctx, filter, from, to, 0)
+	} else {
+		logs, hashes, err = svr.coreService.LogsInRange(filter, from, to, 0)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1160,6 +1173,10 @@ func parseTracer(ctx context.Context, txctx *tracers.Context, config *tracers.Tr
 	case config.Tracer != nil:
 		// a JS tracer runs caller-supplied code while it is being constructed,
 		// before the timeout below is armed; only native tracers are served
+		// muxTracer can construct nested JS tracers before the watchdog is armed.
+		if *config.Tracer == "muxTracer" {
+			return nil, nil, status.Error(codes.InvalidArgument, "unsupported tracer: muxTracer")
+		}
 		if tracers.DefaultDirectory.IsJS(*config.Tracer) {
 			return nil, nil, errJSTracer
 		}
@@ -1192,11 +1209,13 @@ func parseTracer(ctx context.Context, txctx *tracers.Context, config *tracers.Tr
 	// tracer, then cleanup is a no-op. Stopping the tracer makes GetResult
 	// return the "execution timeout" error, which the caller surfaces as the RPC
 	// error.
-	deadlineCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	deadlineCtx, cancel := context.WithTimeout(ctx, timeout)
 	go func() {
 		<-deadlineCtx.Done()
 		if errors.Is(deadlineCtx.Err(), context.DeadlineExceeded) {
 			abort(errors.New("execution timeout"))
+		} else if ctx.Err() != nil {
+			abort(ctx.Err())
 		}
 	}()
 	return tracer, cancel, nil

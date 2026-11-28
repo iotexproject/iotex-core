@@ -11,7 +11,11 @@ import (
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 )
 
-const _readCacheCapacity = 4096
+const (
+	_readCacheCapacity     = 4096
+	maxReadCacheEntryBytes = 64 << 10
+	maxReadCacheTotalBytes = 32 << 20
+)
 
 type (
 	// ReadKey represents a read key
@@ -26,6 +30,7 @@ type (
 	ReadCache struct {
 		mu         sync.Mutex
 		generation uint64
+		totalBytes int
 		total, hit int
 		c          *lru.Cache
 	}
@@ -39,10 +44,11 @@ func (k *ReadKey) Hash() hash.Hash160 {
 
 // NewReadCache returns a new read cache
 func NewReadCache() *ReadCache {
-	c, _ := lru.New(_readCacheCapacity)
-	return &ReadCache{
-		c: c,
-	}
+	rc := &ReadCache{}
+	rc.c, _ = lru.NewWithEvict(_readCacheCapacity, func(_ interface{}, value interface{}) {
+		rc.totalBytes -= len(value.([]byte))
+	})
+	return rc
 }
 
 // Get reads according to key
@@ -65,7 +71,7 @@ func (rc *ReadCache) Get(key hash.Hash160) ([]byte, bool) {
 func (rc *ReadCache) Put(key hash.Hash160, value []byte) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-	rc.c.Add(key, value)
+	rc.put(key, value)
 }
 
 // Clear clears the cache
@@ -88,6 +94,23 @@ func (rc *ReadCache) PutIfGeneration(key hash.Hash160, value []byte, generation 
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
 	if rc.generation == generation {
-		rc.c.Add(key, value)
+		rc.put(key, value)
+	}
+}
+
+// put requires rc.mu. The eviction callback also runs under that lock.
+func (rc *ReadCache) put(key hash.Hash160, value []byte) {
+	if len(value) > maxReadCacheEntryBytes {
+		return
+	}
+	if previous, ok := rc.c.Peek(key); ok {
+		rc.totalBytes -= len(previous.([]byte))
+	}
+	// Copy so a small slice cannot retain a large backing array.
+	value = append([]byte(nil), value...)
+	rc.totalBytes += len(value)
+	rc.c.Add(key, value)
+	for rc.totalBytes > maxReadCacheTotalBytes && rc.c.Len() > 0 {
+		rc.c.RemoveOldest()
 	}
 }

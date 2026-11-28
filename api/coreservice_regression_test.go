@@ -218,7 +218,7 @@ func TestReadContractCacheDuringCommit(t *testing.T) {
 				} else if phase != "unchanged" {
 					tip = 11
 				}
-				return []byte{1}, &action.Receipt{}, nil
+				return []byte{1}, &action.Receipt{Status: 1}, nil
 			})
 			defer patches.Reset()
 			execution := action.NewExecution(identityset.Address(1).String(), big.NewInt(0), nil)

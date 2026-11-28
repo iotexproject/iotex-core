@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/hex"
 	"fmt"
 	"sync/atomic"
@@ -106,7 +107,7 @@ func TestNewFilterInitialBlock(t *testing.T) {
 			core.EXPECT().TipHeight().Return(uint64(13)).AnyTimes()
 			core.EXPECT().LogsInRange(gomock.Any(), uint64(10), uint64(13), uint64(0)).Return([]*action.Log{}, []hash.Hash256{}, nil)
 			in := gjson.Parse(fmt.Sprintf(`{"params":[%q]}`, id))
-			_, err = svr.getFilterChanges(&in)
+			_, err = svr.getFilterChanges(context.Background(), &in)
 			require.NoError(t, err)
 			stored, err = loadFilterFromCache(svr.cache, id.(string)[2:])
 			require.NoError(t, err)
@@ -133,11 +134,11 @@ func TestBlockFilterPagination(t *testing.T) {
 			expected[i] = "0x" + hex.EncodeToString(h[:])
 		}
 		core.EXPECT().BlockByHeightRange(page.start, page.count).Return(blocks, nil)
-		result, err := svr.getFilterChanges(&in)
+		result, err := svr.getFilterChanges(context.Background(), &in)
 		require.NoError(t, err)
 		require.Equal(t, expected, result)
 	}
-	result, err := svr.getFilterChanges(&in)
+	result, err := svr.getFilterChanges(context.Background(), &in)
 	require.NoError(t, err)
 	require.Empty(t, result)
 	stored, err := loadFilterFromCache(svr.cache, "1234")
@@ -164,7 +165,7 @@ func TestFilterConcurrentOperations(t *testing.T) {
 				}).AnyTimes()
 			in := gjson.Parse(`{"params":["0x1234"]}`)
 			first := make(chan error, 1)
-			go func() { _, err := svr.getFilterChanges(&in); first <- err }()
+			go func() { _, err := svr.getFilterChanges(context.Background(), &in); first <- err }()
 			<-entered
 			second := make(chan error, 1)
 			started := make(chan struct{})
@@ -172,7 +173,7 @@ func TestFilterConcurrentOperations(t *testing.T) {
 				close(started)
 				var err error
 				if operation == "poll" {
-					_, err = svr.getFilterChanges(&in)
+					_, err = svr.getFilterChanges(context.Background(), &in)
 				} else {
 					_, err = svr.uninstallFilter(&in)
 				}
@@ -196,7 +197,7 @@ func TestFilterConcurrentOperations(t *testing.T) {
 				require.Equal(t, uint64(4), stored.LogHeight)
 			} else {
 				require.ErrorIs(t, err, errInvalidFilterID)
-				_, err = svr.getFilterChanges(&in)
+				_, err = svr.getFilterChanges(context.Background(), &in)
 				require.ErrorIs(t, err, errInvalidFilterID)
 			}
 		})
@@ -210,7 +211,7 @@ func TestLogFilterUpperBlockBound(t *testing.T) {
 	core.EXPECT().TipHeight().Return(uint64(5))
 	core.EXPECT().LogsInRange(gomock.Any(), uint64(1), uint64(5), uint64(0)).Return([]*action.Log{}, []hash.Hash256{}, nil)
 	in := gjson.Parse(`{"params":["0x1234"]}`)
-	_, err := svr.getFilterChanges(&in)
+	_, err := svr.getFilterChanges(context.Background(), &in)
 	require.NoError(t, err)
 	stored, err := loadFilterFromCache(svr.cache, "1234")
 	require.NoError(t, err)

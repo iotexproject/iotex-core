@@ -92,6 +92,7 @@ func NewGRPCServer(core CoreService, bds *blockDAOService, grpcPort int, limit i
 
 	sem := semaphore.NewWeighted(int64(limit))
 	gSvr := grpc.NewServer(
+		grpc.MaxSendMsgSize(maxGRPCSendMsgBytes),
 		grpc.StreamInterceptor(grpc_middleware.ChainStreamServer(
 			grpc_prometheus.StreamServerInterceptor,
 			otelgrpc.StreamServerInterceptor(),
@@ -547,8 +548,8 @@ func (svr *gRPCHandler) GetRawBlocks(ctx context.Context, in *iotexapi.GetRawBlo
 
 // GetLogs get logs filtered by contract address and topics
 func (svr *gRPCHandler) GetLogs(ctx context.Context, in *iotexapi.GetLogsRequest) (*iotexapi.GetLogsResponse, error) {
-	if in.GetFilter() == nil {
-		return nil, status.Error(codes.InvalidArgument, "empty filter")
+	if err := validateLogsFilter(in.GetFilter()); err != nil {
+		return nil, err
 	}
 	var (
 		ret = make([]*iotextypes.Log, 0)
@@ -565,7 +566,7 @@ func (svr *gRPCHandler) GetLogs(ctx context.Context, in *iotexapi.GetLogsRequest
 		}
 	case in.GetByRange() != nil:
 		req := in.GetByRange()
-		logs, hashes, err := svr.coreService.LogsInRange(logfilter.NewLogFilter(in.GetFilter()), req.GetFromBlock(), req.GetToBlock(), req.GetPaginationSize())
+		logs, hashes, err := logsInRangeWithContext(ctx, svr.coreService, logfilter.NewLogFilter(in.GetFilter()), req.GetFromBlock(), req.GetToBlock(), req.GetPaginationSize())
 		if err != nil {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
@@ -620,8 +621,8 @@ func (svr *gRPCHandler) StreamBlocks(_ *iotexapi.StreamBlocksRequest, stream iot
 
 // StreamLogs streams logs that match the filter condition
 func (svr *gRPCHandler) StreamLogs(in *iotexapi.StreamLogsRequest, stream iotexapi.APIService_StreamLogsServer) error {
-	if in.GetFilter() == nil {
-		return status.Error(codes.InvalidArgument, "empty filter")
+	if err := validateLogsFilter(in.GetFilter()); err != nil {
+		return err
 	}
 	// buffered and never closed: the subscription reports its outcome with a
 	// non-blocking send, which must not race a close() from this goroutine
@@ -698,9 +699,15 @@ func (svr *gRPCHandler) GetTransactionLogByBlockHeight(ctx context.Context, in *
 
 // GetActPoolActions returns all Transaction Identifiers in the mempool
 func (svr *gRPCHandler) GetActPoolActions(ctx context.Context, in *iotexapi.GetActPoolActionsRequest) (*iotexapi.GetActPoolActionsResponse, error) {
-	acts, err := svr.coreService.ActionsInActPool(in.ActionHashes)
+	if len(in.GetActionHashes()) > maxActPoolActions {
+		return nil, status.Error(codes.InvalidArgument, "too many action hashes")
+	}
+	acts, err := svr.coreService.ActionsInActPool(in.GetActionHashes())
 	if err != nil {
 		return nil, status.Error(codes.NotFound, err.Error())
+	}
+	if len(acts) > maxActPoolActions {
+		acts = acts[:maxActPoolActions]
 	}
 	ret := make([]*iotextypes.Action, 0)
 	for _, act := range acts {
@@ -822,4 +829,46 @@ func gasLimitAndUsed(acts []*action.SealedEnvelope, receipts []*action.Receipt) 
 		gasUsed += r.GasConsumed
 	}
 	return gasLimit, gasUsed
+}
+
+const (
+	maxActPoolActions   = 256
+	maxGRPCSendMsgBytes = 16 << 20
+)
+
+func validateLogsFilter(filter *iotexapi.LogsFilter) error {
+	if filter == nil {
+		return status.Error(codes.InvalidArgument, "empty filter")
+	}
+	if len(filter.Address) > _maxFilterAddresses || len(filter.Topics) > _maxFilterTopics {
+		return status.Error(codes.InvalidArgument, "log filter exceeds limits")
+	}
+	for _, addr := range filter.Address {
+		if len(addr) > 64 {
+			return status.Error(codes.InvalidArgument, "filter address too long")
+		}
+	}
+	for _, topics := range filter.Topics {
+		if len(topics.GetTopic()) > _maxFilterSubTopics {
+			return status.Error(codes.InvalidArgument, "too many topic alternatives")
+		}
+		for _, topic := range topics.GetTopic() {
+			if len(topic) > 32 {
+				return status.Error(codes.InvalidArgument, "filter topic too long")
+			}
+		}
+	}
+	return nil
+}
+
+func logsInRangeWithContext(ctx context.Context, core CoreService, filter *logfilter.LogFilter, start, end, size uint64) ([]*action.Log, []hash.Hash256, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if service, ok := core.(interface {
+		LogsInRangeWithContext(context.Context, *logfilter.LogFilter, uint64, uint64, uint64) ([]*action.Log, []hash.Hash256, error)
+	}); ok {
+		return service.LogsInRangeWithContext(ctx, filter, start, end, size)
+	}
+	return core.LogsInRange(filter, start, end, size)
 }

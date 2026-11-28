@@ -1065,7 +1065,7 @@ func TestGetFilterChanges(t *testing.T) {
 
 		require.NoError(web3svr.cache.Set("123456789abc", []byte(`{"logHeight":0,"filterType":"log","fromBlock":"0x1"}`)))
 		in := gjson.Parse(`{"params":["0x123456789abc"]}`)
-		ret, err := web3svr.getFilterChanges(&in)
+		ret, err := web3svr.getFilterChanges(context.Background(), &in)
 		require.NoError(err)
 		rlt, ok := ret.([]*getLogsResult)
 		require.True(ok)
@@ -1104,7 +1104,7 @@ func TestGetFilterChanges(t *testing.T) {
 
 		require.NoError(web3svr.cache.Set("123456789abc", []byte(`{"logHeight":0,"filterType":"block","fromBlock":"0x1"}`)))
 		in := gjson.Parse(`{"params":["0x123456789abc"]}`)
-		ret, err := web3svr.getFilterChanges(&in)
+		ret, err := web3svr.getFilterChanges(context.Background(), &in)
 		require.NoError(err)
 		rlt, ok := ret.([]string)
 		require.True(ok)
@@ -1152,13 +1152,13 @@ func TestGetFilterLogs(t *testing.T) {
 
 	t.Run("nil params", func(t *testing.T) {
 		inNil := gjson.Parse(`{"params":[]}`)
-		_, err := web3svr.getFilterLogs(&inNil)
+		_, err := web3svr.getFilterLogs(context.Background(), &inNil)
 		require.EqualError(err, errInvalidFormat.Error())
 	})
 
 	t.Run("get filter log", func(t *testing.T) {
 		in := gjson.Parse(`{"params":["0x123456789abc"]}`)
-		ret, err := web3svr.getFilterLogs(&in)
+		ret, err := web3svr.getFilterLogs(context.Background(), &in)
 		require.NoError(err)
 		rlt, ok := ret.([]*getLogsResult)
 		require.True(ok)
@@ -1563,7 +1563,7 @@ func TestGetLogsByBlockHashAndEarliestStart(t *testing.T) {
 		require.NoError(err)
 		core.EXPECT().LogsInBlockByHash(gomock.Any(), blkHash).Return(logs, nil).Times(1)
 		in := gjson.Parse(fmt.Sprintf(`{"params":["%s"]}`, id))
-		ret, err := web3svr.getFilterLogs(&in)
+		ret, err := web3svr.getFilterLogs(context.Background(), &in)
 		require.NoError(err)
 		rlt, ok := ret.([]*getLogsResult)
 		require.True(ok)
@@ -1581,14 +1581,14 @@ func TestGetLogsByBlockHashAndEarliestStart(t *testing.T) {
 		in := gjson.Parse(fmt.Sprintf(`{"params":["%s"]}`, id))
 		// the first poll returns the logs of the given block, not of the tip
 		core.EXPECT().LogsInBlockByHash(gomock.Any(), blkHash).Return(logs, nil).Times(1)
-		ret, err := web3svr.getFilterChanges(&in)
+		ret, err := web3svr.getFilterChanges(context.Background(), &in)
 		require.NoError(err)
 		rlt, ok := ret.([]*getLogsResult)
 		require.True(ok)
 		require.Len(rlt, 1)
 		require.Equal(blkHash, rlt[0].blockHash)
 		// later polls return nothing new
-		ret, err = web3svr.getFilterChanges(&in)
+		ret, err = web3svr.getFilterChanges(context.Background(), &in)
 		require.NoError(err)
 		require.Empty(ret)
 	})

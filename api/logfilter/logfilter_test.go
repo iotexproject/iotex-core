@@ -1,6 +1,7 @@
 package logfilter
 
 import (
+	"context"
 	"testing"
 
 	"github.com/iotexproject/go-pkgs/bloom"
@@ -220,4 +221,27 @@ func TestWildcardTopicsBloomFilter(t *testing.T) {
 	require.Empty(t, filter.SelectBlocksFromRangeBloomFilter(bf, 1, 2))
 	bf.Add([]byte("topic"))
 	require.True(t, filter.ExistInBloomFilter(bf))
+}
+
+type cancellingBloom struct {
+	bloom.BloomFilter
+	cancel context.CancelFunc
+	calls  int
+}
+
+func (b *cancellingBloom) Exist([]byte) bool {
+	b.calls++
+	b.cancel()
+	return true
+}
+
+func TestRangeBloomScanCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bf := &cancellingBloom{cancel: cancel}
+	filter := NewLogFilter(&iotexapi.LogsFilter{Address: []string{"address"}})
+	blocks, err := filter.SelectBlocksFromRangeBloomFilterWithContext(ctx, bf, 1, 1000000)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, blocks)
+	require.Equal(t, 1, bf.calls)
 }

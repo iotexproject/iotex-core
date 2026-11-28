@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"io"
 	"math"
 	"net/http"
 	"sync"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"go.uber.org/zap"
+	"golang.org/x/sync/semaphore"
 	"golang.org/x/time/rate"
 
 	apitypes "github.com/iotexproject/iotex-core/v2/api/types"
@@ -18,7 +20,9 @@ import (
 
 const (
 	// Time allowed to write a message to the peer.
-	writeWait = 10 * time.Second
+	writeWait               = 10 * time.Second
+	maxWebsocketConnections = 400
+	websocketAcquireTimeout = 10 * time.Second
 
 	// Time allowed to read the next pong message from the peer.
 	pongWait = 60 * time.Second
@@ -35,6 +39,8 @@ type WebsocketHandler struct {
 	coreService CoreService
 	msgHandler  Web3Handler
 	limiter     *rate.Limiter
+	sem         *semaphore.Weighted
+	connections *semaphore.Weighted
 }
 
 var upgrader = websocket.Upgrader{
@@ -78,19 +84,33 @@ func (c *safeWebsocketConn) SetWriteDeadline(t time.Time) error {
 }
 
 // NewWebsocketHandler creates a new websocket handler
-func NewWebsocketHandler(coreService CoreService, web3Handler Web3Handler, limiter *rate.Limiter) *WebsocketHandler {
+func NewWebsocketHandler(coreService CoreService, web3Handler Web3Handler, limiter *rate.Limiter, limits ...int) *WebsocketHandler {
+	limit := DefaultConfig.ConcurrentRequestLimit
+	if len(limits) > 0 {
+		limit = limits[0]
+	}
+	if limit <= 0 {
+		limit = 1
+	}
 	if limiter == nil {
 		// set the limiter to the maximum possible rate
 		limiter = rate.NewLimiter(rate.Limit(math.MaxFloat64), 1)
 	}
 	return &WebsocketHandler{
 		msgHandler:  web3Handler,
+		sem:         semaphore.NewWeighted(int64(limit)),
+		connections: semaphore.NewWeighted(maxWebsocketConnections),
 		limiter:     limiter,
 		coreService: coreService,
 	}
 }
 
 func (wsSvr *WebsocketHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if !wsSvr.connections.TryAcquire(1) {
+		http.Error(w, "too many websocket connections", http.StatusTooManyRequests)
+		return
+	}
+	defer wsSvr.connections.Release(1)
 	// upgrade this connection to a WebSocket connection
 	ws, err := upgrader.Upgrade(w, req, nil)
 	if err != nil {
@@ -117,6 +137,7 @@ func (wsSvr *WebsocketHandler) handleConnection(ctx context.Context, ws *websock
 	// each connection gets its own budget at the configured rate
 	limiter := rate.NewLimiter(wsSvr.limiter.Limit(), wsSvr.limiter.Burst())
 	ctx, cancel := context.WithCancel(WithStreamContext(ctx))
+	defer cancel()
 	safeWs := &safeWebsocketConn{ws: ws}
 	go ping(ctx, safeWs, cancel)
 
@@ -146,7 +167,7 @@ func (wsSvr *WebsocketHandler) handleConnection(ctx context.Context, ws *websock
 			func() {
 				wsCtx, span := tracer.NewSpan(ctx, "wss")
 				defer span.End()
-				err = wsSvr.msgHandler.HandlePOSTReq(wsCtx, reader,
+				err = wsSvr.handleRequest(wsCtx, reader,
 					apitypes.NewResponseWriter(
 						func(resp interface{}) (int, error) {
 							if err = safeWs.SetWriteDeadline(time.Now().Add(writeWait)); err != nil {
@@ -163,6 +184,17 @@ func (wsSvr *WebsocketHandler) handleConnection(ctx context.Context, ws *websock
 			}()
 		}
 	}
+}
+
+// handleRequest shares the execution budget across all connections.
+func (wsSvr *WebsocketHandler) handleRequest(ctx context.Context, reader io.Reader, writer apitypes.Web3ResponseWriter) error {
+	acquireCtx, cancel := context.WithTimeout(ctx, websocketAcquireTimeout)
+	defer cancel()
+	if err := wsSvr.sem.Acquire(acquireCtx, 1); err != nil {
+		return err
+	}
+	defer wsSvr.sem.Release(1)
+	return wsSvr.msgHandler.HandlePOSTReq(ctx, reader, writer)
 }
 
 func ping(ctx context.Context, ws *safeWebsocketConn, cancel context.CancelFunc) {
