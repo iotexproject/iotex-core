@@ -361,10 +361,13 @@ func TestResourceBoundsSimulationAbortsEVM(t *testing.T) {
 func TestTraceCallShortTimeoutAbortsEVM(t *testing.T) {
 	core, _, _, _, cleanup := setupTestCoreService()
 	defer cleanup()
-	tracerName, timeout := "callTracer", "20ms"
+	tracerName, timeout := "callTracer", "5ms"
+	// Use a KECCAK256-4KiB loop (JUMPDEST; PUSH2 0x1000; PUSH1 0; SHA3; POP; PUSH1 0; JUMP)
+	// so non-race builds on fast CPUs reliably hit the 5ms trace timeout before exhausting gas.
+	loopCode := []byte{0x5b, 0x61, 0x10, 0x00, 0x60, 0x00, 0x20, 0x50, 0x60, 0x00, 0x56}
 	started := time.Now()
 	_, receipt, tracer, err := core.TraceCall(context.Background(), identityset.Address(29), 0,
-		"", 0, big.NewInt(0), 1_000_000_000, []byte{0x5b, 0x60, 0x00, 0x56},
+		"", 0, big.NewInt(0), 1_000_000_000, loopCode,
 		&tracers.TraceConfig{Tracer: &tracerName, Timeout: &timeout})
 	require.NoError(t, err)
 	require.Less(t, time.Since(started), 2*time.Second)
