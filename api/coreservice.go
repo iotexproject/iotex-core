@@ -2471,6 +2471,10 @@ func (core *coreService) traceTxLocked(ctx context.Context, txctx *tracers.Conte
 	// another full copy of the trace. Return only the cached result so callers
 	// cannot marshal again outside the slot or retain the logger via its hooks.
 	result, resultErr := tracer.GetResult()
+	// Native hook budgets count retained data; JSON encoding can expand it.
+	if len(result) > maxTraceOutputLimit {
+		result, resultErr = nil, errTraceOutputLimit
+	}
 	return retval, receipt, &tracers.Tracer{
 		GetResult: func() (json.RawMessage, error) { return result, resultErr },
 	}, nil

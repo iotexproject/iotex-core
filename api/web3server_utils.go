@@ -1140,6 +1140,194 @@ func newStructLogTracer(cfg *logger.Config, abort func(error)) *tracers.Tracer {
 	}
 }
 
+// budgetTraceState charges state fetched by native tracers (not EVM state
+// execution). In particular, prestateTracer retains reads rather than changes.
+type budgetTraceState struct {
+	tracing.StateDB
+	charge func(int) bool
+}
+
+func (s budgetTraceState) GetBalance(addr common.Address) *uint256.Int {
+	s.charge(64)
+	return s.StateDB.GetBalance(addr)
+}
+
+func (s budgetTraceState) GetNonce(addr common.Address) uint64 {
+	s.charge(64)
+	return s.StateDB.GetNonce(addr)
+}
+
+func (s budgetTraceState) GetCode(addr common.Address) []byte {
+	code := s.StateDB.GetCode(addr)
+	// Always charge fetched bytecode: even when prestateTracer sets disableCode,
+	// Erigon's state object retains loaded code in memory.
+	if !s.charge(2 * len(code)) {
+		return nil
+	}
+	return code
+}
+
+func (s budgetTraceState) GetState(addr common.Address, slot common.Hash) common.Hash {
+	s.charge(64)
+	return s.StateDB.GetState(addr, slot)
+}
+
+// wrapNativeTracerWithBudget bounds cumulative data passed to retaining hooks.
+// Hooks execute serially on the EVM goroutine, like newStructLogTracer. Charge
+// before forwarding so the event that exceeds the budget is never retained.
+// Preserve hook presence, particularly OnOpcode, to avoid adding per-step work.
+func wrapNativeTracerWithBudget(t *tracers.Tracer, tracerName string, config json.RawMessage, limit int, abort func(error)) *tracers.Tracer {
+	if tracerName == "noopTracer" {
+		return t
+	}
+	// Decode only options recognized by the selected tracer so a mistyped
+	// unrelated field (e.g. disableCode:"x" on callTracer) cannot drop valid
+	// accounting flags and diverge from the inner tracer's behavior.
+	// Only callTracer honors onlyTopCall/withLog in pinned geth; flatCallTracer
+	// retains nested calls regardless of onlyTopCall.
+	isCall := tracerName == "callTracer"
+	is4byte := tracerName == "4byteTracer"
+	var onlyTopCall, withLog, disableCode bool
+	if isCall {
+		var callOpts struct {
+			OnlyTopCall bool `json:"onlyTopCall"`
+			WithLog     bool `json:"withLog"`
+		}
+		if len(config) > 0 {
+			_ = json.Unmarshal(config, &callOpts)
+		}
+		onlyTopCall = callOpts.OnlyTopCall
+		withLog = callOpts.WithLog
+	} else if tracerName == "prestateTracer" {
+		var prestateOpts struct {
+			DisableCode bool `json:"disableCode"`
+		}
+		if len(config) > 0 {
+			_ = json.Unmarshal(config, &prestateOpts)
+		}
+		disableCode = prestateOpts.DisableCode
+	}
+
+	wrapped := *t
+	hooks := *t.Hooks
+	wrapped.Hooks = &hooks
+	used, currentDepth, aborted := 0, 0, false
+	charge := func(n int) bool {
+		if aborted {
+			return false
+		}
+		if n > limit-used {
+			aborted = true
+			abort(errTraceOutputLimit)
+			return false
+		}
+		used += n
+		return true
+	}
+	if hook := hooks.OnTxStart; hook != nil {
+		hooks.OnTxStart = func(env *tracing.VMContext, tx *types.Transaction, from common.Address) {
+			tracerEnv := *env
+			tracerEnv.StateDB = budgetTraceState{StateDB: env.StateDB, charge: charge}
+			hook(&tracerEnv, tx, from)
+		}
+	}
+	if hook := hooks.OnTxEnd; hook != nil {
+		hooks.OnTxEnd = func(receipt *types.Receipt, err error) {
+			if !aborted {
+				hook(receipt, err)
+			}
+		}
+	}
+	if hook := hooks.OnEnter; hook != nil {
+		hooks.OnEnter = func(depth int, typ byte, from, to common.Address, input []byte, gas uint64, value *big.Int) {
+			currentDepth = depth
+			cost := 256 + depth*16 + 2*len(input)
+			if is4byte {
+				cost = 64
+			} else if isCall && onlyTopCall && depth != 0 {
+				cost = 0
+			} else if tracerName == "prestateTracer" {
+				// Prestate retains accounts and slots, not call input.
+				cost = 256 + depth*16
+			}
+			if charge(cost) {
+				hook(depth, typ, from, to, input, gas, value)
+			}
+		}
+	}
+	if hook := hooks.OnExit; hook != nil {
+		hooks.OnExit = func(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
+			if depth > 0 {
+				currentDepth = depth - 1
+			} else {
+				currentDepth = 0
+			}
+			cost := 2 * len(output)
+			if is4byte || (isCall && onlyTopCall && depth != 0) {
+				cost = 0
+			}
+			if charge(cost) {
+				hook(depth, output, gasUsed, err, reverted)
+			}
+		}
+	}
+	if hook := hooks.OnLog; hook != nil {
+		hooks.OnLog = func(log *types.Log) {
+			cost := 64 + 2*len(log.Data) + len(log.Topics)*66
+			if is4byte || (isCall && (!withLog || (onlyTopCall && currentDepth > 0))) {
+				cost = 0
+			}
+			if charge(cost) {
+				hook(log)
+			}
+		}
+	}
+	if hook := hooks.OnCodeChange; hook != nil {
+		hooks.OnCodeChange = func(addr common.Address, prevHash common.Hash, prev []byte, hash common.Hash, code []byte) {
+			if charge(0) && (disableCode || charge(2*len(code))) {
+				hook(addr, prevHash, prev, hash, code)
+			}
+		}
+	}
+	if hook := hooks.OnStorageChange; hook != nil {
+		hooks.OnStorageChange = func(addr common.Address, slot, prev, next common.Hash) {
+			if charge(64) {
+				hook(addr, slot, prev, next)
+			}
+		}
+	}
+	if hook := hooks.OnBalanceChange; hook != nil {
+		hooks.OnBalanceChange = func(addr common.Address, prev, next *big.Int, reason tracing.BalanceChangeReason) {
+			if charge(64) {
+				hook(addr, prev, next, reason)
+			}
+		}
+	}
+	if hook := hooks.OnNonceChange; hook != nil {
+		hooks.OnNonceChange = func(addr common.Address, prev, next uint64) {
+			if charge(64) {
+				hook(addr, prev, next)
+			}
+		}
+	}
+	if hook := hooks.OnNonceChangeV2; hook != nil {
+		hooks.OnNonceChangeV2 = func(addr common.Address, prev, next uint64, reason tracing.NonceChangeReason) {
+			if charge(64) {
+				hook(addr, prev, next, reason)
+			}
+		}
+	}
+	// Skipped enter/exit hooks can leave an incomplete frame stack. Never ask
+	// the inner tracer to marshal that stack after a budget abort.
+	wrapped.GetResult = func() (json.RawMessage, error) {
+		if aborted {
+			return nil, errTraceOutputLimit
+		}
+		return t.GetResult()
+	}
+	return &wrapped
+}
+
 // parseTracer builds the tracer described by config and arms a timeout watchdog
 // that stops the tracer once the deadline expires. The watchdog covers every
 // tracer type (default struct logger, configured struct logger and named
@@ -1188,7 +1376,7 @@ func parseTracer(ctx context.Context, txctx *tracers.Context, config *tracers.Tr
 		if err != nil {
 			return nil, nil, err
 		}
-		tracer = t
+		tracer = wrapNativeTracerWithBudget(t, *config.Tracer, config.TracerConfig, maxTraceOutputLimit, abort)
 	default:
 		tracer = newStructLogTracer(config.Config, abort)
 	}
