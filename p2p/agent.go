@@ -156,7 +156,7 @@ type (
 		chainID                    uint32
 		topicSuffix                string
 		validatorBroadcastInbound  ValidateBroadcastInbound
-		caches                     cache.LRUCache
+		caches                     *rpcCache
 		dedup                      cache.LRUCache
 		broadcastInboundHandler    HandleBroadcastInbound
 		unicastInboundAsyncHandler HandleUnicastInboundAsync
@@ -276,7 +276,7 @@ func NewAgent(
 		blockedPeers:              make(map[string]time.Time),
 		unicastPeerLimiters:       cache.NewThreadSafeLruCache(_unicastLimiterCacheSize),
 		// TODO: make the cache size configurable
-		caches:                     cache.NewThreadSafeLruCache(cfg.RpcMsgCacheSize),
+		caches:                     newRPCCache(cfg.RpcMsgCacheSize),
 		dedup:                      cache.NewThreadSafeLruCache(cfg.RpcDedupCacheSize),
 		broadcastInboundHandler:    broadcastHandler,
 		unicastInboundAsyncHandler: unicastHandler,
@@ -376,56 +376,7 @@ func (p *agent) Start(ctx context.Context) (err error) {
 		if pid.String() == host.HostIdentity() {
 			return nil
 		}
-		var (
-			pMsg    proto.Message
-			msgType iotexrpc.MessageType
-			latency int64
-		)
-		// go-p2p v0.3.7 passes msg.GetFrom(): the signed pubsub publisher,
-		// not msg.ReceivedFrom (the forwarding hop). Its default StrictSign
-		// policy authenticates this identity. Never use broadcast.PeerId:
-		// that payload field is publisher-controlled and can name a victim.
-		// Downstream this identity keys bookkeeping and BlockPeer().
-		peerID := pid.String()
-		if p.isPeerBlocked(peerID) {
-			return nil
-		}
-		defer func() {
-			status := _successStr
-			if err != nil {
-				status = _failureStr
-			}
-			label := msgTypeLabel(msgType)
-			_p2pMsgCounter.WithLabelValues("broadcast", label, "in", status).Inc()
-			_p2pMsgLatency.WithLabelValues("broadcast", label, status).Observe(float64(latency))
-		}()
-		// Check the cache first
-		cache, ok := p.caches.Get(hash.Hash256b(data))
-		if ok {
-			value := cache.(*cacheValue)
-			pMsg = value.message
-			msgType = value.msgType
-			latency = time.Since(value.timestamp).Nanoseconds() / time.Millisecond.Nanoseconds()
-		} else {
-			var broadcast iotexrpc.BroadcastMsg
-			if err = proto.Unmarshal(data, &broadcast); err != nil {
-				// TODO: unexpected error
-				err = errors.Wrap(err, "error when marshaling broadcast message")
-				return
-			}
-			t := broadcast.GetTimestamp().AsTime()
-			latency = time.Since(t).Nanoseconds() / time.Millisecond.Nanoseconds()
-			pMsg, err = goproto.TypifyRPCMsg(broadcast.MsgType, broadcast.MsgBody)
-			if err != nil {
-				err = errors.Wrap(err, "error when typifying broadcast message")
-				return
-			}
-			msgType = broadcast.MsgType
-		}
-		// TODO: skip signature verification for actions
-		p.broadcastInboundHandler(ctx, p.chainID, peerID, pMsg)
-		p.qosMetrics.updateRecvBroadcast(time.Now())
-		return
+		return p.handleBroadcast(ctx, pid, data)
 	}
 
 	// default topics
@@ -659,6 +610,59 @@ func (p *agent) ConnectedPeers() ([]peer.AddrInfo, error) {
 	return p.host.ConnectedPeers(), nil
 }
 
+// handleBroadcast consumes a validated broadcast and releases its cache entry.
+func (p *agent) handleBroadcast(ctx context.Context, pid peer.ID, data []byte) (err error) {
+	var (
+		pMsg    proto.Message
+		msgType iotexrpc.MessageType
+		latency int64
+	)
+	// go-p2p v0.3.7 passes msg.GetFrom(): the signed pubsub publisher,
+	// not msg.ReceivedFrom (the forwarding hop). Its default StrictSign
+	// policy authenticates this identity. Never use broadcast.PeerId:
+	// that payload field is set by the publisher and can name any peer.
+	// Downstream this identity keys bookkeeping and BlockPeer().
+	peerID := pid.String()
+	if p.isPeerBlocked(peerID) {
+		return nil
+	}
+	defer func() {
+		status := _successStr
+		if err != nil {
+			status = _failureStr
+		}
+		label := msgTypeLabel(msgType)
+		_p2pMsgCounter.WithLabelValues("broadcast", label, "in", status).Inc()
+		_p2pMsgLatency.WithLabelValues("broadcast", label, status).Observe(float64(latency))
+	}()
+	// Check the cache first
+	value, ok := p.caches.Pop(hash.Hash256b(data))
+	if ok {
+		pMsg = value.message
+		msgType = value.msgType
+		latency = time.Since(value.timestamp).Nanoseconds() / time.Millisecond.Nanoseconds()
+	} else {
+		var broadcast iotexrpc.BroadcastMsg
+		if err = proto.Unmarshal(data, &broadcast); err != nil {
+			// TODO: unexpected error
+			err = errors.Wrap(err, "error when marshaling broadcast message")
+			return
+		}
+		t := broadcast.GetTimestamp().AsTime()
+		latency = time.Since(t).Nanoseconds() / time.Millisecond.Nanoseconds()
+		pMsg, err = goproto.TypifyRPCMsg(broadcast.MsgType, broadcast.MsgBody)
+		if err != nil {
+			err = errors.Wrap(err, "error when typifying broadcast message")
+			return
+		}
+		msgType = broadcast.MsgType
+	}
+	// TODO: skip signature verification for actions
+	p.broadcastInboundHandler(ctx, p.chainID, peerID, pMsg)
+	p.qosMetrics.updateRecvBroadcast(time.Now())
+	return
+}
+
 // validateBroadcast attributes bans to the authenticated publisher, not the forwarding peer.
 func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.Message, selfID string, allowType func(iotexrpc.MessageType) bool) (res pubsub.ValidationResult) {
 	defer func() {
@@ -686,6 +690,14 @@ func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.
 		log.L().Debug("unexpected message type for topic", zap.Int("type", int(broadcast.MsgType)))
 		return pubsub.ValidationReject
 	}
+	// BLOCK_REQUEST carries the BlockSync control message. Bound raw bytes
+	// before typifying so protobuf unknown fields cannot bypass admission.
+	switch broadcast.MsgType {
+	case iotexrpc.MessageType_NODE_INFO_REQUEST, iotexrpc.MessageType_NODE_INFO, iotexrpc.MessageType_BLOCK_REQUEST:
+		if len(broadcast.MsgBody) > maxControlBroadcastBytes {
+			return pubsub.ValidationReject
+		}
+	}
 	pMsg, err := goproto.TypifyRPCMsg(broadcast.MsgType, broadcast.MsgBody)
 	if err != nil {
 		log.L().Debug("error when typifying broadcast message", zap.Error(err))
@@ -705,16 +717,18 @@ func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.
 		log.L().Debug("invalid broadcast message")
 		return pubsub.ValidationIgnore
 	}
-	// Large payloads must not accumulate in the count-only cache. Do not retain them
-	// in the count-only RPC cache; delivery can typify them again.
+	// Large payloads are decoded again on delivery instead of being retained.
 	switch broadcast.MsgType {
 	case iotexrpc.MessageType_CONSENSUS, iotexrpc.MessageType_BLOCK, iotexrpc.MessageType_BUNDLE, iotexrpc.MessageType_ACTIONS:
 	default:
+		if len(msg.Data) > maxRPCCacheEntryBytes {
+			return pubsub.ValidationAccept
+		}
 		p.caches.Add(hash.Hash256b(msg.Data), &cacheValue{
 			msgType:   broadcast.MsgType,
 			message:   pMsg,
 			timestamp: time.Now(),
-		})
+		}, len(msg.Data))
 	}
 	return pubsub.ValidationAccept
 }
@@ -747,6 +761,14 @@ func (p *agent) handleUnicastInbound(ctx context.Context, peerInfo peer.AddrInfo
 	if err = proto.Unmarshal(data, &unicast); err != nil {
 		err = errors.Wrap(err, "error when marshaling unicast message")
 		return
+	}
+	// Match broadcast admission before decoding control message bodies.
+	// BLOCK_REQUEST carries the BlockSync control message.
+	switch unicast.MsgType {
+	case iotexrpc.MessageType_NODE_INFO_REQUEST, iotexrpc.MessageType_NODE_INFO, iotexrpc.MessageType_BLOCK_REQUEST:
+		if len(unicast.MsgBody) > maxControlBroadcastBytes {
+			return errors.New("unicast control message body exceeds 64 KiB")
+		}
 	}
 	msg, err := goproto.TypifyRPCMsg(unicast.MsgType, unicast.MsgBody)
 	if err != nil {
