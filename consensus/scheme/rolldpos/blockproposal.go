@@ -19,6 +19,9 @@ import (
 type blockProposal struct {
 	block       *block.Block
 	proofOfLock []*endorsement.Endorsement
+	// wireProofOfLock preserves multiplicity/order for the signed proposal hash.
+	// Duplicates share a single decoded endorsement; verification uses proofOfLock.
+	wireProofOfLock []*endorsement.Endorsement
 }
 
 // validateProposalFooter requires proposals to leave finalization to consensus.
@@ -44,8 +47,18 @@ func (bp *blockProposal) Height() uint64 {
 func (bp *blockProposal) Proto() (*iotextypes.BlockProposal, error) {
 	bPb := bp.block.ConvertToBlockPb()
 	endorsements := []*iotextypes.Endorsement{}
-	for _, en := range bp.proofOfLock {
-		endorsements = append(endorsements, en.Proto())
+	pol := bp.proofOfLock
+	if bp.wireProofOfLock != nil {
+		pol = bp.wireProofOfLock
+	}
+	normalized := make(map[*endorsement.Endorsement]*iotextypes.Endorsement)
+	for _, en := range pol {
+		pb, ok := normalized[en]
+		if !ok {
+			pb = en.Proto()
+			normalized[en] = pb
+		}
+		endorsements = append(endorsements, pb)
 	}
 	return &iotextypes.BlockProposal{
 		Block:        bPb,
@@ -68,18 +81,25 @@ func (bp *blockProposal) ProposerAddress() string {
 }
 
 func (bp *blockProposal) LoadProto(msg *iotextypes.BlockProposal, deserializer *block.Deserializer) error {
-	blk, err := deserializer.FromBlockProto(msg.Block)
+	// Proof-of-lock validation deduplicates by delegate/topic. A count cap
+	// would reject proposals accepted by earlier versions, even on live ingress.
+	blk, err := deserializer.FromBlockProto(msg.GetBlock())
 	if err != nil {
 		return err
 	}
 	bp.block = blk
 	bp.proofOfLock = []*endorsement.Endorsement{}
+	bp.wireProofOfLock = make([]*endorsement.Endorsement, 0, len(msg.Endorsements))
+	var decoder endorsement.ProtoDecoder
 	for _, ePb := range msg.Endorsements {
-		en := &endorsement.Endorsement{}
-		if err := en.LoadProto(ePb); err != nil {
+		en, duplicate, err := decoder.Decode(ePb)
+		if err != nil {
 			return err
 		}
-		bp.proofOfLock = append(bp.proofOfLock, en)
+		bp.wireProofOfLock = append(bp.wireProofOfLock, en)
+		if !duplicate {
+			bp.proofOfLock = append(bp.proofOfLock, en)
+		}
 	}
 	return nil
 }

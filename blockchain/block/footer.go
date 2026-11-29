@@ -39,6 +39,8 @@ func (f *Footer) ConvertFromBlockFooterPb(pb *iotextypes.BlockFooter) error {
 		*f = Footer{}
 		return nil
 	}
+	// Duplicate endorsements are consensus-valid. Do not cap their count here:
+	// this decoder also reads blocks persisted by earlier versions.
 	var next Footer
 	if err := pb.GetTimestamp().CheckValid(); err != nil {
 		return err
@@ -47,11 +49,12 @@ func (f *Footer) ConvertFromBlockFooterPb(pb *iotextypes.BlockFooter) error {
 	next.commitTime = commitTime
 	pbEndorsements := pb.GetEndorsements()
 	if pbEndorsements != nil {
-		next.endorsements = make([]*endorsement.Endorsement, 0, len(pbEndorsements))
+		next.endorsements = make([]*endorsement.Endorsement, 0)
 	}
+	var decoder endorsement.ProtoDecoder
 	for _, ePb := range pbEndorsements {
-		e := &endorsement.Endorsement{}
-		if err := e.LoadProto(ePb); err != nil {
+		e, _, err := decoder.Decode(ePb)
+		if err != nil {
 			return err
 		}
 		next.endorsements = append(next.endorsements, e)

@@ -148,7 +148,7 @@ func TestDisablePremint(t *testing.T) {
 func TestCheckVoteEndorser(t *testing.T) {
 	require := require.New(t)
 	b, sf, _, rp, pp := makeChain(t)
-	c := clock.New()
+	c := clock.NewMock()
 	g := genesis.TestDefault()
 	g.Blockchain.BlockInterval = time.Second * 20
 	delegatesByEpochFunc := func(epochnum uint64, _ []byte) ([]string, error) {
@@ -210,12 +210,21 @@ func TestCheckVoteEndorser(t *testing.T) {
 	require.Panics(func() { rctx.CheckVoteEndorser(0, nil, nil) }, "")
 
 	// case 2:endorser address error
-	en := endorsement.NewEndorsement(time.Now(), identityset.PrivateKey(3).PublicKey(), nil)
+	en := endorsement.NewEndorsement(c.Now(), identityset.PrivateKey(3).PublicKey(), nil)
 	require.Error(rctx.CheckVoteEndorser(51, nil, en))
 
 	// case 3:normal
-	en = endorsement.NewEndorsement(time.Now(), identityset.PrivateKey(10).PublicKey(), nil)
+	en = endorsement.NewEndorsement(c.Now(), identityset.PrivateKey(10).PublicKey(), nil)
 	require.NoError(rctx.CheckVoteEndorser(51, nil, en))
+	// The exact clock-skew bound is accepted; one nanosecond beyond is rejected.
+	en = endorsement.NewEndorsement(c.Now().Add(maxFutureProposalTimestamp), identityset.PrivateKey(10).PublicKey(), nil)
+	require.NoError(rctx.CheckVoteEndorser(51, nil, en))
+	en = endorsement.NewEndorsement(c.Now().Add(maxFutureProposalTimestamp+time.Nanosecond), identityset.PrivateKey(10).PublicKey(), nil)
+	require.ErrorContains(rctx.CheckVoteEndorser(51, nil, en), "too far in the future")
+	// Expiry depends on the injected clock, not host time.
+	c.Add(time.Nanosecond)
+	require.NoError(rctx.CheckVoteEndorser(51, nil, en))
+
 }
 
 func TestCheckBlockProposer(t *testing.T) {
@@ -721,4 +730,65 @@ func TestCommitRetry(t *testing.T) {
 			require.Empty(blk.Endorsements())
 		})
 	}
+}
+
+func TestFutureEventExpires(t *testing.T) {
+	clk := clock.NewMock()
+	ctx := &rollDPoSCtx{
+		clock: clk,
+		round: &roundCtx{height: 1},
+		ConsensusConfig: consensusfsm.NewConsensusConfig(
+			DefaultConfig.FSM, consensusfsm.DefaultDardanellesUpgradeConfig,
+			consensusfsm.DefaultWakeUpgradeConfig, genesis.TestDefault(), 0),
+	}
+	for _, tc := range []struct {
+		name   string
+		height uint64
+		round  uint32
+	}{
+		{"future height", 2, 0},
+		{"future round", 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evt := consensusfsm.NewConsensusEvent("receiveBlock", nil, tc.height, tc.round, clk.Now())
+			require.False(t, ctx.IsStaleEvent(evt))
+			require.True(t, ctx.IsFutureEvent(evt))
+			require.False(t, ctx.IsStaleUnmatchedEvent(evt))
+			// Retrying the same event must not reset its creation timestamp.
+			ttl := ctx.UnmatchedEventTTL(ctx.Height()) + 2*ctx.BlockInterval(ctx.Height())
+			require.Positive(t, ttl)
+			clk.Add(ttl)
+			require.False(t, ctx.IsStaleUnmatchedEvent(evt), "TTL boundary is inclusive")
+			clk.Add(time.Nanosecond)
+			require.True(t, ctx.IsFutureEvent(evt), "height/round has not advanced")
+			require.True(t, ctx.IsStaleUnmatchedEvent(evt), "future events still expire")
+		})
+	}
+}
+
+func TestFutureVoteSurvivesDelayedRoundTransition(t *testing.T) {
+	clk := clock.NewMock()
+	ctx := &rollDPoSCtx{
+		clock: clk,
+		round: &roundCtx{height: 1},
+		ConsensusConfig: consensusfsm.NewConsensusConfig(DefaultConfig.FSM,
+			consensusfsm.DefaultDardanellesUpgradeConfig, consensusfsm.DefaultWakeUpgradeConfig, genesis.TestDefault(), 0),
+	}
+	vote := NewConsensusVote(hash.ZeroHash256[:], PROPOSAL)
+	ens, err := endorsement.Endorse(vote, clk.Now(), identityset.PrivateKey(0))
+	require.NoError(t, err)
+	msg := NewEndorsedConsensusMessage(1, vote, ens[0])
+	require.True(t, endorsement.VerifyEndorsedDocument(msg))
+	evt := consensusfsm.NewConsensusEvent("receiveProposalEndorsement", msg, 1, 1, clk.Now())
+	clk.Add(ctx.UnmatchedEventTTL(1) + time.Second)
+	require.True(t, ctx.IsFutureEvent(evt))
+	require.False(t, ctx.IsStaleUnmatchedEvent(evt), "slow Prepare must not expire next-round votes")
+	ctx.round.roundNum = 1
+	require.False(t, ctx.IsFutureEvent(evt))
+	require.False(t, ctx.IsStaleUnmatchedEvent(evt), "target round is still accepting its block proposal")
+	require.False(t, ctx.IsStaleEvent(evt))
+	ctx.round.roundNum = 2
+	require.True(t, ctx.IsStaleEvent(evt))
+	far := consensusfsm.NewConsensusEvent("receiveProposalEndorsement", nil, 1, 4, clk.Now())
+	require.True(t, ctx.IsStaleUnmatchedEvent(far))
 }

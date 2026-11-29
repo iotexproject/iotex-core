@@ -142,7 +142,8 @@ type (
 	}
 )
 
-// maxFutureProposalTimestamp is the maximum drift between a proposal's
+// maxFutureProposalTimestamp also bounds incoming vote endorsement clock skew.
+// It is the maximum drift between a proposal's
 // timestamp and this node's clock beyond which the node refuses to endorse
 // the proposal. It must exceed the worst-case clock skew among honest
 // delegates (NTP-synced nodes drift by far less); an honest proposal is
@@ -367,6 +368,9 @@ func (ctx *rollDPoSCtx) CheckVoteEndorser(
 ) error {
 	ctx.mutex.RLock()
 	defer ctx.mutex.RUnlock()
+	if en.Timestamp().After(ctx.clock.Now().Add(maxFutureProposalTimestamp)) {
+		return errors.New("vote endorsement timestamp is too far in the future")
+	}
 	endorserAddr := en.Endorser().Address()
 	if endorserAddr == nil {
 		return errors.New("failed to get address")
@@ -994,7 +998,23 @@ func (ctx *rollDPoSCtx) IsStaleUnmatchedEvent(evt *consensusfsm.ConsensusEvent) 
 	ctx.mutex.RLock()
 	defer ctx.mutex.RUnlock()
 
-	return ctx.clock.Now().Sub(evt.Timestamp()) > ctx.UnmatchedEventTTL(ctx.round.height)
+	ttl := ctx.UnmatchedEventTTL(ctx.round.height)
+	if ctx.round.IsFuture(evt.Height(), evt.Round()) {
+		// Retain nearby authenticated events while Prepare is delayed. Queue size
+		// remains bounded by the FSM; the extended TTL also bounds a stalled node.
+		if evt.Height() > ctx.round.height+1 || (evt.Height() == ctx.round.height && evt.Round() > ctx.round.roundNum+1) {
+			return true
+		}
+		ttl += 2 * ctx.BlockInterval(ctx.round.height)
+		if evt.UnmatchedDeadline().IsZero() {
+			evt.ExtendUnmatchedDeadline(evt.Timestamp().Add(ttl))
+		}
+	}
+	deadline := evt.UnmatchedDeadline()
+	if deadline.IsZero() {
+		deadline = evt.Timestamp().Add(ttl)
+	}
+	return ctx.clock.Now().After(deadline)
 }
 
 func (ctx *rollDPoSCtx) Height() uint64 {

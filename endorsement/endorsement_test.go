@@ -12,6 +12,7 @@ import (
 
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
 )
@@ -61,3 +62,53 @@ func TestVerifyEndorsementNilInputs(t *testing.T) {
 type testDocument struct{}
 
 func (testDocument) Hash() ([]byte, error) { return []byte("document"), nil }
+
+func TestProtoDecoder(t *testing.T) {
+	seed := NewEndorsement(time.Unix(10, 20), identityset.PrivateKey(0).PublicKey(), []byte("signature")).Proto()
+	var decoder ProtoDecoder
+	first, duplicate, err := decoder.Decode(seed)
+	require.NoError(t, err)
+	require.False(t, duplicate)
+	for i := 0; i < 10000; i++ {
+		en, duplicate, err := decoder.Decode(proto.Clone(seed).(*iotextypes.Endorsement))
+		require.NoError(t, err)
+		require.True(t, duplicate)
+		require.Same(t, first, en)
+	}
+	require.Len(t, decoder.seen, 1)
+	for _, mutate := range []func(*iotextypes.Endorsement){
+		func(pb *iotextypes.Endorsement) { pb.Timestamp.Seconds++ },
+		func(pb *iotextypes.Endorsement) { pb.Timestamp.Nanos++ },
+		func(pb *iotextypes.Endorsement) { pb.Endorser = identityset.PrivateKey(1).PublicKey().Bytes() },
+		func(pb *iotextypes.Endorsement) { pb.Signature = []byte("different") },
+	} {
+		pb := proto.Clone(seed).(*iotextypes.Endorsement)
+		mutate(pb)
+		_, duplicate, err := decoder.Decode(pb)
+		require.NoError(t, err)
+		require.False(t, duplicate)
+	}
+	for _, pb := range []*iotextypes.Endorsement{nil, {}, {Timestamp: seed.Timestamp, Endorser: []byte("invalid")}} {
+		for i := 0; i < 2; i++ {
+			_, duplicate, err := decoder.Decode(pb)
+			require.Error(t, err)
+			require.False(t, duplicate)
+		}
+	}
+}
+
+func TestProtoDecoderPreservesExpiredDuplicate(t *testing.T) {
+	old := NewEndorsement(time.Unix(10, 0), identityset.PrivateKey(0).PublicKey(), nil).Proto()
+	newer := NewEndorsement(time.Unix(11, 0), identityset.PrivateKey(0).PublicKey(), nil).Proto()
+	var decoder ProtoDecoder
+	first, skip, err := decoder.Decode(old)
+	require.NoError(t, err)
+	require.False(t, skip)
+	_, skip, err = decoder.Decode(newer)
+	require.NoError(t, err)
+	require.False(t, skip)
+	repeated, skip, err := decoder.Decode(old)
+	require.NoError(t, err)
+	require.False(t, skip, "validation must still reject the expired endorsement")
+	require.Same(t, first, repeated)
+}

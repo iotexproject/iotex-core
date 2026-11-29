@@ -29,6 +29,8 @@ import (
 	"github.com/iotexproject/iotex-core/v2/server/itx/nodestats"
 )
 
+const defaultRetryCooldown = 30 * time.Second
+
 type (
 	// Neighbors acquires p2p neighbors in the network
 	Neighbors func() ([]peer.AddrInfo, error)
@@ -79,10 +81,14 @@ type (
 		syncBlockIncrease uint64
 
 		startingHeight uint64 // block number this node started to synchronise from
-		lastTip        uint64
-		lastTipTime    time.Time
-		targetHeight   uint64 // block number of the highest block header this node has received from peers
-		mu             sync.RWMutex
+		// Only the first uncommitted height can need a retry. Heights advance
+		// monotonically, so one entry bounds retry state without a per-height map.
+		lastRetryHeight uint64
+		lastRetryTime   time.Time
+		lastTip         uint64
+		lastTipTime     time.Time
+		targetHeight    uint64 // block number of the highest block header this node has received from peers
+		mu              sync.RWMutex
 	}
 
 	peerBlock struct {
@@ -310,6 +316,22 @@ func (bs *blockSyncer) requestBlock(ctx context.Context, start uint64, end uint6
 	}
 }
 
+// ObserveHeight records the height of an authenticated broadcast header that
+// cannot be processed yet because its parent is missing. Without it a lagging
+// node learns the network height only from its own sync responses, and catches
+// up a single interval per sync tick. The hint is clamped to the buffer window,
+// the same bound processBlock applies to a block that is too far ahead.
+func (bs *blockSyncer) ObserveHeight(height uint64) {
+	if limit := bs.tipHeightHandler() + bs.cfg.BufferSize; height > limit {
+		height = limit
+	}
+	bs.mu.Lock()
+	defer bs.mu.Unlock()
+	if height > bs.targetHeight {
+		bs.targetHeight = height
+	}
+}
+
 func (bs *blockSyncer) TargetHeight() uint64 {
 	bs.mu.RLock()
 	defer bs.mu.RUnlock()
@@ -352,11 +374,7 @@ func (bs *blockSyncer) ProcessBlock(ctx context.Context, peer string, blk *block
 	}
 
 	if height := bs.processBlock(peer, blk); height > 0 {
-		// Every candidate buffered for this height was invalid, and the height
-		// had refused or evicted candidates for lack of room, so the authentic
-		// block may have been among those lost. Ask for it again now instead of
-		// leaving the height to stall; commitBlocks has already blocked the
-		// peers whose candidates were provably invalid.
+		// Retry promptly after all candidates fail; processBlock throttles each height.
 		log.L().Info("re-requesting height whose buffered candidates all failed", zap.Uint64("height", height))
 		bs.requestBlock(ctx, height, height, bs.cfg.MaxRepeat)
 	}
@@ -382,18 +400,19 @@ func (bs *blockSyncer) processBlock(peer string, blk *block.Block) uint64 {
 	)
 	for {
 		next := syncedHeight + 1
-		blks, lossy := bs.buf.Pop(next)
+		blks, _ := bs.buf.Pop(next)
 		committed, rejected := bs.commitBlocks(blks)
 		if !committed {
-			// Recovery fires at most once per height: only a height at or above
-			// tip+2 can fill up and turn lossy (a block at tip+1 is committed on
-			// arrival), and the tip never moves back below it. Each occurrence
-			// also needs a full queue of rejected candidates, i.e. at least
-			// maxBlocksPerHeight/maxBlocksPerPeerPerHeight peers, all of which
-			// commitBlocks has just rejected (and blocked, where the failure is
-			// attributable to them).
-			if lossy && rejected {
-				retry = next
+			if rejected {
+				now := time.Now()
+				cooldown := bs.cfg.Interval
+				if cooldown <= 0 {
+					cooldown = defaultRetryCooldown
+				}
+				if bs.lastRetryHeight != next || !now.Before(bs.lastRetryTime.Add(cooldown)) {
+					bs.lastRetryHeight, bs.lastRetryTime = next, now
+					retry = next
+				}
 			}
 			break
 		}

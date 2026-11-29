@@ -162,13 +162,21 @@ func (c *roundCalculator) UpdateRound(round *roundCtx, height uint64, blockInter
 
 // Proposer returns the block producer of the round
 func (c *roundCalculator) Proposer(height uint64, blockInterval time.Duration, roundStartTime time.Time) string {
-	round, err := c.newRound(height, blockInterval, roundStartTime, nil, 0)
+	proposer, err := c.proposer(height, blockInterval, roundStartTime)
 	if err != nil {
 		log.L().Warn("Failed to get proposer", zap.Error(err))
 		return ""
 	}
+	return proposer
+}
 
-	return round.Proposer()
+// proposer is Proposer with the round calculation error preserved.
+func (c *roundCalculator) proposer(height uint64, blockInterval time.Duration, roundStartTime time.Time) (string, error) {
+	round, err := c.newRound(height, blockInterval, roundStartTime, nil, 0)
+	if err != nil {
+		return "", err
+	}
+	return round.Proposer(), nil
 }
 
 func (c *roundCalculator) IsDelegate(addr string, height uint64) bool {

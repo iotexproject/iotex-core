@@ -12,9 +12,12 @@ import (
 	"github.com/facebookgo/clock"
 	"github.com/iotexproject/go-fsm"
 	"github.com/iotexproject/go-pkgs/crypto"
+	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rolldpos"
 	"github.com/iotexproject/iotex-core/v2/blockchain"
@@ -27,6 +30,13 @@ import (
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 	"github.com/iotexproject/iotex-core/v2/state/factory"
 )
+
+// errParentStateUnavailable means the proposal's parent state could not be read.
+var errParentStateUnavailable = errors.New("proposal parent state unavailable")
+
+// maxLiveBlockActions is an ingress resource limit, above gas-limited block
+// capacity. Never apply it to persisted blocks or sync/replay deserialization.
+const maxLiveBlockActions = 10000
 
 var (
 	// ErrNewRollDPoS indicates the error of constructing RollDPoS
@@ -108,11 +118,18 @@ func (r *RollDPoS) Stop(ctx context.Context) error {
 
 // HandleConsensusMsg handles incoming consensus message
 func (r *RollDPoS) HandleConsensusMsg(msg *iotextypes.ConsensusMessage) error {
+	if msg == nil {
+		return errors.New("nil consensus message")
+	}
 	// Do not handle consensus message if the node is not active in consensus
 	if !r.ctx.Active() {
 		return nil
 	}
 	<-r.ready
+	// Drop committed messages before decoding, like other stale consensus traffic.
+	if msg.GetHeight() <= r.ctx.Chain().TipHeight() {
+		return nil
+	}
 	consensusHeight := r.ctx.Height()
 	switch {
 	case consensusHeight == 0:
@@ -132,6 +149,17 @@ func (r *RollDPoS) HandleConsensusMsg(msg *iotextypes.ConsensusMessage) error {
 			zap.Uint64("msgHeight", msg.Height),
 		)
 		return nil
+	}
+	if err := checkProposalFooterEmpty(msg); err != nil {
+		return err
+	}
+	if err := r.authenticateConsensusMessage(msg); err != nil {
+		// Preserve the existing treatment of votes arriving after commit on
+		// non-archive nodes, which cannot fork the preceding state anymore.
+		if msg.GetVote() != nil && errors.Is(err, factory.ErrNotSupported) {
+			return nil
+		}
+		return err
 	}
 	endorsedMessage := &EndorsedConsensusMessage{}
 	if err := endorsedMessage.LoadProto(msg, r.ctx.BlockDeserializer()); err != nil {
@@ -198,13 +226,26 @@ func (r *RollDPoS) ValidateBlockFooter(blk *block.Block) error {
 		return err
 	}
 	blkHash := blk.HashBlock()
+	type endorsementKey struct {
+		endorser, signature string
+		timestamp           time.Time
+	}
+	verified := make(map[endorsementKey]struct{})
+	newest := make(map[string]time.Time)
 	for _, en := range blk.Endorsements() {
+		key := endorsementKey{en.Endorser().HexString(), string(en.Signature()), en.Timestamp()}
+		// An old/new/old sequence must still fail with ErrExpiredEndorsement.
+		if _, ok := verified[key]; ok && !newest[key.endorser].After(key.timestamp) {
+			continue
+		}
 		if err := round.AddVoteEndorsement(
 			NewConsensusVote(blkHash[:], COMMIT),
 			en,
 		); err != nil {
 			return err
 		}
+		verified[key] = struct{}{}
+		newest[key.endorser] = key.timestamp
 	}
 	if !round.EndorsedByMajority(blkHash[:], []ConsensusVoteTopic{COMMIT}) {
 		return ErrInsufficientEndorsements
@@ -410,4 +451,216 @@ func (b *Builder) Build() (*RollDPoS, error) {
 		startDelay: b.cfg.Consensus.Delay,
 		ready:      make(chan interface{}),
 	}, nil
+}
+
+// proposalWireDocument hashes an already-normalized proposal protobuf.
+// Full canonical validation still follows this ingress gate.
+type proposalWireDocument struct{ proposal *iotextypes.BlockProposal }
+
+func (d proposalWireDocument) Hash() ([]byte, error) {
+	b, err := proto.Marshal(d.proposal)
+	if err != nil {
+		return nil, err
+	}
+	h := hash.Hash256b(b)
+	return h[:], nil
+}
+
+func (r *RollDPoS) authenticateConsensusMessage(msg *iotextypes.ConsensusMessage) error {
+	if len(msg.GetBlockProposal().GetBlock().GetBody().GetActions()) > maxLiveBlockActions {
+		return errors.New("too many live block actions")
+	}
+	en := &endorsement.Endorsement{}
+	if err := en.LoadProto(msg.GetEndorsement()); err != nil {
+		return err
+	}
+	if proposal := msg.GetBlockProposal(); proposal != nil {
+		var header block.Header
+		if err := header.LoadFromBlockHeaderProto(proposal.GetBlock().GetHeader()); err != nil {
+			return err
+		}
+		if header.Height() != msg.Height {
+			return errors.New("block height different from expected")
+		}
+		if !header.VerifySignature() {
+			return errors.New("invalid block signature")
+		}
+		addr := en.Endorser().Address()
+		if addr == nil {
+			return errors.New("failed to get address")
+		}
+		fork, err := r.ctx.Chain().Fork(header.PrevHash())
+		if err != nil {
+			return errors.Wrap(errParentStateUnavailable, err.Error())
+		}
+		calc := r.ctx.RoundCalculator().Fork(fork)
+		interval := r.ctx.BlockInterval(msg.Height)
+		enProposer, enErr := calc.proposer(msg.Height, interval, en.Timestamp())
+		headerProposer, headerErr := calc.proposer(msg.Height, interval, header.Timestamp())
+		// A known signer mismatch is final, whatever the other lookup returned.
+		if (enErr == nil && enProposer != addr.String()) || (headerErr == nil && headerProposer != header.ProducerAddress()) {
+			return errors.New("invalid block proposer")
+		}
+		if err := classifyProposerErrors(enErr, headerErr); err != nil {
+			return err
+		}
+		return verifyProposalEndorsement(proposal, &header, en)
+	}
+	if pb := msg.GetVote(); pb != nil {
+		vote := &ConsensusVote{}
+		if err := vote.LoadProto(pb); err != nil {
+			return err
+		}
+		if !endorsement.VerifyEndorsement(vote, en) {
+			return errors.New("failed to verify signature in endorsement")
+		}
+		return r.ctx.CheckVoteEndorser(msg.Height, vote, en)
+	}
+	return errors.New("unknown consensus message type")
+}
+
+// classifyProposerErrors reports a timestamp outside the round schedule, which
+// is the message's fault, ahead of any parent-state lookup failure.
+func classifyProposerErrors(errs ...error) error {
+	var lookup error
+	for _, err := range errs {
+		switch {
+		case err == nil:
+		case errors.Is(err, errInvalidCurrentTime):
+			return errors.New("invalid block proposer")
+		case lookup == nil:
+			lookup = err
+		}
+	}
+	if lookup != nil {
+		// Delegate or block-time lookups on the parent state failed.
+		return errors.Wrap(errParentStateUnavailable, lookup.Error())
+	}
+	return nil
+}
+
+// verifyProposalEndorsement checks the outer endorsement over the proposal,
+// which binds the body to the signed header. It reads no chain state.
+func verifyProposalEndorsement(proposal *iotextypes.BlockProposal, header *block.Header, en *endorsement.Endorsement) error {
+	// Rebuild only metadata. Header.Proto normalizes producer keys and drops
+	// unknown fields; Footer.Proto also supplies the omitted empty footer.
+	// No action deserializer may run before the outer signature is verified.
+	var footer block.Footer
+	if err := footer.ConvertFromBlockFooterPb(proposal.GetBlock().GetFooter()); err != nil {
+		return err
+	}
+	pb := &iotextypes.BlockProposal{Block: &iotextypes.Block{
+		Header: header.Proto(), Footer: footer.Proto(),
+		Body: &iotextypes.BlockBody{Actions: proposal.GetBlock().GetBody().GetActions()},
+	}}
+	var decoder endorsement.ProtoDecoder
+	for _, raw := range proposal.GetEndorsements() {
+		e, _, err := decoder.Decode(raw)
+		if err != nil {
+			return err
+		}
+		pb.Endorsements = append(pb.Endorsements, e.Proto())
+	}
+	if endorsement.VerifyEndorsement(proposalWireDocument{pb}, en) {
+		return nil
+	}
+	// Unknown action fields are ignored by the canonical action decoder.
+	// Remove them on a private protobuf copy, without parsing action keys,
+	// Ethereum transactions, or constructing sealed envelopes. Signature
+	// hashing is necessarily linear in body bytes, but cannot trigger the
+	// expensive action-decoding fallback, even for a replayed signed header.
+	pb.Block.Body = proto.Clone(pb.Block.Body).(*iotextypes.BlockBody)
+	if !discardProposalUnknownFields(pb.Block.Body.ProtoReflect()) ||
+		!endorsement.VerifyEndorsement(proposalWireDocument{pb}, en) {
+		return errors.New("failed to verify signature in endorsement")
+	}
+	return nil
+}
+
+// ValidateProposalBroadcast authenticates a next-height block proposal in the
+// gossip validator. A replayed producer header with a substituted body is then
+// neither relayed nor queued, and its linear hashing cost is paid on the
+// parallel validator goroutines instead of the single consensus worker, where
+// it would delay every honest proposal and vote queued behind it.
+// Messages outside the window the worker authenticates are left to the worker.
+func (r *RollDPoS) ValidateProposalBroadcast(msg *iotextypes.ConsensusMessage) error {
+	if msg.GetBlockProposal() == nil {
+		return nil
+	}
+	select {
+	case <-r.ready:
+	default:
+		return nil
+	}
+	// Standby nodes still relay gossip, so authenticate regardless of Active().
+	if msg.GetHeight() != r.ctx.Chain().TipHeight()+1 {
+		return nil
+	}
+	if err := checkProposalFooterEmpty(msg); err != nil {
+		return err
+	}
+	err := r.authenticateConsensusMessage(msg)
+	if errors.Is(err, errParentStateUnavailable) {
+		// The parent may be the tip whose state is still being committed.
+		// Leave that proposal to the worker once its state-independent checks
+		// pass, so only a body endorsed by the endorser is relayed or queued.
+		// A fabricated parent is dropped.
+		var header block.Header
+		en := &endorsement.Endorsement{}
+		if header.LoadFromBlockHeaderProto(msg.GetBlockProposal().GetBlock().GetHeader()) == nil &&
+			header.PrevHash() == r.ctx.Chain().TipHash() &&
+			en.LoadProto(msg.GetEndorsement()) == nil {
+			return verifyProposalEndorsement(msg.GetBlockProposal(), &header, en)
+		}
+	}
+	return err
+}
+
+// checkProposalFooterEmpty rejects already-invalid proposal footers before
+// their endorsements' public keys are parsed.
+func checkProposalFooterEmpty(msg *iotextypes.ConsensusMessage) error {
+	proposal := msg.GetBlockProposal()
+	if proposal == nil {
+		return nil
+	}
+	footer := proposal.GetBlock().GetFooter()
+	if len(footer.GetEndorsements()) > 0 || (footer.GetTimestamp() != nil && !footer.GetTimestamp().AsTime().IsZero()) {
+		return errors.New("block proposal must have an empty footer")
+	}
+	return nil
+}
+
+// ValidateBlockHeader authenticates live block ingress without decoding actions.
+// The caller bounds the height to state for which the parent is available.
+func (r *RollDPoS) ValidateBlockHeader(header *block.Header) error {
+	calc := r.ctx.RoundCalculator().Fork(r.ctx.Chain())
+	if calc.Proposer(header.Height(), r.ctx.BlockInterval(header.Height()), header.Timestamp()) != header.ProducerAddress() {
+		return errors.New("invalid block proposer")
+	}
+	return nil
+}
+
+// discardProposalUnknownFields only walks protobufs; it never decodes actions.
+func discardProposalUnknownFields(msg protoreflect.Message) bool {
+	changed := len(msg.GetUnknown()) > 0
+	msg.SetUnknown(nil)
+	msg.Range(func(fd protoreflect.FieldDescriptor, v protoreflect.Value) bool {
+		if fd.Message() == nil {
+			return true
+		}
+		if fd.IsList() {
+			list := v.List()
+			for i := 0; i < list.Len(); i++ {
+				if discardProposalUnknownFields(list.Get(i).Message()) {
+					changed = true
+				}
+			}
+		} else if !fd.IsMap() {
+			if discardProposalUnknownFields(v.Message()) {
+				changed = true
+			}
+		}
+		return true
+	})
+	return changed
 }

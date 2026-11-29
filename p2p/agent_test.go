@@ -359,3 +359,18 @@ func TestBlockPeerSaturationAndExpiry(t *testing.T) {
 		}
 	}
 }
+
+func TestLargeBroadcastsAreNotCached(t *testing.T) {
+	for _, typ := range []iotexrpc.MessageType{iotexrpc.MessageType_CONSENSUS, iotexrpc.MessageType_BLOCK, iotexrpc.MessageType_BUNDLE, iotexrpc.MessageType_ACTIONS, iotexrpc.MessageType_TEST} {
+		t.Run(typ.String(), func(t *testing.T) {
+			a := NewAgent(DefaultConfig, 1, hash.ZeroHash256, func(proto.Message) (bool, error) { return false, nil }, nil, nil).(*agent)
+			publisher := ingressPeer(t)
+			data, err := proto.Marshal(&iotexrpc.BroadcastMsg{ChainId: 1, MsgType: typ})
+			require.NoError(t, err)
+			msg := &pubsub.Message{Message: &pubsubpb.Message{From: []byte(publisher), Data: data}}
+			require.Equal(t, pubsub.ValidationAccept, a.validateBroadcast(context.Background(), publisher, msg, "", nil))
+			_, cached := a.caches.Get(hash.Hash256b(data))
+			require.Equal(t, typ == iotexrpc.MessageType_TEST, cached)
+		})
+	}
+}

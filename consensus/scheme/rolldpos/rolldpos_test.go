@@ -320,6 +320,16 @@ func TestValidateBlockFooter(t *testing.T) {
 	err = r.ValidateBlockFooter(blk)
 	require.NoError(t, err)
 
+	// Preserve every duplicate on the wire while verifying each safe duplicate once.
+	pb := blk.ConvertToBlockPb()
+	for i := 0; i < 1000; i++ {
+		pb.Footer.Endorsements = append(pb.Footer.Endorsements, pb.Footer.Endorsements[0])
+	}
+	decoded, err := block.NewDeserializer(0).FromBlockProto(pb)
+	require.NoError(t, err)
+	require.NoError(t, r.ValidateBlockFooter(decoded))
+	require.True(t, proto.Equal(pb.Footer, decoded.ConvertToBlockPb().Footer))
+
 	// Proposer is wrong
 	blk = makeBlock(t, 4, 4, false, 9)
 	err = r.ValidateBlockFooter(blk)
@@ -824,4 +834,53 @@ func (d *dummyBlockBuildFactory) AddProposal(*block.Block) error {
 }
 func (d *dummyBlockBuildFactory) Block(hash.Hash256) *block.Block {
 	return &block.Block{}
+}
+
+func TestHandleConsensusMsgAuthenticatesLargeProposal(t *testing.T) {
+	ready := make(chan interface{})
+	close(ready)
+	bc := mock_blockchain.NewMockBlockchain(gomock.NewController(t))
+	bc.EXPECT().TipHeight().Return(uint64(0)).AnyTimes()
+	r := &RollDPoS{ready: ready, ctx: &rollDPoSCtx{active: true, chain: &chainManager{bc: bc}, round: &roundCtx{height: 1}}}
+	proposal := &iotextypes.BlockProposal{Block: &iotextypes.Block{Body: &iotextypes.BlockBody{Actions: make([]*iotextypes.Action, 10001)}}}
+	msg := &iotextypes.ConsensusMessage{Height: 1, Msg: &iotextypes.ConsensusMessage_BlockProposal{BlockProposal: proposal}}
+	// Ingress authenticates before action decoding; historical decoding has no
+	// action-count limit. The live cap wins before endorsement or action decoding.
+	require.EqualError(t, r.HandleConsensusMsg(msg), "too many live block actions")
+}
+
+func TestHandleConsensusMsgRejectsFutureVotes(t *testing.T) {
+	clk := clock.NewMock()
+	ready := make(chan interface{})
+	close(ready)
+	bc := mock_blockchain.NewMockBlockchain(gomock.NewController(t))
+	bc.EXPECT().TipHeight().Return(uint64(0)).AnyTimes()
+	r := &RollDPoS{ready: ready, ctx: &rollDPoSCtx{active: true, chain: &chainManager{bc: bc}, clock: clk, round: &roundCtx{height: 1}}}
+	for _, topic := range []ConsensusVoteTopic{PROPOSAL, LOCK, COMMIT} {
+		vote := NewConsensusVote(hash.ZeroHash256[:], topic)
+		ens, err := endorsement.Endorse(vote, clk.Now().Add(maxFutureProposalTimestamp+time.Nanosecond), identityset.PrivateKey(0))
+		require.NoError(t, err)
+		msg, err := NewEndorsedConsensusMessage(1, vote, ens[0]).Proto()
+		require.NoError(t, err)
+		// The skew check rejects before any fork lookup or FSM event.
+		require.ErrorContains(t, r.HandleConsensusMsg(msg), "too far in the future")
+	}
+}
+
+func TestHandleConsensusMsgRejectsFooterBeforeDecode(t *testing.T) {
+	ready := make(chan interface{})
+	close(ready)
+	bc := mock_blockchain.NewMockBlockchain(gomock.NewController(t))
+	bc.EXPECT().TipHeight().Return(uint64(0)).AnyTimes()
+	r := &RollDPoS{ready: ready, ctx: &rollDPoSCtx{active: true, chain: &chainManager{bc: bc}, round: &roundCtx{height: 1}}}
+	for _, count := range []int{1, 10000} {
+		// Neither the malformed block nor endorsements can be decoded. The footer
+		// rejection must win without even requesting a block deserializer.
+		proposal := &iotextypes.BlockProposal{Block: &iotextypes.Block{Footer: &iotextypes.BlockFooter{Endorsements: make([]*iotextypes.Endorsement, count)}}}
+		for i := range proposal.Block.Footer.Endorsements {
+			proposal.Block.Footer.Endorsements[i] = &iotextypes.Endorsement{Endorser: []byte("invalid")}
+		}
+		msg := &iotextypes.ConsensusMessage{Height: 1, Msg: &iotextypes.ConsensusMessage_BlockProposal{BlockProposal: proposal}}
+		require.EqualError(t, r.HandleConsensusMsg(msg), "block proposal must have an empty footer")
+	}
 }

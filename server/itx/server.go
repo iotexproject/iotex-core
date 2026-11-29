@@ -93,6 +93,7 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 		return nil, errors.Wrap(err, "fail to create dispatcher")
 	}
 
+	var cs *chainservice.ChainService
 	var p2pAgent p2p.Agent
 	switch cfg.Consensus.Scheme {
 	case config.StandaloneScheme:
@@ -102,7 +103,30 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 			cfg.Network,
 			cfg.Chain.ID,
 			cfg.Genesis.Hash(),
-			dispatcher.ValidateMessage,
+			func(msg proto.Message) (bool, error) {
+				if pb, ok := msg.(*iotextypes.ConsensusMessage); ok && cs != nil {
+					if err := cs.ValidateConsensusBroadcast(pb); err != nil {
+						if errors.Is(err, chainservice.ErrConsensusMessageCommitted) || errors.Is(err, chainservice.ErrConsensusProposalUnauthenticated) {
+							return true, nil
+						}
+						return false, err
+					}
+				}
+				if pb, ok := msg.(*iotextypes.Block); ok {
+					if cs == nil {
+						return true, nil
+					}
+					if err := cs.ValidateBlockBroadcast(pb); err != nil {
+						// Sync lag or a repeated header does not identify a bad publisher.
+						// Ignore without queueing or relaying; sync can fetch the genuine body.
+						if errors.Is(err, chainservice.ErrBlockParentUnavailable) || errors.Is(err, chainservice.ErrBlockAlreadySeen) {
+							return true, nil
+						}
+						return false, err
+					}
+				}
+				return dispatcher.ValidateMessage(msg)
+			},
 			dispatcher.HandleBroadcast,
 			dispatcher.HandleTell,
 			p2p.WithUnifiedTopicHelper(func(height uint64) bool {
@@ -113,7 +137,6 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 	}
 	chains := make(map[uint32]*chainservice.ChainService)
 	apiServers := make(map[uint32]*api.ServerV2)
-	var cs *chainservice.ChainService
 	builder := chainservice.NewBuilder(cfg, opts...)
 	builder.SetP2PAgent(p2pAgent)
 	rpcStats := nodestats.NewAPILocalStats()

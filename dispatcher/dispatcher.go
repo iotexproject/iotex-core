@@ -331,9 +331,13 @@ func (d *IotxDispatcher) HandleBroadcast(ctx context.Context, chainID uint32, pe
 	}
 	switch actions := msgProto.(type) {
 	case *iotextypes.Actions:
+		if len(actions.GetActions()) > maxActionsPerMessage {
+			log.L().Warn("Dropping oversized actions batch", zap.Int("actions", len(actions.GetActions())))
+			return
+		}
 		for _, act := range actions.Actions {
 			// never block the pubsub delivery goroutine; drop actions over the per-sender rate
-			if !d.ratelimiter.Allow(string(act.SenderPubKey)) {
+			if !d.ratelimiter.Allow(string(act.GetSenderPubKey())) {
 				requestMtc.WithLabelValues("RateLimitAction", "false").Inc()
 				continue
 			}
@@ -380,6 +384,29 @@ func (d *IotxDispatcher) HandleTell(ctx context.Context, chainID uint32, peer pe
 		peerInfo: &cp,
 		peer:     cp.ID.String(),
 		msgType:  msgType,
+	}
+	if actions, ok := msgProto.(*iotextypes.Actions); ok {
+		if len(actions.GetActions()) > maxActionsPerMessage {
+			log.L().Warn("Dropping oversized actions batch", zap.Int("actions", len(actions.GetActions())))
+			return
+		}
+		for _, act := range actions.GetActions() {
+			if !d.ratelimiter.Allow(cp.ID.String()) {
+				requestMtc.WithLabelValues("RateLimitAction", "false").Inc()
+				log.L().Debug("Dropping rate-limited action")
+				continue
+			}
+			actionMsg := *msg
+			actionMsg.msg = act
+			d.queueMessage(&actionMsg)
+		}
+		return
+	}
+	if _, ok := msgProto.(*iotextypes.Action); ok {
+		if !d.ratelimiter.Allow(cp.ID.String()) {
+			requestMtc.WithLabelValues("RateLimitAction", "false").Inc()
+			return
+		}
 	}
 	d.queueMessage(msg)
 }

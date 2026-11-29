@@ -7,6 +7,7 @@ import (
 
 	"github.com/iotexproject/iotex-proto/golang/iotexrpc"
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/iotexproject/iotex-core/v2/pkg/lifecycle"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
@@ -15,11 +16,12 @@ import (
 var _ lifecycle.Stopper = (*msgQueueMgr)(nil)
 
 const (
-	actionQ    = "action"
-	blockQ     = "block"
-	blockSyncQ = "blockSync"
-	consensusQ = "consensus"
-	miscQ      = "misc"
+	maxQueueBytes = 64 << 20
+	actionQ       = "action"
+	blockQ        = "block"
+	blockSyncQ    = "blockSync"
+	consensusQ    = "consensus"
+	miscQ         = "misc"
 )
 
 type (
@@ -30,6 +32,8 @@ type (
 	}
 	msgQueueMgr struct {
 		queues            map[string]msgQueue
+		bytesMu           sync.Mutex
+		pendingBytes      map[msgQueue]int
 		blockRequestPeers queueLimit
 		wg                sync.WaitGroup
 		handleMsg         func(msg *message)
@@ -83,6 +87,7 @@ func newMsgQueueMgr(cfg msgQueueConfig, handler func(msg *message)) *msgQueueMgr
 	queues[miscQ] = make(chan *message, cfg.miscSize)
 	return &msgQueueMgr{
 		queues:            queues,
+		pendingBytes:      make(map[msgQueue]int),
 		blockRequestPeers: queueLimit{counts: make(map[string]int), limit: int(cfg.blockSyncLimit), mu: sync.RWMutex{}},
 		handleMsg:         handler,
 		quit:              make(chan struct{}),
@@ -124,6 +129,7 @@ func (m *msgQueueMgr) consume(q string) {
 	for {
 		select {
 		case msg := <-m.queues[q]:
+			m.releaseBytes(m.queues[q], proto.Size(msg.msg))
 			if q == blockSyncQ {
 				m.blockRequestPeers.decrement(msg.peer)
 			}
@@ -216,13 +222,28 @@ func (m *msgQueueMgr) Queue(msg *message, subscriber Subscriber) bool {
 		log.L().Debug("Message filtered by subscriber.", zap.Uint32("chainID", msg.chainID), zap.String("msgType", msg.msgType.String()))
 		return false
 	}
+	size := proto.Size(msg.msg)
+	m.bytesMu.Lock()
+	if size > maxQueueBytes-m.pendingBytes[queue] {
+		m.bytesMu.Unlock()
+		return false
+	}
+	m.pendingBytes[queue] += size
+	m.bytesMu.Unlock()
 	select {
 	case queue <- msg:
 		queued = true
 	default:
+		m.releaseBytes(queue, size)
 		log.L().Warn("Queue is full.", zap.Any("msgType", msg.msgType))
 		return false
 	}
 	subscriber.ReportFullness(msg.ctx, msg.msgType, msg.msg, float32(len(queue))/float32(cap(queue)))
 	return true
+}
+
+func (m *msgQueueMgr) releaseBytes(q msgQueue, size int) {
+	m.bytesMu.Lock()
+	defer m.bytesMu.Unlock()
+	m.pendingBytes[q] -= size
 }

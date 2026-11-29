@@ -275,3 +275,11 @@ func (c *IotxConsensus) UpdateProducerKeys(keys []crypto.PrivateKey) error {
 	}
 	return updater.UpdateProducerKeys(keys)
 }
+
+// ValidateBlockHeader applies the scheme's live-ingress producer check.
+func (c *IotxConsensus) ValidateBlockHeader(header *block.Header) error {
+	if validator, ok := c.scheme.(interface{ ValidateBlockHeader(*block.Header) error }); ok {
+		return validator.ValidateBlockHeader(header)
+	}
+	return nil
+}

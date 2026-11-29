@@ -441,6 +441,10 @@ func (m *ConsensusFSM) handle(evt *ConsensusEvent) error {
 		return nil
 	}
 	if m.ctx.IsFutureEvent(evt) {
+		if m.ctx.IsStaleUnmatchedEvent(evt) {
+			_consensusEvtsMtc.WithLabelValues(string(evt.Type()), "stale").Inc()
+			return nil
+		}
 		m.ctx.Logger().Debug("future event", zap.Any("event", evt.Type()))
 		// TODO: find a more appropriate delay
 		m.delayProduce(m.ctx.UnmatchedEventInterval(evt.Height()), evt)

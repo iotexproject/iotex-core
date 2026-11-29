@@ -705,11 +705,17 @@ func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.
 		log.L().Debug("invalid broadcast message")
 		return pubsub.ValidationIgnore
 	}
-	p.caches.Add(hash.Hash256b(msg.Data), &cacheValue{
-		msgType:   broadcast.MsgType,
-		message:   pMsg,
-		timestamp: time.Now(),
-	})
+	// Large payloads must not accumulate in the count-only cache. Do not retain them
+	// in the count-only RPC cache; delivery can typify them again.
+	switch broadcast.MsgType {
+	case iotexrpc.MessageType_CONSENSUS, iotexrpc.MessageType_BLOCK, iotexrpc.MessageType_BUNDLE, iotexrpc.MessageType_ACTIONS:
+	default:
+		p.caches.Add(hash.Hash256b(msg.Data), &cacheValue{
+			msgType:   broadcast.MsgType,
+			message:   pMsg,
+			timestamp: time.Now(),
+		})
+	}
 	return pubsub.ValidationAccept
 }
 

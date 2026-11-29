@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	lru "github.com/hashicorp/golang-lru"
 	"github.com/iotexproject/go-pkgs/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/pkg/errors"
@@ -47,7 +48,25 @@ import (
 	"github.com/iotexproject/iotex-core/v2/systemcontractindex/stakingindex"
 )
 
+// maxLiveBlockActions applies only to gossip admission, never sync or replay.
+const maxLiveBlockActions = 10000
+
 var (
+	// ErrBlockParentUnavailable indicates that sync must commit the parent first.
+	ErrBlockParentUnavailable = errors.New("block parent is not available yet")
+
+	// ErrBlockAlreadySeen means this signed header has already passed gossip admission.
+	ErrBlockAlreadySeen = errors.New("block broadcast header already seen")
+
+	// ErrConsensusMessageCommitted means a consensus message targets a committed
+	// height. Honest late votes do this, so gossip ignores it rather than rejects.
+	ErrConsensusMessageCommitted = errors.New("consensus message height already committed")
+
+	// ErrConsensusProposalUnauthenticated means a next-height proposal failed
+	// authentication in the gossip validator. It is ignored, not rejected: a
+	// lookup failure on this node must not penalize the forwarding peer.
+	ErrConsensusProposalUnauthenticated = errors.New("consensus proposal failed authentication")
+
 	_stalledTipMtc = prometheus.NewGauge(
 		prometheus.GaugeOpts{
 			Name: "iotex_chainservice_stalled_tip_ticks",
@@ -98,6 +117,8 @@ type ChainService struct {
 	progressCancel          context.CancelFunc
 	progressWG              sync.WaitGroup
 	producerKeysMu          sync.Mutex
+	broadcastMu             sync.Mutex
+	broadcastHeaders        *lru.Cache
 }
 
 // Start starts the server
@@ -284,6 +305,18 @@ func (cs *ChainService) HandleActionRequest(ctx context.Context, peer peer.AddrI
 
 // HandleBlock handles incoming block request.
 func (cs *ChainService) HandleBlock(ctx context.Context, peer string, pbBlock *iotextypes.Block) error {
+	// Sync responses may arrive ahead of their parents. Eligibility and footer
+	// quorum are checked at commit against the correct parent state.
+	var header block.Header
+	if err := header.LoadFromBlockHeaderProto(pbBlock.GetHeader()); err != nil {
+		return err
+	}
+	if header.Height() <= cs.chain.TipHeight() {
+		return errors.New("block height already committed")
+	}
+	if !header.VerifySignature() {
+		return errors.New("invalid block signature")
+	}
 	blk, err := block.NewDeserializer(cs.chain.EvmNetworkID()).FromBlockProto(pbBlock)
 	if err != nil {
 		return err
@@ -409,4 +442,91 @@ func (cs *ChainService) NewAPIServer(cfg api.Config, archive bool) (*api.ServerV
 	}
 
 	return svr, nil
+}
+
+// ValidateConsensusBroadcast applies the cheap live-ingress limits to consensus
+// gossip before it is queued or relayed. RollDPoS repeats them at dequeue, but
+// without this check every mesh peer would relay and queue an oversized or
+// stale proposal.
+func (cs *ChainService) ValidateConsensusBroadcast(msg *iotextypes.ConsensusMessage) error {
+	if msg.GetHeight() <= cs.chain.TipHeight() {
+		return ErrConsensusMessageCommitted
+	}
+	if len(msg.GetBlockProposal().GetBlock().GetBody().GetActions()) > maxLiveBlockActions {
+		return errors.New("too many live block actions")
+	}
+	var validator interface {
+		ValidateProposalBroadcast(*iotextypes.ConsensusMessage) error
+	}
+	if ic, ok := cs.consensus.(*consensus.IotxConsensus); ok {
+		validator, _ = ic.Scheme().(interface {
+			ValidateProposalBroadcast(*iotextypes.ConsensusMessage) error
+		})
+	} else {
+		validator, _ = cs.consensus.(interface {
+			ValidateProposalBroadcast(*iotextypes.ConsensusMessage) error
+		})
+	}
+	if validator != nil {
+		if err := validator.ValidateProposalBroadcast(msg); err != nil {
+			return errors.Wrap(ErrConsensusProposalUnauthenticated, err.Error())
+		}
+	}
+	return nil
+}
+
+// ValidateBlockBroadcast authenticates gossip before body decoding. Its height,
+// action-count and replay limits must never be applied to unicast sync responses.
+func (cs *ChainService) ValidateBlockBroadcast(pbBlock *iotextypes.Block) error {
+	var header block.Header
+	if err := header.LoadFromBlockHeaderProto(pbBlock.GetHeader()); err != nil {
+		return err
+	}
+	tip := cs.chain.TipHeight()
+	if header.Height() <= tip {
+		return errors.New("block height already committed")
+	}
+	if len(pbBlock.GetBody().GetActions()) > maxLiveBlockActions {
+		return errors.New("too many live block actions")
+	}
+	if !header.VerifySignature() {
+		return errors.New("invalid block signature")
+	}
+	var validator interface{ ValidateBlockHeader(*block.Header) error }
+	if ic, ok := cs.consensus.(*consensus.IotxConsensus); ok {
+		validator, _ = ic.Scheme().(interface{ ValidateBlockHeader(*block.Header) error })
+	} else {
+		validator, _ = cs.consensus.(interface{ ValidateBlockHeader(*block.Header) error })
+	}
+	if validator != nil {
+		if header.Height() > tip+1 {
+			// The body is not decoded, but the signed height still tells sync
+			// how far behind this node is.
+			if o, ok := cs.blocksync.(interface{ ObserveHeight(uint64) }); ok {
+				o.ObserveHeight(header.Height())
+			}
+			return ErrBlockParentUnavailable
+		}
+		if err := validator.ValidateBlockHeader(&header); err != nil {
+			return err
+		}
+	}
+	// Reserve atomically before the dispatcher can decode the body. A peer
+	// cannot repeatedly spend decoding work using an eligible signed header.
+	// Unicast sync bypasses this cache, including recovery of a genuine body
+	// after an invalid broadcast. Only authenticated headers occupy entries.
+	cs.broadcastMu.Lock()
+	defer cs.broadcastMu.Unlock()
+	if cs.broadcastHeaders == nil {
+		cs.broadcastHeaders, _ = lru.New(256)
+	}
+	key := struct {
+		Height uint64
+		Hash   hash.Hash256
+	}{header.Height(), header.HashBlock()}
+	if _, ok := cs.broadcastHeaders.Get(key); ok {
+		return ErrBlockAlreadySeen
+	}
+	cs.broadcastHeaders.Add(key, struct{}{})
+	return nil
 }
