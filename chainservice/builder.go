@@ -807,6 +807,7 @@ func (builder *Builder) registerStakingProtocol() error {
 	// candidate in. The reader runs a simulated view call, which staking cannot
 	// build itself without importing evm or poll; this is the seam.
 	opts = append(opts, staking.WithDelegateProfileReader(poll.NewDelegateProfileContractReader))
+	opts = append(opts, staking.WithCandidateTransferGuardHeight(builder.cfg.Chain.CandidateTransferGuardHeight))
 	opts = append(opts, builder.stakingOpts...)
 	stakingProtocol, err := staking.NewProtocol(
 		staking.HelperCtx{
@@ -835,6 +836,14 @@ func (builder *Builder) registerStakingProtocol() error {
 	)
 	if err != nil {
 		return err
+	}
+	// The guard height is a soft-fork parameter that only local config sets.
+	// Log the value the protocol ended up with, after all options, so an
+	// operator can check it against the agreed network-wide height.
+	if h := stakingProtocol.CandidateTransferGuardHeight(); h == 0 {
+		log.L().Info("Candidate transfer guard is off.")
+	} else {
+		log.L().Info("Candidate transfer guard is on.", zap.Uint64("height", h))
 	}
 
 	return stakingProtocol.Register(builder.cs.registry)

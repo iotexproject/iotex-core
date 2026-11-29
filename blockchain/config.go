@@ -110,6 +110,16 @@ type (
 		// are unaffected: resync-safe and consensus-neutral (no coordination, no
 		// activation height). Default true.
 		RejectSetCodeTx bool `yaml:"rejectSetCodeTx"`
+		// CandidateTransferGuardHeight is the first block height at which the
+		// staking protocol applies additional checks to
+		// CandidateTransferOwnership.
+		//
+		// The check runs in block validation, so it is a soft fork: every
+		// consensus node must use the same height, and the height must be
+		// above every block committed before nodes enforce it, or a resyncing
+		// node rejects a committed block. Below it the check is off. The
+		// default 0 leaves it off until a network-wide height is agreed.
+		CandidateTransferGuardHeight uint64 `yaml:"candidateTransferGuardHeight"`
 	}
 )
 
