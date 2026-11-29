@@ -97,13 +97,6 @@ func (worker *queueWorker) Handle(job workerJob) error {
 	if err := worker.checkSelpWithState(act, nonce, balance); err != nil {
 		return err
 	}
-	// the caller-side check can race with other adds of the same sender;
-	// re-check here, as the counter is only updated on this worker
-	if worker.ap.blobValidator != nil {
-		if err := worker.ap.blobValidator.Validate(ctx, act); err != nil {
-			return err
-		}
-	}
 	if err := worker.putAction(ctx, sender, act, nonce, balance); err != nil {
 		return err
 	}
@@ -231,6 +224,18 @@ func (worker *queueWorker) putAction(ctx context.Context, sender string, act *ac
 		return err
 	}
 	worker.mu.Lock()
+	// Lock order is worker -> admission -> validator. Hold admission through
+	// OnAdded so different shards cannot spend the same available blob slots.
+	// Removals and non-blob additions can only release budget, so they
+	// need only the validator lock and do not serialize across shards.
+	if v := worker.ap.blobValidator; v != nil && len(act.BlobHashes()) > 0 {
+		v.admissionMu.Lock()
+		defer v.admissionMu.Unlock()
+		if err := v.Validate(ctx, act); err != nil {
+			worker.mu.Unlock()
+			return err
+		}
+	}
 	// Recheck under the worker lock: every action with this hash has this
 	// sender, so its admission is serialized here. A hash stays indexed until
 	// its removal has finished (see removeInvalidAct), even when the action

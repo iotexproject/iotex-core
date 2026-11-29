@@ -128,8 +128,7 @@ type actPool struct {
 	worker            []*queueWorker
 	subs              []Subscriber
 	store             *actionStore // store is the persistent cache for actpool
-	// blobValidator is re-checked on the sender's worker, where its counter is
-	// updated, so that concurrent adds cannot exceed the per-account blob cap
+	// blobValidator serializes final admission across workers and tracks blob usage
 	blobValidator *blobValidator
 }
 
@@ -137,6 +136,10 @@ type actPool struct {
 func NewActPool(g genesis.Genesis, sf protocol.StateReader, cfg Config, opts ...Option) (ActPool, error) {
 	if sf == nil {
 		return nil, errors.New("Try to attach a nil state reader")
+	}
+
+	if cfg.MaxNumBlobsPerPool == 0 {
+		cfg.MaxNumBlobsPerPool = DefaultConfig.MaxNumBlobsPerPool
 	}
 
 	actsMap, _ := ttl.NewCache()
@@ -157,7 +160,7 @@ func NewActPool(g genesis.Genesis, sf protocol.StateReader, cfg Config, opts ...
 		}
 	}
 	// init validators
-	ap.blobValidator = newBlobValidator(cfg.MaxNumBlobsPerAcct)
+	ap.blobValidator = newBlobValidator(cfg.MaxNumBlobsPerAcct, cfg.MaxNumBlobsPerPool)
 	ap.privateValidators = append(ap.privateValidators, ap.blobValidator)
 	ap.AddSubscriber(ap.blobValidator)
 	if ap.bundlePool != nil {
@@ -206,6 +209,14 @@ func (ap *actPool) Start(ctx context.Context) error {
 	for _, selp := range blobs {
 		if err := ap.add(ctx, selp); err != nil {
 			log.L().Info("Failed to load action from store", zap.Error(err))
+			hash, err := selp.Hash()
+			if err != nil {
+				log.L().Warn("Failed to hash rejected action from store", zap.Error(err))
+				continue
+			}
+			if err := ap.store.Delete(hash); err != nil {
+				log.L().Warn("Failed to delete action from store", zap.Error(err), log.Hex("hash", hash[:]))
+			}
 		}
 	}
 	return nil
