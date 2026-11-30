@@ -1080,8 +1080,6 @@ func TestGetFilterChanges(t *testing.T) {
 	t.Run("block filterType", func(t *testing.T) {
 		tsf, err := action.SignedTransfer(identityset.Address(28).String(), identityset.PrivateKey(27), uint64(1), big.NewInt(10), []byte{}, uint64(100000), big.NewInt(0))
 		require.NoError(err)
-		tsfhash, err := tsf.Hash()
-		require.NoError(err)
 		blk, err := block.NewTestingBuilder().
 			SetHeight(1).
 			SetVersion(111).
@@ -1090,18 +1088,8 @@ func TestGetFilterChanges(t *testing.T) {
 			AddActions(tsf).
 			SignAndBuild(identityset.PrivateKey(0))
 		require.NoError(err)
-		receipts := []*action.Receipt{
-			{BlockHeight: 1, ActionHash: tsfhash},
-			{BlockHeight: 2, ActionHash: tsfhash},
-		}
-		core.EXPECT().RangeQueryLimit().Return(uint64(1000))
-		core.EXPECT().BlockByHeightRange(gomock.Any(), gomock.Any()).Return(
-			[]*apitypes.BlockWithReceipts{
-				{
-					Block:    &blk,
-					Receipts: receipts,
-				},
-			}, nil)
+		core.EXPECT().RangeQueryLimit().Return(uint64(1))
+		core.EXPECT().BlockHashByBlockHeight(uint64(0)).Return(blk.HashBlock(), nil)
 
 		require.NoError(web3svr.cache.Set("123456789abc", []byte(`{"logHeight":0,"filterType":"block","fromBlock":"0x1"}`)))
 		in := gjson.Parse(`{"params":["0x123456789abc"]}`)

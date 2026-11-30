@@ -2242,7 +2242,7 @@ func TestGrpcServer_GetRawBlocksIntegrity(t *testing.T) {
 			require.EqualValues(version.ProtocolVersion, header.Version)
 			require.Zero(header.Height)
 			ts := timestamppb.New(time.Unix(genesis.Timestamp(), 0))
-			require.Equal(ts, header.Timestamp)
+			require.True(proto.Equal(ts, header.Timestamp))
 			require.Equal(0, bytes.Compare(hash.ZeroHash256[:], header.PrevBlockHash))
 			require.Equal(0, bytes.Compare(hash.ZeroHash256[:], header.TxRoot))
 			require.Equal(0, bytes.Compare(hash.ZeroHash256[:], header.DeltaStateDigest))

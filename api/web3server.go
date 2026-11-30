@@ -1403,13 +1403,12 @@ func (svr *web3Handler) getFilterChanges(ctx context.Context, in *gjson.Result) 
 			return []string{}, nil
 		}
 		queryCount := min(tipHeight-filterObj.LogHeight+1, svr.coreService.RangeQueryLimit())
-		blkStores, err := svr.coreService.BlockByHeightRange(filterObj.LogHeight, queryCount)
-		if err != nil {
-			return nil, err
-		}
 		hashArr := make([]string, 0)
-		for _, blkStore := range blkStores {
-			blkHash := blkStore.Block.HashBlock()
+		for offset := uint64(0); offset < queryCount; offset++ {
+			blkHash, err := svr.coreService.BlockHashByBlockHeight(filterObj.LogHeight + offset)
+			if err != nil {
+				return nil, err
+			}
 			hashArr = append(hashArr, "0x"+hex.EncodeToString(blkHash[:]))
 		}
 		ret, newLogHeight = hashArr, filterObj.LogHeight+queryCount

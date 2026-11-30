@@ -20,9 +20,10 @@ import (
 
 const (
 	// Time allowed to write a message to the peer.
-	writeWait               = 10 * time.Second
-	maxWebsocketConnections = 400
-	websocketAcquireTimeout = 10 * time.Second
+	writeWait                   = 10 * time.Second
+	maxWebsocketConnections     = 400
+	websocketAcquireTimeout     = 10 * time.Second
+	websocketMessageReadTimeout = 10 * time.Second
 
 	// Time allowed to read the next pong message from the peer.
 	pongWait = 60 * time.Second
@@ -41,6 +42,7 @@ type WebsocketHandler struct {
 	limiter     *rate.Limiter
 	sem         *semaphore.Weighted
 	connections *semaphore.Weighted
+	bodyBudget  *semaphore.Weighted
 }
 
 var upgrader = websocket.Upgrader{
@@ -100,6 +102,7 @@ func NewWebsocketHandler(coreService CoreService, web3Handler Web3Handler, limit
 		msgHandler:  web3Handler,
 		sem:         semaphore.NewWeighted(int64(limit)),
 		connections: semaphore.NewWeighted(maxWebsocketConnections),
+		bodyBudget:  semaphore.NewWeighted(maxBufferedRequestBytes),
 		limiter:     limiter,
 		coreService: coreService,
 	}
@@ -164,14 +167,27 @@ func (wsSvr *WebsocketHandler) handleConnection(ctx context.Context, ws *websock
 				cancel()
 				return
 			}
+			// Pong frames may refresh the idle deadline, but cannot extend this message's budget.
+			timer := time.AfterFunc(websocketMessageReadTimeout, func() { _ = safeWs.Close() })
+			readCtx, readCancel := context.WithTimeout(ctx, websocketMessageReadTimeout)
+			msg, acquired, err := readBodyWithBudget(readCtx, reader, wsSvr.bodyBudget)
+			readCancel()
+			timer.Stop()
+			if err != nil {
+				cancel()
+				return
+			}
 			func() {
+				if wsSvr.bodyBudget != nil && acquired > 0 {
+					defer wsSvr.bodyBudget.Release(acquired)
+				}
 				wsCtx, span := tracer.NewSpan(ctx, "wss")
 				defer span.End()
-				err = wsSvr.handleRequest(wsCtx, reader,
+				err = wsSvr.handleRequest(wsCtx, msg,
 					apitypes.NewResponseWriter(
 						func(resp interface{}) (int, error) {
-							if err = safeWs.SetWriteDeadline(time.Now().Add(writeWait)); err != nil {
-								log.T(wsCtx).Warn("failed to set write deadline timeout.", zap.Error(err))
+							if setErr := safeWs.SetWriteDeadline(time.Now().Add(writeWait)); setErr != nil {
+								log.T(wsCtx).Warn("failed to set write deadline timeout.", zap.Error(setErr))
 							}
 							return 0, safeWs.WriteJSON(resp)
 						}),

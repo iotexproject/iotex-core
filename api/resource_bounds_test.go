@@ -37,6 +37,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
 	"github.com/iotexproject/iotex-core/v2/api/logfilter"
 	apitypes "github.com/iotexproject/iotex-core/v2/api/types"
+	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/state"
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
@@ -418,4 +419,133 @@ func TestFilterPollingCancelsBloomScan(t *testing.T) {
 			require.Equal(t, before.LogHeight, after.LogHeight)
 		})
 	}
+}
+
+func TestLogRangeCumulativeBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		count    int
+		dataSize int
+	}{
+		{"count", maxLogsPerQuery/2 + 1, 0},
+		{"bytes", 1, maxLogBytesPerQuery/2 + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			index := mock_blockindex.NewMockBloomFilterIndexer(ctrl)
+			dao := mock_blockdao.NewMockBlockDAO(ctrl)
+			core := &coreService{bfIndexer: index, dao: dao, cfg: Config{RangeQueryLimit: 1000}}
+			blocks := make([]uint64, 1000)
+			for i := range blocks {
+				blocks[i] = uint64(i + 1)
+			}
+			index.EXPECT().Height().Return(uint64(1000), nil)
+			index.EXPECT().FilterBlocksInRange(gomock.Any(), uint64(1), uint64(1000), uint64(0)).Return(blocks, nil)
+			index.EXPECT().BlockFilterByHeight(gomock.Any()).Return(nil, nil).AnyTimes()
+			receipt := &action.Receipt{}
+			for i := 0; i < tc.count; i++ {
+				receipt.AddLogs(&action.Log{Data: make([]byte, tc.dataSize)})
+			}
+			var scanned atomic.Int32
+			dao.EXPECT().GetReceipts(gomock.Any()).DoAndReturn(func(uint64) ([]*action.Receipt, error) {
+				scanned.Add(1)
+				return []*action.Receipt{receipt}, nil
+			}).AnyTimes()
+			dao.EXPECT().GetBlockHash(gomock.Any()).Return(hash.Hash256{}, nil).AnyTimes()
+			logs, hashes, err := core.LogsInRangeWithContext(context.Background(), logfilter.NewLogFilter(&iotexapi.LogsFilter{}), 1, 1000, 0)
+			require.Equal(t, codes.InvalidArgument, status.Code(err))
+			require.Contains(t, err.Error(), "narrow the block range")
+			require.Nil(t, logs)
+			require.Nil(t, hashes)
+			require.LessOrEqual(t, scanned.Load(), int32(2+_workerNumbers))
+		})
+	}
+}
+
+func TestBlockRangeCumulativeBudget(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	bc := mock_blockchain.NewMockBlockchain(ctrl)
+	dao := mock_blockdao.NewMockBlockDAO(ctrl)
+	core := &coreService{bc: bc, dao: dao, cfg: Config{RangeQueryLimit: 100}}
+	bc.EXPECT().TipHeight().Return(uint64(100)).AnyTimes()
+	blk, err := block.NewTestingBuilder().SetHeight(1).SignAndBuild(identityset.PrivateKey(0))
+	require.NoError(t, err)
+	receipt := (&action.Receipt{}).AddLogs(&action.Log{Data: make([]byte, maxGRPCSendMsgBytes/2)})
+	// Each block fits alone; two exceed the cumulative limit. No third DAO read is allowed.
+	for _, height := range []uint64{1, 2} {
+		dao.EXPECT().GetBlockByHeight(height).Return(&blk, nil)
+		dao.EXPECT().GetReceipts(height).Return([]*action.Receipt{receipt}, nil)
+	}
+	result, err := core.RawBlocks(1, 100, true, false)
+	require.Nil(t, result)
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+}
+
+func TestLogRangePaginationBudget(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	index := mock_blockindex.NewMockBloomFilterIndexer(ctrl)
+	dao := mock_blockdao.NewMockBlockDAO(ctrl)
+	core := &coreService{bfIndexer: index, dao: dao, cfg: Config{RangeQueryLimit: 1000}}
+	blocks := make([]uint64, 200)
+	for i := range blocks {
+		blocks[i] = uint64(i + 1)
+	}
+	index.EXPECT().Height().Return(uint64(200), nil)
+	index.EXPECT().FilterBlocksInRange(gomock.Any(), uint64(1), uint64(200), uint64(100)).Return(blocks, nil)
+	// Only block 1 may be scanned, even though the full range has 20,000 logs.
+	index.EXPECT().BlockFilterByHeight(uint64(1)).Return(nil, nil)
+	receipt := &action.Receipt{}
+	for i := 0; i < 100; i++ {
+		receipt.AddLogs(&action.Log{BlockHeight: 1, Index: uint32(i)})
+	}
+	dao.EXPECT().GetReceipts(uint64(1)).Return([]*action.Receipt{receipt}, nil)
+	dao.EXPECT().GetBlockHash(uint64(1)).Return(hash.Hash256{1}, nil)
+	logs, hashes, err := core.LogsInRangeWithContext(context.Background(), logfilter.NewLogFilter(&iotexapi.LogsFilter{}), 1, 200, 100)
+	require.NoError(t, err)
+	require.Len(t, logs, 100)
+	require.Len(t, hashes, 100)
+	for i, entry := range logs {
+		require.Equal(t, uint64(1), entry.BlockHeight)
+		require.Equal(t, uint32(i), entry.Index)
+		require.Equal(t, hash.Hash256{1}, hashes[i])
+	}
+}
+
+func TestBlockRangeMetadataIgnoresRawByteBudget(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	bc := mock_blockchain.NewMockBlockchain(ctrl)
+	dao := mock_blockdao.NewMockBlockDAO(ctrl)
+	core := &coreService{bc: bc, dao: dao, cfg: Config{RangeQueryLimit: 100}}
+	bc.EXPECT().TipHeight().Return(uint64(2)).Times(3)
+	blk, err := block.NewTestingBuilder().SetHeight(1).SignAndBuild(identityset.PrivateKey(0))
+	require.NoError(t, err)
+	receipt := (&action.Receipt{}).AddLogs(&action.Log{Data: make([]byte, maxGRPCSendMsgBytes/2)})
+	for _, height := range []uint64{1, 2} {
+		dao.EXPECT().GetBlockByHeight(height).Return(&blk, nil)
+		dao.EXPECT().GetReceipts(height).Return([]*action.Receipt{receipt}, nil)
+	}
+	result, err := core.BlockByHeightRange(1, 2)
+	require.NoError(t, err)
+	require.Len(t, result, 2)
+}
+
+func TestLogRangePaginationByteBudget(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	index := mock_blockindex.NewMockBloomFilterIndexer(ctrl)
+	dao := mock_blockdao.NewMockBlockDAO(ctrl)
+	core := &coreService{bfIndexer: index, dao: dao, cfg: Config{RangeQueryLimit: 1000}}
+	index.EXPECT().Height().Return(uint64(2), nil)
+	index.EXPECT().FilterBlocksInRange(gomock.Any(), uint64(1), uint64(2), uint64(3)).Return([]uint64{1, 2}, nil)
+	index.EXPECT().BlockFilterByHeight(uint64(1)).Return(nil, nil)
+	receipt := (&action.Receipt{}).AddLogs(
+		&action.Log{Data: make([]byte, maxLogBytesPerQuery/2)},
+		&action.Log{Data: make([]byte, maxLogBytesPerQuery/2)},
+		&action.Log{},
+	)
+	dao.EXPECT().GetReceipts(uint64(1)).Return([]*action.Receipt{receipt}, nil)
+	dao.EXPECT().GetBlockHash(uint64(1)).Return(hash.Hash256{1}, nil)
+	logs, hashes, err := core.LogsInRangeWithContext(context.Background(), logfilter.NewLogFilter(&iotexapi.LogsFilter{}), 1, 2, 3)
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+	require.Nil(t, logs)
+	require.Nil(t, hashes)
 }

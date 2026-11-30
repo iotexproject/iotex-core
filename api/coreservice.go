@@ -14,6 +14,7 @@ import (
 	"math"
 	"math/big"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -978,6 +979,11 @@ func (core *coreService) EpochMeta(epochNum uint64) (*iotextypes.EpochData, uint
 	return epochData, numBlks, blockProducersInfo, nil
 }
 
+const (
+	maxLogsPerQuery     = 10000
+	maxLogBytesPerQuery = 32 << 20
+)
+
 // RawBlocks gets raw block data
 func (core *coreService) RawBlocks(startHeight uint64, count uint64, withReceipts bool, withTransactionLogs bool) ([]*iotexapi.BlockInfo, error) {
 	if count == 0 || count > core.cfg.RangeQueryLimit {
@@ -989,6 +995,7 @@ func (core *coreService) RawBlocks(startHeight uint64, count uint64, withReceipt
 		return nil, status.Error(codes.InvalidArgument, "start height should not exceed tip height")
 	}
 	var res []*iotexapi.BlockInfo
+	var responseBytes int
 	for height := startHeight; height <= min(startHeight+count-1, tipHeight); height++ {
 		blk, err := core.dao.GetBlockByHeight(height)
 		if err != nil {
@@ -1010,11 +1017,17 @@ func (core *coreService) RawBlocks(startHeight uint64, count uint64, withReceipt
 				return nil, status.Error(codes.NotFound, err.Error())
 			}
 		}
-		res = append(res, &iotexapi.BlockInfo{
+		info := &iotexapi.BlockInfo{
 			Block:           blk.ConvertToBlockPb(),
 			Receipts:        receiptsPb,
 			TransactionLogs: transactionLogs,
-		})
+		}
+		// Include the repeated-message framing in GetRawBlocksResponse.
+		responseBytes += proto.Size(&iotexapi.GetRawBlocksResponse{Blocks: []*iotexapi.BlockInfo{info}})
+		if responseBytes > maxGRPCSendMsgBytes {
+			return nil, status.Error(codes.ResourceExhausted, "block response exceeds byte limit; narrow the block range")
+		}
+		res = append(res, info)
 	}
 	return res, nil
 }
@@ -1813,22 +1826,49 @@ func (core *coreService) LogsInRangeWithContext(ctx context.Context, filter *log
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	var (
-		logs        = []*action.Log{}
-		hashes      = []hash.Hash256{}
-		logsInBlk   = make([][]*action.Log, len(blockNumbers))
-		HashInBlk   = make([]hash.Hash256, len(blockNumbers))
-		jobs        = make(chan jobDesc, len(blockNumbers))
-		eg, scanCtx = errgroup.WithContext(ctx)
-	)
+	logs := []*action.Log{}
+	hashes := []hash.Hash256{}
+	if paginationSize > 0 {
+		var returnedBytes int
+		for _, height := range blockNumbers {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
+			logsInBlock, err := core.logsInBlock(filter, height)
+			if err != nil {
+				return nil, nil, err
+			}
+			blkHash, err := core.dao.GetBlockHash(height)
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, entry := range logsInBlock {
+				size := proto.Size(entry.ConvertToLogPb())
+				if len(logs) >= maxLogsPerQuery || returnedBytes+size > maxLogBytesPerQuery {
+					return nil, nil, status.Errorf(codes.InvalidArgument, "query returned more than %d logs or %d bytes; narrow the block range", maxLogsPerQuery, maxLogBytesPerQuery)
+				}
+				returnedBytes += size
+				logs = append(logs, entry)
+				hashes = append(hashes, blkHash)
+				if uint64(len(logs)) >= paginationSize {
+					return logs, hashes, nil
+				}
+			}
+		}
+		return logs, hashes, nil
+	}
 	if len(blockNumbers) == 0 {
 		return logs, hashes, nil
 	}
-
+	logsInBlk := make([][]*action.Log, len(blockNumbers))
+	HashInBlk := make([]hash.Hash256, len(blockNumbers))
+	jobs := make(chan jobDesc, len(blockNumbers))
+	eg, scanCtx := errgroup.WithContext(ctx)
 	for i, v := range blockNumbers {
 		jobs <- jobDesc{i, v}
 	}
 	close(jobs)
+	var logCount, logBytes atomic.Int64
 	for w := 0; w < _workerNumbers; w++ {
 		eg.Go(func() error {
 			for {
@@ -1844,6 +1884,15 @@ func (core *coreService) LogsInRangeWithContext(ctx context.Context, filter *log
 					if err != nil {
 						return err
 					}
+					// errgroup records this error before canceling the other workers.
+					if logCount.Add(int64(len(logsInBlock))) > maxLogsPerQuery {
+						return status.Errorf(codes.InvalidArgument, "query returned more than %d logs or %d bytes; narrow the block range", maxLogsPerQuery, maxLogBytesPerQuery)
+					}
+					for _, entry := range logsInBlock {
+						if logBytes.Add(int64(proto.Size(entry.ConvertToLogPb()))) > maxLogBytesPerQuery {
+							return status.Errorf(codes.InvalidArgument, "query returned more than %d logs or %d bytes; narrow the block range", maxLogsPerQuery, maxLogBytesPerQuery)
+						}
+					}
 					blkHash, err := core.dao.GetBlockHash(job.blkNum)
 					if err != nil {
 						return err
@@ -1858,16 +1907,13 @@ func (core *coreService) LogsInRangeWithContext(ctx context.Context, filter *log
 		return nil, nil, err
 	}
 
-	for i := 0; i < len(blockNumbers); i++ {
+	for i := range blockNumbers {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		for j := range logsInBlk[i] {
-			logs = append(logs, logsInBlk[i][j])
+		for _, entry := range logsInBlk[i] {
+			logs = append(logs, entry)
 			hashes = append(hashes, HashInBlk[i])
-			if paginationSize > 0 && len(logs) >= int(paginationSize) {
-				return logs, hashes, nil
-			}
 		}
 	}
 

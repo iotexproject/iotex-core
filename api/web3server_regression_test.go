@@ -124,16 +124,15 @@ func TestBlockFilterPagination(t *testing.T) {
 	core.EXPECT().RangeQueryLimit().Return(uint64(3)).Times(3)
 	in := gjson.Parse(`{"params":["0x1234"]}`)
 	for _, page := range []struct{ start, count uint64 }{{2, 3}, {5, 3}, {8, 1}} {
-		blocks := make([]*apitypes.BlockWithReceipts, page.count)
 		expected := make([]string, page.count)
-		for i := range blocks {
+		for i := range expected {
 			blk, err := block.NewTestingBuilder().SetHeight(page.start + uint64(i)).SignAndBuild(identityset.PrivateKey(0))
 			require.NoError(t, err)
-			blocks[i] = &apitypes.BlockWithReceipts{Block: &blk}
 			h := blk.HashBlock()
+			core.EXPECT().BlockHashByBlockHeight(page.start+uint64(i)).Return(h, nil)
 			expected[i] = "0x" + hex.EncodeToString(h[:])
 		}
-		core.EXPECT().BlockByHeightRange(page.start, page.count).Return(blocks, nil)
+
 		result, err := svr.getFilterChanges(context.Background(), &in)
 		require.NoError(t, err)
 		require.Equal(t, expected, result)
