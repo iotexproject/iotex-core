@@ -20,6 +20,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 	"github.com/iotexproject/iotex-core/v2/state"
+	"github.com/iotexproject/iotex-core/v2/systemcontracts"
 )
 
 var _ vm.StateDB = (*ErigonStateDBAdapter)(nil)
@@ -117,7 +118,11 @@ func (s *ErigonStateDBAdapter) AddPreimage(k common.Hash, v []byte) {
 // CreateAccount creates a new account in the state database
 func (s *ErigonStateDBAdapter) CreateAccount(evmAddr common.Address) {
 	s.StateDBAdapter.CreateAccount(evmAddr)
-	s.intra.CreateAccount(libcommon.Address(evmAddr), true)
+	// Internal storage contracts exist only in Erigon; preserve them when the
+	// primary DB creates an account at the same address.
+	if !systemcontracts.IsSystemContractAddress(libcommon.Address(evmAddr)) {
+		s.intra.CreateAccount(libcommon.Address(evmAddr), true)
+	}
 }
 
 // SetNonce sets the nonce of the given address
@@ -141,14 +146,18 @@ func (s *ErigonStateDBAdapter) SubRefund(r uint64) {
 // SelfDestruct marks the given address for self-destruction
 func (s *ErigonStateDBAdapter) SelfDestruct(evmAddr common.Address) uint256.Int {
 	prev := s.StateDBAdapter.SelfDestruct(evmAddr)
-	s.intra.Selfdestruct(libcommon.Address(evmAddr))
+	if !systemcontracts.IsSystemContractAddress(libcommon.Address(evmAddr)) {
+		s.intra.Selfdestruct(libcommon.Address(evmAddr))
+	}
 	return prev
 }
 
 // SelfDestruct6780 marks the given address for self-destruction
 func (s *ErigonStateDBAdapter) SelfDestruct6780(evmAddr common.Address) (uint256.Int, bool) {
 	prev, ok := s.StateDBAdapter.SelfDestruct6780(evmAddr)
-	s.intra.Selfdestruct6780(libcommon.Address(evmAddr))
+	if !systemcontracts.IsSystemContractAddress(libcommon.Address(evmAddr)) {
+		s.intra.Selfdestruct6780(libcommon.Address(evmAddr))
+	}
 	return prev, ok
 }
 
