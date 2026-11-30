@@ -20,6 +20,7 @@ import (
 	erigonlog "github.com/erigontech/erigon-lib/log/v3"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
@@ -29,6 +30,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/staking"
 	"github.com/iotexproject/iotex-core/v2/actpool"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
@@ -495,4 +497,82 @@ func TestMint_ErigonBundleDeadline(t *testing.T) {
 		}
 		return blk
 	})
+}
+
+// A migration withdraws native staking state before entering EVM Prepare.
+// Both an unstarted call and a contract failure must roll that withdrawal back.
+func TestMint_ErigonMigrateStakeRollback(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		gas    uint64
+		code   []byte
+		status iotextypes.ReceiptStatus
+	}{
+		{"intrinsic_gas", 10000, revertingCode("migration"), iotextypes.ReceiptStatus_ErrOutOfGas},
+		{"revert", 1000000, revertingCode("migration"), iotextypes.ReceiptStatus_ErrExecutionReverted},
+		{"out_of_gas", 100000, initCodeReturning(0xf3, []byte{0x5b, 0x60, 0, 0x56}), iotextypes.ReceiptStatus_ErrOutOfGas},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			forEachStore(t, func(t *testing.T, withHistory bool) *block.Block {
+				var env *poisonEnv
+				root := requireSameHistory(t, &env)
+				addr := identityset.Address(26).String()
+				contract, err := address.FromBytes(crypto.CreateAddress(common.BytesToAddress(identityset.Address(26).Bytes()), 0).Bytes())
+				require.NoError(t, err)
+				proposer, validator, _ := newPoisonMintEnv(t, &poisonProtocol{bad: map[string]bool{}}, withHistory, context.Background(),
+					withMainnetForks, withExecution, func(t *testing.T, e *poisonEnv) {
+						env = e
+						e.validatorHistory = withHistory
+						e.historyRoot = root
+						withStaking(t, e)
+						ctrl := gomock.NewController(t)
+						indexer := staking.NewMockContractStakingIndexer(ctrl)
+						indexer.EXPECT().ContractAddress().Return(contract).AnyTimes()
+						indexer.EXPECT().Height().Return(uint64(0), nil).AnyTimes()
+						indexer.EXPECT().StartHeight().Return(uint64(1000)).AnyTimes()
+						view := staking.NewMockContractStakeView(ctrl)
+						view.EXPECT().Fork().Return(view).AnyTimes()
+						view.EXPECT().Wrap().Return(view).AnyTimes()
+						view.EXPECT().IsDirty().Return(false).AnyTimes()
+						view.EXPECT().CreatePreStates(gomock.Any()).Return(nil).AnyTimes()
+						view.EXPECT().Handle(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+						view.EXPECT().AddBlockReceipts(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+						view.EXPECT().Commit(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+						view.EXPECT().Migrate(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+						view.EXPECT().Revise(gomock.Any()).AnyTimes()
+						indexer.EXPECT().LoadStakeView(gomock.Any(), gomock.Any()).Return(view, nil).AnyTimes()
+						processor := staking.NewMockEventProcessor(ctrl)
+						processor.EXPECT().ProcessReceipts(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+						indexer.EXPECT().CreateEventProcessor(gomock.Any(), gomock.Any()).Return(processor).AnyTimes()
+						staking.WithContractStakingIndexerV3(indexer)(staking.FindProtocol(e.registry))
+					})
+				f := &rollbackFixture{proposer: proposer, validator: validator, ctx: gasFieldCtx(*env.cfg, protocol.TipInfo{}), price: int64(action.InitialBaseFee)}
+				requireEVMForks(t, f.ctx)
+				register, err := action.NewCandidateRegister("migrate", addr, addr, addr, unit.ConvertIotxToRau(1200000).String(), 1, true, nil)
+				require.NoError(t, err)
+				stake, err := action.NewCreateStake("migrate", unit.ConvertIotxToRau(100).String(), 1, true, nil)
+				require.NoError(t, err)
+				setup := []*action.SealedEnvelope{
+					signFrom(t, 26, 0, f.price, 1000000, execTo(action.EmptyAddress, big.NewInt(0), tc.code)),
+					signFrom(t, 26, 1, f.price, 1000000, func(b *action.EnvelopeBuilder) *action.EnvelopeBuilder { return b.SetAction(register) }),
+					signFrom(t, 26, 2, f.price, 1000000, func(b *action.EnvelopeBuilder) *action.EnvelopeBuilder { return b.SetAction(stake) }),
+				}
+				blk := f.mint(t, newDiffActPool(t, map[string][]*action.SealedEnvelope{addr: setup}))
+				requireBlockActions(t, blk, setup...)
+				for _, receipt := range blk.Receipts {
+					require.Equal(t, uint64(iotextypes.ReceiptStatus_Success), receipt.Status)
+				}
+				require.Equal(t, contract.String(), blk.Receipts[0].ContractAddress)
+				// Repeat in a later block: the bucket must still exist after failure.
+				for nonce := uint64(3); nonce <= 4; nonce++ {
+					f.ctx = gasFieldCtx(*env.cfg, tipOf(blk))
+					migrate := signFrom(t, 26, nonce, f.price, tc.gas, func(b *action.EnvelopeBuilder) *action.EnvelopeBuilder { return b.SetAction(action.NewMigrateStake(1)) })
+					blk = f.mint(t, newDiffActPool(t, map[string][]*action.SealedEnvelope{addr: {migrate}}))
+					requireBlockActions(t, blk, migrate)
+					require.Equal(t, uint64(tc.status), blk.Receipts[0].Status)
+				}
+				return blk
+			})
+		})
+	}
 }

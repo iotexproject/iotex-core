@@ -6,6 +6,8 @@ import (
 	"io"
 	"math/big"
 
+	erigonchain "github.com/erigontech/erigon-lib/chain"
+	libcommon "github.com/erigontech/erigon-lib/common"
 	"github.com/erigontech/erigon-lib/common/datadir"
 	"github.com/erigontech/erigon-lib/kv"
 	"github.com/erigontech/erigon-lib/kv/mdbx"
@@ -223,7 +225,15 @@ func (store *ErigonWorkingSetStore) FinalizeTx(ctx context.Context) error {
 	}
 	chainRules := chainCfg.Rules(new(big.Int).SetUint64(blkCtx.BlockHeight), g.IsSumatra(blkCtx.BlockHeight), uint64(blkCtx.BlockTimeStamp.Unix()))
 	rules := evm.NewErigonRules(&chainRules)
-	return store.backend.intraBlockState.FinalizeTx(rules, erigonstate.NewNoopWriter())
+	intra := store.backend.intraBlockState
+	if err := intra.FinalizeTx(rules, erigonstate.NewNoopWriter()); err != nil {
+		return err
+	}
+	// Erigon FinalizeTx clears the journal, but leaves accessList and transient
+	// storage intact. Reset both here at the safe transaction boundary (journal
+	// is empty) rather than inside a rollback scope.
+	intra.Prepare(&erigonchain.Rules{IsBerlin: true}, libcommon.Address{}, libcommon.Address{}, nil, nil, nil, nil)
+	return nil
 }
 
 // Finalize finalizes the ErigonWorkingSetStore

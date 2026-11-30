@@ -6,7 +6,6 @@ import (
 
 	erigonchain "github.com/erigontech/erigon-lib/chain"
 	libcommon "github.com/erigontech/erigon-lib/common"
-	types2 "github.com/erigontech/erigon-lib/types"
 	erigonstate "github.com/erigontech/erigon/core/state"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/tracing"
@@ -168,28 +167,36 @@ func (s *ErigonStateDBAdapter) AddSlotToAccessList(addr common.Address, slot com
 // Prepare prepares the state database
 func (s *ErigonStateDBAdapter) Prepare(rules params.Rules, sender, coinbase common.Address, dest *common.Address, precompiles []common.Address, txAccesses types.AccessList) {
 	s.StateDBAdapter.Prepare(rules, sender, coinbase, dest, precompiles, txAccesses)
-	var (
-		d      *libcommon.Address
-		prec   = make([]libcommon.Address, len(precompiles))
-		access = types2.AccessList{}
-	)
-	if dest != nil {
-		d = new(libcommon.Address)
-		*d = libcommon.Address(*dest)
-	}
-	for i, p := range precompiles {
-		prec[i] = libcommon.Address(p)
-	}
-	for _, a := range txAccesses {
-		acl := types2.AccessTuple{
-			Address: libcommon.Address(a.Address),
+	// State-manager snapshots can precede this call (notably MigrateStake's
+	// withdrawal). Replacing intra's access list would invalidate their journal.
+	// Only system-contract gas uses this list; user EVM gas uses the adapter's
+	// per-execution list above. System calls run with unlimited gas.
+	if rules.IsBerlin {
+		s.intra.AddAddressToAccessList(libcommon.Address(sender))
+		if dest != nil {
+			s.intra.AddAddressToAccessList(libcommon.Address(*dest))
 		}
-		for _, s := range a.StorageKeys {
-			acl.StorageKeys = append(acl.StorageKeys, libcommon.Hash(s))
+		for _, addr := range precompiles {
+			s.intra.AddAddressToAccessList(libcommon.Address(addr))
 		}
-		access = append(access, acl)
+		for _, access := range txAccesses {
+			s.intra.AddAddressToAccessList(libcommon.Address(access.Address))
+			for _, slot := range access.StorageKeys {
+				s.intra.AddSlotToAccessList(libcommon.Address(access.Address), libcommon.Hash(slot))
+			}
+		}
+		if rules.IsShanghai {
+			s.intra.AddAddressToAccessList(libcommon.Address(coinbase))
+		}
 	}
-	s.intra.Prepare(NewErigonRules(&rules), libcommon.Address(sender), libcommon.Address(coinbase), d, prec, access, nil)
+	if rules.IsPrague && dest != nil {
+		if delegated, ok := s.intra.GetDelegatedDesignation(libcommon.Address(*dest)); ok {
+			s.intra.AddAddressToAccessList(delegated)
+		}
+	}
+	// User transient storage belongs to the fresh StateDBAdapter. Erigon's
+	// transient storage is reset by the store after FinalizeTx, when resetting
+	// it cannot invalidate an outstanding state-manager snapshot.
 }
 
 // GetCode gets the code saved in hash
