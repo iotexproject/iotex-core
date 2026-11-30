@@ -459,8 +459,12 @@ func (d *IotxDispatcher) dispatchMsg(message *message) {
 			}
 		}
 	case *iotextypes.Block:
-		if err := subscriber.HandleBlock(message.ctx, message.peer, msg); err != nil {
-			log.L().Error("Fail to handle the block.", zap.Error(err))
+		if err := subscriber.HandleBlock(withBlockDelivery(message.ctx, message.peerInfo == nil), message.peer, msg); err != nil {
+			logBlockError := log.L().Error
+			if message.peerInfo != nil {
+				logBlockError = log.L().Debug
+			}
+			logBlockError("Fail to handle the block.", zap.String("peer", message.peer), zap.Uint64("height", msg.GetHeader().GetCore().GetHeight()), zap.String("error", boundedBlockError(err)))
 		}
 	case *iotextypes.NodeInfo:
 		if err := subscriber.HandleNodeInfo(message.ctx, message.peer, msg); err != nil {

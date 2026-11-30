@@ -10,6 +10,7 @@ import (
 	"crypto/ecdsa"
 	"errors"
 	"math/big"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +21,8 @@ import (
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/iotexproject/iotex-core/v2/action"
@@ -28,6 +31,8 @@ import (
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/blocksync"
 	"github.com/iotexproject/iotex-core/v2/consensus"
+	"github.com/iotexproject/iotex-core/v2/dispatcher"
+	"github.com/iotexproject/iotex-core/v2/p2p"
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
 	"github.com/iotexproject/iotex-core/v2/test/mock/mock_actpool"
 	"github.com/iotexproject/iotex-core/v2/test/mock/mock_blockchain"
@@ -202,7 +207,7 @@ func TestHandleBlockAllowsOutOfOrderSync(t *testing.T) {
 	chain.EXPECT().EvmNetworkID().Return(uint32(4689)).AnyTimes()
 	chain.EXPECT().Context(gomock.Any()).DoAndReturn(func(ctx context.Context) (context.Context, error) { return ctx, nil }).AnyTimes()
 	syncer := mock_blocksync.NewMockBlockSync(ctrl)
-	cs := &ChainService{chain: chain, blocksync: syncer, consensus: headerCheckingConsensus{check: func(*block.Header) error {
+	cs := &ChainService{chain: chain, blocksync: &matchingBlockSync{BlockSync: syncer}, consensus: headerCheckingConsensus{check: func(*block.Header) error {
 		t.Fatal("unicast must not check eligibility against the local tip")
 		return nil
 	}}}
@@ -238,13 +243,13 @@ func TestHandleBlockRecoversInvalidBroadcast(t *testing.T) {
 	chain.EXPECT().Context(gomock.Any()).Return(context.Background(), nil)
 	syncer := mock_blocksync.NewMockBlockSync(ctrl)
 	syncer.EXPECT().ProcessBlock(gomock.Any(), "honest", gomock.Any()).Return(nil)
-	cs := &ChainService{chain: chain, blocksync: syncer, consensus: headerCheckingConsensus{check: func(*block.Header) error { return nil }}}
+	cs := &ChainService{chain: chain, blocksync: &matchingBlockSync{BlockSync: syncer}, consensus: headerCheckingConsensus{check: func(*block.Header) error { return nil }}}
 	blk, err := block.NewBuilder(block.RunnableActions{}).SetHeight(11).SetTimestamp(time.Unix(10, 0)).SignAndBuild(identityset.PrivateKey(0))
 	require.NoError(t, err)
 	junk := blk.ConvertToBlockPb()
 	junk.Body.Actions = []*iotextypes.Action{{}}
 	require.NoError(t, cs.ValidateBlockBroadcast(junk))
-	require.Error(t, cs.HandleBlock(context.Background(), "peer-a", junk))
+	require.Error(t, cs.HandleBlock(dispatcher.WithBlockBroadcast(context.Background()), "peer-a", junk))
 	require.ErrorIs(t, cs.ValidateBlockBroadcast(junk), ErrBlockAlreadySeen)
 	require.NoError(t, cs.HandleBlock(context.Background(), "honest", blk.ConvertToBlockPb()))
 }
@@ -319,4 +324,167 @@ func TestValidateBlockBroadcastReportsAheadHeightToSync(t *testing.T) {
 	require.EqualError(t, cs.ValidateBlockBroadcast(unsigned), "invalid block signature")
 	// Only the signed header that is ahead of the parent is reported.
 	require.Equal(t, []uint64{1000}, bs.observed)
+}
+
+// Explicit opt-in for unit tests that exercise delivery after request matching.
+type matchingBlockSync struct{ blocksync.BlockSync }
+
+func (*matchingBlockSync) MatchesPendingRequest(peer string, height uint64) bool {
+	return peer == "peer" || peer == "honest"
+}
+
+func TestHandleBlockUnsolicitedBeforeDecode(t *testing.T) {
+	chain := mock_blockchain.NewMockBlockchain(gomock.NewController(t))
+	chain.EXPECT().TipHeight().Return(uint64(10)).AnyTimes()
+	// No EvmNetworkID expectation: even entering the decode path fails the test.
+	blk, err := block.NewTestingBuilder().SetHeight(12).SignAndBuild(identityset.PrivateKey(0))
+	require.NoError(t, err)
+	transfer := action.NewTransfer(big.NewInt(1), identityset.Address(1).String(), nil)
+	act, err := action.Sign((&action.EnvelopeBuilder{}).SetNonce(1).SetGasLimit(10000).SetGasPrice(big.NewInt(1)).SetAction(transfer).Build(), identityset.PrivateKey(0))
+	require.NoError(t, err)
+	pb := blk.ConvertToBlockPb()
+	for i := 0; i < 9999; i++ {
+		pb.Body.Actions = append(pb.Body.Actions, act.Proto())
+	}
+	for _, syncer := range []blocksync.BlockSync{nil, mock_blocksync.NewMockBlockSync(gomock.NewController(t)), blocksync.NewDummyBlockSyncer(), &matchingBlockSync{}} {
+		cs := &ChainService{chain: chain, blocksync: syncer}
+		require.EqualError(t, cs.HandleBlock(context.Background(), "unsolicited", pb), "unsolicited unicast block")
+	}
+}
+
+func TestHandleBlockBroadcastWindowAndDelivery(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	chain := mock_blockchain.NewMockBlockchain(ctrl)
+	chain.EXPECT().TipHeight().Return(uint64(10)).AnyTimes()
+	chain.EXPECT().EvmNetworkID().Return(uint32(4689)).Times(1)
+	chain.EXPECT().Context(gomock.Any()).Return(context.Background(), nil)
+	syncer := mock_blocksync.NewMockBlockSync(ctrl)
+	syncer.EXPECT().ProcessBlock(gomock.Any(), "gossip", gomock.Any()).Return(nil)
+	observed := &observingBlockSync{BlockSync: syncer}
+	cs := &ChainService{chain: chain, blocksync: observed, syncBufferSize: 200}
+	for _, height := range []uint64{11, 211} {
+		blk, err := block.NewTestingBuilder().SetHeight(height).SignAndBuild(identityset.PrivateKey(0))
+		require.NoError(t, err)
+		pb := blk.ConvertToBlockPb()
+		if height == 11 {
+			require.NoError(t, cs.ValidateBlockBroadcast(pb))
+		} else {
+			require.ErrorIs(t, cs.ValidateBlockBroadcast(pb), ErrBlockParentUnavailable)
+		} // NOOP consensus
+		err = cs.HandleBlock(dispatcher.WithBlockBroadcast(context.Background()), "gossip", pb)
+		if height == 11 {
+			require.NoError(t, err)
+		} else {
+			require.EqualError(t, err, "block height outside sync window")
+		}
+	}
+	require.Equal(t, []uint64{211, 211}, observed.observed)
+}
+
+type blockingAgent struct {
+	p2p.Agent
+	blocked []string
+}
+
+func (a *blockingAgent) BlockPeer(peer string) { a.blocked = append(a.blocked, peer) }
+
+func TestHandleBlockDecodeErrorDoesNotBlockPeer(t *testing.T) {
+	for _, delivery := range []string{"unicast", "broadcast"} {
+		t.Run(delivery, func(t *testing.T) {
+			chain := mock_blockchain.NewMockBlockchain(gomock.NewController(t))
+			chain.EXPECT().TipHeight().Return(uint64(10))
+			chain.EXPECT().EvmNetworkID().Return(uint32(4689))
+			agent := &blockingAgent{}
+			cs := &ChainService{chain: chain, blocksync: &matchingBlockSync{}, p2pAgent: agent}
+			blk, err := block.NewTestingBuilder().SetHeight(11).SignAndBuild(identityset.PrivateKey(0))
+			require.NoError(t, err)
+			pb := blk.ConvertToBlockPb()
+			const payload = "UNTRUSTED_TRANSFER_AMOUNT_7391"
+			pb.Body.Actions = []*iotextypes.Action{{Signature: make([]byte, 65), Core: &iotextypes.ActionCore{
+				Action: &iotextypes.ActionCore_Transfer{Transfer: &iotextypes.Transfer{Amount: payload + strings.Repeat("invalid", 300000)}},
+			}}}
+			_, rawErr := block.NewDeserializer(4689).FromBlockProto(pb)
+			require.Error(t, rawErr)
+			require.Contains(t, rawErr.Error(), payload)
+			require.Greater(t, len(rawErr.Error()), 2000000)
+			core, logs := observer.New(zap.DebugLevel)
+			restore := zap.ReplaceGlobals(zap.New(core))
+			defer restore()
+			ctx := context.Background()
+			if delivery == "broadcast" {
+				ctx = dispatcher.WithBlockBroadcast(ctx)
+			}
+			err = cs.HandleBlock(ctx, "peer", pb)
+			require.EqualError(t, err, "failed to deserialize block")
+			require.NotContains(t, err.Error(), payload)
+			require.Empty(t, agent.blocked)
+			require.Equal(t, 1, logs.Len())
+			entry := logs.All()[0]
+			require.Equal(t, "failed to deserialize block", entry.Message)
+			require.NotContains(t, entry.Message, payload)
+			require.Equal(t, map[string]interface{}{
+				"peer": "peer", "height": uint64(11), "delivery": delivery,
+			}, entry.ContextMap())
+		})
+	}
+}
+
+func TestHandleBlockEIP155ChainIDMismatchDoesNotBlockPeer(t *testing.T) {
+	const remoteEVMChainID = 4689
+	const localEVMChainID = 4690
+	sk := identityset.PrivateKey(0)
+	envelope := (&action.EnvelopeBuilder{}).SetNonce(1).SetGasLimit(10000).
+		SetGasPrice(big.NewInt(1)).
+		SetAction(action.NewTransfer(big.NewInt(1), identityset.Address(1).String(), nil)).Build()
+	ethTx, err := envelope.ToEthTx()
+	require.NoError(t, err)
+	signer, err := action.NewEthSigner(iotextypes.Encoding_ETHEREUM_EIP155, remoteEVMChainID)
+	require.NoError(t, err)
+	sig, err := sk.Sign(signer.Hash(ethTx).Bytes())
+	require.NoError(t, err)
+	act, err := (&action.Deserializer{}).SetEvmNetworkID(remoteEVMChainID).ActionToSealedEnvelope(&iotextypes.Action{
+		Core: envelope.Proto(), SenderPubKey: sk.PublicKey().Bytes(), Signature: sig,
+		Encoding: iotextypes.Encoding_ETHEREUM_EIP155,
+	})
+	require.NoError(t, err)
+	require.NoError(t, act.VerifySignature())
+	blk, err := block.NewTestingBuilder().SetHeight(11).AddActions(act).SignAndBuild(sk)
+	require.NoError(t, err)
+	pb := blk.ConvertToBlockPb()
+	_, err = block.NewDeserializer(remoteEVMChainID).FromBlockProto(pb)
+	require.NoError(t, err)
+	_, err = block.NewDeserializer(localEVMChainID).FromBlockProto(pb)
+	require.ErrorIs(t, err, action.ErrInvalidSender)
+
+	chain := mock_blockchain.NewMockBlockchain(gomock.NewController(t))
+	chain.EXPECT().TipHeight().Return(uint64(10))
+	chain.EXPECT().EvmNetworkID().Return(uint32(localEVMChainID))
+	agent := &blockingAgent{}
+	cs := &ChainService{chain: chain, blocksync: &matchingBlockSync{}, p2pAgent: agent}
+	require.EqualError(t, cs.HandleBlock(context.Background(), "honest", pb), "failed to deserialize block")
+	require.Empty(t, agent.blocked)
+}
+
+func TestHandleBlockActionLimitAtVanuatu(t *testing.T) {
+	g := genesis.TestDefault()
+	g.VanuatuBlockHeight = 100
+	for _, height := range []uint64{99, 100} {
+		chain := mock_blockchain.NewMockBlockchain(gomock.NewController(t))
+		chain.EXPECT().TipHeight().Return(uint64(90))
+		chain.EXPECT().Genesis().Return(g)
+		if height == 99 {
+			chain.EXPECT().EvmNetworkID().Return(uint32(4689))
+		}
+		cs := &ChainService{chain: chain, blocksync: &matchingBlockSync{}}
+		blk, err := block.NewTestingBuilder().SetHeight(height).SignAndBuild(identityset.PrivateKey(0))
+		require.NoError(t, err)
+		pb := blk.ConvertToBlockPb()
+		pb.Body.Actions = make([]*iotextypes.Action, maxLiveBlockActions+1)
+		err = cs.HandleBlock(context.Background(), "peer", pb)
+		if height == 100 {
+			require.EqualError(t, err, "too many live block actions")
+		} else {
+			require.EqualError(t, err, "failed to deserialize block") // historical body reaches decoder
+		}
+	}
 }

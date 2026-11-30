@@ -39,6 +39,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/blockindex"
 	"github.com/iotexproject/iotex-core/v2/blocksync"
 	"github.com/iotexproject/iotex-core/v2/consensus"
+	"github.com/iotexproject/iotex-core/v2/dispatcher"
 	"github.com/iotexproject/iotex-core/v2/nodeinfo"
 	"github.com/iotexproject/iotex-core/v2/p2p"
 	"github.com/iotexproject/iotex-core/v2/pkg/lifecycle"
@@ -48,7 +49,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/systemcontractindex/stakingindex"
 )
 
-// maxLiveBlockActions applies only to gossip admission, never sync or replay.
+// maxLiveBlockActions bounds live ingress; historical sync before Vanuatu is exempt.
 const maxLiveBlockActions = 10000
 
 var (
@@ -92,6 +93,7 @@ type ChainService struct {
 	lifecycle                lifecycle.Lifecycle
 	actpool                  actpool.ActPool
 	blocksync                blocksync.BlockSync
+	syncBufferSize           uint64
 	consensus                consensus.Consensus
 	chain                    blockchain.Blockchain
 	factory                  factory.Factory
@@ -309,23 +311,62 @@ func (cs *ChainService) HandleBlock(ctx context.Context, peer string, pbBlock *i
 	// quorum are checked at commit against the correct parent state.
 	var header block.Header
 	if err := header.LoadFromBlockHeaderProto(pbBlock.GetHeader()); err != nil {
-		return err
+		// Header decoder errors (e.g. timestamppb.CheckValid) can echo retained
+		// unknown fields into the error text; return a fixed category instead.
+		return errors.New("failed to deserialize block header")
 	}
-	if header.Height() <= cs.chain.TipHeight() {
+	tip := cs.chain.TipHeight()
+	if header.Height() <= tip {
 		return errors.New("block height already committed")
 	}
 	if !header.VerifySignature() {
 		return errors.New("invalid block signature")
 	}
+	if header.Height()-tip > cs.blockSyncWindow() {
+		if dispatcher.IsBlockBroadcast(ctx) {
+			if o, ok := cs.blocksync.(interface{ ObserveHeight(uint64) }); ok {
+				o.ObserveHeight(header.Height())
+			}
+		}
+		return errors.New("block height outside sync window")
+	}
+	if len(pbBlock.GetBody().GetActions()) > maxLiveBlockActions {
+		g := cs.chain.Genesis()
+		if g.IsVanuatu(header.Height()) {
+			return errors.New("too many live block actions")
+		}
+	}
+	if !dispatcher.IsBlockBroadcast(ctx) {
+		matcher, ok := cs.blocksync.(interface{ MatchesPendingRequest(string, uint64) bool })
+		if !ok || !matcher.MatchesPendingRequest(peer, header.Height()) {
+			return errors.New("unsolicited unicast block")
+		}
+	}
 	blk, err := block.NewDeserializer(cs.chain.EvmNetworkID()).FromBlockProto(pbBlock)
 	if err != nil {
-		return err
+		delivery := "unicast"
+		if dispatcher.IsBlockBroadcast(ctx) {
+			delivery = "broadcast"
+		}
+		// Decoder errors can contain untrusted payload bytes. Neither log nor
+		// wrap them, even with truncation.
+		const category = "failed to deserialize block"
+		log.L().Debug(category, zap.String("peer", peer), zap.Uint64("height", header.Height()), zap.String("delivery", delivery))
+		return errors.New(category)
 	}
 	ctx, err = cs.chain.Context(ctx)
 	if err != nil {
 		return err
 	}
 	return cs.blocksync.ProcessBlock(ctx, peer, blk)
+}
+
+// blockSyncWindow also supports directly constructed services in tests.
+func (cs *ChainService) blockSyncWindow() uint64 {
+	if cs.syncBufferSize != 0 {
+		return cs.syncBufferSize
+	}
+	return blocksync.DefaultConfig.BufferSize
 }
 
 // HandleSyncRequest handles incoming sync request.
@@ -475,12 +516,14 @@ func (cs *ChainService) ValidateConsensusBroadcast(msg *iotextypes.ConsensusMess
 	return nil
 }
 
-// ValidateBlockBroadcast authenticates gossip before body decoding. Its height,
-// action-count and replay limits must never be applied to unicast sync responses.
+// ValidateBlockBroadcast authenticates gossip before body decoding. Its parent
+// eligibility and replay checks are separate from outstanding unicast requests.
 func (cs *ChainService) ValidateBlockBroadcast(pbBlock *iotextypes.Block) error {
 	var header block.Header
 	if err := header.LoadFromBlockHeaderProto(pbBlock.GetHeader()); err != nil {
-		return err
+		// Header decoder errors (e.g. timestamppb.CheckValid) can echo retained
+		// unknown fields into the error text; return a fixed category instead.
+		return errors.New("failed to deserialize block header")
 	}
 	tip := cs.chain.TipHeight()
 	if header.Height() <= tip {
@@ -491,6 +534,14 @@ func (cs *ChainService) ValidateBlockBroadcast(pbBlock *iotextypes.Block) error 
 	}
 	if !header.VerifySignature() {
 		return errors.New("invalid block signature")
+	}
+	// Observe before the dispatcher queue filter can drop a distant block.
+	// NOOP/non-RollDPoS nodes have no header validator to supply this hint.
+	if header.Height()-tip > cs.blockSyncWindow() {
+		if o, ok := cs.blocksync.(interface{ ObserveHeight(uint64) }); ok {
+			o.ObserveHeight(header.Height())
+		}
+		return ErrBlockParentUnavailable
 	}
 	var validator interface{ ValidateBlockHeader(*block.Header) error }
 	if ic, ok := cs.consensus.(*consensus.IotxConsensus); ok {

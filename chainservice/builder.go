@@ -686,6 +686,7 @@ func commitSyncedBlock(
 }
 
 func (builder *Builder) buildBlockSyncer() error {
+	builder.cs.syncBufferSize = builder.cfg.BlockSync.BufferSize
 	if builder.cs.blocksync != nil {
 		return nil
 	}

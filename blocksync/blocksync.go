@@ -63,8 +63,10 @@ type (
 
 	// blockSyncer implements BlockSync interface
 	blockSyncer struct {
-		cfg Config
-		buf *blockBuffer
+		cfg       Config
+		pendingMu sync.Mutex
+		pending   map[string]map[uint64]pendingAllowance
+		buf       *blockBuffer
 
 		tipHeightHandler     TipHeight
 		blockByHeightHandler BlockByHeight
@@ -280,6 +282,13 @@ func (bs *blockSyncer) sync() {
 }
 
 func (bs *blockSyncer) requestBlock(ctx context.Context, start uint64, end uint64, repeat int) {
+	if end < start {
+		return
+	}
+	// Large configured intervals progress in bounded chunks on successive ticks.
+	if end-start >= maxPendingPerPeer {
+		end = start + maxPendingPerPeer - 1
+	}
 	peers, err := bs.p2pNeighbor()
 	if err != nil {
 		log.L().Error("failed to get neighbours", zap.Error(err))
@@ -304,6 +313,12 @@ func (bs *blockSyncer) requestBlock(ctx context.Context, start uint64, end uint6
 			}
 		}
 		if peer == nil {
+			continue
+		}
+		// Register before sending: a response can arrive before Unicast returns.
+		// Failed sends retain only a bounded, expiring allowance; a transport
+		// error does not prove that the remote peer did not receive the request.
+		if !bs.recordPendingRequest(peer.ID.String(), start, end, time.Now()) {
 			continue
 		}
 		if err := bs.unicastOutbound(
