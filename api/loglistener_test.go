@@ -295,3 +295,77 @@ func TestReceiptsBloomCache(t *testing.T) {
 	r.False(bf2.Exist(tp[:]))
 	r.NotSame(bf1, bf2)
 }
+
+func TestWeb3LogListenerBloomFalsePositivesDoNotFillQueue(t *testing.T) {
+	r := require.New(t)
+	address := identityset.Address(1).String()
+	topic := hash.Hash256b([]byte("matching"))
+	filter := logfilter.NewLogFilter(&iotexapi.LogsFilter{
+		Address: []string{address},
+		Topics:  []*iotexapi.Topics{{Topic: [][]byte{topic[:]}}},
+	})
+	matching := &action.Log{Address: address, Topics: action.Topics{topic}}
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	got := make(chan *streamResponse, 2)
+	ll := newWeb3LogListener(filter, func(in interface{}) (int, error) {
+		resp := in.(*streamResponse)
+		if resp.id == "seed" {
+			close(entered)
+		}
+		<-release
+		got <- resp
+		return 0, nil
+	})
+	t.Cleanup(func() {
+		ll.Exit()
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		<-ll.sender.done
+	})
+
+	// Hold the writer in its handler so queue usage is deterministic.
+	r.NoError(ll.Respond("seed", buildBlockWithLogs(t, matching)))
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("writer did not start")
+	}
+	for i := 0; i < 32; i++ {
+		blk := buildBlockWithLogs(t,
+			&action.Log{Address: address, Topics: action.Topics{hash.Hash256b([]byte("other"))}},
+			&action.Log{Address: identityset.Address(2).String(), Topics: action.Topics{topic}},
+		)
+		r.True(filter.ExistInBloomFilter(_receiptsBloom.get(blk)))
+		for _, log := range blk.Receipts[0].Logs() {
+			r.False(filter.MatchesLog(log.ConvertToLogPb()))
+		}
+		r.NoError(ll.Respond("nonmatching", blk))
+	}
+	r.Empty(ll.sender.queue, "non-matching blocks must consume no queue slots")
+	blk := buildBlockWithLogs(t, matching)
+	r.NoError(ll.Respond("matching", blk))
+	r.Len(ll.sender.queue, 1)
+	close(release)
+	for _, id := range []string{"seed", "matching"} {
+		select {
+		case resp := <-got:
+			r.Equal(id, resp.id)
+			result := resp.result.(*getLogsResult)
+			r.Same(matching, result.log)
+			if id == "matching" {
+				r.Equal(blk.HashBlock(), result.blockHash)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for matching log")
+		}
+	}
+	select {
+	case <-ll.sender.closed:
+		t.Fatal("subscription was dropped")
+	default:
+	}
+}

@@ -41,6 +41,12 @@ func NewLogFilter(in *iotexapi.LogsFilter) *LogFilter {
 	}
 }
 
+// Constraints returns the address alternatives and positional topic constraints.
+// The returned slices and their contents are read-only.
+func (l *LogFilter) Constraints() ([]string, []*iotexapi.Topics) {
+	return l.pbFilter.Address, l.pbFilter.Topics
+}
+
 // MatchLogs returns matching logs in a given block
 func (l *LogFilter) MatchLogs(receipts []*action.Receipt) []*action.Log {
 	res := []*action.Log{}

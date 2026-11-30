@@ -72,7 +72,8 @@ func newStreamSender(kind string, handle streamHandler, errChan chan error) *str
 //
 // gRPC log subscriptions also have an item budget when logs are already pending.
 // An empty sender accepts one block of any size so a large block alone cannot
-// evict a healthy reader. WebSocket subscriptions only use the block-group cap.
+// evict a healthy reader. WebSocket log groups hold one shared block reference,
+// so the block-group cap bounds their backlog without per-log allocations.
 func (s *streamSender) enqueue(msgs ...interface{}) error {
 	if len(msgs) == 0 {
 		return nil

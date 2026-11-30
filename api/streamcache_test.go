@@ -108,15 +108,20 @@ func TestGRPCLogListenersShareLogs(t *testing.T) {
 	require.Equal(t, []byte("first"), first.Log.Data)
 	require.Equal(t, []byte("second"), second.Log.Data)
 	require.Same(t, second.Log, receive(filtered).Log)
+	// WebSocket block items use these same entries and protobuf conversions.
+	shared, _ := _streamLogs.get(blk)
+	require.Same(t, second.Log, shared[1].pb)
+	require.Same(t, blk.Receipts[0].Logs()[1], shared[1].log)
 	blkHash := blk.HashBlock()
 	require.Equal(t, blkHash[:], second.Log.BlkHash)
 
 	// Replacing the single slot must not mutate logs still queued by a subscriber.
 	next := buildBlockWithLogs(t, &action.Log{Data: []byte("next")})
-	nextLogs := _streamLogs.get(next)
+	nextLogs, _ := _streamLogs.get(next)
 	require.Len(t, nextLogs, 1)
-	require.NotSame(t, first.Log, nextLogs[0])
-	require.Empty(t, _streamLogs.get(buildBlockWithLogs(t)))
+	require.NotSame(t, first.Log, nextLogs[0].pb)
+	emptyLogs, _ := _streamLogs.get(buildBlockWithLogs(t))
+	require.Empty(t, emptyLogs)
 	require.Equal(t, []byte("first"), first.Log.Data)
 	require.Equal(t, blkHash[:], first.Log.BlkHash)
 }
