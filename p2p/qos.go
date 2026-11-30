@@ -9,19 +9,21 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/iotexproject/go-pkgs/cache/lru"
 )
 
 type (
 	// Qos metrics
 	Qos struct {
-		lock                  sync.RWMutex
+		lock                  sync.Mutex // protects metrics, including LRU lookups that update recency
 		broadcastSendCount    uint64
 		broadcastSendSuccess  uint64
 		broadcastRecvCount    uint64
 		lastActiveBroadcastTs int64 // in nano-second
 		lastActiveUnicastTs   int64 // in nano-second
 		timeout               time.Duration
-		metrics               map[string]*transmitMetric
+		metrics               *lru.Cache
 	}
 
 	transmitMetric struct {
@@ -37,7 +39,7 @@ func NewQoS(now time.Time, timeout time.Duration) *Qos {
 		lastActiveBroadcastTs: now.UnixNano(),
 		lastActiveUnicastTs:   now.UnixNano(),
 		timeout:               timeout,
-		metrics:               make(map[string]*transmitMetric),
+		metrics:               lru.New(_unicastLimiterCacheSize),
 	}
 }
 
@@ -70,11 +72,12 @@ func (q *Qos) updateRecvBroadcast(t time.Time) {
 func (q *Qos) updateSendUnicast(peername string, t time.Time, success bool) {
 	q.lock.Lock()
 	defer q.lock.Unlock()
-	peer, exist := q.metrics[peername]
+	value, exist := q.metrics.Get(peername)
 	if !exist {
-		peer = new(transmitMetric)
-		q.metrics[peername] = peer
+		value = new(transmitMetric)
+		q.metrics.Add(peername, value)
 	}
+	peer := value.(*transmitMetric)
 	atomic.AddUint64(&peer.unicastSendCount, 1)
 	if success {
 		atomic.AddUint64(&peer.unicastSendSuccess, 1)
@@ -85,11 +88,12 @@ func (q *Qos) updateSendUnicast(peername string, t time.Time, success bool) {
 func (q *Qos) updateRecvUnicast(peername string, t time.Time) {
 	q.lock.Lock()
 	defer q.lock.Unlock()
-	peer, exist := q.metrics[peername]
+	value, exist := q.metrics.Get(peername)
 	if !exist {
-		peer = new(transmitMetric)
-		q.metrics[peername] = peer
+		value = new(transmitMetric)
+		q.metrics.Add(peername, value)
 	}
+	peer := value.(*transmitMetric)
 	atomic.AddUint64(&peer.unicastRecvCount, 1)
 	atomic.StoreInt64(&q.lastActiveUnicastTs, t.UnixNano())
 }
@@ -113,25 +117,27 @@ func (q *Qos) BroadcastRecvTotal() uint64 {
 
 // UnicastSendTotal returns the total amount of unicast sent to peer
 func (q *Qos) UnicastSendTotal(peername string) (uint64, bool) {
-	q.lock.RLock()
-	peer, exist := q.metrics[peername]
+	q.lock.Lock()
+	value, exist := q.metrics.Get(peername)
 	if !exist {
-		q.lock.RUnlock()
+		q.lock.Unlock()
 		return 0, false
 	}
-	q.lock.RUnlock()
+	peer := value.(*transmitMetric)
+	q.lock.Unlock()
 	return atomic.LoadUint64(&peer.unicastSendCount), true
 }
 
 // UnicastSendSuccessRate returns the unicast send success rate
 func (q *Qos) UnicastSendSuccessRate(peername string) (float64, bool) {
-	q.lock.RLock()
-	peer, exist := q.metrics[peername]
+	q.lock.Lock()
+	value, exist := q.metrics.Get(peername)
 	if !exist {
-		q.lock.RUnlock()
+		q.lock.Unlock()
 		return 0, false
 	}
-	q.lock.RUnlock()
+	peer := value.(*transmitMetric)
+	q.lock.Unlock()
 	success := atomic.LoadUint64(&peer.unicastSendSuccess)
 	total := atomic.LoadUint64(&peer.unicastSendCount)
 	return float64(success) / float64(total), true
@@ -139,12 +145,13 @@ func (q *Qos) UnicastSendSuccessRate(peername string) (float64, bool) {
 
 // UnicastRecvTotal returns the total amount of unicast received from peer
 func (q *Qos) UnicastRecvTotal(peername string) (uint64, bool) {
-	q.lock.RLock()
-	peer, exist := q.metrics[peername]
+	q.lock.Lock()
+	value, exist := q.metrics.Get(peername)
 	if !exist {
-		q.lock.RUnlock()
+		q.lock.Unlock()
 		return 0, false
 	}
-	q.lock.RUnlock()
+	peer := value.(*transmitMetric)
+	q.lock.Unlock()
 	return atomic.LoadUint64(&peer.unicastRecvCount), true
 }

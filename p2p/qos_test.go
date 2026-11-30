@@ -6,6 +6,7 @@
 package p2p
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -13,7 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestQosConcurrentUnicast(t *testing.T) {
+func TestQoSConcurrentUnicast(t *testing.T) {
 	q := NewQoS(time.Now(), time.Second)
 	var wg sync.WaitGroup
 	for range 4 {
@@ -45,7 +46,7 @@ func TestQosConcurrentUnicast(t *testing.T) {
 	require.EqualValues(t, 4000, received)
 }
 
-func TestQos(t *testing.T) {
+func TestQoS(t *testing.T) {
 	r := require.New(t)
 
 	now := time.Now()
@@ -109,4 +110,61 @@ func TestQos(t *testing.T) {
 	r.False(q.lostConnection())
 	time.Sleep(250 * time.Millisecond)
 	r.True(q.lostConnection())
+}
+
+func TestQoSMetricsBounded(t *testing.T) {
+	now := time.Now()
+	q := NewQoS(now, time.Second)
+	const trackedPeer = "tracked"
+	q.updateRecvUnicast(trackedPeer, now)
+	q.updateSendUnicast(trackedPeer, now, true)
+	q.updateSendUnicast(trackedPeer, now, false)
+
+	for i := 0; i < 2*_unicastLimiterCacheSize; i++ {
+		peer := fmt.Sprintf("peer-%d", i)
+		if i%2 == 0 {
+			q.updateRecvUnicast(peer, now)
+		} else {
+			q.updateSendUnicast(peer, now, true)
+		}
+		q.lock.Lock()
+		length := q.metrics.Len()
+		q.lock.Unlock()
+		require.LessOrEqual(t, length, _unicastLimiterCacheSize)
+
+		// Access keeps this peer tracked while older peers are evicted.
+		sent, ok := q.UnicastSendTotal(trackedPeer)
+		require.True(t, ok)
+		require.EqualValues(t, 2, sent)
+		received, ok := q.UnicastRecvTotal(trackedPeer)
+		require.True(t, ok)
+		require.EqualValues(t, 1, received)
+		rate, ok := q.UnicastSendSuccessRate(trackedPeer)
+		require.True(t, ok)
+		require.Equal(t, 0.5, rate)
+	}
+
+	q.lock.Lock()
+	length := q.metrics.Len()
+	q.lock.Unlock()
+	require.Equal(t, _unicastLimiterCacheSize, length)
+	_, ok := q.UnicastRecvTotal("peer-0")
+	require.False(t, ok)
+	_, ok = q.UnicastSendTotal("peer-1")
+	require.False(t, ok)
+	_, ok = q.UnicastSendSuccessRate("peer-1")
+	require.False(t, ok)
+
+	// Further updates retain the tracked peer's accumulated counts.
+	q.updateRecvUnicast(trackedPeer, now)
+	q.updateSendUnicast(trackedPeer, now, true)
+	sent, ok := q.UnicastSendTotal(trackedPeer)
+	require.True(t, ok)
+	require.EqualValues(t, 3, sent)
+	received, ok := q.UnicastRecvTotal(trackedPeer)
+	require.True(t, ok)
+	require.EqualValues(t, 2, received)
+	rate, ok := q.UnicastSendSuccessRate(trackedPeer)
+	require.True(t, ok)
+	require.Equal(t, float64(2)/3, rate)
 }
