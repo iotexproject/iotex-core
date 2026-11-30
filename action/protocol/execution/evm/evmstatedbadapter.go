@@ -72,6 +72,7 @@ type (
 		cachedContract             contractMap
 		cachedContractSnapshots    map[int]contractMap      // legacy unsorted snapshots
 		contractSnapshot           map[int]*journalRevision // snapshots of contracts
+		revertedSnapshots          map[int]struct{}
 		selfDestructed             deleteAccount            // account/contract calling SelfDestruct
 		selfDestructedSnapshot     map[int]*journalRevision // snapshots of SelfDestruct accounts
 		preimages                  preimageMap
@@ -286,6 +287,7 @@ func NewStateDBAdapter(
 		cachedContract:          make(contractMap),
 		contractChanges:         make(map[common.Address]struct{}),
 		contractSnapshot:        make(map[int]*journalRevision),
+		revertedSnapshots:       make(map[int]struct{}),
 		cachedContractSnapshots: make(map[int]contractMap),
 		selfDestructed:          make(deleteAccount),
 		selfDestructedSnapshot:  make(map[int]*journalRevision),
@@ -780,9 +782,11 @@ func (stateDB *StateDBAdapter) RevertToSnapshot(snapshot int) {
 		log.T(stateDB.ctx).Error("Failed to revert to snapshot.", zap.Int("snapshot", snapshot), stateDB.actionHashField())
 		return
 	}
+	_, alreadyReverted := stateDB.revertedSnapshots[snapshot]
 	deleteSnapshot := snapshot
 	if stateDB.fixRevertSnapshot {
 		deleteSnapshot++
+		stateDB.revertedSnapshots[snapshot] = struct{}{}
 	}
 	// restore gas refund
 	if !stateDB.manualCorrectGasRefund {
@@ -870,8 +874,31 @@ func (stateDB *StateDBAdapter) RevertToSnapshot(snapshot int) {
 			}
 		}
 	}
-	// restore modified contracts
-	if stateDB.disableSortCachedContracts {
+	// Restore only affected contracts on the first revert with active ordering.
+	// Retained snapshots can follow in-place mutations; repeated reverts must
+	// preserve the legacy full-cache clone and root reload.
+	var restoreAddrs []common.Address
+	if stateDB.fixSnapshotOrder && !stateDB.disableSortCachedContracts && !alreadyReverted {
+		stateDB.journalContracts(false)
+		changed := stateDB.contractJournal.revert(stateDB, stateDB.contractSnapshot[snapshot])
+		restoreAddrs = make([]common.Address, 0, len(changed))
+		for addr := range changed {
+			restoreAddrs = append(restoreAddrs, addr)
+		}
+		sortContractAddresses(restoreAddrs)
+		loadAddrs := restoreAddrs[:0]
+		for _, addr := range restoreAddrs {
+			c := stateDB.lastContractSnapshot[addr]
+			if c == nil {
+				delete(stateDB.cachedContract, addr)
+				continue
+			}
+			stateDB.cachedContract[addr] = cloneContract(c)
+			stateDB.trackContract(addr, stateDB.cachedContract[addr])
+			loadAddrs = append(loadAddrs, addr)
+		}
+		restoreAddrs = loadAddrs
+	} else if stateDB.disableSortCachedContracts {
 		// Give the retained snapshot its own live objects before loading roots.
 		// Unchanged snapshots may share immutable contract copies.
 		stateDB.lastContractSnapshot = stateDB.cachedContractSnapshots[snapshot]
@@ -890,7 +917,10 @@ func (stateDB *StateDBAdapter) RevertToSnapshot(snapshot int) {
 			stateDB.trackContract(addr, stateDB.cachedContract[addr])
 		}
 	}
-	for _, addr := range stateDB.cachedContractAddrs() {
+	if !stateDB.fixSnapshotOrder || stateDB.disableSortCachedContracts || alreadyReverted {
+		restoreAddrs = stateDB.cachedContractAddrs()
+	}
+	for _, addr := range restoreAddrs {
 		c := stateDB.cachedContract[addr]
 		if err := c.LoadRoot(); err != nil {
 			log.T(stateDB.ctx).Error("Failed to load root for contract.", zap.Error(err), log.Hex("addrHash", addr[:]), stateDB.actionHashField())
@@ -910,6 +940,7 @@ func (stateDB *StateDBAdapter) RevertToSnapshot(snapshot int) {
 				}
 				delete(stateDB.contractSnapshot, i)
 			}
+			delete(stateDB.revertedSnapshots, i)
 		}
 	}
 	// restore preimages
@@ -1418,6 +1449,7 @@ func (stateDB *StateDBAdapter) clear() {
 	stateDB.createdAccountJournal = mutationJournal{}
 	stateDB.cachedContract = make(contractMap)
 	stateDB.contractSnapshot = make(map[int]*journalRevision)
+	stateDB.revertedSnapshots = make(map[int]struct{})
 	stateDB.cachedContractSnapshots = make(map[int]contractMap)
 	stateDB.selfDestructed = make(deleteAccount)
 	stateDB.selfDestructedSnapshot = make(map[int]*journalRevision)

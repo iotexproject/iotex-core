@@ -123,9 +123,10 @@ func (m *mutation) apply(s *StateDBAdapter, undo bool) {
 		s.accessList.AddAddress(m.addr)
 	}
 }
-func (j *mutationJournal) revert(s *StateDBAdapter, revision *journalRevision) {
+func (j *mutationJournal) revert(s *StateDBAdapter, revision *journalRevision) map[common.Address]struct{} {
+	changed := make(map[common.Address]struct{})
 	if revision == nil {
-		return
+		return changed
 	}
 	a, b := j.head, revision.head
 	var redo []*mutation
@@ -137,6 +138,9 @@ func (j *mutationJournal) revert(s *StateDBAdapter, revision *journalRevision) {
 	}
 	for a != b {
 		if depth(a) >= depth(b) {
+			if a.kind == contractMutation {
+				changed[a.addr] = struct{}{}
+			}
 			a.apply(s, true)
 			a = a.parent
 		} else {
@@ -145,10 +149,14 @@ func (j *mutationJournal) revert(s *StateDBAdapter, revision *journalRevision) {
 		}
 	}
 	for i := len(redo) - 1; i >= 0; i-- {
+		if redo[i].kind == contractMutation {
+			changed[redo[i].addr] = struct{}{}
+		}
 		redo[i].apply(s, false)
 	}
 	j.head = revision.head
 	j.live = revision
+	return changed
 }
 
 func (s *StateDBAdapter) markContractChanged(addr common.Address) {
@@ -200,7 +208,7 @@ func (s *StateDBAdapter) journalContracts(flush bool) {
 	for addr := range s.contractChanges {
 		addrs = append(addrs, addr)
 	}
-	sort.Slice(addrs, func(i, j int) bool { return bytes.Compare(addrs[i][:], addrs[j][:]) < 0 })
+	sortContractAddresses(addrs)
 	for _, addr := range addrs {
 		c := s.cachedContract[addr]
 		var next Contract
@@ -265,4 +273,28 @@ func (s *StateDBAdapter) snapshotContracts() contractMap {
 	clear(s.contractChanges)
 	s.lastContractSnapshot = dst
 	return dst
+}
+
+// sortContractAddresses uses fixed-width radix sorting to keep restoration
+// linear in the number of affected contracts while preserving byte ordering.
+func sortContractAddresses(addrs []common.Address) {
+	if len(addrs) < 2 {
+		return
+	}
+	tmp := make([]common.Address, len(addrs))
+	for digit := common.AddressLength - 1; digit >= 0; digit-- {
+		var offsets [256]int
+		for _, addr := range addrs {
+			offsets[addr[digit]]++
+		}
+		total := 0
+		for i, count := range offsets {
+			offsets[i], total = total, total+count
+		}
+		for _, addr := range addrs {
+			tmp[offsets[addr[digit]]] = addr
+			offsets[addr[digit]]++
+		}
+		copy(addrs, tmp)
+	}
 }
