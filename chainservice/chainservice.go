@@ -52,6 +52,8 @@ import (
 // maxLiveBlockActions bounds live ingress; historical sync before Vanuatu is exempt.
 const maxLiveBlockActions = 10000
 
+const maxConsensusVoteBytes = 4096
+
 var (
 	// ErrBlockParentUnavailable indicates that sync must commit the parent first.
 	ErrBlockParentUnavailable = errors.New("block parent is not available yet")
@@ -498,7 +500,19 @@ func (cs *ChainService) NewAPIServer(cfg api.Config, archive bool) (*api.ServerV
 // without this check every mesh peer would relay and queue an oversized or
 // stale proposal.
 func (cs *ChainService) ValidateConsensusBroadcast(msg *iotextypes.ConsensusMessage) error {
-	if msg.GetHeight() <= cs.chain.TipHeight() {
+	if msg == nil || (msg.GetBlockProposal() == nil && msg.GetVote() == nil) {
+		return ErrConsensusProposalUnauthenticated
+	}
+	tip := cs.chain.TipHeight()
+	if msg.GetHeight() > tip && msg.GetHeight()-tip > 2 {
+		return ErrConsensusProposalUnauthenticated
+	}
+	if vote := msg.GetVote(); vote != nil {
+		if proto.Size(msg) > maxConsensusVoteBytes || (len(vote.GetBlockHash()) != 0 && len(vote.GetBlockHash()) != 32) {
+			return ErrConsensusProposalUnauthenticated
+		}
+	}
+	if msg.GetHeight() <= tip {
 		return ErrConsensusMessageCommitted
 	}
 	if len(msg.GetBlockProposal().GetBlock().GetBody().GetActions()) > maxLiveBlockActions {

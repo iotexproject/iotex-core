@@ -41,6 +41,8 @@ var errParentStateUnavailable = errors.New("proposal parent state unavailable")
 // capacity. Never apply it to persisted blocks or sync/replay deserialization.
 const maxLiveBlockActions = 10000
 
+const maxConsensusVoteBytes = 4096
+
 var (
 	// ErrNewRollDPoS indicates the error of constructing RollDPoS
 	ErrNewRollDPoS = errors.New("error when constructing RollDPoS")
@@ -601,15 +603,27 @@ func verifyProposalEndorsement(proposal *iotextypes.BlockProposal, header *block
 	return nil, errors.New("failed to verify signature in endorsement")
 }
 
-// ValidateProposalBroadcast authenticates a next-height block proposal in the
+// ValidateProposalBroadcast authenticates live consensus messages in the
 // gossip validator. A replayed producer header with a substituted body is then
 // neither relayed nor queued, and its linear hashing cost is paid on the
 // parallel validator goroutines instead of the single consensus worker, where
 // it would delay every honest proposal and vote queued behind it.
-// Messages outside the window the worker authenticates are left to the worker.
+// Future messages use cached delegate membership until parent state is available.
 func (r *RollDPoS) ValidateProposalBroadcast(msg *iotextypes.ConsensusMessage) error {
-	if msg.GetBlockProposal() == nil {
-		return nil
+	if msg == nil || (msg.GetBlockProposal() == nil && msg.GetVote() == nil) {
+		return errors.New("unknown consensus message type")
+	}
+	tip := r.ctx.Chain().TipHeight()
+	if msg.GetHeight() > tip && msg.GetHeight()-tip > 2 {
+		return errors.New("consensus message height too far ahead")
+	}
+	if vote := msg.GetVote(); vote != nil {
+		if proto.Size(msg) > maxConsensusVoteBytes {
+			return errors.New("consensus vote too large")
+		}
+		if size := len(vote.GetBlockHash()); size != 0 && size != 32 {
+			return errors.New("invalid consensus vote block hash length")
+		}
 	}
 	select {
 	case <-r.ready:
@@ -617,7 +631,36 @@ func (r *RollDPoS) ValidateProposalBroadcast(msg *iotextypes.ConsensusMessage) e
 		return nil
 	}
 	// Standby nodes still relay gossip, so authenticate regardless of Active().
-	if msg.GetHeight() != r.ctx.Chain().TipHeight()+1 {
+	if msg.GetVote() != nil {
+		if tipTime, err := r.ctx.Chain().BlockProposeTime(tip); err == nil {
+			en := &endorsement.Endorsement{}
+			if err := en.LoadProto(msg.GetEndorsement()); err != nil {
+				return err
+			}
+			if !en.Timestamp().After(tipTime) {
+				return errors.New("vote endorsement timestamp predates the tip block")
+			}
+		}
+		if msg.GetHeight() == tip+1 {
+			err := r.authenticateConsensusMessage(msg)
+			if !errors.Is(err, errParentStateUnavailable) && !errors.Is(err, factory.ErrNotSupported) {
+				return err
+			}
+		}
+		_, err := r.authenticateKnownDelegateBroadcast(msg)
+		return err
+	}
+	if msg.GetHeight() > tip && msg.GetHeight()-tip == 2 {
+		if err := checkProposalFooterEmpty(msg); err != nil {
+			return err
+		}
+		digest, err := r.authenticateKnownDelegateBroadcast(msg)
+		if err != nil {
+			return err
+		}
+		return r.limitProposalBroadcast(msg, false, digest)
+	}
+	if msg.GetHeight() != tip+1 {
 		return nil
 	}
 	if err := checkProposalFooterEmpty(msg); err != nil {
@@ -647,6 +690,47 @@ func (r *RollDPoS) ValidateProposalBroadcast(msg *iotextypes.ConsensusMessage) e
 		return err
 	}
 	return r.limitProposalBroadcast(msg, true, verifiedDigest)
+}
+
+// authenticateKnownDelegateBroadcast checks signatures without consulting parent
+// state. Cached delegate membership is required when exact eligibility is unknown.
+func (r *RollDPoS) authenticateKnownDelegateBroadcast(msg *iotextypes.ConsensusMessage) ([]byte, error) {
+	en := &endorsement.Endorsement{}
+	if err := en.LoadProto(msg.GetEndorsement()); err != nil {
+		return nil, err
+	}
+	addr := en.Endorser().Address()
+	if addr == nil || !r.ctx.RoundCalculator().IsKnownDelegate(addr.String()) {
+		return nil, errors.New("unknown consensus delegate")
+	}
+	if pb := msg.GetVote(); pb != nil {
+		vote := &ConsensusVote{}
+		if err := vote.LoadProto(pb); err != nil {
+			return nil, err
+		}
+		if !endorsement.VerifyEndorsement(vote, en) {
+			return nil, errors.New("failed to verify signature in endorsement")
+		}
+		if en.Timestamp().After(r.ctx.Clock().Now().Add(maxFutureProposalTimestamp)) {
+			return nil, errors.New("vote endorsement timestamp is too far in the future")
+		}
+		return nil, nil
+	}
+	proposal := msg.GetBlockProposal()
+	if len(proposal.GetBlock().GetBody().GetActions()) > maxLiveBlockActions {
+		return nil, errors.New("too many live block actions")
+	}
+	var header block.Header
+	if err := header.LoadFromBlockHeaderProto(proposal.GetBlock().GetHeader()); err != nil {
+		return nil, err
+	}
+	if header.Height() != msg.GetHeight() {
+		return nil, errors.New("block height different from expected")
+	}
+	if !header.VerifySignature() {
+		return nil, errors.New("invalid block signature")
+	}
+	return verifyProposalEndorsement(proposal, &header, en)
 }
 
 // Only authenticated proposals spend the bounded gossip budget. Use the

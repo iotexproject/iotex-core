@@ -15,12 +15,14 @@ import (
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/consensus/consensusfsm"
 	"github.com/iotexproject/iotex-core/v2/endorsement"
+	"github.com/iotexproject/iotex-core/v2/state/factory"
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
 )
 
@@ -312,11 +314,11 @@ func TestValidateProposalBroadcastRejectsReplayedHeaderBeforeQueue(t *testing.T)
 	close(ready)
 	require.NoError(t, r.ValidateProposalBroadcast(base))
 	require.EqualError(t, r.ValidateProposalBroadcast(junk), "failed to verify signature in endorsement")
-	// Votes, and heights the worker does not authenticate, pass through.
-	require.NoError(t, r.ValidateProposalBroadcast(&iotextypes.ConsensusMessage{Height: base.Height}))
+	// Empty messages and unauthenticated future proposals cannot be relayed.
+	require.Error(t, r.ValidateProposalBroadcast(&iotextypes.ConsensusMessage{Height: base.Height}))
 	future := proto.Clone(junk).(*iotextypes.ConsensusMessage)
 	future.Height++
-	require.NoError(t, r.ValidateProposalBroadcast(future))
+	require.Error(t, r.ValidateProposalBroadcast(future))
 
 	// The footer precheck runs before any footer endorsement is decoded.
 	footer := proto.Clone(base).(*iotextypes.ConsensusMessage)
@@ -379,4 +381,129 @@ func TestClassifyProposerErrorsPrefersInvalidTime(t *testing.T) {
 	for _, errs := range [][]error{{lookup, nil}, {nil, lookup}, {lookup, lookup}} {
 		require.ErrorIs(t, classifyProposerErrors(errs...), errParentStateUnavailable)
 	}
+}
+
+func TestConsensusBroadcastVoteAuthentication(t *testing.T) {
+	keys, delegates := roundLockKeys()
+	n := newRLNode(t, identityset.PrivateKey(25), delegates, keys, 1)
+	ts := time.Unix(rlRound0TS, 0)
+	n.setClock(ts)
+	n.prepare(51, 0)
+	ready := make(chan interface{})
+	close(ready)
+	r := &RollDPoS{ctx: n.ctx, ready: ready}
+	require.Error(t, r.ValidateProposalBroadcast(nil))
+	require.Error(t, r.ValidateProposalBroadcast(&iotextypes.ConsensusMessage{}))
+	for _, height := range []uint64{51, 52} {
+		for _, size := range []int{0, 32} {
+			vote := NewConsensusVote(make([]byte, size), PROPOSAL)
+			en, err := endorsement.Endorse(vote, ts, keys[0])
+			require.NoError(t, err)
+			msg, err := NewEndorsedConsensusMessage(height, vote, en[0]).Proto()
+			require.NoError(t, err)
+			require.NoError(t, r.ValidateProposalBroadcast(msg))
+			// Unknown wire fields count toward the full message size limit.
+			for _, wireSize := range []int{4096, 4097} {
+				padded := proto.Clone(msg).(*iotextypes.ConsensusMessage)
+				padding := protowire.AppendTag(nil, 100, protowire.BytesType)
+				padding = protowire.AppendBytes(padding, make([]byte, wireSize-proto.Size(msg)-4))
+				padded.ProtoReflect().SetUnknown(padding)
+				require.Equal(t, wireSize, proto.Size(padded))
+				if wireSize == 4096 {
+					require.NoError(t, r.ValidateProposalBroadcast(padded))
+				} else {
+					require.ErrorContains(t, r.ValidateProposalBroadcast(padded), "too large")
+				}
+			}
+			bad := proto.Clone(msg).(*iotextypes.ConsensusMessage)
+			bad.Endorsement.Signature[0] ^= 1
+			require.Error(t, r.ValidateProposalBroadcast(bad))
+			bad = proto.Clone(msg).(*iotextypes.ConsensusMessage)
+			bad.Endorsement.Signature = make([]byte, 4096)
+			require.ErrorContains(t, r.ValidateProposalBroadcast(bad), "too large")
+			for _, length := range []int{1, 31, 33} {
+				bad = proto.Clone(msg).(*iotextypes.ConsensusMessage)
+				bad.GetVote().BlockHash = make([]byte, length)
+				require.ErrorContains(t, r.ValidateProposalBroadcast(bad), "hash length")
+			}
+			unknown, err := endorsement.Endorse(vote, ts, identityset.PrivateKey(25))
+			require.NoError(t, err)
+			bad.Endorsement = unknown[0].Proto()
+			bad.Msg = msg.Msg
+			require.Error(t, r.ValidateProposalBroadcast(bad))
+			// Parent-state failures must still authenticate the signature and membership.
+			original := n.ctx.chain
+			for _, lookupErr := range []error{errParentStateUnavailable, factory.ErrNotSupported} {
+				n.ctx.chain = voteBroadcastFailingChain{ChainManager: n.cm, err: lookupErr}
+				require.NoError(t, r.ValidateProposalBroadcast(msg))
+				require.Error(t, r.ValidateProposalBroadcast(bad))
+				forged := proto.Clone(msg).(*iotextypes.ConsensusMessage)
+				forged.Endorsement.Signature[0] ^= 1
+				require.Error(t, r.ValidateProposalBroadcast(forged))
+			}
+			n.ctx.chain = original
+		}
+	}
+
+	// Replayed historical COMMIT endorsements wrapped at tip+1/tip+2 must be rejected.
+	tipTime, err := n.ctx.Chain().BlockProposeTime(n.ctx.Chain().TipHeight())
+	require.NoError(t, err)
+	commitVote := NewConsensusVote(make([]byte, 32), COMMIT)
+	for _, replayTS := range []time.Time{tipTime, tipTime.Add(-time.Hour), tipTime.Add(-365 * 24 * time.Hour)} {
+		en, err := endorsement.Endorse(commitVote, replayTS, keys[1])
+		require.NoError(t, err)
+		for _, height := range []uint64{51, 52} {
+			replayMsg, err := NewEndorsedConsensusMessage(height, commitVote, en[0]).Proto()
+			require.NoError(t, err)
+			require.ErrorContains(t, r.ValidateProposalBroadcast(replayMsg), "predates the tip block")
+		}
+	}
+}
+
+func TestConsensusBroadcastFutureProposals(t *testing.T) {
+	keys, delegates := roundLockKeys()
+	n := newRLNode(t, identityset.PrivateKey(25), delegates, keys, 1)
+	ts := time.Unix(rlRound0TS, 0)
+	n.setClock(ts)
+	n.prepare(51, 0)
+	ready := make(chan interface{})
+	close(ready)
+	r := &RollDPoS{ctx: n.ctx, ready: ready}
+	for i := 0; i < 3; i++ {
+		blk, err := block.NewBuilder(block.RunnableActions{}).SetHeight(52).SetPrevBlockHash(n.chain.TipHash()).SetTimestamp(ts.Add(time.Duration(i) * time.Millisecond)).SignAndBuild(keys[3])
+		require.NoError(t, err)
+		bp := newBlockProposal(&blk, nil)
+		en, err := endorsement.Endorse(bp, ts, keys[3])
+		require.NoError(t, err)
+		msg, err := NewEndorsedConsensusMessage(52, bp, en[0]).Proto()
+		require.NoError(t, err)
+		bad := proto.Clone(msg).(*iotextypes.ConsensusMessage)
+		bad.Height = 53
+		require.ErrorContains(t, r.ValidateProposalBroadcast(bad), "too far ahead")
+		bad = proto.Clone(msg).(*iotextypes.ConsensusMessage)
+		bad.Endorsement.Signature[0] ^= 1
+		require.Error(t, r.ValidateProposalBroadcast(bad))
+		bad = proto.Clone(msg).(*iotextypes.ConsensusMessage)
+		bad.GetBlockProposal().Block.Footer = &iotextypes.BlockFooter{Endorsements: []*iotextypes.Endorsement{{}}}
+		require.ErrorContains(t, r.ValidateProposalBroadcast(bad), "empty footer")
+		unknown, err := endorsement.Endorse(bp, ts, identityset.PrivateKey(25))
+		require.NoError(t, err)
+		bad = proto.Clone(msg).(*iotextypes.ConsensusMessage)
+		bad.Endorsement = unknown[0].Proto()
+		require.ErrorContains(t, r.ValidateProposalBroadcast(bad), "unknown consensus delegate")
+		if i < 2 {
+			require.NoError(t, r.ValidateProposalBroadcast(msg))
+		} else {
+			require.ErrorContains(t, r.ValidateProposalBroadcast(msg), "too many distinct proposals")
+		}
+	}
+}
+
+type voteBroadcastFailingChain struct {
+	ChainManager
+	err error
+}
+
+func (c voteBroadcastFailingChain) Fork(hash.Hash256) (ForkChain, error) {
+	return nil, c.err
 }

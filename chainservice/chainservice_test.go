@@ -268,11 +268,11 @@ func TestValidateConsensusBroadcastDropsStaleAndOversizedProposals(t *testing.T)
 	}
 	// A replayed proposal for a committed height is ignored before relay.
 	require.ErrorIs(t, cs.ValidateConsensusBroadcast(proposal(10, 1)), ErrConsensusMessageCommitted)
-	require.ErrorIs(t, cs.ValidateConsensusBroadcast(&iotextypes.ConsensusMessage{Height: 9}), ErrConsensusMessageCommitted)
+	require.ErrorIs(t, cs.ValidateConsensusBroadcast(proposal(9, 0)), ErrConsensusMessageCommitted)
 	// An oversized live proposal is rejected before relay.
 	require.EqualError(t, cs.ValidateConsensusBroadcast(proposal(11, maxLiveBlockActions+1)), "too many live block actions")
 	require.NoError(t, cs.ValidateConsensusBroadcast(proposal(11, maxLiveBlockActions)))
-	require.NoError(t, cs.ValidateConsensusBroadcast(&iotextypes.ConsensusMessage{Height: 11}))
+	require.ErrorIs(t, cs.ValidateConsensusBroadcast(&iotextypes.ConsensusMessage{Height: 11}), ErrConsensusProposalUnauthenticated)
 }
 
 type proposalCheckingConsensus struct {
@@ -292,11 +292,11 @@ func TestValidateConsensusBroadcastAuthenticatesProposal(t *testing.T) {
 		calls++
 		return errors.New("failed to verify signature in endorsement")
 	}}}
-	err := cs.ValidateConsensusBroadcast(&iotextypes.ConsensusMessage{Height: 11})
+	err := cs.ValidateConsensusBroadcast(&iotextypes.ConsensusMessage{Height: 11, Msg: &iotextypes.ConsensusMessage_BlockProposal{BlockProposal: &iotextypes.BlockProposal{}}})
 	require.ErrorIs(t, err, ErrConsensusProposalUnauthenticated)
 	require.Contains(t, err.Error(), "failed to verify signature in endorsement")
 	// Committed heights are dropped before authentication.
-	require.ErrorIs(t, cs.ValidateConsensusBroadcast(&iotextypes.ConsensusMessage{Height: 10}), ErrConsensusMessageCommitted)
+	require.ErrorIs(t, cs.ValidateConsensusBroadcast(&iotextypes.ConsensusMessage{Height: 10, Msg: &iotextypes.ConsensusMessage_BlockProposal{BlockProposal: &iotextypes.BlockProposal{}}}), ErrConsensusMessageCommitted)
 	require.Equal(t, 1, calls)
 }
 
@@ -487,4 +487,33 @@ func TestHandleBlockActionLimitAtVanuatu(t *testing.T) {
 			require.EqualError(t, err, "failed to deserialize block") // historical body reaches decoder
 		}
 	}
+}
+
+func TestValidateConsensusBroadcastBounds(t *testing.T) {
+	chain := mock_blockchain.NewMockBlockchain(gomock.NewController(t))
+	chain.EXPECT().TipHeight().Return(uint64(10)).AnyTimes()
+	calls := 0
+	cs := &ChainService{chain: chain, consensus: proposalCheckingConsensus{check: func(m *iotextypes.ConsensusMessage) error { calls++; return nil }}}
+	for _, msg := range []*iotextypes.ConsensusMessage{nil, {}, {Height: 11}, {Height: 13, Msg: &iotextypes.ConsensusMessage_BlockProposal{BlockProposal: &iotextypes.BlockProposal{}}}} {
+		require.ErrorIs(t, cs.ValidateConsensusBroadcast(msg), ErrConsensusProposalUnauthenticated)
+	}
+	for _, height := range []uint64{11, 12} {
+		for _, size := range []int{0, 32, 1, 31, 33, 4097} {
+			msg := &iotextypes.ConsensusMessage{Height: height, Msg: &iotextypes.ConsensusMessage_Vote{Vote: &iotextypes.ConsensusVote{BlockHash: make([]byte, size)}}}
+			if size == 0 || size == 32 {
+				require.NoError(t, cs.ValidateConsensusBroadcast(msg))
+			} else {
+				require.ErrorIs(t, cs.ValidateConsensusBroadcast(msg), ErrConsensusProposalUnauthenticated)
+			}
+		}
+		msg := &iotextypes.ConsensusMessage{Height: height, Msg: &iotextypes.ConsensusMessage_Vote{Vote: &iotextypes.ConsensusVote{}}, Endorsement: &iotextypes.Endorsement{Signature: make([]byte, 4096)}}
+		require.ErrorIs(t, cs.ValidateConsensusBroadcast(msg), ErrConsensusProposalUnauthenticated)
+		cs.consensus = proposalCheckingConsensus{check: func(m *iotextypes.ConsensusMessage) error { return errors.New("invalid signature") }}
+		msg.Endorsement = nil
+		require.ErrorIs(t, cs.ValidateConsensusBroadcast(msg), ErrConsensusProposalUnauthenticated)
+		msg.Msg = &iotextypes.ConsensusMessage_BlockProposal{BlockProposal: &iotextypes.BlockProposal{}}
+		require.ErrorIs(t, cs.ValidateConsensusBroadcast(msg), ErrConsensusProposalUnauthenticated)
+		cs.consensus = proposalCheckingConsensus{check: func(m *iotextypes.ConsensusMessage) error { calls++; return nil }}
+	}
+	require.Equal(t, 4, calls)
 }
