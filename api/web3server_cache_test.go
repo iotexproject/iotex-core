@@ -93,8 +93,12 @@ func TestWeb3FilterCapacity(t *testing.T) {
 			second = strings.TrimPrefix(id.(string), "0x")
 		}
 	}
-	cache.expires[first] = time.Now().Add(30 * time.Second)
-	cache.expires[second] = time.Now().Add(31 * time.Second)
+	entry := cache.expires[first]
+	entry.expires = time.Now().Add(30 * time.Second)
+	cache.expires[first] = entry
+	entry = cache.expires[second]
+	entry.expires = time.Now().Add(31 * time.Second)
+	cache.expires[second] = entry
 	id, err := handler.newFilter(&filterObject{FromBlock: "10000", ToBlock: "10001"})
 	require.NoError(t, err)
 	require.Len(t, cache.expires, maxFilterCacheSize)
@@ -131,7 +135,9 @@ func TestWeb3FilterCapacity(t *testing.T) {
 	var expiredKey string
 	for key := range cache.expires {
 		expiredKey = key
-		cache.expires[key] = time.Now().Add(-time.Second)
+		entry := cache.expires[key]
+		entry.expires = time.Now().Add(-time.Second)
+		cache.expires[key] = entry
 	}
 	_, err = handler.newBlockFilter()
 	require.NoError(t, err)

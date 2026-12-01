@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -780,61 +781,111 @@ func newAPICache(expireTime time.Duration, remoteURL string) apiCache {
 	}, expireTime)
 }
 
-const maxFilterCacheSize = 4096
+const (
+	maxFilterCacheSize       = 4096
+	maxFilterCacheTotalBytes = 32 << 20
+)
+
+type filterCacheEntry struct {
+	expires time.Time
+	size    int
+}
 
 type filterCache struct {
 	mu    sync.Mutex
 	cache apiCache
 	// expires tracks per-node capacity, including when Redis is shared across nodes.
-	expires    map[string]time.Time
+	expires    map[string]filterCacheEntry
 	expireTime time.Duration
+	totalBytes int
 }
 
 func newFilterCache(cache apiCache, expireTime time.Duration) *filterCache {
-	return &filterCache{cache: cache, expires: make(map[string]time.Time), expireTime: expireTime}
+	return &filterCache{cache: cache, expires: make(map[string]filterCacheEntry), expireTime: expireTime}
 }
 
 func (c *filterCache) Set(key string, data []byte) error {
+	if len(data) > maxFilterCacheTotalBytes {
+		return errors.Errorf("filter too large: %d bytes, at most %d", len(data), maxFilterCacheTotalBytes)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, exists := c.expires[key]; !exists && len(c.expires) >= maxFilterCacheSize {
-		now := time.Now()
-		var oldestKey string
-		var earliestExpiry time.Time
-		for key, expires := range c.expires {
-			if !now.Before(expires) {
-				c.cache.Del(key)
-				delete(c.expires, key)
-				continue
-			}
-			if earliestExpiry.IsZero() || expires.Before(earliestExpiry) {
-				oldestKey, earliestExpiry = key, expires
-			}
+	now := time.Now()
+	for key, entry := range c.expires {
+		if !now.Before(entry.expires) {
+			c.cache.Del(key)
+			c.removeEntry(key)
 		}
-		if len(c.expires) >= maxFilterCacheSize {
-			c.cache.Del(oldestKey)
-			delete(c.expires, oldestKey)
+	}
+	// Remove the old value before making room for its replacement.
+	if _, exists := c.expires[key]; exists {
+		c.cache.Del(key)
+		c.removeEntry(key)
+	}
+	if len(c.expires) >= maxFilterCacheSize || c.totalBytes+len(data) > maxFilterCacheTotalBytes {
+		type candidate struct {
+			key     string
+			expires time.Time
+		}
+		candidates := make([]candidate, 0, len(c.expires))
+		for k, entry := range c.expires {
+			candidates = append(candidates, candidate{key: k, expires: entry.expires})
+		}
+		slices.SortFunc(candidates, func(a, b candidate) int {
+			if a.expires.Before(b.expires) {
+				return -1
+			}
+			if a.expires.After(b.expires) {
+				return 1
+			}
+			return 0
+		})
+		for _, cand := range candidates {
+			if len(c.expires) < maxFilterCacheSize && c.totalBytes+len(data) <= maxFilterCacheTotalBytes {
+				break
+			}
+			c.cache.Del(cand.key)
+			c.removeEntry(cand.key)
 		}
 	}
 	if err := c.cache.Set(key, data); err != nil {
 		return err
 	}
-	c.expires[key] = time.Now().Add(c.expireTime)
+	c.expires[key] = filterCacheEntry{expires: time.Now().Add(c.expireTime), size: len(data)}
+	c.totalBytes += len(data)
 	return nil
+}
+
+// removeEntry requires c.mu. Missing entries have already been accounted for.
+func (c *filterCache) removeEntry(key string) {
+	if entry, exists := c.expires[key]; exists {
+		c.totalBytes -= entry.size
+		delete(c.expires, key)
+	}
 }
 
 func (c *filterCache) Del(key string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	deleted := c.cache.Del(key)
-	if deleted {
-		delete(c.expires, key)
-	}
+	// The backend may have already expired the value.
+	c.removeEntry(key)
 	return deleted
 }
 
 func (c *filterCache) Get(key string) ([]byte, bool) {
-	return c.cache.Get(key)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry, exists := c.expires[key]; exists && !time.Now().Before(entry.expires) {
+		c.cache.Del(key)
+		c.removeEntry(key)
+		return nil, false
+	}
+	data, found := c.cache.Get(key)
+	if !found {
+		c.removeEntry(key)
+	}
+	return data, found
 }
 
 type apiCache interface {
