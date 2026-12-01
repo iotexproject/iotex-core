@@ -114,7 +114,7 @@ func (tsf *Transfer) LoadProto(pbAct *iotextypes.Transfer) error {
 		amount, ok := new(big.Int).SetString(pbAct.GetAmount(), 10)
 		// tsf amount gets zero when pbAct.GetAmount is empty string
 		if !ok {
-			return errors.Errorf("invalid amount %s", pbAct.GetAmount())
+			return errors.Errorf("invalid amount %s", formatDecimalForErr(pbAct.GetAmount()))
 		}
 		tsf.amount = amount
 	}

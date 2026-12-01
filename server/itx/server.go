@@ -73,6 +73,10 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 		// TODO: support more types of messages
 		switch pb := msg.(type) {
 		case *iotextypes.Action:
+			// untrusted gossip: bound decimal fields before they are parsed
+			if err := action.ValidateProtoDecimalLengths(pb); err != nil {
+				return "", err
+			}
 			act, err := actionDeserializer.ActionToSealedEnvelope(pb)
 			if err != nil {
 				return "", err

@@ -608,6 +608,11 @@ func (core *coreService) SendBundle(ctx context.Context, in *iotextypes.Bundle, 
 		return "", status.Error(codes.InvalidArgument, "bundle is empty")
 	}
 
+	for _, actPb := range in.GetActions() {
+		if err := action.ValidateProtoDecimalLengths(actPb); err != nil {
+			return "", status.Error(codes.InvalidArgument, fmt.Sprintf("failed to load bundle: %v", err))
+		}
+	}
 	bundle := action.NewBundle()
 	if err := bundle.LoadProto(in, (&action.Deserializer{}).SetEvmNetworkID(core.EVMNetworkID())); err != nil {
 		return "", status.Error(codes.InvalidArgument, fmt.Sprintf("failed to load bundle: %v", err))
@@ -644,6 +649,9 @@ func (core *coreService) DeleteBundle(ctx context.Context, id string) error {
 // SendAction is the API to send an action to blockchain.
 func (core *coreService) SendAction(ctx context.Context, in *iotextypes.Action) (string, error) {
 	log.T(ctx).Debug("receive send action request")
+	if err := action.ValidateProtoDecimalLengths(in); err != nil {
+		return "", status.Error(codes.InvalidArgument, err.Error())
+	}
 	selp, err := (&action.Deserializer{}).SetEvmNetworkID(core.EVMNetworkID()).ActionToSealedEnvelope(in)
 	if err != nil {
 		return "", status.Error(codes.InvalidArgument, err.Error())
@@ -881,6 +889,9 @@ func (core *coreService) FeeHistory(ctx context.Context, blocks, lastBlock uint6
 
 // EstimateGasForAction estimates gas for action
 func (core *coreService) EstimateGasForAction(ctx context.Context, in *iotextypes.Action) (uint64, error) {
+	if err := action.ValidateProtoDecimalLengths(in); err != nil {
+		return 0, status.Error(codes.InvalidArgument, err.Error())
+	}
 	selp, err := (&action.Deserializer{}).SetEvmNetworkID(core.EVMNetworkID()).ActionToSealedEnvelope(in)
 	if err != nil {
 		return 0, status.Error(codes.Internal, err.Error())

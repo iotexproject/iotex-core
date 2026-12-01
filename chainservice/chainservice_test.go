@@ -405,8 +405,8 @@ func TestHandleBlockDecodeErrorDoesNotBlockPeer(t *testing.T) {
 			}}}
 			_, rawErr := block.NewDeserializer(4689).FromBlockProto(pb)
 			require.Error(t, rawErr)
-			require.Contains(t, rawErr.Error(), payload)
-			require.Greater(t, len(rawErr.Error()), 2000000)
+			require.NotContains(t, rawErr.Error(), payload)
+			require.Less(t, len(rawErr.Error()), 512)
 			core, logs := observer.New(zap.DebugLevel)
 			restore := zap.ReplaceGlobals(zap.New(core))
 			defer restore()

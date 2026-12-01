@@ -381,6 +381,15 @@ func (svr *gRPCHandler) GetReceiptByAction(ctx context.Context, in *iotexapi.Get
 	}, nil
 }
 
+// validateDecimalLengths bounds the decimal string fields of an untrusted
+// request before any of them is parsed. See action.ValidateProtoDecimalLengths.
+func validateDecimalLengths(core *iotextypes.ActionCore) error {
+	if err := action.ValidateProtoDecimalLengths(&iotextypes.Action{Core: core}); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	return nil
+}
+
 // ReadContract reads the state in a contract address specified by the slot
 func (svr *gRPCHandler) ReadContract(ctx context.Context, in *iotexapi.ReadContractRequest) (*iotexapi.ReadContractResponse, error) {
 	from := in.CallerAddress
@@ -390,6 +399,11 @@ func (svr *gRPCHandler) ReadContract(ctx context.Context, in *iotexapi.ReadContr
 	callerAddr, err := address.FromString(from)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := validateDecimalLengths(&iotextypes.ActionCore{
+		Action: &iotextypes.ActionCore_Execution{Execution: in.GetExecution()},
+	}); err != nil {
+		return nil, err
 	}
 	sc := &action.Execution{}
 	if err := sc.LoadProto(in.GetExecution()); err != nil {
@@ -422,6 +436,24 @@ func (svr *gRPCHandler) EstimateGasForAction(ctx context.Context, in *iotexapi.E
 
 // EstimateActionGasConsumption estimates gas consumption for action without signature
 func (svr *gRPCHandler) EstimateActionGasConsumption(ctx context.Context, in *iotexapi.EstimateActionGasConsumptionRequest) (*iotexapi.EstimateActionGasConsumptionResponse, error) {
+	// The request carries a bare action body rather than an iotextypes.Action;
+	// only the bodies with a decimal amount need the bound.
+	var core iotextypes.ActionCore
+	switch {
+	case in.GetExecution() != nil:
+		core.Action = &iotextypes.ActionCore_Execution{Execution: in.GetExecution()}
+	case in.GetTransfer() != nil:
+		core.Action = &iotextypes.ActionCore_Transfer{Transfer: in.GetTransfer()}
+	case in.GetStakeCreate() != nil:
+		core.Action = &iotextypes.ActionCore_StakeCreate{StakeCreate: in.GetStakeCreate()}
+	case in.GetStakeAddDeposit() != nil:
+		core.Action = &iotextypes.ActionCore_StakeAddDeposit{StakeAddDeposit: in.GetStakeAddDeposit()}
+	case in.GetCandidateRegister() != nil:
+		core.Action = &iotextypes.ActionCore_CandidateRegister{CandidateRegister: in.GetCandidateRegister()}
+	}
+	if err := validateDecimalLengths(&core); err != nil {
+		return nil, err
+	}
 	if in.GetExecution() != nil {
 		callerAddr, err := address.FromString(in.GetCallerAddress())
 		if err != nil {

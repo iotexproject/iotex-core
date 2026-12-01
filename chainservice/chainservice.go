@@ -248,6 +248,11 @@ func (cs *ChainService) HandleBundle(ctx context.Context, bundlePb *iotextypes.B
 	if bp == nil {
 		return errors.New("bundle pool is not initialized")
 	}
+	for _, actPb := range bundlePb.GetActions() {
+		if err := action.ValidateProtoDecimalLengths(actPb); err != nil {
+			return errors.Wrap(err, "failed to deserialize bundle")
+		}
+	}
 	bundle := action.NewBundle()
 	if err := bundle.LoadProto(bundlePb, (&action.Deserializer{}).SetEvmNetworkID(cs.chain.EvmNetworkID())); err != nil {
 		log.L().Debug("failed to deserialize bundle", zap.Error(err))
@@ -263,6 +268,9 @@ func (cs *ChainService) HandleBundle(ctx context.Context, bundlePb *iotextypes.B
 
 // HandleAction handles incoming action request.
 func (cs *ChainService) HandleAction(ctx context.Context, actPb *iotextypes.Action) error {
+	if err := action.ValidateProtoDecimalLengths(actPb); err != nil {
+		return err
+	}
 	act, err := (&action.Deserializer{}).SetEvmNetworkID(cs.chain.EvmNetworkID()).ActionToSealedEnvelope(actPb)
 	if err != nil {
 		return err
@@ -531,6 +539,16 @@ func (cs *ChainService) ValidateBlockBroadcast(pbBlock *iotextypes.Block) error 
 	}
 	if len(pbBlock.GetBody().GetActions()) > maxLiveBlockActions {
 		return errors.New("too many live block actions")
+	}
+	// Bound the decimal fields of a gossiped body before it is relayed or
+	// queued; the body is checked against the tx root only when it is decoded.
+	// Live blocks only: no historical block is decoded through gossip
+	// admission, and a rejected broadcast leaves the header's slot free and
+	// the block to sync.
+	for _, act := range pbBlock.GetBody().GetActions() {
+		if err := action.ValidateProtoDecimalLengths(act); err != nil {
+			return err
+		}
 	}
 	if !header.VerifySignature() {
 		return errors.New("invalid block signature")

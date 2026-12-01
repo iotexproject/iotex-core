@@ -213,12 +213,12 @@ func (tx *BlobTx) fromProto(pb *iotextypes.ActionCore) error {
 	)
 	if feeCapStr := pb.GetGasFeeCap(); len(feeCapStr) > 0 {
 		if err := feeCap.SetFromDecimal(feeCapStr); err != nil {
-			return errors.Errorf("invalid feeCap %s", feeCapStr)
+			return errors.Errorf("invalid feeCap %s", formatDecimalForErr(feeCapStr))
 		}
 	}
 	if tipCapStr := pb.GetGasTipCap(); len(tipCapStr) > 0 {
 		if err := tipCap.SetFromDecimal(tipCapStr); err != nil {
-			return errors.Errorf("invalid tipCap %s", tipCapStr)
+			return errors.Errorf("invalid tipCap %s", formatDecimalForErr(tipCapStr))
 		}
 	}
 	if blobPb := pb.GetBlobTxData(); blobPb != nil {
