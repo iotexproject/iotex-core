@@ -419,8 +419,9 @@ func parseLogRequest(in gjson.Result) (*filterObject, error) {
 		return nil, errInvalidFormat
 	}
 	var logReq filterObject
-	if len(in.Array()) > 0 {
-		req := in.Array()[0]
+	// only the first param is used; no array below is expanded before its
+	// length is bounded
+	if req, ok := firstGJSONArrayElement(in); ok {
 		var err error
 		if logReq.FromBlock, err = parseFilterBlock(req.Get("fromBlock").String()); err != nil {
 			return nil, err
@@ -439,23 +440,23 @@ func parseLogRequest(in gjson.Result) (*filterObject, error) {
 				return nil, err
 			}
 		}
-		addrs := req.Get("address").Array()
-		if len(addrs) > _maxFilterAddresses {
-			return nil, status.Errorf(codes.InvalidArgument, "too many addresses in filter: %d > %d", len(addrs), _maxFilterAddresses)
+		addrs, ok := boundedGJSONArray(req.Get("address"), _maxFilterAddresses)
+		if !ok {
+			return nil, status.Errorf(codes.InvalidArgument, "too many addresses in filter: more than %d", _maxFilterAddresses)
 		}
 		for _, addr := range addrs {
 			logReq.Address = append(logReq.Address, addr.String())
 		}
-		positions := req.Get("topics").Array()
-		if len(positions) > _maxFilterTopics {
-			return nil, status.Errorf(codes.InvalidArgument, "too many topics in filter: %d > %d", len(positions), _maxFilterTopics)
+		positions, ok := boundedGJSONArray(req.Get("topics"), _maxFilterTopics)
+		if !ok {
+			return nil, status.Errorf(codes.InvalidArgument, "too many topics in filter: more than %d", _maxFilterTopics)
 		}
 		for _, topics := range positions {
 			var topicArr []string
 			if topics.IsArray() {
-				subs := topics.Array()
-				if len(subs) > _maxFilterSubTopics {
-					return nil, status.Errorf(codes.InvalidArgument, "too many sub-topics in filter: %d > %d", len(subs), _maxFilterSubTopics)
+				subs, ok := boundedGJSONArray(topics, _maxFilterSubTopics)
+				if !ok {
+					return nil, status.Errorf(codes.InvalidArgument, "too many sub-topics in filter: more than %d", _maxFilterSubTopics)
 				}
 				for _, topic := range subs {
 					if topic.Type == gjson.Null {

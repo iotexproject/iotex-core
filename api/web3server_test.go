@@ -10,6 +10,7 @@ import (
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -43,6 +44,256 @@ import (
 	mock_apitypes "github.com/iotexproject/iotex-core/v2/test/mock/mock_apiresponder"
 	"github.com/iotexproject/iotex-core/v2/testutil"
 )
+
+func TestParseWeb3Reqs(t *testing.T) {
+	const single = `{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}`
+	for _, depth := range []int{129, 200000} {
+		for _, container := range []struct{ name, open, close string }{
+			{"array", "[", "]"},
+			{"object", `{"a":`, "}"},
+		} {
+			t.Run(fmt.Sprintf("%s_depth_%d", container.name, depth), func(t *testing.T) {
+				payload := strings.Repeat(container.open, depth) + "0" + strings.Repeat(container.close, depth)
+				_, err := parseWeb3Reqs(strings.NewReader(payload), _defaultBatchRequestLimit)
+				require.ErrorContains(t, err, "nesting depth exceeds")
+			})
+		}
+	}
+
+	for _, value := range []string{
+		strings.Repeat("[", 256),
+		`escaped quote "` + strings.Repeat("[{]}", 256),
+		`escaped backslash \`,
+		`backslash and quote \"` + strings.Repeat("[", 256),
+	} {
+		t.Run("string_literals", func(t *testing.T) {
+			encoded, err := json.Marshal(value)
+			require.NoError(t, err)
+			payload := `{"id":1,"method":"test","params":[` + string(encoded) + `]}`
+			result, err := parseWeb3Reqs(strings.NewReader(payload), _defaultBatchRequestLimit)
+			require.NoError(t, err)
+			require.Equal(t, value, result.Get("params.0").String())
+		})
+	}
+
+	t.Run("depth_boundary", func(t *testing.T) {
+		for _, depth := range []int{127, 128, 129} {
+			payload := `{"id":1,"method":"test","params":` + strings.Repeat("[", depth-1) + "0" + strings.Repeat("]", depth-1) + "}"
+			_, err := parseWeb3Reqs(strings.NewReader(payload), _defaultBatchRequestLimit)
+			if depth <= maxWeb3JSONDepth {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "nesting depth exceeds")
+			}
+		}
+	})
+
+	t.Run("single_and_batch", func(t *testing.T) {
+		result, err := parseWeb3Reqs(strings.NewReader(single), 2)
+		require.NoError(t, err)
+		require.Equal(t, "eth_chainId", result.Get("method").String())
+		batch := "[" + single + "," + single + "]"
+		result, err = parseWeb3Reqs(strings.NewReader(batch), 2)
+		require.NoError(t, err)
+		require.Len(t, result.Array(), 2)
+		_, err = parseWeb3Reqs(strings.NewReader(batch), 1)
+		require.ErrorIs(t, err, errMsgBatchTooLarge)
+	})
+
+	t.Run("invalid_json", func(t *testing.T) {
+		for _, payload := range []string{`{"id":1,"method":"test",}`, `[{]}`, `"unterminated`, `]`} {
+			_, err := parseWeb3Reqs(strings.NewReader(payload), _defaultBatchRequestLimit)
+			require.Error(t, err)
+		}
+	})
+}
+
+// allocatedBytes reports the heap bytes allocated while f runs.
+func allocatedBytes(f func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	f()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+func TestBoundedGJSONArray(t *testing.T) {
+	r := require.New(t)
+	list := func(n int) string {
+		return "[" + strings.TrimSuffix(strings.Repeat("0,", n), ",") + "]"
+	}
+
+	t.Run("matches Array within the bound", func(t *testing.T) {
+		for _, raw := range []string{
+			`[]`, `[1]`, `[1,"a",[2,3],{"k":4},null]`, ` [ 1 , 2 ] `,
+			// non-arrays: Array() wraps a value and treats null/missing as empty
+			`null`, `"str"`, `7`, `true`, `{"a":1,"b":2}`, ``,
+		} {
+			in := gjson.Parse(raw)
+			got, ok := boundedGJSONArray(in, 5)
+			r.True(ok, raw)
+			r.NotNil(got, raw)
+			want := in.Array()
+			r.Len(got, len(want), raw)
+			for i := range want {
+				r.Equal(want[i].Type, got[i].Type, raw)
+				r.Equal(want[i].Raw, got[i].Raw, raw)
+			}
+		}
+	})
+
+	t.Run("boundary", func(t *testing.T) {
+		for _, maxLen := range []int{0, 1, 4, 100} {
+			got, ok := boundedGJSONArray(gjson.Parse(list(maxLen)), maxLen)
+			r.True(ok, maxLen)
+			r.Len(got, maxLen)
+			got, ok = boundedGJSONArray(gjson.Parse(list(maxLen+1)), maxLen)
+			r.False(ok, maxLen)
+			r.Nil(got)
+		}
+		_, ok := boundedGJSONArray(gjson.Parse(`"str"`), 0)
+		r.False(ok)
+		_, ok = boundedGJSONArray(gjson.Parse(`[]`), -1)
+		r.True(ok)
+		_, ok = boundedGJSONArray(gjson.Parse(`[1]`), -1)
+		r.False(ok)
+	})
+
+	t.Run("stops at maxLen+1", func(t *testing.T) {
+		const (
+			maxLen = 4
+			huge   = 4 << 20 // Array() would need huge * sizeof(gjson.Result)
+		)
+		var (
+			got []gjson.Result
+			ok  bool
+		)
+		in := gjson.Parse(list(huge))
+		alloc := allocatedBytes(func() {
+			got, ok = boundedGJSONArray(in, maxLen)
+		})
+		r.False(ok)
+		r.Nil(got)
+		r.Less(alloc, uint64(1<<20), "must not allocate in proportion to the array")
+		r.Greater(uint64(huge)*uint64(unsafe.Sizeof(gjson.Result{})), uint64(100<<20))
+	})
+
+	t.Run("first element", func(t *testing.T) {
+		for _, raw := range []string{`[]`, `null`, ``, `[{"a":1},2]`, `{"a":1}`, `"str"`, `[null,1]`} {
+			in := gjson.Parse(raw)
+			got, ok := firstGJSONArrayElement(in)
+			arr := in.Array()
+			r.Equal(len(arr) > 0, ok, raw)
+			if ok {
+				r.Equal(arr[0].Type, got.Type, raw)
+				r.Equal(arr[0].Raw, got.Raw, raw)
+			}
+		}
+	})
+}
+
+// Oversized arrays must be rejected by their limit, not expanded into one
+// gjson.Result per element first.
+func TestOversizedArraysAreNotMaterialized(t *testing.T) {
+	const (
+		huge     = 2 << 20 // elements; Array() would allocate well over 100 MiB
+		maxAlloc = 4 << 20
+	)
+	list := func(item string) string {
+		return "[" + strings.TrimSuffix(strings.Repeat(item+",", huge), ",") + "]"
+	}
+	numbers := list("0")
+	requireInvalidArgument := func(t *testing.T, err error, msg string) {
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
+		require.ErrorContains(t, err, msg)
+	}
+
+	t.Run("parseLogRequest", func(t *testing.T) {
+		for name, tc := range map[string]struct{ filter, msg string }{
+			"address":    {`{"address":` + numbers + `}`, "too many addresses"},
+			"topics":     {`{"topics":` + numbers + `}`, "too many topics"},
+			"sub-topics": {`{"topics":[` + numbers + `]}`, "too many sub-topics"},
+		} {
+			in := gjson.Parse(`[` + tc.filter + `]`)
+			var err error
+			alloc := allocatedBytes(func() {
+				_, err = parseLogRequest(in)
+			})
+			requireInvalidArgument(t, err, tc.msg)
+			require.Less(t, alloc, uint64(maxAlloc), name)
+		}
+		// only the first param is a filter; the rest are ignored, as before
+		in := gjson.Parse(`[{"fromBlock":"0x1"},` + numbers[1:])
+		var (
+			filter *filterObject
+			err    error
+		)
+		alloc := allocatedBytes(func() {
+			filter, err = parseLogRequest(in)
+		})
+		require.NoError(t, err)
+		require.Equal(t, "0x1", filter.FromBlock)
+		require.Less(t, alloc, uint64(maxAlloc))
+	})
+
+	t.Run("feeHistory", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		// no FeeHistory expectation: the request must not reach the core service
+		web3svr := &web3Handler{NewMockCoreService(ctrl), nil, _defaultBatchRequestLimit}
+		in := gjson.Parse(`{"params":["0x1","0x1",` + numbers + `]}`)
+		var err error
+		alloc := allocatedBytes(func() {
+			_, err = web3svr.feeHistory(context.Background(), &in)
+		})
+		requireInvalidArgument(t, err, "reward percentile count must not exceed 100")
+		require.Less(t, alloc, uint64(maxAlloc))
+	})
+
+	t.Run("feeHistory boundary", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		core := NewMockCoreService(ctrl)
+		web3svr := &web3Handler{core, nil, _defaultBatchRequestLimit}
+		percentiles := func(n int) string {
+			return "[" + strings.TrimSuffix(strings.Repeat("1,", n), ",") + "]"
+		}
+		core.EXPECT().FeeHistory(gomock.Any(), uint64(1), uint64(1), gomock.Len(maxFeeHistoryRewardPercentiles)).
+			Return(uint64(1), [][]*big.Int{}, []*big.Int{}, []float64{}, []*big.Int{}, []float64{}, nil)
+		in := gjson.Parse(`{"params":["0x1","0x1",` + percentiles(maxFeeHistoryRewardPercentiles) + `]}`)
+		_, err := web3svr.feeHistory(context.Background(), &in)
+		require.NoError(t, err)
+		in = gjson.Parse(`{"params":["0x1","0x1",` + percentiles(maxFeeHistoryRewardPercentiles+1) + `]}`)
+		_, err = web3svr.feeHistory(context.Background(), &in)
+		requireInvalidArgument(t, err, "reward percentile count must not exceed 100")
+	})
+
+	t.Run("sendBundle", func(t *testing.T) {
+		in := gjson.Parse(`{"params":[{"txs":` + list(`"aa"`) + `,"blockNumber":"0x1"}]}`)
+		var err error
+		alloc := allocatedBytes(func() {
+			// No core service: decoding or submitting would panic instead.
+			_, err = (&web3Handler{}).sendBundle(context.Background(), &in)
+		})
+		requireInvalidArgument(t, err, "bundle must contain between")
+		require.Less(t, alloc, uint64(maxAlloc))
+	})
+
+	t.Run("parseWeb3Reqs", func(t *testing.T) {
+		const req = `{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}`
+		batch := func(n int) string {
+			return "[" + strings.TrimSuffix(strings.Repeat(req+",", n), ",") + "]"
+		}
+		ret, err := parseWeb3Reqs(strings.NewReader(batch(3)), 3)
+		require.NoError(t, err)
+		require.Len(t, ret.Array(), 3)
+		_, err = parseWeb3Reqs(strings.NewReader(batch(4)), 3)
+		require.ErrorIs(t, err, errMsgBatchTooLarge)
+		_, err = parseWeb3Reqs(strings.NewReader(numbers), 3)
+		require.ErrorIs(t, err, errMsgBatchTooLarge)
+	})
+}
 
 func TestGetWeb3Reqs(t *testing.T) {
 	require := require.New(t)
@@ -95,7 +346,7 @@ func TestGetWeb3Reqs(t *testing.T) {
 			if test.hasHeader {
 				test.req.Header.Set("Content-Type", "application/json")
 			}
-			_, err := parseWeb3Reqs(test.req.Body)
+			_, err := parseWeb3Reqs(test.req.Body, _defaultBatchRequestLimit)
 			if test.hasError {
 				require.Error(err)
 			} else {
@@ -1620,10 +1871,10 @@ func TestWeb3MalformedParams(t *testing.T) {
 			`{"jsonrpc":"2.0","id":1,"method":null}`,
 			`[{"jsonrpc":"2.0","id":1,"method":{"a":1}}]`,
 		} {
-			_, err := parseWeb3Reqs(strings.NewReader(req))
+			_, err := parseWeb3Reqs(strings.NewReader(req), _defaultBatchRequestLimit)
 			require.Error(err, req)
 		}
-		_, err := parseWeb3Reqs(strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}`))
+		_, err := parseWeb3Reqs(strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}`), _defaultBatchRequestLimit)
 		require.NoError(err)
 	})
 

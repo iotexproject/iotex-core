@@ -40,6 +40,8 @@ import (
 )
 
 const (
+	// maxWeb3JSONDepth bounds nesting before any JSON parsing.
+	maxWeb3JSONDepth             = 128
 	_metamaskBalanceContractAddr = "io1k8uw2hrlvnfq8s2qpwwc24ws2ru54heenx8chr"
 	// _defaultBatchRequestLimit is the default maximum number of items in a batch.
 	_defaultBatchRequestLimit = 100 // Maximum number of items in a batch.
@@ -127,7 +129,7 @@ func NewWeb3Handler(core CoreService, cacheURL string, batchRequestLimit int) We
 func (svr *web3Handler) HandlePOSTReq(ctx context.Context, reader io.Reader, writer apitypes.Web3ResponseWriter) (err error) {
 	ctx, span := tracer.NewSpan(ctx, "svr.HandlePOSTReq")
 	defer span.End()
-	web3Reqs, err := parseWeb3Reqs(reader)
+	web3Reqs, err := parseWeb3Reqs(reader, svr.batchRequestLimit)
 	if err != nil {
 		err := errors.Wrap(err, "failed to parse web3 requests.")
 		span.RecordError(err)
@@ -147,17 +149,6 @@ func (svr *web3Handler) HandlePOSTReq(ctx context.Context, reader io.Reader, wri
 		return svr.handleWeb3Req(ctx, &web3Reqs, writer)
 	}
 	web3ReqArr := web3Reqs.Array()
-	if len(web3ReqArr) > int(svr.batchRequestLimit) {
-		err := errors.Wrapf(
-			errMsgBatchTooLarge,
-			"batch size %d exceeds the limit %d",
-			len(web3ReqArr),
-			svr.batchRequestLimit,
-		)
-		span.RecordError(err)
-		_, err = writer.Write(&web3Response{err: err})
-		return err
-	}
 	batchWriter := apitypes.NewBatchWriter(writer)
 	for i := range web3ReqArr {
 		if err := ctx.Err(); err != nil {
@@ -362,15 +353,124 @@ func (svr *web3Handler) handleWeb3Req(ctx context.Context, web3Req *gjson.Result
 	return err1
 }
 
-func parseWeb3Reqs(reader io.Reader) (gjson.Result, error) {
+// checkJSONNestingDepth bounds container depth without recursion. JSON syntax is
+// validated separately by json.Valid.
+func checkJSONNestingDepth(data []byte, maxDepth int) error {
+	depth := 0
+	inString, escaped := false, false
+	for _, c := range data {
+		if inString {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '[', '{':
+			depth++
+			if depth > maxDepth {
+				return errors.Errorf("request json nesting depth exceeds the limit %d", maxDepth)
+			}
+		case ']', '}':
+			depth--
+			if depth < 0 {
+				return errors.New("request json format is not valid")
+			}
+		}
+	}
+	return nil
+}
+
+// boundedGJSONArray is a bounded replacement for gjson.Result.Array(), which
+// materializes one gjson.Result (~40x the bytes of a minimal element) for every
+// element before any length check can run. It returns the same elements as
+// Array() when there are at most maxLen of them, and (nil, false) as soon as
+// element maxLen+1 is seen, without scanning or allocating for the rest.
+func boundedGJSONArray(in gjson.Result, maxLen int) ([]gjson.Result, bool) {
+	if maxLen < 0 {
+		maxLen = 0
+	}
+	// same as Array(): null is an empty array, any other non-array value is a
+	// one-element array
+	if in.Type == gjson.Null {
+		return []gjson.Result{}, true
+	}
+	if !in.IsArray() {
+		if maxLen < 1 {
+			return nil, false
+		}
+		return []gjson.Result{in}, true
+	}
+	var (
+		ret = []gjson.Result{}
+		ok  = true
+	)
+	in.ForEach(func(_, value gjson.Result) bool {
+		if len(ret) >= maxLen {
+			ok = false
+			return false
+		}
+		ret = append(ret, value)
+		return true
+	})
+	if !ok {
+		return nil, false
+	}
+	return ret, true
+}
+
+// firstGJSONArrayElement returns what in.Array()[0] would, without expanding
+// the rest of the array.
+func firstGJSONArrayElement(in gjson.Result) (gjson.Result, bool) {
+	if in.Type == gjson.Null {
+		return gjson.Result{}, false
+	}
+	if !in.IsArray() {
+		return in, true
+	}
+	var (
+		first gjson.Result
+		found bool
+	)
+	in.ForEach(func(_, value gjson.Result) bool {
+		first, found = value, true
+		return false
+	})
+	return first, found
+}
+
+func parseWeb3Reqs(reader io.Reader, batchRequestLimit int) (gjson.Result, error) {
 	data, err := io.ReadAll(reader)
 	if err != nil {
 		return gjson.Result{}, err
 	}
-	if !gjson.Valid(string(data)) {
+	if err := checkJSONNestingDepth(data, maxWeb3JSONDepth); err != nil {
+		return gjson.Result{}, err
+	}
+	if !json.Valid(data) {
 		return gjson.Result{}, errors.New("request json format is not valid")
 	}
 	ret := gjson.Parse(string(data))
+	// Count without expanding the array so oversized batches cannot allocate a
+	// result slice proportional to the number of requests, and stop at the first
+	// request past the limit instead of scanning the rest of the batch.
+	if ret.IsArray() {
+		count := 0
+		ret.ForEach(func(_, _ gjson.Result) bool {
+			count++
+			return count <= batchRequestLimit
+		})
+		if count > batchRequestLimit {
+			return gjson.Result{}, errors.Wrapf(errMsgBatchTooLarge,
+				"batch size exceeds the limit %d", batchRequestLimit)
+		}
+	}
 	// check required field
 	for _, req := range ret.Array() {
 		id := req.Get("id")
@@ -405,6 +505,10 @@ func (svr *web3Handler) maxPriorityFee() (interface{}, error) {
 	return uint64ToHex(ret.Uint64()), nil
 }
 
+// maxFeeHistoryRewardPercentiles mirrors gasstation.maxFeeHistoryPercentiles,
+// which stays the authoritative check.
+const maxFeeHistoryRewardPercentiles = 100
+
 func (svr *web3Handler) feeHistory(ctx context.Context, in *gjson.Result) (interface{}, error) {
 	blkCnt, newestBlk, rewardPercentiles := in.Get("params.0"), in.Get("params.1"), in.Get("params.2")
 	if !blkCnt.Exists() || !newestBlk.Exists() {
@@ -423,7 +527,13 @@ func (svr *web3Handler) feeHistory(ctx context.Context, in *gjson.Result) (inter
 	}
 	rewardPercents := []float64{}
 	if rewardPercentiles.Exists() {
-		for _, p := range rewardPercentiles.Array() {
+		// bounded here as well as in the gas station, so an oversized array is
+		// rejected before it is expanded
+		percentiles, ok := boundedGJSONArray(rewardPercentiles, maxFeeHistoryRewardPercentiles)
+		if !ok {
+			return nil, status.Errorf(codes.InvalidArgument, "reward percentile count must not exceed %d", maxFeeHistoryRewardPercentiles)
+		}
+		for _, p := range percentiles {
 			rewardPercents = append(rewardPercents, p.Float())
 		}
 	}
@@ -728,8 +838,13 @@ func parseBundleRequest(in *gjson.Result) (*sendBundleReqest, error) {
 		return nil, errors.Wrapf(errInvalidFormat, "txs parameter must be an array")
 	}
 
-	txs = make([]string, 0, len(txsRaw.Array()))
-	for i, txRaw := range txsRaw.Array() {
+	// bounded before the array is expanded; sendBundle rejects an empty bundle
+	txsArr, ok := boundedGJSONArray(txsRaw, action.MaxBundleActions)
+	if !ok {
+		return nil, status.Errorf(codes.InvalidArgument, "bundle must contain between 1 and %d transactions", action.MaxBundleActions)
+	}
+	txs = make([]string, 0, len(txsArr))
+	for i, txRaw := range txsArr {
 		if !txRaw.Exists() || txRaw.String() == "" {
 			return nil, errors.Wrapf(errInvalidFormat, "empty transaction at index %d", i)
 		}
