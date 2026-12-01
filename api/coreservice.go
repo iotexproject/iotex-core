@@ -1298,15 +1298,29 @@ func (core *coreService) readState(ctx context.Context, p protocol.Protocol, hei
 }
 
 func (core *coreService) getActionsFromIndex(start, count uint64) ([]*iotexapi.ActionInfo, error) {
+	return core.getActionsFromIndexWithContext(context.Background(), start, count)
+}
+
+func (core *coreService) getActionsFromIndexWithContext(ctx context.Context, start, count uint64) ([]*iotexapi.ActionInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	hashes, err := core.indexer.GetActionHashFromIndex(start, count)
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, err.Error())
 	}
 	var actionInfo []*iotexapi.ActionInfo
+	var responseBytes int
 	for i := range hashes {
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
 		act, err := core.getAction(hash.BytesToHash256(hashes[i]), false)
 		if err != nil {
 			return nil, status.Error(codes.Unavailable, err.Error())
+		}
+		if err := addActionResponseBytes(&responseBytes, act); err != nil {
+			return nil, err
 		}
 		actionInfo = append(actionInfo, act)
 	}
@@ -1315,6 +1329,13 @@ func (core *coreService) getActionsFromIndex(start, count uint64) ([]*iotexapi.A
 
 // Actions returns actions within the range
 func (core *coreService) Actions(start uint64, count uint64) ([]*iotexapi.ActionInfo, error) {
+	return core.actionsWithContext(context.Background(), start, count)
+}
+
+func (core *coreService) actionsWithContext(ctx context.Context, start uint64, count uint64) ([]*iotexapi.ActionInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	if err := core.checkActionIndex(); err != nil {
 		return nil, err
 	}
@@ -1335,23 +1356,23 @@ func (core *coreService) Actions(start uint64, count uint64) ([]*iotexapi.Action
 	if totalActions == uint64(0) {
 		return []*iotexapi.ActionInfo{}, nil
 	}
-	if start+count > totalActions {
+	if count > totalActions-start {
 		count = totalActions - start
 	}
 	if core.indexer != nil {
-		return core.getActionsFromIndex(start, count)
+		return core.getActionsFromIndexWithContext(ctx, start, count)
 	}
 	// Finding actions in reverse order saves time for querying most recent actions
 	reverseStart := totalActions - (start + count)
-	if totalActions < start+count {
-		reverseStart = uint64(0)
-		count = totalActions - start
-	}
 
 	var res []*iotexapi.ActionInfo
+	var responseBytes int
 	var actsList [][]*iotexapi.ActionInfo
 	var hit bool
 	for height := core.bc.TipHeight(); height >= 1 && count > 0; height-- {
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
 		blk, err := core.dao.GetBlockByHeight(height)
 		if err != nil {
 			return nil, status.Error(codes.NotFound, err.Error())
@@ -1362,12 +1383,18 @@ func (core *coreService) Actions(start uint64, count uint64) ([]*iotexapi.Action
 		}
 		// now reverseStart < len(blk.Actions), we are going to fetch actions from this block
 		hit = true
-		acts := core.reverseActionsInBlock(blk, reverseStart, count)
+		acts, err := core.reverseActionsInBlockWithContext(ctx, blk, reverseStart, count, &responseBytes)
+		if err != nil {
+			return nil, err
+		}
 		actsList = append(actsList, acts)
 		count -= uint64(len(acts))
 		reverseStart = 0
 	}
 	for i := len(actsList) - 1; i >= 0; i-- {
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
 		res = append(res, actsList[i]...)
 	}
 	return res, nil
@@ -1391,6 +1418,13 @@ func (core *coreService) Action(actionHash string, checkPending bool) (*iotexapi
 
 // ActionsByAddress returns all actions associated with an address
 func (core *coreService) ActionsByAddress(addr address.Address, start uint64, count uint64) ([]*iotexapi.ActionInfo, error) {
+	return core.actionsByAddressWithContext(context.Background(), addr, start, count)
+}
+
+func (core *coreService) actionsByAddressWithContext(ctx context.Context, addr address.Address, start uint64, count uint64) ([]*iotexapi.ActionInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	if err := core.checkActionIndex(); err != nil {
 		return nil, err
 	}
@@ -1411,10 +1445,17 @@ func (core *coreService) ActionsByAddress(addr address.Address, start uint64, co
 	}
 
 	var res []*iotexapi.ActionInfo
+	var responseBytes int
 	for i := range actions {
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
 		act, err := core.getAction(hash.BytesToHash256(actions[i]), false)
 		if err != nil {
 			continue
+		}
+		if err := addActionResponseBytes(&responseBytes, act); err != nil {
+			return nil, err
 		}
 		res = append(res, act)
 	}
@@ -1461,6 +1502,13 @@ func (core *coreService) PendingActionByActionHash(h hash.Hash256) (*action.Seal
 
 // UnconfirmedActionsByAddress returns all unconfirmed actions in actpool associated with an address
 func (core *coreService) UnconfirmedActionsByAddress(address string, start uint64, count uint64) ([]*iotexapi.ActionInfo, error) {
+	return core.unconfirmedActionsByAddressWithContext(context.Background(), address, start, count)
+}
+
+func (core *coreService) unconfirmedActionsByAddressWithContext(ctx context.Context, address string, start uint64, count uint64) ([]*iotexapi.ActionInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	if count == 0 {
 		return nil, status.Error(codes.InvalidArgument, "count must be greater than zero")
 	}
@@ -1477,8 +1525,17 @@ func (core *coreService) UnconfirmedActionsByAddress(address string, start uint6
 	}
 
 	var res []*iotexapi.ActionInfo
-	for i := start; i < uint64(len(selps)) && i < start+count; i++ {
+	var responseBytes int
+	count = min(count, uint64(len(selps))-start)
+	for i := start; i < start+count; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+
 		if act, err := core.actionToApiProto(selps[i]); err == nil {
+			if err := addActionResponseBytes(&responseBytes, act); err != nil {
+				return nil, err
+			}
 			res = append(res, act)
 		}
 	}
@@ -1767,13 +1824,22 @@ func (core *coreService) checkContract(ctx context.Context, to *common.Address) 
 }
 
 func (core *coreService) reverseActionsInBlock(blk *block.Block, reverseStart, count uint64) []*iotexapi.ActionInfo {
+	var responseBytes int
+	res, _ := core.reverseActionsInBlockWithContext(context.Background(), blk, reverseStart, count, &responseBytes)
+	return res
+}
+
+func (core *coreService) reverseActionsInBlockWithContext(ctx context.Context, blk *block.Block, reverseStart, count uint64, responseBytes *int) ([]*iotexapi.ActionInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	h := blk.HashBlock()
 	blkHash := hex.EncodeToString(h[:])
 	blkHeight := blk.Height()
 
 	size := uint64(len(blk.Actions))
 	if reverseStart >= size || count == 0 {
-		return nil
+		return nil, nil
 	}
 	start := uint64(0)
 	if size-reverseStart > count {
@@ -1784,13 +1850,21 @@ func (core *coreService) reverseActionsInBlock(blk *block.Block, reverseStart, c
 	receipts, err := core.dao.GetReceipts(blkHeight)
 	if err != nil {
 		log.Logger("api").Debug("Skipping action due to failing to get receipt", zap.Error(err))
-		return nil
+		return nil, nil
 	}
 	receiptMap := make(map[hash.Hash256]*action.Receipt, len(receipts))
 	for _, receipt := range receipts {
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+
 		receiptMap[receipt.ActionHash] = receipt
 	}
 	for idx := start; idx <= end; idx++ {
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+
 		selp := blk.Actions[idx]
 		actHash, err := selp.Hash()
 		if err != nil {
@@ -1804,7 +1878,7 @@ func (core *coreService) reverseActionsInBlock(blk *block.Block, reverseStart, c
 		}
 		gas := new(big.Int).Mul(selp.GasPrice(), big.NewInt(int64(receipt.GasConsumed)))
 		sender := selp.SenderAddress()
-		res = append(res, &iotexapi.ActionInfo{
+		act := &iotexapi.ActionInfo{
 			Action:    selp.Proto(),
 			ActHash:   hex.EncodeToString(actHash[:]),
 			BlkHash:   blkHash,
@@ -1813,9 +1887,13 @@ func (core *coreService) reverseActionsInBlock(blk *block.Block, reverseStart, c
 			Sender:    sender.String(),
 			GasFee:    gas.String(),
 			Index:     uint32(idx),
-		})
+		}
+		if err := addActionResponseBytes(responseBytes, act); err != nil {
+			return nil, err
+		}
+		res = append(res, act)
 	}
-	return res
+	return res, nil
 }
 
 func (core *coreService) LogsInBlockByHash(filter *logfilter.LogFilter, blockHash hash.Hash256) ([]*action.Log, error) {

@@ -6,6 +6,7 @@
 package api
 
 import (
+	"context"
 	"math"
 	"math/big"
 	"testing"
@@ -69,7 +70,7 @@ func TestActionsInBlock(t *testing.T) {
 
 	t.Run("empty block returns nothing", func(t *testing.T) {
 		emptyBlk, _ := buildBlockWithActions(t, 0)
-		res, err := actionsInBlock(emptyBlk, nil, 0, 10)
+		res, err := actionsInBlock(context.Background(), emptyBlk, nil, 0, 10)
 		r.NoError(err)
 		r.Empty(res)
 	})
@@ -77,17 +78,17 @@ func TestActionsInBlock(t *testing.T) {
 	blk, receipts := buildBlockWithActions(t, 5)
 
 	t.Run("count zero is rejected", func(t *testing.T) {
-		_, err := actionsInBlock(blk, receipts, 0, 0)
+		_, err := actionsInBlock(context.Background(), blk, receipts, 0, 0)
 		r.Equal(codes.InvalidArgument, status.Code(err))
 	})
 
 	t.Run("start beyond range is rejected", func(t *testing.T) {
-		_, err := actionsInBlock(blk, receipts, 5, 1)
+		_, err := actionsInBlock(context.Background(), blk, receipts, 5, 1)
 		r.Equal(codes.InvalidArgument, status.Code(err))
 	})
 
 	t.Run("windowed slice", func(t *testing.T) {
-		res, err := actionsInBlock(blk, receipts, 1, 2)
+		res, err := actionsInBlock(context.Background(), blk, receipts, 1, 2)
 		r.NoError(err)
 		r.Len(res, 2)
 		r.Equal(uint32(1), res[0].Index)
@@ -95,19 +96,19 @@ func TestActionsInBlock(t *testing.T) {
 	})
 
 	t.Run("count larger than remaining is clamped", func(t *testing.T) {
-		res, err := actionsInBlock(blk, receipts, 3, 100)
+		res, err := actionsInBlock(context.Background(), blk, receipts, 3, 100)
 		r.NoError(err)
 		r.Len(res, 2)
 	})
 
 	t.Run("max count returns all from start", func(t *testing.T) {
-		res, err := actionsInBlock(blk, receipts, 0, math.MaxUint64)
+		res, err := actionsInBlock(context.Background(), blk, receipts, 0, math.MaxUint64)
 		r.NoError(err)
 		r.Len(res, 5)
 	})
 
 	t.Run("count addition overflow", func(t *testing.T) {
-		res, err := actionsInBlock(blk, receipts, 3, math.MaxUint64-1)
+		res, err := actionsInBlock(context.Background(), blk, receipts, 3, math.MaxUint64-1)
 		require.NoError(t, err)
 		require.Len(t, res, 2)
 		require.Equal(t, uint32(3), res[0].Index)
@@ -119,7 +120,7 @@ func TestActionsInBlock(t *testing.T) {
 		// receipt must be skipped instead of triggering an index-out-of-range.
 		shortReceipts := receipts[:2]
 		r.NotPanics(func() {
-			res, err := actionsInBlock(blk, shortReceipts, 0, math.MaxUint64)
+			res, err := actionsInBlock(context.Background(), blk, shortReceipts, 0, math.MaxUint64)
 			r.NoError(err)
 			// only the actions with a corresponding receipt are returned
 			r.Len(res, 2)
@@ -130,7 +131,7 @@ func TestActionsInBlock(t *testing.T) {
 
 	t.Run("no receipts at all yields empty result without panic", func(t *testing.T) {
 		r.NotPanics(func() {
-			res, err := actionsInBlock(blk, nil, 0, math.MaxUint64)
+			res, err := actionsInBlock(context.Background(), blk, nil, 0, math.MaxUint64)
 			r.NoError(err)
 			r.Empty(res)
 		})

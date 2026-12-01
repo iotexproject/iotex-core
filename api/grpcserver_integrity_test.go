@@ -976,7 +976,7 @@ func TestGrpcServer_GetActionIntegrity(t *testing.T) {
 			_blkHash := blk.HashBlock()
 			require.Equal(hex.EncodeToString(_blkHash[:]), act.BlkHash)
 			require.Equal(test.blkNumber, act.BlkHeight)
-			require.Equal(timeStamp, act.Timestamp)
+			require.True(proto.Equal(timeStamp, act.Timestamp))
 		} else {
 			require.Equal(hex.EncodeToString(hash.ZeroHash256[:]), act.BlkHash)
 			require.Nil(act.Timestamp)
@@ -1023,7 +1023,7 @@ func TestGrpcServer_GetActionsByAddressIntegrity(t *testing.T) {
 		require.Equal(test.numActions, len(res.ActionInfo))
 		if test.numActions == 0 {
 			// returns empty response body in case of no result
-			require.Equal(&iotexapi.GetActionsResponse{}, res)
+			require.True(proto.Equal(&iotexapi.GetActionsResponse{}, res))
 		}
 		var prevAct *iotexapi.ActionInfo
 		for _, act := range res.ActionInfo {

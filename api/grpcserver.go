@@ -38,6 +38,7 @@ import (
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/reflection"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/iotexproject/iotex-core/v2/action"
@@ -201,8 +202,28 @@ func (svr *gRPCHandler) GetAccount(ctx context.Context, in *iotexapi.GetAccountR
 	}, nil
 }
 
+// contextActionReader keeps context propagation optional for CoreService implementations.
+type contextActionReader interface {
+	actionsWithContext(context.Context, uint64, uint64) ([]*iotexapi.ActionInfo, error)
+	actionsByAddressWithContext(context.Context, address.Address, uint64, uint64) ([]*iotexapi.ActionInfo, error)
+	unconfirmedActionsByAddressWithContext(context.Context, string, uint64, uint64) ([]*iotexapi.ActionInfo, error)
+}
+
+func addActionResponseBytes(responseBytes *int, act *iotexapi.ActionInfo) error {
+	// Include the repeated-message framing in GetActionsResponse.
+	*responseBytes += proto.Size(&iotexapi.GetActionsResponse{ActionInfo: []*iotexapi.ActionInfo{act}})
+	if *responseBytes > maxGRPCSendMsgBytes {
+		return status.Error(codes.ResourceExhausted, "action response exceeds byte limit; narrow the action range")
+	}
+	return nil
+}
+
 // GetActions returns actions
 func (svr *gRPCHandler) GetActions(ctx context.Context, in *iotexapi.GetActionsRequest) (*iotexapi.GetActionsResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	reader, hasContext := svr.coreService.(contextActionReader)
 	var (
 		ret []*iotexapi.ActionInfo
 		err error
@@ -210,7 +231,11 @@ func (svr *gRPCHandler) GetActions(ctx context.Context, in *iotexapi.GetActionsR
 	switch {
 	case in.GetByIndex() != nil:
 		request := in.GetByIndex()
-		ret, err = svr.coreService.Actions(request.Start, request.Count)
+		if hasContext {
+			ret, err = reader.actionsWithContext(ctx, request.Start, request.Count)
+		} else {
+			ret, err = svr.coreService.Actions(request.Start, request.Count)
+		}
 	case in.GetByHash() != nil:
 		var act *iotexapi.ActionInfo
 		request := in.GetByHash()
@@ -223,10 +248,18 @@ func (svr *gRPCHandler) GetActions(ctx context.Context, in *iotexapi.GetActionsR
 		if err != nil {
 			return nil, err
 		}
-		ret, err = svr.coreService.ActionsByAddress(addr, request.Start, request.Count)
+		if hasContext {
+			ret, err = reader.actionsByAddressWithContext(ctx, addr, request.Start, request.Count)
+		} else {
+			ret, err = svr.coreService.ActionsByAddress(addr, request.Start, request.Count)
+		}
 	case in.GetUnconfirmedByAddr() != nil:
 		request := in.GetUnconfirmedByAddr()
-		ret, err = svr.coreService.UnconfirmedActionsByAddress(request.Address, request.Start, request.Count)
+		if hasContext {
+			ret, err = reader.unconfirmedActionsByAddressWithContext(ctx, request.Address, request.Start, request.Count)
+		} else {
+			ret, err = svr.coreService.UnconfirmedActionsByAddress(request.Address, request.Start, request.Count)
+		}
 	case in.GetByBlk() != nil:
 		var (
 			request = in.GetByBlk()
@@ -236,20 +269,32 @@ func (svr *gRPCHandler) GetActions(ctx context.Context, in *iotexapi.GetActionsR
 		if err != nil {
 			break
 		}
-		ret, err = actionsInBlock(blk.Block, blk.Receipts, request.Start, request.Count)
+		ret, err = actionsInBlock(ctx, blk.Block, blk.Receipts, request.Start, request.Count)
 	default:
 		return nil, status.Error(codes.NotFound, "invalid GetActionsRequest type")
 	}
 	if err != nil {
+		switch status.Code(err) {
+		case codes.ResourceExhausted, codes.Canceled, codes.DeadlineExceeded:
+			return nil, err
+		}
 		return nil, status.Error(codes.NotFound, err.Error())
 	}
-	return &iotexapi.GetActionsResponse{
-		Total:      uint64(len(ret)),
-		ActionInfo: ret,
-	}, nil
+	response := &iotexapi.GetActionsResponse{Total: uint64(len(ret)), ActionInfo: ret}
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	if proto.Size(response) > maxGRPCSendMsgBytes {
+		return nil, status.Error(codes.ResourceExhausted, "action response exceeds byte limit; narrow the action range")
+	}
+	return response, nil
 }
 
-func actionsInBlock(blk *block.Block, receipts []*action.Receipt, start, count uint64) ([]*iotexapi.ActionInfo, error) {
+func actionsInBlock(ctx context.Context, blk *block.Block, receipts []*action.Receipt, start, count uint64) ([]*iotexapi.ActionInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	var responseBytes int
 	var res []*iotexapi.ActionInfo
 	if len(blk.Actions) == 0 {
 		return res, nil
@@ -268,6 +313,10 @@ func actionsInBlock(blk *block.Block, receipts []*action.Receipt, start, count u
 	count = min(count, uint64(len(blk.Actions))-start)
 	lastAction := start + count
 	for i := start; i < lastAction; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+
 		if i >= uint64(len(receipts)) {
 			// defensive guard: an action without a corresponding receipt is
 			// skipped rather than indexing out of bounds. Aligned inputs
@@ -283,7 +332,7 @@ func actionsInBlock(blk *block.Block, receipts []*action.Receipt, start, count u
 		}
 		gas := new(big.Int).Mul(selp.GasPrice(), big.NewInt(int64(receipt.GasConsumed)))
 		sender := selp.SenderAddress()
-		res = append(res, &iotexapi.ActionInfo{
+		act := &iotexapi.ActionInfo{
 			Action:    selp.Proto(),
 			ActHash:   hex.EncodeToString(actHash[:]),
 			BlkHash:   blkHash,
@@ -292,7 +341,11 @@ func actionsInBlock(blk *block.Block, receipts []*action.Receipt, start, count u
 			Sender:    sender.String(),
 			GasFee:    gas.String(),
 			Index:     uint32(i),
-		})
+		}
+		if err := addActionResponseBytes(&responseBytes, act); err != nil {
+			return nil, err
+		}
+		res = append(res, act)
 	}
 	return res, nil
 }
@@ -770,6 +823,9 @@ func (svr *gRPCHandler) GetTransactionLogByBlockHeight(ctx context.Context, in *
 
 // GetActPoolActions returns all Transaction Identifiers in the mempool
 func (svr *gRPCHandler) GetActPoolActions(ctx context.Context, in *iotexapi.GetActPoolActionsRequest) (*iotexapi.GetActPoolActionsResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	if len(in.GetActionHashes()) > maxActPoolActions {
 		return nil, status.Error(codes.InvalidArgument, "too many action hashes")
 	}
@@ -781,8 +837,17 @@ func (svr *gRPCHandler) GetActPoolActions(ctx context.Context, in *iotexapi.GetA
 		acts = acts[:maxActPoolActions]
 	}
 	ret := make([]*iotextypes.Action, 0)
+	var responseBytes int
 	for _, act := range acts {
-		ret = append(ret, act.Proto())
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+		pb := act.Proto()
+		responseBytes += proto.Size(&iotexapi.GetActPoolActionsResponse{Actions: []*iotextypes.Action{pb}})
+		if responseBytes > maxGRPCSendMsgBytes {
+			return nil, status.Error(codes.ResourceExhausted, "action response exceeds byte limit; narrow the action range")
+		}
+		ret = append(ret, pb)
 	}
 	return &iotexapi.GetActPoolActionsResponse{
 		Actions: ret,

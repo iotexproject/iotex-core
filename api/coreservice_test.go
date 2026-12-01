@@ -1159,17 +1159,8 @@ func TestActions(t *testing.T) {
 
 	t.Run("GetActionsFromIndexer", func(t *testing.T) {
 		require := require.New(t)
-		p := NewPatches()
-		defer p.Reset()
-
 		indexer.EXPECT().GetTotalActions().Return(uint64(1), nil).Times(1)
-		p = p.ApplyPrivateMethod(
-			cs,
-			"getActionsFromIndex",
-			func(totalActions, start, count uint64) ([]*iotexapi.ActionInfo, error) {
-				return nil, nil
-			},
-		)
+		indexer.EXPECT().GetActionHashFromIndex(uint64(0), uint64(1)).Return(nil, nil).Times(1)
 		infos, err := cs.Actions(0, 1)
 		require.NoError(err)
 		require.Empty(infos)
