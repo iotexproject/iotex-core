@@ -15,6 +15,7 @@ import (
 	fsm "github.com/iotexproject/go-fsm"
 	"github.com/iotexproject/go-pkgs/crypto"
 	"github.com/iotexproject/go-pkgs/hash"
+	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
@@ -250,6 +251,7 @@ func NewRollDPoSCtx(
 		timeBasedRotation:    timeBasedRotation,
 		beringHeight:         beringHeight,
 		enforceRoundLock:     true,
+		knownDelegates:       &knownDelegateCache{},
 	}
 	encodedAddrs := make([]string, 0, len(priKeys))
 	for _, pk := range priKeys {
@@ -278,6 +280,16 @@ func NewRollDPoSCtx(
 func (ctx *rollDPoSCtx) Start(c context.Context) (err error) {
 	if err := ctx.chain.Start(c); err != nil {
 		return errors.Wrap(err, "Error when starting the chain")
+	}
+	// Best-effort warm of trusted gossip buckets before RollDPoS opens ready,
+	// even though the first Prepare is delayed. Retry transient storage failures,
+	// but allow minimal/genesis bootstrap chains without delegate state to start.
+	for attempt := 0; attempt < 3; attempt++ {
+		if _, err := ctx.roundCalc.Delegates(ctx.chain.TipHeight() + 1); err == nil {
+			break
+		} else if attempt == 2 {
+			log.L().Warn("failed to warm delegate cache at startup", zap.Error(err))
+		}
 	}
 	var eManager *endorsementManager
 	if ctx.eManagerDB != nil {
@@ -430,6 +442,9 @@ func (ctx *rollDPoSCtx) CheckBlockProposer(
 		return errors.Errorf("invalid block signature")
 	}
 	if proposerAddr != endorserAddr.String() {
+		if err := ctx.checkProofOfLockStructure(proposal.proofOfLock); err != nil {
+			return err
+		}
 		round, err := roundCalc.NewRound(height, ctx.BlockInterval(height), en.Timestamp(), nil)
 		if err != nil {
 			return err
@@ -663,8 +678,8 @@ func (ctx *rollDPoSCtx) PreCommitEndorsement() interface{} {
 }
 
 func (ctx *rollDPoSCtx) NewProposalEndorsement(msg interface{}) (interface{}, error) {
-	ctx.mutex.RLock()
-	defer ctx.mutex.RUnlock()
+	ctx.mutex.Lock()
+	defer ctx.mutex.Unlock()
 	var blockHash []byte
 	if msg != nil {
 		ecm, ok := msg.(*EndorsedConsensusMessage)
@@ -701,6 +716,12 @@ func (ctx *rollDPoSCtx) NewProposalEndorsement(msg interface{}) (interface{}, er
 			ctx.loggerWithStats().Warn("refuse to endorse a second proposal in the round", zap.Error(err), log.Hex("block", blockHash))
 			return nil, err
 		}
+		pastRoundDeadline := !ctx.clock.Now().Before(ctx.round.StartTime().Add(ctx.BlockInterval(ctx.round.height)))
+		// Stop before bloom admission and lock checks, both of which can verify PoL.
+		if (ctx.round.failedProposal || pastRoundDeadline) &&
+			ctx.round.failedBackedProposals >= maxFailedBackedProposals {
+			return nil, errors.New("backed proposal validation budget exhausted for this round")
+		}
 		// Once a proposal of the round was refused for its logs bloom, the
 		// rest of the round's proposals are dropped here, before validating or
 		// storing anything, unless a proof of lock backs them; a block already
@@ -715,6 +736,38 @@ func (ctx *rollDPoSCtx) NewProposalEndorsement(msg interface{}) (interface{}, er
 		}
 		// The round lock is checked next: it is cheap and has no side effect.
 		lockMove, moveRound, lockErr := ctx.checkRoundLock(proposal, blockHash)
+		// These are local admission limits, not block validity rules. A real
+		// polka (or our existing lock) gets a separate, bounded recovery budget.
+		alreadyLocked := lockMove == _relock ||
+			(ctx.round.IsLocked() && bytes.Equal(blockHash, ctx.round.HashOfBlockInLock()))
+		backed := alreadyLocked
+		// Verify PoL only when needed to bypass the ordinary admission limit.
+		if len(proposal.proofOfLock) > 0 && !alreadyLocked && lockErr == nil && (ctx.round.failedProposal || pastRoundDeadline) {
+			backed = ctx.proofOfLockBacked(proposal)
+		}
+		validate := func() error {
+			if backed {
+				if ctx.round.failedBackedProposals >= maxFailedBackedProposals {
+					return errors.New("backed proposal validation budget exhausted for this round")
+				}
+			} else {
+				if ctx.round.failedProposal {
+					return errors.New("proposal validation budget exhausted for this round")
+				}
+				if pastRoundDeadline {
+					return errors.New("proposal validation deadline expired for this round")
+				}
+			}
+			err := ctx.chain.ValidateBlock(proposal.block)
+			if err != nil && !transientProposalFailure(err) {
+				if backed {
+					ctx.round.failedBackedProposals++
+				} else {
+					ctx.round.failedProposal = true
+				}
+			}
+			return err
+		}
 		if lockErr != nil {
 			ctx.loggerWithStats().Warn("refuse to endorse a proposal conflicting with the round lock", zap.Error(lockErr), log.Hex("block", blockHash))
 			// Keep the first refused block of the round, so that a later
@@ -723,7 +776,7 @@ func (ctx *rollDPoSCtx) NewProposalEndorsement(msg interface{}) (interface{}, er
 			// so an equivocating proposer cannot grow the endorsement manager.
 			if !ctx.round.refusedProposal && !bloomKnown {
 				ctx.round.refusedProposal = true
-				if err := ctx.chain.ValidateBlock(proposal.block); err == nil {
+				if err := validate(); err == nil {
 					if err := ctx.round.AddBlock(proposal.block); err != nil {
 						ctx.logger().Warn("failed to register refused proposal", zap.Error(err))
 					}
@@ -735,7 +788,7 @@ func (ctx *rollDPoSCtx) NewProposalEndorsement(msg interface{}) (interface{}, er
 			ctx.round.abstainedProposal = true
 		}
 		if !bloomKnown {
-			if err := ctx.chain.ValidateBlock(proposal.block); err != nil {
+			if err := validate(); err != nil {
 				return nil, errors.Wrapf(err, "error when validating the proposed block")
 			}
 		}
@@ -923,6 +976,7 @@ func (ctx *rollDPoSCtx) Commit(msg interface{}) (bool, error) {
 			return false, errors.Wrap(err, "error when committing a block")
 		}
 	}
+	ctx.roundCalc.warmNextEpochOnCommit(pendingBlock.Height())
 	// Broadcast the committed block to the network
 	if blkProto := pendingBlock.ConvertToBlockPb(); blkProto != nil {
 		if err := ctx.broadcastHandler(blkProto); err != nil {
@@ -1443,22 +1497,54 @@ func (ctx *rollDPoSCtx) checkRoundLock(proposal *blockProposal, blkHash []byte) 
 // PROPOSAL endorsements of the empty hash, all of a single round, which it
 // returns. Honest nodes locked on a block never endorse the empty block, so a
 // nil polka of a round after a lock proves nothing was decided since.
-func (ctx *rollDPoSCtx) verifyProofOfUnlock(height uint64, pol []*endorsement.Endorsement) (uint32, error) {
+func (ctx *rollDPoSCtx) verifyProofOfUnlock(height uint64, pol []*endorsement.Endorsement) (polRound uint32, err error) {
+	if err := ctx.checkProofOfLockStructure(pol); err != nil {
+		return 0, err
+	}
 	if len(pol) == 0 {
 		return 0, errors.New("empty proof of unlock")
 	}
-	interval := ctx.BlockInterval(height)
-	tmp, err := ctx.roundCalc.NewRound(height, interval, ctx.round.StartTime(), nil)
+	// A failed PoL is also tried as a proof of unlock. Cache that verdict too,
+	// otherwise a conflicting-lock replay would repeat signature verification.
+	key, err := proofOfLockCacheKey(hash.ZeroHash256, pol)
 	if err != nil {
 		return 0, err
 	}
-	var polRound uint32
+	key.unlockHeight = height
+	if verdict, ok := ctx.round.proofOfLockVerdicts[key]; ok {
+		return verdict.round, verdict.err
+	}
+	if len(ctx.round.proofOfLockVerdicts) >= maxProofOfLockVerdicts {
+		return 0, errors.New("proof of lock verification budget exhausted for this round")
+	}
+	if ctx.round.proofOfLockVerdicts == nil {
+		ctx.round.proofOfLockVerdicts = make(map[proofOfLockKey]proofOfLockVerdict)
+	}
+	cacheVerdict := true
+	defer func() {
+		if !cacheVerdict {
+			return
+		}
+		ctx.round.proofOfLockVerdicts[key] = proofOfLockVerdict{round: polRound, err: err}
+	}()
+	interval := ctx.BlockInterval(height)
+	tmp, err := ctx.roundCalc.NewRound(height, interval, ctx.round.StartTime(), nil)
+	if err != nil {
+		// State availability can change within this round.
+		cacheVerdict = false
+		return 0, err
+	}
 	for i, en := range pol {
 		if err := tmp.AddVoteEndorsement(NewConsensusVote(nil, PROPOSAL), en); err != nil {
 			return 0, errors.Wrap(err, "not a PROPOSAL endorsement of the empty block")
 		}
 		r, _, err := ctx.roundCalc.RoundInfo(height, interval, en.Timestamp())
 		if err != nil {
+			// errInvalidCurrentTime is deterministic (message-supplied timestamp)
+			// and must be cached so replays cannot repeat signature work.
+			if !errors.Is(err, errInvalidCurrentTime) {
+				cacheVerdict = false
+			}
 			return 0, err
 		}
 		if i > 0 && r != polRound {
@@ -1482,10 +1568,36 @@ func (ctx *rollDPoSCtx) verifyProofOfLock(
 	if blk == nil || len(pol) == 0 {
 		return 0, false, errors.New("empty proof of lock")
 	}
+	if err := ctx.checkProofOfLockStructure(pol); err != nil {
+		return 0, false, err
+	}
+	key, err := proofOfLockCacheKey(blk.HashBlock(), pol)
+	if err != nil {
+		return 0, false, err
+	}
+	if verdict, ok := ctx.round.proofOfLockVerdicts[key]; ok {
+		return verdict.round, verdict.decided, verdict.err
+	}
+	// Never evict within a round: eviction would let replays repeat signature work.
+	if len(ctx.round.proofOfLockVerdicts) >= maxProofOfLockVerdicts {
+		return 0, false, errors.New("proof of lock verification budget exhausted for this round")
+	}
+	if ctx.round.proofOfLockVerdicts == nil {
+		ctx.round.proofOfLockVerdicts = make(map[proofOfLockKey]proofOfLockVerdict)
+	}
+	cacheVerdict := true
+	defer func() {
+		if !cacheVerdict {
+			return
+		}
+		ctx.round.proofOfLockVerdicts[key] = proofOfLockVerdict{polRound, decided, err}
+	}()
 	height := blk.Height()
 	interval := ctx.BlockInterval(height)
 	tmp, err := ctx.roundCalc.NewRound(height, interval, ctx.round.StartTime(), nil)
 	if err != nil {
+		// State availability can change within this round.
+		cacheVerdict = false
 		return 0, false, err
 	}
 	if err := tmp.AddBlock(blk); err != nil {
@@ -1497,6 +1609,11 @@ func (ctx *rollDPoSCtx) verifyProofOfLock(
 		if err := tmp.AddVoteEndorsement(NewConsensusVote(blkHash[:], PROPOSAL), en); err == nil {
 			r, _, err := ctx.roundCalc.RoundInfo(height, interval, en.Timestamp())
 			if err != nil {
+				// errInvalidCurrentTime is deterministic (message-supplied timestamp)
+				// and must be cached so replays cannot repeat signature work.
+				if !errors.Is(err, errInvalidCurrentTime) {
+					cacheVerdict = false
+				}
 				return 0, false, err
 			}
 			if hasProposal && r != polRound {
@@ -1579,4 +1696,57 @@ func (ctx *rollDPoSCtx) newEndorsement(
 	}
 
 	return msgs, nil
+}
+
+// checkProofOfLockStructure runs before any proof signature verification.
+func (ctx *rollDPoSCtx) checkProofOfLockStructure(pol []*endorsement.Endorsement) error {
+	if uint64(len(pol)) > ctx.round.numOfDelegates {
+		return errors.New("too many endorsements in proof of lock")
+	}
+	seen := make(map[string]struct{}, len(pol))
+	for _, en := range pol {
+		if en == nil || en.Endorser() == nil {
+			return errors.New("nil endorser in proof of lock")
+		}
+		key := en.Endorser().HexString()
+		if _, ok := seen[key]; ok {
+			return errors.New("duplicate endorser in proof of lock")
+		}
+		seen[key] = struct{}{}
+	}
+	return nil
+}
+
+func proofOfLockCacheKey(blockHash hash.Hash256, pol []*endorsement.Endorsement) (proofOfLockKey, error) {
+	key := proofOfLockKey{blockHash: blockHash}
+	pb := &iotextypes.BlockProposal{}
+	for _, en := range pol {
+		pb.Endorsements = append(pb.Endorsements, en.Proto())
+	}
+	digest, err := (proposalWireDocument{pb}).Hash()
+	if err != nil {
+		return key, err
+	}
+	copy(key.polDigest[:], digest)
+	return key, nil
+}
+
+// transientProposalFailure exempts explicit local storage/context failures from
+// consuming the round's failed-validation budget. All other ValidateBlock errors
+// fail closed and consume the budget so unclassified invalid blocks cannot flood.
+func transientProposalFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	for _, transient := range []error{
+		db.ErrIO,
+		db.ErrNotExist,
+		context.Canceled,
+		context.DeadlineExceeded,
+	} {
+		if errors.Is(err, transient) {
+			return true
+		}
+	}
+	return false
 }

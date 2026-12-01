@@ -79,6 +79,7 @@ func makeChain4(t *testing.T, producerKey crypto.PrivateKey) (blockchain.Blockch
 
 // chain4Mods adjusts the chain makeChain4 builds
 type chain4Mods struct {
+	dao func(blockdao.BlockDAO) blockdao.BlockDAO
 	// genesis, when not nil, is applied to the genesis before the chain is built
 	genesis func(*genesis.Genesis)
 	// evm registers the execution protocol, so contracts can run
@@ -149,6 +150,9 @@ func makeChain4WithMods(t *testing.T, producerKey crypto.PrivateKey, mods chain4
 	store, err := filedao.NewFileDAO(dbcfg, block.NewDeserializer(cfg.EVMNetworkID))
 	require.NoError(err)
 	dao := blockdao.NewBlockDAOWithIndexersAndCache(store, []blockdao.BlockIndexer{sf}, dbcfg.MaxCacheSize)
+	if mods.dao != nil {
+		dao = mods.dao(dao)
+	}
 	chain := blockchain.NewBlockchain(
 		cfg,
 		g,

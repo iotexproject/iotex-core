@@ -20,7 +20,7 @@ type blockProposal struct {
 	block       *block.Block
 	proofOfLock []*endorsement.Endorsement
 	// wireProofOfLock preserves multiplicity/order for the signed proposal hash.
-	// Duplicates share a single decoded endorsement; verification uses proofOfLock.
+	// Duplicates share a decoded endorsement but remain visible to structural checks.
 	wireProofOfLock []*endorsement.Endorsement
 }
 
@@ -81,8 +81,8 @@ func (bp *blockProposal) ProposerAddress() string {
 }
 
 func (bp *blockProposal) LoadProto(msg *iotextypes.BlockProposal, deserializer *block.Deserializer) error {
-	// Proof-of-lock validation deduplicates by delegate/topic. A count cap
-	// would reject proposals accepted by earlier versions, even on live ingress.
+	// Keep decoding compatible with historical proposals. Live proof verification
+	// checks distinct endorsements before verifying any signatures.
 	blk, err := deserializer.FromBlockProto(msg.GetBlock())
 	if err != nil {
 		return err
@@ -91,6 +91,8 @@ func (bp *blockProposal) LoadProto(msg *iotextypes.BlockProposal, deserializer *
 	bp.proofOfLock = []*endorsement.Endorsement{}
 	bp.wireProofOfLock = make([]*endorsement.Endorsement, 0, len(msg.Endorsements))
 	var decoder endorsement.ProtoDecoder
+	seen := make(map[string]struct{})
+	newest := make(map[string]*endorsement.Endorsement)
 	for _, ePb := range msg.Endorsements {
 		en, duplicate, err := decoder.Decode(ePb)
 		if err != nil {
@@ -98,7 +100,24 @@ func (bp *blockProposal) LoadProto(msg *iotextypes.BlockProposal, deserializer *
 		}
 		bp.wireProofOfLock = append(bp.wireProofOfLock, en)
 		if !duplicate {
-			bp.proofOfLock = append(bp.proofOfLock, en)
+			// Compare decoded keys: the 64- and 65-byte encodings identify
+			// the same signer. Preserve wire multiplicity for the signed hash.
+			canonical, err := proto.Marshal(en.Proto())
+			if err != nil {
+				return err
+			}
+			key := string(canonical)
+			signer := en.Endorser().HexString()
+			latest := newest[signer]
+			// Preserve an expired duplicate after a newer endorsement, just
+			// as ProtoDecoder does, so historical validation still rejects it.
+			if _, exists := seen[key]; !exists || (latest != nil && latest.Timestamp().After(en.Timestamp())) {
+				seen[key] = struct{}{}
+				bp.proofOfLock = append(bp.proofOfLock, en)
+			}
+			if latest == nil || en.Timestamp().After(latest.Timestamp()) {
+				newest[signer] = en
+			}
 		}
 	}
 	return nil
