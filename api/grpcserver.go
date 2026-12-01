@@ -303,13 +303,11 @@ func (svr *gRPCHandler) GetBlockMetas(ctx context.Context, in *iotexapi.GetBlock
 	switch {
 	case in.GetByIndex() != nil:
 		request := in.GetByIndex()
-		blkStores, err := svr.coreService.BlockByHeightRange(request.Start, request.Count)
+		metas, err := svr.coreService.BlockMetasByIndex(request.Start, request.Count)
 		if err != nil {
 			return nil, status.Error(codes.NotFound, err.Error())
 		}
-		for _, blkStore := range blkStores {
-			ret = append(ret, generateBlockMeta(blkStore))
-		}
+		ret = metas
 	case in.GetByHash() != nil:
 		blk, err := svr.coreService.BlockByHash(in.GetByHash().BlkHash)
 		if err != nil {

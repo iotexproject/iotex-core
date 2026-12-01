@@ -221,6 +221,21 @@ func (mr *MockCoreServiceMockRecorder) BlockByHeightRange(arg0, arg1 any) *gomoc
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "BlockByHeightRange", reflect.TypeOf((*MockCoreService)(nil).BlockByHeightRange), arg0, arg1)
 }
 
+// BlockMetasByIndex mocks base method.
+func (m *MockCoreService) BlockMetasByIndex(start, count uint64) ([]*iotextypes.BlockMeta, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "BlockMetasByIndex", start, count)
+	ret0, _ := ret[0].([]*iotextypes.BlockMeta)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// BlockMetasByIndex indicates an expected call of BlockMetasByIndex.
+func (mr *MockCoreServiceMockRecorder) BlockMetasByIndex(start, count any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "BlockMetasByIndex", reflect.TypeOf((*MockCoreService)(nil).BlockMetasByIndex), start, count)
+}
+
 // BlockHashByBlockHeight mocks base method.
 func (m *MockCoreService) BlockHashByBlockHeight(blkHeight uint64) (hash.Hash256, error) {
 	m.ctrl.T.Helper()

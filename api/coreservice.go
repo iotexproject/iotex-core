@@ -171,6 +171,9 @@ type (
 		ActionsInActPool(actHashes []string) ([]*action.SealedEnvelope, error)
 		// BlockByHeightRange returns blocks within the height range
 		BlockByHeightRange(uint64, uint64) ([]*apitypes.BlockWithReceipts, error)
+		// BlockMetasByIndex returns the metadata of blocks within the height
+		// range, holding at most one full block and its receipts in memory at a time
+		BlockMetasByIndex(start uint64, count uint64) ([]*iotextypes.BlockMeta, error)
 		// RangeQueryLimit returns the maximum number of blocks per range query.
 		RangeQueryLimit() uint64
 		// BlockByHeight returns the block and its receipt from block height
@@ -538,21 +541,27 @@ func (core *coreService) ChainMeta() (*iotextypes.ChainMeta, string, error) {
 	if int64(tipHeight) < blockLimit {
 		blockLimit = int64(tipHeight)
 	}
-	blkStores, err := core.BlockByHeightRange(tipHeight-uint64(blockLimit)+1, uint64(blockLimit))
-	if err != nil {
+	// Only the action count and the first/last timestamps are needed, so walk
+	// the window one block at a time instead of materializing all of it.
+	var (
+		numActions uint64
+		numBlocks  int
+		t1, t2     time.Time
+	)
+	if err := core.forEachBlockInHeightRange(tipHeight-uint64(blockLimit)+1, uint64(blockLimit), func(blkStore *apitypes.BlockWithReceipts) {
+		numActions += uint64(len(blkStore.Block.Actions))
+		t2 = blkStore.Block.Timestamp()
+		if numBlocks == 0 {
+			t1 = t2
+		}
+		numBlocks++
+	}); err != nil {
 		return nil, "", status.Error(codes.NotFound, err.Error())
 	}
-	if len(blkStores) == 0 {
+	if numBlocks == 0 {
 		return nil, "", status.Error(codes.NotFound, "get 0 blocks! not able to calculate aps")
 	}
 
-	var numActions uint64
-	for _, blkStore := range blkStores {
-		numActions += uint64(len(blkStore.Block.Actions))
-	}
-
-	t1 := blkStores[0].Block.Timestamp()
-	t2 := blkStores[len(blkStores)-1].Block.Timestamp()
 	// duration of time difference in milli-seconds
 	// TODO: use config.Genesis.BlockInterval after PR1289 merges
 	timeDiff := (t2.Sub(t1) + 10*time.Second) / time.Millisecond
@@ -1494,30 +1503,60 @@ func (core *coreService) RangeQueryLimit() uint64 {
 }
 
 // BlockByHeightRange returns blocks within the height range
+//
+// Every returned block and its receipts stay in memory together. Callers that
+// only need a small per-block summary should use BlockMetasByIndex or
+// forEachBlockInHeightRange instead.
 func (core *coreService) BlockByHeightRange(start uint64, count uint64) ([]*apitypes.BlockWithReceipts, error) {
+	res := make([]*apitypes.BlockWithReceipts, 0)
+	if err := core.forEachBlockInHeightRange(start, count, func(blkStore *apitypes.BlockWithReceipts) {
+		res = append(res, blkStore)
+	}); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// BlockMetasByIndex returns the metadata of blocks within the height range.
+//
+// It validates and clamps the range exactly like BlockByHeightRange, but loads
+// a single block with its receipts at a time and keeps only the derived
+// BlockMeta, so peak memory is one block instead of the whole range.
+func (core *coreService) BlockMetasByIndex(start uint64, count uint64) ([]*iotextypes.BlockMeta, error) {
+	var res []*iotextypes.BlockMeta
+	if err := core.forEachBlockInHeightRange(start, count, func(blkStore *apitypes.BlockWithReceipts) {
+		res = append(res, generateBlockMeta(blkStore))
+	}); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// forEachBlockInHeightRange loads the blocks in [start, start+count), clamped
+// to the tip height, one at a time in ascending height order and passes each to
+// fn. It keeps no reference to a block once fn returns, so unless fn retains
+// it, the block and its receipts are collectable before the next one is loaded.
+func (core *coreService) forEachBlockInHeightRange(start uint64, count uint64, fn func(*apitypes.BlockWithReceipts)) error {
 	if count == 0 {
-		return nil, errors.Wrap(errInvalidFormat, "count must be greater than zero")
+		return errors.Wrap(errInvalidFormat, "count must be greater than zero")
 	}
 	if count > core.cfg.RangeQueryLimit {
-		return nil, errors.Wrap(errInvalidFormat, "range exceeds the limit")
+		return errors.Wrap(errInvalidFormat, "range exceeds the limit")
 	}
 
-	var (
-		tipHeight = core.bc.TipHeight()
-		res       = make([]*apitypes.BlockWithReceipts, 0)
-	)
+	tipHeight := core.bc.TipHeight()
 	if start > tipHeight {
-		return nil, errors.Wrap(errInvalidFormat, "start height should not exceed tip height")
+		return errors.Wrap(errInvalidFormat, "start height should not exceed tip height")
 	}
 	for height := start; height <= tipHeight && count > 0; height++ {
 		blkStore, err := core.getBlockByHeight(height)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		res = append(res, blkStore)
+		fn(blkStore)
 		count--
 	}
-	return res, nil
+	return nil
 }
 
 // BlockByHeight returns the block and its receipt from block height
