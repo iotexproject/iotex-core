@@ -58,6 +58,16 @@ reward), **Kamchatka** (foundation-bonus period). Always go through
 - Do not write new keys to the v1 path. Do not retroactively touch the
   migration code.
 
+### IIP-59 keys are V2-only — never use `state` / `deleteState` for them
+
+- IIP-59 keys (`"edp"`, `"edc"`, `"pbrp/" || candID`, `"vrd" || voter`, and
+  any key added after Greenland) go through `iip59State` / `putIIP59State` /
+  `deleteIIP59State` (`protocol.go`), which touch the V2 namespace only.
+- `state()` falls back to the V1 layout on a V2 miss; IIP-59 keys must not
+  take that fallback. Pre-Greenland keys (`adm`, `fnd`, `acc`, `xpt`,
+  history) keep the fallback so historical replay is unchanged.
+- Regression test: `iip59_v2_only_storage_test.go`.
+
 ### Cross-protocol coupling: staking is required for slashing
 
 - Unproductive-delegate slashing (`slashUqd`) calls into the staking

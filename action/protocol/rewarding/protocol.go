@@ -712,6 +712,37 @@ func (p *Protocol) stateV2(sm protocol.StateReader, key []byte, value interface{
 	return sm.State(value, protocol.KeyOption(k), protocol.NamespaceOption(_v2RewardingNamespace))
 }
 
+// IIP-59 state accessors.
+//
+// Every IIP-59 record (voter reward distribution plan/progress, pending block
+// reward pools, voter reward destinations) was introduced at Zanzibar, and
+// genesis validation requires Zanzibar to activate at or after Greenland. So
+// none of these keys has ever been written through the V1 path, and none ever
+// will be: they live in the V2 rewarding namespace and nowhere else.
+//
+// They must therefore never be routed through state/stateCheckLegacy/deleteState,
+// whose V1 fallback addresses a record at
+// LegacyKeyOption(Hash160b(keyPrefix || key)), a slot in the Account namespace.
+//
+// The accessors ignore FeatureCtx.UseV2Storage on purpose: there is no
+// configuration in which an IIP-59 key belongs in V1 storage.
+
+// iip59State reads an IIP-59 record from the V2 rewarding namespace only.
+func (p *Protocol) iip59State(sm protocol.StateReader, key []byte, value interface{}) (uint64, error) {
+	return p.stateV2(sm, key, value)
+}
+
+// putIIP59State writes an IIP-59 record to the V2 rewarding namespace only.
+func (p *Protocol) putIIP59State(sm protocol.StateManager, key []byte, value interface{}) error {
+	return p.putStateV2(sm, key, value)
+}
+
+// deleteIIP59State deletes an IIP-59 record from the V2 rewarding namespace
+// only. A missing record is not an error.
+func (p *Protocol) deleteIIP59State(sm protocol.StateManager, key []byte, obj any) error {
+	return p.deleteStateV2(sm, key, obj)
+}
+
 func (p *Protocol) putState(ctx context.Context, sm protocol.StateManager, key []byte, value interface{}) error {
 	if useV2Storage(ctx) {
 		return p.putStateV2(sm, key, value)
