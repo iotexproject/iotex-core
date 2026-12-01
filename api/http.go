@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -25,6 +24,10 @@ const (
 	httpBodyReadTimeout     = 10 * time.Second
 )
 
+// maxBufferedResponseBytes bounds the encoded responses held in memory at once
+// across HTTP and WebSocket, whatever the number of slow readers.
+const maxBufferedResponseBytes = 128 << 20
+
 var errBodyBudgetExhausted = errors.New("request body buffer budget exhausted")
 
 type (
@@ -38,6 +41,7 @@ type (
 		msgHandler      Web3Handler
 		sem             *semaphore.Weighted
 		bodyBudget      *semaphore.Weighted
+		responseBudget  *apitypes.ResponseBudget
 		bodyReadTimeout time.Duration
 	}
 )
@@ -88,6 +92,7 @@ func newHTTPHandler(web3Handler Web3Handler, limit int) *hTTPHandler {
 	return &hTTPHandler{
 		msgHandler:      web3Handler,
 		bodyBudget:      semaphore.NewWeighted(maxBufferedRequestBytes),
+		responseBudget:  apitypes.NewResponseBudget(maxBufferedResponseBytes),
 		sem:             semaphore.NewWeighted(int64(limit)),
 		bodyReadTimeout: httpBodyReadTimeout,
 	}
@@ -149,19 +154,22 @@ func (handler *hTTPHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) 
 	// TODO: add metrics
 	defer handler.sem.Release(1)
 
+	wrote := false
 	if err := handler.msgHandler.HandlePOSTReq(ctx, body,
-		apitypes.NewResponseWriter(
-			func(resp interface{}) (int, error) {
+		apitypes.NewBudgetedResponseWriter(handler.responseBudget,
+			func(raw []byte) (int, error) {
+				wrote = true
 				w.Header().Set("Access-Control-Allow-Origin", "*")
 				w.Header().Set("Content-Type", "application/json; charset=UTF-8")
-				raw, err := json.Marshal(resp)
-				if err != nil {
-					return 0, err
-				}
 				return w.Write(raw)
 			}),
 	); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		code := http.StatusInternalServerError
+		if !wrote && errors.Is(err, apitypes.ErrResponseBudgetExhausted) {
+			code = http.StatusServiceUnavailable
+			w.Header().Set("Retry-After", "1")
+		}
+		w.WriteHeader(code)
 		log.T(ctx).Error("fail to respond request.", zap.Error(err))
 	}
 }

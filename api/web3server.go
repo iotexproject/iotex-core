@@ -141,7 +141,9 @@ func (svr *web3Handler) HandlePOSTReq(ctx context.Context, reader io.Reader, wri
 			err = errors.Wrapf(errPanic, "recovered from panic: %v, request params: %+v", r, web3Reqs)
 			return
 		}
-		if err != nil {
+		// a response rejected by the budget says nothing about the request,
+		// which may be megabytes and would be logged with the error
+		if err != nil && !errors.Is(err, apitypes.ErrResponseBudgetExhausted) {
 			err = errors.Wrapf(err, "failed to handle web3 requests: %+v", web3Reqs)
 		}
 	}()
@@ -150,6 +152,8 @@ func (svr *web3Handler) HandlePOSTReq(ctx context.Context, reader io.Reader, wri
 	}
 	web3ReqArr := web3Reqs.Array()
 	batchWriter := apitypes.NewBatchWriter(writer)
+	// return the buffered bytes to the response budget on every exit path
+	defer batchWriter.Close()
 	for i := range web3ReqArr {
 		if err := ctx.Err(); err != nil {
 			return err

@@ -396,6 +396,8 @@ func TestHandlePost(t *testing.T) {
 	require.Equal(2, len(gjson.Parse(string(bodyBytes5)).Array()))
 
 	// multiple web3 req with big batch
+	maxResponseSize := apitypes.MaxResponseSize
+	defer func() { apitypes.MaxResponseSize = maxResponseSize }()
 	apitypes.MaxResponseSize = 1024 // fake max response size
 	request8, _ := http.NewRequest(http.MethodPost, "http://url.com", strings.NewReader(`[`+strings.Repeat(`{"jsonrpc":"2.0","method":"eth_mining","params":[],"id":1},`, 90)+`{"jsonrpc":"2.0","method":"net_peerCount","params":[],"id":2}]`))
 	response8 := getServerResp(svr, request8)
@@ -417,7 +419,7 @@ func TestHandlePost(t *testing.T) {
 	require.Contains(string(bodyBytes7), "result")
 
 	// multiple web3 req with big batch
-	apitypes.MaxResponseSize = 1024 * 1024 * 100 // fake max response size
+	apitypes.MaxResponseSize = maxResponseSize
 	request9, _ := http.NewRequest(http.MethodPost, "http://url.com", strings.NewReader(`[`+strings.Repeat(`{"jsonrpc":"2.0","method":"eth_mining","params":[],"id":1},`, 102)+`{"jsonrpc":"2.0","method":"net_peerCount","params":[],"id":2}]`))
 	response9 := getServerResp(svr, request9)
 	bodyBytes9, _ := io.ReadAll(response9.Body)

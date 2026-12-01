@@ -17,6 +17,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
 	"github.com/iotexproject/iotex-core/v2/actpool"
+	apitypes "github.com/iotexproject/iotex-core/v2/api/types"
 	"github.com/iotexproject/iotex-core/v2/blockchain"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/blockchain/blockdao"
@@ -147,5 +148,9 @@ func newServerV2BodyHandlers(core CoreService, web3 Web3Handler, cfg Config) (*h
 	ws := NewWebsocketHandler(core, web3, limiter, cfg.ConcurrentRequestLimit)
 	h.bodyBudget = bodyBudget
 	ws.bodyBudget = bodyBudget
+	// one response budget for both transports, like the request budget
+	responseBudget := apitypes.NewResponseBudget(maxBufferedResponseBytes)
+	h.responseBudget = responseBudget
+	ws.responseBudget = responseBudget
 	return h, ws
 }

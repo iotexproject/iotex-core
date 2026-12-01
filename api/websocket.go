@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -37,12 +38,13 @@ const (
 
 // WebsocketHandler handles requests from websocket protocol
 type WebsocketHandler struct {
-	coreService CoreService
-	msgHandler  Web3Handler
-	limiter     *rate.Limiter
-	sem         *semaphore.Weighted
-	connections *semaphore.Weighted
-	bodyBudget  *semaphore.Weighted
+	coreService    CoreService
+	msgHandler     Web3Handler
+	limiter        *rate.Limiter
+	sem            *semaphore.Weighted
+	connections    *semaphore.Weighted
+	bodyBudget     *semaphore.Weighted
+	responseBudget *apitypes.ResponseBudget
 }
 
 var upgrader = websocket.Upgrader{
@@ -85,6 +87,32 @@ func (c *safeWebsocketConn) SetWriteDeadline(t time.Time) error {
 	return c.ws.SetWriteDeadline(t)
 }
 
+// wsResponseWriter makes every write that the response budget rejects end the
+// connection with a 1013 Try Again Later close frame. That includes the pushes
+// of a subscription, which are written from the listener's goroutine long
+// after the request that subscribed has returned: without it the subscription
+// would be dropped while the socket stays open and looks healthy.
+type wsResponseWriter struct {
+	apitypes.Web3ResponseWriter
+	onBudgetExhausted func()
+}
+
+func (w *wsResponseWriter) Write(in interface{}) (int, error) {
+	n, err := w.Web3ResponseWriter.Write(in)
+	if errors.Is(err, apitypes.ErrResponseBudgetExhausted) {
+		w.onBudgetExhausted()
+	}
+	return n, err
+}
+
+// RawWriter implements apitypes.RawResponseWriter, so batches stay budgeted
+func (w *wsResponseWriter) RawWriter() (*apitypes.ResponseBudget, func([]byte) (int, error)) {
+	if rw, ok := w.Web3ResponseWriter.(apitypes.RawResponseWriter); ok {
+		return rw.RawWriter()
+	}
+	return nil, nil
+}
+
 // NewWebsocketHandler creates a new websocket handler
 func NewWebsocketHandler(coreService CoreService, web3Handler Web3Handler, limiter *rate.Limiter, limits ...int) *WebsocketHandler {
 	limit := DefaultConfig.ConcurrentRequestLimit
@@ -99,12 +127,13 @@ func NewWebsocketHandler(coreService CoreService, web3Handler Web3Handler, limit
 		limiter = rate.NewLimiter(rate.Limit(math.MaxFloat64), 1)
 	}
 	return &WebsocketHandler{
-		msgHandler:  web3Handler,
-		sem:         semaphore.NewWeighted(int64(limit)),
-		connections: semaphore.NewWeighted(maxWebsocketConnections),
-		bodyBudget:  semaphore.NewWeighted(maxBufferedRequestBytes),
-		limiter:     limiter,
-		coreService: coreService,
+		msgHandler:     web3Handler,
+		sem:            semaphore.NewWeighted(int64(limit)),
+		connections:    semaphore.NewWeighted(maxWebsocketConnections),
+		bodyBudget:     semaphore.NewWeighted(maxBufferedRequestBytes),
+		responseBudget: apitypes.NewResponseBudget(maxBufferedResponseBytes),
+		limiter:        limiter,
+		coreService:    coreService,
 	}
 }
 
@@ -143,6 +172,19 @@ func (wsSvr *WebsocketHandler) handleConnection(ctx context.Context, ws *websock
 	defer cancel()
 	safeWs := &safeWebsocketConn{ws: ws}
 	go ping(ctx, safeWs, cancel)
+	// tell the client to retry instead of dropping it silently. Closing the
+	// connection unblocks the read loop, which may be waiting for a message
+	// when the rejected write is a subscription push.
+	var tryAgainOnce sync.Once
+	tryAgainLater := func() {
+		tryAgainOnce.Do(func() {
+			_ = safeWs.SetWriteDeadline(time.Now().Add(writeWait))
+			_ = safeWs.WriteMessage(websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseTryAgainLater, "response buffer budget exhausted"))
+			cancel()
+			_ = safeWs.Close()
+		})
+	}
 
 	defer func() {
 		// clean up the stream context
@@ -183,16 +225,21 @@ func (wsSvr *WebsocketHandler) handleConnection(ctx context.Context, ws *websock
 				}
 				wsCtx, span := tracer.NewSpan(ctx, "wss")
 				defer span.End()
-				err = wsSvr.handleRequest(wsCtx, msg,
-					apitypes.NewResponseWriter(
-						func(resp interface{}) (int, error) {
+				err = wsSvr.handleRequest(wsCtx, msg, &wsResponseWriter{
+					Web3ResponseWriter: apitypes.NewBudgetedResponseWriter(wsSvr.responseBudget,
+						func(raw []byte) (int, error) {
 							if setErr := safeWs.SetWriteDeadline(time.Now().Add(writeWait)); setErr != nil {
 								log.T(wsCtx).Warn("failed to set write deadline timeout.", zap.Error(setErr))
 							}
-							return 0, safeWs.WriteJSON(resp)
+							return 0, safeWs.WriteMessage(websocket.TextMessage, raw)
 						}),
-				)
+					onBudgetExhausted: tryAgainLater,
+				})
 				if err != nil {
+					if errors.Is(err, apitypes.ErrResponseBudgetExhausted) {
+						// a batch is rejected by its own writer as it grows
+						tryAgainLater()
+					}
 					log.T(wsCtx).Warn("fail to respond request.", zap.Error(err))
 					cancel()
 					return
