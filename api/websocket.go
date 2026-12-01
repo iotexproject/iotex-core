@@ -131,7 +131,7 @@ func NewWebsocketHandler(coreService CoreService, web3Handler Web3Handler, limit
 		sem:            semaphore.NewWeighted(int64(limit)),
 		connections:    semaphore.NewWeighted(maxWebsocketConnections),
 		bodyBudget:     semaphore.NewWeighted(maxBufferedRequestBytes),
-		responseBudget: apitypes.NewResponseBudget(maxBufferedResponseBytes),
+		responseBudget: apitypes.NewPartitionedResponseBudget(maxBufferedResponseBytes, int64(apitypes.MaxResponseSize), 1<<20),
 		limiter:        limiter,
 		coreService:    coreService,
 	}

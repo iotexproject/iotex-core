@@ -149,7 +149,7 @@ func newServerV2BodyHandlers(core CoreService, web3 Web3Handler, cfg Config) (*h
 	h.bodyBudget = bodyBudget
 	ws.bodyBudget = bodyBudget
 	// one response budget for both transports, like the request budget
-	responseBudget := apitypes.NewResponseBudget(maxBufferedResponseBytes)
+	responseBudget := apitypes.NewPartitionedResponseBudget(maxBufferedResponseBytes, int64(apitypes.MaxResponseSize), 1<<20)
 	h.responseBudget = responseBudget
 	ws.responseBudget = responseBudget
 	return h, ws

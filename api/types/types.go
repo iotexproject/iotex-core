@@ -68,28 +68,94 @@ type (
 // readers cannot make the node accumulate response buffers without limit.
 // A nil budget is unlimited.
 type ResponseBudget struct {
-	sem *semaphore.Weighted
+	totalSem       *semaphore.Weighted
+	largeSem       *semaphore.Weighted
+	smallThreshold int64
 }
 
 // NewResponseBudget returns a budget of the given number of bytes
 func NewResponseBudget(bytes int64) *ResponseBudget {
-	return &ResponseBudget{sem: semaphore.NewWeighted(bytes)}
+	return NewPartitionedResponseBudget(bytes, 0, 0)
+}
+
+// NewPartitionedResponseBudget reserves part of totalLimit for small responses.
+// Partitioning is disabled unless 0 < largeLimit < totalLimit and smallThreshold > 0.
+func NewPartitionedResponseBudget(totalLimit, largeLimit, smallThreshold int64) *ResponseBudget {
+	b := &ResponseBudget{totalSem: semaphore.NewWeighted(totalLimit)}
+	if largeLimit > 0 && largeLimit < totalLimit && smallThreshold > 0 {
+		b.largeSem = semaphore.NewWeighted(largeLimit)
+		b.smallThreshold = smallThreshold
+	}
+	return b
+}
+
+func (b *ResponseBudget) isLarge(n int64) bool {
+	return b != nil && b.largeSem != nil && n > b.smallThreshold
+}
+
+// tryGrow charges an incremental reservation, including its previous bytes
+// when it first crosses the small-response threshold.
+func (b *ResponseBudget) tryGrow(prev, grow int64) bool {
+	if b == nil || grow <= 0 {
+		return true
+	}
+	largeGrow := int64(0)
+	if b.isLarge(prev + grow) {
+		largeGrow = grow
+		if !b.isLarge(prev) {
+			largeGrow += prev
+		}
+		if !b.largeSem.TryAcquire(largeGrow) {
+			return false
+		}
+	}
+	if !b.totalSem.TryAcquire(grow) {
+		if largeGrow > 0 {
+			b.largeSem.Release(largeGrow)
+		}
+		return false
+	}
+	return true
 }
 
 // TryAcquire reserves n bytes, and reports whether they were available
 func (b *ResponseBudget) TryAcquire(n int64) bool {
-	if b == nil || n <= 0 {
-		return true
-	}
-	return b.sem.TryAcquire(n)
+	return b.tryGrow(0, n)
 }
 
-// Release returns n bytes reserved by TryAcquire
+// Release returns exactly n bytes from a successful TryAcquire(n).
+// Each successful acquisition must be paired with one release.
 func (b *ResponseBudget) Release(n int64) {
 	if b == nil || n <= 0 {
 		return
 	}
-	b.sem.Release(n)
+	b.totalSem.Release(n)
+	if b.isLarge(n) {
+		b.largeSem.Release(n)
+	}
+}
+
+// responseReservation belongs to one response or batch and is not shared
+// between goroutines. Release is idempotent, including after a failed grow.
+type responseReservation struct {
+	budget *ResponseBudget
+	bytes  int64
+}
+
+func (r *responseReservation) Grow(n int64) bool {
+	if n <= 0 {
+		return true
+	}
+	if !r.budget.tryGrow(r.bytes, n) {
+		return false
+	}
+	r.bytes += n
+	return true
+}
+
+func (r *responseReservation) Release() {
+	r.budget.Release(r.bytes)
+	r.bytes = 0
 }
 
 // responseWriter for server
@@ -136,10 +202,11 @@ func (w *responseWriter) Write(in interface{}) (int, error) {
 		return 0, ErrResponseTooLarge
 	}
 	n := int64(len(raw))
-	if !w.budget.TryAcquire(n) {
+	reservation := responseReservation{budget: w.budget}
+	if !reservation.Grow(n) {
 		return 0, ErrResponseBudgetExhausted
 	}
-	defer w.budget.Release(n)
+	defer reservation.Release()
 	return w.writeRaw(raw)
 }
 
@@ -152,12 +219,11 @@ func (w *responseWriter) RawWriter() (*ResponseBudget, func([]byte) (int, error)
 // buffer that already is the JSON array, so flushing does not marshal or copy
 // them again.
 type BatchWriter struct {
-	totalSize int
-	writer    Web3ResponseWriter
-	buf       []byte
-	budget    *ResponseBudget
-	writeRaw  func([]byte) (int, error)
-	charged   int64
+	totalSize   int
+	writer      Web3ResponseWriter
+	buf         []byte
+	reservation responseReservation
+	writeRaw    func([]byte) (int, error)
 }
 
 // NewBatchWriter returns a new BatchWriter. Close must be called once the batch
@@ -166,7 +232,7 @@ func NewBatchWriter(singleWriter Web3ResponseWriter) *BatchWriter {
 	w := &BatchWriter{writer: singleWriter}
 	if rw, ok := singleWriter.(RawResponseWriter); ok {
 		if budget, writeRaw := rw.RawWriter(); writeRaw != nil {
-			w.budget, w.writeRaw = budget, writeRaw
+			w.reservation.budget, w.writeRaw = budget, writeRaw
 		}
 	}
 	return w
@@ -186,10 +252,9 @@ func (w *BatchWriter) Write(in interface{}) (int, error) {
 	if w.totalSize+grow > MaxResponseSize {
 		return w.totalSize + grow, ErrResponseTooLarge
 	}
-	if !w.budget.TryAcquire(int64(grow)) {
+	if !w.reservation.Grow(int64(grow)) {
 		return w.totalSize, ErrResponseBudgetExhausted
 	}
-	w.charged += int64(grow)
 	w.totalSize += grow
 	if len(w.buf) == 0 {
 		w.buf = make([]byte, 0, grow)
@@ -221,7 +286,7 @@ func (w *BatchWriter) Flush() error {
 // Close drops the batch buffer and returns its bytes to the response budget.
 // It is safe to call more than once.
 func (w *BatchWriter) Close() {
-	w.budget.Release(w.charged)
-	w.charged = 0
+	w.reservation.Release()
+	w.totalSize = 0
 	w.buf = nil
 }

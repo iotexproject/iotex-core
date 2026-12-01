@@ -310,7 +310,7 @@ func TestResponseBudgetConcurrent(t *testing.T) {
 	)
 	// far less than the workers can ask for at once
 	total := int64(4 * len(raw))
-	budget := NewResponseBudget(total)
+	budget := NewPartitionedResponseBudget(total, total*3/4, int64(len(raw)+2))
 	errWrite := errors.New("broken pipe")
 	var delivered, failed, rejected, unexpected atomic.Int64
 	good := NewBudgetedResponseWriter(budget, func(raw []byte) (int, error) {
@@ -384,7 +384,97 @@ func TestResponseBudgetConcurrent(t *testing.T) {
 	require.Positive(t, failed.Load())
 	require.Positive(t, rejected.Load())
 	// exactly nothing is left charged
-	require.True(t, budget.TryAcquire(total))
-	require.False(t, budget.TryAcquire(1))
-	budget.Release(total)
+	assertBudgetEmpty(t, budget, total, total*3/4)
+}
+
+// Probe the semaphores independently so a leak in either pool is detected.
+func assertBudgetEmpty(t *testing.T, b *ResponseBudget, total, large int64) {
+	t.Helper()
+	require.True(t, b.totalSem.TryAcquire(total))
+	require.False(t, b.totalSem.TryAcquire(1))
+	b.totalSem.Release(total)
+	require.True(t, b.largeSem.TryAcquire(large))
+	require.False(t, b.largeSem.TryAcquire(1))
+	b.largeSem.Release(large)
+}
+
+func TestResponseBudgetPartition(t *testing.T) {
+	b := NewPartitionedResponseBudget(128, 100, 1)
+	large := responseReservation{budget: b}
+	require.True(t, large.Grow(100))
+	require.False(t, b.TryAcquire(2))
+	for i := 0; i < 28; i++ {
+		require.True(t, b.TryAcquire(1))
+	}
+	require.False(t, b.TryAcquire(1))
+	for i := 0; i < 28; i++ {
+		b.Release(1)
+	}
+	large.Release()
+	large.Release()
+	assertBudgetEmpty(t, b, 128, 100)
+	// Total exhaustion must roll back a successful large-pool acquisition.
+	require.True(t, b.totalSem.TryAcquire(128))
+	require.False(t, large.Grow(100))
+	large.Release()
+	b.totalSem.Release(128)
+	assertBudgetEmpty(t, b, 128, 100)
+}
+
+func TestBatchWriterPartitionTransition(t *testing.T) {
+	for _, blocked := range []string{"none", "large", "total"} {
+		t.Run(blocked, func(t *testing.T) {
+			b := NewPartitionedResponseBudget(128, 100, 10)
+			bw := NewBatchWriter(NewBudgetedResponseWriter(b, func(raw []byte) (int, error) { return len(raw), nil }))
+			defer bw.Close()
+			n, err := bw.Write("123456") // exactly 10 bytes, including brackets
+			require.NoError(t, err)
+			require.Equal(t, 10, n)
+			require.True(t, b.largeSem.TryAcquire(100))
+			b.largeSem.Release(100)
+			switch blocked {
+			case "large":
+				require.True(t, b.TryAcquire(100))
+			case "total":
+				require.True(t, b.totalSem.TryAcquire(118))
+			}
+			n, err = bw.Write("x") // grows to 14 bytes
+			if blocked != "none" {
+				require.ErrorIs(t, err, ErrResponseBudgetExhausted)
+				require.Equal(t, 10, n)
+				require.Equal(t, int64(10), bw.reservation.bytes)
+				switch blocked {
+				case "large":
+					b.Release(100)
+				case "total":
+					b.totalSem.Release(118)
+				}
+				n, err = bw.Write("x")
+			}
+			require.NoError(t, err)
+			require.Equal(t, 14, n)
+			require.True(t, b.largeSem.TryAcquire(86))
+			require.False(t, b.largeSem.TryAcquire(1))
+			b.largeSem.Release(86)
+			n, err = bw.Write("x")
+			require.NoError(t, err)
+			require.Equal(t, 18, n)
+			require.True(t, b.largeSem.TryAcquire(82))
+			require.False(t, b.largeSem.TryAcquire(1))
+			b.largeSem.Release(82)
+			bw.Close()
+			bw.Close()
+			assertBudgetEmpty(t, b, 128, 100)
+		})
+	}
+}
+
+func TestResponseBudgetPartitionDisabled(t *testing.T) {
+	for _, limits := range [][3]int64{{128, 0, 1}, {128, 128, 1}, {128, 100, 0}, {128, 129, 1}, {128, -1, 1}} {
+		b := NewPartitionedResponseBudget(limits[0], limits[1], limits[2])
+		require.Nil(t, b.largeSem)
+		require.True(t, b.TryAcquire(128))
+		require.False(t, b.TryAcquire(1))
+		b.Release(128)
+	}
 }

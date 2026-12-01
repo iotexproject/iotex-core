@@ -25,7 +25,9 @@ const (
 )
 
 // maxBufferedResponseBytes bounds the encoded responses held in memory at once
-// across HTTP and WebSocket, whatever the number of slow readers.
+// across HTTP and WebSocket, whatever the number of slow readers. Large
+// responses are also capped at MaxResponseSize in aggregate, leaving 28 MiB
+// available to responses of at most 1 MiB under the default limits.
 const maxBufferedResponseBytes = 128 << 20
 
 var errBodyBudgetExhausted = errors.New("request body buffer budget exhausted")
@@ -92,7 +94,7 @@ func newHTTPHandler(web3Handler Web3Handler, limit int) *hTTPHandler {
 	return &hTTPHandler{
 		msgHandler:      web3Handler,
 		bodyBudget:      semaphore.NewWeighted(maxBufferedRequestBytes),
-		responseBudget:  apitypes.NewResponseBudget(maxBufferedResponseBytes),
+		responseBudget:  apitypes.NewPartitionedResponseBudget(maxBufferedResponseBytes, int64(apitypes.MaxResponseSize), 1<<20),
 		sem:             semaphore.NewWeighted(int64(limit)),
 		bodyReadTimeout: httpBodyReadTimeout,
 	}

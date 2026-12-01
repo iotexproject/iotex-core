@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc/test/bufconn"
 
 	apitypes "github.com/iotexproject/iotex-core/v2/api/types"
 )
@@ -132,14 +134,17 @@ func (w *failingResponseWriter) Write([]byte) (int, error) {
 	return 0, io.ErrClosedPipe
 }
 
-func TestServerV2SharedResponseBudget(t *testing.T) {
+func TestResponseBudgetServerV2Shared(t *testing.T) {
 	h, ws := newServerV2BodyHandlers(nil, nil, Config{ConcurrentRequestLimit: 1})
 	require.Same(t, h.responseBudget, ws.responseBudget)
-	require.True(t, h.responseBudget.TryAcquire(maxBufferedResponseBytes))
-	require.False(t, ws.responseBudget.TryAcquire(1))
-	h.responseBudget.Release(maxBufferedResponseBytes)
-	require.True(t, ws.responseBudget.TryAcquire(maxBufferedResponseBytes))
-	ws.responseBudget.Release(maxBufferedResponseBytes)
+	large := int64(apitypes.MaxResponseSize)
+	require.True(t, h.responseBudget.TryAcquire(large))
+	require.False(t, ws.responseBudget.TryAcquire((1<<20)+1))
+	require.True(t, ws.responseBudget.TryAcquire(1<<20))
+	ws.responseBudget.Release(1 << 20)
+	h.responseBudget.Release(large)
+	require.True(t, ws.responseBudget.TryAcquire(large))
+	ws.responseBudget.Release(large)
 }
 
 func TestWebsocketResponseBudget(t *testing.T) {
@@ -345,4 +350,71 @@ func TestWebsocketBatchResponseBudget(t *testing.T) {
 		budget.Release(respSize + respSize/2)
 		return true
 	}, time.Second, 10*time.Millisecond)
+}
+
+func TestHTTPResponseBudgetPartitionKeepsRPCAndWSPushes(t *testing.T) {
+	const largeSize = 100 << 10
+	budget := apitypes.NewPartitionedResponseBudget(128<<10, largeSize, 1<<10)
+	writers := make(chan apitypes.Web3ResponseWriter, 1)
+	ws := NewWebsocketHandler(nil, resourceBoundsWeb3(func(_ context.Context, _ io.Reader, w apitypes.Web3ResponseWriter) error {
+		writers <- w
+		_, err := w.Write("subscription-id")
+		return err
+	}), nil)
+	ws.responseBudget = budget
+	listener := bufconn.Listen(64 << 10)
+	defer listener.Close()
+	srv := &http.Server{Handler: ws, ReadHeaderTimeout: time.Second}
+	defer srv.Close()
+	go func() { _ = srv.Serve(listener) }()
+	dialer := websocket.Dialer{NetDialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return listener.DialContext(ctx)
+	}}
+	conn, _, err := dialer.Dial("ws://budget-test/", nil)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte(`{"method":"eth_subscribe","params":["newHeads"]}`)))
+	_, _, err = conn.ReadMessage()
+	require.NoError(t, err)
+	push := <-writers
+	h := newHTTPHandler(resourceBoundsWeb3(func(_ context.Context, r io.Reader, w apitypes.Web3ResponseWriter) error {
+		body, err := io.ReadAll(r)
+		if err != nil {
+			return err
+		}
+		size := 64
+		if string(body) == "large" {
+			size = largeSize
+		}
+		_, err = w.Write(responseOf(size))
+		return err
+	}), 10)
+	h.responseBudget = budget
+	post := func(w http.ResponseWriter, body string) {
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)))
+	}
+	entered, release, done := make(chan struct{}, 1), make(chan struct{}), make(chan struct{})
+	slow := &slowResponseWriter{ResponseRecorder: httptest.NewRecorder(), entered: entered, release: release}
+	go func() { defer close(done); post(slow, "large") }()
+	defer func() { close(release); <-done }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("large response did not reach transport")
+	}
+	rec := httptest.NewRecorder()
+	post(rec, "large")
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	for i := 0; i < 10; i++ {
+		rec = httptest.NewRecorder()
+		post(rec, `{"method":"eth_blockNumber"}`)
+		require.Equal(t, http.StatusOK, rec.Code)
+		require.Len(t, rec.Body.Bytes(), 64)
+		_, err = push.Write(json.RawMessage(`{"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"subscription-id","result":{}}}`))
+		require.NoError(t, err)
+		_, msg, err := conn.ReadMessage()
+		require.NoError(t, err)
+		require.Contains(t, string(msg), "eth_subscription")
+	}
 }
