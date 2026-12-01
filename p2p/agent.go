@@ -48,6 +48,13 @@ const (
 	_blockedPeerCacheSize    = 1024
 	_blockedPeerTTL          = 30 * time.Minute
 	_unicastLimiterCacheSize = 1024
+	// _syncCreditTTL is how long the responses a BlockSync request asked for
+	// may skip the unicast rate limit. It outlives blocksync's own pending
+	// window (max(90s, 3 × interval) with the shipped 10s/30s intervals).
+	_syncCreditTTL = 2 * time.Minute
+	// _maxSyncCreditsPerPeer caps the outstanding credits for one peer. It
+	// matches blocksync's per-peer bound: 4096 heights, two responses each.
+	_maxSyncCreditsPerPeer = 8192
 )
 
 var (
@@ -173,6 +180,15 @@ type (
 		unicastLimiterMu           sync.Mutex
 		unicastPeerLimiters        cache.LRUCache
 		unicastGlobalLimiter       *rate.Limiter
+		// syncCredits holds, per peer, how many unicast messages may still
+		// skip the rate limit because this node asked that peer for blocks.
+		// Guarded by unicastLimiterMu.
+		syncCredits cache.LRUCache
+	}
+
+	syncCredit struct {
+		remaining uint64
+		expiry    time.Time
 	}
 
 	cacheValue struct {
@@ -275,6 +291,7 @@ func NewAgent(
 		validatorBroadcastInbound: validateBroadcastInbound,
 		blockedPeers:              make(map[string]time.Time),
 		unicastPeerLimiters:       cache.NewThreadSafeLruCache(_unicastLimiterCacheSize),
+		syncCredits:               cache.NewThreadSafeLruCache(_unicastLimiterCacheSize),
 		// TODO: make the cache size configurable
 		caches:                     newRPCCache(cfg.RpcMsgCacheSize),
 		dedup:                      cache.NewThreadSafeLruCache(cfg.RpcDedupCacheSize),
@@ -566,6 +583,10 @@ func (p *agent) UnicastOutbound(ctx context.Context, peer peer.AddrInfo, msg pro
 	if err != nil {
 		return
 	}
+	// Grant before sending: a response can arrive before Unicast returns.
+	if req, ok := msg.(*iotexrpc.BlockSync); ok {
+		p.grantSyncCredit(peerName, req.GetStart(), req.GetEnd())
+	}
 	unicast := iotexrpc.UnicastMsg{
 		ChainId:   p.chainID,
 		PeerId:    host.HostIdentity(),
@@ -829,8 +850,64 @@ func (p *agent) isPeerBlocked(pidStr string) bool {
 	return true
 }
 
+// grantSyncCredit lets the peer answer a BlockSync request for [start, end]
+// without being rate limited: one credit per requested height. A sync round
+// asks one peer for up to bufferSize blocks at once (400 on mainnet), far more
+// than the per-peer burst, so without credits honest responses are dropped and
+// the node waits a whole sync interval to ask again.
+func (p *agent) grantSyncCredit(pidStr string, start, end uint64) {
+	if end < start {
+		return
+	}
+	n := uint64(_maxSyncCreditsPerPeer)
+	if end-start < n {
+		n = end - start + 1
+	}
+	now := time.Now()
+	p.unicastLimiterMu.Lock()
+	defer p.unicastLimiterMu.Unlock()
+	var c syncCredit
+	if val, ok := p.syncCredits.Get(pidStr); ok {
+		if c = val.(syncCredit); !now.Before(c.expiry) {
+			c = syncCredit{}
+		}
+	}
+	c.remaining = min(c.remaining+n, _maxSyncCreditsPerPeer)
+	c.expiry = now.Add(_syncCreditTTL)
+	p.syncCredits.Add(pidStr, c)
+}
+
+// takeSyncCredit consumes one credit granted by grantSyncCredit. Any unicast
+// message from the peer consumes it, whatever its type, so a peer this node
+// asked for n blocks can send at most n messages past the limiter before it is
+// rate limited like any other peer.
+func (p *agent) takeSyncCredit(pidStr string) bool {
+	p.unicastLimiterMu.Lock()
+	defer p.unicastLimiterMu.Unlock()
+	val, ok := p.syncCredits.Get(pidStr)
+	if !ok {
+		return false
+	}
+	c := val.(syncCredit)
+	if c.remaining == 0 || !time.Now().Before(c.expiry) {
+		p.syncCredits.Remove(pidStr)
+		return false
+	}
+	if c.remaining--; c.remaining == 0 {
+		p.syncCredits.Remove(pidStr)
+	} else {
+		p.syncCredits.Add(pidStr, c)
+	}
+	return true
+}
+
 func (p *agent) allowUnicastPeer(pidStr string) bool {
 	if !p.cfg.EnableRateLimit {
+		return true
+	}
+	// Responses this node asked for skip both limiters: they are bounded by
+	// the requests it sent, not by the peer.
+	if p.takeSyncCredit(pidStr) {
 		return true
 	}
 	// Check per-peer quota BEFORE deducting from the shared global limiter so a
