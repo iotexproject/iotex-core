@@ -261,6 +261,31 @@ func TestValidateBroadcastBlockedPublisher(t *testing.T) {
 	require.Equal(t, 2, calls)
 }
 
+func TestUnicastIngressRejectsConsensus(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body []byte
+	}{
+		{name: "valid empty consensus"},
+		{name: "malformed consensus", body: []byte{0xff}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			a := NewAgent(DefaultConfig, 1, hash.ZeroHash256, nil, nil,
+				func(context.Context, uint32, peer.AddrInfo, proto.Message) { calls++ }).(*agent)
+			data, err := proto.Marshal(&iotexrpc.UnicastMsg{
+				ChainId: 1, MsgType: iotexrpc.MessageType_CONSENSUS,
+				MsgBody: tc.body, Timestamp: timestamppb.Now(),
+			})
+			require.NoError(t, err)
+			// The malformed body must hit the admission guard before TypifyRPCMsg.
+			require.EqualError(t, a.handleUnicastInbound(context.Background(), peer.AddrInfo{ID: ingressPeer(t)}, data),
+				"consensus messages are not allowed over unicast")
+			require.Zero(t, calls)
+		})
+	}
+}
+
 func TestUnicastIngressLimitsAndBans(t *testing.T) {
 	cfg := DefaultConfig
 	cfg.EnableRateLimit = true

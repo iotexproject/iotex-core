@@ -786,6 +786,8 @@ func (p *agent) handleUnicastInbound(ctx context.Context, peerInfo peer.AddrInfo
 	// Match broadcast admission before decoding control message bodies.
 	// BLOCK_REQUEST carries the BlockSync control message.
 	switch unicast.MsgType {
+	case iotexrpc.MessageType_CONSENSUS:
+		return errors.New("consensus messages are not allowed over unicast")
 	case iotexrpc.MessageType_NODE_INFO_REQUEST, iotexrpc.MessageType_NODE_INFO, iotexrpc.MessageType_BLOCK_REQUEST:
 		if len(unicast.MsgBody) > maxControlBroadcastBytes {
 			return errors.New("unicast control message body exceeds 64 KiB")

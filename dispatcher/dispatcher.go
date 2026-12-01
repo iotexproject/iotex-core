@@ -376,6 +376,10 @@ func (d *IotxDispatcher) HandleTell(ctx context.Context, chainID uint32, peer pe
 	if err != nil {
 		log.L().Warn("Unexpected message handled by HandleTell.", zap.Error(err))
 	}
+	if msgType == iotexrpc.MessageType_CONSENSUS {
+		log.L().Debug("Dropping consensus message received over unicast")
+		return
+	}
 	cp := peer
 	msg := &message{
 		ctx:      ctx,

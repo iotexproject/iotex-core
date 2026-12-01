@@ -100,6 +100,22 @@ func TestHandleTell(t *testing.T) {
 	}
 }
 
+func TestHandleTellDropsConsensus(t *testing.T) {
+	d := createDispatcher(t, defaultChainID).(*IotxDispatcher)
+	// Enable admission without starting workers so queue assertions are deterministic.
+	require.NoError(t, d.TurnOn())
+	t.Cleanup(func() { require.NoError(t, d.TurnOff()) })
+	ctx := context.Background()
+	msg := &iotextypes.ConsensusMessage{}
+	d.HandleTell(ctx, defaultChainID, peer.AddrInfo{ID: "peer1"}, msg)
+	require.Empty(t, d.queueMgr.queues[consensusQ])
+	require.Empty(t, d.EventAudit())
+	// Broadcast consensus still reaches the same queue.
+	d.HandleBroadcast(ctx, defaultChainID, "peer1", msg)
+	require.Len(t, d.queueMgr.queues[consensusQ], 1)
+	require.Same(t, msg, (<-d.queueMgr.queues[consensusQ]).msg)
+}
+
 func TestDispatcherV2(t *testing.T) {
 	r := require.New(t)
 	t.Run("limitBlockSync", func(t *testing.T) {
