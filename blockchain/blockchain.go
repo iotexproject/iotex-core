@@ -392,6 +392,14 @@ func (bc *blockchain) ValidateBlock(blk *block.Block, opts ...BlockValidationOpt
 	if err := blk.VerifyTxRoot(); err != nil {
 		return err
 	}
+	// Since Okhotsk, nonce continuity means no valid block carries the same
+	// action twice, so such a body is rejected here. Earlier blocks are left to
+	// the rules they were produced under.
+	if bc.genesis.IsOkhotsk(blk.Height()) {
+		if err := verifyNoDuplicateAction(blk); err != nil {
+			return err
+		}
+	}
 
 	producerAddr := blk.PublicKey().Address()
 	if producerAddr == nil {
@@ -437,6 +445,22 @@ func (bc *blockchain) ContextAtHeight(ctx context.Context, height uint64) (conte
 	bc.mu.RLock()
 	defer bc.mu.RUnlock()
 	return bc.context(ctx, height)
+}
+
+// verifyNoDuplicateAction rejects a block that carries an action hash twice.
+func verifyNoDuplicateAction(blk *block.Block) error {
+	seen := make(map[hash.Hash256]struct{}, len(blk.Actions))
+	for _, act := range blk.Actions {
+		h, err := act.Hash()
+		if err != nil {
+			return errors.Wrap(err, "failed to hash block action")
+		}
+		if _, ok := seen[h]; ok {
+			return errors.Wrapf(block.ErrDuplicateAction, "action %x", h[:])
+		}
+		seen[h] = struct{}{}
+	}
+	return nil
 }
 
 func (bc *blockchain) contextWithBlock(ctx context.Context, producer address.Address, height uint64, timestamp time.Time, baseFee *big.Int, blobgas uint64) context.Context {

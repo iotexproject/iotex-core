@@ -46,6 +46,7 @@ type Header struct {
 // Errors
 var (
 	ErrTxRootMismatch      = errors.New("transaction merkle root does not match")
+	ErrDuplicateAction     = errors.New("block contains duplicate action")
 	ErrDeltaStateMismatch  = errors.New("delta state digest doesn't match")
 	ErrReceiptRootMismatch = errors.New("receipt root hash does not match")
 	ErrGasUsedMismatch     = errors.New("gas used does not match")

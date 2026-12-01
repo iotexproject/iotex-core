@@ -381,6 +381,23 @@ func (sdb *stateDB) Validate(ctx context.Context, blk *block.Block) error {
 		return err
 	}
 	if isExist {
+		// the cache is keyed by header hash, which does not bind the body on
+		// its own; never vouch for a body the cached working set did not run
+		matched, err := workingSetMatchesBlock(ws, blk)
+		if err != nil {
+			ws.unpin()
+			return err
+		}
+		if !matched {
+			ws.unpin()
+			log.L().Warn("cached WorkingSet does not match block body, validating from scratch", log.Hex("hash", blkHash[:]))
+			if ws, err = sdb.newWorkingSetAtTip(ctx); err != nil {
+				return err
+			}
+			isExist = false
+		}
+	}
+	if isExist {
 		defer ws.unpin()
 	} else if err = ws.ValidateBlock(ctx, blk); err != nil {
 		ws.Close()
@@ -548,6 +565,36 @@ func (sdb *stateDB) PutBlock(ctx context.Context, blk *block.Block) error {
 	if err != nil {
 		return err
 	}
+	// forceValidation is set when the cached working set was built from a
+	// different body than blk's; such a block is always fully validated, and
+	// the cached working set is left alone for the block it belongs to
+	forceValidation := false
+	if isExist {
+		if _, err := ws.Receipts(); err != nil {
+			// the cached working set itself is unusable (e.g., not finalized);
+			// evict it so subsequent PutBlock calls do not keep hitting it
+			ws.unpin()
+			sdb.workingsets.Remove(blk.HashBlock())
+			return err
+		}
+		matched, err := workingSetMatchesBlock(ws, blk)
+		if err != nil {
+			// keep the cache entry: a body that cannot be hashed says
+			// nothing about the block the cached working set belongs to
+			ws.unpin()
+			return err
+		}
+		if !matched {
+			ws.unpin()
+			blkHash := blk.HashBlock()
+			log.L().Warn("cached WorkingSet does not match block body, validating from scratch", log.Hex("hash", blkHash[:]))
+			if ws, err = sdb.newWorkingSetAtTip(ctx); err != nil {
+				return err
+			}
+			isExist = false
+			forceValidation = true
+		}
+	}
 	if isExist {
 		defer ws.unpin()
 		defer sdb.workingsets.Remove(blk.HashBlock())
@@ -555,7 +602,7 @@ func (sdb *stateDB) PutBlock(ctx context.Context, blk *block.Block) error {
 		defer ws.Close()
 	}
 	if !isExist {
-		if !sdb.skipBlockValidationOnPut {
+		if forceValidation || !sdb.skipBlockValidationOnPut {
 			err = ws.ValidateBlock(ctx, blk)
 		} else {
 			err = ws.Process(ctx, blk.RunnableActions().Actions())
@@ -770,15 +817,40 @@ func (sdb *stateDB) getFromWorkingSets(ctx context.Context, key hash.Hash256) (*
 			return ws, true, nil
 		}
 	}
+	tx, err := sdb.newWorkingSetAtTip(ctx)
+	return tx, false, err
+}
+
+// newWorkingSetAtTip returns a new caller-owned working set for the next block.
+func (sdb *stateDB) newWorkingSetAtTip(ctx context.Context) (*workingSet, error) {
 	sdb.mutex.RLock()
 	currHeight := sdb.currentChainHeight
 	sdb.mutex.RUnlock()
-	var (
-		tx  *workingSet
-		err error
-	)
-	tx, err = sdb.newWorkingSet(ctx, currHeight+1)
-	return tx, false, err
+	return sdb.newWorkingSet(ctx, currHeight+1)
+}
+
+// workingSetMatchesBlock reports whether a cached working set was produced by
+// running exactly blk's actions, in order. The working set cache is keyed by
+// the block's header hash; a cached result may be reused only for the body it
+// was computed from.
+func workingSetMatchesBlock(ws *workingSet, blk *block.Block) (bool, error) {
+	receipts, err := ws.Receipts()
+	if err != nil {
+		return false, err
+	}
+	if len(receipts) != len(blk.Actions) {
+		return false, nil
+	}
+	for i, act := range blk.Actions {
+		h, err := act.Hash()
+		if err != nil {
+			return false, errors.Wrap(err, "failed to hash block action")
+		}
+		if receipts[i] == nil || receipts[i].ActionHash != h {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (sdb *stateDB) addWorkingSetIfNotExist(key hash.Hash256, ws *workingSet) (existed *workingSet) {
