@@ -325,6 +325,16 @@ func (builder *Builder) buildActionPool() error {
 				actpool.NewSetCodeRejectValidator(),
 			))
 		}
+		// The mint holds back, and keeps in the pool, every action whose sender
+		// has code (an EIP-7702 delegation). Refuse them at admission wherever
+		// the mint does that. Private (Add-only) on purpose -- blocks that
+		// include such actions are valid. See
+		// actpool.NewDelegatedSenderRejectValidator.
+		if f, ok := builder.cs.factory.(interface{ MintGasDebitRiskCheckEnabled() bool }); ok && f.MintGasDebitRiskCheckEnabled() {
+			options = append(options, actpool.WithPrivateValidator(
+				actpool.NewDelegatedSenderRejectValidator(builder.cs.factory),
+			))
+		}
 		ac, err := actpool.NewActPool(builder.cfg.Genesis, builder.cs.factory, builder.cfg.ActPool, options...)
 		if err != nil {
 			return errors.Wrap(err, "failed to create actpool")

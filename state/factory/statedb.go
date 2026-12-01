@@ -103,6 +103,13 @@ func DisableMintGasDebitRiskCheckOption() StateDBOption {
 	}
 }
 
+// MintGasDebitRiskCheckEnabled reports whether Mint holds back SetCode txs and
+// actions from senders with code, see DisableMintGasDebitRiskCheckOption. The
+// action pool refuses the latter at admission only when it does.
+func (sdb *stateDB) MintGasDebitRiskCheckEnabled() bool {
+	return !sdb.noMintHoldBack
+}
+
 // DisableWorkingSetCacheOption disable workingset cache
 func DisableWorkingSetCacheOption() StateDBOption {
 	return func(sdb *stateDB, cfg *Config) error {
