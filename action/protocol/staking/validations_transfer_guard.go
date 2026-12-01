@@ -22,6 +22,10 @@ import (
 // release a candidate's self-stake bucket outside the exit queue.
 var ErrCandidateTransferGuarded = errors.New("candidate ownership transfer is not allowed while the self-stake bucket is bound or an exit is pending")
 
+// ErrCandidateTransferStaleOwner is returned for an ownership transfer by an
+// address that stopped owning the candidate earlier in the same block.
+var ErrCandidateTransferStaleOwner = errors.New("candidate ownership transfer by an owner replaced earlier in the block")
+
 // WithCandidateTransferGuardHeight turns on the ownership-transfer guard from
 // height h on. 0 leaves it off.
 func WithCandidateTransferGuardHeight(h uint64) Option {
@@ -50,6 +54,8 @@ func (p *Protocol) CandidateTransferGuardHeight() uint64 {
 // The checks read the same candidate view, recipient state and endorsement
 // state that the handler reads for the same action, and refuse only a transfer
 // the handler would carry out; one it would fail keeps its failure receipt.
+// They also refuse a transfer by an owner replaced earlier in the same block,
+// which the handler would apply to a stale copy of the candidate.
 // They apply only with the corrected validation order (Vanuatu), where each
 // action is validated right before it runs: the legacy order validates the
 // whole block against its starting state, which can differ from what the
@@ -81,6 +87,13 @@ func (p *Protocol) validateCandidateTransferOwnershipState(ctx context.Context, 
 	}
 	if !transferRecipientAccepted(ctx, csr, cand, actCtx.Caller, act.NewOwner()) {
 		return nil
+	}
+	// The lookup by owner falls back to the candidate list as of the start of
+	// the block; the latest state, looked up by identifier, tells whether the
+	// caller still owns the candidate. Mint holds candidate actions back after
+	// an owner change in the same block.
+	if latest := csr.GetByIdentifier(cand.GetIdentifier()); latest == nil || !address.Equal(latest.Owner, actCtx.Caller) {
+		return errors.Wrap(action.ErrInvalidAct, ErrCandidateTransferStaleOwner.Error())
 	}
 	if !featureCtx.NoCandidateExitQueue && cand.DeactivatedAt != 0 {
 		return errors.Wrap(action.ErrInvalidAct, ErrCandidateTransferGuarded.Error())

@@ -189,6 +189,56 @@ func TestCandidateTransferGuard(t *testing.T) {
 		require.NoError(t, p.Validate(ctx, elp, sm))
 	})
 
+	// sameBlockHandOver has owner transfer the candidate, which has no
+	// self-stake bucket, to newOwner, and newOwner bind bucket 0, without
+	// committing: both stay in the block being built, as in a block that
+	// carries them before the transfer under test.
+	sameBlockHandOver := func(t *testing.T) (*Protocol, protocol.StateManager, CandidateStateManager) {
+		p, sm := setup(t, height, noBucket)
+		ctx := ctxAt(owner, height)
+		csm, err := NewCandidateStateManagerWithContext(ctx, sm)
+		require.NoError(t, err)
+		act, _ := transferElp(t)
+		_, _, err = p.handleCandidateTransferOwnership(ctx, act, csm)
+		require.NoError(t, err)
+		c := csm.GetByOwner(newOwner)
+		require.NotNil(t, c)
+		c.SelfStakeBucketIdx = 0
+		c.SelfStake, _ = new(big.Int).SetString("1200000000000000000000000", 10)
+		require.NoError(t, csm.Upsert(c))
+		return p, sm, csm
+	}
+	thirdOwner := identityset.Address(4)
+
+	// The lookup by owner still finds the candidate under its former owner,
+	// as it was at the start of the block.
+	t.Run("former owner replaced earlier in the block", func(t *testing.T) {
+		p, sm, csm := sameBlockHandOver(t)
+		ctx := ctxAt(owner, height)
+		act, elp := transferElpTo(t, thirdOwner)
+		err := p.Validate(ctx, elp, sm)
+		require.ErrorIs(t, err, action.ErrInvalidAct)
+		require.ErrorContains(t, err, ErrCandidateTransferStaleOwner.Error())
+
+		WithCandidateTransferGuardHeight(0)(p)
+		require.NoError(t, p.Validate(ctx, elp, sm))
+		// the outcome the guard refuses
+		_, _, err = p.handleCandidateTransferOwnership(ctx, act, csm)
+		require.NoError(t, err)
+		got := csm.GetByIdentifier(owner)
+		require.NotNil(t, got)
+		require.Equal(t, thirdOwner.String(), got.Owner.String())
+		require.False(t, got.isSelfStakeBucketSettled())
+	})
+
+	t.Run("current owner after a hand-over earlier in the block", func(t *testing.T) {
+		p, sm, _ := sameBlockHandOver(t)
+		_, elp := transferElpTo(t, thirdOwner)
+		err := p.Validate(ctxAt(newOwner, height), elp, sm)
+		require.ErrorIs(t, err, action.ErrInvalidAct)
+		require.ErrorContains(t, err, ErrCandidateTransferGuarded.Error())
+	})
+
 	t.Run("guard off", func(t *testing.T) {
 		p, sm := setup(t, 0, nil)
 		_, elp := transferElp(t)

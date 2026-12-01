@@ -1382,6 +1382,18 @@ func (ws *workingSet) validateAndRun(
 		countMintSkip("nonce_too_low", nextAction)
 		return false, false, nil, nil
 	}
+	// after a candidate's owner or operator changed in this block, later
+	// candidate actions, and the rest of their senders' actions, wait. This
+	// comes before the protocol checks: a check that reads candidates can
+	// refuse such an action only because of the change earlier in the block
+	// (a former owner's second transfer), and a refusal there would evict
+	// the sender's whole queue instead of holding it for the next block.
+	if ws.mintOwnerOrOpChanged && isCandidateAction(nextAction.Action()) {
+		if sender := nextAction.SenderAddress(); sender != nil {
+			ws.mintDeferred[sender.String()] = true
+		}
+		return false, false, nil, nil
+	}
 	actionCtx, err := withActionCtx(ctx, nextAction)
 	if err == nil {
 		for _, p := range reg.All() {
@@ -1405,14 +1417,6 @@ func (ws *workingSet) validateAndRun(
 			countMintSkip("blob_fee_cap", nextAction)
 			return true, false, nil, nil
 		}
-	}
-	// after a candidate's owner or operator changed in this block, later
-	// candidate actions, and the rest of their senders' actions, wait
-	if ws.mintOwnerOrOpChanged && isCandidateAction(nextAction.Action()) {
-		if sender := nextAction.SenderAddress(); sender != nil {
-			ws.mintDeferred[sender.String()] = true
-		}
-		return false, false, nil, nil
 	}
 	// a same-block stake and unstake of a native bucket, and the rest of its
 	// sender's actions, wait for a later block
