@@ -1939,7 +1939,7 @@ func (core *coreService) estimateMigrateStakeGasConsumptionAt(ctx context.Contex
 		GasLimit:       g.BlockGasLimitByHeight(header.Height() + 1),
 		Producer:       zeroAddr,
 		BaseFee:        protocol.CalcBaseFee(g.Blockchain, &tip),
-		ExcessBlobGas:  protocol.CalcExcessBlobGas(header.ExcessBlobGas(), header.BlobGasUsed()),
+		ExcessBlobGas:  protocol.CalcExcessBlobGasForHeight(g.Blockchain, header.Height()+1, header.ExcessBlobGas(), header.BlobGasUsed()),
 	})
 	ctx = protocol.WithFeatureCtx(ctx)
 	exec, err := staking.FindProtocol(core.registry).ConstructExecution(ctx, ms, 0, 0, new(big.Int), core.sf)

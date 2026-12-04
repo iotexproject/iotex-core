@@ -28,6 +28,9 @@ import (
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 )
 
+// kzgPrecompileAddr is the EIP-4844 point evaluation precompile.
+var kzgPrecompileAddr = common.BytesToAddress([]byte{0x0a})
+
 type (
 	contractBackend struct {
 		intraBlockState *erigonstate.IntraBlockState
@@ -62,16 +65,40 @@ func NewContractBackend(intraBlockState *erigonstate.IntraBlockState, org erigon
 	}
 }
 
+// checkKZGSunset rejects a call targeting 0x0a after the blob/KZG sunset, the
+// same outcome as the always-failing 0x0a in the main EVM (see
+// evm.ErrKZGPrecompileDisabled).
+//
+// Residual: the Erigon EVM reads its precompile table from global maps and
+// has no per-instance override, so nested calls to 0x0a from system-contract
+// bytecode are not blocked here. This is safe today because this backend only
+// targets fixed IoTeX system contracts, and none of them call 0x0a.
+func (backend *contractBackend) checkKZGSunset(callMsg *ethereum.CallMsg) error {
+	if callMsg.To != nil && *callMsg.To == kzgPrecompileAddr && backend.g.IsToBeEnabled(backend.height) {
+		return errors.Wrapf(iotexevm.ErrKZGPrecompileDisabled, "system contract call to %x", callMsg.To.Bytes())
+	}
+	return nil
+}
+
 func (backend *contractBackend) Call(callMsg *ethereum.CallMsg) ([]byte, error) {
+	if err := backend.checkKZGSunset(callMsg); err != nil {
+		return nil, err
+	}
 	return backend.call(callMsg, erigonstate.New(&intraStateReader{backend.intraBlockState, backend.org}))
 }
 
 func (backend *contractBackend) Handle(callMsg *ethereum.CallMsg) error {
+	if err := backend.checkKZGSunset(callMsg); err != nil {
+		return err
+	}
 	_, err := backend.call(callMsg, backend.intraBlockState)
 	return err
 }
 
 func (backend *contractBackend) Deploy(callMsg *ethereum.CallMsg) (address.Address, error) {
+	if err := backend.checkKZGSunset(callMsg); err != nil {
+		return nil, err
+	}
 	evm, err := backend.prepare(backend.intraBlockState)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to prepare EVM for contract deployment")

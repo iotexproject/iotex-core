@@ -28,6 +28,12 @@ type SealedEnvelope struct {
 	hash         hash.Hash256
 }
 
+// HasBlob reports blob transactions and envelopes carrying blob data, including
+// folded transaction containers and malformed blob transactions without hashes.
+func (sealed *SealedEnvelope) HasBlob() bool {
+	return sealed.TxType() == BlobTxType || len(sealed.BlobHashes()) > 0 || sealed.BlobTxSidecar() != nil
+}
+
 // envelopeHash returns the raw hash of embedded Envelope (this is the hash to be signed)
 // an all-0 return value means the transaction is invalid
 func (sealed *SealedEnvelope) envelopeHash() (hash.Hash256, error) {

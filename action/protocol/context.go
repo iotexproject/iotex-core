@@ -167,6 +167,12 @@ type (
 		CandidateBLSPublicKeyNotCopied          bool
 		OnlyOwnerCanUpdateBLSPublicKey          bool
 		PrePectraEVM                            bool
+		// DisableBlobAndKZG sunsets blobs independently of EnableBlobTransaction.
+		// Turning off blob accounting alone does not reject type 0x03 or blob-carrying
+		// actions, require zero blobGasUsed and excessBlobGas headers, or remove the
+		// 0x0a KZG precompile and its EIP-2929 warm entry. Keep this separate gate to
+		// preserve historical replay, including the pre-Vanuatu execution rules.
+		DisableBlobAndKZG bool
 		// AlwaysWriteCachedContract if true, CommitContracts writes back all cached
 		// contracts regardless of whether they were modified; if false, only dirty
 		// contracts are committed and written back
@@ -490,7 +496,8 @@ func WithFeatureCtx(ctx context.Context) context.Context {
 			AddClaimRewardAddress:                   g.IsUpernavik(height),
 			EnforceLegacyEndorsement:                !g.IsUpernavik(height),
 			EnableDynamicFeeTx:                      g.IsVanuatu(height),
-			EnableBlobTransaction:                   g.IsVanuatu(height),
+			EnableBlobTransaction:                   g.IsVanuatu(height) && !g.IsToBeEnabled(height),
+			DisableBlobAndKZG:                       g.IsToBeEnabled(height),
 			EnableCancunEVM:                         g.IsVanuatu(height),
 			CorrectValidationOrder:                  g.IsVanuatu(height),
 			UnstakedButNotClearSelfStakeAmount:      !g.IsVanuatu(height),
