@@ -280,6 +280,11 @@ func (worker *queueWorker) Reset(ctx context.Context) {
 		}
 		// Remove all actions that are committed to new block
 		acts := queue.UpdateAccountState(pendingNonce, confirmedState.Balance)
+		if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG {
+			// Only after confirmed actions are gone: a blob action confirmed in
+			// the last pre-sunset block must not evict the actions after it.
+			acts = append(acts, evictBlobActs(queue)...)
+		}
 		acts2 := queue.UpdateQueue()
 		worker.ap.removeInvalidActs(append(acts, acts2...))
 		// Delete the queue entry if it becomes empty
@@ -287,6 +292,40 @@ func (worker *queueWorker) Reset(ctx context.Context) {
 			worker.emptyAccounts.Set(from, struct{}{})
 		}
 	})
+}
+
+// evictBlobActs removes the account's unconfirmed blob-carrying actions, which are invalid
+// after the blob sunset, together with every action of a higher nonce, which
+// can no longer execute behind the resulting nonce gap. Actions below the
+// lowest blob nonce stay queued. The removed actions are returned so the caller
+// can drop them from the pool indexes and store.
+func evictBlobActs(queue ActQueue) []*action.SealedEnvelope {
+	var (
+		acts     = queue.AllActs()
+		minNonce uint64
+		found    bool
+	)
+	for _, act := range acts {
+		if act.HasBlob() && (!found || act.Nonce() < minNonce) {
+			minNonce, found = act.Nonce(), true
+		}
+	}
+	if !found {
+		return nil
+	}
+	n := 0
+	for _, act := range acts {
+		if act.Nonce() >= minNonce {
+			n++
+		}
+	}
+	// PopActionWithLargestNonce keeps both nonce heaps and the pending nonce
+	// consistent; popping n times removes exactly the actions from minNonce up.
+	evicted := make([]*action.SealedEnvelope, 0, n)
+	for i := 0; i < n; i++ {
+		evicted = append(evicted, queue.PopActionWithLargestNonce())
+	}
+	return evicted
 }
 
 // PendingActions returns all accepted actions

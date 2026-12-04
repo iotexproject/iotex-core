@@ -32,6 +32,7 @@ import (
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 
 	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
 	apitypes "github.com/iotexproject/iotex-core/v2/api/types"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
@@ -1745,6 +1746,31 @@ func TestDroppedSubscriptionsFreeConnectionSlots(t *testing.T) {
 			r.Zero(cl.(*chainListener).streamMap.Count(), "pruning must also evict stopped responders")
 			_, err = svr.subscribe(ctx, &request, writer)
 			r.NoError(err, "dropped subscriptions must not exhaust the connection permanently")
+		})
+	}
+}
+
+func TestBlobBaseFeeSunset(t *testing.T) {
+	g := genesis.TestDefault()
+	g.ToBeEnabledBlockHeight = 6
+	for _, tip := range []uint64{4, 5} {
+		t.Run(fmt.Sprint(tip), func(t *testing.T) {
+			core := NewMockCoreService(gomock.NewController(t))
+			blk, err := block.NewBuilder(block.RunnableActions{}).SetHeight(tip).
+				SetBlobGasUsed(action.MaxBlobGasPerBlock).SetExcessBlobGas(10000000).SignAndBuild(identityset.PrivateKey(0))
+			require.NoError(t, err)
+			core.EXPECT().TipHeight().Return(tip)
+			core.EXPECT().Genesis().Return(g)
+			core.EXPECT().BlockByHeight(tip).Return(&apitypes.BlockWithReceipts{Block: &blk}, nil)
+			svr := &web3Handler{coreService: core}
+			fee, err := svr.blobBaseFee()
+			require.NoError(t, err)
+			if tip == 5 {
+				require.Equal(t, "0x1", fee)
+			} else {
+				require.Equal(t, bigIntToHex(protocol.CalcBlobFee(protocol.CalcExcessBlobGas(10000000, action.MaxBlobGasPerBlock))), fee)
+				require.NotEqual(t, "0x1", fee)
+			}
 		})
 	}
 }

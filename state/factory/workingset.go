@@ -220,6 +220,9 @@ func (ws *workingSet) runAction(
 	selp *action.SealedEnvelope,
 	revertAllSnapshots bool,
 ) (*action.Receipt, error) {
+	if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && selp.HasBlob() {
+		return nil, errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled")
+	}
 	actCtx := protocol.MustGetActionCtx(ctx)
 	if protocol.MustGetBlockCtx(ctx).GasLimit < actCtx.IntrinsicGas {
 		return nil, action.ErrGasLimit
@@ -1228,6 +1231,10 @@ func (ws *workingSet) validateAndRun(
 	blobLimit uint64,
 	revertAllSnapshots bool,
 ) (bool, bool, *action.Receipt, error) {
+	if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && nextAction.HasBlob() {
+		countMintSkip("blob_disabled", nextAction)
+		return true, true, nil, nil
+	}
 	if nextAction.Gas() > gasLimit {
 		log.L().Info("action gas exceeds limit", zap.Uint64("height", ws.height), zap.Uint64("gasLimit", gasLimit), zap.Uint64("actionGas", nextAction.Gas()))
 		countMintSkip("gas_limit", nextAction)
@@ -1265,6 +1272,10 @@ func (ws *workingSet) validateAndRun(
 			countMintSkip("intrinsic_gas", nextAction)
 			return true, true, nil, nil
 		}
+	}
+	if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && nextAction.HasBlob() {
+		countMintSkip("blob_disabled", nextAction)
+		return true, true, nil, nil
 	}
 	// a sender held back by the candidate cap below waits for the next block
 	if sender := nextAction.SenderAddress(); sender != nil && ws.mintDeferred[sender.String()] {
@@ -1472,6 +1483,19 @@ func (ws *workingSet) ValidateBlock(ctx context.Context, blk *block.Block) (err 
 		}
 	}()
 	fCtx := protocol.MustGetFeatureCtx(ctx)
+	if fCtx.DisableBlobAndKZG {
+		if blk.HasBlob() {
+			return errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled")
+		}
+		for _, selp := range blk.Actions {
+			if selp.HasBlob() {
+				return errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled")
+			}
+		}
+		if blk.BlobGasUsed() != 0 || blk.ExcessBlobGas() != 0 {
+			return errors.Errorf("blob gas fields must be zero after blob sunset: blobGasUsed %d, excessBlobGas %d", blk.BlobGasUsed(), blk.ExcessBlobGas())
+		}
+	}
 	if fCtx.SkipSystemActionNonce {
 		if err := ws.validateNonceSkipSystemAction(ctx, blk); err != nil {
 			return errors.Wrap(err, "failed to validate nonce")
