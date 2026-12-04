@@ -29,7 +29,28 @@ import (
 	"github.com/iotexproject/iotex-core/v2/server/itx/nodestats"
 )
 
-const defaultRetryCooldown = 30 * time.Second
+const (
+	defaultRetryCooldown = 30 * time.Second
+	// syncRequestDeadlineFactor times ProcessSyncRequestTTL sets the outbound
+	// request deadline; synchronous block lookup checks it cooperatively.
+	syncRequestDeadlineFactor = 2
+	// maxAbandonedSendsPerPeer is the number of block unicasts to one peer
+	// stuck in the transport past their deadline at which further sends to
+	// that peer are refused. It is checked when a send starts, so sends to one
+	// peer that are already running concurrently can each still be abandoned;
+	// further sends are refused after the first abandonment.
+	maxAbandonedSendsPerPeer = 1
+	// maxSendsInTransport is a hard bound on the block unicasts inside the
+	// transport at any moment, live and abandoned together, across all peers.
+	// A slot is reserved before the send goroutine starts and returned when
+	// the transport call returns, so this is also the most goroutines a
+	// non-cancellable transport can pin.
+	maxSendsInTransport = 64
+)
+
+// errSendStalled is returned when a block is not sent because earlier sends are
+// still stuck in the transport past their deadline.
+var errSendStalled = errors.New("earlier block unicast still in flight past its deadline")
 
 type (
 	// Neighbors acquires p2p neighbors in the network
@@ -91,6 +112,13 @@ type (
 		lastTipTime     time.Time
 		targetHeight    uint64 // block number of the highest block header this node has received from peers
 		mu              sync.RWMutex
+
+		// Bookkeeping for block unicasts, see sendBlock. sendsInTransport
+		// counts every unicast call that has not returned; abandonedSends
+		// counts, per peer, those of them whose caller gave up at the deadline.
+		sendMu           sync.Mutex
+		sendsInTransport int
+		abandonedSends   map[string]int
 	}
 
 	peerBlock struct {
@@ -464,14 +492,28 @@ func (bs *blockSyncer) ProcessSyncRequest(ctx context.Context, peer peer.AddrInf
 			zap.Uint64("window", window),
 		)
 	}
+	// Bound outbound service time for a single request, on top of the
+	// per-block timeout in sendBlock. Block lookup is synchronous; its deadline
+	// is checked cooperatively before outbound send. A requester cut off here
+	// has received a prefix of the range and asks for the rest on its next sync
+	// round.
+	reqCtx, cancel := context.WithTimeout(ctx, syncRequestDeadlineFactor*bs.cfg.ProcessSyncRequestTTL)
+	defer cancel()
 	// TODO: send back multiple blocks in one shot
 	for i := start; i <= end; i++ {
+		if err := reqCtx.Err(); err != nil {
+			return errors.Wrapf(err, "sync request from peer %s cut off at height %d of [%d, %d]",
+				peer.ID, i, start, end)
+		}
 		// TODO: fetch block from buffer
 		blk, err := bs.blockByHeightHandler(i)
 		if err != nil {
 			return err
 		}
-		if err := bs.sendBlock(ctx, peer, blk); err != nil {
+		if err := reqCtx.Err(); err != nil {
+			return errors.Wrap(err, "sync request expired during block lookup")
+		}
+		if err := bs.sendBlock(reqCtx, peer, blk); err != nil {
 			return err
 		}
 	}
@@ -481,10 +523,91 @@ func (bs *blockSyncer) ProcessSyncRequest(ctx context.Context, peer peer.AddrInf
 // sendBlock unicasts one block. The timeout is scoped to this call rather than
 // deferred inside the caller's loop, where cancel funcs and their timers would
 // accumulate for the whole requested range.
+//
+// The unicast runs on its own goroutine so that the caller, a blockSyncQ
+// worker, is released when the timeout expires even if the transport does not
+// honor ctx. Such a send is abandoned, not cancelled: its goroutine lives until
+// the transport returns. admitSend therefore reserves a slot for every send
+// before its goroutine is started, which bounds the goroutines inside the
+// transport, and refuses a peer that still has an abandoned send outstanding.
 func (bs *blockSyncer) sendBlock(ctx context.Context, peer peer.AddrInfo, blk *block.Block) error {
+	pid := peer.ID.String()
+	msg := blk.ConvertToBlockPb()
+	// Nothing between this reservation and the goroutine below may fail: the
+	// goroutine is what returns the slot.
+	if err := bs.admitSend(pid); err != nil {
+		return err
+	}
 	syncCtx, cancel := context.WithTimeout(ctx, bs.cfg.ProcessSyncRequestTTL)
 	defer cancel()
-	return bs.unicastOutbound(syncCtx, peer, blk.ConvertToBlockPb())
+
+	// Buffered so the goroutine never blocks on a caller that has given up.
+	done := make(chan error, 1)
+	var finished, abandoned bool // guarded by bs.sendMu
+	go func() {
+		var err error
+		defer func() {
+			// A panic here would otherwise escape the worker's recover in the
+			// dispatcher and take the process down.
+			if r := recover(); r != nil {
+				err = errors.Errorf("panic while unicasting block: %v", r)
+			}
+			bs.sendMu.Lock()
+			finished = true
+			bs.sendsInTransport--
+			if abandoned {
+				if n := bs.abandonedSends[pid] - 1; n > 0 {
+					bs.abandonedSends[pid] = n
+				} else {
+					delete(bs.abandonedSends, pid)
+				}
+			}
+			bs.sendMu.Unlock()
+			done <- err
+		}()
+		err = bs.unicastOutbound(syncCtx, peer, msg)
+	}()
+
+	select {
+	case err := <-done:
+		return err
+	case <-syncCtx.Done():
+	}
+	bs.sendMu.Lock()
+	if finished {
+		// The send returned as the deadline fired; report its own result.
+		bs.sendMu.Unlock()
+		return <-done
+	}
+	abandoned = true
+	if bs.abandonedSends == nil {
+		bs.abandonedSends = make(map[string]int)
+	}
+	bs.abandonedSends[pid]++
+	inTransport := bs.sendsInTransport
+	bs.sendMu.Unlock()
+	log.L().Warn("abandoned a block unicast that outlived its deadline",
+		zap.String("peer", pid), zap.Uint64("height", blk.Height()),
+		zap.Int("sendsInTransport", inTransport))
+	return errors.Wrap(syncCtx.Err(), "block unicast did not return before its deadline")
+}
+
+// admitSend reserves a transport slot for one send to pid, or refuses it: the
+// peer already has a send stuck past its deadline, or the node-wide budget is
+// spent. Check and reservation happen under one lock, so concurrent callers
+// cannot overshoot maxSendsInTransport. The slot is returned by the send
+// goroutine in sendBlock.
+func (bs *blockSyncer) admitSend(pid string) error {
+	bs.sendMu.Lock()
+	defer bs.sendMu.Unlock()
+	if bs.abandonedSends[pid] >= maxAbandonedSendsPerPeer {
+		return errors.Wrapf(errSendStalled, "peer %s", pid)
+	}
+	if bs.sendsInTransport >= maxSendsInTransport {
+		return errors.Wrap(errSendStalled, "too many block unicasts in the transport")
+	}
+	bs.sendsInTransport++
+	return nil
 }
 
 func (bs *blockSyncer) syncStageChecker() {

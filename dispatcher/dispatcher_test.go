@@ -95,7 +95,7 @@ func TestHandleTell(t *testing.T) {
 
 	for i := 0; i < 100; i++ {
 		for _, msg := range msgs {
-			d.HandleTell(ctx, defaultChainID, peer.AddrInfo{}, msg)
+			d.HandleTell(ctx, defaultChainID, peer.AddrInfo{ID: "peer1"}, msg)
 		}
 	}
 }
@@ -178,7 +178,7 @@ func TestDispatcherV2(t *testing.T) {
 		// Test handle broadcast
 		cases := setTestCase()
 		for _, msg := range cases {
-			dsp.HandleTell(context.Background(), defaultChainID, peer.AddrInfo{}, msg)
+			dsp.HandleTell(context.Background(), defaultChainID, peer.AddrInfo{ID: "peer1"}, msg)
 		}
 		r.NoError(testutil.WaitUntil(100*time.Millisecond, time.Second, func() (bool, error) {
 			return dispatcherIsClean(dsp.(*IotxDispatcher)), nil
