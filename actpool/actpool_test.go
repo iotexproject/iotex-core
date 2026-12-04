@@ -1612,3 +1612,62 @@ func TestBlobTxSunsetResetKeepsLowerNonces(t *testing.T) {
 	r.NoError(err)
 	r.Equal(uint64(4), pending)
 }
+
+func TestBlobTxSunsetResetAfterConfirmedBlob(t *testing.T) {
+	r := require.New(t)
+	ctrl := gomock.NewController(t)
+	sf := mock_chainmanager.NewMockStateReader(ctrl)
+	height, pendingNonce := uint64(4), uint64(1)
+	sf.EXPECT().Height().DoAndReturn(func() (uint64, error) { return height, nil }).AnyTimes()
+	sf.EXPECT().State(gomock.Any(), gomock.Any()).DoAndReturn(func(acc interface{}, opts ...protocol.StateOption) (uint64, error) {
+		account := acc.(*state.Account)
+		r.NoError(account.AddBalance(unit.ConvertIotxToRau(10000)))
+		for account.PendingNonce() < pendingNonce {
+			r.NoError(account.SetPendingNonce(account.PendingNonce() + 1))
+		}
+		return height, nil
+	}).AnyTimes()
+	g := genesis.TestDefault()
+	g.VanuatuBlockHeight = 2
+	g.ToBeEnabledBlockHeight = 6
+	pool, err := NewActPool(g, sf, getActPoolCfg())
+	r.NoError(err)
+	ap := pool.(*actPool)
+	r.NoError(ap.Start(context.Background()))
+	t.Cleanup(func() { r.NoError(ap.Stop(context.Background())) })
+	sk := identityset.PrivateKey(1)
+	sender := sk.PublicKey().Address().String()
+	transfer := func(nonce uint64) *action.SealedEnvelope {
+		act, err := action.SignedTransfer(identityset.Address(2).String(), sk, nonce, big.NewInt(1), nil, 100000, big.NewInt(1))
+		r.NoError(err)
+		return act
+	}
+	blob := func(nonce uint64) *action.SealedEnvelope {
+		tx := action.NewBlobTx(0, nonce, 100000, big.NewInt(1), big.NewInt(1), nil,
+			action.NewBlobTxData(uint256.NewInt(1), []common.Hash{{1}}, nil))
+		act, err := action.Sign(action.NewEnvelope(tx, action.NewTransfer(big.NewInt(1), identityset.Address(2).String(), nil)), sk)
+		r.NoError(err)
+		return act
+	}
+	// plain 1, blob 2, plain 3, blob 4, plain 5
+	for _, act := range []*action.SealedEnvelope{transfer(1), blob(2), transfer(3), blob(4), transfer(5)} {
+		r.NoError(ap.Add(context.Background(), act))
+	}
+	// the last pre-sunset block (height 5) confirms nonces 1 and 2, including
+	// the blob at nonce 2; the next block is the sunset
+	height, pendingNonce = 5, 3
+	ap.Reset()
+	var nonces []uint64
+	for _, act := range ap.GetUnconfirmedActs(sender) {
+		nonces = append(nonces, act.Nonce())
+	}
+	slices.Sort(nonces)
+	// the confirmed blob does not evict plain 3; the unconfirmed blob 4
+	// evicts itself and plain 5
+	r.Equal([]uint64{3}, nonces)
+	r.Equal(uint64(1), ap.GetSize())
+	r.Zero(ap.blobValidator.blobCntPerAcc[sender])
+	pending, err := ap.GetPendingNonce(sender)
+	r.NoError(err)
+	r.Equal(uint64(4), pending)
+}

@@ -264,9 +264,6 @@ func (worker *queueWorker) Reset(ctx context.Context) {
 	defer worker.mu.Unlock()
 
 	worker.accountActs.Range(func(from string, queue ActQueue) {
-		if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG {
-			worker.ap.removeInvalidActs(evictBlobActs(queue))
-		}
 		addr, _ := address.FromString(from)
 		confirmedState, err := accountutil.AccountState(ctx, worker.ap.sf, addr)
 		if err != nil {
@@ -283,6 +280,11 @@ func (worker *queueWorker) Reset(ctx context.Context) {
 		}
 		// Remove all actions that are committed to new block
 		acts := queue.UpdateAccountState(pendingNonce, confirmedState.Balance)
+		if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG {
+			// Only after confirmed actions are gone: a blob action confirmed in
+			// the last pre-sunset block must not evict the actions after it.
+			acts = append(acts, evictBlobActs(queue)...)
+		}
 		acts2 := queue.UpdateQueue()
 		worker.ap.removeInvalidActs(append(acts, acts2...))
 		// Delete the queue entry if it becomes empty
@@ -292,7 +294,7 @@ func (worker *queueWorker) Reset(ctx context.Context) {
 	})
 }
 
-// evictBlobActs removes the account's blob-carrying actions, which are invalid
+// evictBlobActs removes the account's unconfirmed blob-carrying actions, which are invalid
 // after the blob sunset, together with every action of a higher nonce, which
 // can no longer execute behind the resulting nonce gap. Actions below the
 // lowest blob nonce stay queued. The removed actions are returned so the caller
