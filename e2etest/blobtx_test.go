@@ -311,16 +311,16 @@ func TestBlobTxAndKZGSunset(t *testing.T) {
 		}
 	}
 	r.True(foundFee)
-	checkCall := func(receipt *action.Receipt, outputSize int64) {
+	checkCall := func(receipt *action.Receipt, success, outputSize int64) {
 		r.Len(receipt.Logs(), 1)
 		data := receipt.Logs()[0].Data
 		r.Len(data, 128)
-		r.Equal(int64(1), new(big.Int).SetBytes(data[:32]).Int64())
+		r.Equal(success, new(big.Int).SetBytes(data[:32]).Int64())
 		r.Equal(outputSize, new(big.Int).SetBytes(data[32:64]).Int64())
 		r.Equal(int64(42), new(big.Int).SetBytes(data[64:96]).Int64())
 		r.Equal(int64(1), new(big.Int).SetBytes(data[96:]).Int64())
 	}
-	checkCall(receipts[1], 64)
+	checkCall(receipts[1], 1, 64)
 	// Admission uses the next height, so the sunset is already active at tip 5.
 	rejected := blobTx()
 	r.ErrorIs(ap.Add(ctx, rejected), action.ErrInvalidAct)
@@ -329,7 +329,8 @@ func TestBlobTxAndKZGSunset(t *testing.T) {
 	r.Equal(uint64(6), after.Height())
 	r.Zero(after.ExcessBlobGas())
 	r.Zero(after.BlobGasUsed())
-	checkCall(receipts[0], 0)
+	// 0x0a fails closed: the same valid proof is no longer accepted
+	checkCall(receipts[0], 0, 0)
 	// Historical data stays available after the fork.
 	blobs, err := test.getBlobs(before.Height())
 	r.NoError(err)

@@ -300,24 +300,51 @@ func DeploySystemContracts(ctx context.Context, sm protocol.StateManager,
 	return stateDB.CommitContracts()
 }
 
-// activePrecompiles configures the per-EVM precompile set and returns the
-// addresses to warm, preserving the order supplied by the VM. Never mutate the
-// shared address slice or derive execution order by ranging over a map.
-func activePrecompiles(evm *vm.EVM, rules params.Rules, disableBlobAndKZG bool) []common.Address {
-	active := vm.ActivePrecompiles(rules)
+// errKZGPrecompileDisabled is returned by every call to 0x0a after the
+// blob/KZG sunset.
+var errKZGPrecompileDisabled = errors.New("KZG point evaluation precompile is disabled")
+
+// disabledKZGPrecompile occupies 0x0a after the blob/KZG sunset. It keeps 0x0a
+// an active precompile, so the address stays in the EIP-2929 warm set and
+// CALL/STATICCALL/DELEGATECALL gas is the same before and after the fork, but
+// every call fails. A verifier that only checks the call's success flag can
+// therefore never accept a proof, unlike an empty account at 0x0a, which
+// would succeed with empty return data.
+//
+// Run returns an error other than ErrExecutionReverted, so the EVM reverts the
+// call frame and consumes all gas forwarded to it, the same as a failed point
+// evaluation before the fork. RequiredGas returns the pre-fork point
+// evaluation price: since a failing call burns the forwarded gas anyway, the
+// value does not change the gas charged, but it keeps the out-of-gas boundary
+// and tracer gas events identical to a failed call before the fork.
+type disabledKZGPrecompile struct{}
+
+func (disabledKZGPrecompile) RequiredGas([]byte) uint64 {
+	return params.BlobTxPointEvaluationPrecompileGas
+}
+
+func (disabledKZGPrecompile) Run([]byte) ([]byte, error) {
+	return nil, errKZGPrecompileDisabled
+}
+
+// setPrecompiles installs the EVM's precompile table. After the blob/KZG
+// sunset it replaces the 0x0a KZG point evaluation precompile with
+// disabledKZGPrecompile. The table is a fresh copy for this EVM
+// (vm.ActivePrecompiledContracts clones), so the shared geth table is never
+// modified. The active precompile address list is unchanged, so callers keep
+// passing vm.ActivePrecompiles(rules) to stateDB.Prepare.
+func setPrecompiles(evm *vm.EVM, disableBlobAndKZG bool) {
 	if !disableBlobAndKZG {
-		return active
+		return
 	}
+	// same rules NewEVM used to build the EVM's default precompile table
+	rules := evm.ChainConfig().Rules(evm.Context.BlockNumber, evm.Context.Random != nil, evm.Context.Time)
 	precompiles := vm.ActivePrecompiledContracts(rules)
-	delete(precompiles, kzgPrecompileAddr)
-	evm.SetPrecompiles(precompiles)
-	filtered := make([]common.Address, 0, len(active))
-	for _, addr := range active {
-		if addr != kzgPrecompileAddr {
-			filtered = append(filtered, addr)
-		}
+	if _, ok := precompiles[kzgPrecompileAddr]; !ok {
+		return
 	}
-	return filtered
+	precompiles[kzgPrecompileAddr] = disabledKZGPrecompile{}
+	evm.SetPrecompiles(precompiles)
 }
 
 // HandleSystemContractCall handles system contract call
@@ -336,10 +363,7 @@ func HandleSystemContractCall(ctx context.Context, sm protocol.StateManager, exe
 	}
 	evm := vm.NewEVM(params.context, stateDB, params.chainConfig, params.evmConfig)
 	evm.SetTxContext(params.txCtx)
-	if params.featureCtx.DisableBlobAndKZG {
-		rules := params.chainConfig.Rules(params.context.BlockNumber, params.genesis.IsSumatra(params.blkCtx.BlockHeight), params.context.Time)
-		activePrecompiles(evm, rules, true)
-	}
+	setPrecompiles(evm, params.featureCtx.DisableBlobAndKZG)
 	stateDB.AddAddressToAccessList(*params.contract)
 	output, _, err := evm.Call(params.txCtx.Origin, *params.contract, params.data, params.gas, uint256.MustFromBig(params.amount))
 	if err != nil {
@@ -759,9 +783,9 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 
 	// Set up the initial access list
 	rules := chainConfig.Rules(evm.Context.BlockNumber, g.IsSumatra(evmParams.blkCtx.BlockHeight), evmParams.context.Time)
-	active := activePrecompiles(evm, rules, evmParams.featureCtx.DisableBlobAndKZG)
+	setPrecompiles(evm, evmParams.featureCtx.DisableBlobAndKZG)
 	if rules.IsBerlin {
-		stateDB.Prepare(rules, evmParams.txCtx.Origin, evmParams.context.Coinbase, evmParams.contract, active, evmParams.accessList)
+		stateDB.Prepare(rules, evmParams.txCtx.Origin, evmParams.context.Coinbase, evmParams.contract, vm.ActivePrecompiles(rules), evmParams.accessList)
 	}
 	if rules.IsPrague {
 		floorDataGas, err = action.FloorDataGas(evmParams.data)
