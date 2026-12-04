@@ -42,6 +42,24 @@ var errParentStateUnavailable = errors.New("proposal parent state unavailable")
 const maxLiveBlockActions = 10000
 
 const maxConsensusVoteBytes = 4096
+const maxConsensusUnknownBytes = 512
+const maxVotesPerDelegateTopic = 16
+const maxVoteBroadcasts = 2048
+const voteBroadcastWindow = 30 * time.Second
+const voteDuplicateTTL = 2 * time.Second
+
+type voteBroadcastBucket struct {
+	height   uint64
+	endorser string
+	topic    iotextypes.ConsensusVote_Topic
+}
+
+type voteBroadcastIdentity struct {
+	voteBroadcastBucket
+	blockHash         [32]byte
+	hasBlockHash      bool
+	timestampUnixNano int64
+}
 
 var (
 	// ErrNewRollDPoS indicates the error of constructing RollDPoS
@@ -92,12 +110,16 @@ var DefaultConfig = Config{
 
 // RollDPoS is Roll-DPoS consensus main entrance
 type RollDPoS struct {
-	cfsm       *consensusfsm.ConsensusFSM
-	ctx        RDPoSCtx
-	startDelay time.Duration
-	ready      chan interface{}
-	proposalMu sync.Mutex
-	proposals  *lru.Cache
+	cfsm                *consensusfsm.ConsensusFSM
+	ctx                 RDPoSCtx
+	startDelay          time.Duration
+	ready               chan interface{}
+	proposalMu          sync.Mutex
+	proposals           *lru.Cache
+	voteMu              sync.Mutex
+	voteBroadcasts      *lru.Cache
+	voteBroadcastCounts map[voteBroadcastBucket]int
+	voteBroadcastTimes  map[voteBroadcastIdentity][]time.Time
 }
 
 // Start starts RollDPoS consensus
@@ -613,6 +635,19 @@ func (r *RollDPoS) ValidateProposalBroadcast(msg *iotextypes.ConsensusMessage) e
 	if msg == nil || (msg.GetBlockProposal() == nil && msg.GetVote() == nil) {
 		return errors.New("unknown consensus message type")
 	}
+	unknownBytes := len(msg.ProtoReflect().GetUnknown())
+	if en := msg.GetEndorsement(); en != nil {
+		unknownBytes += len(en.ProtoReflect().GetUnknown())
+		if ts := en.GetTimestamp(); ts != nil {
+			unknownBytes += len(ts.ProtoReflect().GetUnknown())
+		}
+	}
+	if vote := msg.GetVote(); vote != nil {
+		unknownBytes += len(vote.ProtoReflect().GetUnknown())
+	}
+	if unknownBytes > maxConsensusUnknownBytes {
+		return errors.New("consensus unknown protobuf fields exceed byte budget")
+	}
 	tip := r.ctx.Chain().TipHeight()
 	if msg.GetHeight() > tip && msg.GetHeight()-tip > 2 {
 		return errors.New("consensus message height too far ahead")
@@ -632,23 +667,27 @@ func (r *RollDPoS) ValidateProposalBroadcast(msg *iotextypes.ConsensusMessage) e
 	}
 	// Standby nodes still relay gossip, so authenticate regardless of Active().
 	if msg.GetVote() != nil {
-		if tipTime, err := r.ctx.Chain().BlockProposeTime(tip); err == nil {
-			en := &endorsement.Endorsement{}
-			if err := en.LoadProto(msg.GetEndorsement()); err != nil {
-				return err
-			}
-			if !en.Timestamp().After(tipTime) {
-				return errors.New("vote endorsement timestamp predates the tip block")
-			}
+		en := &endorsement.Endorsement{}
+		if err := en.LoadProto(msg.GetEndorsement()); err != nil {
+			return err
 		}
+		if tipTime, err := r.ctx.Chain().BlockProposeTime(tip); err == nil && !en.Timestamp().After(tipTime) {
+			return errors.New("vote endorsement timestamp predates the tip block")
+		}
+		var err error
 		if msg.GetHeight() == tip+1 {
-			err := r.authenticateConsensusMessage(msg)
-			if !errors.Is(err, errParentStateUnavailable) && !errors.Is(err, factory.ErrNotSupported) {
-				return err
-			}
+			err = r.authenticateConsensusMessage(msg)
 		}
-		_, err := r.authenticateKnownDelegateBroadcast(msg)
-		return err
+		if msg.GetHeight() != tip+1 || errors.Is(err, errParentStateUnavailable) || errors.Is(err, factory.ErrNotSupported) {
+			_, err = r.authenticateKnownDelegateBroadcast(msg)
+		}
+		if err != nil {
+			return err
+		}
+		if en.Timestamp().After(r.ctx.Clock().Now().Add(maxFutureProposalTimestamp)) {
+			return errors.New("vote endorsement timestamp is too far in the future")
+		}
+		return r.limitVoteBroadcast(msg, en)
 	}
 	if msg.GetHeight() > tip && msg.GetHeight()-tip == 2 {
 		if err := checkProposalFooterEmpty(msg); err != nil {
@@ -731,6 +770,59 @@ func (r *RollDPoS) authenticateKnownDelegateBroadcast(msg *iotextypes.ConsensusM
 		return nil, errors.New("invalid block signature")
 	}
 	return verifyProposalEndorsement(proposal, &header, en)
+}
+
+// limitVoteBroadcast tracks admissions in a sliding window. Each identity retains
+// at most the per-bucket budget of timestamps; eviction releases its bookkeeping.
+func (r *RollDPoS) limitVoteBroadcast(msg *iotextypes.ConsensusMessage, en *endorsement.Endorsement) error {
+	vote := msg.GetVote()
+	key := voteBroadcastIdentity{
+		voteBroadcastBucket: voteBroadcastBucket{msg.GetHeight(), en.Endorser().HexString(), vote.GetTopic()},
+		hasBlockHash:        len(vote.GetBlockHash()) != 0,
+		timestampUnixNano:   en.Timestamp().UnixNano(),
+	}
+	copy(key.blockHash[:], vote.GetBlockHash())
+	r.voteMu.Lock()
+	defer r.voteMu.Unlock()
+	now := r.ctx.Clock().Now()
+	if r.voteBroadcasts == nil {
+		r.voteBroadcastCounts = make(map[voteBroadcastBucket]int)
+		r.voteBroadcastTimes = make(map[voteBroadcastIdentity][]time.Time)
+		r.voteBroadcasts = lru.New(maxVoteBroadcasts)
+		r.voteBroadcasts.OnEvicted = func(k lru.Key, _ interface{}) {
+			identity := k.(voteBroadcastIdentity)
+			bucket := identity.voteBroadcastBucket
+			r.voteBroadcastCounts[bucket] -= len(r.voteBroadcastTimes[identity])
+			if r.voteBroadcastCounts[bucket] == 0 {
+				delete(r.voteBroadcastCounts, bucket)
+			}
+			delete(r.voteBroadcastTimes, identity)
+		}
+	}
+	// Expiry is local ingress bookkeeping and does not affect chain state.
+	for identity, times := range r.voteBroadcastTimes {
+		i := 0
+		for i < len(times) && now.Sub(times[i]) >= voteBroadcastWindow {
+			i++
+		}
+		if i == len(times) {
+			r.voteBroadcasts.Remove(identity)
+		} else if i > 0 {
+			r.voteBroadcastCounts[identity.voteBroadcastBucket] -= i
+			r.voteBroadcastTimes[identity] = times[i:]
+		}
+	}
+	times := r.voteBroadcastTimes[key]
+	if len(times) > 0 && now.Sub(times[len(times)-1]) < voteDuplicateTTL {
+		return scheme.ErrDuplicateConsensusBroadcast
+	}
+	if r.voteBroadcastCounts[key.voteBroadcastBucket] >= maxVotesPerDelegateTopic {
+		return errors.Wrap(scheme.ErrDuplicateConsensusBroadcast, "too many consensus votes from delegate for topic at height")
+	}
+	r.voteBroadcastCounts[key.voteBroadcastBucket]++
+	r.voteBroadcastTimes[key] = append(times, now)
+	r.voteBroadcasts.Add(key, struct{}{})
+	return nil
 }
 
 // Only authenticated proposals spend the bounded gossip budget. Use the

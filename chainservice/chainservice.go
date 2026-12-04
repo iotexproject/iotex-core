@@ -39,6 +39,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/blockindex"
 	"github.com/iotexproject/iotex-core/v2/blocksync"
 	"github.com/iotexproject/iotex-core/v2/consensus"
+	"github.com/iotexproject/iotex-core/v2/consensus/scheme"
 	"github.com/iotexproject/iotex-core/v2/dispatcher"
 	"github.com/iotexproject/iotex-core/v2/nodeinfo"
 	"github.com/iotexproject/iotex-core/v2/p2p"
@@ -53,6 +54,7 @@ import (
 const maxLiveBlockActions = 10000
 
 const maxConsensusVoteBytes = 4096
+const maxConsensusUnknownBytes = 512
 
 var (
 	// ErrBlockParentUnavailable indicates that sync must commit the parent first.
@@ -503,6 +505,19 @@ func (cs *ChainService) ValidateConsensusBroadcast(msg *iotextypes.ConsensusMess
 	if msg == nil || (msg.GetBlockProposal() == nil && msg.GetVote() == nil) {
 		return ErrConsensusProposalUnauthenticated
 	}
+	unknownBytes := len(msg.ProtoReflect().GetUnknown())
+	if en := msg.GetEndorsement(); en != nil {
+		unknownBytes += len(en.ProtoReflect().GetUnknown())
+		if ts := en.GetTimestamp(); ts != nil {
+			unknownBytes += len(ts.ProtoReflect().GetUnknown())
+		}
+	}
+	if vote := msg.GetVote(); vote != nil {
+		unknownBytes += len(vote.ProtoReflect().GetUnknown())
+	}
+	if unknownBytes > maxConsensusUnknownBytes {
+		return ErrConsensusProposalUnauthenticated
+	}
 	tip := cs.chain.TipHeight()
 	if msg.GetHeight() > tip && msg.GetHeight()-tip > 2 {
 		return ErrConsensusProposalUnauthenticated
@@ -532,6 +547,9 @@ func (cs *ChainService) ValidateConsensusBroadcast(msg *iotextypes.ConsensusMess
 	}
 	if validator != nil {
 		if err := validator.ValidateProposalBroadcast(msg); err != nil {
+			if errors.Is(err, scheme.ErrDuplicateConsensusBroadcast) {
+				return err
+			}
 			return errors.Wrap(ErrConsensusProposalUnauthenticated, err.Error())
 		}
 	}

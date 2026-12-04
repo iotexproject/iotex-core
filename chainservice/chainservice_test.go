@@ -23,6 +23,8 @@ import (
 	"go.uber.org/mock/gomock"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
+	"google.golang.org/protobuf/encoding/protowire"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/iotexproject/iotex-core/v2/action"
@@ -31,6 +33,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/blocksync"
 	"github.com/iotexproject/iotex-core/v2/consensus"
+	"github.com/iotexproject/iotex-core/v2/consensus/scheme"
 	"github.com/iotexproject/iotex-core/v2/dispatcher"
 	"github.com/iotexproject/iotex-core/v2/p2p"
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
@@ -516,4 +519,51 @@ func TestValidateConsensusBroadcastBounds(t *testing.T) {
 		cs.consensus = proposalCheckingConsensus{check: func(m *iotextypes.ConsensusMessage) error { calls++; return nil }}
 	}
 	require.Equal(t, 4, calls)
+}
+
+func TestValidateConsensusBroadcastUnknownFields(t *testing.T) {
+	chain := mock_blockchain.NewMockBlockchain(gomock.NewController(t))
+	chain.EXPECT().TipHeight().Return(uint64(10)).AnyTimes()
+	calls := 0
+	cs := &ChainService{chain: chain, consensus: proposalCheckingConsensus{check: func(*iotextypes.ConsensusMessage) error { calls++; return nil }}}
+	for _, proposal := range []bool{false, true} {
+		for _, target := range []string{"message", "vote", "endorsement", "timestamp"} {
+			if proposal && target == "vote" {
+				continue
+			}
+			msg := &iotextypes.ConsensusMessage{Height: 11, Msg: &iotextypes.ConsensusMessage_Vote{Vote: &iotextypes.ConsensusVote{}}, Endorsement: &iotextypes.Endorsement{Timestamp: timestamppb.New(time.Unix(1, 0))}}
+			if proposal {
+				msg.Msg = &iotextypes.ConsensusMessage_BlockProposal{BlockProposal: &iotextypes.BlockProposal{}}
+			}
+			var pb proto.Message = msg
+			switch target {
+			case "vote":
+				pb = msg.GetVote()
+			case "endorsement":
+				pb = msg.GetEndorsement()
+			case "timestamp":
+				pb = msg.GetEndorsement().GetTimestamp()
+			}
+			pb.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 100, protowire.BytesType), make([]byte, 64)))
+			require.NoError(t, cs.ValidateConsensusBroadcast(msg), target)
+			pb.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 100, protowire.BytesType), make([]byte, 513)))
+			require.ErrorIs(t, cs.ValidateConsensusBroadcast(msg), ErrConsensusProposalUnauthenticated, target)
+		}
+	}
+	require.Equal(t, 7, calls)
+	msg := &iotextypes.ConsensusMessage{Height: 11, Msg: &iotextypes.ConsensusMessage_Vote{Vote: &iotextypes.ConsensusVote{}}, Endorsement: &iotextypes.Endorsement{Timestamp: timestamppb.New(time.Unix(1, 0))}}
+	for _, pb := range []proto.Message{msg, msg.GetVote(), msg.GetEndorsement(), msg.GetEndorsement().GetTimestamp()} {
+		pb.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 100, protowire.BytesType), make([]byte, 125)))
+	}
+	require.NoError(t, cs.ValidateConsensusBroadcast(msg))
+	msg.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 100, protowire.BytesType), make([]byte, 126)))
+	require.ErrorIs(t, cs.ValidateConsensusBroadcast(msg), ErrConsensusProposalUnauthenticated)
+}
+
+func TestValidateConsensusBroadcastDuplicate(t *testing.T) {
+	chain := mock_blockchain.NewMockBlockchain(gomock.NewController(t))
+	chain.EXPECT().TipHeight().Return(uint64(10))
+	cs := &ChainService{chain: chain, consensus: proposalCheckingConsensus{check: func(*iotextypes.ConsensusMessage) error { return scheme.ErrDuplicateConsensusBroadcast }}}
+	msg := &iotextypes.ConsensusMessage{Height: 11, Msg: &iotextypes.ConsensusMessage_Vote{Vote: &iotextypes.ConsensusVote{}}}
+	require.ErrorIs(t, cs.ValidateConsensusBroadcast(msg), scheme.ErrDuplicateConsensusBroadcast)
 }

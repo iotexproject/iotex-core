@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/facebookgo/clock"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/pkg/errors"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/consensus/consensusfsm"
+	"github.com/iotexproject/iotex-core/v2/consensus/scheme"
 	"github.com/iotexproject/iotex-core/v2/endorsement"
 	"github.com/iotexproject/iotex-core/v2/state/factory"
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
@@ -313,6 +315,20 @@ func TestValidateProposalBroadcastRejectsReplayedHeaderBeforeQueue(t *testing.T)
 	require.NoError(t, r.ValidateProposalBroadcast(junk))
 	close(ready)
 	require.NoError(t, r.ValidateProposalBroadcast(base))
+	for _, target := range []string{"message", "endorsement", "timestamp"} {
+		bad := proto.Clone(base).(*iotextypes.ConsensusMessage)
+		var pb proto.Message = bad
+		switch target {
+		case "endorsement":
+			pb = bad.GetEndorsement()
+		case "timestamp":
+			pb = bad.GetEndorsement().GetTimestamp()
+		}
+		pb.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 100, protowire.BytesType), make([]byte, 64)))
+		require.NoError(t, r.ValidateProposalBroadcast(bad), target)
+		pb.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 100, protowire.BytesType), make([]byte, 513)))
+		require.ErrorContains(t, r.ValidateProposalBroadcast(bad), "unknown protobuf fields", target)
+	}
 	require.EqualError(t, r.ValidateProposalBroadcast(junk), "failed to verify signature in endorsement")
 	// Empty messages and unauthenticated future proposals cannot be relayed.
 	require.Error(t, r.ValidateProposalBroadcast(&iotextypes.ConsensusMessage{Height: base.Height}))
@@ -402,17 +418,44 @@ func TestConsensusBroadcastVoteAuthentication(t *testing.T) {
 			msg, err := NewEndorsedConsensusMessage(height, vote, en[0]).Proto()
 			require.NoError(t, err)
 			require.NoError(t, r.ValidateProposalBroadcast(msg))
-			// Unknown wire fields count toward the full message size limit.
+			require.EqualError(t, r.ValidateProposalBroadcast(proto.Clone(msg).(*iotextypes.ConsensusMessage)), "duplicate consensus vote broadcast")
+			for _, target := range []string{"message", "vote", "endorsement", "timestamp"} {
+				bad := proto.Clone(msg).(*iotextypes.ConsensusMessage)
+				var pb proto.Message = bad
+				switch target {
+				case "vote":
+					pb = bad.GetVote()
+				case "endorsement":
+					pb = bad.GetEndorsement()
+				case "timestamp":
+					pb = bad.GetEndorsement().GetTimestamp()
+				}
+				pb.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 100, protowire.BytesType), make([]byte, 64)))
+				fresh := &RollDPoS{ctx: n.ctx, ready: ready}
+				require.NoError(t, fresh.ValidateProposalBroadcast(bad), target)
+				pb.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 100, protowire.BytesType), make([]byte, 513)))
+				require.ErrorContains(t, r.ValidateProposalBroadcast(bad), "unknown protobuf fields", target)
+			}
+
+			aggregate := proto.Clone(msg).(*iotextypes.ConsensusMessage)
+			for _, pb := range []proto.Message{aggregate, aggregate.GetVote(), aggregate.GetEndorsement(), aggregate.GetEndorsement().GetTimestamp()} {
+				pb.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 100, protowire.BytesType), make([]byte, 125)))
+			}
+			fresh := &RollDPoS{ctx: n.ctx, ready: ready}
+			require.NoError(t, fresh.ValidateProposalBroadcast(aggregate))
+			aggregate.ProtoReflect().SetUnknown(protowire.AppendBytes(protowire.AppendTag(nil, 100, protowire.BytesType), make([]byte, 126)))
+			require.ErrorContains(t, fresh.ValidateProposalBroadcast(aggregate), "unknown protobuf fields")
+			// Exercise the wire-size boundary with known fields before authentication.
 			for _, wireSize := range []int{4096, 4097} {
 				padded := proto.Clone(msg).(*iotextypes.ConsensusMessage)
-				padding := protowire.AppendTag(nil, 100, protowire.BytesType)
-				padding = protowire.AppendBytes(padding, make([]byte, wireSize-proto.Size(msg)-4))
-				padded.ProtoReflect().SetUnknown(padding)
+				padded.Endorsement.Signature = make([]byte, wireSize)
+				padded.Endorsement.Signature = padded.Endorsement.Signature[:wireSize-(proto.Size(padded)-wireSize)]
 				require.Equal(t, wireSize, proto.Size(padded))
+				unready := &RollDPoS{ctx: n.ctx}
 				if wireSize == 4096 {
-					require.NoError(t, r.ValidateProposalBroadcast(padded))
+					require.NoError(t, unready.ValidateProposalBroadcast(padded))
 				} else {
-					require.ErrorContains(t, r.ValidateProposalBroadcast(padded), "too large")
+					require.ErrorContains(t, unready.ValidateProposalBroadcast(padded), "too large")
 				}
 			}
 			bad := proto.Clone(msg).(*iotextypes.ConsensusMessage)
@@ -435,7 +478,9 @@ func TestConsensusBroadcastVoteAuthentication(t *testing.T) {
 			original := n.ctx.chain
 			for _, lookupErr := range []error{errParentStateUnavailable, factory.ErrNotSupported} {
 				n.ctx.chain = voteBroadcastFailingChain{ChainManager: n.cm, err: lookupErr}
-				require.NoError(t, r.ValidateProposalBroadcast(msg))
+				fallback := &RollDPoS{ctx: n.ctx, ready: ready}
+				require.NoError(t, fallback.ValidateProposalBroadcast(msg))
+				require.EqualError(t, fallback.ValidateProposalBroadcast(msg), "duplicate consensus vote broadcast")
 				require.Error(t, r.ValidateProposalBroadcast(bad))
 				forged := proto.Clone(msg).(*iotextypes.ConsensusMessage)
 				forged.Endorsement.Signature[0] ^= 1
@@ -506,4 +551,114 @@ type voteBroadcastFailingChain struct {
 
 func (c voteBroadcastFailingChain) Fork(hash.Hash256) (ForkChain, error) {
 	return nil, c.err
+}
+
+func TestConsensusBroadcastVoteRoundsAndBounds(t *testing.T) {
+	keys, delegates := roundLockKeys()
+	n := newRLNode(t, identityset.PrivateKey(25), delegates, keys, 1)
+	ts := time.Unix(rlRound0TS, 0)
+	n.setClock(ts)
+	n.prepare(51, 0)
+	ready := make(chan interface{})
+	close(ready)
+	r := &RollDPoS{ctx: n.ctx, ready: ready}
+	for _, height := range []uint64{51, 52} {
+		for _, topic := range []ConsensusVoteTopic{PROPOSAL, LOCK, COMMIT} {
+			for round := 0; round <= maxVotesPerDelegateTopic; round++ {
+				stamp := ts.Add(time.Duration(round) * time.Second)
+				n.setClock(stamp)
+				vote := NewConsensusVote(make([]byte, 32), topic)
+				en, err := endorsement.Endorse(vote, stamp, keys[0])
+				require.NoError(t, err)
+				msg, err := NewEndorsedConsensusMessage(height, vote, en[0]).Proto()
+				require.NoError(t, err)
+				if round < maxVotesPerDelegateTopic {
+					require.NoError(t, r.ValidateProposalBroadcast(msg))
+					require.EqualError(t, r.ValidateProposalBroadcast(proto.Clone(msg).(*iotextypes.ConsensusMessage)), "duplicate consensus vote broadcast")
+				} else {
+					require.ErrorIs(t, r.ValidateProposalBroadcast(msg), scheme.ErrDuplicateConsensusBroadcast)
+					n.setClock(ts.Add(voteBroadcastWindow))
+					require.NoError(t, r.ValidateProposalBroadcast(msg))
+					next, err := endorsement.Endorse(vote, ts.Add(voteBroadcastWindow), keys[0])
+					require.NoError(t, err)
+					nextMsg, err := NewEndorsedConsensusMessage(height, vote, next[0]).Proto()
+					require.NoError(t, err)
+					require.ErrorIs(t, r.ValidateProposalBroadcast(nextMsg), scheme.ErrDuplicateConsensusBroadcast)
+					n.setClock(ts.Add(voteBroadcastWindow + time.Second))
+					require.NoError(t, r.ValidateProposalBroadcast(nextMsg))
+
+				}
+			}
+		}
+	}
+}
+
+func TestConsensusBroadcastVoteCacheEviction(t *testing.T) {
+	clk := clock.NewMock()
+	r := &RollDPoS{ctx: &rollDPoSCtx{clock: clk}}
+	vote := NewConsensusVote(nil, PROPOSAL)
+	ens, err := endorsement.Endorse(vote, time.Unix(rlRound0TS, 0), identityset.PrivateKey(0))
+	require.NoError(t, err)
+	msg, err := NewEndorsedConsensusMessage(1, vote, ens[0]).Proto()
+	require.NoError(t, err)
+	for height := uint64(1); height <= maxVoteBroadcasts; height++ {
+		msg.Height = height
+		require.NoError(t, r.limitVoteBroadcast(msg, ens[0]))
+	}
+	require.Equal(t, maxVoteBroadcasts, r.voteBroadcasts.Len())
+	require.Len(t, r.voteBroadcastCounts, maxVoteBroadcasts)
+	msg.Height = 1
+	require.ErrorIs(t, r.limitVoteBroadcast(msg, ens[0]), scheme.ErrDuplicateConsensusBroadcast)
+	msg.Height = maxVoteBroadcasts + 1
+	require.NoError(t, r.limitVoteBroadcast(msg, ens[0]))
+	msg.Height = 1
+	require.NoError(t, r.limitVoteBroadcast(msg, ens[0]))
+	require.EqualError(t, r.limitVoteBroadcast(msg, ens[0]), "duplicate consensus vote broadcast")
+	require.Equal(t, maxVoteBroadcasts, r.voteBroadcasts.Len())
+	require.Len(t, r.voteBroadcastCounts, maxVoteBroadcasts)
+}
+
+func TestConsensusBroadcastVoteConcurrentAdmission(t *testing.T) {
+	clk := clock.NewMock()
+	r := &RollDPoS{ctx: &rollDPoSCtx{clock: clk}}
+	vote := NewConsensusVote(nil, COMMIT)
+	ens, err := endorsement.Endorse(vote, time.Unix(rlRound0TS, 0), identityset.PrivateKey(0))
+	require.NoError(t, err)
+	msg, err := NewEndorsedConsensusMessage(51, vote, ens[0]).Proto()
+	require.NoError(t, err)
+	results := make(chan error, 32)
+	for i := 0; i < cap(results); i++ {
+		go func() { results <- r.limitVoteBroadcast(msg, ens[0]) }()
+	}
+	accepted := 0
+	for i := 0; i < cap(results); i++ {
+		if err := <-results; err == nil {
+			accepted++
+		} else {
+			require.ErrorIs(t, err, scheme.ErrDuplicateConsensusBroadcast)
+		}
+	}
+	require.Equal(t, 1, accepted)
+}
+
+func TestConsensusBroadcastVoteDuplicateExpiry(t *testing.T) {
+	clk := clock.NewMock()
+	r := &RollDPoS{ctx: &rollDPoSCtx{clock: clk}}
+	vote := NewConsensusVote(nil, COMMIT)
+	ens, err := endorsement.Endorse(vote, clk.Now(), identityset.PrivateKey(0))
+	require.NoError(t, err)
+	msg, err := NewEndorsedConsensusMessage(51, vote, ens[0]).Proto()
+	require.NoError(t, err)
+	require.NoError(t, r.limitVoteBroadcast(msg, ens[0]))
+	clk.Add(voteDuplicateTTL - time.Nanosecond)
+	require.ErrorIs(t, r.limitVoteBroadcast(msg, ens[0]), scheme.ErrDuplicateConsensusBroadcast)
+	clk.Add(time.Nanosecond)
+	require.NoError(t, r.limitVoteBroadcast(msg, ens[0]))
+	require.Equal(t, 2, r.voteBroadcastCounts[voteBroadcastBucket{51, ens[0].Endorser().HexString(), iotextypes.ConsensusVote_COMMIT}])
+	clk.Add(voteBroadcastWindow)
+	msg.Height++
+	require.NoError(t, r.limitVoteBroadcast(msg, ens[0]))
+	require.Equal(t, 1, r.voteBroadcasts.Len())
+	require.Len(t, r.voteBroadcastTimes, 1)
+	require.Len(t, r.voteBroadcastCounts, 1)
 }

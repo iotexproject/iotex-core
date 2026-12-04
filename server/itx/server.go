@@ -27,6 +27,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/api"
 	"github.com/iotexproject/iotex-core/v2/chainservice"
 	"github.com/iotexproject/iotex-core/v2/config"
+	"github.com/iotexproject/iotex-core/v2/consensus/scheme"
 	"github.com/iotexproject/iotex-core/v2/dispatcher"
 	"github.com/iotexproject/iotex-core/v2/p2p"
 	"github.com/iotexproject/iotex-core/v2/pkg/ha"
@@ -110,7 +111,9 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 			func(msg proto.Message) (bool, error) {
 				if pb, ok := msg.(*iotextypes.ConsensusMessage); ok && cs != nil {
 					if err := cs.ValidateConsensusBroadcast(pb); err != nil {
-						if errors.Is(err, chainservice.ErrConsensusMessageCommitted) || errors.Is(err, chainservice.ErrConsensusProposalUnauthenticated) {
+						if errors.Is(err, chainservice.ErrConsensusMessageCommitted) ||
+							errors.Is(err, chainservice.ErrConsensusProposalUnauthenticated) ||
+							errors.Is(err, scheme.ErrDuplicateConsensusBroadcast) {
 							return true, nil
 						}
 						return false, err

@@ -7,6 +7,7 @@ package p2p
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -28,8 +29,10 @@ import (
 	"github.com/iotexproject/go-p2p"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-proto/golang/iotexrpc"
+	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/iotexproject/iotex-proto/golang/testingpb"
 
+	"github.com/iotexproject/iotex-core/v2/consensus/scheme"
 	"github.com/iotexproject/iotex-core/v2/testutil"
 )
 
@@ -535,6 +538,27 @@ func TestControlUnicastSizeLimit(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestValidateBroadcastConsensusDuplicate(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want pubsub.ValidationResult
+	}{
+		{nil, pubsub.ValidationAccept},
+		{scheme.ErrDuplicateConsensusBroadcast, pubsub.ValidationIgnore},
+		{fmt.Errorf("window budget: %w", scheme.ErrDuplicateConsensusBroadcast), pubsub.ValidationIgnore},
+		{fmt.Errorf("invalid endorsement"), pubsub.ValidationReject},
+	} {
+		a := NewAgent(DefaultConfig, 1, hash.ZeroHash256, func(proto.Message) (bool, error) { return false, tc.err }, nil, nil).(*agent)
+		publisher := ingressPeer(t)
+		body, err := proto.Marshal(&iotextypes.ConsensusMessage{})
+		require.NoError(t, err)
+		data, err := proto.Marshal(&iotexrpc.BroadcastMsg{ChainId: 1, MsgType: iotexrpc.MessageType_CONSENSUS, MsgBody: body})
+		require.NoError(t, err)
+		msg := &pubsub.Message{Message: &pubsubpb.Message{From: []byte(publisher), Data: data}}
+		require.Equal(t, tc.want, a.validateBroadcast(context.Background(), publisher, msg, "", isConsensusTopicMsgType))
 	}
 }
 

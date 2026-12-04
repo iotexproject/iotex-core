@@ -32,6 +32,7 @@ import (
 	"github.com/iotexproject/iotex-proto/golang/iotexrpc"
 
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
+	"github.com/iotexproject/iotex-core/v2/consensus/scheme"
 	"github.com/iotexproject/iotex-core/v2/pkg/lifecycle"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 	"github.com/iotexproject/iotex-core/v2/pkg/routine"
@@ -750,6 +751,9 @@ func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.
 		return pubsub.ValidationIgnore
 	}
 	ignore, err := p.validatorBroadcastInbound(pMsg)
+	if errors.Is(err, scheme.ErrDuplicateConsensusBroadcast) {
+		return pubsub.ValidationIgnore
+	}
 	if err != nil {
 		log.L().Debug("error when validating broadcast message", zap.Error(err))
 		return pubsub.ValidationReject
