@@ -37,6 +37,7 @@ import (
 )
 
 var (
+	kzgPrecompileAddr = common.BytesToAddress([]byte{0x0a})
 	// TODO: whenever ActionGasLimit is removed from genesis, we need to hard code it to 5M to make it compatible with
 	// the mainnet.
 	_preAleutianActionGasLimit = genesis.Default.ActionGasLimit
@@ -299,6 +300,26 @@ func DeploySystemContracts(ctx context.Context, sm protocol.StateManager,
 	return stateDB.CommitContracts()
 }
 
+// activePrecompiles configures the per-EVM precompile set and returns the
+// addresses to warm, preserving the order supplied by the VM. Never mutate the
+// shared address slice or derive execution order by ranging over a map.
+func activePrecompiles(evm *vm.EVM, rules params.Rules, disableBlobAndKZG bool) []common.Address {
+	active := vm.ActivePrecompiles(rules)
+	if !disableBlobAndKZG {
+		return active
+	}
+	precompiles := vm.ActivePrecompiledContracts(rules)
+	delete(precompiles, kzgPrecompileAddr)
+	evm.SetPrecompiles(precompiles)
+	filtered := make([]common.Address, 0, len(active))
+	for _, addr := range active {
+		if addr != kzgPrecompileAddr {
+			filtered = append(filtered, addr)
+		}
+	}
+	return filtered
+}
+
 // HandleSystemContractCall handles system contract call
 func HandleSystemContractCall(ctx context.Context, sm protocol.StateManager, execution action.TxData) ([]byte, error) {
 	var stateDB stateDB
@@ -315,6 +336,10 @@ func HandleSystemContractCall(ctx context.Context, sm protocol.StateManager, exe
 	}
 	evm := vm.NewEVM(params.context, stateDB, params.chainConfig, params.evmConfig)
 	evm.SetTxContext(params.txCtx)
+	if params.featureCtx.DisableBlobAndKZG {
+		rules := params.chainConfig.Rules(params.context.BlockNumber, params.genesis.IsSumatra(params.blkCtx.BlockHeight), params.context.Time)
+		activePrecompiles(evm, rules, true)
+	}
 	stateDB.AddAddressToAccessList(*params.contract)
 	output, _, err := evm.Call(params.txCtx.Origin, *params.contract, params.data, params.gas, uint256.MustFromBig(params.amount))
 	if err != nil {
@@ -734,8 +759,9 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 
 	// Set up the initial access list
 	rules := chainConfig.Rules(evm.Context.BlockNumber, g.IsSumatra(evmParams.blkCtx.BlockHeight), evmParams.context.Time)
+	active := activePrecompiles(evm, rules, evmParams.featureCtx.DisableBlobAndKZG)
 	if rules.IsBerlin {
-		stateDB.Prepare(rules, evmParams.txCtx.Origin, evmParams.context.Coinbase, evmParams.contract, vm.ActivePrecompiles(rules), evmParams.accessList)
+		stateDB.Prepare(rules, evmParams.txCtx.Origin, evmParams.context.Coinbase, evmParams.contract, active, evmParams.accessList)
 	}
 	if rules.IsPrague {
 		floorDataGas, err = action.FloorDataGas(evmParams.data)
@@ -986,7 +1012,7 @@ func SimulateExecution(
 			GasLimit:       g.BlockGasLimitByHeight(bcCtx.Tip.Height + 1),
 			Producer:       zeroAddr,
 			BaseFee:        protocol.CalcBaseFee(g.Blockchain, &bcCtx.Tip),
-			ExcessBlobGas:  protocol.CalcExcessBlobGas(bcCtx.Tip.ExcessBlobGas, bcCtx.Tip.BlobGasUsed),
+			ExcessBlobGas:  protocol.CalcExcessBlobGasForHeight(g.Blockchain, bcCtx.Tip.Height+1, bcCtx.Tip.ExcessBlobGas, bcCtx.Tip.BlobGasUsed),
 		},
 	))
 	var (

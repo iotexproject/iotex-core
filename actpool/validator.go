@@ -8,6 +8,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 )
 
@@ -25,6 +26,9 @@ func newBlobValidator(blobCntLimitPerAcc uint64) *blobValidator {
 }
 
 func (v *blobValidator) Validate(ctx context.Context, act *action.SealedEnvelope) error {
+	if fCtx, ok := protocol.GetFeatureCtx(ctx); ok && fCtx.DisableBlobAndKZG && act.HasBlob() {
+		return errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled")
+	}
 	if len(act.BlobHashes()) == 0 {
 		return nil
 	}

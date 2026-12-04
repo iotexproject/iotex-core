@@ -28,6 +28,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
@@ -121,6 +122,7 @@ func TestValidate(t *testing.T) {
 	ap, ok := Ap.(*actPool)
 	require.True(ok)
 	ap.AddActionEnvelopeValidators(sev)
+	ctx = ap.context(ctx)
 	// Case 0: Blacklist
 	tsfFromBL, err := action.SignedTransfer(_addr6, _priKey6, 1, big.NewInt(1), nil, 0, big.NewInt(0))
 	require.NoError(err)
@@ -1466,4 +1468,68 @@ func TestActPool_ConcurrentPendingActionMapAndReset(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestBlobTxSunsetPool(t *testing.T) {
+	r := require.New(t)
+	ctrl := gomock.NewController(t)
+	sf := mock_chainmanager.NewMockStateReader(ctrl)
+	height := uint64(4)
+	sf.EXPECT().Height().DoAndReturn(func() (uint64, error) { return height, nil }).AnyTimes()
+	sf.EXPECT().State(gomock.Any(), gomock.Any()).DoAndReturn(func(acc interface{}, opts ...protocol.StateOption) (uint64, error) {
+		r.NoError(acc.(*state.Account).AddBalance(unit.ConvertIotxToRau(10000)))
+		return height, nil
+	}).AnyTimes()
+	g := genesis.TestDefault()
+	g.VanuatuBlockHeight = 2
+	g.ToBeEnabledBlockHeight = 6
+	storeOption := WithStore(StoreConfig{Datadir: t.TempDir()},
+		func(act *action.SealedEnvelope) ([]byte, error) { return proto.Marshal(act.Proto()) },
+		func(data []byte) (*action.SealedEnvelope, error) {
+			pb := new(iotextypes.Action)
+			if err := proto.Unmarshal(data, pb); err != nil {
+				return nil, err
+			}
+			return (&action.Deserializer{}).ActionToSealedEnvelope(pb)
+		})
+	pool, err := NewActPool(g, sf, getActPoolCfg(), storeOption)
+	r.NoError(err)
+	ap := pool.(*actPool)
+	r.NoError(ap.Start(context.Background()))
+	t.Cleanup(func() { r.NoError(ap.Stop(context.Background())) })
+	sk := identityset.PrivateKey(1)
+	makeBlob := func(nonce uint64) *action.SealedEnvelope {
+		tx := action.NewBlobTx(0, nonce, 100000, big.NewInt(1), big.NewInt(1), nil,
+			action.NewBlobTxData(uint256.NewInt(1), []common.Hash{{1}}, nil))
+		act, err := action.Sign(action.NewEnvelope(tx, action.NewTransfer(big.NewInt(1), identityset.Address(2).String(), nil)), sk)
+		r.NoError(err)
+		return act
+	}
+	act := makeBlob(1)
+	r.NoError(ap.Add(context.Background(), act))
+	r.NoError(ap.Validate(ap.context(context.Background()), act))
+	r.Len(ap.GetUnconfirmedActs(sk.PublicKey().Address().String()), 1)
+	r.Len(ap.store.lookup, 1)
+	r.Equal(uint64(1), ap.blobValidator.blobCntPerAcc[sk.PublicKey().Address().String()])
+	later, err := action.SignedTransfer(identityset.Address(2).String(), sk, 2, big.NewInt(1), nil, 100000, big.NewInt(1))
+	r.NoError(err)
+	r.NoError(ap.Add(context.Background(), later))
+	// The same hash is still in allActions: this must reject before cache lookup.
+	height = 5
+	r.ErrorIs(ap.Validate(ap.context(context.Background()), act), action.ErrInvalidAct)
+	ap.Reset()
+	r.Empty(ap.GetUnconfirmedActs(sk.PublicKey().Address().String()))
+	r.Zero(ap.GetSize())
+	r.Empty(ap.store.lookup)
+	r.Zero(ap.blobValidator.blobCntPerAcc[sk.PublicKey().Address().String()])
+	r.ErrorIs(ap.Add(context.Background(), makeBlob(2)), action.ErrInvalidAct)
+	// A node restarting at the boundary must delete persisted pre-fork blobs.
+	r.NoError(ap.store.Put(act))
+	r.NoError(ap.Stop(context.Background()))
+	pool, err = NewActPool(g, sf, getActPoolCfg(), storeOption)
+	r.NoError(err)
+	ap = pool.(*actPool)
+	r.NoError(ap.Start(context.Background()))
+	r.Empty(ap.store.lookup)
+	r.Zero(ap.GetSize())
 }

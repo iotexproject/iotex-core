@@ -264,6 +264,16 @@ func (worker *queueWorker) Reset(ctx context.Context) {
 	defer worker.mu.Unlock()
 
 	worker.accountActs.Range(func(from string, queue ActQueue) {
+		if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG {
+			for _, act := range queue.AllActs() {
+				if act.HasBlob() {
+					worker.ap.removeInvalidActs(queue.AllActs())
+					queue.Reset()
+					worker.emptyAccounts.Set(from, struct{}{})
+					return
+				}
+			}
+		}
 		addr, _ := address.FromString(from)
 		confirmedState, err := accountutil.AccountState(ctx, worker.ap.sf, addr)
 		if err != nil {

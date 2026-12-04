@@ -182,10 +182,11 @@ func (ap *actPool) Start(ctx context.Context) error {
 	if ap.store == nil {
 		return nil
 	}
+	ctx = ap.context(ctx)
 	// open action store and load all actions
 	blobs := make(SortedActions, 0)
 	err := ap.store.Open(func(selp *action.SealedEnvelope) error {
-		if len(selp.BlobHashes()) > 0 {
+		if len(selp.BlobHashes()) > 0 || (protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && selp.HasBlob()) {
 			blobs = append(blobs, selp)
 			return nil
 		}
@@ -197,6 +198,17 @@ func (ap *actPool) Start(ctx context.Context) error {
 	// add blob txs to actpool in nonce order
 	sort.Sort(blobs)
 	for _, selp := range blobs {
+		if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && selp.HasBlob() {
+			// Open holds the store lock during callbacks; delete only after it returns.
+			h, err := selp.Hash()
+			if err != nil {
+				return err
+			}
+			if err := ap.store.Delete(h); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := ap.add(ctx, selp); err != nil {
 			log.L().Info("Failed to load action from store", zap.Error(err))
 		}
@@ -480,6 +492,13 @@ func (ap *actPool) validate(ctx context.Context, selp *action.SealedEnvelope) er
 	if ap.isBlackListed(caller.String(), ap.getBlockHeight(ctx)) {
 		_actpoolMtc.WithLabelValues("blacklisted").Inc()
 		return errors.Wrap(action.ErrAddress, "action source address is blacklisted")
+	}
+	disableBlobAndKZG := ap.g.IsToBeEnabled(ap.getBlockHeight(ctx))
+	if fCtx, ok := protocol.GetFeatureCtx(ctx); ok {
+		disableBlobAndKZG = fCtx.DisableBlobAndKZG
+	}
+	if disableBlobAndKZG && selp.HasBlob() {
+		return errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled")
 	}
 	// if already validated
 	selpHash, err := selp.Hash()

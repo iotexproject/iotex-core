@@ -9,8 +9,10 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math/big"
 	"testing"
 	"time"
@@ -20,6 +22,8 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -735,4 +739,68 @@ func TestNewParamsMalformedContract(t *testing.T) {
 	require.NotPanics(func() { ps, err = newParams(context.Background(), elp) })
 	require.Nil(ps)
 	require.ErrorContains(err, "invalid contract address")
+}
+
+func TestBlobTxKZGSunset(t *testing.T) {
+	// A valid proof for the zero polynomial evaluated at zero.
+	blob := new(kzg4844.Blob)
+	commitment, err := kzg4844.BlobToCommitment(blob)
+	require.NoError(t, err)
+	point := kzg4844.Point{}
+	proof, claim, err := kzg4844.ComputeProof(blob, point)
+	require.NoError(t, err)
+	versionedHash := kzg4844.CalcBlobHashV1(sha256.New(), &commitment)
+	input := append(append(append(append([]byte{}, versionedHash[:]...), point[:]...), claim[:]...), commitment[:]...)
+	input = append(input, proof[:]...)
+	g := genesis.TestDefault()
+	g.ToBeEnabledBlockHeight = 6
+	for _, height := range []uint64{5, 6} {
+		t.Run(fmt.Sprint(height), func(t *testing.T) {
+			db := newAdapter(t, EnableCancunEVMOption())
+			cfg := *params.AllDevChainProtocolChanges
+			blockCtx := vm.BlockContext{BlockNumber: new(big.Int).SetUint64(height), Time: 1, Random: &common.Hash{}, BlobBaseFee: big.NewInt(1),
+				CanTransfer: CanTransfer, Transfer: MakeTransfer}
+			machine := vm.NewEVM(blockCtx, db, &cfg, vm.Config{})
+			rules := cfg.Rules(blockCtx.BlockNumber, true, blockCtx.Time)
+			origin := common.BytesToAddress([]byte{0x80})
+			contract := common.BytesToAddress([]byte{0x81})
+			active := activePrecompiles(machine, rules, g.IsToBeEnabled(height))
+			db.Prepare(rules, origin, common.Address{}, &contract, active, nil)
+			require.Equal(t, height < 6, db.AddressInAccessList(kzgPrecompileAddr))
+			output, gasLeft, err := machine.Call(origin, kzgPrecompileAddr, input, 100000, new(uint256.Int))
+			require.NoError(t, err)
+			if height < 6 {
+				expected := common.FromHex("000000000000000000000000000000000000000000000000000000000000100073eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001")
+				require.Equal(t, expected, output)
+				require.Equal(t, uint64(50000), 100000-gasLeft)
+			} else {
+				require.Empty(t, output)
+				require.Equal(t, uint64(0), 100000-gasLeft)
+			}
+			// STATICCALL with empty input: the precompile fails pre-sunset and
+			// burns the forwarded gas; afterward only the cold access is charged.
+			code := common.FromHex("6000600060006000600a6103e8fa5000")
+			db.CreateAccount(contract)
+			db.SetCode(contract, code)
+			db.Prepare(rules, origin, common.Address{}, &contract, active, nil)
+			_, gasLeft, err = machine.Call(origin, contract, nil, 100000, new(uint256.Int))
+			require.NoError(t, err)
+			want := uint64(6*3 + 2 + 100 + 1000)
+			if height == 6 {
+				want = 6*3 + 2 + 2600
+			}
+			require.Equal(t, want, 100000-gasLeft)
+			// PUSH0, TSTORE/TLOAD, MCOPY, BLOBHASH, BLOBBASEFEE remain enabled.
+			// Return transient value 42 copied to memory[32], zero blob hash,
+			// and blob base fee 1 in three consecutive words.
+			db.SetCode(contract, common.FromHex("602a5f5d5f5c5f5260205f60205e5f496040524a60605260606020f3"))
+			db.Prepare(rules, origin, common.Address{}, &contract, active, nil)
+			output, _, err = machine.Call(origin, contract, nil, 100000, new(uint256.Int))
+			require.NoError(t, err)
+			require.Len(t, output, 96)
+			require.Equal(t, int64(42), new(big.Int).SetBytes(output[:32]).Int64())
+			require.Zero(t, new(big.Int).SetBytes(output[32:64]).Sign())
+			require.Equal(t, int64(1), new(big.Int).SetBytes(output[64:]).Int64())
+		})
+	}
 }
