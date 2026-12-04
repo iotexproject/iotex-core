@@ -1290,3 +1290,52 @@ func TestWorkingSet_BlobSunsetActions(t *testing.T) {
 		require.ErrorIs(t, ws.ValidateBlock(ctx, &blk), action.ErrInvalidAct)
 	}
 }
+
+// TestWorkingSet_BlobSunsetFoldedBlock feeds a block received from a peer,
+// carrying a blob transaction folded in a TX_CONTAINER, through the full
+// factory validation path.
+func TestWorkingSet_BlobSunsetFoldedBlock(t *testing.T) {
+	for _, sunset := range []uint64{1, 2} {
+		t.Run(fmt.Sprint(sunset), func(t *testing.T) {
+			r := require.New(t)
+			cfg := gasFieldTestConfig(math.MaxUint64)
+			cfg.Genesis.ToBeEnabledBlockHeight = sunset
+			validator, ctx := newGasFieldTestFactory(t, cfg)
+			evmID := cfg.Chain.EVMNetworkID
+			tx := types.MustSignNewTx(identityset.PrivateKey(28).EcdsaPrivateKey().(*ecdsa.PrivateKey), types.NewCancunSigner(new(big.Int).SetUint64(uint64(evmID))), &types.BlobTx{
+				ChainID: uint256.NewInt(uint64(evmID)), Nonce: 1, Gas: 100000, GasTipCap: uint256.NewInt(1),
+				GasFeeCap: uint256.NewInt(action.InitialBaseFee), Value: uint256.NewInt(1),
+				To: common.BytesToAddress(identityset.Address(29).Bytes()), BlobFeeCap: uint256.NewInt(1), BlobHashes: []common.Hash{{1}},
+			})
+			_, sig, pub, err := action.ExtractTypeSigPubkey(tx)
+			r.NoError(err)
+			data, err := tx.MarshalBinary()
+			r.NoError(err)
+			core, err := action.EthRawToContainer(cfg.Chain.ID, hex.EncodeToString(data))
+			r.NoError(err)
+			act, err := (&action.Deserializer{}).SetEvmNetworkID(evmID).ActionToSealedEnvelope(&iotextypes.Action{
+				Core: core, Signature: sig, SenderPubKey: pub.Bytes(), Encoding: iotextypes.Encoding_TX_CONTAINER,
+			})
+			r.NoError(err)
+			ra := (&block.RunnableActionsBuilder{}).AddActions(act).Build()
+			blk, err := block.NewBuilder(ra).SetHeight(1).SetTimestamp(protocol.MustGetBlockCtx(ctx).BlockTimeStamp).
+				SetBaseFee(big.NewInt(action.InitialBaseFee)).SignAndBuild(identityset.PrivateKey(27))
+			r.NoError(err)
+			// round trip through the wire format, as a block from a peer
+			received, err := (&block.Deserializer{}).SetEvmNetworkID(evmID).FromBlockProto(blk.ConvertToBlockPb())
+			r.NoError(err)
+			r.Len(received.Actions, 1)
+			_, folded := received.Actions[0].Envelope.(action.TxContainer)
+			r.True(folded)
+			err = validator.Validate(ctx, received)
+			r.Error(err)
+			if sunset == 1 {
+				r.ErrorIs(err, action.ErrInvalidAct)
+				r.ErrorContains(err, "blob transaction is disabled")
+			} else {
+				// rejected for other reasons, not by the sunset rule
+				r.NotContains(err.Error(), "blob transaction is disabled")
+			}
+		})
+	}
+}
