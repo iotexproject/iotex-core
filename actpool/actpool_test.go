@@ -1471,19 +1471,67 @@ func TestActPool_ConcurrentPendingActionMapAndReset(t *testing.T) {
 	wg.Wait()
 }
 
+// blobSunsetChain mocks the chain for the blob sunset tests: Vanuatu is at
+// height 2 and the sunset at height 6. Every account holds 10000 IOTX and has
+// the given pending nonce.
+type blobSunsetChain struct {
+	g            genesis.Genesis
+	sf           *mock_chainmanager.MockStateReader
+	height       uint64
+	pendingNonce uint64
+}
+
+func newBlobSunsetChain(t *testing.T) *blobSunsetChain {
+	c := &blobSunsetChain{g: genesis.TestDefault(), height: 4, pendingNonce: 1}
+	c.g.VanuatuBlockHeight = 2
+	c.g.ToBeEnabledBlockHeight = 6
+	c.sf = mock_chainmanager.NewMockStateReader(gomock.NewController(t))
+	c.sf.EXPECT().Height().DoAndReturn(func() (uint64, error) { return c.height, nil }).AnyTimes()
+	c.sf.EXPECT().State(gomock.Any(), gomock.Any()).DoAndReturn(func(acc interface{}, opts ...protocol.StateOption) (uint64, error) {
+		account := acc.(*state.Account)
+		require.NoError(t, account.AddBalance(unit.ConvertIotxToRau(10000)))
+		for account.PendingNonce() < c.pendingNonce {
+			require.NoError(t, account.SetPendingNonce(account.PendingNonce()+1))
+		}
+		return c.height, nil
+	}).AnyTimes()
+	return c
+}
+
+func (c *blobSunsetChain) newPool(t *testing.T, opts ...Option) *actPool {
+	pool, err := NewActPool(c.g, c.sf, getActPoolCfg(), opts...)
+	require.NoError(t, err)
+	ap := pool.(*actPool)
+	require.NoError(t, ap.Start(context.Background()))
+	return ap
+}
+
+func signSunsetTransfer(t *testing.T, sk crypto.PrivateKey, nonce uint64) *action.SealedEnvelope {
+	act, err := action.SignedTransfer(identityset.Address(2).String(), sk, nonce, big.NewInt(1), nil, 100000, big.NewInt(1))
+	require.NoError(t, err)
+	return act
+}
+
+func signSunsetBlob(t *testing.T, sk crypto.PrivateKey, nonce uint64) *action.SealedEnvelope {
+	tx := action.NewBlobTx(0, nonce, 100000, big.NewInt(1), big.NewInt(1), nil,
+		action.NewBlobTxData(uint256.NewInt(1), []common.Hash{{1}}, nil))
+	act, err := action.Sign(action.NewEnvelope(tx, action.NewTransfer(big.NewInt(1), identityset.Address(2).String(), nil)), sk)
+	require.NoError(t, err)
+	return act
+}
+
+func unconfirmedNonces(ap *actPool, addr string) []uint64 {
+	var nonces []uint64
+	for _, act := range ap.GetUnconfirmedActs(addr) {
+		nonces = append(nonces, act.Nonce())
+	}
+	slices.Sort(nonces)
+	return nonces
+}
+
 func TestBlobTxSunsetPool(t *testing.T) {
 	r := require.New(t)
-	ctrl := gomock.NewController(t)
-	sf := mock_chainmanager.NewMockStateReader(ctrl)
-	height := uint64(4)
-	sf.EXPECT().Height().DoAndReturn(func() (uint64, error) { return height, nil }).AnyTimes()
-	sf.EXPECT().State(gomock.Any(), gomock.Any()).DoAndReturn(func(acc interface{}, opts ...protocol.StateOption) (uint64, error) {
-		r.NoError(acc.(*state.Account).AddBalance(unit.ConvertIotxToRau(10000)))
-		return height, nil
-	}).AnyTimes()
-	g := genesis.TestDefault()
-	g.VanuatuBlockHeight = 2
-	g.ToBeEnabledBlockHeight = 6
+	c := newBlobSunsetChain(t)
 	storeOption := WithStore(StoreConfig{Datadir: t.TempDir()},
 		func(act *action.SealedEnvelope) ([]byte, error) { return proto.Marshal(act.Proto()) },
 		func(data []byte) (*action.SealedEnvelope, error) {
@@ -1493,106 +1541,60 @@ func TestBlobTxSunsetPool(t *testing.T) {
 			}
 			return (&action.Deserializer{}).ActionToSealedEnvelope(pb)
 		})
-	pool, err := NewActPool(g, sf, getActPoolCfg(), storeOption)
-	r.NoError(err)
-	ap := pool.(*actPool)
-	r.NoError(ap.Start(context.Background()))
+	ap := c.newPool(t, storeOption)
 	t.Cleanup(func() { r.NoError(ap.Stop(context.Background())) })
 	sk := identityset.PrivateKey(1)
-	makeBlob := func(nonce uint64) *action.SealedEnvelope {
-		tx := action.NewBlobTx(0, nonce, 100000, big.NewInt(1), big.NewInt(1), nil,
-			action.NewBlobTxData(uint256.NewInt(1), []common.Hash{{1}}, nil))
-		act, err := action.Sign(action.NewEnvelope(tx, action.NewTransfer(big.NewInt(1), identityset.Address(2).String(), nil)), sk)
-		r.NoError(err)
-		return act
-	}
-	act := makeBlob(1)
+	sender := sk.PublicKey().Address().String()
+	act := signSunsetBlob(t, sk, 1)
 	r.NoError(ap.Add(context.Background(), act))
 	r.NoError(ap.Validate(ap.context(context.Background()), act))
-	r.Len(ap.GetUnconfirmedActs(sk.PublicKey().Address().String()), 1)
+	r.Len(ap.GetUnconfirmedActs(sender), 1)
 	r.Len(ap.store.lookup, 1)
-	r.Equal(uint64(1), ap.blobValidator.blobCntPerAcc[sk.PublicKey().Address().String()])
-	later, err := action.SignedTransfer(identityset.Address(2).String(), sk, 2, big.NewInt(1), nil, 100000, big.NewInt(1))
-	r.NoError(err)
-	r.NoError(ap.Add(context.Background(), later))
+	r.Equal(uint64(1), ap.blobValidator.blobCntPerAcc[sender])
+	r.NoError(ap.Add(context.Background(), signSunsetTransfer(t, sk, 2)))
 	// The same hash is still in allActions: this must reject before cache lookup.
-	height = 5
+	c.height = 5
 	r.ErrorIs(ap.Validate(ap.context(context.Background()), act), action.ErrInvalidAct)
 	ap.Reset()
-	r.Empty(ap.GetUnconfirmedActs(sk.PublicKey().Address().String()))
+	r.Empty(ap.GetUnconfirmedActs(sender))
 	r.Zero(ap.GetSize())
 	r.Empty(ap.store.lookup)
-	r.Zero(ap.blobValidator.blobCntPerAcc[sk.PublicKey().Address().String()])
-	r.ErrorIs(ap.Add(context.Background(), makeBlob(2)), action.ErrInvalidAct)
+	r.Zero(ap.blobValidator.blobCntPerAcc[sender])
+	r.ErrorIs(ap.Add(context.Background(), signSunsetBlob(t, sk, 2)), action.ErrInvalidAct)
 	// A node restarting at the boundary must delete persisted pre-fork blobs.
 	r.NoError(ap.store.Put(act))
 	r.NoError(ap.Stop(context.Background()))
-	pool, err = NewActPool(g, sf, getActPoolCfg(), storeOption)
-	r.NoError(err)
-	ap = pool.(*actPool)
-	r.NoError(ap.Start(context.Background()))
+	ap = c.newPool(t, storeOption)
 	r.Empty(ap.store.lookup)
 	r.Zero(ap.GetSize())
 }
 
 func TestBlobTxSunsetResetKeepsLowerNonces(t *testing.T) {
 	r := require.New(t)
-	ctrl := gomock.NewController(t)
-	sf := mock_chainmanager.NewMockStateReader(ctrl)
-	height := uint64(4)
-	sf.EXPECT().Height().DoAndReturn(func() (uint64, error) { return height, nil }).AnyTimes()
-	sf.EXPECT().State(gomock.Any(), gomock.Any()).DoAndReturn(func(acc interface{}, opts ...protocol.StateOption) (uint64, error) {
-		r.NoError(acc.(*state.Account).AddBalance(unit.ConvertIotxToRau(10000)))
-		return height, nil
-	}).AnyTimes()
-	g := genesis.TestDefault()
-	g.VanuatuBlockHeight = 2
-	g.ToBeEnabledBlockHeight = 6
-	pool, err := NewActPool(g, sf, getActPoolCfg())
-	r.NoError(err)
-	ap := pool.(*actPool)
-	r.NoError(ap.Start(context.Background()))
+	c := newBlobSunsetChain(t)
+	ap := c.newPool(t)
 	t.Cleanup(func() { r.NoError(ap.Stop(context.Background())) })
 	sk, other := identityset.PrivateKey(1), identityset.PrivateKey(3)
 	sender, otherSender := sk.PublicKey().Address().String(), other.PublicKey().Address().String()
-	transfer := func(sk crypto.PrivateKey, nonce uint64) *action.SealedEnvelope {
-		act, err := action.SignedTransfer(identityset.Address(2).String(), sk, nonce, big.NewInt(1), nil, 100000, big.NewInt(1))
-		r.NoError(err)
-		return act
-	}
-	blob := func(nonce uint64) *action.SealedEnvelope {
-		tx := action.NewBlobTx(0, nonce, 100000, big.NewInt(1), big.NewInt(1), nil,
-			action.NewBlobTxData(uint256.NewInt(1), []common.Hash{{1}}, nil))
-		act, err := action.Sign(action.NewEnvelope(tx, action.NewTransfer(big.NewInt(1), identityset.Address(2).String(), nil)), sk)
-		r.NoError(err)
-		return act
-	}
 	// sender: plain 1, blob 2, plain 3; other sender: plain 1, 2
-	low, blobAct, high := transfer(sk, 1), blob(2), transfer(sk, 3)
-	for _, act := range []*action.SealedEnvelope{low, blobAct, high, transfer(other, 1), transfer(other, 2)} {
+	blobAct, high := signSunsetBlob(t, sk, 2), signSunsetTransfer(t, sk, 3)
+	for _, act := range []*action.SealedEnvelope{signSunsetTransfer(t, sk, 1), blobAct, high,
+		signSunsetTransfer(t, other, 1), signSunsetTransfer(t, other, 2)} {
 		r.NoError(ap.Add(context.Background(), act))
-	}
-	nonces := func(addr string) []uint64 {
-		var ns []uint64
-		for _, act := range ap.GetUnconfirmedActs(addr) {
-			ns = append(ns, act.Nonce())
-		}
-		slices.Sort(ns)
-		return ns
 	}
 	// before the sunset, Reset keeps the blob action
 	ap.Reset()
-	r.Equal([]uint64{1, 2, 3}, nonces(sender))
+	r.Equal([]uint64{1, 2, 3}, unconfirmedNonces(ap, sender))
 	r.Equal(uint64(5), ap.GetSize())
 	pending, err := ap.GetPendingNonce(sender)
 	r.NoError(err)
 	r.Equal(uint64(4), pending)
 
 	// at the sunset, only the blob action and the ones after it are evicted
-	height = 5
+	c.height = 5
 	ap.Reset()
-	r.Equal([]uint64{1}, nonces(sender))
-	r.Equal([]uint64{1, 2}, nonces(otherSender))
+	r.Equal([]uint64{1}, unconfirmedNonces(ap, sender))
+	r.Equal([]uint64{1, 2}, unconfirmedNonces(ap, otherSender))
 	r.Equal(uint64(3), ap.GetSize())
 	r.Zero(ap.blobValidator.blobCntPerAcc[sender])
 	pending, err = ap.GetPendingNonce(sender)
@@ -1605,9 +1607,9 @@ func TestBlobTxSunsetResetKeepsLowerNonces(t *testing.T) {
 		r.Error(err)
 	}
 	// the evicted plain action and the gap can be filled again
-	r.NoError(ap.Add(context.Background(), transfer(sk, 2)))
+	r.NoError(ap.Add(context.Background(), signSunsetTransfer(t, sk, 2)))
 	r.NoError(ap.Add(context.Background(), high))
-	r.Equal([]uint64{1, 2, 3}, nonces(sender))
+	r.Equal([]uint64{1, 2, 3}, unconfirmedNonces(ap, sender))
 	pending, err = ap.GetPendingNonce(sender)
 	r.NoError(err)
 	r.Equal(uint64(4), pending)
@@ -1615,56 +1617,23 @@ func TestBlobTxSunsetResetKeepsLowerNonces(t *testing.T) {
 
 func TestBlobTxSunsetResetAfterConfirmedBlob(t *testing.T) {
 	r := require.New(t)
-	ctrl := gomock.NewController(t)
-	sf := mock_chainmanager.NewMockStateReader(ctrl)
-	height, pendingNonce := uint64(4), uint64(1)
-	sf.EXPECT().Height().DoAndReturn(func() (uint64, error) { return height, nil }).AnyTimes()
-	sf.EXPECT().State(gomock.Any(), gomock.Any()).DoAndReturn(func(acc interface{}, opts ...protocol.StateOption) (uint64, error) {
-		account := acc.(*state.Account)
-		r.NoError(account.AddBalance(unit.ConvertIotxToRau(10000)))
-		for account.PendingNonce() < pendingNonce {
-			r.NoError(account.SetPendingNonce(account.PendingNonce() + 1))
-		}
-		return height, nil
-	}).AnyTimes()
-	g := genesis.TestDefault()
-	g.VanuatuBlockHeight = 2
-	g.ToBeEnabledBlockHeight = 6
-	pool, err := NewActPool(g, sf, getActPoolCfg())
-	r.NoError(err)
-	ap := pool.(*actPool)
-	r.NoError(ap.Start(context.Background()))
+	c := newBlobSunsetChain(t)
+	ap := c.newPool(t)
 	t.Cleanup(func() { r.NoError(ap.Stop(context.Background())) })
 	sk := identityset.PrivateKey(1)
 	sender := sk.PublicKey().Address().String()
-	transfer := func(nonce uint64) *action.SealedEnvelope {
-		act, err := action.SignedTransfer(identityset.Address(2).String(), sk, nonce, big.NewInt(1), nil, 100000, big.NewInt(1))
-		r.NoError(err)
-		return act
-	}
-	blob := func(nonce uint64) *action.SealedEnvelope {
-		tx := action.NewBlobTx(0, nonce, 100000, big.NewInt(1), big.NewInt(1), nil,
-			action.NewBlobTxData(uint256.NewInt(1), []common.Hash{{1}}, nil))
-		act, err := action.Sign(action.NewEnvelope(tx, action.NewTransfer(big.NewInt(1), identityset.Address(2).String(), nil)), sk)
-		r.NoError(err)
-		return act
-	}
 	// plain 1, blob 2, plain 3, blob 4, plain 5
-	for _, act := range []*action.SealedEnvelope{transfer(1), blob(2), transfer(3), blob(4), transfer(5)} {
+	for _, act := range []*action.SealedEnvelope{signSunsetTransfer(t, sk, 1), signSunsetBlob(t, sk, 2),
+		signSunsetTransfer(t, sk, 3), signSunsetBlob(t, sk, 4), signSunsetTransfer(t, sk, 5)} {
 		r.NoError(ap.Add(context.Background(), act))
 	}
 	// the last pre-sunset block (height 5) confirms nonces 1 and 2, including
 	// the blob at nonce 2; the next block is the sunset
-	height, pendingNonce = 5, 3
+	c.height, c.pendingNonce = 5, 3
 	ap.Reset()
-	var nonces []uint64
-	for _, act := range ap.GetUnconfirmedActs(sender) {
-		nonces = append(nonces, act.Nonce())
-	}
-	slices.Sort(nonces)
 	// the confirmed blob does not evict plain 3; the unconfirmed blob 4
 	// evicts itself and plain 5
-	r.Equal([]uint64{3}, nonces)
+	r.Equal([]uint64{3}, unconfirmedNonces(ap, sender))
 	r.Equal(uint64(1), ap.GetSize())
 	r.Zero(ap.blobValidator.blobCntPerAcc[sender])
 	pending, err := ap.GetPendingNonce(sender)
