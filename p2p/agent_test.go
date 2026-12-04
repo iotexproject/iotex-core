@@ -9,6 +9,7 @@ import (
 	"context"
 	"math"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/iotexproject/go-p2p"
@@ -402,19 +404,27 @@ func TestLargeBroadcastsAreNotCached(t *testing.T) {
 }
 
 func TestControlBroadcastSizeLimit(t *testing.T) {
-	for _, typ := range []iotexrpc.MessageType{iotexrpc.MessageType_NODE_INFO_REQUEST, iotexrpc.MessageType_NODE_INFO, iotexrpc.MessageType_BLOCK_REQUEST} {
+	for _, typ := range []iotexrpc.MessageType{iotexrpc.MessageType_NODE_INFO_REQUEST, iotexrpc.MessageType_NODE_INFO, iotexrpc.MessageType_BLOCK_REQUEST, iotexrpc.MessageType_ACTION_HASH, iotexrpc.MessageType_ACTION_REQUEST, iotexrpc.MessageType_TEST} {
 		t.Run(typ.String(), func(t *testing.T) {
-			for _, size := range []int{maxControlBroadcastBytes, maxControlBroadcastBytes + 1} {
+			for _, size := range []int{maxControlBroadcastBytes - 1, maxControlBroadcastBytes, maxControlBroadcastBytes + 1, maxControlBroadcastBytes + 32} {
 				calls := 0
 				a := NewAgent(DefaultConfig, 1, hash.ZeroHash256, func(proto.Message) (bool, error) { calls++; return false, nil }, nil, nil).(*agent)
 				// Unknown length-delimited protobuf field, retained by proto.Unmarshal.
 				body := protowire.AppendTag(nil, 100, protowire.BytesType)
 				body = protowire.AppendBytes(body, make([]byte, size-5))
 				require.Len(t, body, size)
-				data, err := proto.Marshal(&iotexrpc.BroadcastMsg{ChainId: 1, MsgType: typ, MsgBody: body})
+				envelope := &iotexrpc.BroadcastMsg{ChainId: 1, MsgType: typ, MsgBody: body}
+				// Account for the envelope overhead to test exact wire-size boundaries.
+				bodySize := size - (proto.Size(envelope) - len(body))
+				body = protowire.AppendTag(nil, 100, protowire.BytesType)
+				envelope.MsgBody = protowire.AppendBytes(body, make([]byte, bodySize-5))
+				data, err := proto.Marshal(envelope)
 				require.NoError(t, err)
+				require.Len(t, data, size)
 				publisher := ingressPeer(t)
-				result := a.validateBroadcast(context.Background(), publisher, &pubsub.Message{Message: &pubsubpb.Message{From: []byte(publisher), Data: data}}, "", nil)
+				msg := &pubsub.Message{Message: &pubsubpb.Message{From: []byte(publisher), Data: data}}
+				result := a.validateBroadcast(context.Background(), publisher, msg, "", nil)
+				require.Equal(t, result, a.validateBroadcast(context.Background(), publisher, msg, publisher.String(), nil))
 				if size > maxControlBroadcastBytes {
 					require.Equal(t, pubsub.ValidationReject, result)
 					require.Zero(t, calls)
@@ -423,7 +433,7 @@ func TestControlBroadcastSizeLimit(t *testing.T) {
 					require.Equal(t, 1, calls)
 				}
 				_, cached := a.caches.Get(hash.Hash256b(data))
-				require.False(t, cached) // Envelope exceeds the per-entry limit even at the body boundary.
+				require.Equal(t, size <= maxControlBroadcastBytes, cached)
 			}
 		})
 	}
@@ -433,12 +443,13 @@ func TestRPCCacheBoundsAndDelivery(t *testing.T) {
 	delivered := 0
 	a := NewAgent(DefaultConfig, 1, hash.ZeroHash256, func(proto.Message) (bool, error) { return false, nil }, func(context.Context, uint32, string, proto.Message) { delivered++ }, nil).(*agent)
 	publisher := ingressPeer(t)
-	// TEST is cacheable; padding the envelope must also count toward the cap.
-	for _, size := range []int{maxRPCCacheEntryBytes, maxRPCCacheEntryBytes + 1} {
+	// TEST is cacheable. Exercise valid envelopes up to the ingress cap;
+	// the direct cache checks below cover entries exceeding the cache cap.
+	for _, size := range []int{maxRPCCacheEntryBytes - 1, maxRPCCacheEntryBytes} {
 		envelope := &iotexrpc.BroadcastMsg{ChainId: 1, MsgType: iotexrpc.MessageType_TEST}
-		padding := protowire.AppendTag(nil, 100, protowire.BytesType)
-		padding = protowire.AppendBytes(padding, make([]byte, size-proto.Size(envelope)-5))
-		envelope.ProtoReflect().SetUnknown(padding)
+		body, err := proto.Marshal(&testingpb.TestPayload{MsgBody: make([]byte, size-proto.Size(envelope)-8)})
+		require.NoError(t, err)
+		envelope.MsgBody = body
 		data, err := proto.Marshal(envelope)
 		require.NoError(t, err)
 		require.Len(t, data, size)
@@ -496,26 +507,151 @@ func TestRPCCacheBoundsAndDelivery(t *testing.T) {
 }
 
 func TestControlUnicastSizeLimit(t *testing.T) {
-	for _, typ := range []iotexrpc.MessageType{iotexrpc.MessageType_NODE_INFO_REQUEST, iotexrpc.MessageType_NODE_INFO, iotexrpc.MessageType_BLOCK_REQUEST} {
+	for _, typ := range []iotexrpc.MessageType{iotexrpc.MessageType_NODE_INFO_REQUEST, iotexrpc.MessageType_NODE_INFO, iotexrpc.MessageType_BLOCK_REQUEST, iotexrpc.MessageType_ACTION_HASH, iotexrpc.MessageType_ACTION_REQUEST, iotexrpc.MessageType_TEST} {
 		t.Run(typ.String(), func(t *testing.T) {
-			for _, size := range []int{maxControlBroadcastBytes, maxControlBroadcastBytes + 1} {
+			for _, size := range []int{maxControlBroadcastBytes - 1, maxControlBroadcastBytes, maxControlBroadcastBytes + 1, maxControlBroadcastBytes + 32} {
 				calls := 0
 				a := NewAgent(DefaultConfig, 1, hash.ZeroHash256, nil, nil,
 					func(context.Context, uint32, peer.AddrInfo, proto.Message) { calls++ }).(*agent)
-				// Valid unknown fields must not bypass the raw body limit.
+				// Unknown body fields must not bypass the envelope size limit.
 				body := protowire.AppendTag(nil, 100, protowire.BytesType)
 				body = protowire.AppendBytes(body, make([]byte, size-5))
 				require.Len(t, body, size)
-				data, err := proto.Marshal(&iotexrpc.UnicastMsg{ChainId: 1, MsgType: typ, MsgBody: body, Timestamp: timestamppb.Now()})
+				envelope := &iotexrpc.UnicastMsg{ChainId: 1, MsgType: typ, MsgBody: body, Timestamp: timestamppb.Now()}
+				// Account for the envelope overhead to test exact wire-size boundaries.
+				bodySize := size - (proto.Size(envelope) - len(body))
+				body = protowire.AppendTag(nil, 100, protowire.BytesType)
+				envelope.MsgBody = protowire.AppendBytes(body, make([]byte, bodySize-5))
+				data, err := proto.Marshal(envelope)
 				require.NoError(t, err)
+				require.Len(t, data, size)
 				err = a.handleUnicastInbound(context.Background(), peer.AddrInfo{ID: ingressPeer(t)}, data)
 				if size > maxControlBroadcastBytes {
-					require.EqualError(t, err, "unicast control message body exceeds 64 KiB")
+					require.EqualError(t, err, "unicast control message envelope exceeds 64 KiB")
 					require.Zero(t, calls)
 				} else {
 					require.NoError(t, err)
 					require.Equal(t, 1, calls)
 				}
+			}
+		})
+	}
+}
+
+func TestIngressEnvelopeSizeLimits(t *testing.T) {
+	unknownBytes := func(size int) []byte {
+		if size == 0 {
+			return nil
+		}
+		field := protowire.AppendTag(nil, 100, protowire.BytesType)
+		for payloadSize := size; payloadSize >= 0; payloadSize-- {
+			encoded := protowire.AppendBytes(field, make([]byte, payloadSize))
+			if len(encoded) == size {
+				return encoded
+			}
+		}
+		t.Fatalf("cannot encode unknown field of size %d", size)
+		return nil
+	}
+	for _, typ := range []iotexrpc.MessageType{
+		iotexrpc.MessageType_NODE_INFO_REQUEST, iotexrpc.MessageType_NODE_INFO,
+		iotexrpc.MessageType_BLOCK_REQUEST, iotexrpc.MessageType_ACTION_HASH,
+		iotexrpc.MessageType_ACTION_REQUEST, iotexrpc.MessageType_CONSENSUS,
+		iotexrpc.MessageType_TEST, iotexrpc.MessageType_ACTION,
+		iotexrpc.MessageType_ACTIONS, iotexrpc.MessageType_BLOCK, iotexrpc.MessageType_BUNDLE,
+	} {
+		t.Run(typ.String(), func(t *testing.T) {
+			for _, tc := range []struct {
+				name          string
+				outer, nested int
+				overhead      int
+				repeated      bool
+				accepted      bool
+			}{
+				{name: "no timestamp", accepted: true},
+				{name: "small outer", outer: 64, accepted: true},
+				{name: "small timestamp", nested: 64, accepted: true},
+				{name: "outer boundary", outer: maxEnvelopeUnknownBytes, accepted: true},
+				{name: "timestamp boundary", nested: maxEnvelopeUnknownBytes, accepted: true},
+				{name: "combined boundary", outer: 512, nested: 512, accepted: true},
+				{name: "large outer", outer: maxEnvelopeUnknownBytes + 1},
+				{name: "large timestamp", nested: maxEnvelopeUnknownBytes + 1},
+				{name: "large combined", outer: 512, nested: 513},
+				{name: "peer ID boundary", overhead: maxEnvelopeOverheadBytes, accepted: true},
+				{name: "large peer ID", overhead: maxEnvelopeOverheadBytes + 1},
+				{name: "repeated field boundary", overhead: maxEnvelopeOverheadBytes, repeated: true, accepted: true},
+				{name: "large repeated fields", overhead: maxEnvelopeOverheadBytes + 1, repeated: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					broadcastCalls, unicastCalls := 0, 0
+					a := NewAgent(DefaultConfig, 1, hash.ZeroHash256,
+						func(proto.Message) (bool, error) { broadcastCalls++; return false, nil }, nil,
+						func(context.Context, uint32, peer.AddrInfo, proto.Message) { unicastCalls++ }).(*agent)
+					var timestamp *timestamppb.Timestamp
+					if tc.nested > 0 {
+						timestamp = &timestamppb.Timestamp{}
+						timestamp.ProtoReflect().SetUnknown(unknownBytes(tc.nested))
+					}
+					broadcast := &iotexrpc.BroadcastMsg{ChainId: 1, MsgType: typ, Timestamp: timestamp}
+					unicast := &iotexrpc.UnicastMsg{ChainId: 1, MsgType: typ, Timestamp: timestamp}
+					encode := func(envelope proto.Message) []byte {
+						envelope.ProtoReflect().SetUnknown(unknownBytes(tc.outer))
+						if tc.overhead > 0 && !tc.repeated {
+							fields := envelope.ProtoReflect().Descriptor().Fields()
+							peerField := fields.ByName("peer_id")
+							// The string field's tag and length occupy three bytes at this size.
+							envelope.ProtoReflect().Set(peerField, protoreflect.ValueOfString(strings.Repeat("p", tc.overhead-proto.Size(envelope)-3)))
+						}
+						data, err := proto.Marshal(envelope)
+						require.NoError(t, err)
+						if tc.repeated {
+							field := envelope.ProtoReflect().Descriptor().Fields().ByName("chain_id").Number()
+							remaining := tc.overhead - len(data)
+							if remaining%2 != 0 {
+								data = protowire.AppendTag(data, field, protowire.VarintType)
+								data = append(data, 0x81, 0x00)
+							}
+							for len(data) < tc.overhead {
+								data = protowire.AppendTag(data, field, protowire.VarintType)
+								data = protowire.AppendVarint(data, 1)
+							}
+						}
+						if tc.overhead > 0 {
+							require.Len(t, data, tc.overhead)
+						}
+						return data
+					}
+					data := encode(broadcast)
+					publisher := ingressPeer(t)
+					msg := &pubsub.Message{Message: &pubsubpb.Message{From: []byte(publisher), Data: data}}
+					want := pubsub.ValidationReject
+					if tc.accepted {
+						want = pubsub.ValidationAccept
+					}
+					for _, self := range []string{"", publisher.String()} {
+						require.Equal(t, want, a.validateBroadcast(context.Background(), publisher, msg, self, nil))
+					}
+					if tc.accepted {
+						require.Equal(t, 1, broadcastCalls)
+					} else {
+						require.Zero(t, broadcastCalls)
+						_, cached := a.caches.Get(hash.Hash256b(data))
+						require.False(t, cached)
+					}
+					err := a.handleUnicastInbound(context.Background(), peer.AddrInfo{ID: publisher}, encode(unicast))
+					switch {
+					case !tc.accepted:
+						require.EqualError(t, err, "unicast envelope exceeds size limits")
+					case typ == iotexrpc.MessageType_CONSENSUS:
+						require.EqualError(t, err, "consensus messages are not allowed over unicast")
+					default:
+						require.NoError(t, err)
+						require.Equal(t, 1, unicastCalls)
+					}
+					if !tc.accepted || typ == iotexrpc.MessageType_CONSENSUS {
+						require.Zero(t, unicastCalls)
+					}
+				})
 			}
 		})
 	}

@@ -40,6 +40,10 @@ import (
 )
 
 const (
+	// Envelope limits allow bounded additive fields across protocol versions.
+	maxEnvelopeUnknownBytes  = 1024
+	maxEnvelopeOverheadBytes = 4096
+
 	_successStr = "success"
 	_failureStr = "failure"
 	// _unknownMsgTypeLabel is the "message" label value recorded for any
@@ -684,6 +688,18 @@ func (p *agent) handleBroadcast(ctx context.Context, pid peer.ID, data []byte) (
 	return
 }
 
+// validEnvelopeSize bounds retained unknown fields and total encoded overhead.
+func validEnvelopeSize(envelope proto.Message, timestamp *timestamppb.Timestamp, rawSize, bodySize int) bool {
+	if rawSize < bodySize || rawSize-bodySize > maxEnvelopeOverheadBytes {
+		return false
+	}
+	unknownSize := len(envelope.ProtoReflect().GetUnknown())
+	if unknownSize > maxEnvelopeUnknownBytes {
+		return false
+	}
+	return timestamp == nil || len(timestamp.ProtoReflect().GetUnknown()) <= maxEnvelopeUnknownBytes-unknownSize
+}
+
 // validateBroadcast attributes bans to the authenticated publisher, not the forwarding peer.
 func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.Message, selfID string, allowType func(iotexrpc.MessageType) bool) (res pubsub.ValidationResult) {
 	defer func() {
@@ -695,12 +711,12 @@ func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.
 	if p.isPeerBlocked(msg.GetFrom().String()) {
 		return pubsub.ValidationReject
 	}
-	if pid.String() == selfID {
-		return pubsub.ValidationAccept
-	}
 	var broadcast iotexrpc.BroadcastMsg
 	if err := proto.Unmarshal(msg.Data, &broadcast); err != nil {
 		log.L().Debug("error when unmarshaling broadcast message", zap.Error(err))
+		return pubsub.ValidationReject
+	}
+	if !validEnvelopeSize(&broadcast, broadcast.Timestamp, len(msg.Data), len(broadcast.MsgBody)) {
 		return pubsub.ValidationReject
 	}
 	if broadcast.ChainId != p.chainID {
@@ -711,13 +727,17 @@ func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.
 		log.L().Debug("unexpected message type for topic", zap.Int("type", int(broadcast.MsgType)))
 		return pubsub.ValidationReject
 	}
-	// BLOCK_REQUEST carries the BlockSync control message. Bound raw bytes
-	// before typifying so protobuf unknown fields cannot bypass admission.
+	// BLOCK_REQUEST carries the BlockSync control message. Bound total wire size
+	// before decoding control message bodies.
 	switch broadcast.MsgType {
-	case iotexrpc.MessageType_NODE_INFO_REQUEST, iotexrpc.MessageType_NODE_INFO, iotexrpc.MessageType_BLOCK_REQUEST:
-		if len(broadcast.MsgBody) > maxControlBroadcastBytes {
+	case iotexrpc.MessageType_NODE_INFO_REQUEST, iotexrpc.MessageType_NODE_INFO, iotexrpc.MessageType_BLOCK_REQUEST,
+		iotexrpc.MessageType_ACTION_HASH, iotexrpc.MessageType_ACTION_REQUEST, iotexrpc.MessageType_TEST:
+		if len(broadcast.MsgBody) > maxControlBroadcastBytes || len(msg.Data) > maxControlBroadcastBytes {
 			return pubsub.ValidationReject
 		}
+	}
+	if pid.String() == selfID {
+		return pubsub.ValidationAccept
 	}
 	pMsg, err := goproto.TypifyRPCMsg(broadcast.MsgType, broadcast.MsgBody)
 	if err != nil {
@@ -783,14 +803,18 @@ func (p *agent) handleUnicastInbound(ctx context.Context, peerInfo peer.AddrInfo
 		err = errors.Wrap(err, "error when marshaling unicast message")
 		return
 	}
+	if !validEnvelopeSize(&unicast, unicast.Timestamp, len(data), len(unicast.MsgBody)) {
+		return errors.New("unicast envelope exceeds size limits")
+	}
 	// Match broadcast admission before decoding control message bodies.
 	// BLOCK_REQUEST carries the BlockSync control message.
 	switch unicast.MsgType {
 	case iotexrpc.MessageType_CONSENSUS:
 		return errors.New("consensus messages are not allowed over unicast")
-	case iotexrpc.MessageType_NODE_INFO_REQUEST, iotexrpc.MessageType_NODE_INFO, iotexrpc.MessageType_BLOCK_REQUEST:
-		if len(unicast.MsgBody) > maxControlBroadcastBytes {
-			return errors.New("unicast control message body exceeds 64 KiB")
+	case iotexrpc.MessageType_NODE_INFO_REQUEST, iotexrpc.MessageType_NODE_INFO, iotexrpc.MessageType_BLOCK_REQUEST,
+		iotexrpc.MessageType_ACTION_HASH, iotexrpc.MessageType_ACTION_REQUEST, iotexrpc.MessageType_TEST:
+		if len(unicast.MsgBody) > maxControlBroadcastBytes || len(data) > maxControlBroadcastBytes {
+			return errors.New("unicast control message envelope exceeds 64 KiB")
 		}
 	}
 	msg, err := goproto.TypifyRPCMsg(unicast.MsgType, unicast.MsgBody)
