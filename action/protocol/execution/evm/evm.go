@@ -300,9 +300,9 @@ func DeploySystemContracts(ctx context.Context, sm protocol.StateManager,
 	return stateDB.CommitContracts()
 }
 
-// errKZGPrecompileDisabled is returned by every call to 0x0a after the
+// ErrKZGPrecompileDisabled is returned by every call to 0x0a after the
 // blob/KZG sunset.
-var errKZGPrecompileDisabled = errors.New("KZG point evaluation precompile is disabled")
+var ErrKZGPrecompileDisabled = errors.New("KZG point evaluation precompile is disabled")
 
 // disabledKZGPrecompile occupies 0x0a after the blob/KZG sunset. It keeps 0x0a
 // an active precompile, so the address stays in the EIP-2929 warm set and
@@ -324,7 +324,7 @@ func (disabledKZGPrecompile) RequiredGas([]byte) uint64 {
 }
 
 func (disabledKZGPrecompile) Run([]byte) ([]byte, error) {
-	return nil, errKZGPrecompileDisabled
+	return nil, ErrKZGPrecompileDisabled
 }
 
 // setPrecompiles installs the EVM's precompile table. After the blob/KZG

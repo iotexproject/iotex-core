@@ -796,7 +796,7 @@ func TestBlobTxKZGSunset(t *testing.T) {
 			require.Equal(t, uint64(50000), 100000-gasLeft)
 		} else {
 			// fails, and like any failing precompile burns all supplied gas
-			require.ErrorIs(t, err, errKZGPrecompileDisabled)
+			require.ErrorIs(t, err, ErrKZGPrecompileDisabled)
 			require.Empty(t, output)
 			require.Zero(t, gasLeft)
 		}
@@ -893,9 +893,9 @@ func TestTraceEVMKZGSunset(t *testing.T) {
 		_, _, err = machine.Call(common.BytesToAddress(identityset.Address(27).Bytes()), kzgPrecompileAddr, nil, 100000, new(uint256.Int))
 		require.Error(t, err)
 		if height < 6 {
-			require.NotErrorIs(t, err, errKZGPrecompileDisabled)
+			require.NotErrorIs(t, err, ErrKZGPrecompileDisabled)
 		} else {
-			require.ErrorIs(t, err, errKZGPrecompileDisabled)
+			require.ErrorIs(t, err, ErrKZGPrecompileDisabled)
 		}
 	}
 }
