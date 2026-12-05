@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/math"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/ethereum/go-ethereum/eth/tracers/logger"
 	"github.com/ethereum/go-ethereum/rpc"
@@ -1197,6 +1199,9 @@ func newStructLogTracer(cfg *logger.Config, abort func(error)) *tracers.Tracer {
 type budgetTraceState struct {
 	tracing.StateDB
 	charge func(int) bool
+	// code is the last bytecode charged per account. It is set only when
+	// the tracer keeps that bytecode anyway (prestate diffMode with code).
+	code map[common.Address][]byte
 }
 
 func (s budgetTraceState) GetBalance(addr common.Address) *uint256.Int {
@@ -1212,9 +1217,18 @@ func (s budgetTraceState) GetNonce(addr common.Address) uint64 {
 func (s budgetTraceState) GetCode(addr common.Address) []byte {
 	code := s.StateDB.GetCode(addr)
 	// Always charge fetched bytecode: even when prestateTracer sets disableCode,
-	// Erigon's state object retains loaded code in memory.
-	if !s.charge(2 * len(code)) {
+	// Erigon's state object retains loaded code in memory. Charge each account's
+	// code once: prestateTracer's diffMode re-reads every account's code at tx
+	// end and keeps a second copy only when the code changed.
+	cost := 2 * len(code)
+	if prev, ok := s.code[addr]; ok && bytes.Equal(prev, code) {
+		cost = 0
+	}
+	if !s.charge(cost) {
 		return nil
+	}
+	if s.code != nil {
+		s.code[addr] = code
 	}
 	return code
 }
@@ -1239,7 +1253,7 @@ func wrapNativeTracerWithBudget(t *tracers.Tracer, tracerName string, config jso
 	// retains nested calls regardless of onlyTopCall.
 	isCall := tracerName == "callTracer"
 	is4byte := tracerName == "4byteTracer"
-	var onlyTopCall, withLog, disableCode bool
+	var onlyTopCall, withLog, disableCode, diffMode bool
 	if isCall {
 		var callOpts struct {
 			OnlyTopCall bool `json:"onlyTopCall"`
@@ -1253,17 +1267,28 @@ func wrapNativeTracerWithBudget(t *tracers.Tracer, tracerName string, config jso
 	} else if tracerName == "prestateTracer" {
 		var prestateOpts struct {
 			DisableCode bool `json:"disableCode"`
+			DiffMode    bool `json:"diffMode"`
 		}
 		if len(config) > 0 {
 			_ = json.Unmarshal(config, &prestateOpts)
 		}
 		disableCode = prestateOpts.DisableCode
+		diffMode = prestateOpts.DiffMode
 	}
 
 	wrapped := *t
 	hooks := *t.Hooks
 	wrapped.Hooks = &hooks
 	used, currentDepth, aborted := 0, 0, false
+	// topExit is the amount charged for the top-level exit so far. Both geth and
+	// evm.TraceEnd report it, and the tracer keeps only the latest output.
+	topExit := 0
+	// fourByteKey mirrors 4byteTracer's map key; repeated keys only bump a counter.
+	type fourByteKey struct {
+		selector [4]byte
+		size     int
+	}
+	fourByteSeen := map[fourByteKey]struct{}{}
 	charge := func(n int) bool {
 		if aborted {
 			return false
@@ -1279,7 +1304,11 @@ func wrapNativeTracerWithBudget(t *tracers.Tracer, tracerName string, config jso
 	if hook := hooks.OnTxStart; hook != nil {
 		hooks.OnTxStart = func(env *tracing.VMContext, tx *types.Transaction, from common.Address) {
 			tracerEnv := *env
-			tracerEnv.StateDB = budgetTraceState{StateDB: env.StateDB, charge: charge}
+			state := budgetTraceState{StateDB: env.StateDB, charge: charge}
+			if diffMode && !disableCode {
+				state.code = map[common.Address][]byte{}
+			}
+			tracerEnv.StateDB = state
 			hook(&tracerEnv, tx, from)
 		}
 	}
@@ -1295,7 +1324,22 @@ func wrapNativeTracerWithBudget(t *tracers.Tracer, tracerName string, config jso
 			currentDepth = depth
 			cost := 256 + depth*16 + 2*len(input)
 			if is4byte {
-				cost = 64
+				// 4byteTracer retains one counter per call-type (selector, size)
+				// key; precompile calls are dropped by the tracer, and charging
+				// them is a bounded overestimate. A new key costs a slot in the
+				// tracer's map[string]int, its key string and a slot in
+				// fourByteSeen; maps can be twice as large as their entries.
+				cost = 0
+				if op := vm.OpCode(typ); len(input) >= 4 &&
+					(op == vm.CALL || op == vm.CALLCODE || op == vm.DELEGATECALL || op == vm.STATICCALL) {
+					key := fourByteKey{[4]byte(input[:4]), len(input) - 4}
+					if _, ok := fourByteSeen[key]; !ok {
+						if !charge(128) {
+							return
+						}
+						fourByteSeen[key] = struct{}{}
+					}
+				}
 			} else if isCall && onlyTopCall && depth != 0 {
 				cost = 0
 			} else if tracerName == "prestateTracer" {
@@ -1317,6 +1361,12 @@ func wrapNativeTracerWithBudget(t *tracers.Tracer, tracerName string, config jso
 			cost := 2 * len(output)
 			if is4byte || (isCall && onlyTopCall && depth != 0) {
 				cost = 0
+			}
+			if depth == 0 {
+				// The top-level output replaces the previous one: charge only growth.
+				full := cost
+				cost = max(full-topExit, 0)
+				topExit = max(topExit, full)
 			}
 			if charge(cost) {
 				hook(depth, output, gasUsed, err, reverted)

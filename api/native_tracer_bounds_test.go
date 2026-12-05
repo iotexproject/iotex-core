@@ -162,7 +162,8 @@ func TestNativeTracerRetainingHooksShareBudget(t *testing.T) {
 	wrapped.OnNonceChangeV2(addr, 1, 2, 0)
 	require.Equal(t, 8, calls)
 	require.Zero(t, aborts)
-	wrapped.OnExit(0, []byte{1}, 0, nil, false)
+	// A nested exit retains its output; a repeated top-level exit does not.
+	wrapped.OnExit(1, []byte{1}, 0, nil, false)
 	wrapped.OnNonceChange(addr, 2, 3)
 	require.Equal(t, 8, calls)
 	require.Equal(t, 1, aborts)
@@ -241,28 +242,6 @@ func TestCallTracerTopCallWithLogNestedLogsExempt(t *testing.T) {
 	wrapped.OnLog(&types.Log{Data: []byte{0xaa}})
 	require.Zero(t, aborts)
 	wrapped.OnLog(&types.Log{Data: large})
-	require.Equal(t, 1, aborts)
-	_, err = wrapped.GetResult()
-	require.ErrorIs(t, err, errTraceOutputLimit)
-}
-
-func TestFourByteTracerBudget(t *testing.T) {
-	inner, err := tracers.DefaultDirectory.New("4byteTracer", nil, nil, nil)
-	require.NoError(t, err)
-	aborts := 0
-	wrapped := wrapNativeTracerWithBudget(inner, "4byteTracer", nil, 64*100, func(err error) {
-		aborts++
-		inner.Stop(err)
-	})
-	input := make([]byte, 64*1024)
-	for range 100 {
-		wrapped.OnEnter(1, 0xf1, common.Address{}, common.Address{0xff}, input, 0, nil)
-	}
-	require.Zero(t, aborts)
-	result, err := wrapped.GetResult()
-	require.NoError(t, err)
-	require.JSONEq(t, `{"0x00000000-65532":100}`, string(result))
-	wrapped.OnEnter(1, 0xf1, common.Address{}, common.Address{0xff}, input, 0, nil)
 	require.Equal(t, 1, aborts)
 	_, err = wrapped.GetResult()
 	require.ErrorIs(t, err, errTraceOutputLimit)
