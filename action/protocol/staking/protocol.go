@@ -82,6 +82,11 @@ const (
 	_vaultGuard     byte = 11
 	_vaultMeta      byte = 12
 	_stakingGuardV2 byte = 13
+	// IIP-66 staking namespace allocation.
+	_candGuard       byte = 14
+	_subtreeCert     byte = 15
+	_consensusCursor byte = 16
+	_epochCheckpoint byte = 17
 )
 
 // Errors
@@ -574,7 +579,7 @@ func (p *Protocol) slashCandidate(
 	if err := candidate.SubSelfStake(amount); err != nil {
 		return errors.Wrap(err, "failed to update self stake")
 	}
-	if err := csm.Upsert(candidate); err != nil {
+	if err := upsertCandidateAccounting(csm, candidate); err != nil {
 		return errors.Wrap(err, "failed to upsert candidate")
 	}
 	return csm.CreditBucketPool(amount, false)
@@ -665,7 +670,7 @@ func (p *Protocol) CreatePreStates(ctx context.Context, sm protocol.StateManager
 		sort.Sort(cands)
 		for _, c := range cands {
 			c.BLSPubKey = nil
-			if err := csm.Upsert(c); err != nil {
+			if err := upsertCandidateAccounting(csm, c); err != nil {
 				return errors.Wrapf(err, "failed to update candidate %s", c.GetIdentifier().String())
 			}
 		}
@@ -848,7 +853,7 @@ func (p *Protocol) Handle(ctx context.Context, elp action.Envelope, sm protocol.
 	// covers both -- a working set snapshots every protocol view alongside its
 	// own store -- and settles its own rollbacks, so no view snapshot is taken
 	// here and the number of view snapshots per action is unchanged.
-	if protocol.MustGetFeatureCtx(ctx).RevertStakingStateOnFailedReceipt {
+	if protocol.MustGetFeatureCtx(ctx).RevertStakingStateOnFailedReceipt || protocol.MustGetFeatureCtx(ctx).EnableQConStageA {
 		return p.handle(ctx, elp, csm)
 	}
 	snapshot := view.Snapshot()
@@ -879,7 +884,7 @@ func (p *Protocol) handle(ctx context.Context, elp action.Envelope, csm Candidat
 		// and the old behavior of keeping partial writes is preserved.
 		snapshot = -1
 	)
-	if protocol.MustGetFeatureCtx(ctx).RevertStakingStateOnFailedReceipt {
+	if protocol.MustGetFeatureCtx(ctx).RevertStakingStateOnFailedReceipt || protocol.MustGetFeatureCtx(ctx).EnableQConStageA {
 		// Covers the store and every protocol view, which is everything the
 		// handlers below write through -- with one exception that costs
 		// nothing here. recordOwner writes into candCenter.base rather than
@@ -969,6 +974,9 @@ func (p *Protocol) handle(ctx context.Context, elp action.Envelope, csm Candidat
 		return receipt, serr
 	}
 
+	if protocol.MustGetFeatureCtx(ctx).EnableQConStageA {
+		err = candidateGuardReceiptError(err)
+	}
 	if receiptErr, ok := err.(ReceiptError); ok {
 		actionCtx := protocol.MustGetActionCtx(ctx)
 		log.L().With(

@@ -1,0 +1,40 @@
+// Copyright (c) 2026 IoTeX Foundation
+// This source code is provided 'as is' and no warranties are given as to title or non-infringement, merchantability
+// or fitness for purpose and, to the extent permitted by law, all liability for your use of the code is disclaimed.
+// This source code is governed by Apache License 2.0 that can be found in the LICENSE file.
+
+package protocol
+
+import (
+	"context"
+	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
+	"github.com/stretchr/testify/require"
+	"testing"
+)
+
+func TestQConFeatureGates(t *testing.T) {
+	g := genesis.Default
+	g.QConStageABlockHeight = 10
+	g.QConDualBlockHeight = 20
+	g.QConPureBlockHeight = 30
+	for _, tc := range []struct {
+		height  uint64
+		a, b, c bool
+	}{{9, false, false, false}, {10, true, false, false}, {19, true, false, false}, {20, true, true, false}, {29, true, true, false}, {30, true, true, true}} {
+		ctx := genesis.WithGenesisContext(context.Background(), g)
+		ctx = WithBlockCtx(ctx, BlockCtx{BlockHeight: tc.height})
+		f := MustGetFeatureCtx(WithFeatureCtx(ctx))
+		require.Equal(t, tc.a, f.EnableQConStageA)
+		require.Equal(t, tc.b, f.EnableQConDual)
+		require.Equal(t, tc.c, f.EnableQConPure)
+	}
+	g.QConStageABlockHeight = 30
+	g.QConDualBlockHeight = 20
+	g.QConPureBlockHeight = 10
+	ctx := genesis.WithGenesisContext(context.Background(), g)
+	ctx = WithBlockCtx(ctx, BlockCtx{BlockHeight: 20})
+	f := MustGetFeatureCtx(WithFeatureCtx(ctx))
+	require.False(t, f.EnableQConStageA)
+	require.False(t, f.EnableQConDual)
+	require.False(t, f.EnableQConPure)
+}

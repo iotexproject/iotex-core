@@ -112,7 +112,7 @@ func (handler *nftEventHandler) DeductBucket(contractAddr address.Address, id ui
 	if err := candidate.SubVote(weight); err != nil {
 		return nil, errors.Wrap(err, "failed to subtract vote")
 	}
-	if err := handler.csm.Upsert(candidate); err != nil {
+	if err := upsertCandidateAccounting(handler.csm, candidate); err != nil {
 		return nil, errors.Wrap(err, "failed to upsert candidate")
 	}
 	return bucket, nil
@@ -138,7 +138,7 @@ func (handler *nftEventHandler) PutBucket(ctx context.Context, contractAddr addr
 	if err := candidate.AddVote(weight); err != nil {
 		return errors.Wrap(err, "failed to add vote")
 	}
-	return handler.csm.Upsert(candidate)
+	return upsertCandidateAccounting(handler.csm, candidate)
 }
 
 func (handler *nftEventHandler) DeleteBucket(ctx context.Context, contractAddr address.Address, id uint64) error {
@@ -165,5 +165,5 @@ func (handler *nftEventHandler) DeleteBucket(ctx context.Context, contractAddr a
 	if err := candidate.SubVote(weight); err != nil {
 		return errors.Wrap(err, "failed to subtract vote")
 	}
-	return handler.csm.Upsert(candidate)
+	return upsertCandidateAccounting(handler.csm, candidate)
 }

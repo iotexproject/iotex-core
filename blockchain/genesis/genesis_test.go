@@ -199,3 +199,31 @@ func TestZanzibarHeightOrdering(t *testing.T) {
 		r.NoError(g.validate())
 	})
 }
+
+func TestQConGates(t *testing.T) {
+	g := defaultConfig()
+	require.Equal(t, uint64(math.MaxUint64), g.QConStageABlockHeight)
+	require.Equal(t, uint64(math.MaxUint64), g.QConDualBlockHeight)
+	require.Equal(t, uint64(math.MaxUint64), g.QConPureBlockHeight)
+	for _, tc := range []struct {
+		a, b, c uint64
+		valid   bool
+	}{
+		{math.MaxUint64, math.MaxUint64, math.MaxUint64, true}, {10, 20, 30, true}, {10, 10, 10, true}, {10, 9, 30, false}, {10, 20, 19, false}, {math.MaxUint64, 20, math.MaxUint64, false}, {10, math.MaxUint64, 30, false},
+	} {
+		g.QConStageABlockHeight, g.QConDualBlockHeight, g.QConPureBlockHeight = tc.a, tc.b, tc.c
+		if tc.valid {
+			require.NoError(t, g.validate())
+		} else {
+			require.Error(t, g.validate())
+		}
+	}
+	g.QConStageABlockHeight, g.QConDualBlockHeight, g.QConPureBlockHeight = 10, 20, 30
+	for _, tc := range []struct {
+		height uint64
+		gate   func(uint64) bool
+	}{{10, g.IsQConStageA}, {20, g.IsQConDual}, {30, g.IsQConPure}} {
+		require.False(t, tc.gate(tc.height-1))
+		require.True(t, tc.gate(tc.height))
+	}
+}

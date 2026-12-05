@@ -103,6 +103,10 @@ type (
 
 	// FeatureCtx provides features information.
 	FeatureCtx struct {
+		// IIP-66 stages require all preceding stages.
+		EnableQConStageA                        bool
+		EnableQConDual                          bool
+		EnableQConPure                          bool
 		FixDoubleChargeGas                      bool
 		SystemWideActionGasLimit                bool
 		NotFixTopicCopyBug                      bool
@@ -537,6 +541,10 @@ func WithFeatureCtx(ctx context.Context) context.Context {
 			CorrectStakeMigrationGas:          g.IsZanzibarGamma(height),
 			CheckedBlockGasDeduction:          g.IsZanzibarGamma(height),
 			RevertStakingStateOnFailedReceipt: g.IsZanzibarGamma(height),
+			// IIP-66 activation stages.
+			EnableQConStageA: g.IsQConStageA(height),
+			EnableQConDual:   g.IsQConStageA(height) && g.IsQConDual(height),
+			EnableQConPure:   g.IsQConStageA(height) && g.IsQConDual(height) && g.IsQConPure(height),
 			// Quantum-safe staking buckets (WIP).
 			EnableBucketGuard: g.IsToBeEnabled(height) && g.IsZanzibarGamma(height),
 		},

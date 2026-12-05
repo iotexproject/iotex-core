@@ -45,7 +45,7 @@ func (p *Protocol) handleCandidateEndorsement(ctx context.Context, act *action.C
 		log.AddTopics(byteutil.Uint64ToBytesBigEndian(bucket.Index), bucket.Candidate.Bytes(), byteutil.Uint32ToBytesBigEndian(uint32(act.Op())))
 	}
 
-	esm := NewEndorsementStateManager(csm.SM()).enforceBucketGuard(featureCtx.EnableBucketGuard)
+	esm := NewEndorsementStateManager(csm.SM()).enforceBucketGuard(featureCtx.EnableBucketGuard).enforceCandidateGuard(featureCtx.EnableQConStageA)
 	expireHeight := uint64(0)
 	switch act.Op() {
 	case action.CandidateEndorsementOpEndorse:

@@ -177,7 +177,7 @@ func (p *Protocol) withdrawBucket(ctx context.Context, withdrawer *state.Account
 		cand.SelfStake = big.NewInt(0)
 		cand.SelfStakeBucketIdx = candidateNoSelfStakeBucketIndex
 	}
-	if err := csm.Upsert(cand); err != nil {
+	if err := upsertCandidateAccounting(csm, cand); err != nil {
 		return nil, nil, csmErrorToHandleError(cand.GetIdentifier().String(), err)
 	}
 	// update withdrawer balance

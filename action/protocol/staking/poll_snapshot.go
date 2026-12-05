@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"github.com/iotexproject/iotex-core/v2/state"
 	"math/big"
 	"sort"
 
@@ -273,6 +274,17 @@ func FreezeCandidateRewardSnapshots(
 			snap.BlockCommissionBasisPoints = r.BlockCommissionBasisPoints
 			snap.EpochCommissionBasisPoints = r.EpochCommissionBasisPoints
 			snap.CommissionConfigured = true
+		}
+		if hasFeature && fCtx.EnableQConStageA {
+			guard, err := ReadCandidateGuard(sm, candidateID(cand))
+			if err != nil && errors.Cause(err) != state.ErrStateNotExist {
+				return nil, err
+			}
+			if err == nil && guard.RewardRoutingLocked {
+				snap.BlockCommissionBasisPoints = uint64(guard.Routing.BlockCommissionBps)
+				snap.EpochCommissionBasisPoints = uint64(guard.Routing.EpochCommissionBps)
+				snap.CommissionConfigured = true
+			}
 		}
 		// Copied, not aliased: the candidate center hands back a record whose
 		// Votes keeps moving for the rest of the era.

@@ -108,6 +108,9 @@ func defaultConfig() Genesis {
 			// bucket(), so the address and that layout travel together.
 			AutoDepositContractAddress: "io108ckwzlzpkhva7cnfceajlu7wu6ql5kq95uat9",
 			ToBeEnabledBlockHeight:     math.MaxUint64,
+			QConStageABlockHeight:      math.MaxUint64,
+			QConDualBlockHeight:        math.MaxUint64,
+			QConPureBlockHeight:        math.MaxUint64,
 			// empty, not nil, for the same reason as TestnetGrants below
 			SetCodeAuthorityBlackList:        []string{},
 			SetCodeAuthorityBlackListRemoval: []string{},
@@ -548,6 +551,10 @@ type (
 		// proof, so on a chain where Gamma trails Zanzibar a rejected proof
 		// leaves that bucket behind until Gamma activates.
 		ZanzibarGammaBlockHeight uint64 `yaml:"zanzibarGammaHeight"`
+		// IIP-66 activation stages; disabled until explicitly scheduled.
+		QConStageABlockHeight uint64 `yaml:"qConStageAHeight"`
+		QConDualBlockHeight   uint64 `yaml:"qConDualHeight"`
+		QConPureBlockHeight   uint64 `yaml:"qConPureHeight"`
 		// ToBeEnabledBlockHeight is a fake height that acts as a gating factor for WIP features
 		// upon next release, change IsToBeEnabled() to IsNextHeight() for features to be released
 		ToBeEnabledBlockHeight uint64 `yaml:"toBeEnabledHeight"`
@@ -782,6 +789,12 @@ func New(genesisPath string) (Genesis, error) {
 // inert rather than failing loudly. It runs on the YAML load path only: callers
 // that build a Genesis literal (tests, defaultConfig) are trusted.
 func (g *Genesis) validate() error {
+	if g.QConDualBlockHeight != math.MaxUint64 && g.QConDualBlockHeight < g.QConStageABlockHeight {
+		return errors.New("genesis: qConDualHeight must not precede qConStageAHeight")
+	}
+	if g.QConPureBlockHeight != math.MaxUint64 && g.QConPureBlockHeight < g.QConDualBlockHeight {
+		return errors.New("genesis: qConPureHeight must not precede qConDualHeight")
+	}
 	// The testnet grants are their own schedule and are read whether or not
 	// IIP-59 is on, so they are checked before anything below returns early.
 	if err := g.ValidateTestnetGrants(); err != nil {
@@ -1234,6 +1247,17 @@ func (g *Blockchain) IsZanzibarBeta(height uint64) bool {
 func (g *Blockchain) IsZanzibarGamma(height uint64) bool {
 	return g.isPost(g.ZanzibarGammaBlockHeight, height)
 }
+
+// IsQConStageA reports whether IIP-66 candidate control is active.
+func (g *Blockchain) IsQConStageA(height uint64) bool {
+	return g.isPost(g.QConStageABlockHeight, height)
+}
+
+// IsQConDual reports whether IIP-66 dual consensus is active.
+func (g *Blockchain) IsQConDual(height uint64) bool { return g.isPost(g.QConDualBlockHeight, height) }
+
+// IsQConPure reports whether IIP-66 pure hash consensus is active.
+func (g *Blockchain) IsQConPure(height uint64) bool { return g.isPost(g.QConPureBlockHeight, height) }
 
 // IsToBeEnabled checks whether height is equal to or larger than toBeEnabled height
 func (g *Blockchain) IsToBeEnabled(height uint64) bool {

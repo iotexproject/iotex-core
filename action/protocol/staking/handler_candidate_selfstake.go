@@ -40,6 +40,9 @@ func (p *Protocol) handleCandidateActivate(ctx context.Context, act *action.Cand
 	if cand == nil {
 		return log, nil, errCandNotExist
 	}
+	if err := rejectCandidateGuard(ctx, csm, cand); err != nil {
+		return log, nil, err
+	}
 
 	if err := p.validateBucketSelfStake(ctx, csm, NewEndorsementStateManager(csm.SM()), bucket, cand); err != nil {
 		return log, nil, err
@@ -87,6 +90,9 @@ func (p *Protocol) handleCandidateDeactivate(ctx context.Context, act *action.Ca
 	cand := csm.GetByOwner(actCtx.Caller)
 	if cand == nil {
 		return nil, nil, errCandNotExist
+	}
+	if err := rejectCandidateGuard(ctx, csm, cand); err != nil {
+		return nil, nil, err
 	}
 	if cand.SelfStakeBucketIdx == candidateNoSelfStakeBucketIndex {
 		return nil, nil, &handleError{
@@ -142,7 +148,7 @@ func (p *Protocol) handleScheduleCandidateDeactivation(ctx context.Context, act 
 		return nil, nil, errors.New("invalid epoch number")
 	}
 	c.DeactivatedAt = blkCtx.BlockHeight + g.ExitAdmissionInterval*rp.NumBlocksByEpoch(currentEpochNum)
-	if err := csm.Upsert(c); err != nil {
+	if err := upsertCandidateSchedule(csm, c); err != nil {
 		return nil, nil, errors.Wrapf(err, "failed to update candidate %s", c.GetIdentifier().String())
 	}
 	if _, err := csm.SM().PutState(&lastExitEpoch{epoch: currentEpochNum}, protocol.NamespaceOption(CandsMapNS), protocol.KeyOption(_lastExitEpoch)); err != nil {

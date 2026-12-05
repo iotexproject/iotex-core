@@ -21,6 +21,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	accountutil "github.com/iotexproject/iotex-core/v2/action/protocol/account/util"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/staking/bucketguard"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/staking/candguard"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/pkg/util/byteutil"
 	"github.com/iotexproject/iotex-core/v2/state"
@@ -193,6 +194,9 @@ var guardedOpFields = map[bucketguard.Op]bucketField{
 // authority may only add to the staked amount, and a guard grant only covers
 // its own bucket, counters and operation.
 func (csm *candSM) checkBucketWrite(index uint64, prior, next *VoteBucket, auth bucketAuth) error {
+	if err := csm.checkCandidateBucketWrite(index, prior, next); err != nil {
+		return err
+	}
 	if !csm.guardEnforced {
 		return nil
 	}
@@ -249,6 +253,15 @@ func keepReceiptError(err error, format string, args ...any) error {
 // change a native bucket's owner, candidate, duration, auto-stake flag,
 // stake status, role or existence.
 func (p *Protocol) rejectGuardedBucket(ctx context.Context, csm CandidateStateManager, index uint64) error {
+	if protocol.MustGetFeatureCtx(ctx).EnableQConStageA {
+		e, err := protectedCandidateBucket(csm.SR(), index)
+		if err != nil {
+			return err
+		}
+		if e != nil {
+			return candguard.ErrCandidateGuarded
+		}
+	}
 	if !protocol.MustGetFeatureCtx(ctx).EnableBucketGuard {
 		return nil
 	}

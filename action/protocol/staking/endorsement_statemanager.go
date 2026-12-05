@@ -5,6 +5,7 @@ import (
 
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/staking/bucketguard"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/staking/candguard"
 	"github.com/iotexproject/iotex-core/v2/pkg/util/byteutil"
 	"github.com/iotexproject/iotex-core/v2/state"
 )
@@ -15,7 +16,8 @@ type (
 		protocol.StateManager
 		*EndorsementStateReader
 		// guardEnforced refuses endorsements of guarded buckets (IIP-65 §3).
-		guardEnforced bool
+		guardEnforced          bool
+		candidateGuardEnforced bool
 	}
 	// EndorsementStateReader defines the interface of endorsement state reader
 	EndorsementStateReader struct {
@@ -40,6 +42,9 @@ func (esm *EndorsementStateManager) enforceBucketGuard(on bool) *EndorsementStat
 
 // Put puts the endorsement of a bucket
 func (esm *EndorsementStateManager) Put(bucketIndex uint64, endorse *Endorsement) error {
+	if err := esm.checkCandidateGuard(bucketIndex); err != nil {
+		return err
+	}
 	if esm.guardEnforced {
 		g, err := getBucketGuard(esm.StateManager, bucketIndex)
 		if err != nil {
@@ -55,6 +60,9 @@ func (esm *EndorsementStateManager) Put(bucketIndex uint64, endorse *Endorsement
 
 // Delete deletes the endorsement of a bucket
 func (esm *EndorsementStateManager) Delete(bucketIndex uint64) error {
+	if err := esm.checkCandidateGuard(bucketIndex); err != nil {
+		return err
+	}
 	_, err := esm.DelState(protocol.NamespaceOption(_stakingNameSpace), protocol.KeyOption(endorsementKey(bucketIndex)), protocol.ObjectOption(&Endorsement{}))
 	return err
 }
@@ -96,4 +104,22 @@ func (esr *EndorsementStateReader) Status(ctx protocol.FeatureCtx, bucketIndex, 
 func endorsementKey(bucketIndex uint64) []byte {
 	key := []byte{_endorsement}
 	return append(key, byteutil.Uint64ToBytesBigEndian(bucketIndex)...)
+}
+
+func (esm *EndorsementStateManager) enforceCandidateGuard(on bool) *EndorsementStateManager {
+	esm.candidateGuardEnforced = on
+	return esm
+}
+func (esm *EndorsementStateManager) checkCandidateGuard(index uint64) error {
+	if !esm.candidateGuardEnforced {
+		return nil
+	}
+	entry, err := protectedCandidateBucket(esm.StateManager, index)
+	if err != nil {
+		return err
+	}
+	if entry != nil {
+		return candguard.ErrCandidateGuarded
+	}
+	return nil
 }

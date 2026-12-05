@@ -29,6 +29,9 @@ func (p *Protocol) handleCandidateTransferOwnership(ctx context.Context, act *ac
 		return log, nil, fetchErr
 	}
 
+	if err := rejectCandidateGuard(ctx, csm, csm.GetByOwner(actCtx.Caller)); err != nil {
+		return log, nil, err
+	}
 	if err := p.validateCandidateTransferOwnership(ctx, act, csm, actCtx.Caller); err != nil {
 		return log, nil, err
 	}

@@ -91,7 +91,7 @@ func (p *Protocol) handleCreateStake(ctx context.Context, act *action.CreateStak
 			failureStatus: iotextypes.ReceiptStatus_ErrInvalidBucketAmount,
 		}
 	}
-	if err := csm.Upsert(candidate); err != nil {
+	if err := upsertCandidateAccounting(csm, candidate); err != nil {
 		return log, nil, csmErrorToHandleError(candidate.GetIdentifier().String(), err)
 	}
 
@@ -245,7 +245,7 @@ func (p *Protocol) unstakeBucketBeforeQSB(ctx context.Context, csm CandidateStat
 			candidate.SelfStakeBucketIdx = candidateNoSelfStakeBucketIndex
 		}
 	}
-	if err := csm.Upsert(candidate); err != nil {
+	if err := upsertCandidateAccounting(csm, candidate); err != nil {
 		return csmErrorToHandleError(candidate.GetIdentifier().String(), err)
 	}
 
@@ -458,7 +458,7 @@ func (p *Protocol) changeBucketCandidateBeforeQSB(ctx context.Context, csm Candi
 		prevCandidate.SelfStake.SetInt64(0)
 		prevCandidate.SelfStakeBucketIdx = candidateNoSelfStakeBucketIndex
 	}
-	if err := csm.Upsert(prevCandidate); err != nil {
+	if err := upsertCandidateAccounting(csm, prevCandidate); err != nil {
 		return csmErrorToHandleError(prevCandidate.GetIdentifier().String(), err)
 	}
 
@@ -469,7 +469,7 @@ func (p *Protocol) changeBucketCandidateBeforeQSB(ctx context.Context, csm Candi
 			failureStatus: iotextypes.ReceiptStatus_ErrInvalidBucketAmount,
 		}
 	}
-	if err := csm.Upsert(candidate); err != nil {
+	if err := upsertCandidateAccounting(csm, candidate); err != nil {
 		return csmErrorToHandleError(candidate.GetIdentifier().String(), err)
 	}
 
@@ -663,7 +663,7 @@ func (p *Protocol) handleDepositToStake(ctx context.Context, act *action.Deposit
 			}
 		}
 	}
-	if err := csm.Upsert(candidate); err != nil {
+	if err := upsertCandidateAccounting(csm, candidate); err != nil {
 		return log, nil, csmErrorToHandleError(candidate.GetIdentifier().String(), err)
 	}
 
@@ -798,7 +798,7 @@ func (p *Protocol) restakeBucketBeforeQSB(ctx context.Context, csm CandidateStat
 			failureStatus: iotextypes.ReceiptStatus_ErrInvalidBucketAmount,
 		}
 	}
-	if err := csm.Upsert(candidate); err != nil {
+	if err := upsertCandidateAccounting(csm, candidate); err != nil {
 		return csmErrorToHandleError(candidate.GetIdentifier().String(), err)
 	}
 
@@ -967,7 +967,7 @@ func (p *Protocol) handleCandidateRegister(ctx context.Context, act *action.Cand
 			log.AddEvent(topics, eventData)
 		}
 	}
-	if err := csm.Upsert(c); err != nil {
+	if err := upsertCandidateAccounting(csm, c); err != nil {
 		return log, nil, csmErrorToHandleError(owner.String(), err)
 	}
 	height, _ := csm.SM().Height()
@@ -1038,6 +1038,9 @@ func (p *Protocol) handleCandidateUpdate(ctx context.Context, act *action.Candid
 		return p.handleCandidateUpdateByOperator(ctx, act, csm, c, log)
 	}
 
+	if err := rejectCandidateGuard(ctx, csm, c); err != nil {
+		return log, err
+	}
 	if len(act.Name()) != 0 {
 		c.Name = act.Name()
 	}
@@ -1086,7 +1089,7 @@ func (p *Protocol) handleCandidateUpdate(ctx context.Context, act *action.Candid
 	}
 	log.AddTopics(c.GetIdentifier().Bytes())
 
-	if err := csm.Upsert(c); err != nil {
+	if err := upsertCandidateAccounting(csm, c); err != nil {
 		return log, csmErrorToHandleError(c.GetIdentifier().String(), err)
 	}
 	height, _ := csm.SM().Height()
@@ -1099,6 +1102,9 @@ func (p *Protocol) handleCandidateUpdate(ctx context.Context, act *action.Candid
 }
 
 func (p *Protocol) handleCandidateUpdateByOperator(ctx context.Context, act *action.CandidateUpdate, csm CandidateStateManager, c *Candidate, log *receiptLog) (*receiptLog, error) {
+	if err := rejectCandidateGuard(ctx, csm, c); err != nil {
+		return log, err
+	}
 	// operator can only update BLS public key
 	if !act.WithBLS() {
 		return log, &handleError{
@@ -1149,7 +1155,7 @@ func (p *Protocol) handleCandidateUpdateByOperator(ctx context.Context, act *act
 	}
 	log.AddEvent(topics, eventData)
 	log.AddTopics(c.GetIdentifier().Bytes())
-	if err := csm.Upsert(c); err != nil {
+	if err := upsertCandidateAccounting(csm, c); err != nil {
 		return log, csmErrorToHandleError(c.GetIdentifier().String(), err)
 	}
 	return log, nil

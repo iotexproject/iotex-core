@@ -146,7 +146,7 @@ func (c *unstakeChange) apply(_ context.Context, csm CandidateStateManager, auth
 	if err := csm.updateBucket(c.index, c.bucket, auth); err != nil {
 		return keepReceiptError(err, "failed to update bucket for voter %s", c.bucket.Owner.String())
 	}
-	if err := csm.Upsert(c.candidate); err != nil {
+	if err := upsertCandidateAccounting(csm, c.candidate); err != nil {
 		return csmErrorToHandleError(c.candidate.GetIdentifier().String(), err)
 	}
 	return nil
@@ -275,10 +275,10 @@ func (c *changeCandidateChange) apply(_ context.Context, csm CandidateStateManag
 	if err := csm.putCandBucketIndex(c.bucket.Candidate, c.index); err != nil {
 		return errors.Wrapf(err, "failed to put candidate bucket index for candidate %s", c.bucket.Candidate.String())
 	}
-	if err := csm.Upsert(c.prevCand); err != nil {
+	if err := upsertCandidateAccounting(csm, c.prevCand); err != nil {
 		return csmErrorToHandleError(c.prevCand.GetIdentifier().String(), err)
 	}
-	if err := csm.Upsert(c.targetCand); err != nil {
+	if err := upsertCandidateAccounting(csm, c.targetCand); err != nil {
 		return csmErrorToHandleError(c.targetCand.GetIdentifier().String(), err)
 	}
 	return nil
@@ -382,7 +382,7 @@ func (c *restakeChange) apply(_ context.Context, csm CandidateStateManager, auth
 	if err := csm.updateBucket(c.index, c.bucket, auth); err != nil {
 		return keepReceiptError(err, "failed to update bucket for voter %s", c.bucket.Owner.String())
 	}
-	if err := csm.Upsert(c.candidate); err != nil {
+	if err := upsertCandidateAccounting(csm, c.candidate); err != nil {
 		return csmErrorToHandleError(c.candidate.GetIdentifier().String(), err)
 	}
 	return nil

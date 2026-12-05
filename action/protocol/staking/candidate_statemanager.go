@@ -93,7 +93,8 @@ type (
 		cow *eracow.Session
 		// guardEnforced turns on the IIP-65 §10 checks of bucket, self-stake
 		// and endorsement writes. It is set from the QSB fork on.
-		guardEnforced bool
+		guardEnforced          bool
+		candidateGuardEnforced bool
 	}
 )
 
@@ -116,11 +117,12 @@ func NewCandidateStateManagerWithContext(ctx context.Context, sm protocol.StateM
 	view := csr.BaseView()
 	fCtx, ok := protocol.GetFeatureCtx(ctx)
 	return &candSM{
-		StateManager:  sm,
-		candCenter:    view.candCenter,
-		bucketPool:    view.bucketPool,
-		cow:           eracow.NewSession(ctx, sm),
-		guardEnforced: ok && fCtx.EnableBucketGuard,
+		StateManager:           sm,
+		candCenter:             view.candCenter,
+		bucketPool:             view.bucketPool,
+		cow:                    eracow.NewSession(ctx, sm),
+		guardEnforced:          ok && fCtx.EnableBucketGuard,
+		candidateGuardEnforced: ok && fCtx.EnableQConStageA,
 	}, nil
 }
 
@@ -197,6 +199,9 @@ func (csm *candSM) Upsert(d *Candidate) error {
 }
 
 func (csm *candSM) upsert(d *Candidate) error {
+	if err := csm.checkCandidateWrite(d, nil, candProtocolAuth{}); err != nil {
+		return err
+	}
 	if err := csm.checkSelfStakeWrite(d); err != nil {
 		return err
 	}
@@ -235,6 +240,9 @@ func (csm *candSM) NativeBucket(index uint64) (*VoteBucket, error) {
 
 func (csm *candSM) requestDeactivation(owner address.Address) error {
 	cand := csm.candCenter.GetByOwner(owner)
+	if err := csm.rejectCandidateMutation(cand); err != nil {
+		return err
+	}
 	if cand == nil {
 		return errors.Wrapf(errCandNotExist, "failed to get candidate with owner %s", owner)
 	}
@@ -280,10 +288,11 @@ func (csm *candSM) deactivate(cand *Candidate, bucket *VoteBucket, height uint64
 	// candidateDeactivation view keeps reporting the previous schedule, and
 	// frontends (iotex-hub) jump straight to "Confirm Exit" again.
 	cand.DeactivatedAt = 0
-	if err := csm.candCenter.Upsert(cand); err != nil {
-		return err
+	if !csm.candidateGuardEnforced {
+		if err := csm.candCenter.Upsert(cand); err != nil {
+			return err
+		}
 	}
-
 	return csm.upsert(cand)
 }
 
@@ -344,6 +353,9 @@ func (csm *candSM) putBucket(bucket *VoteBucket) (uint64, error) {
 }
 
 func (csm *candSM) delBucket(index uint64) error {
+	if err := csm.checkCandidateBucketWrite(index, nil, nil); err != nil {
+		return err
+	}
 	// IIP-59: a withdrawn bucket still counted towards the era being drained,
 	// so its as-of-H value has to survive the delete. The read is behind the
 	// window check, so pre-activation and outside a drain this costs nothing.
@@ -470,6 +482,9 @@ func (csm *candSM) delVoterBucketIndex(addr address.Address, index uint64) error
 }
 
 func (csm *candSM) putCandidate(d *Candidate) error {
+	if err := csm.checkCandidateWrite(d, nil, candProtocolAuth{}); err != nil {
+		return err
+	}
 	_, err := csm.PutState(d, protocol.NamespaceOption(_candidateNameSpace), protocol.KeyOption(d.GetIdentifier().Bytes()))
 	return err
 }
@@ -479,6 +494,11 @@ func (csm *candSM) putCandBucketIndex(addr address.Address, index uint64) error 
 }
 
 func (csm *candSM) delCandidate(name address.Address) error {
+	if csm.candidateGuardEnforced {
+		if err := csm.rejectCandidateMutation(csm.GetByIdentifier(name)); err != nil {
+			return err
+		}
+	}
 	_, err := csm.DelState(protocol.NamespaceOption(_candidateNameSpace), protocol.KeyOption(name.Bytes()), protocol.ObjectOption(&Candidate{}))
 	return err
 }

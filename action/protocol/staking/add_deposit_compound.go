@@ -157,7 +157,7 @@ func (p *Protocol) AddDepositForCompound(
 			return errors.Wrapf(err, "staking: add self-stake for candidate %s", bucket.Candidate.String())
 		}
 	}
-	if err := csm.Upsert(candidate); err != nil {
+	if err := upsertCandidateAccounting(csm, candidate); err != nil {
 		return csmErrorToHandleError(candidate.GetIdentifier().String(), err)
 	}
 

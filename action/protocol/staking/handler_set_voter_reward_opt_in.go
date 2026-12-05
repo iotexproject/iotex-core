@@ -20,6 +20,9 @@ func (p *Protocol) handleSetVoterRewardOptIn(
 	if cand == nil {
 		return nil, nil, errCandNotExist
 	}
+	if err := rejectCandidateGuard(ctx, csm, cand); err != nil {
+		return nil, nil, err
+	}
 	cand.VoterRewardOnchainOptIn = true
 	if err := csm.Upsert(cand); err != nil {
 		return nil, nil, csmErrorToHandleError(cand.GetIdentifier().String(), err)

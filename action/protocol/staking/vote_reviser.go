@@ -243,7 +243,7 @@ func (vr *VoteReviser) flush(height uint64, csm CandidateStateManager) error {
 	log.L().Info("committed revise action",
 		zap.Uint64("height", height), zap.Int("number of cands", len(cands)))
 	for _, cand := range cands {
-		if err := csm.Upsert(cand); err != nil {
+		if err := upsertCandidateAccounting(csm, cand); err != nil {
 			return err
 		}
 		log.L().Info("committed revise action",
