@@ -334,16 +334,25 @@ func (disabledKZGPrecompile) Run([]byte) ([]byte, error) {
 // modified. The active precompile address list is unchanged, so callers keep
 // passing vm.ActivePrecompiles(rules) to stateDB.Prepare.
 func setPrecompiles(evm *vm.EVM, disableBlobAndKZG bool) {
-	if !disableBlobAndKZG {
+	configurePrecompiles(context.Background(), evm, disableBlobAndKZG, false)
+}
+
+// configurePrecompiles installs the EVM's per-fork precompile overrides:
+// replacing 0x0a after the blob/KZG sunset and mounting the IIP-67/IIP-64
+// BunkerNet precompiles (0x67000C, 0x670001, 0x670002, 0x64000B) once active.
+func configurePrecompiles(ctx context.Context, evm *vm.EVM, disableBlobAndKZG, enableBunkerNet bool) {
+	if !disableBlobAndKZG && !enableBunkerNet {
 		return
 	}
 	// same rules NewEVM used to build the EVM's default precompile table
 	rules := evm.ChainConfig().Rules(evm.Context.BlockNumber, evm.Context.Random != nil, evm.Context.Time)
 	precompiles := vm.ActivePrecompiledContracts(rules)
-	if _, ok := precompiles[kzgPrecompileAddr]; !ok {
-		return
+	if disableBlobAndKZG {
+		if _, ok := precompiles[kzgPrecompileAddr]; ok {
+			precompiles[kzgPrecompileAddr] = disabledKZGPrecompile{}
+		}
 	}
-	precompiles[kzgPrecompileAddr] = disabledKZGPrecompile{}
+	installBunkerNetPrecompiles(ctx, evm, precompiles, enableBunkerNet)
 	evm.SetPrecompiles(precompiles)
 }
 
@@ -363,8 +372,9 @@ func HandleSystemContractCall(ctx context.Context, sm protocol.StateManager, exe
 	}
 	evm := vm.NewEVM(params.context, stateDB, params.chainConfig, params.evmConfig)
 	evm.SetTxContext(params.txCtx)
-	setPrecompiles(evm, params.featureCtx.DisableBlobAndKZG)
+	configurePrecompiles(ctx, evm, params.featureCtx.DisableBlobAndKZG, params.featureCtx.EnableBunkerNet)
 	stateDB.AddAddressToAccessList(*params.contract)
+	warmBunkerNetPrecompiles(stateDB, params.featureCtx.EnableBunkerNet)
 	output, _, err := evm.Call(params.txCtx.Origin, *params.contract, params.data, params.gas, uint256.MustFromBig(params.amount))
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to call system contract %s", params.contract.String())
@@ -783,9 +793,9 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 
 	// Set up the initial access list
 	rules := chainConfig.Rules(evm.Context.BlockNumber, g.IsSumatra(evmParams.blkCtx.BlockHeight), evmParams.context.Time)
-	setPrecompiles(evm, evmParams.featureCtx.DisableBlobAndKZG)
+	configurePrecompiles(ctx, evm, evmParams.featureCtx.DisableBlobAndKZG, evmParams.featureCtx.EnableBunkerNet)
 	if rules.IsBerlin {
-		stateDB.Prepare(rules, evmParams.txCtx.Origin, evmParams.context.Coinbase, evmParams.contract, vm.ActivePrecompiles(rules), evmParams.accessList)
+		stateDB.Prepare(rules, evmParams.txCtx.Origin, evmParams.context.Coinbase, evmParams.contract, activePrecompileAddrs(rules, evmParams.featureCtx.EnableBunkerNet), evmParams.accessList)
 	}
 	if rules.IsPrague {
 		floorDataGas, err = action.FloorDataGas(evmParams.data)
