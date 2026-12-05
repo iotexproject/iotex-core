@@ -64,6 +64,20 @@ func WithPrivateValidator(v action.SealedEnvelopeValidator) func(*actPool) error
 	}
 }
 
+// WithAdmissionValidator adds a private validator (see WithPrivateValidator)
+// that also checks every action of a bundle submitted to the bundle pool.
+// Like a private validator it is not part of actPool.Validate.
+func WithAdmissionValidator(v action.SealedEnvelopeValidator) func(*actPool) error {
+	return func(ap *actPool) error {
+		if v == nil {
+			return errors.New("admission validator cannot be nil")
+		}
+		ap.privateValidators = append(ap.privateValidators, v)
+		ap.bundleValidators = append(ap.bundleValidators, v)
+		return nil
+	}
+}
+
 // WithStore is the option to set store encode and decode functions.
 func WithStore(cfg StoreConfig, encode encodeAction, decode decodeAction) func(*actPool) error {
 	return func(a *actPool) error {

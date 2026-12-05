@@ -123,11 +123,14 @@ type actPool struct {
 	// privateValidators are the validators that are only used in actpool.Add
 	// they are not used in actpool.Validate
 	privateValidators []action.SealedEnvelopeValidator
-	timerFactory      *prometheustimer.TimerFactory
-	jobQueue          []chan workerJob
-	worker            []*queueWorker
-	subs              []Subscriber
-	store             *actionStore // store is the persistent cache for actpool
+	// bundleValidators are the admission validators that also check the
+	// actions of a bundle on bundle pool ingress, ahead of actpool.Validate
+	bundleValidators []action.SealedEnvelopeValidator
+	timerFactory     *prometheustimer.TimerFactory
+	jobQueue         []chan workerJob
+	worker           []*queueWorker
+	subs             []Subscriber
+	store            *actionStore // store is the persistent cache for actpool
 	// blobValidator serializes final admission across workers and tracks blob usage
 	blobValidator *blobValidator
 }
@@ -164,7 +167,7 @@ func NewActPool(g genesis.Genesis, sf protocol.StateReader, cfg Config, opts ...
 	ap.privateValidators = append(ap.privateValidators, ap.blobValidator)
 	ap.AddSubscriber(ap.blobValidator)
 	if ap.bundlePool != nil {
-		ap.bundlePool.SetValidator(ap.Validate)
+		ap.bundlePool.SetValidator(ap.validateBundleAction)
 	}
 
 	timerFactory, err := prometheustimer.New(
@@ -478,6 +481,17 @@ func (ap *actPool) GetGasSize() uint64 {
 // GetGasCapacity returns the act pool gas capacity
 func (ap *actPool) GetGasCapacity() uint64 {
 	return ap.cfg.MaxGasLimitPerPool
+}
+
+// validateBundleAction checks an action of a bundle submitted to the bundle
+// pool: the admission validators registered for bundles, then Validate.
+func (ap *actPool) validateBundleAction(ctx context.Context, selp *action.SealedEnvelope) error {
+	for _, ev := range ap.bundleValidators {
+		if err := ev.Validate(ctx, selp); err != nil {
+			return err
+		}
+	}
+	return ap.Validate(ctx, selp)
 }
 
 func (ap *actPool) Validate(ctx context.Context, selp *action.SealedEnvelope) error {
