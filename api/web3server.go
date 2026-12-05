@@ -305,8 +305,14 @@ func (svr *web3Handler) handleWeb3Req(ctx context.Context, web3Req *gjson.Result
 		}
 		res, err = svr.subscribe(sc, web3Req, writer)
 	case "eth_unsubscribe":
-		res, err = svr.unsubscribe(web3Req)
-		if sc, ok := StreamFromContext(ctx); ok && (err == nil || errors.Is(err, errListenerNotFound)) {
+		sc, ok := StreamFromContext(ctx)
+		if !ok {
+			// an error for this request only, so the rest of a batch is served
+			res, err = nil, errHTTPNotSupported
+			break
+		}
+		res, err = svr.unsubscribe(sc, web3Req)
+		if err == nil || errors.Is(err, errListenerNotFound) {
 			sc.RemoveListener(web3Req.Get("params.0").String())
 		}
 	case "eth_getBlobSidecars":
@@ -1622,10 +1628,15 @@ func (svr *web3Handler) streamLogs(ctx *StreamContext, filterObj *filterObject, 
 	return streamID, nil
 }
 
-func (svr *web3Handler) unsubscribe(in *gjson.Result) (interface{}, error) {
+func (svr *web3Handler) unsubscribe(sc *StreamContext, in *gjson.Result) (interface{}, error) {
 	id := in.Get("params.0")
 	if !id.Exists() {
 		return nil, errInvalidFormat
+	}
+	// Only the connection that subscribed may cancel the subscription; to any
+	// other, it does not exist.
+	if !sc.HasListener(id.String()) {
+		return false, errListenerNotFound
 	}
 	chainListener := svr.coreService.ChainListener()
 	return chainListener.RemoveResponder(id.String())

@@ -7,6 +7,7 @@ package chainservice
 
 import (
 	"context"
+	"math"
 	"math/big"
 	"net/url"
 	"time"
@@ -1109,10 +1110,17 @@ func (builder *Builder) buildDBFileSizeCollector() {
 
 // estimateTipHeight estimates the height of the block at the given time
 // it ignores the influence of the block missing in the blockchain
-// it must >= the real head height of the block
+// with positive block intervals it must >= the real head height of the block;
+// without them it returns the block's own height
 func estimateTipHeight(cfg *config.Config, blk *block.Block, duration time.Duration) uint64 {
 	heights, intervals := []uint64{0, cfg.Genesis.DardanellesBlockHeight, cfg.Genesis.WakeBlockHeight}, []time.Duration{cfg.Genesis.BlockInterval, cfg.DardanellesUpgrade.BlockInterval, cfg.WakeUpgrade.BlockInterval}
 	tip := blk.Height()
+	// Without a positive block interval no blocks can be projected forward.
+	for _, interval := range intervals {
+		if interval <= 0 {
+			return tip
+		}
+	}
 	interval := intervals[0]
 	for i := 1; i < len(heights); i++ {
 		h := heights[i]
@@ -1120,7 +1128,13 @@ func estimateTipHeight(cfg *config.Config, blk *block.Block, duration time.Durat
 			continue
 		}
 		interval = intervals[i-1]
-		durationToFork := time.Duration(h-1-tip) * interval
+		blocksToFork := h - 1 - tip
+		// A fork too far ahead for a Duration (e.g. one left at MaxUint64 on
+		// a chain that never schedules it) comes after any duration.
+		if blocksToFork > uint64(math.MaxInt64/int64(interval)) {
+			return tip + uint64(duration/interval)
+		}
+		durationToFork := time.Duration(blocksToFork) * interval
 		if duration <= durationToFork {
 			return tip + uint64(duration/interval)
 		}

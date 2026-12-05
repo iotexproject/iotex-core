@@ -1510,15 +1510,18 @@ func TestUnsubscribe(t *testing.T) {
 	listener.EXPECT().RemoveResponder(gomock.Any()).Return(true, nil)
 	core.EXPECT().ChainListener().Return(listener)
 
+	sc, _ := StreamFromContext(WithStreamContext(context.Background()))
+	sc.AddListener("0x123456789abc")
+
 	t.Run("nil params", func(t *testing.T) {
 		inNil := gjson.Parse(`{"params":[]}`)
-		_, err := web3svr.unsubscribe(&inNil)
+		_, err := web3svr.unsubscribe(sc, &inNil)
 		require.EqualError(err, errInvalidFormat.Error())
 	})
 
 	t.Run("unsubscribe", func(t *testing.T) {
 		in := gjson.Parse(`{"params":["0x123456789abc"]}`)
-		ret, err := web3svr.unsubscribe(&in)
+		ret, err := web3svr.unsubscribe(sc, &in)
 		require.NoError(err)
 		require.True(ret.(bool))
 	})

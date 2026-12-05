@@ -2604,7 +2604,8 @@ func (core *coreService) replayPrecedingActs(ctx context.Context, config *tracer
 		return nil, err
 	}
 	canceller := evm.NewTraceCanceller()
-	watch, stop := context.WithTimeout(context.Background(), timeout)
+	// Derived from the request, so a client that goes away stops the replay too.
+	watch, stop := context.WithTimeout(ctx, timeout)
 	defer stop()
 	stopWatch := context.AfterFunc(watch, canceller.Cancel)
 	defer stopWatch()
@@ -2612,6 +2613,9 @@ func (core *coreService) replayPrecedingActs(ctx context.Context, config *tracer
 	if watch.Err() != nil {
 		if err == nil {
 			ws.Close()
+		}
+		if ctx.Err() != nil {
+			return nil, errors.Wrapf(ctx.Err(), "replaying %d preceding actions", len(preActs))
 		}
 		return nil, errors.Wrapf(errTraceReplayTimeout, "replaying %d preceding actions, limit %s", len(preActs), timeout)
 	}
