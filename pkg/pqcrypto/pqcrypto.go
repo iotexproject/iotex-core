@@ -25,6 +25,10 @@ type AlgID uint32
 // AlgSLHDSA192s is SLH-DSA-SHA2-192s (NIST FIPS 205), pure interface.
 const AlgSLHDSA192s AlgID = 0x12
 
+// AlgXMSS16_192 identifies XMSS-SHA2_16_192 (IIP-66 §2).
+// Verification is provided by the xmss package.
+const AlgXMSS16_192 AlgID = 0x30
+
 var (
 	// ErrUnsupportedAlg is returned for an algorithm ID this build does not know.
 	ErrUnsupportedAlg = errors.New("unsupported post-quantum algorithm")
