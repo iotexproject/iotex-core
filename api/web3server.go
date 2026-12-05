@@ -747,9 +747,9 @@ func (svr *web3Handler) call(ctx context.Context, in *gjson.Result) (interface{}
 		receipt *iotextypes.Receipt
 	)
 	if !archive {
-		ret, receipt, err = svr.coreService.ReadContract(context.Background(), callMsg.From, elp)
+		ret, receipt, err = svr.coreService.ReadContract(ctx, callMsg.From, elp)
 	} else {
-		ret, receipt, err = svr.coreService.WithHeight(height).ReadContract(context.Background(), callMsg.From, elp)
+		ret, receipt, err = svr.coreService.WithHeight(height).ReadContract(ctx, callMsg.From, elp)
 	}
 	if err != nil {
 		return nil, err
