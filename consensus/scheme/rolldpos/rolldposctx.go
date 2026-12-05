@@ -99,6 +99,7 @@ type (
 		broadcastHandler  scheme.Broadcast
 		roundCalc         *roundCalculator
 		eManagerDB        db.KVStore
+		qconConfig        *QConConfig
 		toleratedOvertime time.Duration
 
 		encodedAddrs   []string
@@ -263,6 +264,9 @@ func (ctx *rollDPoSCtx) Start(c context.Context) (err error) {
 			return errors.Wrap(err, "Error when creating the endorsement manager")
 		}
 	}
+	if err := ctx.startQCon(); err != nil {
+		return err
+	}
 	if ctx.roundCalc.enforceRoundLock && ctx.eManagerDB == nil && len(ctx.priKeys) > 0 {
 		log.L().Warn("consensusDBPath is not set: the round lock of this producer will not survive a restart")
 	}
@@ -316,6 +320,9 @@ func (ctx *rollDPoSCtx) CheckVoteEndorser(
 ) error {
 	ctx.mutex.RLock()
 	defer ctx.mutex.RUnlock()
+	if ctx.qconActive(height) {
+		return ErrQConWireUnavailable
+	}
 	endorserAddr := en.Endorser().Address()
 	if endorserAddr == nil {
 		return errors.New("failed to get address")
@@ -340,6 +347,9 @@ func (ctx *rollDPoSCtx) CheckBlockProposer(
 ) error {
 	ctx.mutex.RLock()
 	defer ctx.mutex.RUnlock()
+	if ctx.qconActive(height) {
+		return ErrQConWireUnavailable
+	}
 	if height != proposal.block.Height() {
 		return errors.Errorf(
 			"block height %d different from expected %d",
@@ -521,7 +531,7 @@ func (ctx *rollDPoSCtx) Proposal() (interface{}, error) {
 }
 
 func (ctx *rollDPoSCtx) prepareNextProposal(prevHeight uint64, prevHash hash.Hash256) error {
-	if ctx.disablePremint {
+	if ctx.disablePremint || ctx.qconActive(prevHeight+1) {
 		return nil
 	}
 	var (
@@ -914,6 +924,9 @@ func (ctx *rollDPoSCtx) UpdateProducerKeys(priKeys []crypto.PrivateKey) {
 ///////////////////////////////////////////
 
 func (ctx *rollDPoSCtx) mintNewBlock(privateKey crypto.PrivateKey) (*EndorsedConsensusMessage, error) {
+	if ctx.qconActive(ctx.round.Height()) {
+		return nil, ErrQConWireUnavailable
+	}
 	var err error
 	blk := ctx.round.CachedMintedBlock()
 	if blk == nil {
@@ -943,6 +956,9 @@ func (ctx *rollDPoSCtx) hasDelegate() bool {
 }
 
 func (ctx *rollDPoSCtx) endorseBlockProposal(proposal *blockProposal, privateKey crypto.PrivateKey) (*EndorsedConsensusMessage, error) {
+	if ctx.qconActive(ctx.round.Height()) {
+		return nil, ErrQConWireUnavailable
+	}
 	ens, err := endorsement.Endorse(proposal, ctx.round.StartTime(), privateKey)
 	if err != nil {
 		return nil, err
@@ -1013,10 +1029,10 @@ func (ctx *rollDPoSCtx) loggerWithStats() *zap.Logger {
 // abstaining reports whether this node must not sign in the current round,
 // because what it signed at this height before the start is unknown: the start
 // found no record of its signed votes, or the round lock persisted for the
-// height could not be restored. It still signs when the other delegates cannot
-// form a quorum without it, since sitting out would then stop the chain.
+// height could not be restored. Before IIP-66 only, it still signs when the
+// other delegates cannot form a quorum without it.
 func (ctx *rollDPoSCtx) abstaining() bool {
-	if !ctx.startupAbstention {
+	if !ctx.startupAbstention && !ctx.qconActive(ctx.round.Height()) {
 		return false
 	}
 	height, num := ctx.round.Height(), ctx.round.Number()
@@ -1027,6 +1043,9 @@ func (ctx *rollDPoSCtx) abstaining() bool {
 	if !(height == ctx.abstainHeight && num <= ctx.abstainRound) &&
 		!(height == lostHeight && num <= lostRound) {
 		return false
+	}
+	if ctx.qconActive(height) {
+		return true
 	}
 	// count each delegate once: the same key may be configured twice
 	mine := map[string]struct{}{}
@@ -1175,6 +1194,9 @@ func (ctx *rollDPoSCtx) verifyVote(
 	msg interface{},
 	topics []ConsensusVoteTopic,
 ) ([]byte, error) {
+	if ctx.qconActive(ctx.round.Height()) {
+		return nil, ErrQConWireUnavailable
+	}
 	consensusMsg, ok := msg.(*EndorsedConsensusMessage)
 	if !ok {
 		return nil, errors.New("invalid msg")
@@ -1205,6 +1227,9 @@ func (ctx *rollDPoSCtx) newEndorsement(
 	topic ConsensusVoteTopic,
 	timestamp time.Time,
 ) ([]*EndorsedConsensusMessage, error) {
+	if ctx.qconActive(ctx.round.Height()) {
+		return nil, ErrQConWireUnavailable
+	}
 	if ctx.abstaining() {
 		return nil, errors.Errorf(
 			"not signing at height %d: votes signed there before this start are unknown",
