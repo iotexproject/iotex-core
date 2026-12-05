@@ -19,6 +19,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/gofrs/flock"
 	"golang.org/x/crypto/scrypt"
@@ -109,8 +110,24 @@ func migrateMnemonic(path string, original, data []byte) error {
 	})
 }
 
+// syncDir flushes directory entry changes, such as a rename, to disk.
+var syncDir = func(dir string) error {
+	if runtime.GOOS == "windows" {
+		// Windows cannot open a directory for Sync; NTFS journals the rename.
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
 // writeMnemonicAtomic never opens the original wallet for writing. A temporary
 // file in the same directory ensures rename is atomic and stays on one filesystem.
+// The file is synced before the rename and the directory after it, so a crash
+// leaves either the old wallet or the complete new one.
 func writeMnemonicAtomic(path string, data []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".hdwallet-*")
 	if err != nil {
@@ -128,7 +145,16 @@ func writeMnemonicAtomic(path string, data []byte) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	if err := os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	if err := syncDir(filepath.Dir(path)); err != nil {
+		// The wallet is in place; only whether the rename survives a crash is
+		// in doubt. Failing here would make callers report a saved wallet as
+		// unsaved (hdwallet create would withhold the new mnemonic), so warn.
+		fmt.Fprintf(os.Stderr, "Warning: HDWallet %q was saved, but its directory could not be flushed to disk: %v\n", path, err)
+	}
+	return nil
 }
 
 // encryptMnemonic accepts explicit KDF parameters so tests can use a smaller work factor.
