@@ -61,6 +61,8 @@ type (
 		privKeys      map[string]crypto.PrivateKey
 		addrs         []string
 		mutex         sync.RWMutex
+		// nodeMapMu makes comparing and storing a peer's info one step
+		nodeMapMu sync.Mutex
 		// heightSeries maps each address with an exported height gauge series
 		// to its labels, so the number of series stays bounded
 		heightSeries   *lru.Cache
@@ -78,6 +80,16 @@ type (
 
 // _maxVersionLabelLen caps the length of the version label value
 const _maxVersionLabelLen = 64
+
+const (
+	// _maxNodeInfoAge bounds how old a node info may be, both when it is
+	// received and when it is used. A sender stamps it when it sends it and
+	// broadcasts a new one every minute by default, so a current one is only
+	// as old as its delivery plus the sender's clock lag.
+	_maxNodeInfoAge = 10 * time.Minute
+	// _maxNodeInfoSkew bounds how far ahead of the local clock a node info may be.
+	_maxNodeInfoSkew = 5 * time.Minute
+)
 
 var _nodeInfoHeightGauge = prometheus.NewGaugeVec(
 	prometheus.GaugeOpts{
@@ -162,6 +174,10 @@ func (dm *InfoManager) MayHaveBlock(peerID string, start uint64) bool {
 	}
 	info := value.(Info)
 	duration := max(time.Now().Sub(info.Timestamp), 0)
+	// an info the peer has not refreshed is no longer a basis for an estimate
+	if duration > _maxNodeInfoAge {
+		return false
+	}
 
 	if info.Height > start {
 		return true
@@ -192,24 +208,38 @@ func (dm *InfoManager) HandleNodeInfo(ctx context.Context, peerID string, msg *i
 		log.L().Warn("nodeinfo manager node info message verify failed", zap.String("expected", addr), zap.String("recieved", msg.Info.Address))
 		return
 	}
-
-	dm.updateNode(&Info{
+	// Use only an info stamped near the local time, and never let it
+	// replace a later one from the same peer.
+	ts := msg.Info.Timestamp.AsTime()
+	if now := time.Now(); ts.Before(now.Add(-_maxNodeInfoAge)) || ts.After(now.Add(_maxNodeInfoSkew)) {
+		log.L().Debug("nodeinfo manager ignored node info outside the freshness window", zap.String("peerID", peerID), zap.Time("timestamp", ts))
+		return
+	}
+	if !dm.updateNode(&Info{
 		Version:   msg.Info.Version,
 		Height:    msg.Info.Height,
-		Timestamp: msg.Info.Timestamp.AsTime(),
+		Timestamp: ts,
 		Address:   msg.Info.Address,
 		PeerID:    peerID,
-	})
+	}) {
+		log.L().Debug("nodeinfo manager ignored node info older than the stored one", zap.String("peerID", peerID), zap.Time("timestamp", ts))
+	}
 }
 
-// updateNode update node info
-func (dm *InfoManager) updateNode(node *Info) {
+// updateNode stores the info of a peer unless the stored one has a later
+// timestamp, and reports whether it was stored. The comparison and the store
+// happen under one lock, so concurrent updates keep the latest info.
+func (dm *InfoManager) updateNode(node *Info) bool {
 	node.Version = sanitizeVersion(node.Version)
 	id := node.PeerID
-	// update dm.nodeMap
+	dm.nodeMapMu.Lock()
+	defer dm.nodeMapMu.Unlock()
+	if prev, ok := dm.nodeMap.Get(id); ok && prev.(Info).Timestamp.After(node.Timestamp) {
+		return false
+	}
 	dm.nodeMap.Add(id, *node)
-	// update metric
 	dm.updateHeightSeries(node.Address, node.Version, node.Height)
+	return true
 }
 
 // updateHeightSeries exports the height of an address under its latest version.
