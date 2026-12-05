@@ -1248,6 +1248,13 @@ func (svr *web3Handler) getBlockReceipts(in *gjson.Result) (interface{}, error) 
 		logsBloomStr = hex.EncodeToString(logsBloom.Bytes())
 	}
 
+	// A block whose stored receipts do not line up with its actions cannot be
+	// answered correctly; report it instead of indexing past the receipts or
+	// returning a list that silently misses some of them.
+	if len(blk.Receipts) != len(blk.Block.Actions) {
+		return nil, errors.Wrapf(errInvalidBlock, "block %d has %d receipts for %d actions", height, len(blk.Receipts), len(blk.Block.Actions))
+	}
+
 	// Process each transaction in the block
 	for i, selp := range blk.Block.Actions {
 		receipt := blk.Receipts[i]

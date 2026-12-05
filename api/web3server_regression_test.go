@@ -216,3 +216,18 @@ func TestLogFilterUpperBlockBound(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(6), stored.LogHeight)
 }
+
+// TestGetBlockReceiptsMisalignedReceipts checks that a block whose receipts do
+// not line up with its actions returns an error instead of panicking on an
+// out-of-range receipt index.
+func TestGetBlockReceiptsMisalignedReceipts(t *testing.T) {
+	core := NewMockCoreService(gomock.NewController(t))
+	svr := &web3Handler{coreService: core}
+	blk, receipts := buildBlockWithActions(t, 2)
+	require.Len(t, receipts, 2)
+	core.EXPECT().BlockByHeight(uint64(5)).Return(&apitypes.BlockWithReceipts{Block: blk, Receipts: receipts[:1]}, nil)
+	in := gjson.Parse(`{"params":["0x5"]}`)
+	var err error
+	require.NotPanics(t, func() { _, err = svr.getBlockReceipts(&in) })
+	require.ErrorIs(t, err, errInvalidBlock)
+}
