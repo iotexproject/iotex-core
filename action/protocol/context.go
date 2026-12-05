@@ -345,6 +345,9 @@ type (
 		// bucket effect relies on RevertStakingStateOnFailedReceipt to discard
 		// it, which is what makes the IIP's check order safe.
 		EnableBucketGuard bool
+		// EnableBunkerNet gates the IIP-67 RV64IM cipher sandbox, CipherRegistry,
+		// BountyVaultRegistry, and IIP-64 modular PQ verifier precompiles.
+		EnableBunkerNet bool
 	}
 
 	// FeatureWithHeightCtx provides feature check functions.
@@ -547,6 +550,7 @@ func WithFeatureCtx(ctx context.Context) context.Context {
 			EnableQConPure:   g.IsQConStageA(height) && g.IsQConDual(height) && g.IsQConPure(height),
 			// Quantum-safe staking buckets (WIP).
 			EnableBucketGuard: g.IsToBeEnabled(height) && g.IsZanzibarGamma(height),
+			EnableBunkerNet:   g.IsBunkerNet(height),
 		},
 	)
 }

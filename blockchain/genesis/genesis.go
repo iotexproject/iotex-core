@@ -34,6 +34,12 @@ import (
 // after grants are appended to it and ValidateTestnetGrants still recognises it.
 const _mainnetGenesisHash = "b337983730981c2d50f114eed5da9dd20b83c8c5e130beefdb3001dc858cfe8b"
 
+// BunkerNet network chain IDs (IIP-67).
+const (
+	BunkerNetEVMChainID    uint32 = 4691
+	BunkerNetNativeChainID uint32 = 3
+)
+
 // MaxBalanceBits is the width of the balance field in the Erigon secondary
 // store, which holds it as a uint256. Every other path that moves balance
 // conserves supply, so no account can approach the bound; a grant mints, so it
@@ -111,6 +117,7 @@ func defaultConfig() Genesis {
 			QConStageABlockHeight:      math.MaxUint64,
 			QConDualBlockHeight:        math.MaxUint64,
 			QConPureBlockHeight:        math.MaxUint64,
+			BunkerNetBlockHeight:       math.MaxUint64,
 			// empty, not nil, for the same reason as TestnetGrants below
 			SetCodeAuthorityBlackList:        []string{},
 			SetCodeAuthorityBlackListRemoval: []string{},
@@ -558,6 +565,9 @@ type (
 		// ToBeEnabledBlockHeight is a fake height that acts as a gating factor for WIP features
 		// upon next release, change IsToBeEnabled() to IsNextHeight() for features to be released
 		ToBeEnabledBlockHeight uint64 `yaml:"toBeEnabledHeight"`
+		// BunkerNetBlockHeight activates the IIP-67 RV64IM cipher sandbox,
+		// CipherRegistry, BountyVaultRegistry, and IIP-64 modular verifier.
+		BunkerNetBlockHeight uint64 `yaml:"bunkerNetHeight"`
 		// PersistStakingPatchBlock is the height from which the candidate center's name/operator
 		// maps are persisted to (and read back from) the staking patch file
 		PersistStakingPatchBlock uint64 `yaml:"persistStakingPatchBlock"`
@@ -1262,6 +1272,11 @@ func (g *Blockchain) IsQConPure(height uint64) bool { return g.isPost(g.QConPure
 // IsToBeEnabled checks whether height is equal to or larger than toBeEnabled height
 func (g *Blockchain) IsToBeEnabled(height uint64) bool {
 	return g.isPost(g.ToBeEnabledBlockHeight, height)
+}
+
+// IsBunkerNet checks whether height is equal to or larger than bunkerNet height
+func (g *Blockchain) IsBunkerNet(height uint64) bool {
+	return g.isPost(g.BunkerNetBlockHeight, height)
 }
 
 // BlockGasLimitByHeight returns the block gas limit by height
