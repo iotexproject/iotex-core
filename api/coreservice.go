@@ -817,7 +817,7 @@ func (core *coreService) readContract(
 	}
 	retval, receipt, err := core.simulateExecution(ctx, height, archive, callerAddr, elp)
 	if err != nil {
-		return "", nil, status.Error(codes.Internal, err.Error())
+		return "", nil, simulationError(err)
 	}
 	res := iotexapi.ReadContractResponse{
 		Data:    hex.EncodeToString(retval),
@@ -2166,7 +2166,7 @@ func (core *coreService) estimateExecutionGasConsumptionAt(ctx context.Context, 
 	elp.SetGas(blockGasLimit)
 	enough, receipt, retval, err := core.isGasLimitEnough(ctx, callerAddr, elp, height, opts...)
 	if err != nil {
-		return 0, nil, status.Error(codes.Internal, err.Error())
+		return 0, nil, simulationError(err)
 	}
 	if !enough {
 		if receipt.Status == uint64(iotextypes.ReceiptStatus_ErrExecutionReverted) {
@@ -2675,6 +2675,55 @@ func (core *coreService) traceContext(ctx context.Context, txctx *tracers.Contex
 	return ctx, tracer, cleanup, nil
 }
 
+// errSimulationAmountOutOfRange is returned for an API simulation whose value
+// or gas price is out of range; simulationError reports it as InvalidArgument.
+var errSimulationAmountOutOfRange = errors.New("simulation amount out of range")
+
+// simulationError converts a simulation error to a gRPC status: an input out
+// of range is the caller's error, anything else stays Internal as before.
+func simulationError(err error) error {
+	if errors.Is(err, errSimulationAmountOutOfRange) {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	return status.Error(codes.Internal, err.Error())
+}
+
+// maxUint256 is the largest amount the EVM's uint256 conversions accept.
+var maxUint256 = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
+
+// checkSimulationAmounts refuses API simulation inputs that the EVM converts
+// to uint256 without a check: a value outside [0, 2^256), or a gas price
+// whose product with the envelope's gas limit is outside [0, 2^256). The
+// effective price never exceeds gasPrice or maxFeePerGas, and the gas the EVM
+// charges or refunds never exceeds the gas limit. Transactions that enter the
+// pool or a block are checked by their own SanityCheck; API calls build
+// envelopes straight from request fields.
+func checkSimulationAmounts(elp action.Envelope) error {
+	if v := elp.Value(); v != nil && (v.Sign() < 0 || v.Cmp(maxUint256) > 0) {
+		return errors.Wrapf(errSimulationAmountOutOfRange, "value (sign %d, %d bits)", v.Sign(), v.BitLen())
+	}
+	gas := new(big.Int).SetUint64(elp.Gas())
+	for _, p := range []struct {
+		name  string
+		value *big.Int
+	}{
+		{"gasPrice", elp.GasPrice()},
+		{"maxFeePerGas", elp.GasFeeCap()},
+		{"maxPriorityFeePerGas", elp.GasTipCap()},
+	} {
+		if p.value == nil {
+			continue
+		}
+		if p.value.Sign() < 0 || p.value.Cmp(maxUint256) > 0 {
+			return errors.Wrapf(errSimulationAmountOutOfRange, "%s (sign %d, %d bits)", p.name, p.value.Sign(), p.value.BitLen())
+		}
+		if fee := new(big.Int).Mul(gas, p.value); fee.Cmp(maxUint256) > 0 {
+			return errors.Wrapf(errSimulationAmountOutOfRange, "gas %d * %s (%d bits)", elp.Gas(), p.name, fee.BitLen())
+		}
+	}
+	return nil
+}
+
 func (core *coreService) simulateExecution(
 	ctx context.Context,
 	height uint64,
@@ -2685,6 +2734,9 @@ func (core *coreService) simulateExecution(
 	ctx, cleanup := simulationContext(ctx)
 	defer cleanup()
 	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if err := checkSimulationAmounts(elp); err != nil {
 		return nil, nil, err
 	}
 	var (
