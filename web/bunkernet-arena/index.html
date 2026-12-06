@@ -58,13 +58,27 @@
     </div>
 
     <div class="metric-card">
-      <div class="metric-label">Connected Web3 Wallet</div>
+      <div class="metric-label">Connected Web3 Wallet &amp; Payout Credit</div>
       <div class="metric-value" id="walletAddrVal">Not Connected</div>
-      <div class="metric-sub" id="walletBalVal">Connect MetaMask to stake, attack, or publish</div>
+      <div class="metric-sub" id="walletBalVal">Connect MetaMask to stake, attack, or claim</div>
+      <div class="wallet-credit-row">
+        <span class="mono" style="font-size:11px;color:var(--accent-shield);" id="pendingCreditVal">Credit: 0 IOTX</span>
+        <button id="claimCreditBtn" class="btn btn-shield" style="padding:4px 10px;font-size:11px;" disabled>Claim Credit</button>
+      </div>
     </div>
   </section>
 
-  <main class="main-container">
+  <nav class="workspace-tabs" aria-label="Arena Views">
+    <div class="tab-group">
+      <button id="tabArenaBtn" class="tab-btn active" type="button">Cryptographic Arena &amp; Studio</button>
+      <button id="tabSmartAccountBtn" class="tab-btn" type="button">Smart Account Wallet (0x64000B)</button>
+    </div>
+    <div class="mono" style="font-size:11px;color:var(--text-muted);" id="factoryHeaderBadge">
+      CipherAccountFactory: --
+    </div>
+  </nav>
+
+  <main id="arenaStudioSection" class="main-container">
     <!-- Panel 1: Live Bounty Vaults & Sword-vs-Shield Leaderboard -->
     <section class="panel">
       <div class="panel-header">
@@ -96,8 +110,24 @@
         </table>
       </div>
 
+      <div class="vault-toolbar">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <label for="vaultFilterSelect" style="margin:0;">Filter Vaults</label>
+          <select id="vaultFilterSelect">
+            <option value="all">All Vaults</option>
+            <option value="1">Active Only</option>
+            <option value="2">Broken Only</option>
+            <option value="3">Withdrawn Only</option>
+          </select>
+        </div>
+        <span id="vaultCountText" class="mono" style="font-size:11px;color:var(--text-muted);">0 vaults</span>
+      </div>
+
       <div id="vaultList" class="vault-list">
         <div class="empty-state">Scanning 0x670002 BountyVaults...</div>
+      </div>
+      <div id="vaultPaginationRow" class="hidden" style="margin-top:12px;text-align:center;">
+        <button id="vaultLoadMoreBtn" class="btn" type="button">Show More Vaults</button>
       </div>
     </section>
 
@@ -246,6 +276,205 @@
       </div>
     </section>
   </main>
+
+  <!-- Panel 3: Smart Account Wallet (0x64000B) -->
+  <section id="smartAccountSection" class="smart-account-grid hidden">
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <div class="panel-title">Smart Account Wallet (0x64000B) — EIP-1167 Factory &amp; Keypair</div>
+          <div class="panel-addr">CipherAccountFactory • CREATE2 Clone • PluggableCipherAccount</div>
+        </div>
+        <button id="saLoadDemoBtn" class="btn" type="button" disabled>Load Seeded Demo</button>
+      </div>
+
+      <div class="form-section">
+        <div class="field-row">
+          <div class="field-group">
+            <label for="saFactoryInput">CipherAccountFactory Address</label>
+            <input id="saFactoryInput" type="text" placeholder="0x... (auto-loaded from /api/cluster)" />
+          </div>
+          <div class="field-group">
+            <label for="saRouteSelect">Submission Sponsor / Relayer</label>
+            <select id="saRouteSelect">
+              <option value="relayer">Devnet Relayer (/api/relay-cipher-tx)</option>
+              <option value="wallet">Connected MetaMask Wallet</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field-row">
+          <div class="field-group">
+            <label for="saSchemeSelect">Registered Signature Scheme (0x670001)</label>
+            <select id="saSchemeSelect">
+              <option value="">Loading signature schemes...</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="saSchemeIdInput">Active schemeId</label>
+            <input id="saSchemeIdInput" type="number" value="32768" min="1" max="65535" />
+          </div>
+        </div>
+
+        <div class="field-row">
+          <div class="field-group">
+            <label for="saSignerModeSelect">Signer Mode</label>
+            <select id="saSignerModeSelect">
+              <option value="wots_browser">Browser WOTS-SHA256 (WebCrypto)</option>
+              <option value="custom_hex">Custom / External PQ Hex (ml_dsa_44, ABC CLI, etc.)</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="saWotsVariantSelect">Browser WOTS Variant</label>
+            <select id="saWotsVariantSelect">
+              <option value="auto">Auto-detect from Scheme CodeHash</option>
+              <option value="abc">ABC Template (ABC-WOTS-PK-v1)</option>
+              <option value="wots_sha256">Legacy wots_sha256 (IoTeX-WOTS-PK-v1)</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="saWotsControls" class="form-section">
+          <div class="ots-warning" id="saOtsWarning">
+            WOTS-SHA256 is a One-Time Signature (OTS): generate a fresh keypair before signing a new digest; never sign two distinct intents with the same WOTS secret.
+          </div>
+          <div class="field-group">
+            <label for="saSecretHexInput">Ephemeral WOTS Secret Seed (hex, stays in browser)</label>
+            <div style="display:flex;gap:8px;">
+              <input id="saSecretHexInput" type="text" placeholder="Click Generate Browser WOTS Keypair..." />
+              <button id="saGenKeyBtn" class="btn btn-primary" type="button" style="white-space:nowrap;">
+                Generate Keypair
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label for="saPubKeyInput">Cipher Public Key (hex)</label>
+          <textarea id="saPubKeyInput" placeholder="0x..."></textarea>
+        </div>
+
+        <div class="field-row">
+          <div class="field-group">
+            <label for="saSaltInput">User Salt (bytes32 hex)</label>
+            <div style="display:flex;gap:8px;">
+              <input id="saSaltInput" type="text" value="0x0000000000000000000000000000000000000000000000000000000000000001" />
+              <button id="saRandomSaltBtn" class="btn" type="button">Random</button>
+            </div>
+          </div>
+          <div class="field-group">
+            <label for="saRecoverySchemeInput">Recovery SchemeId (0 = none)</label>
+            <input id="saRecoverySchemeInput" type="number" value="0" min="0" max="65535" />
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label for="saRecoveryHashInput">Recovery PubKey Keccak256 (bytes32)</label>
+          <input id="saRecoveryHashInput" type="text" value="0x0000000000000000000000000000000000000000000000000000000000000000" />
+        </div>
+
+        <div style="display:flex;flex-wrap:wrap;gap:8px;">
+          <button id="saComputeAddrBtn" class="btn btn-primary" type="button">
+            Compute Counterfactual Address
+          </button>
+          <button id="saRefreshAcctBtn" class="btn" type="button">
+            Refresh Account State
+          </button>
+        </div>
+
+        <div class="sandbox-result">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span>Smart Account: <strong id="saComputedAddrVal">--</strong></span>
+            <span id="saDeployStatusBadge" class="badge badge-warn">Not Computed</span>
+          </div>
+          <div style="margin-top:6px;display:flex;gap:16px;flex-wrap:wrap;color:var(--text-secondary);">
+            <span>Balance: <strong id="saAccountBalanceVal">0 IOTX</strong></span>
+            <span>Nonce: <strong id="saAccountNonceVal">0</strong></span>
+            <span>On-chain Scheme: <strong id="saAccountOnChainSchemeVal">--</strong></span>
+          </div>
+        </div>
+
+        <div class="field-row">
+          <div class="field-group">
+            <label for="saCreateFundIOTX">Initial Deploy Funding (IOTX)</label>
+            <input id="saCreateFundIOTX" type="number" value="10" min="0" step="0.1" />
+          </div>
+          <div class="field-group" style="justify-content:flex-end;">
+            <button id="saCreateAccountBtn" class="btn btn-shield" type="button">
+              Deploy &amp; Fund Account (createAccount)
+            </button>
+          </div>
+        </div>
+
+        <div class="field-row">
+          <div class="field-group">
+            <label for="saTopUpIOTX">Top-Up via MetaMask (IOTX)</label>
+            <input id="saTopUpIOTX" type="number" value="5" min="0.01" step="0.1" />
+          </div>
+          <div class="field-group" style="justify-content:flex-end;">
+            <button id="saFundWalletBtn" class="btn" type="button">
+              Send IOTX to Smart Account
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <div class="panel-title">Sign Intent &amp; Execute via Pluggable Cipher (<code>executeWithCipher</code>)</div>
+          <div class="panel-addr">IntentDigest SHA-256 • Verified On-Chain by 0x64000B PQVerifier</div>
+        </div>
+      </div>
+
+      <div class="form-section">
+        <div class="field-group">
+          <label for="saExecToInput">Target / Recipient Address (<code>to</code>)</label>
+          <input id="saExecToInput" type="text" value="0x000000000000000000000000000000000000bEEF" />
+        </div>
+
+        <div class="field-row">
+          <div class="field-group">
+            <label for="saExecValueInput">IOTX Value</label>
+            <input id="saExecValueInput" type="number" value="1" min="0" step="0.01" />
+          </div>
+          <div class="field-group">
+            <label for="saExecDeadlineInput">Deadline Timestamp (0 = no expiry)</label>
+            <input id="saExecDeadlineInput" type="number" value="0" min="0" />
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label for="saExecDataInput">Contract Calldata (hex, e.g. 0x for IOTX transfer)</label>
+          <textarea id="saExecDataInput" placeholder="0x">0x</textarea>
+        </div>
+
+        <div class="sandbox-result">
+          <div class="meta-item-label">Computed IntentDigest (bytes32)</div>
+          <div id="saIntentDigestVal" style="word-break:break-all;color:var(--accent-cyan);margin-top:4px;">
+            Compute smart account address to derive IntentDigest
+          </div>
+        </div>
+
+        <div style="display:flex;flex-wrap:wrap;gap:8px;">
+          <button id="saSignIntentBtn" class="btn btn-amber" type="button">
+            Sign Intent (Browser WOTS-SHA256)
+          </button>
+          <button id="saExecuteBtn" class="btn btn-primary" type="button">
+            Execute executeWithCipher
+          </button>
+        </div>
+
+        <div class="field-group">
+          <label for="saExecSigInput">Pluggable Cipher Signature (hex — auto-filled or paste custom ABC / PQ signature)</label>
+          <textarea id="saExecSigInput" placeholder="0x..."></textarea>
+        </div>
+
+        <div id="saActivityLog" class="status-log">Smart Account Wallet ready. Select a registered signature scheme or load the seeded demo.</div>
+      </div>
+    </section>
+  </section>
 
   <!-- Interactive Action Modal -->
   <div id="actionModalBackdrop" class="modal-backdrop">

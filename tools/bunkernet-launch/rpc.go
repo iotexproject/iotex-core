@@ -49,6 +49,7 @@ type TxLog struct {
 // TxReceipt represents a subset of eth_getTransactionReceipt fields.
 type TxReceipt struct {
 	TransactionHash string  `json:"transactionHash"`
+	ContractAddress string  `json:"contractAddress"`
 	BlockNumber     string  `json:"blockNumber"`
 	BlockHash       string  `json:"blockHash"`
 	GasUsed         string  `json:"gasUsed"`
@@ -66,7 +67,7 @@ func NewRPCClient(endpoint string, chainID uint64) *RPCClient {
 	return &RPCClient{
 		Endpoint: endpoint,
 		ChainIDN: chainID,
-		http:     &http.Client{Timeout: 15 * time.Second},
+		http:     &http.Client{Timeout: 95 * time.Second},
 		nonces:   make(map[common.Address]uint64),
 	}
 }
@@ -244,6 +245,44 @@ func (c *RPCClient) GasPrice(ctx context.Context) (*big.Int, error) {
 	return gp, nil
 }
 
+// CodeAt returns the contract bytecode at addr via eth_getCode.
+func (c *RPCClient) CodeAt(ctx context.Context, addr common.Address) ([]byte, error) {
+	raw, err := c.rawCall(ctx, "eth_getCode", addr.Hex(), "latest")
+	if err != nil {
+		return nil, err
+	}
+	var outHex string
+	if err := json.Unmarshal(raw, &outHex); err != nil {
+		return nil, err
+	}
+	return hex.DecodeString(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(outHex), "0x"), "0X"))
+}
+
+// EstimateGas calls eth_estimateGas for the given call/deploy parameters.
+func (c *RPCClient) EstimateGas(ctx context.Context, from common.Address, to *common.Address, value *big.Int, data []byte) (uint64, error) {
+	callObj := map[string]any{
+		"data": "0x" + hex.EncodeToString(data),
+	}
+	if from != (common.Address{}) {
+		callObj["from"] = from.Hex()
+	}
+	if to != nil {
+		callObj["to"] = to.Hex()
+	}
+	if value != nil && value.Sign() > 0 {
+		callObj["value"] = fmt.Sprintf("0x%x", value)
+	}
+	raw, err := c.rawCall(ctx, "eth_estimateGas", callObj, "latest")
+	if err != nil {
+		return 0, err
+	}
+	var hexStr string
+	if err := json.Unmarshal(raw, &hexStr); err != nil {
+		return 0, err
+	}
+	return parseHexUint64(hexStr)
+}
+
 // Call executes an eth_call against to with calldata data and returns the raw output bytes.
 func (c *RPCClient) Call(ctx context.Context, from, to common.Address, data []byte, gas uint64) ([]byte, error) {
 	callObj := map[string]any{
@@ -269,15 +308,24 @@ func (c *RPCClient) Call(ctx context.Context, from, to common.Address, data []by
 
 // SendTx signs an EIP-155 transaction for ChainIDN and submits it via eth_sendRawTransaction.
 func (c *RPCClient) SendTx(ctx context.Context, keyHex string, to common.Address, value *big.Int, data []byte, gasLimit uint64) (common.Hash, error) {
+	return c.SendTxToPtr(ctx, keyHex, &to, value, data, gasLimit)
+}
+
+// SendTxToPtr signs an EIP-155 transaction (contract creation when to is nil) and submits it via eth_sendRawTransaction.
+func (c *RPCClient) SendTxToPtr(ctx context.Context, keyHex string, to *common.Address, value *big.Int, data []byte, gasLimit uint64) (common.Hash, error) {
 	priv, err := crypto.HexToECDSA(strings.TrimPrefix(strings.TrimSpace(keyHex), "0x"))
 	if err != nil {
 		return common.Hash{}, errors.Wrap(err, "parse ecdsa key")
 	}
-	return c.SendTxECDSA(ctx, priv, to, value, data, gasLimit)
+	return c.sendTxECDSAPtr(ctx, priv, to, value, data, gasLimit)
 }
 
 // SendTxECDSA signs and submits a transaction using an ECDSA private key.
 func (c *RPCClient) SendTxECDSA(ctx context.Context, priv *ecdsa.PrivateKey, to common.Address, value *big.Int, data []byte, gasLimit uint64) (common.Hash, error) {
+	return c.sendTxECDSAPtr(ctx, priv, &to, value, data, gasLimit)
+}
+
+func (c *RPCClient) sendTxECDSAPtr(ctx context.Context, priv *ecdsa.PrivateKey, to *common.Address, value *big.Int, data []byte, gasLimit uint64) (common.Hash, error) {
 	from := crypto.PubkeyToAddress(priv.PublicKey)
 	if value == nil {
 		value = big.NewInt(0)
@@ -306,7 +354,7 @@ func (c *RPCClient) SendTxECDSA(ctx context.Context, priv *ecdsa.PrivateKey, to 
 		Nonce:    nonce,
 		GasPrice: gp,
 		Gas:      gasLimit,
-		To:       &to,
+		To:       to,
 		Value:    value,
 		Data:     data,
 	})
@@ -330,6 +378,47 @@ func (c *RPCClient) SendTxECDSA(ctx context.Context, priv *ecdsa.PrivateKey, to 
 		return common.Hash{}, err
 	}
 	return common.HexToHash(txHashHex), nil
+}
+
+// SendSignedTxRaw submits a pre-signed Ethereum transaction verbatim via
+// eth_sendRawTransaction without advancing the client's local nonce cache.
+func (c *RPCClient) SendSignedTxRaw(ctx context.Context, signed *types.Transaction) (common.Hash, error) {
+	if signed == nil {
+		return common.Hash{}, errors.New("nil transaction")
+	}
+	rawTx, err := signed.MarshalBinary()
+	if err != nil {
+		return common.Hash{}, err
+	}
+	raw, err := c.rawCallOnce(ctx, "eth_sendRawTransaction", "0x"+hex.EncodeToString(rawTx))
+	if err != nil {
+		return common.Hash{}, err
+	}
+	var txHashHex string
+	if err := json.Unmarshal(raw, &txHashHex); err != nil {
+		return common.Hash{}, err
+	}
+	return common.HexToHash(txHashHex), nil
+}
+
+// DeployContract deploys initCode via a contract-creation transaction and returns the deployed address and receipt.
+func (c *RPCClient) DeployContract(ctx context.Context, keyHex string, value *big.Int, initCode []byte, gasLimit uint64, timeout time.Duration) (common.Address, *TxReceipt, error) {
+	txHash, err := c.SendTxToPtr(ctx, keyHex, nil, value, initCode, gasLimit)
+	if err != nil {
+		return common.Address{}, nil, err
+	}
+	rcpt, err := c.WaitReceipt(ctx, txHash, timeout)
+	if err != nil {
+		return common.Address{}, rcpt, err
+	}
+	if !common.IsHexAddress(rcpt.ContractAddress) {
+		return common.Address{}, rcpt, errors.Errorf("missing contractAddress in deploy receipt %s", txHash.Hex())
+	}
+	addr := common.HexToAddress(rcpt.ContractAddress)
+	if addr == (common.Address{}) {
+		return common.Address{}, rcpt, errors.Errorf("zero contractAddress in deploy receipt %s", txHash.Hex())
+	}
+	return addr, rcpt, nil
 }
 
 // SendAndWait submits a transaction and waits for a successful receipt.
