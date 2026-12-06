@@ -140,7 +140,7 @@ func protectedCandidateBucket(sr protocol.StateReader, index uint64) (*Candidate
 	}
 	return nil, nil
 }
-func (csm *candSM) checkCandidateBucketWrite(index uint64, prior, next *VoteBucket) error {
+func (csm *candSM) checkCandidateBucketWrite(index uint64, prior, next *VoteBucket, auth bucketAuth) error {
 	if !csm.candidateGuardEnforced {
 		return nil
 	}
@@ -148,7 +148,8 @@ func (csm *candSM) checkCandidateBucketWrite(index uint64, prior, next *VoteBuck
 	if err != nil || e == nil {
 		return err
 	}
-	if next != nil && prior != nil && changedFields(prior, next)&^fieldStakedAmount == 0 && next.StakedAmount.Cmp(prior.StakedAmount) >= 0 {
+	if next != nil && prior != nil && changedFields(prior, next)&^fieldStakedAmount == 0 &&
+		(next.StakedAmount.Cmp(prior.StakedAmount) >= 0 || (auth.protocolSlash && next.StakedAmount.Cmp(prior.StakedAmount) <= 0 && next.StakedAmount.Sign() >= 0)) {
 		return nil
 	}
 	return candguard.ErrCandidateGuarded
@@ -194,7 +195,7 @@ func (csm *candSM) PutState(v interface{}, opts ...protocol.StateOption) (uint64
 				if err != nil && errors.Cause(err) != state.ErrStateNotExist {
 					return 0, err
 				}
-				if err := csm.checkCandidateBucketWrite(index, prior, next); err != nil {
+				if err := csm.checkCandidateBucketWrite(index, prior, next, legacyAuth); err != nil {
 					return 0, err
 				}
 			}

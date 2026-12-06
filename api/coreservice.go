@@ -1443,6 +1443,7 @@ func (core *coreService) BlockByHash(blkHash string) (*apitypes.BlockWithReceipt
 	if err != nil {
 		return nil, errors.Wrap(ErrNotFound, err.Error())
 	}
+	blk = core.resolveBlockProducerCopy(blk)
 	receipts, err := core.dao.GetReceipts(blk.Height())
 	if err != nil {
 		return nil, errors.Wrap(ErrNotFound, err.Error())
@@ -1485,6 +1486,51 @@ func (core *coreService) BlockByHeight(height uint64) (*apitypes.BlockWithReceip
 	return core.getBlockByHeight(height)
 }
 
+func (core *coreService) producerAddressForBlock(blk *block.Block) address.Address {
+	if blk == nil {
+		return nil
+	}
+	if pk := blk.PublicKey(); pk != nil {
+		return pk.Address()
+	}
+	if opStr := blk.Header.ProducerAddress(); opStr != "" {
+		if opAddr, err := address.FromString(opStr); err == nil {
+			return opAddr
+		}
+	}
+	if blk.Height() == 0 || blk.Header.HasClassicalPubKey() || !blk.Header.HasProducerCandidateID() || core.bc == nil {
+		return nil
+	}
+	hdr, err := core.bc.BlockHeaderByHeight(blk.Height())
+	if err != nil || hdr == nil {
+		return nil
+	}
+	if opStr := hdr.ProducerAddress(); opStr != "" {
+		if opAddr, err := address.FromString(opStr); err == nil {
+			return opAddr
+		}
+	}
+	return nil
+}
+
+func (core *coreService) resolveBlockProducerCopy(blk *block.Block) *block.Block {
+	if blk == nil || blk.Height() == 0 || blk.Header.HasClassicalPubKey() || !blk.Header.HasProducerCandidateID() || blk.Header.ProducerAddress() != "" || core.bc == nil {
+		return blk
+	}
+	hdr, err := core.bc.BlockHeaderByHeight(blk.Height())
+	if err != nil || hdr == nil {
+		return blk
+	}
+	if opStr := hdr.ProducerAddress(); opStr != "" {
+		if opAddr, err := address.FromString(opStr); err == nil {
+			clone := *blk
+			clone.Header.SetProducerAddress(opAddr)
+			return &clone
+		}
+	}
+	return blk
+}
+
 func (core *coreService) getBlockByHeight(height uint64) (*apitypes.BlockWithReceipts, error) {
 	if height > core.bc.TipHeight() {
 		return nil, ErrNotFound
@@ -1493,6 +1539,7 @@ func (core *coreService) getBlockByHeight(height uint64) (*apitypes.BlockWithRec
 	if err != nil {
 		return nil, errors.Wrap(ErrNotFound, err.Error())
 	}
+	blk = core.resolveBlockProducerCopy(blk)
 	receipts := []*action.Receipt{}
 	if blk.Height() > 0 {
 		var err error
@@ -2259,11 +2306,12 @@ func (core *coreService) TraceTransaction(ctx context.Context, actHash string, c
 		return nil, nil, nil, err
 	}
 	g := core.bc.Genesis()
+	producerAddr := core.producerAddressForBlock(blk)
 	ctx = protocol.WithBlockCtx(ctx, protocol.BlockCtx{
 		BlockHeight:    blk.Height(),
 		BlockTimeStamp: blk.Timestamp(),
 		GasLimit:       g.BlockGasLimitByHeight(blk.Height()),
-		Producer:       blk.PublicKey().Address(),
+		Producer:       producerAddr,
 		Simulate:       true,
 	})
 	ctx = protocol.WithRegistry(ctx, core.registry)
@@ -2518,11 +2566,12 @@ func (core *coreService) traceBlock(ctx context.Context, blk *block.Block, confi
 		return nil, nil, nil, err
 	}
 	g := core.bc.Genesis()
+	producerAddr := core.producerAddressForBlock(blk)
 	ctx = protocol.WithBlockCtx(ctx, protocol.BlockCtx{
 		BlockHeight:    blk.Height(),
 		BlockTimeStamp: blk.Timestamp(),
 		GasLimit:       g.BlockGasLimitByHeight(blk.Height()),
-		Producer:       blk.PublicKey().Address(),
+		Producer:       producerAddr,
 		Simulate:       true,
 	})
 	ctx = protocol.WithRegistry(ctx, core.registry)

@@ -447,6 +447,10 @@ func prepareBackoffDelay(n int) time.Duration {
 	return delay
 }
 
+type preCommitShortcutPolicy interface {
+	AllowPreCommitShortcut(height uint64) bool
+}
+
 func (m *ConsensusFSM) prepare(evt fsm.Event) (fsm.State, error) {
 	if err := m.ctx.Prepare(); err != nil {
 		m.ctx.Logger().Error("Error during prepare", zap.Error(err))
@@ -475,18 +479,24 @@ func (m *ConsensusFSM) prepare(evt fsm.Event) (fsm.State, error) {
 
 	h := m.ctx.Height()
 	ttl := m.ctx.AcceptBlockTTL(h) - overtime
+	allowPreCommitShortcut := true
+	if policy, ok := m.ctx.(preCommitShortcutPolicy); ok {
+		allowPreCommitShortcut = policy.AllowPreCommitShortcut(h)
+	}
 	// Setup timeouts
-	if preCommitEndorsements := m.ctx.PreCommitEndorsement(); preCommitEndorsements != nil {
-		height := m.ctx.Height()
-		cEvt := m.ctx.NewConsensusEvent(eBroadcastPreCommitEndorsement, preCommitEndorsements)
-		m.delayProduce(ttl, cEvt...)
-		ttl += m.ctx.AcceptProposalEndorsementTTL(height)
-		m.delayProduce(ttl, cEvt...)
-		ttl += m.ctx.AcceptLockEndorsementTTL(height)
-		m.delayProduce(ttl, cEvt...)
-		ttl += m.ctx.CommitTTL(height)
-		m.produceConsensusEvent(eStopReceivingPreCommitEndorsement, ttl)
-		return sAcceptPreCommitEndorsement, nil
+	if allowPreCommitShortcut {
+		if preCommitEndorsements := m.ctx.PreCommitEndorsement(); preCommitEndorsements != nil {
+			height := m.ctx.Height()
+			cEvt := m.ctx.NewConsensusEvent(eBroadcastPreCommitEndorsement, preCommitEndorsements)
+			m.delayProduce(ttl, cEvt...)
+			ttl += m.ctx.AcceptProposalEndorsementTTL(height)
+			m.delayProduce(ttl, cEvt...)
+			ttl += m.ctx.AcceptLockEndorsementTTL(height)
+			m.delayProduce(ttl, cEvt...)
+			ttl += m.ctx.CommitTTL(height)
+			m.produceConsensusEvent(eStopReceivingPreCommitEndorsement, ttl)
+			return sAcceptPreCommitEndorsement, nil
+		}
 	}
 	m.produceConsensusEvent(eFailedToReceiveBlock, ttl)
 	ttl += m.ctx.AcceptProposalEndorsementTTL(h)

@@ -362,6 +362,7 @@ type (
 		CandCenterHasAlias              CheckFunc
 		CandidateWithoutIdentity        CheckFunc
 		CandidateWithoutIdentityStorage CheckFunc
+		EnableQConStageA                CheckFunc
 	}
 )
 
@@ -614,6 +615,9 @@ func WithFeatureWithHeightCtx(ctx context.Context) context.Context {
 			},
 			CandidateWithoutIdentityStorage: func(height uint64) bool {
 				return !g.IsYap(height)
+			},
+			EnableQConStageA: func(height uint64) bool {
+				return g.IsQConStageA(height)
 			},
 		},
 	)

@@ -803,6 +803,17 @@ func (ctx *rollDPoSCtx) WaitUntilRoundStart() time.Duration {
 	return overTime
 }
 
+// AllowPreCommitShortcut reports whether prepare may skip directly to
+// sAcceptPreCommitEndorsement when this node already signed COMMIT at height.
+// IIP-66 requires a single-round COMMIT quorum, so skipping PROPOSAL and LOCK
+// in later rounds deadlocks whenever fewer than 2/3+1 validators reached COMMIT
+// in the earlier round.
+func (ctx *rollDPoSCtx) AllowPreCommitShortcut(height uint64) bool {
+	ctx.mutex.RLock()
+	defer ctx.mutex.RUnlock()
+	return !ctx.qconActive(height)
+}
+
 func (ctx *rollDPoSCtx) PreCommitEndorsement() interface{} {
 	ctx.mutex.RLock()
 	defer ctx.mutex.RUnlock()
@@ -1739,9 +1750,15 @@ func (ctx *rollDPoSCtx) verifyStageBPolPairing(
 	if proposal == nil || proposal.block == nil || len(proposal.proofOfLock) == 0 || len(proposal.proofOfLock) != len(proposal.pqProofOfLock) {
 		return errors.Wrap(ErrInsufficientEndorsements, "Stage B proof of lock count mismatch")
 	}
+	if proposal.proofOfLock[0] == nil || proposal.proofOfLock[0].Timestamp().UnixNano() < 0 {
+		return errors.New("invalid classical endorsement in Stage B proof of lock")
+	}
 	height := proposal.block.Height()
 	interval := ctx.BlockInterval(height)
-	tmp, err := rc.NewRound(height, interval, ctx.round.StartTime(), nil)
+	// Anchor the temporary validation round on the proof-of-lock timestamp rather
+	// than ctx.round.StartTime(), which may still belong to height-1 when a
+	// proposal arrives before Prepare() advances ctx.round.
+	tmp, err := rc.NewRound(height, interval, proposal.proofOfLock[0].Timestamp(), nil)
 	if err != nil {
 		return err
 	}

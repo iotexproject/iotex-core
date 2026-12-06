@@ -50,6 +50,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/blockindex"
 	"github.com/iotexproject/iotex-core/v2/db"
+	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/qcon"
 	"github.com/iotexproject/iotex-core/v2/server/itx/nodestats"
 	"github.com/iotexproject/iotex-core/v2/state"
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
@@ -1245,4 +1246,48 @@ func TestTipHeight(t *testing.T) {
 		indexer.EXPECT().Height().Return(uint64(0), errors.New("boom")).Times(1)
 		require.Equal(uint64(100), cs.TipHeight())
 	})
+}
+
+func TestProducerAddressForBlockStageC(t *testing.T) {
+	require := require.New(t)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	bc := mock_blockchain.NewMockBlockchain(ctrl)
+	cs := &coreService{bc: bc}
+	expectedKey := identityset.PrivateKey(3)
+	expectedAddr := expectedKey.PublicKey().Address()
+
+	built, err := block.NewBuilder(block.NewRunnableActionsBuilder().Build()).
+		SetHeight(50).
+		SetTimestamp(time.Unix(100, 0)).
+		SignAndBuild(expectedKey)
+	require.NoError(err)
+	blk := &built
+	blk.Header.ClearClassicalSignature()
+
+	resolvedHdr := &block.Header{}
+	resolvedHdr.SetProducerAddress(expectedAddr)
+
+	// Without ProducerCandidateID, resolver is a no-op.
+	require.Nil(cs.producerAddressForBlock(blk))
+
+	var candID [20]byte
+	copy(candID[:], expectedAddr.Bytes())
+	blkStageC := block.NewBuilder(block.NewRunnableActionsBuilder().Build()).
+		SetHeight(50).
+		SetTimestamp(time.Unix(100, 0)).
+		BuildStageC(nil, candID, qcon.HeaderSigV2{})
+
+	bc.EXPECT().BlockHeaderByHeight(uint64(50)).Return(resolvedHdr, nil).Times(2)
+	got := cs.producerAddressForBlock(&blkStageC)
+	require.NotNil(got)
+	require.Equal(expectedAddr.String(), got.String())
+	// Cached block header must not be mutated in place.
+	require.Empty(blkStageC.Header.ProducerAddress())
+
+	copied := cs.resolveBlockProducerCopy(&blkStageC)
+	require.NotSame(&blkStageC, copied)
+	require.Equal(expectedAddr.String(), copied.Header.ProducerAddress())
+	require.Empty(blkStageC.Header.ProducerAddress())
 }

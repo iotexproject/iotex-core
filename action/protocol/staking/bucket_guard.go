@@ -118,15 +118,20 @@ func deleteBucketGuardWithBucket(ctx context.Context, sm protocol.StateManager, 
 }
 
 // bucketAuth is the authority under which a native bucket is written
-// (IIP-65 §10). The zero value, legacyAuth, is any authority other than the
-// guard: the owner's ECDSA key, a deposit, or a protocol rule. On a guarded
-// bucket it may only add to the staked amount. A guard grant authorizes the
-// changes of the one verified operation it was issued for.
+// (IIP-65 §10). The zero value, legacyAuth, is any user authority other than
+// the guard (owner's ECDSA key or a deposit); on a guarded bucket it may only
+// add to the staked amount. slashAuth is package-private protocol authority for
+// unproductive-delegate slashing (decreasing only StakedAmount). A guard grant
+// authorizes the changes of the one verified operation it was issued for.
 type bucketAuth struct {
-	grant *bucketguard.Grant
+	grant         *bucketguard.Grant
+	protocolSlash bool
 }
 
-var legacyAuth = bucketAuth{}
+var (
+	legacyAuth = bucketAuth{}
+	slashAuth  = bucketAuth{protocolSlash: true}
+)
 
 func guardAuth(g *bucketguard.Grant) bucketAuth { return bucketAuth{grant: g} }
 
@@ -194,7 +199,7 @@ var guardedOpFields = map[bucketguard.Op]bucketField{
 // authority may only add to the staked amount, and a guard grant only covers
 // its own bucket, counters and operation.
 func (csm *candSM) checkBucketWrite(index uint64, prior, next *VoteBucket, auth bucketAuth) error {
-	if err := csm.checkCandidateBucketWrite(index, prior, next); err != nil {
+	if err := csm.checkCandidateBucketWrite(index, prior, next, auth); err != nil {
 		return err
 	}
 	if !csm.guardEnforced {
@@ -218,7 +223,8 @@ func (csm *candSM) checkBucketWrite(index uint64, prior, next *VoteBucket, auth 
 		}
 		return guardReceiptError(errors.Wrapf(bucketguard.ErrBucketGuarded, "%s may not make this change to bucket %d", op, index))
 	}
-	if next != nil && changedFields(prior, next)&^fieldStakedAmount == 0 && next.StakedAmount.Cmp(prior.StakedAmount) >= 0 {
+	if next != nil && changedFields(prior, next)&^fieldStakedAmount == 0 &&
+		(next.StakedAmount.Cmp(prior.StakedAmount) >= 0 || (auth.protocolSlash && next.StakedAmount.Sign() >= 0)) {
 		return nil
 	}
 	return guardReceiptError(errors.Wrapf(bucketguard.ErrBucketGuarded, "bucket %d", index))
