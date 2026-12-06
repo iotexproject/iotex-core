@@ -106,7 +106,7 @@ func abiHeadSize(t abi.Type, depth int) (int, bool) {
 	if depth > maxABINestingDepth {
 		return 0, false
 	}
-	if abiIsDynamic(t, depth) {
+	if abiIsDynamic(t, 0) {
 		return 32, true
 	}
 	switch t.T {
@@ -239,7 +239,7 @@ func abiValidateStatic(t abi.Type, word []byte, depth int) error {
 	}
 }
 
-func abiValidateDynamicTail(t abi.Type, tail []byte, depth int) (int, error) {
+func abiValidateDynamicTail(t abi.Type, tail []byte, depth int, maxSliceLen uint64) (int, error) {
 	if depth > maxABINestingDepth {
 		return 0, ErrInvalidInput
 	}
@@ -265,29 +265,30 @@ func abiValidateDynamicTail(t abi.Type, tail []byte, depth int) (int, error) {
 			return 0, ErrInvalidInput
 		}
 		cnt, ok := abiWordUint64(tail[:32])
-		if !ok || cnt > ActiveDelegateCount {
+		if !ok || (maxSliceLen > 0 && cnt > maxSliceLen) {
 			return 0, ErrInvalidInput
 		}
-		n := int(cnt)
 		body := tail[32:]
 		if abiIsDynamic(*t.Elem, 0) {
-			elemHeads := 32 * n
-			if len(body) < elemHeads {
+			if cnt > uint64(len(body))/32 {
 				return 0, ErrInvalidInput
 			}
+			n := int(cnt)
+			elemHeads := 32 * n
 			headPos := 0
 			innerCursor := elemHeads
 			for i := 0; i < n; i++ {
-				if err := abiStepField(*t.Elem, body, &headPos, &innerCursor, depth+1); err != nil {
+				if err := abiStepField(*t.Elem, body, &headPos, &innerCursor, depth+1, maxSliceLen); err != nil {
 					return 0, err
 				}
 			}
 			return 32 + innerCursor, nil
 		}
 		esz, ok := abiHeadSize(*t.Elem, depth+1)
-		if !ok || esz*n > len(body) {
+		if !ok || esz == 0 || cnt > uint64(len(body))/uint64(esz) {
 			return 0, ErrInvalidInput
 		}
+		n := int(cnt)
 		for i := 0; i < n; i++ {
 			if err := abiValidateStatic(*t.Elem, body[i*esz:(i+1)*esz], depth+1); err != nil {
 				return 0, err
@@ -295,7 +296,7 @@ func abiValidateDynamicTail(t abi.Type, tail []byte, depth int) (int, error) {
 		}
 		return 32 + n*esz, nil
 	case abi.ArrayTy:
-		if t.Elem == nil || t.Size < 0 || t.Size > ActiveDelegateCount {
+		if t.Elem == nil || t.Size < 0 || t.Size > maxABIPayloadBytes/32 {
 			return 0, ErrInvalidInput
 		}
 		elemHeads := 32 * t.Size
@@ -305,7 +306,7 @@ func abiValidateDynamicTail(t abi.Type, tail []byte, depth int) (int, error) {
 		headPos := 0
 		innerCursor := elemHeads
 		for i := 0; i < t.Size; i++ {
-			if err := abiStepField(*t.Elem, tail, &headPos, &innerCursor, depth+1); err != nil {
+			if err := abiStepField(*t.Elem, tail, &headPos, &innerCursor, depth+1, maxSliceLen); err != nil {
 				return 0, err
 			}
 		}
@@ -325,7 +326,7 @@ func abiValidateDynamicTail(t abi.Type, tail []byte, depth int) (int, error) {
 		headPos := 0
 		innerCursor := headSize
 		for _, elem := range t.TupleElems {
-			if err := abiStepField(*elem, tail, &headPos, &innerCursor, depth+1); err != nil {
+			if err := abiStepField(*elem, tail, &headPos, &innerCursor, depth+1, maxSliceLen); err != nil {
 				return 0, err
 			}
 		}
@@ -335,7 +336,7 @@ func abiValidateDynamicTail(t abi.Type, tail []byte, depth int) (int, error) {
 	}
 }
 
-func abiStepField(t abi.Type, frame []byte, headPos, cursor *int, depth int) error {
+func abiStepField(t abi.Type, frame []byte, headPos, cursor *int, depth int, maxSliceLen uint64) error {
 	if abiIsDynamic(t, 0) {
 		if *headPos+32 > len(frame) {
 			return ErrInvalidInput
@@ -344,7 +345,7 @@ func abiStepField(t abi.Type, frame []byte, headPos, cursor *int, depth int) err
 		if !ok || off != uint64(*cursor) || *cursor > len(frame) {
 			return ErrInvalidInput
 		}
-		consumed, err := abiValidateDynamicTail(t, frame[*cursor:], depth)
+		consumed, err := abiValidateDynamicTail(t, frame[*cursor:], depth, maxSliceLen)
 		if err != nil {
 			return err
 		}
@@ -363,9 +364,7 @@ func abiStepField(t abi.Type, frame []byte, headPos, cursor *int, depth int) err
 	return nil
 }
 
-// validateCanonicalABI verifies canonical ABI encoding, monotonic non-overlapping offsets,
-// zero-padded tails/scalars, and bounded dynamic slices with zero heap allocations.
-func validateCanonicalABI(args abi.Arguments, raw []byte) error {
+func validateCanonicalABIWithMaxSlice(args abi.Arguments, raw []byte, maxSliceLen uint64) error {
 	if len(raw) > maxABIPayloadBytes || len(raw)%32 != 0 {
 		return ErrInvalidInput
 	}
@@ -383,7 +382,7 @@ func validateCanonicalABI(args abi.Arguments, raw []byte) error {
 	headPos := 0
 	cursor := headSize
 	for _, arg := range args {
-		if err := abiStepField(arg.Type, raw, &headPos, &cursor, 0); err != nil {
+		if err := abiStepField(arg.Type, raw, &headPos, &cursor, 0, maxSliceLen); err != nil {
 			return err
 		}
 	}
@@ -391,6 +390,12 @@ func validateCanonicalABI(args abi.Arguments, raw []byte) error {
 		return ErrInvalidInput
 	}
 	return nil
+}
+
+// ValidateCanonicalABI verifies canonical ABI encoding, monotonic non-overlapping offsets,
+// and zero-padded tails/scalars with zero heap allocations.
+func ValidateCanonicalABI(args abi.Arguments, raw []byte) error {
+	return validateCanonicalABIWithMaxSlice(args, raw, 0)
 }
 
 func checkPrecompileInputGas(hasLimit bool, gasLimit uint64, inputLen int) (uint64, error) {
@@ -454,7 +459,7 @@ func decodeCall(a *abi.ABI, input []byte) (*abi.Method, []any, error) {
 	if !ok {
 		return nil, nil, ErrInvalidInput
 	}
-	if e := validateCanonicalABI(m.Inputs, input[4:]); e != nil {
+	if e := validateCanonicalABIWithMaxSlice(m.Inputs, input[4:], ActiveDelegateCount); e != nil {
 		return nil, nil, ErrInvalidInput
 	}
 	v, e := m.Inputs.Unpack(input[4:])
@@ -479,7 +484,7 @@ func arguments(types ...string) abi.Arguments {
 	return a
 }
 func unpack(a abi.Arguments, b []byte) ([]any, error) {
-	if e := validateCanonicalABI(a, b); e != nil {
+	if e := validateCanonicalABIWithMaxSlice(a, b, ActiveDelegateCount); e != nil {
 		return nil, ErrInvalidInput
 	}
 	v, e := a.Unpack(b)

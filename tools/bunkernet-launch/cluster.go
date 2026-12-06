@@ -624,6 +624,13 @@ func (c *Cluster) handleRelayCipherTx(limiter *relayRateLimiter, bodyReadTimeout
 		}
 		_ = rc.SetReadDeadline(time.Time{})
 
+		release, ok := limiter.tryAcquire()
+		if !ok {
+			writeJSONError(w, http.StatusTooManyRequests, "relayer rate limit exceeded; retry shortly")
+			return
+		}
+		defer release()
+
 		var req relayTxRequest
 		dec := json.NewDecoder(bytes.NewReader(bodyBytes))
 		dec.DisallowUnknownFields()
@@ -674,13 +681,7 @@ func (c *Cluster) handleRelayCipherTx(limiter *relayRateLimiter, bodyReadTimeout
 				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("relay createAccount funding capped at %d IOTX", maxRelayCreateValueIOTX))
 				return
 			}
-			args, uerr := createMethod.Inputs.Unpack(data[4:])
-			if uerr != nil {
-				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid createAccount args: %v", uerr))
-				return
-			}
-			repacked, perr := createMethod.Inputs.Pack(args...)
-			if perr != nil || !bytes.Equal(repacked, data[4:]) {
+			if err := bunkernet.ValidateCanonicalABI(createMethod.Inputs, data[4:]); err != nil {
 				writeJSONError(w, http.StatusBadRequest, "non-canonical createAccount calldata")
 				return
 			}
@@ -694,13 +695,7 @@ func (c *Cluster) handleRelayCipherTx(limiter *relayRateLimiter, bodyReadTimeout
 			if bytes.Equal(sel, execBatchMethod.ID) {
 				method = execBatchMethod
 			}
-			args, uerr := method.Inputs.Unpack(data[4:])
-			if uerr != nil {
-				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid %s args: %v", method.Name, uerr))
-				return
-			}
-			repacked, perr := method.Inputs.Pack(args...)
-			if perr != nil || !bytes.Equal(repacked, data[4:]) {
+			if err := bunkernet.ValidateCanonicalABI(method.Inputs, data[4:]); err != nil {
 				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("non-canonical %s calldata", method.Name))
 				return
 			}
@@ -711,15 +706,10 @@ func (c *Cluster) handleRelayCipherTx(limiter *relayRateLimiter, bodyReadTimeout
 			return
 		}
 
-		release, ok := limiter.tryAcquire()
-		if !ok {
-			writeJSONError(w, http.StatusTooManyRequests, "relayer rate limit exceeded; retry shortly")
-			return
-		}
-		defer release()
-
 		if isExecCall {
-			code, cerr := c.RPC.CodeAt(r.Context(), toAddr)
+			codeCtx, codeCancel := context.WithTimeout(r.Context(), 10*time.Second)
+			code, cerr := c.RPC.CodeAt(codeCtx, toAddr)
+			codeCancel()
 			if cerr != nil {
 				writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("verify smart account code: %v", cerr))
 				return

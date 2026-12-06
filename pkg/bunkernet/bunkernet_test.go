@@ -16,6 +16,7 @@ import (
 	"sort"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto"
@@ -1823,7 +1824,7 @@ func TestCanonicalABIRejectsAliasedExpansionBombs(t *testing.T) {
 			method, err := RegistryABI.MethodById(tc.input[:4])
 			require.NoError(t, err)
 			require.Zero(t, testing.AllocsPerRun(50, func() {
-				if vErr := validateCanonicalABI(method.Inputs, tc.input[4:]); vErr == nil {
+				if vErr := ValidateCanonicalABI(method.Inputs, tc.input[4:]); vErr == nil {
 					t.Fatal("expected canonical validation failure")
 				}
 			}))
@@ -1990,7 +1991,7 @@ func TestCanonicalABIRejectsAliasedExpansionBombs(t *testing.T) {
 	require.LessOrEqual(t, len(maxValidGov)-4, maxABIPayloadBytes)
 	enactMethod := RegistryABI.Methods["enactGovernedSchemeByQuorum"]
 	require.Zero(t, testing.AllocsPerRun(10, func() {
-		if vErr := validateCanonicalABI(enactMethod.Inputs, maxValidGov[4:]); vErr != nil {
+		if vErr := ValidateCanonicalABI(enactMethod.Inputs, maxValidGov[4:]); vErr != nil {
 			t.Fatal(vErr)
 		}
 	}))
@@ -2082,4 +2083,102 @@ func TestPQVerifierMalformedZeroAllocAndProportionalGas(t *testing.T) {
 	require.Equal(t, ^uint64(0), basePrecompileGas(true, -1))
 	require.Equal(t, ^uint64(0), basePrecompileGas(true, maxInt))
 	require.Equal(t, ^uint64(0), pqAdmissionGas(-1))
+}
+
+func TestValidateCanonicalABISliceOfDynamicTuples(t *testing.T) {
+	callsTy, err := abi.NewType("tuple[]", "", []abi.ArgumentMarshaling{
+		{Name: "to", Type: "address"},
+		{Name: "value", Type: "uint256"},
+		{Name: "data", Type: "bytes"},
+	})
+	require.NoError(t, err)
+	u64Ty, err := abi.NewType("uint64", "", nil)
+	require.NoError(t, err)
+	bytesTy, err := abi.NewType("bytes", "", nil)
+	require.NoError(t, err)
+	batchArgs := abi.Arguments{
+		{Name: "calls", Type: callsTy},
+		{Name: "deadline", Type: u64Ty},
+		{Name: "sig", Type: bytesTy},
+	}
+
+	type testCall struct {
+		To    common.Address `abi:"to"`
+		Value *big.Int       `abi:"value"`
+		Data  []byte         `abi:"data"`
+	}
+
+	// Valid batch of Call tuples passes with 0 heap allocations.
+	validBatch, err := batchArgs.Pack([]testCall{
+		{To: common.HexToAddress("0x1111111111111111111111111111111111111111"), Value: big.NewInt(0), Data: []byte{0x01, 0x02}},
+		{To: common.HexToAddress("0x2222222222222222222222222222222222222222"), Value: big.NewInt(42), Data: bytes.Repeat([]byte{0xcd}, 64)},
+	}, uint64(1700002000), bytes.Repeat([]byte{0x55}, 96))
+	require.NoError(t, err)
+	require.Zero(t, testing.AllocsPerRun(20, func() {
+		if vErr := ValidateCanonicalABI(batchArgs, validBatch); vErr != nil {
+			t.Fatal(vErr)
+		}
+	}))
+
+	// Valid 30-call canonical Call[] batch (>24 calls) also passes with 0 heap allocations.
+	largeValidCalls := make([]testCall, 30)
+	for i := range largeValidCalls {
+		largeValidCalls[i] = testCall{
+			To:    common.BigToAddress(big.NewInt(int64(i + 1))),
+			Value: big.NewInt(int64(i)),
+			Data:  []byte{byte(i)},
+		}
+	}
+	validLargeBatch, err := batchArgs.Pack(largeValidCalls, uint64(1700002000), bytes.Repeat([]byte{0x55}, 96))
+	require.NoError(t, err)
+	require.Zero(t, testing.AllocsPerRun(20, func() {
+		if vErr := ValidateCanonicalABI(batchArgs, validLargeBatch); vErr != nil {
+			t.Fatal(vErr)
+		}
+	}))
+
+	// 1,800-tuple aliased Call[] bomb (and 24-tuple aliased bomb) pointing to one 60 KiB Call.data payload.
+	sharedData := bytes.Repeat([]byte{0xab}, 60<<10)
+	buildAliasedCallBatch := func(count int) []byte {
+		elemSize := 32*3 + 32 + len(sharedData)
+		sigOff := 96 + 32 + count*32 + elemSize
+		raw := make([]byte, 0, sigOff+64)
+		raw = append(raw, abiWordU64(96)...)         // calls offset
+		raw = append(raw, abiWordU64(1700002000)...) // deadline
+		raw = append(raw, abiWordU64(uint64(sigOff))...)
+		raw = append(raw, abiWordU64(uint64(count))...)
+		aliasElemOff := abiWordU64(uint64(count) * 32)
+		for i := 0; i < count; i++ {
+			raw = append(raw, aliasElemOff...)
+		}
+		// Single Call tuple at aliasElemOff: (address, uint256, bytes)
+		raw = append(raw, common.LeftPadBytes([]byte{0x11}, 32)...)
+		raw = append(raw, abiWordU64(0)...)
+		raw = append(raw, abiWordU64(96)...)
+		raw = append(raw, abiWordU64(uint64(len(sharedData)))...)
+		raw = append(raw, sharedData...)
+		// Trailing sig bytes
+		raw = append(raw, abiWordU64(32)...)
+		raw = append(raw, make([]byte, 32)...)
+		return raw
+	}
+
+	for _, count := range []int{1800, ActiveDelegateCount} {
+		bomb := buildAliasedCallBatch(count)
+		require.Zero(t, testing.AllocsPerRun(20, func() {
+			if vErr := ValidateCanonicalABI(batchArgs, bomb); vErr == nil {
+				t.Fatalf("expected aliased Call[] bomb (%d tuples) to be rejected", count)
+			}
+		}))
+	}
+
+	// Non-canonical high byte in Call.to address and non-zero padding in Call.data fail cleanly with 0 allocs.
+	dirtyTupleAddr := bytes.Clone(validBatch)
+	dirtyTupleAddr[96+32+64] = 0x01 // high byte of Call[0].To
+	require.ErrorIs(t, ValidateCanonicalABI(batchArgs, dirtyTupleAddr), ErrInvalidInput)
+
+	dirtyTuplePad := bytes.Clone(validBatch)
+	// Call[0].Data has 2 bytes -> 30 zero padding bytes precede Call[1]; corrupt the padding byte.
+	dirtyTuplePad[96+32+64+96+32+31] = 0xff
+	require.ErrorIs(t, ValidateCanonicalABI(batchArgs, dirtyTuplePad), ErrInvalidInput)
 }

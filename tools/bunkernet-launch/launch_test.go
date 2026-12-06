@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -24,6 +25,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -874,7 +876,9 @@ func TestArenaSecurityMiddlewareAndRelayValidation(t *testing.T) {
 	r.Error(err)
 
 	// Spin up an upstream RPC mock that emits wildcard CORS to verify Arena strips it.
+	var upstreamHits atomic.Int64
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		upstreamHits.Add(1)
 		_, _ = io.ReadAll(req.Body)
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Content-Type", "application/json")
@@ -1066,4 +1070,94 @@ func TestArenaSecurityMiddlewareAndRelayValidation(t *testing.T) {
 	r.NoError(err)
 	_ = respTrailGarbage.Body.Close()
 	r.Equal(http.StatusBadRequest, respTrailGarbage.StatusCode)
+
+	// 9. Reject 240 KiB executeBatchWithCipher payload with 1,800 aliased Call tuples with 400 Bad Request,
+	// 0 heap allocations in ABI validation, and 0 upstream RPC calls (no Unpack/Pack amplification).
+	execBatchMethod := account.AccountABI.Methods["executeBatchWithCipher"]
+	buildRelayBatchBomb := func(tupleCount int, sharedBytes []byte) []byte {
+		w64 := func(v uint64) []byte {
+			w := make([]byte, 32)
+			binary.BigEndian.PutUint64(w[24:], v)
+			return w
+		}
+		paddedData := ((len(sharedBytes) + 31) / 32) * 32
+		sigOff := 96 + 32 + tupleCount*32 + 96 + 32 + paddedData
+		cd := make([]byte, 0, 4+sigOff+64)
+		cd = append(cd, execBatchMethod.ID...)
+		cd = append(cd, w64(96)...)         // calls offset
+		cd = append(cd, w64(1700002000)...) // deadline
+		cd = append(cd, w64(uint64(sigOff))...)
+		cd = append(cd, w64(uint64(tupleCount))...)
+		aliasOff := w64(uint64(tupleCount) * 32)
+		for i := 0; i < tupleCount; i++ {
+			cd = append(cd, aliasOff...)
+		}
+		cd = append(cd, common.LeftPadBytes([]byte{0x33}, 32)...) // Call.to
+		cd = append(cd, w64(0)...)                                // Call.value
+		cd = append(cd, w64(96)...)                               // Call.data offset
+		cd = append(cd, w64(uint64(len(sharedBytes)))...)
+		cd = append(cd, sharedBytes...)
+		cd = append(cd, make([]byte, paddedData-len(sharedBytes))...)
+		cd = append(cd, w64(32)...) // trailing sig
+		cd = append(cd, make([]byte, 32)...)
+		return cd
+	}
+
+	sharedCallData := bytes.Repeat([]byte{0x42}, 60<<10)
+	bomb1800 := buildRelayBatchBomb(1800, sharedCallData)
+	bombJSON := fmt.Sprintf(`{"to":"0x8888888888888888888888888888888888888888","data":"0x%x"}`, bomb1800)
+	r.Greater(len(bombJSON), 230<<10)
+	r.Less(len(bombJSON), maxRelayRequestBodyBytes)
+	r.Zero(testing.AllocsPerRun(20, func() {
+		if vErr := bunkernet.ValidateCanonicalABI(execBatchMethod.Inputs, bomb1800[4:]); vErr == nil {
+			t.Fatal("expected ValidateCanonicalABI to reject 1800-tuple aliased bomb")
+		}
+	}))
+
+	hitsBefore := upstreamHits.Load()
+	reqBatchBomb, _ := http.NewRequest(http.MethodPost, c.ArenaURL+"/api/relay-cipher-tx", strings.NewReader(bombJSON))
+	respBatchBomb, err := client.Do(reqBatchBomb)
+	r.NoError(err)
+	_ = respBatchBomb.Body.Close()
+	r.Equal(http.StatusBadRequest, respBatchBomb.StatusCode)
+	r.Equal(hitsBefore, upstreamHits.Load(), "rejected aliased ABI bomb must not reach upstream RPC")
+
+	// Also reject a 24-tuple aliased executeBatchWithCipher bomb with 400 and 0 RPC hits.
+	bomb24 := buildRelayBatchBomb(bunkernet.ActiveDelegateCount, sharedCallData)
+	bomb24JSON := fmt.Sprintf(`{"to":"0x8888888888888888888888888888888888888888","data":"0x%x"}`, bomb24)
+	r.Zero(testing.AllocsPerRun(20, func() {
+		if vErr := bunkernet.ValidateCanonicalABI(execBatchMethod.Inputs, bomb24[4:]); vErr == nil {
+			t.Fatal("expected ValidateCanonicalABI to reject 24-tuple aliased bomb")
+		}
+	}))
+	reqBomb24, _ := http.NewRequest(http.MethodPost, c.ArenaURL+"/api/relay-cipher-tx", strings.NewReader(bomb24JSON))
+	respBomb24, err := client.Do(reqBomb24)
+	r.NoError(err)
+	_ = respBomb24.Body.Close()
+	r.Equal(http.StatusBadRequest, respBomb24.StatusCode)
+	r.Equal(hitsBefore, upstreamHits.Load())
+
+	// Valid canonical executeBatchWithCipher (>24 calls) passes ABI check and reaches CodeAt target verification (403 on mock code).
+	largeBatchCalls := make([]account.Call, 30)
+	for i := range largeBatchCalls {
+		largeBatchCalls[i] = account.Call{
+			To:    common.BigToAddress(big.NewInt(int64(i + 0x100))),
+			Value: big.NewInt(0),
+			Data:  []byte{0x01, byte(i)},
+		}
+	}
+	validBatchCD, err := account.PackExecuteBatchWithCipher(largeBatchCalls, 1700002000, bytes.Repeat([]byte{0x11}, 64))
+	r.NoError(err)
+	r.Zero(testing.AllocsPerRun(20, func() {
+		if vErr := bunkernet.ValidateCanonicalABI(execBatchMethod.Inputs, validBatchCD[4:]); vErr != nil {
+			t.Fatal(vErr)
+		}
+	}))
+	validBatchJSON := fmt.Sprintf(`{"to":"0x8888888888888888888888888888888888888888","data":"0x%x"}`, validBatchCD)
+	reqValidBatch, _ := http.NewRequest(http.MethodPost, c.ArenaURL+"/api/relay-cipher-tx", strings.NewReader(validBatchJSON))
+	respValidBatch, err := client.Do(reqValidBatch)
+	r.NoError(err)
+	_ = respValidBatch.Body.Close()
+	r.Equal(http.StatusForbidden, respValidBatch.StatusCode)
+	r.Greater(upstreamHits.Load(), hitsBefore)
 }
