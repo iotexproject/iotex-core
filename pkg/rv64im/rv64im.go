@@ -33,7 +33,7 @@ const (
 	MaxVerifyGasMainnet                   = 5000000
 	MaxVerifyGasBunkerNet                 = 25000000
 	MaxSandboxGasPerBlockMainnet          = 5000000
-	MaxSandboxGasPerBlockBunkerNet        = 25000000
+	MaxSandboxGasPerBlockBunkerNet        = 80000000
 	SelectorVerify                 uint64 = 1
 	SelectorHash                   uint64 = 2
 )

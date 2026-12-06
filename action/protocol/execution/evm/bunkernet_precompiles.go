@@ -6,7 +6,9 @@
 package evm
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/big"
@@ -18,28 +20,82 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
+	"github.com/iotexproject/iotex-address/address"
+	"google.golang.org/protobuf/encoding/protowire"
 
+	"github.com/iotexproject/iotex-core/v2/action/protocol"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/staking/candguard"
+	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet"
+	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto"
+	"github.com/iotexproject/iotex-core/v2/state"
+	"github.com/iotexproject/iotex-core/v2/systemcontracts"
 )
 
-type delegateSnapshotCtxKey struct{}
+type (
+	delegateSnapshotCtxKey struct{}
+	governanceAuthCtxKey   struct{}
+	sandboxBudgetCtxKey    struct{}
+)
 
 // DelegateSnapshotFunc provides the epoch-start 24-delegate snapshot to 0x670001.
 type DelegateSnapshotFunc func() (epoch uint64, setHash [32]byte, delegates [24]bunkernet.DelegateKeyInfo, ok bool)
+
+// GovernanceAuthFunc authorizes constitutional scheme enactments on 0x670001.
+type GovernanceAuthFunc func(bunkernet.CallContext, bunkernet.SchemeRecord) bool
 
 // WithDelegateSnapshot attaches an epoch validator snapshot provider to ctx.
 func WithDelegateSnapshot(ctx context.Context, fn DelegateSnapshotFunc) context.Context {
 	return context.WithValue(ctx, delegateSnapshotCtxKey{}, fn)
 }
 
-func wrapPrecompileErr(err error) error {
+// DefaultDelegateSnapshot returns a DelegateSnapshotFunc backed by ctx and sr.
+func DefaultDelegateSnapshot(ctx context.Context, sr protocol.StateReader) DelegateSnapshotFunc {
+	return defaultDelegateSnapshotFunc(ctx, sr)
+}
+
+// WithGovernanceAuth attaches a constitutional enactment authorizer to ctx.
+func WithGovernanceAuth(ctx context.Context, fn GovernanceAuthFunc) context.Context {
+	return context.WithValue(ctx, governanceAuthCtxKey{}, fn)
+}
+
+// WithSandboxBudget attaches a deterministic block-scoped sandbox gas budget to ctx.
+func WithSandboxBudget(ctx context.Context, budget *bunkernet.SandboxBudget) context.Context {
+	return context.WithValue(ctx, sandboxBudgetCtxKey{}, budget)
+}
+
+// GetSandboxBudget retrieves the block-scoped sandbox gas budget from ctx, if present.
+func GetSandboxBudget(ctx context.Context) (*bunkernet.SandboxBudget, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	b, ok := ctx.Value(sandboxBudgetCtxKey{}).(*bunkernet.SandboxBudget)
+	return b, ok && b != nil
+}
+
+// EncodeRevertReason encodes an ABI Error(string) revert payload matching ExtractRevertMessage.
+func EncodeRevertReason(msg string) []byte {
+	msgBytes := []byte(msg)
+	paddedLen := ((len(msgBytes) + 31) / 32) * 32
+	out := make([]byte, 4+32+32+paddedLen)
+	copy(out[:4], _revertSelector)
+	binary.BigEndian.PutUint64(out[4+24:4+32], 32)
+	binary.BigEndian.PutUint64(out[4+32+24:4+64], uint64(len(msgBytes)))
+	copy(out[4+64:], msgBytes)
+	return out
+}
+
+func wrapPrecompileResult(out []byte, err error) ([]byte, error) {
 	if err == nil {
-		return nil
+		return out, nil
 	}
 	if errors.Is(err, bunkernet.ErrReadOnly) {
-		return fmt.Errorf("%w: %v", vm.ErrWriteProtection, err)
+		// Exact geth sentinel for state writes inside STATICCALL.
+		return nil, vm.ErrWriteProtection
 	}
-	return fmt.Errorf("%w: %v", vm.ErrExecutionReverted, err)
+	// Geth compares err == vm.ErrExecutionReverted directly (not errors.Is);
+	// encode diagnostics in ABI Error(string) returndata while returning exact sentinel.
+	return EncodeRevertReason(err.Error()), vm.ErrExecutionReverted
 }
 
 var bunkerNetPrecompileAddrs = []common.Address{
@@ -59,13 +115,96 @@ func activePrecompileAddrs(rules params.Rules, enableBunkerNet bool) []common.Ad
 	return append(out, bunkerNetPrecompileAddrs...)
 }
 
+// ActivePrecompileAddrs returns the active precompile addresses for the given rules and BunkerNet toggle.
+func ActivePrecompileAddrs(rules params.Rules, enableBunkerNet bool) []common.Address {
+	return activePrecompileAddrs(rules, enableBunkerNet)
+}
+
+// IsPotentialExecutionPrecompile reports whether addr is a standard EVM precompile (0x01..0x11)
+// or one of the BunkerNet singletons.
+func IsPotentialExecutionPrecompile(addr common.Address) bool {
+	if bunkernet.IsPrecompileAddress(addr) {
+		return true
+	}
+	for i := 0; i < 19; i++ {
+		if addr[i] != 0 {
+			return false
+		}
+	}
+	return addr[19] >= 0x01 && addr[19] <= 0x11
+}
+
+// IsExecutionTarget reports whether to should route as an execution target (active or sunset
+// precompile) at height, strictly preserving pre-fork mainnet/testnet replay behavior.
+func IsExecutionTarget(g genesis.Genesis, height uint64, to common.Address) bool {
+	return IsExecutionTargetWithFlags(
+		g.Blockchain,
+		height,
+		g.IsToBeEnabled(height) || g.IsQConStageA(height) || g.IsBunkerNet(height),
+		g.IsBunkerNet(height),
+		g.IsBunkerNet(height) || g.IsPairingSunset(height),
+		to,
+	)
+}
+
+// IsExecutionTargetWithFeatureCtx classifies execution targets using an already-resolved FeatureCtx.
+func IsExecutionTargetWithFeatureCtx(fCtx protocol.FeatureCtx, g genesis.Blockchain, height uint64, to common.Address) bool {
+	return IsExecutionTargetWithFlags(
+		g,
+		height,
+		fCtx.DisableBlobAndKZG,
+		fCtx.EnableBunkerNet,
+		fCtx.DisablePairingPrecompiles,
+		to,
+	)
+}
+
+// IsExecutionTargetWithFlags classifies precompile/sunset execution targets behind active feature gates.
+func IsExecutionTargetWithFlags(g genesis.Blockchain, height uint64, disableBlobAndKZG, enableBunkerNet, disablePairingPrecompiles bool, to common.Address) bool {
+	if !disableBlobAndKZG && !enableBunkerNet && !disablePairingPrecompiles {
+		return false
+	}
+	if enableBunkerNet && bunkernet.IsPrecompileAddress(to) {
+		return true
+	}
+	if disableBlobAndKZG && to == kzgPrecompileAddr && g.IsVanuatu(height) {
+		return true
+	}
+	if disablePairingPrecompiles {
+		if slices.Contains(bn254PrecompileAddrs, to) {
+			return true
+		}
+		if slices.Contains(bls12381PrecompileAddrs, to) && g.IsYap(height) {
+			return true
+		}
+	}
+	if enableBunkerNet {
+		var isStd1To9 bool
+		for i := 0; i < 19; i++ {
+			if to[i] != 0 {
+				return false
+			}
+		}
+		if to[19] >= 0x01 && to[19] <= 0x09 {
+			isStd1To9 = true
+		}
+		if isStd1To9 || (to == kzgPrecompileAddr && g.IsVanuatu(height)) || (slices.Contains(bls12381PrecompileAddrs, to) && g.IsYap(height)) {
+			return true
+		}
+	}
+	return false
+}
+
 type evmCallFrame struct {
-	ctx bunkernet.CallContext
-	op  vm.OpCode
+	ctx       bunkernet.CallContext
+	op        vm.OpCode
+	callGuard *bunkernet.SandboxCallGuard
 }
 
 type evmCallTracker struct {
-	stack []evmCallFrame
+	stack         []evmCallFrame
+	budget        *bunkernet.SandboxBudget
+	fallbackGuard bunkernet.SandboxCallGuard
 }
 
 func (t *evmCallTracker) install(evm *vm.EVM) {
@@ -86,14 +225,20 @@ func (t *evmCallTracker) install(evm *vm.EVM) {
 		if value != nil {
 			val.Set(value)
 		}
+		guard := &bunkernet.SandboxCallGuard{}
 		t.stack = append(t.stack, evmCallFrame{
 			ctx: bunkernet.CallContext{
-				Caller:   from,
-				To:       to,
-				Value:    val,
-				ReadOnly: ro,
+				Caller:      from,
+				To:          to,
+				Value:       val,
+				ReadOnly:    ro,
+				HasGasLimit: true,
+				GasLimit:    gas,
+				Budget:      t.budget,
+				CallGuard:   guard,
 			},
-			op: op,
+			op:        op,
+			callGuard: guard,
 		})
 		if origEnter != nil {
 			origEnter(depth, typ, from, to, input, gas, value)
@@ -116,10 +261,13 @@ func (t *evmCallTracker) current(fallbackTo common.Address) evmCallFrame {
 	}
 	return evmCallFrame{
 		ctx: bunkernet.CallContext{
-			To:    fallbackTo,
-			Value: new(big.Int),
+			To:        fallbackTo,
+			Value:     new(big.Int),
+			Budget:    t.budget,
+			CallGuard: &t.fallbackGuard,
 		},
-		op: vm.CALL,
+		op:        vm.CALL,
+		callGuard: &t.fallbackGuard,
 	}
 }
 
@@ -201,20 +349,345 @@ func (b *evmStateBackend) ActiveDelegateSnapshot() (uint64, [32]byte, [24]bunker
 	return 0, [32]byte{}, [24]bunkernet.DelegateKeyInfo{}, false
 }
 
+type (
+	epochNumberProvider interface {
+		GetEpochNum(uint64) uint64
+	}
+	pollDelegateProvider interface {
+		Delegates(context.Context, protocol.StateReader) (state.CandidateList, error)
+		NextDelegates(context.Context, protocol.StateReader) (state.CandidateList, error)
+	}
+	stakingStateReader interface {
+		ReadState(context.Context, protocol.StateReader, []byte, ...[]byte) ([]byte, uint64, error)
+	}
+)
+
+func withDefaultDelegateSnapshot(ctx context.Context, sr protocol.StateReader) context.Context {
+	if ctx == nil || sr == nil {
+		return ctx
+	}
+	if ctx.Value(delegateSnapshotCtxKey{}) != nil {
+		return ctx
+	}
+	fCtx, ok := protocol.GetFeatureCtx(ctx)
+	if !ok || !fCtx.EnableBunkerNet {
+		return ctx
+	}
+	fn := defaultDelegateSnapshotFunc(ctx, sr)
+	if fn == nil {
+		return ctx
+	}
+	return WithDelegateSnapshot(ctx, fn)
+}
+
+func defaultDelegateSnapshotFunc(ctx context.Context, sr protocol.StateReader) DelegateSnapshotFunc {
+	reg, ok := protocol.GetRegistry(ctx)
+	if !ok || reg == nil {
+		return nil
+	}
+	if _, ok := protocol.GetFeatureWithHeightCtx(ctx); !ok {
+		return nil
+	}
+	rpAny, ok := reg.Find("rolldpos")
+	if !ok {
+		return nil
+	}
+	rp, ok := rpAny.(epochNumberProvider)
+	if !ok {
+		return nil
+	}
+	ppAny, ok := reg.Find("poll")
+	if !ok {
+		return nil
+	}
+	pp, ok := ppAny.(pollDelegateProvider)
+	if !ok {
+		return nil
+	}
+	var sp stakingStateReader
+	if spAny, ok := reg.Find("staking"); ok {
+		sp, _ = spAny.(stakingStateReader)
+	}
+	blkCtx, ok := protocol.GetBlockCtx(ctx)
+	if !ok {
+		return nil
+	}
+
+	var (
+		computed bool
+		cachedEp uint64
+		cachedH  [32]byte
+		cachedDS [24]bunkernet.DelegateKeyInfo
+		cachedOK bool
+	)
+	return func() (uint64, [32]byte, [24]bunkernet.DelegateKeyInfo, bool) {
+		if computed {
+			return cachedEp, cachedH, cachedDS, cachedOK
+		}
+		computed = true
+
+		epoch := rp.GetEpochNum(blkCtx.BlockHeight)
+		var ds [24]bunkernet.DelegateKeyInfo
+		if ec, ecErr := readFrozenEpochCommittee(sr, epoch); ecErr == nil && ec.epoch == epoch && len(ec.members) >= bunkernet.ActiveDelegateCount {
+			for i := 0; i < bunkernet.ActiveDelegateCount; i++ {
+				m := ec.members[i]
+				ds[i].OperatorAddr = common.BytesToAddress(m.operatorAddr[:])
+				if m.hasGuard && m.guard.IsGuarded() && m.guard.RootAlgID == pqcrypto.AlgSLHDSA192s && len(m.guard.RootPubKey) == 48 {
+					ds[i].AuthAlgID = bunkernet.SchemeSLHDSA192s
+					ds[i].AuthPubKey = bytes.Clone(m.guard.RootPubKey)
+				} else {
+					ds[i].AuthAlgID = 0
+					ds[i].AuthPubKey = make([]byte, 65)
+				}
+			}
+			setHash := bunkernet.DelegateSetHash(epoch, ds)
+			cachedEp, cachedH, cachedDS, cachedOK = epoch, setHash, ds, true
+			return cachedEp, cachedH, cachedDS, true
+		}
+
+		var (
+			cands state.CandidateList
+			err   error
+		)
+		if srHeight, hErr := sr.Height(); hErr == nil && srHeight > 0 && epoch == rp.GetEpochNum(srHeight)+1 {
+			cands, err = pp.NextDelegates(ctx, sr)
+		} else {
+			cands, err = pp.Delegates(ctx, sr)
+		}
+		if err != nil || len(cands) < bunkernet.ActiveDelegateCount {
+			return 0, [32]byte{}, cachedDS, false
+		}
+		for i := 0; i < bunkernet.ActiveDelegateCount; i++ {
+			c := cands[i]
+			if c == nil {
+				return 0, [32]byte{}, cachedDS, false
+			}
+			opAddr, err := address.FromString(c.Address)
+			if err != nil {
+				return 0, [32]byte{}, cachedDS, false
+			}
+			ds[i].OperatorAddr = common.BytesToAddress(opAddr.Bytes())
+			var candID [20]byte
+			if c.Identity != "" {
+				idAddr, idErr := address.FromString(c.Identity)
+				if idErr != nil {
+					return 0, [32]byte{}, cachedDS, false
+				}
+				copy(candID[:], idAddr.Bytes())
+			} else {
+				copy(candID[:], opAddr.Bytes())
+			}
+			if sp != nil {
+				if data, _, rErr := sp.ReadState(ctx, sr, []byte("CandidateGuard"), candID[:]); rErr == nil && len(data) > 0 {
+					var guard candguard.Guard
+					if guard.Deserialize(data) == nil && guard.IsGuarded() && guard.RootAlgID == pqcrypto.AlgSLHDSA192s && len(guard.RootPubKey) == 48 {
+						ds[i].AuthAlgID = bunkernet.SchemeSLHDSA192s
+						ds[i].AuthPubKey = bytes.Clone(guard.RootPubKey)
+					}
+				}
+			}
+			if ds[i].AuthPubKey == nil {
+				// Unguarded delegate slot receives zeroed 65-byte placeholder so DelegateSetHash
+				// verifies cleanly while preventing unguarded ECDSA key recovery bypasses.
+				ds[i].AuthAlgID = 0
+				ds[i].AuthPubKey = make([]byte, 65)
+			}
+		}
+		setHash := bunkernet.DelegateSetHash(epoch, ds)
+		cachedEp, cachedH, cachedDS, cachedOK = epoch, setHash, ds, true
+		return cachedEp, cachedH, cachedDS, true
+	}
+}
+
+const stakingEpochCommitteePrefix = byte(18)
+
+type epochCommitteeMemberSnapshot struct {
+	operatorAddr [20]byte
+	hasGuard     bool
+	guard        candguard.Guard
+}
+
+type epochCommitteeSnapshot struct {
+	epoch   uint64
+	members []epochCommitteeMemberSnapshot
+}
+
+func (m *epochCommitteeMemberSnapshot) unmarshal(b []byte) error {
+	var out epochCommitteeMemberSnapshot
+	var guardRaw []byte
+	var last protowire.Number
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 || num <= last || num > 6 {
+			return fmt.Errorf("epoch committee member: invalid field")
+		}
+		last = num
+		b = b[n:]
+		switch num {
+		case 1, 2, 3, 6:
+			if typ != protowire.BytesType {
+				return fmt.Errorf("epoch committee member: bad wire type")
+			}
+			v, vn := protowire.ConsumeBytes(b)
+			if vn < 0 {
+				return protowire.ParseError(vn)
+			}
+			b = b[vn:]
+			switch num {
+			case 1, 3:
+				if len(v) != 20 {
+					return candguard.ErrGuardScope
+				}
+			case 2:
+				if len(v) != 20 {
+					return candguard.ErrGuardScope
+				}
+				copy(out.operatorAddr[:], v)
+			case 6:
+				guardRaw = bytes.Clone(v)
+			}
+		case 4, 5:
+			if typ != protowire.VarintType {
+				return fmt.Errorf("epoch committee member: bad wire type")
+			}
+			v, vn := protowire.ConsumeVarint(b)
+			if vn < 0 {
+				return protowire.ParseError(vn)
+			}
+			b = b[vn:]
+			if v != 1 {
+				return candguard.ErrGuardScope
+			}
+			if num == 5 {
+				out.hasGuard = true
+			}
+		}
+	}
+	if out.hasGuard != (len(guardRaw) > 0) {
+		return candguard.ErrGuardScope
+	}
+	if out.hasGuard {
+		if err := out.guard.Deserialize(guardRaw); err != nil {
+			return err
+		}
+	}
+	*m = out
+	return nil
+}
+
+func (r *epochCommitteeSnapshot) Deserialize(b []byte) error {
+	var out epochCommitteeSnapshot
+	var last protowire.Number
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 || num > 4 || (num < last) || (num == last && num != 4) {
+			return fmt.Errorf("epoch committee record: invalid field")
+		}
+		last = num
+		b = b[n:]
+		switch num {
+		case 1, 2, 3:
+			if typ != protowire.VarintType {
+				return fmt.Errorf("epoch committee record: bad wire type")
+			}
+			v, vn := protowire.ConsumeVarint(b)
+			if vn < 0 {
+				return protowire.ParseError(vn)
+			}
+			b = b[vn:]
+			if num == 1 {
+				out.epoch = v
+			}
+		case 4:
+			if typ != protowire.BytesType {
+				return fmt.Errorf("epoch committee record: bad wire type")
+			}
+			v, vn := protowire.ConsumeBytes(b)
+			if vn < 0 {
+				return protowire.ParseError(vn)
+			}
+			b = b[vn:]
+			var m epochCommitteeMemberSnapshot
+			if err := m.unmarshal(v); err != nil {
+				return err
+			}
+			out.members = append(out.members, m)
+		}
+	}
+	*r = out
+	return nil
+}
+
+var _ systemcontracts.GenericValueContainer = (*epochCommitteeSnapshot)(nil)
+
+// Encode implements systemcontracts.GenericValueContainer (read-only snapshot).
+func (r *epochCommitteeSnapshot) Encode() (systemcontracts.GenericValue, error) {
+	return systemcontracts.GenericValue{}, errors.New("epoch committee snapshot is read-only")
+}
+
+// Decode implements systemcontracts.GenericValueContainer for Erigon-backed StateReaders.
+func (r *epochCommitteeSnapshot) Decode(v systemcontracts.GenericValue) error {
+	return r.Deserialize(v.PrimaryData)
+}
+
+func readFrozenEpochCommittee(sr protocol.StateReader, epoch uint64) (*epochCommitteeSnapshot, error) {
+	key := binary.BigEndian.AppendUint64([]byte{stakingEpochCommitteePrefix}, epoch)
+	var rec epochCommitteeSnapshot
+	if _, err := sr.State(&rec, protocol.NamespaceOption(state.StakingNamespace), protocol.KeyOption(key)); err != nil {
+		return nil, err
+	}
+	return &rec, nil
+}
+
+func defaultGovernanceAuthFunc(backend *evmStateBackend) GovernanceAuthFunc {
+	return func(c bunkernet.CallContext, r bunkernet.SchemeRecord) bool {
+		if c.ReadOnly || c.To != bunkernet.AddrCipherRegistry || c.Caller != params.SystemAddress {
+			return false
+		}
+		if r.CodeHash == ([32]byte{}) || r.SchemeId < 0x100 || r.SchemeId >= 0x8000 {
+			return false
+		}
+		if r.Tier != bunkernet.Tier2Anchor && r.Tier != bunkernet.Tier0Shadow {
+			return false
+		}
+		if r.TierUpdatedBlock < backend.BlockNumber() {
+			return false
+		}
+		if r.Kind == bunkernet.Signature {
+			if r.PubKeyMinBytes < 32 || r.PubKeyMaxBytes < r.PubKeyMinBytes || r.SigMaxBytes < 64 {
+				return false
+			}
+		}
+		if r.Tier == bunkernet.Tier2Anchor && r.MaxVerifyGas > 5000000 {
+			return false
+		}
+		if r.MaxVerifyGas > bunkernet.MaxVerifyGasForChain(backend.ChainID(), true) {
+			return false
+		}
+		// Replay guard: reject scheme IDs that are already registered.
+		if _, err := bunkernet.GetScheme(backend, r.SchemeId); err == nil {
+			return false
+		}
+		return true
+	}
+}
+
 type cipherRegistryPrecompile struct {
 	backend     *evmStateBackend
 	tracker     *evmCallTracker
 	cache       *bunkernet.SandboxCache
+	authGov     GovernanceAuthFunc
 	isBunkerNet bool
 }
 
 func (p *cipherRegistryPrecompile) engine() *bunkernet.CipherRegistry {
 	f := p.tracker.current(bunkernet.AddrCipherRegistry)
 	return &bunkernet.CipherRegistry{
-		Backend:     p.backend,
-		Context:     f.ctx,
-		IsBunkerNet: p.isBunkerNet,
-		Cache:       p.cache,
+		Backend:             p.backend,
+		Context:             f.ctx,
+		IsBunkerNet:         p.isBunkerNet,
+		Cache:               p.cache,
+		AuthorizeGovernance: p.authGov,
 	}
 }
 
@@ -225,10 +698,10 @@ func (p *cipherRegistryPrecompile) RequiredGas(input []byte) uint64 {
 func (p *cipherRegistryPrecompile) Run(input []byte) ([]byte, error) {
 	f := p.tracker.current(bunkernet.AddrCipherRegistry)
 	if f.op == vm.DELEGATECALL || f.op == vm.CALLCODE {
-		return nil, wrapPrecompileErr(bunkernet.ErrUnauthorized)
+		return wrapPrecompileResult(nil, bunkernet.ErrUnauthorized)
 	}
 	out, err := p.engine().Run(input)
-	return out, wrapPrecompileErr(err)
+	return wrapPrecompileResult(out, err)
 }
 
 type bountyVaultPrecompile struct {
@@ -255,10 +728,10 @@ func (p *bountyVaultPrecompile) RequiredGas(input []byte) uint64 {
 func (p *bountyVaultPrecompile) Run(input []byte) ([]byte, error) {
 	f := p.tracker.current(bunkernet.AddrBountyVault)
 	if f.op == vm.DELEGATECALL || f.op == vm.CALLCODE {
-		return nil, wrapPrecompileErr(bunkernet.ErrUnauthorized)
+		return wrapPrecompileResult(nil, bunkernet.ErrUnauthorized)
 	}
 	out, err := p.engine().Run(input)
-	return out, wrapPrecompileErr(err)
+	return wrapPrecompileResult(out, err)
 }
 
 type pqVerifierPrecompile struct {
@@ -269,10 +742,15 @@ type pqVerifierPrecompile struct {
 }
 
 func (p *pqVerifierPrecompile) engine() *bunkernet.PQVerifier {
+	f := p.tracker.current(bunkernet.AddrPQVerifier)
 	return &bunkernet.PQVerifier{
 		Backend:     p.backend,
 		IsBunkerNet: p.isBunkerNet,
 		Cache:       p.cache,
+		Budget:      f.ctx.Budget,
+		HasGasLimit: f.ctx.HasGasLimit,
+		GasLimit:    f.ctx.GasLimit,
+		CallGuard:   f.callGuard,
 	}
 }
 
@@ -283,23 +761,37 @@ func (p *pqVerifierPrecompile) RequiredGas(input []byte) uint64 {
 func (p *pqVerifierPrecompile) Run(input []byte) ([]byte, error) {
 	f := p.tracker.current(bunkernet.AddrPQVerifier)
 	if f.op == vm.DELEGATECALL || f.op == vm.CALLCODE {
-		return nil, wrapPrecompileErr(bunkernet.ErrUnauthorized)
+		return wrapPrecompileResult(nil, bunkernet.ErrUnauthorized)
 	}
 	out, err := p.engine().Run(input)
-	return out, wrapPrecompileErr(err)
+	return wrapPrecompileResult(out, err)
 }
 
 type sandboxPrecompileWrapper struct {
-	inner *bunkernet.SandboxPrecompile
+	backend *evmStateBackend
+	tracker *evmCallTracker
+	cache   *bunkernet.SandboxCache
+}
+
+func (p *sandboxPrecompileWrapper) engine() *bunkernet.SandboxPrecompile {
+	f := p.tracker.current(bunkernet.AddrSandbox)
+	return &bunkernet.SandboxPrecompile{
+		MaxVerifyGas: bunkernet.MaxVerifyGasForChain(p.backend.ChainID(), true),
+		Cache:        p.cache,
+		Budget:       f.ctx.Budget,
+		HasGasLimit:  f.ctx.HasGasLimit,
+		GasLimit:     f.ctx.GasLimit,
+		CallGuard:    f.callGuard,
+	}
 }
 
 func (p *sandboxPrecompileWrapper) RequiredGas(input []byte) uint64 {
-	return p.inner.RequiredGas(input)
+	return p.engine().RequiredGas(input)
 }
 
 func (p *sandboxPrecompileWrapper) Run(input []byte) ([]byte, error) {
-	out, err := p.inner.Run(input)
-	return out, wrapPrecompileErr(err)
+	out, err := p.engine().Run(input)
+	return wrapPrecompileResult(out, err)
 }
 
 func installBunkerNetPrecompiles(ctx context.Context, evm *vm.EVM, precompiles vm.PrecompiledContracts, enableBunkerNet bool) {
@@ -307,24 +799,34 @@ func installBunkerNetPrecompiles(ctx context.Context, evm *vm.EVM, precompiles v
 		return
 	}
 	var snapshotFn DelegateSnapshotFunc
+	var authGov GovernanceAuthFunc
+	var budget *bunkernet.SandboxBudget
 	if ctx != nil {
 		snapshotFn, _ = ctx.Value(delegateSnapshotCtxKey{}).(DelegateSnapshotFunc)
+		authGov, _ = ctx.Value(governanceAuthCtxKey{}).(GovernanceAuthFunc)
+		budget, _ = GetSandboxBudget(ctx)
 	}
 	backend := &evmStateBackend{evm: evm, snapshotFn: snapshotFn}
-	tracker := &evmCallTracker{}
+	if budget == nil {
+		budget = bunkernet.NewSandboxBudget(bunkernet.MaxSandboxGasPerBlockForChain(backend.ChainID(), true))
+	}
+	if authGov == nil {
+		authGov = defaultGovernanceAuthFunc(backend)
+	}
+	tracker := &evmCallTracker{budget: budget}
 	tracker.install(evm)
 	cache := &bunkernet.SandboxCache{}
 
 	precompiles[bunkernet.AddrSandbox] = &sandboxPrecompileWrapper{
-		inner: &bunkernet.SandboxPrecompile{
-			MaxVerifyGas: bunkernet.MaxVerifyGasForChain(backend.ChainID(), true),
-			Cache:        cache,
-		},
+		backend: backend,
+		tracker: tracker,
+		cache:   cache,
 	}
 	precompiles[bunkernet.AddrCipherRegistry] = &cipherRegistryPrecompile{
 		backend:     backend,
 		tracker:     tracker,
 		cache:       cache,
+		authGov:     authGov,
 		isBunkerNet: true,
 	}
 	precompiles[bunkernet.AddrBountyVault] = &bountyVaultPrecompile{

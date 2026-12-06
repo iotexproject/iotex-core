@@ -461,6 +461,7 @@ func TestBunkerNetDay1ArsenalAndCanaryBreaks(t *testing.T) {
 
 		callPrecompile(t, m, cache, bunkernet.AddrBountyVault, shield, rau(20), "backShield", vaultID)
 		callPrecompile(t, m, cache, bunkernet.AddrBountyVault, sword, rau(30), "backSword", vaultID)
+		m.advance(bunkernet.MinRevealBlocks)
 
 		items = append(items, deployed{
 			desc:     desc,

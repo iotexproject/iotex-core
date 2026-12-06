@@ -34,7 +34,6 @@ import (
 	logfilter "github.com/iotexproject/iotex-core/v2/api/logfilter"
 	apitypes "github.com/iotexproject/iotex-core/v2/api/types"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
-	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 	"github.com/iotexproject/iotex-core/v2/pkg/util/addrutil"
 )
@@ -277,14 +276,15 @@ func (svr *web3Handler) checkContractAddrAt(to string, height *uint64) (bool, er
 	if err != nil {
 		return false, err
 	}
-	if bunkernet.IsPrecompileAddress(common.BytesToAddress(ioAddr.Bytes())) {
+	addr := common.BytesToAddress(ioAddr.Bytes())
+	if evm.IsPotentialExecutionPrecompile(addr) {
 		var execHeight uint64
 		if height == nil || *height == 0 {
 			execHeight = svr.coreService.TipHeight() + 1
 		} else {
 			execHeight = *height + 1
 		}
-		if g := svr.coreService.Genesis(); g.IsBunkerNet(execHeight) {
+		if g := svr.coreService.Genesis(); evm.IsExecutionTarget(g, execHeight, addr) {
 			return true, nil
 		}
 	}

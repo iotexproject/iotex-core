@@ -29,15 +29,20 @@ import (
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	accountutil "github.com/iotexproject/iotex-core/v2/action/protocol/account/util"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/staking/candguard"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet"
 	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto"
 	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/signer"
+	"github.com/iotexproject/iotex-core/v2/pkg/rv64im"
 	"github.com/iotexproject/iotex-core/v2/pkg/unit"
+	"github.com/iotexproject/iotex-core/v2/state"
+	"github.com/iotexproject/iotex-core/v2/systemcontracts"
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
 	"github.com/iotexproject/iotex-core/v2/testutil"
 )
@@ -829,4 +834,351 @@ func TestForklessCipherLifecycleAndRollingJackpotAutoQuarantine(t *testing.T) {
 		sumLiab.Add(sumLiab, totalsVals[i].(*big.Int))
 	}
 	require.Equal(t, 0, totalD.Cmp(sumLiab), "conservation mismatch: D=%s sum=%s", totalD, sumLiab)
+}
+
+type testRolldposProto struct{}
+
+func (testRolldposProto) Handle(context.Context, action.Envelope, protocol.StateManager) (*action.Receipt, error) {
+	return nil, nil
+}
+func (testRolldposProto) Validate(context.Context, action.Envelope, protocol.StateReader) error {
+	return nil
+}
+func (testRolldposProto) CreateGenesisStates(context.Context, protocol.StateManager) error {
+	return nil
+}
+func (testRolldposProto) CreatePreStates(context.Context, protocol.StateManager) error { return nil }
+func (testRolldposProto) CreatePostStates(context.Context, protocol.StateManager) error {
+	return nil
+}
+func (testRolldposProto) Name() string                           { return "rolldpos" }
+func (testRolldposProto) Register(*protocol.Registry) error      { return nil }
+func (testRolldposProto) ForceRegister(*protocol.Registry) error { return nil }
+func (testRolldposProto) ReadState(context.Context, protocol.StateReader, []byte, ...[]byte) ([]byte, uint64, error) {
+	return nil, 0, nil
+}
+func (testRolldposProto) GetEpochNum(h uint64) uint64 { return h/360 + 1 }
+
+type testPollProto struct {
+	cands state.CandidateList
+}
+
+func (testPollProto) Handle(context.Context, action.Envelope, protocol.StateManager) (*action.Receipt, error) {
+	return nil, nil
+}
+func (testPollProto) Validate(context.Context, action.Envelope, protocol.StateReader) error {
+	return nil
+}
+func (testPollProto) CreateGenesisStates(context.Context, protocol.StateManager) error {
+	return nil
+}
+func (testPollProto) CreatePreStates(context.Context, protocol.StateManager) error  { return nil }
+func (testPollProto) CreatePostStates(context.Context, protocol.StateManager) error { return nil }
+func (testPollProto) Name() string                                                  { return "poll" }
+func (testPollProto) Register(*protocol.Registry) error                             { return nil }
+func (testPollProto) ForceRegister(*protocol.Registry) error                        { return nil }
+func (testPollProto) ReadState(context.Context, protocol.StateReader, []byte, ...[]byte) ([]byte, uint64, error) {
+	return nil, 0, nil
+}
+func (p testPollProto) Delegates(context.Context, protocol.StateReader) (state.CandidateList, error) {
+	return p.cands, nil
+}
+func (p testPollProto) NextDelegates(context.Context, protocol.StateReader) (state.CandidateList, error) {
+	return p.cands, nil
+}
+
+type testStakingProto struct {
+	guards map[[20]byte][]byte
+}
+
+func (testStakingProto) Handle(context.Context, action.Envelope, protocol.StateManager) (*action.Receipt, error) {
+	return nil, nil
+}
+func (testStakingProto) Validate(context.Context, action.Envelope, protocol.StateReader) error {
+	return nil
+}
+func (testStakingProto) CreateGenesisStates(context.Context, protocol.StateManager) error {
+	return nil
+}
+func (testStakingProto) CreatePreStates(context.Context, protocol.StateManager) error  { return nil }
+func (testStakingProto) CreatePostStates(context.Context, protocol.StateManager) error { return nil }
+func (testStakingProto) Name() string                                                  { return "staking" }
+func (testStakingProto) Register(*protocol.Registry) error                             { return nil }
+func (testStakingProto) ForceRegister(*protocol.Registry) error                        { return nil }
+func (p testStakingProto) ReadState(_ context.Context, _ protocol.StateReader, method []byte, args ...[]byte) ([]byte, uint64, error) {
+	if string(method) == "CandidateGuard" && len(args) == 1 && len(args[0]) == 20 {
+		var id [20]byte
+		copy(id[:], args[0])
+		if data, ok := p.guards[id]; ok {
+			return data, 0, nil
+		}
+	}
+	return nil, 0, state.ErrStateNotExist
+}
+
+func TestEVMZeroGasLoopRevertPreservationAndGovernance(t *testing.T) {
+	const forkHeight = uint64(5)
+	g := bunkerNetTestGenesis(forkHeight)
+	height := forkHeight + 5
+
+	ctrl := gomock.NewController(t)
+	sm, err := initMockStateManager(ctrl)
+	require.NoError(t, err)
+
+	caller := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	fundEVMAddress(t, sm, caller, unit.ConvertIotxToRau(100_000))
+
+	// 1. Register an infinite-loop RV64IM scheme (jal x0, 0).
+	loopCode := []byte{0x6f, 0x00, 0x00, 0x00}
+	regLoop, err := bunkernet.PackRegistryCall("registerArenaScheme", uint8(bunkernet.Signature), loopCode, uint32(32), uint32(32), uint32(64), uint64(25_000_000), "sha256:loop")
+	require.NoError(t, err)
+	out, receipt := execPrecompileTx(t, sm, g, height, caller, bunkernet.AddrCipherRegistry, nil, regLoop, nil)
+	require.Equal(t, uint64(iotextypes.ReceiptStatus_Success), receipt.Status)
+	loopID := uint16(new(big.Int).SetBytes(out).Uint64())
+
+	// Deploy EVM caller contract that invokes target(20B) passed at bytes[0:20], gasLimit passed
+	// at bytes[20:28], calldata in bytes[28:], and returns:
+	//   [0..32]   = success (0/1)
+	//   [32..64]  = gasLeftAfterSubcall
+	//   [64..96]  = returndatasize
+	//   [96..]    = returndata bytes
+	probeAddr := common.HexToAddress("0x7777777777777777777777777777777777777777")
+	probeCode := common.FromHex(
+		"601c3603601c5f37" + // CALLDATACOPY(mem[0], 28, CALLDATASIZE-28)
+			"5f5f" + // retSize=0, retOffset=0
+			"601c36035f" + // argSize=CALLDATASIZE-28, argOffset=0
+			"5f" + // value=0
+			"5f3560601c" + // to = CALLDATALOAD(0) >> 96
+			"60143560c01c" + // gas = CALLDATALOAD(20) >> 192
+			"f1" + // CALL
+			"5a" + // GAS() left in parent frame
+			"90" + // SWAP1: success on top, gasLeft below
+			"5f52" + // mem[0] = success
+			"602052" + // mem[32] = gasLeft
+			"3d604052" + // mem[64] = RETURNDATASIZE
+			"3d5f60603e" + // RETURNDATACOPY(96, 0, RETURNDATASIZE)
+			"3d6060015ff3", // RETURN(0, 96+RETURNDATASIZE)
+	)
+	adapter, err := NewStateDBAdapter(sm, height, hash.ZeroHash256, EnableCancunEVMOption())
+	require.NoError(t, err)
+	adapter.CreateAccount(probeAddr)
+	adapter.SetCode(probeAddr, probeCode)
+	require.NoError(t, adapter.CommitContracts())
+
+	packProbe := func(target common.Address, fwdGas uint64, data []byte) []byte {
+		b := make([]byte, 0, 28+len(data))
+		b = append(b, target[:]...)
+		b = binary.BigEndian.AppendUint64(b, fwdGas)
+		return append(b, data...)
+	}
+
+	// Zero-gas CALL to 0x64000B on infinite-loop module must fail fast without draining parent gas.
+	pqLoopIn, err := bunkernet.PackPQInput(loopID, make([]byte, 32), bytes.Repeat([]byte{1}, 32), make([]byte, 32))
+	require.NoError(t, err)
+	out, receipt = execPrecompileTx(t, sm, g, height, caller, probeAddr, nil, packProbe(bunkernet.AddrPQVerifier, 0, pqLoopIn), nil)
+	require.Equal(t, uint64(iotextypes.ReceiptStatus_Success), receipt.Status)
+	require.Zero(t, new(big.Int).SetBytes(out[:32]).Sign(), "zero-gas CALL to PQVerifier must fail")
+	require.Greater(t, new(big.Int).SetBytes(out[32:64]).Uint64(), uint64(24_000_000), "parent gas preserved")
+
+	// Zero-gas CALL to 0x67000C sandbox on infinite-loop module also fails fast cleanly.
+	sbIn, err := bunkernet.PackSandboxCall("execute", loopCode, make([]byte, 32), uint64(25_000_000))
+	require.NoError(t, err)
+	out, receipt = execPrecompileTx(t, sm, g, height, caller, probeAddr, nil, packProbe(bunkernet.AddrSandbox, 0, sbIn), nil)
+	require.Equal(t, uint64(iotextypes.ReceiptStatus_Success), receipt.Status)
+	require.Zero(t, new(big.Int).SetBytes(out[:32]).Sign(), "zero-gas CALL to Sandbox must fail")
+	require.Less(t, receipt.GasConsumed, uint64(150_000))
+
+	// Finding #12: Reverting CALL to 0x670001 must preserve unused forwarded gas and decode Error(string).
+	badGetScheme, err := bunkernet.PackRegistryCall("getScheme", uint16(0x9999))
+	require.NoError(t, err)
+	out, receipt = execPrecompileTx(t, sm, g, height, caller, probeAddr, nil, packProbe(bunkernet.AddrCipherRegistry, 2_000_000, badGetScheme), nil)
+	require.Equal(t, uint64(iotextypes.ReceiptStatus_Success), receipt.Status)
+	require.Zero(t, new(big.Int).SetBytes(out[:32]).Sign())
+	gasLeft := new(big.Int).SetBytes(out[32:64]).Uint64()
+	require.Greater(t, gasLeft, uint64(23_500_000), "reverting precompile call must refund unused subcall gas")
+	retSize := new(big.Int).SetBytes(out[64:96]).Uint64()
+	require.Greater(t, retSize, uint64(68))
+	reason, err := ExtractRevertMessage(out[96 : 96+retSize])
+	require.NoError(t, err)
+	require.Contains(t, reason, "invalid input")
+
+	// Top-level revert sets ExecutionRevertMsg on receipt.
+	_, revReceipt := execPrecompileTx(t, sm, g, height, caller, bunkernet.AddrCipherRegistry, nil, badGetScheme, nil)
+	require.Equal(t, uint64(iotextypes.ReceiptStatus_ErrExecutionReverted), revReceipt.Status)
+	require.Contains(t, revReceipt.ExecutionRevertMsg(), "invalid input")
+
+	// Finding #5 + #7: Live DelegateSnapshot from protocol registry + SystemAddress governed enactment.
+	sm.EXPECT().Height().Return(height, nil).AnyTimes()
+	cands := make(state.CandidateList, 24)
+	guards := make(map[[20]byte][]byte)
+	slhKey, err := signer.NewKeyFromSeeds(pqcrypto.AlgSLHDSA192s, bytes.Repeat([]byte{0x5a}, signer.SeedSize(pqcrypto.AlgSLHDSA192s)))
+	require.NoError(t, err)
+	for i := 0; i < 24; i++ {
+		dAddr := evmAddrToIoTeX(t, common.BigToAddress(big.NewInt(int64(0xa000+i))))
+		cands[i] = &state.Candidate{
+			Address:  dAddr.String(),
+			Identity: dAddr.String(),
+			Votes:    big.NewInt(100),
+		}
+		if i == 0 {
+			var id20 [20]byte
+			copy(id20[:], dAddr.Bytes())
+			gRec := candguard.Guard{
+				RootAlgID:  pqcrypto.AlgSLHDSA192s,
+				RootPubKey: slhKey.PublicKey().Bytes(),
+				Generation: 1,
+			}
+			gb, serErr := gRec.Serialize()
+			require.NoError(t, serErr)
+			guards[id20] = gb
+		}
+	}
+	reg := protocol.NewRegistry()
+	require.NoError(t, reg.Register("rolldpos", testRolldposProto{}))
+	require.NoError(t, reg.Register("poll", testPollProto{cands: cands}))
+	require.NoError(t, reg.Register("staking", testStakingProto{guards: guards}))
+
+	latticeCode := loadRustRV64IMFixture(t, "toy_lattice")
+	// User cannot call enactGovernedScheme directly -> ErrExecutionReverted ("unauthorized").
+	enactCall, err := bunkernet.PackRegistryCall("enactGovernedScheme", uint16(0x100), uint8(bunkernet.Signature), uint8(bunkernet.Tier2Anchor), latticeCode, uint32(48), uint32(48), uint32(96), uint64(5_000_000), height, "sha256:gov")
+	require.NoError(t, err)
+	_, receipt = execPrecompileTx(t, sm, g, height, caller, bunkernet.AddrCipherRegistry, nil, enactCall, nil)
+	require.Equal(t, uint64(iotextypes.ReceiptStatus_ErrExecutionReverted), receipt.Status)
+	require.Contains(t, receipt.ExecutionRevertMsg(), "unauthorized")
+
+	// SystemAddress via HandleSystemContractCall enacts scheme 0x100 cleanly.
+	sysCaller := evmAddrToIoTeX(t, params.SystemAddress)
+	sysCtx := protocol.WithFeatureWithHeightCtx(protocol.WithRegistry(makeBunkerNetCtx(g, height, sysCaller, nil), reg))
+	sysElp := (&action.EnvelopeBuilder{}).
+		SetNonce(1).
+		SetGasPrice(big.NewInt(1)).
+		SetGasLimit(5_000_000).
+		SetAction(action.NewExecution(evmAddrToIoTeX(t, bunkernet.AddrCipherRegistry).String(), big.NewInt(0), enactCall)).
+		Build()
+	_, err = HandleSystemContractCall(sysCtx, sm, sysElp)
+	require.NoError(t, err)
+
+	// Replaying scheme 0x100 fails; weak security floor fails.
+	_, err = HandleSystemContractCall(sysCtx, sm, sysElp)
+	require.Error(t, err)
+
+	weakEnact, err := bunkernet.PackRegistryCall("enactGovernedScheme", uint16(0x101), uint8(bunkernet.Signature), uint8(bunkernet.Tier2Anchor), latticeCode, uint32(16), uint32(16), uint32(32), uint64(5_000_000), height, "sha256:weak")
+	require.NoError(t, err)
+	weakElp := (&action.EnvelopeBuilder{}).SetNonce(2).SetGasPrice(big.NewInt(1)).SetGasLimit(5_000_000).
+		SetAction(action.NewExecution(evmAddrToIoTeX(t, bunkernet.AddrCipherRegistry).String(), big.NewInt(0), weakEnact)).Build()
+	_, err = HandleSystemContractCall(sysCtx, sm, weakElp)
+	require.Error(t, err)
+
+	// Production DelegateSnapshot (NO WithDelegateSnapshot override!) allows delegate[0] to register canary key on 0x100.
+	del0 := common.BigToAddress(big.NewInt(0xa000))
+	fundEVMAddress(t, sm, del0, unit.ConvertIotxToRau(1000))
+	epoch := height/360 + 1
+	pk, _ := evmToyKeygenAndSign([]byte("prod-canary"), [32]byte{})
+	regCan0, err := bunkernet.PackCanaryRegistration(0, epoch, 0, pk, 0, nil, nil)
+	require.NoError(t, err)
+	canCall, err := bunkernet.PackRegistryCall("registerDelegateCanaryKey", uint16(0x100), regCan0)
+	require.NoError(t, err)
+	canCtx := protocol.WithFeatureWithHeightCtx(protocol.WithRegistry(makeBunkerNetCtx(g, height, evmAddrToIoTeX(t, del0), nil), reg))
+	canElp := (&action.EnvelopeBuilder{}).SetNonce(1).SetGasPrice(big.NewInt(1)).SetGasLimit(5_000_000).
+		SetAction(action.NewExecution(evmAddrToIoTeX(t, bunkernet.AddrCipherRegistry).String(), big.NewInt(0), canCall)).Build()
+	_, canRcpt, err := ExecuteContract(canCtx, sm, canElp)
+	require.NoError(t, err)
+	require.Equal(t, uint64(iotextypes.ReceiptStatus_Success), canRcpt.Status)
+
+	// Mid-epoch CandidateGuard rotation must NOT alter DelegateSetHash when frozen EpochCommittee exists.
+	origFn := defaultDelegateSnapshotFunc(canCtx, sm)
+	require.NotNil(t, origFn)
+	origEp, origSet, origDS, origOK := origFn()
+	require.True(t, origOK)
+	require.Equal(t, epoch, origEp)
+	require.Equal(t, uint16(bunkernet.SchemeSLHDSA192s), origDS[0].AuthAlgID)
+	require.Equal(t, slhKey.PublicKey().Bytes(), origDS[0].AuthPubKey)
+
+	// Encode canonical EpochCommitteeRecord with original slhKey for delegate[0].
+	var ecRaw []byte
+	ecRaw = protowire.AppendTag(ecRaw, 1, protowire.VarintType)
+	ecRaw = protowire.AppendVarint(ecRaw, epoch)
+	ecRaw = protowire.AppendTag(ecRaw, 2, protowire.VarintType)
+	ecRaw = protowire.AppendVarint(ecRaw, 1)
+	ecRaw = protowire.AppendTag(ecRaw, 3, protowire.VarintType)
+	ecRaw = protowire.AppendVarint(ecRaw, 360)
+	for i := 0; i < 24; i++ {
+		dAddr := common.BigToAddress(big.NewInt(int64(0xa000 + i)))
+		var mb []byte
+		mb = protowire.AppendTag(mb, 1, protowire.BytesType)
+		mb = protowire.AppendBytes(mb, dAddr[:])
+		mb = protowire.AppendTag(mb, 2, protowire.BytesType)
+		mb = protowire.AppendBytes(mb, dAddr[:])
+		mb = protowire.AppendTag(mb, 3, protowire.BytesType)
+		mb = protowire.AppendBytes(mb, dAddr[:])
+		if i == 0 {
+			g0, gErr := (&candguard.Guard{
+				RootAlgID:  pqcrypto.AlgSLHDSA192s,
+				RootPubKey: slhKey.PublicKey().Bytes(),
+				Generation: 1,
+			}).Serialize()
+			require.NoError(t, gErr)
+			mb = protowire.AppendTag(mb, 5, protowire.VarintType)
+			mb = protowire.AppendVarint(mb, 1)
+			mb = protowire.AppendTag(mb, 6, protowire.BytesType)
+			mb = protowire.AppendBytes(mb, g0)
+		}
+		ecRaw = protowire.AppendTag(ecRaw, 4, protowire.BytesType)
+		ecRaw = protowire.AppendBytes(ecRaw, mb)
+	}
+	var id0 [20]byte
+	copy(id0[:], common.BigToAddress(big.NewInt(0xa000)).Bytes())
+	rotKey, err := signer.NewKeyFromSeeds(pqcrypto.AlgSLHDSA192s, bytes.Repeat([]byte{0x6b}, signer.SeedSize(pqcrypto.AlgSLHDSA192s)))
+	require.NoError(t, err)
+	rotBytes, err := (&candguard.Guard{
+		RootAlgID:  pqcrypto.AlgSLHDSA192s,
+		RootPubKey: rotKey.PublicKey().Bytes(),
+		Generation: 2,
+	}).Serialize()
+	require.NoError(t, err)
+	guards[id0] = rotBytes // live CandidateGuard rotated mid-epoch
+
+	frozenReader := &epochCommitteeTestReader{StateReader: sm, key: binary.BigEndian.AppendUint64([]byte{stakingEpochCommitteePrefix}, epoch), raw: ecRaw}
+	frozenFn := defaultDelegateSnapshotFunc(canCtx, frozenReader)
+	require.NotNil(t, frozenFn)
+	gotEp, gotSet, gotDS, gotOK := frozenFn()
+	require.True(t, gotOK)
+	require.Equal(t, origEp, gotEp)
+	require.Equal(t, origSet, gotSet)
+	require.Equal(t, slhKey.PublicKey().Bytes(), gotDS[0].AuthPubKey)
+
+	// Erigon-backed state readers decode via systemcontracts.GenericValueContainer.
+	erigonReader := &epochCommitteeTestReader{StateReader: sm, key: binary.BigEndian.AppendUint64([]byte{stakingEpochCommitteePrefix}, epoch), raw: ecRaw, erigonOnly: true}
+	erigonFn := defaultDelegateSnapshotFunc(canCtx, erigonReader)
+	require.NotNil(t, erigonFn)
+	erigonEp, erigonSet, erigonDS, erigonOK := erigonFn()
+	require.True(t, erigonOK)
+	require.Equal(t, origEp, erigonEp)
+	require.Equal(t, origSet, erigonSet)
+	require.Equal(t, slhKey.PublicKey().Bytes(), erigonDS[0].AuthPubKey)
+	_ = rv64im.GasBase
+}
+
+type epochCommitteeTestReader struct {
+	protocol.StateReader
+	key        []byte
+	raw        []byte
+	erigonOnly bool
+}
+
+func (r *epochCommitteeTestReader) State(v any, opts ...protocol.StateOption) (uint64, error) {
+	cfg, err := protocol.CreateStateConfig(opts...)
+	if err == nil && cfg != nil && cfg.Namespace == state.StakingNamespace && bytes.Equal(cfg.Key, r.key) {
+		if r.erigonOnly {
+			gvc, ok := v.(systemcontracts.GenericValueContainer)
+			if !ok {
+				return 0, state.ErrStateNotExist
+			}
+			return 0, gvc.Decode(systemcontracts.GenericValue{PrimaryData: r.raw})
+		}
+		if ds, ok := v.(state.Deserializer); ok {
+			return 0, ds.Deserialize(r.raw)
+		}
+	}
+	return r.StateReader.State(v, opts...)
 }

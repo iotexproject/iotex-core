@@ -7,6 +7,7 @@ package bunkernet
 
 import (
 	"encoding/binary"
+
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto"
 	"github.com/iotexproject/iotex-core/v2/pkg/rv64im"
@@ -17,7 +18,12 @@ type PQVerifier struct {
 	Backend     StateBackend
 	IsBunkerNet bool
 	Cache       *SandboxCache
+	Budget      *SandboxBudget
+	HasGasLimit bool
+	GasLimit    uint64
+	CallGuard   *SandboxCallGuard
 	local       SandboxCache
+	localGuard  SandboxCallGuard
 }
 type PQVerifierPrecompile = PQVerifier
 
@@ -47,6 +53,7 @@ func parsePQ(b []byte) (uint16, []byte, []byte, []byte, error) {
 	}
 	return id, v[0], v[1], v[2], nil
 }
+
 func PackPQInput(id uint16, pk, msg, sig []byte) ([]byte, error) {
 	b := append([]byte{1}, u16(id)...)
 	for _, v := range [][]byte{pk, msg, sig} {
@@ -61,13 +68,24 @@ func PackPQInput(id uint16, pk, msg, sig []byte) ([]byte, error) {
 	}
 	return b, nil
 }
+
 func verifySignature(r SchemeRecord, code, pk, msg, sig []byte, chain uint64, isBunkerNet bool, cache *SandboxCache) rv64im.Result {
+	return verifySignatureMetered(nil, r, code, pk, msg, sig, chain, isBunkerNet, cache)
+}
+
+func verifySignatureMetered(lim *execLimiter, r SchemeRecord, code, pk, msg, sig []byte, chain uint64, isBunkerNet bool, cache *SandboxCache) rv64im.Result {
 	if r.Kind != Signature || len(pk) < int(r.PubKeyMinBytes) || len(pk) > int(r.PubKeyMaxBytes) || len(sig) == 0 || len(sig) > int(r.SigMaxBytes) || len(msg) == 0 {
 		return rv64im.Result{Trap: ErrInvalidInput}
 	}
 	if r.SchemeId == SchemeSLHDSA192s {
+		if !lim.canAffordFixed(NativeGasSLHDSA192s) {
+			return rv64im.Result{GasUsed: NativeGasSLHDSA192s, Trap: rv64im.ErrOutOfGas}
+		}
 		if len(sig) != int(r.SigMaxBytes) {
 			return rv64im.Result{GasUsed: NativeGasSLHDSA192s, Trap: ErrInvalidInput}
+		}
+		if err := lim.consumeFixed(NativeGasSLHDSA192s); err != nil {
+			return rv64im.Result{GasUsed: NativeGasSLHDSA192s, Trap: err}
 		}
 		p, e := pqcrypto.ParsePublicKey(pqcrypto.AlgSLHDSA192s, pk)
 		if e != nil {
@@ -78,41 +96,98 @@ func verifySignature(r SchemeRecord, code, pk, msg, sig []byte, chain uint64, is
 	if r.SchemeId < 0x100 {
 		return rv64im.Result{Trap: ErrInvalidInput}
 	}
+	var msg32 [32]byte
+	msgLen := len(msg)
+	if msgLen != 32 {
+		msgLen = 32
+	}
+	frameLen := 32 + len(pk) + msgLen + len(sig)
+	minSetup := rv64im.SetupGas(len(code), frameLen)
+	if lim != nil && lim.hasLimit && lim.remainingCall < max(minSetup, uint64(rv64im.GasBase)) {
+		lim.callExhausted = true
+		return rv64im.Result{GasUsed: max(minSetup, uint64(rv64im.GasBase)), Trap: rv64im.ErrOutOfGas}
+	}
 	if len(msg) != 32 {
-		d := digest(msg)
-		msg = d[:]
+		msg32 = digest(msg)
+		msg = msg32[:]
 	}
 	frame, e := rv64im.EncodeInputFrame(rv64im.SelectorVerify, pk, msg, sig)
 	if e != nil {
 		return rv64im.Result{Trap: e}
 	}
-	return cache.Execute(code, frame, min(r.MaxVerifyGas, MaxVerifyGasForChain(chain, isBunkerNet)))
+	return runSandboxMetered(lim, code, frame, min(r.MaxVerifyGas, MaxVerifyGasForChain(chain, isBunkerNet)), cache)
 }
-func (p *PQVerifier) execute(b []byte) rv64im.Result {
+
+func (p *PQVerifier) guard() *SandboxCallGuard {
+	if p.CallGuard != nil {
+		return p.CallGuard
+	}
+	return &p.localGuard
+}
+
+func (p *PQVerifier) execute(lim *execLimiter, b []byte) rv64im.Result {
 	id, pk, msg, sig, e := parsePQ(b)
 	if e != nil || p.Backend == nil {
 		return rv64im.Result{GasUsed: rv64im.GasBase, Trap: ErrInvalidInput}
 	}
-	r, e := readRegistry(p.Backend)
-	if e != nil {
-		return rv64im.Result{GasUsed: rv64im.GasBase, Trap: e}
+	s, e := loadScheme(p.Backend, id)
+	if e != nil || s == nil || s.Record.Kind != Signature || s.Record.Tier == Tier3Quarantined {
+		return rv64im.Result{GasUsed: rv64im.GasBase, Trap: ErrInvalidInput}
 	}
-	s := r.find(id)
-	if s == nil || s.Record.Kind != Signature || s.Record.Tier == Tier3Quarantined {
+	if len(pk) < int(s.Record.PubKeyMinBytes) || len(pk) > int(s.Record.PubKeyMaxBytes) || len(sig) == 0 || len(sig) > int(s.Record.SigMaxBytes) {
+		return rv64im.Result{GasUsed: rv64im.GasBase, Trap: ErrInvalidInput}
+	}
+	if s.Record.SchemeId == SchemeSLHDSA192s {
+		if !lim.canAffordFixed(NativeGasSLHDSA192s) {
+			return rv64im.Result{GasUsed: NativeGasSLHDSA192s, Trap: rv64im.ErrOutOfGas}
+		}
+		return verifySignatureMetered(lim, s.Record, nil, pk, msg, sig, p.Backend.ChainID(), p.IsBunkerNet, nil)
+	}
+	if s.Record.SchemeId < 0x100 {
+		return rv64im.Result{GasUsed: rv64im.GasBase, Trap: ErrInvalidInput}
+	}
+	// Check call gas limit against input frame overhead BEFORE reading up to 128 KB code from storage.
+	msgLen := len(msg)
+	if msgLen != 32 {
+		msgLen = 32
+	}
+	baseFrameGas := max(rv64im.SetupGas(4, 32+len(pk)+msgLen+len(sig)), uint64(rv64im.GasBase))
+	if lim != nil && lim.hasLimit && lim.remainingCall < baseFrameGas {
+		lim.callExhausted = true
+		return rv64im.Result{GasUsed: baseFrameGas, Trap: rv64im.ErrOutOfGas}
+	}
+	code, e := loadModuleCode(p.Backend, id)
+	if e != nil || len(code) == 0 {
 		return rv64im.Result{GasUsed: rv64im.GasBase, Trap: ErrInvalidInput}
 	}
 	c := p.Cache
 	if c == nil {
 		c = &p.local
 	}
-	return verifySignature(s.Record, s.Code, pk, msg, sig, p.Backend.ChainID(), p.IsBunkerNet, c)
+	return verifySignatureMetered(lim, s.Record, code, pk, msg, sig, p.Backend.ChainID(), p.IsBunkerNet, c)
 }
+
 func (p *PQVerifier) RequiredGas(b []byte) uint64 {
-	r := p.execute(b)
-	return max(r.GasUsed, uint64(rv64im.GasBase))
+	if p.HasGasLimit && p.GasLimit < rv64im.GasBase {
+		return rv64im.GasBase
+	}
+	g := p.guard()
+	lim := g.beginRequiredGas(p.Budget, b, p.HasGasLimit, p.GasLimit, 0)
+	r := p.execute(lim, b)
+	outGas := max(r.GasUsed, uint64(rv64im.GasBase))
+	if lim.callExhausted {
+		outGas = p.GasLimit + 1
+	}
+	g.endRequiredGas(lim, outGas)
+	return outGas
 }
+
 func (p *PQVerifier) Run(b []byte) ([]byte, error) {
-	r := p.execute(b)
+	lim, preErr := p.guard().beginRun(p.Budget, b, p.HasGasLimit, p.GasLimit)
+	if preErr != nil {
+		return nil, preErr
+	}
+	r := p.execute(lim, b)
 	if r.Trap != nil || !r.Success {
 		if r.Trap != nil {
 			return nil, r.Trap

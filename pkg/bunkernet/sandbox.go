@@ -8,6 +8,7 @@ package bunkernet
 import (
 	"bytes"
 	"encoding/binary"
+
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/iotexproject/iotex-core/v2/pkg/rv64im"
 )
@@ -16,7 +17,12 @@ import (
 type SandboxPrecompile struct {
 	MaxVerifyGas uint64
 	Cache        *SandboxCache
+	Budget       *SandboxBudget
+	HasGasLimit  bool
+	GasLimit     uint64
+	CallGuard    *SandboxCallGuard
 	local        SandboxCache
+	localGuard   SandboxCallGuard
 }
 
 var _ vm.PrecompiledContract = (*SandboxPrecompile)(nil)
@@ -27,28 +33,39 @@ func MaxVerifyGasForChain(chainID uint64, isBunkerNet bool) uint64 {
 	}
 	return 5000000
 }
-func (p *SandboxPrecompile) execute(input []byte) (rv64im.Result, error) {
-	var code, frame []byte
-	var gas uint64
+
+func parseSandboxInput(input []byte) (code, frame []byte, gas uint64, err error) {
 	if len(input) >= 4 && bytes.Equal(input[:4], SandboxABI.Methods["execute"].ID) {
 		_, v, e := decodeCall(&SandboxABI, input)
 		if e != nil {
-			return rv64im.Result{}, e
+			return nil, nil, 0, e
 		}
-		code = v[0].([]byte)
-		frame = v[1].([]byte)
-		gas = v[2].(uint64)
-	} else {
-		if len(input) < 12 {
-			return rv64im.Result{}, ErrInvalidInput
-		}
-		n := uint64(binary.BigEndian.Uint32(input))
-		if n > uint64(len(input)-12) {
-			return rv64im.Result{}, ErrInvalidInput
-		}
-		gas = binary.BigEndian.Uint64(input[4:12])
-		code = input[12 : 12+n]
-		frame = input[12+n:]
+		return v[0].([]byte), v[1].([]byte), v[2].(uint64), nil
+	}
+	if len(input) < 12 {
+		return nil, nil, 0, ErrInvalidInput
+	}
+	n := uint64(binary.BigEndian.Uint32(input))
+	if n > uint64(len(input)-12) {
+		return nil, nil, 0, ErrInvalidInput
+	}
+	gas = binary.BigEndian.Uint64(input[4:12])
+	code = input[12 : 12+n]
+	frame = input[12+n:]
+	return code, frame, gas, nil
+}
+
+func (p *SandboxPrecompile) guard() *SandboxCallGuard {
+	if p.CallGuard != nil {
+		return p.CallGuard
+	}
+	return &p.localGuard
+}
+
+func (p *SandboxPrecompile) execute(lim *execLimiter, input []byte) (rv64im.Result, error) {
+	code, frame, gas, e := parseSandboxInput(input)
+	if e != nil {
+		return rv64im.Result{}, e
 	}
 	cap := p.MaxVerifyGas
 	if cap == 0 {
@@ -57,24 +74,49 @@ func (p *SandboxPrecompile) execute(input []byte) (rv64im.Result, error) {
 	if gas == 0 {
 		gas = cap
 	}
-	if gas > cap || rv64im.ValidateCode(code) != nil || len(frame) > rv64im.MaxSandboxInputBytes {
+	if gas > cap {
 		return rv64im.Result{}, ErrInvalidInput
 	}
 	c := p.Cache
 	if c == nil {
 		c = &p.local
 	}
-	return c.Execute(code, frame, gas), nil
+	res := runSandboxMetered(lim, code, frame, gas, c)
+	if res.Trap == ErrOutOfBudget {
+		return res, ErrOutOfBudget
+	}
+	if res.Trap == ErrInvalidInput || res.Trap == rv64im.ErrInvalidCode {
+		return rv64im.Result{}, ErrInvalidInput
+	}
+	return res, nil
 }
+
 func (p *SandboxPrecompile) RequiredGas(input []byte) uint64 {
-	r, e := p.execute(input)
-	if e != nil {
+	if p.HasGasLimit && p.GasLimit < rv64im.GasBase {
 		return rv64im.GasBase
 	}
-	return r.GasUsed
+	g := p.guard()
+	lim := g.beginRequiredGas(p.Budget, input, p.HasGasLimit, p.GasLimit, 0)
+	r, e := p.execute(lim, input)
+	var outGas uint64
+	switch {
+	case lim.callExhausted:
+		outGas = p.GasLimit + 1
+	case e != nil && r.GasUsed == 0:
+		outGas = rv64im.GasBase
+	default:
+		outGas = r.GasUsed
+	}
+	g.endRequiredGas(lim, outGas)
+	return outGas
 }
+
 func (p *SandboxPrecompile) Run(input []byte) ([]byte, error) {
-	r, e := p.execute(input)
+	lim, preErr := p.guard().beginRun(p.Budget, input, p.HasGasLimit, p.GasLimit)
+	if preErr != nil {
+		return nil, preErr
+	}
+	r, e := p.execute(lim, input)
 	if e != nil {
 		return nil, e
 	}

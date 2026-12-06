@@ -31,9 +31,9 @@ type SchemeRecord struct {
 	TierUpdatedBlock uint64
 	MetadataURI      string
 }
-type schemeState struct {
+
+type schemeMeta struct {
 	Record          SchemeRecord
-	Code            []byte
 	Broken          bool
 	BrokenBlock     uint64
 	QuarantineNonce uint64
@@ -42,80 +42,116 @@ type schemeState struct {
 	Materialized    bool
 	Promotion       *promotion
 	ProposalNonce   uint64
-	Canaries        []canary
 	ScheduledTier   SchemeTier
 	EffectiveBlock  uint64
 }
-type registryState struct {
-	Next    uint32
-	Schemes []schemeState
+
+func seededMeta() *schemeMeta {
+	return &schemeMeta{
+		Record: SchemeRecord{
+			SchemeId:       SchemeSLHDSA192s,
+			Kind:           Signature,
+			Tier:           Tier2Anchor,
+			CodeHash:       crypto.Keccak256Hash([]byte("SLH-DSA-SHA2-192s")),
+			PubKeyMinBytes: 48,
+			PubKeyMaxBytes: 48,
+			SigMaxBytes:    16224,
+			MaxVerifyGas:   NativeGasSLHDSA192s,
+		},
+	}
 }
 
-func seeded() schemeState {
-	return schemeState{Record: SchemeRecord{SchemeId: SchemeSLHDSA192s, Kind: Signature, Tier: Tier2Anchor, CodeHash: crypto.Keccak256Hash([]byte("SLH-DSA-SHA2-192s")), PubKeyMinBytes: 48, PubKeyMaxBytes: 48, SigMaxBytes: 16224, MaxVerifyGas: NativeGasSLHDSA192s}}
+func applyEffectiveTier(v *schemeMeta, blockNum uint64) {
+	if v != nil && v.EffectiveBlock != 0 && blockNum >= v.EffectiveBlock && !v.Broken && v.Record.Tier != Tier3Quarantined {
+		v.Record.Tier = v.ScheduledTier
+		v.Record.TierUpdatedBlock = v.EffectiveBlock
+		v.EffectiveBlock = 0
+	}
 }
-func readRegistry(s StateBackend) (registryState, error) {
-	var r registryState
-	e := load(s, AddrCipherRegistry, "registry-v1", &r)
+
+func loadScheme(s StateBackend, id uint16) (*schemeMeta, error) {
+	if s == nil {
+		return nil, ErrInvalidInput
+	}
+	var out schemeMeta
+	found, e := loadKey(s, AddrCipherRegistry, keyScheme(id), maxRecordBytes, &out)
 	if e != nil {
-		return r, e
+		return nil, e
 	}
-	if r.Next == 0 {
-		r.Next = 0x8000
-		r.Schemes = append(r.Schemes, seeded())
-	}
-	for i := range r.Schemes {
-		v := &r.Schemes[i]
-		if v.EffectiveBlock != 0 && s.BlockNumber() >= v.EffectiveBlock && !v.Broken && v.Record.Tier != Tier3Quarantined {
-			v.Record.Tier = v.ScheduledTier
-			v.Record.TierUpdatedBlock = v.EffectiveBlock
-			v.EffectiveBlock = 0
+	if !found {
+		if id == SchemeSLHDSA192s {
+			return seededMeta(), nil
 		}
+		return nil, nil
 	}
-	return r, nil
+	applyEffectiveTier(&out, s.BlockNumber())
+	return &out, nil
 }
-func (r *registryState) find(id uint16) *schemeState {
-	for i := range r.Schemes {
-		if r.Schemes[i].Record.SchemeId == id {
-			return &r.Schemes[i]
-		}
+
+func loadModuleCode(s StateBackend, id uint16) ([]byte, error) {
+	if s == nil {
+		return nil, ErrInvalidInput
 	}
-	return nil
+	return ReadBytes(s, AddrCipherRegistry, keyCode(id), rv64im.MaxModuleBytes)
 }
 
 // EnsureSeeded persists the native anchor. Read-only getters synthesize it instead.
 func EnsureSeeded(s StateBackend) error {
-	r, e := readRegistry(s)
+	if s == nil {
+		return ErrInvalidInput
+	}
+	if DecodeUint64(s.GetState(AddrCipherRegistry, keyRegNext)) == 0 {
+		s.SetState(AddrCipherRegistry, keyRegNext, EncodeUint64(0x8000))
+	}
+	var existing schemeMeta
+	found, e := loadKey(s, AddrCipherRegistry, keyScheme(SchemeSLHDSA192s), maxRecordBytes, &existing)
 	if e != nil {
 		return e
 	}
-	return save(s, AddrCipherRegistry, "registry-v1", r)
+	if !found {
+		if e := saveKey(s, AddrCipherRegistry, keyScheme(SchemeSLHDSA192s), seededMeta()); e != nil {
+			return e
+		}
+	}
+	if DecodeUint64(s.GetState(AddrCipherRegistry, keyAnchorCount)) == 0 {
+		s.SetState(AddrCipherRegistry, keyAnchorCount, EncodeUint64(1))
+		s.SetState(AddrCipherRegistry, keyAnchorIdx(0), EncodeUint64(uint64(SchemeSLHDSA192s)))
+	}
+	return nil
 }
+
 func GetScheme(s StateBackend, id uint16) (SchemeRecord, error) {
-	r, e := readRegistry(s)
+	v, e := loadScheme(s, id)
 	if e != nil {
 		return SchemeRecord{}, e
 	}
-	v := r.find(id)
 	if v == nil {
 		return SchemeRecord{}, ErrInvalidInput
 	}
 	return v.Record, nil
 }
+
 func GetModuleCode(s StateBackend, id uint16) ([]byte, error) {
-	r, e := readRegistry(s)
+	v, e := loadScheme(s, id)
 	if e != nil {
 		return nil, e
 	}
-	v := r.find(id)
 	if v == nil {
 		return nil, ErrInvalidInput
 	}
-	return bytes.Clone(v.Code), nil
+	if v.Record.SchemeId == SchemeSLHDSA192s {
+		return nil, nil
+	}
+	code, e := loadModuleCode(s, id)
+	if e != nil {
+		return nil, e
+	}
+	return bytes.Clone(code), nil
 }
+
 func SchemeBroken(s StateBackend, id uint16) bool {
-	r, e := readRegistry(s)
-	return e == nil && r.find(id) != nil && r.find(id).Broken
+	v, e := loadScheme(s, id)
+	return e == nil && v != nil && v.Broken
 }
 
 // CipherRegistry binds a backend and per-call context. Authorization is required
@@ -126,8 +162,16 @@ type CipherRegistry struct {
 	IsBunkerNet         bool
 	Cache               *SandboxCache
 	AuthorizeGovernance func(CallContext, SchemeRecord) bool
+	localGuard          SandboxCallGuard
 }
 type CipherRegistryPrecompile = CipherRegistry
+
+func (p *CipherRegistry) guard() *SandboxCallGuard {
+	if p.Context.CallGuard != nil {
+		return p.Context.CallGuard
+	}
+	return &p.localGuard
+}
 
 func (p *CipherRegistry) RequiredGas(input []byte) uint64 {
 	m, a, e := decodeCall(&RegistryABI, input)
@@ -135,55 +179,172 @@ func (p *CipherRegistry) RequiredGas(input []byte) uint64 {
 		return rv64im.GasBase
 	}
 	gas := basePrecompileGas(m.StateMutability == "view", len(input))
+	if p.Context.HasGasLimit && p.Context.GasLimit < gas {
+		return gas
+	}
+	g := p.guard()
+	lim := g.beginRequiredGas(p.Context.Budget, input, p.Context.HasGasLimit, p.Context.GasLimit, gas)
 	if p.Backend == nil || m.StateMutability == "view" {
+		g.endRequiredGas(lim, gas)
 		return gas
 	}
 	switch m.Name {
 	case "proveHashCollision":
-		r, err := readRegistry(p.Backend)
-		if err != nil {
-			return gas
-		}
-		s := r.find(a[0].(uint16))
-		if s == nil || s.Record.Kind != Hash {
-			return gas
-		}
+		id := a[0].(uint16)
 		m1, m2 := a[1].([]byte), a[2].([]byte)
-		if len(m1) >= 1 && len(m1) <= 4096 && len(m2) >= 1 && len(m2) <= 4096 {
-			ra := hashModuleCached(s.Record, s.Code, m1, p.Backend.ChainID(), p.IsBunkerNet, p.Cache)
-			rb := hashModuleCached(s.Record, s.Code, m2, p.Backend.ChainID(), p.IsBunkerNet, p.Cache)
-			gas += ra.GasUsed + rb.GasUsed
+		if len(m1) < 1 || len(m1) > 4096 || len(m2) < 1 || len(m2) > 4096 || crypto.Keccak256Hash(m1) == crypto.Keccak256Hash(m2) {
+			break
+		}
+		s, err := loadScheme(p.Backend, id)
+		if err != nil || s == nil || s.Record.Kind != Hash {
+			break
+		}
+		minFrame := min(rv64im.SetupGas(4, 32+len(m1)), uint64(rv64im.GasBase))
+		if !lim.canAffordFixed(minFrame) {
+			break
+		}
+		code, err := loadModuleCode(p.Backend, id)
+		if err != nil || len(code) == 0 {
+			break
+		}
+		ra := hashModuleMetered(lim, s.Record, code, m1, p.Backend.ChainID(), p.IsBunkerNet, p.Cache)
+		gas += ra.GasUsed
+		if !lim.callExhausted && lim.budgetErr == nil {
+			rb := hashModuleMetered(lim, s.Record, code, m2, p.Backend.ChainID(), p.IsBunkerNet, p.Cache)
+			gas += rb.GasUsed
 		}
 	case "quarantineScheme", "vetoPromotion":
+		var sigs [][]byte
+		if m.Name == "quarantineScheme" {
+			sigs = a[6].([][]byte)
+		} else if args, err := unpack(vetoArgs, a[1].([]byte)); err == nil {
+			sigs = args[5].([][]byte)
+		}
 		_, _, ds, err := snapshot(p.Backend)
-		if err == nil && ds[0].AuthAlgID == 0 {
-			gas += 17 * 3000
-		} else {
-			gas += 17 * NativeGasSLHDSA192s
+		extra, slhCost := quorumGasEstimate(ds, err == nil, sigs)
+		if !lim.canAffordFixed(extra) {
+			gas += extra
+			break
 		}
+		_ = lim.consumeFixed(slhCost)
+		gas += extra
 	case "registerDelegateCanaryKey":
-		r, err := readRegistry(p.Backend)
-		if err != nil {
-			return gas
+		args, err := unpack(canaryRegistrationArgs, a[1].([]byte))
+		if err != nil || args[0].(uint8) != 1 || args[1].(uint8) != 1 {
+			break
 		}
-		s := r.find(a[0].(uint16))
-		if s != nil {
-			gas += 4 * min(s.Record.MaxVerifyGas, MaxVerifyGasForChain(p.Backend.ChainID(), p.IsBunkerNet))
-			if s.Record.SchemeId == SchemeSLHDSA192s {
-				gas -= 4*min(s.Record.MaxVerifyGas, MaxVerifyGasForChain(p.Backend.ChainID(), p.IsBunkerNet)) - 4*NativeGasSLHDSA192s
+		id := a[0].(uint16)
+		s, err := loadScheme(p.Backend, id)
+		if err != nil || s == nil || s.Record.Kind != Signature || s.Record.Tier == Tier3Quarantined {
+			break
+		}
+		key, sa, sb := args[4].([]byte), args[6].([]byte), args[7].([]byte)
+		anchor := args[5].(uint64)
+		if len(key) < int(s.Record.PubKeyMinBytes) || len(key) > int(s.Record.PubKeyMaxBytes) ||
+			len(sa) == 0 || len(sa) > int(s.Record.SigMaxBytes) || len(sb) == 0 || len(sb) > int(s.Record.SigMaxBytes) {
+			break
+		}
+		var code []byte
+		if s.Record.SchemeId >= 0x100 {
+			minFrame := max(rv64im.SetupGas(4, 32+len(key)+32+len(sa)), uint64(rv64im.GasBase))
+			if !lim.canAffordFixed(minFrame) {
+				gas += minFrame
+				break
 			}
+			code, err = loadModuleCode(p.Backend, id)
+			if err != nil || len(code) == 0 {
+				break
+			}
+		} else if !lim.canAffordFixed(NativeGasSLHDSA192s) {
+			gas += NativeGasSLHDSA192s
+			break
 		}
+		_, gUsed := selfTestsMetered(lim, p.Backend, s.Record, code, key, sa, sb, anchor, p.IsBunkerNet, p.Cache)
+		gas += gUsed
 	case "revealCanaryBreak":
-		r, err := readRegistry(p.Backend)
-		if err != nil {
-			return gas
+		args, err := unpack(canaryProofArgs, a[1].([]byte))
+		if err != nil || args[0].(uint8) != 1 || args[1].(uint8) != 1 {
+			break
 		}
-		if s := r.find(a[0].(uint16)); s != nil {
-			gas += s.Record.MaxVerifyGas
+		id := a[0].(uint16)
+		s, err := loadScheme(p.Backend, id)
+		if err != nil || s == nil || s.Record.Kind != Signature {
+			break
 		}
+		epoch, set, _, err := snapshot(p.Backend)
+		if err != nil || args[2].(uint64) != epoch {
+			break
+		}
+		slot := args[3].(uint64)
+		commitID := args[4].(uint64)
+		salt := args[6].([32]byte)
+		proof := args[7].([]byte)
+		if args[5].([32]byte) != ([32]byte{}) || len(proof) == 0 || len(proof) > int(s.Record.SigMaxBytes) {
+			break
+		}
+		var c canary
+		found, err := loadKey(p.Backend, AddrCipherRegistry, keyCanary(id, epoch, slot), maxRecordBytes, &c)
+		if err != nil || !found || !c.Ready || c.Broken || c.SetHash != set {
+			break
+		}
+		b, _ := findCommit(&c.Slots, commitID)
+		target := CanaryTarget(p.Backend.ChainID(), s.Record, epoch, set, c.Slot, p.Context.Caller)
+		now := p.Backend.BlockNumber()
+		if b == nil || b.Owner != p.Context.Caller || now < b.Block || now-b.Block < MinRevealBlocks || now-b.Block > MaxRevealBlocks ||
+			b.Hash != CanaryCommit(target, salt, proof) || target == c.TestA || target == c.TestB {
+			break
+		}
+		var code []byte
+		if s.Record.SchemeId >= 0x100 {
+			minFrame := max(rv64im.SetupGas(4, 32+len(c.Key)+32+len(proof)), uint64(rv64im.GasBase))
+			if !lim.canAffordFixed(minFrame) {
+				gas += minFrame
+				break
+			}
+			code, err = loadModuleCode(p.Backend, id)
+			if err != nil || len(code) == 0 {
+				break
+			}
+		} else if !lim.canAffordFixed(NativeGasSLHDSA192s) {
+			gas += NativeGasSLHDSA192s
+			break
+		}
+		r := verifySignatureMetered(lim, s.Record, code, c.Key, target[:], proof, p.Backend.ChainID(), p.IsBunkerNet, p.Cache)
+		gas += r.GasUsed
 	}
+	if lim.callExhausted {
+		gas = p.Context.GasLimit + 1
+	}
+	g.endRequiredGas(lim, gas)
 	return gas
 }
+
+func quorumGasEstimate(ds [24]DelegateKeyInfo, snapshotOK bool, sigs [][]byte) (total uint64, slhCost uint64) {
+	if !snapshotOK {
+		return 17 * NativeGasSLHDSA192s, 17 * NativeGasSLHDSA192s
+	}
+	if len(sigs) < CircuitBreakerQuorum || len(sigs) > ActiveDelegateCount {
+		return 17 * 3000, 0
+	}
+	var seen [24]bool
+	for _, v := range sigs {
+		if len(v) < 2 || v[0] >= 24 || seen[v[0]] {
+			return max(total, 3000), slhCost
+		}
+		seen[v[0]] = true
+		switch ds[v[0]].AuthAlgID {
+		case SchemeSLHDSA192s:
+			total += NativeGasSLHDSA192s
+			slhCost += NativeGasSLHDSA192s
+		case 0:
+			total += 3000
+		default:
+			total += 3000
+		}
+	}
+	return total, slhCost
+}
+
 func (p *CipherRegistry) Run(input []byte) ([]byte, error) {
 	m, a, e := decodeCall(&RegistryABI, input)
 	if e != nil {
@@ -199,42 +360,93 @@ func (p *CipherRegistry) Run(input []byte) ([]byte, error) {
 	if checked(val) != nil || (m.StateMutability != "payable" && val.Sign() != 0) {
 		return nil, ErrInvalidInput
 	}
+	baseGas := basePrecompileGas(m.StateMutability == "view", len(input))
+	if p.Context.HasGasLimit && p.Context.GasLimit < baseGas {
+		return nil, rv64im.ErrOutOfGas
+	}
+	lim, preErr := p.guard().beginRun(p.Context.Budget, input, p.Context.HasGasLimit, p.Context.GasLimit)
+	if preErr != nil {
+		return nil, preErr
+	}
+	if lim.hasLimit {
+		if lim.remainingCall >= baseGas {
+			lim.remainingCall -= baseGas
+		} else {
+			lim.remainingCall = 0
+		}
+	}
 	t, e := newTransition(p.Backend, p.Context)
 	if e != nil {
 		return nil, e
 	}
 	t.isBunkerNet = p.IsBunkerNet
 	t.cache = p.Cache
+	t.limiter = lim
 	var out []any
 	switch m.Name {
 	case "finalizedBlock":
 		out = []any{p.Backend.FinalizedHeight()}
 	case "getScheme":
-		v := t.r.find(a[0].(uint16))
-		if v == nil {
+		v, err := t.findScheme(a[0].(uint16))
+		if err != nil || v == nil {
 			return nil, ErrInvalidInput
 		}
 		out = []any{v.Record}
 	case "getModuleCode":
-		v := t.r.find(a[0].(uint16))
-		if v == nil {
+		v, err := t.findScheme(a[0].(uint16))
+		if err != nil || v == nil {
 			return nil, ErrInvalidInput
 		}
-		out = []any{v.Code}
+		if v.Record.SchemeId == SchemeSLHDSA192s {
+			out = []any{[]byte(nil)}
+		} else {
+			code, err := t.loadCode(v.Record.SchemeId)
+			if err != nil {
+				return nil, err
+			}
+			out = []any{bytes.Clone(code)}
+		}
 	case "registerArenaScheme":
-		if p.Backend.ChainID() == MainnetEVMChainID || (!p.IsBunkerNet && p.Backend.ChainID() != BunkerNetEVMChainID) || t.r.Next > 65535 {
+		next := t.ensureRegNext()
+		if p.Backend.ChainID() == MainnetEVMChainID || (!p.IsBunkerNet && p.Backend.ChainID() != BunkerNetEVMChainID) || next > 65535 {
 			return nil, ErrUnauthorized
 		}
-		rec := SchemeRecord{SchemeId: uint16(t.r.Next), Kind: SchemeKind(a[0].(uint8)), Tier: Tier0Shadow, PubKeyMinBytes: a[2].(uint32), PubKeyMaxBytes: a[3].(uint32), SigMaxBytes: a[4].(uint32), MaxVerifyGas: a[5].(uint64), Registrant: p.Context.Caller, RegisteredBlock: p.Backend.BlockNumber(), TierUpdatedBlock: p.Backend.BlockNumber(), MetadataURI: a[6].(string)}
+		rec := SchemeRecord{
+			SchemeId:         uint16(next),
+			Kind:             SchemeKind(a[0].(uint8)),
+			Tier:             Tier0Shadow,
+			PubKeyMinBytes:   a[2].(uint32),
+			PubKeyMaxBytes:   a[3].(uint32),
+			SigMaxBytes:      a[4].(uint32),
+			MaxVerifyGas:     a[5].(uint64),
+			Registrant:       p.Context.Caller,
+			RegisteredBlock:  p.Backend.BlockNumber(),
+			TierUpdatedBlock: p.Backend.BlockNumber(),
+			MetadataURI:      a[6].(string),
+		}
 		if e = t.register(rec, a[1].([]byte), p.IsBunkerNet); e != nil {
 			return nil, e
 		}
-		t.r.Next++
+		t.regNext = next + 1
+		t.regNextDirty = true
 		out = []any{rec.SchemeId}
 	case "enactGovernedScheme":
-		rec := SchemeRecord{SchemeId: a[0].(uint16), Kind: SchemeKind(a[1].(uint8)), Tier: SchemeTier(a[2].(uint8)), PubKeyMinBytes: a[4].(uint32), PubKeyMaxBytes: a[5].(uint32), SigMaxBytes: a[6].(uint32), MaxVerifyGas: a[7].(uint64), Registrant: p.Context.Caller, RegisteredBlock: p.Backend.BlockNumber(), TierUpdatedBlock: a[8].(uint64), MetadataURI: a[9].(string)}
+		rec := SchemeRecord{
+			SchemeId:         a[0].(uint16),
+			Kind:             SchemeKind(a[1].(uint8)),
+			Tier:             SchemeTier(a[2].(uint8)),
+			PubKeyMinBytes:   a[4].(uint32),
+			PubKeyMaxBytes:   a[5].(uint32),
+			SigMaxBytes:      a[6].(uint32),
+			MaxVerifyGas:     a[7].(uint64),
+			Registrant:       p.Context.Caller,
+			RegisteredBlock:  p.Backend.BlockNumber(),
+			TierUpdatedBlock: a[8].(uint64),
+			MetadataURI:      a[9].(string),
+		}
 		rec.CodeHash = crypto.Keccak256Hash(a[3].([]byte))
-		if rec.SchemeId < 0x100 || rec.SchemeId >= 0x8000 || (rec.Tier != Tier2Anchor && rec.Tier != Tier0Shadow) || rec.TierUpdatedBlock < p.Backend.BlockNumber() || p.AuthorizeGovernance == nil || !p.AuthorizeGovernance(p.Context, rec) {
+		if rec.SchemeId < 0x100 || rec.SchemeId >= 0x8000 || (rec.Tier != Tier2Anchor && rec.Tier != Tier0Shadow) ||
+			rec.TierUpdatedBlock < p.Backend.BlockNumber() || p.AuthorizeGovernance == nil || !p.AuthorizeGovernance(p.Context, rec) {
 			return nil, ErrUnauthorized
 		}
 		target, effective := rec.Tier, rec.TierUpdatedBlock
@@ -245,29 +457,55 @@ func (p *CipherRegistry) Run(input []byte) ([]byte, error) {
 		if e = t.register(rec, a[3].([]byte), p.IsBunkerNet); e != nil {
 			return nil, e
 		}
+		entry, err := t.findScheme(rec.SchemeId)
+		if err != nil {
+			return nil, err
+		}
 		if effective > p.Backend.BlockNumber() {
-			entry := t.r.find(rec.SchemeId)
 			entry.ScheduledTier = target
 			entry.EffectiveBlock = effective
+			t.markSchemeDirty(rec.SchemeId)
+		}
+		if target == Tier2Anchor {
+			t.addAnchorID(rec.SchemeId)
 		}
 	case "proveHashCollision":
-		s := t.r.find(a[0].(uint16))
-		if s == nil || s.Record.Kind != Hash || !collisionCached(s.Record, s.Code, a[1].([]byte), a[2].([]byte), p.Backend.ChainID(), p.IsBunkerNet, p.Cache) {
+		id := a[0].(uint16)
+		s, err := t.findScheme(id)
+		if err != nil || s == nil || s.Record.Kind != Hash {
+			return nil, ErrInvalidInput
+		}
+		m1, m2 := a[1].([]byte), a[2].([]byte)
+		if len(m1) < 1 || len(m2) < 1 || len(m1) > 4096 || len(m2) > 4096 || crypto.Keccak256Hash(m1) == crypto.Keccak256Hash(m2) {
+			return nil, ErrInvalidInput
+		}
+		code, err := t.loadCode(id)
+		if err != nil || len(code) == 0 {
+			return nil, ErrInvalidInput
+		}
+		ok, colErr := collisionMetered(lim, s.Record, code, m1, m2, p.Backend.ChainID(), p.IsBunkerNet, p.Cache)
+		if colErr != nil {
+			return nil, colErr
+		}
+		if !ok {
 			return nil, ErrInvalidInput
 		}
 		e = t.markBroken(s, true, p.Context.Caller, 0)
 	case "quarantineScheme":
 		e = t.quarantine(a)
 	case "reserveCanonicalPreimage":
-		s := t.r.find(a[0].(uint16))
-		if s == nil || s.Record.Kind != Hash || s.CanonicalAnchor != 0 || s.Record.Tier == Tier3Quarantined || p.Backend.BlockNumber() <= s.Record.RegisteredBlock {
+		s, err := t.findScheme(a[0].(uint16))
+		if err != nil || s == nil || s.Record.Kind != Hash || s.CanonicalAnchor != 0 || s.Record.Tier == Tier3Quarantined || p.Backend.BlockNumber() <= s.Record.RegisteredBlock {
 			return nil, ErrInvalidInput
 		}
 		s.CanonicalAnchor, e = addHeight(p.Backend.BlockNumber(), AnchorDelayBlocks)
-		out = []any{s.CanonicalAnchor}
+		if e == nil {
+			t.markSchemeDirty(s.Record.SchemeId)
+			out = []any{s.CanonicalAnchor}
+		}
 	case "materializeCanonicalPreimage":
-		s := t.r.find(a[0].(uint16))
-		if s == nil || s.CanonicalAnchor == 0 {
+		s, err := t.findScheme(a[0].(uint16))
+		if err != nil || s == nil || s.CanonicalAnchor == 0 {
 			return nil, ErrInvalidInput
 		}
 		if !s.Materialized {
@@ -277,6 +515,7 @@ func (p *CipherRegistry) Run(input []byte) ([]byte, error) {
 			h := p.Backend.BlockHash(s.CanonicalAnchor)
 			s.CanonicalSeed = digest([]byte("IoTeX-IIP67-CanonPreimage-v4"), h[:], u64(p.Backend.ChainID()), AddrCipherRegistry[:], u16(s.Record.SchemeId), s.Record.CodeHash[:])
 			s.Materialized = true
+			t.markSchemeDirty(s.Record.SchemeId)
 		}
 		out = []any{s.CanonicalSeed}
 	case "registerDelegateCanaryKey":
@@ -306,8 +545,15 @@ func (p *CipherRegistry) Run(input []byte) ([]byte, error) {
 	}
 	return b, e
 }
+
 func (t *transition) register(r SchemeRecord, code []byte, isBunkerNet bool) error {
-	if t.r.find(r.SchemeId) != nil || (r.Kind != Signature && r.Kind != Hash) || rv64im.ValidateCode(code) != nil || r.MaxVerifyGas < rv64im.SetupGas(len(code), rv64im.MaxSandboxInputBytes) || r.MaxVerifyGas > MaxVerifyGasForChain(t.s.ChainID(), isBunkerNet) || len(r.MetadataURI) > 4096 {
+	existing, e := t.findScheme(r.SchemeId)
+	if e != nil {
+		return e
+	}
+	if existing != nil || (r.Kind != Signature && r.Kind != Hash) || rv64im.ValidateCode(code) != nil ||
+		r.MaxVerifyGas < rv64im.SetupGas(len(code), rv64im.MaxSandboxInputBytes) ||
+		r.MaxVerifyGas > MaxVerifyGasForChain(t.s.ChainID(), isBunkerNet) || len(r.MetadataURI) > 4096 {
 		return ErrInvalidInput
 	}
 	if r.Kind == Signature && (r.PubKeyMinBytes == 0 || r.PubKeyMinBytes > r.PubKeyMaxBytes || r.SigMaxBytes == 0 || uint64(r.PubKeyMaxBytes)+uint64(r.SigMaxBytes)+64 > rv64im.MaxSandboxInputBytes) {
@@ -317,10 +563,14 @@ func (t *transition) register(r SchemeRecord, code []byte, isBunkerNet bool) err
 		return ErrInvalidInput
 	}
 	r.CodeHash = crypto.Keccak256Hash(code)
-	t.r.Schemes = append(t.r.Schemes, schemeState{Record: r, Code: bytes.Clone(code)})
+	t.schemes[r.SchemeId] = &schemeMeta{Record: r}
+	t.dirtySchemes[r.SchemeId] = true
+	t.codes[r.SchemeId] = bytes.Clone(code)
+	t.dirtyCodes[r.SchemeId] = true
 	t.event(AddrCipherRegistry, "SchemeRegistered(uint16,uint8,uint8,bytes32,address)", []common.Hash{EncodeUint64(uint64(r.SchemeId)), r.CodeHash, EncodeAddress(r.Registrant)}, arguments("uint8", "uint8"), uint8(r.Kind), uint8(r.Tier))
 	return nil
 }
+
 func digest(parts ...[]byte) [32]byte {
 	h := sha256.New()
 	for _, p := range parts {
@@ -330,36 +580,62 @@ func digest(parts ...[]byte) [32]byte {
 	copy(d[:], h.Sum(nil))
 	return d
 }
+
 func hashModule(r SchemeRecord, code, input []byte, chain uint64, isBunkerNet bool) rv64im.Result {
 	return hashModuleCached(r, code, input, chain, isBunkerNet, nil)
 }
+
 func hashModuleCached(r SchemeRecord, code, input []byte, chain uint64, isBunkerNet bool, cache *SandboxCache) rv64im.Result {
+	return hashModuleMetered(nil, r, code, input, chain, isBunkerNet, cache)
+}
+
+func hashModuleMetered(lim *execLimiter, r SchemeRecord, code, input []byte, chain uint64, isBunkerNet bool, cache *SandboxCache) rv64im.Result {
 	f, e := rv64im.EncodeInputFrame(rv64im.SelectorHash, nil, input, nil)
 	if e != nil {
 		return rv64im.Result{Trap: e}
 	}
-	return cache.Execute(code, f, min(r.MaxVerifyGas, MaxVerifyGasForChain(chain, isBunkerNet)))
+	return runSandboxMetered(lim, code, f, min(r.MaxVerifyGas, MaxVerifyGasForChain(chain, isBunkerNet)), cache)
 }
+
 func collision(r SchemeRecord, code, m1, m2 []byte, chain uint64, isBunkerNet bool) bool {
 	return collisionCached(r, code, m1, m2, chain, isBunkerNet, nil)
 }
+
 func collisionCached(r SchemeRecord, code, m1, m2 []byte, chain uint64, isBunkerNet bool, cache *SandboxCache) bool {
-	if len(m1) < 1 || len(m2) < 1 || len(m1) > 4096 || len(m2) > 4096 || crypto.Keccak256Hash(m1) == crypto.Keccak256Hash(m2) {
-		return false
-	}
-	a := hashModuleCached(r, code, m1, chain, isBunkerNet, cache)
-	b := hashModuleCached(r, code, m2, chain, isBunkerNet, cache)
-	return a.Success && b.Success && a.Output == b.Output
+	ok, _ := collisionMetered(nil, r, code, m1, m2, chain, isBunkerNet, cache)
+	return ok
 }
-func (t *transition) quarantineTier(s *schemeState, automatic bool) error {
+
+func collisionMetered(lim *execLimiter, r SchemeRecord, code, m1, m2 []byte, chain uint64, isBunkerNet bool, cache *SandboxCache) (bool, error) {
+	if len(m1) < 1 || len(m2) < 1 || len(m1) > 4096 || len(m2) > 4096 || crypto.Keccak256Hash(m1) == crypto.Keccak256Hash(m2) {
+		return false, nil
+	}
+	a := hashModuleMetered(lim, r, code, m1, chain, isBunkerNet, cache)
+	if a.Trap == ErrOutOfBudget {
+		return false, ErrOutOfBudget
+	}
+	b := hashModuleMetered(lim, r, code, m2, chain, isBunkerNet, cache)
+	if b.Trap == ErrOutOfBudget {
+		return false, ErrOutOfBudget
+	}
+	return a.Success && b.Success && a.Output == b.Output, nil
+}
+
+func (t *transition) quarantineTier(s *schemeMeta, automatic bool) error {
 	if s.Record.Tier == Tier3Quarantined {
 		return nil
 	}
 	if s.Record.Tier == Tier2Anchor {
 		n := 0
-		for i := range t.r.Schemes {
-			r := &t.r.Schemes[i]
-			if r.Record.SchemeId != s.Record.SchemeId && !r.Broken && r.Record.Tier == Tier2Anchor && r.Record.RegisteredBlock <= t.s.BlockNumber() {
+		for _, id := range t.ensureAnchors() {
+			if id == s.Record.SchemeId {
+				continue
+			}
+			other, err := t.findScheme(id)
+			if err != nil {
+				return err
+			}
+			if other != nil && !other.Broken && other.Record.Tier == Tier2Anchor && other.Record.RegisteredBlock <= t.s.BlockNumber() {
 				n++
 			}
 		}
@@ -374,13 +650,16 @@ func (t *transition) quarantineTier(s *schemeState, automatic bool) error {
 	old := s.Record.Tier
 	s.Record.Tier = Tier3Quarantined
 	s.Record.TierUpdatedBlock = t.s.BlockNumber()
+	t.markSchemeDirty(s.Record.SchemeId)
 	t.event(AddrCipherRegistry, "SchemeTierChanged(uint16,uint8,uint8,uint64)", []common.Hash{EncodeUint64(uint64(s.Record.SchemeId))}, arguments("uint8", "uint8", "uint64"), uint8(old), uint8(s.Record.Tier), t.s.BlockNumber())
 	return nil
 }
-func (t *transition) markBroken(s *schemeState, wide bool, winner common.Address, lock uint64) error {
+
+func (t *transition) markBroken(s *schemeMeta, wide bool, winner common.Address, lock uint64) error {
 	if !s.Broken {
 		s.Broken = true
 		s.BrokenBlock = t.s.BlockNumber()
+		t.markSchemeDirty(s.Record.SchemeId)
 	}
 	if wide {
 		if e := t.quarantineTier(s, true); e != nil {
@@ -392,9 +671,13 @@ func (t *transition) markBroken(s *schemeState, wide bool, winner common.Address
 		p.Cancelled = true
 		if wide {
 			p.Resolved = true
-			t.l.PBond.Sub(t.l.PBond, p.Bond)
-			t.award(winner, p.Bond, lock)
+			t.markTotalsDirty()
+			t.totals.PBond.Sub(t.totals.PBond, p.Bond)
+			if e := t.award(winner, p.Bond, lock); e != nil {
+				return e
+			}
 		}
+		t.markSchemeDirty(s.Record.SchemeId)
 	}
 	return nil
 }
@@ -406,8 +689,8 @@ func MarkSchemeBrokenAndQuarantine(s StateBackend, id uint16, winner common.Addr
 	if e != nil {
 		return e
 	}
-	v := t.r.find(id)
-	if v == nil {
+	v, e := t.findScheme(id)
+	if e != nil || v == nil {
 		return ErrInvalidInput
 	}
 	if e = t.markBroken(v, true, winner, 0); e != nil {
@@ -420,24 +703,36 @@ func MarkSchemeBrokenAndQuarantine(s StateBackend, id uint16, winner common.Addr
 func QuarantineDigest(chain uint64, r SchemeRecord, epoch uint64, set [32]byte, nonce, deadline uint64, reason [32]byte) [32]byte {
 	return digest([]byte("IoTeX-IIP67-Quarantine-v3"), u64(chain), AddrCipherRegistry[:], u16(r.SchemeId), r.CodeHash[:], u64(epoch), set[:], u64(nonce), u64(deadline), reason[:])
 }
+
 func snapshot(s StateBackend) (uint64, [32]byte, [24]DelegateKeyInfo, error) {
 	epoch, set, ds, ok := s.ActiveDelegateSnapshot()
 	if !ok {
 		return 0, set, ds, ErrUnauthorized
 	}
+	var frozen epochSnapshotRecord
+	if found, err := loadKey(s, AddrCipherRegistry, keyEpochSnapshot(epoch), maxRecordBytes, &frozen); err == nil && found {
+		return epoch, frozen.SetHash, frozen.Delegates, nil
+	}
+	if !validateDelegateSnapshot(epoch, set, ds) {
+		return 0, set, ds, ErrUnauthorized
+	}
+	return epoch, set, ds, nil
+}
+
+func validateDelegateSnapshot(epoch uint64, set [32]byte, ds [24]DelegateKeyInfo) bool {
 	b := append([]byte("IoTeX-IIP66-EpochValidatorSet-v1"), u64(epoch)...)
 	b = append(b, 24)
 	for i, d := range ds {
 		if d.OperatorAddr == (common.Address{}) {
-			return 0, set, ds, ErrUnauthorized
+			return false
 		}
 		for j := 0; j < i; j++ {
 			if ds[j].OperatorAddr == d.OperatorAddr {
-				return 0, set, ds, ErrUnauthorized
+				return false
 			}
 		}
 		if (d.AuthAlgID == 0 && len(d.AuthPubKey) != 65) || (d.AuthAlgID == SchemeSLHDSA192s && len(d.AuthPubKey) != 48) || (d.AuthAlgID != 0 && d.AuthAlgID != SchemeSLHDSA192s) {
-			return 0, set, ds, ErrUnauthorized
+			return false
 		}
 		h := crypto.Keccak256Hash(d.AuthPubKey)
 		b = append(b, byte(i))
@@ -445,19 +740,43 @@ func snapshot(s StateBackend) (uint64, [32]byte, [24]DelegateKeyInfo, error) {
 		b = append(b, u16(d.AuthAlgID)...)
 		b = append(b, h[:]...)
 	}
-	if crypto.Keccak256Hash(b) != set {
-		return 0, set, ds, ErrUnauthorized
+	return crypto.Keccak256Hash(b) == set
+}
+
+func (t *transition) snapshotAndFreeze() (uint64, [32]byte, [24]DelegateKeyInfo, error) {
+	epoch, _, _, ok := t.s.ActiveDelegateSnapshot()
+	if !ok {
+		var zeroDS [24]DelegateKeyInfo
+		return 0, [32]byte{}, zeroDS, ErrUnauthorized
 	}
-	return epoch, set, ds, nil
+	if rec, exists := t.epochSnapshots[epoch]; exists && rec != nil {
+		return epoch, rec.SetHash, rec.Delegates, nil
+	}
+	var stored epochSnapshotRecord
+	if found, err := loadKey(t.s, AddrCipherRegistry, keyEpochSnapshot(epoch), maxRecordBytes, &stored); err != nil {
+		var zeroDS [24]DelegateKeyInfo
+		return 0, [32]byte{}, zeroDS, err
+	} else if found {
+		t.epochSnapshots[epoch] = &stored
+		return epoch, stored.SetHash, stored.Delegates, nil
+	}
+	ep, set, ds, err := snapshot(t.s)
+	if err != nil {
+		return 0, [32]byte{}, ds, err
+	}
+	rec := &epochSnapshotRecord{SetHash: set, Delegates: ds}
+	t.epochSnapshots[ep] = rec
+	t.dirtyEpochSnapshots[ep] = true
+	return ep, set, ds, nil
 }
 
 // Delegate signatures are one-byte snapshot slot followed by canonical signature.
-func verifyQuorum(s StateBackend, d [32]byte, sigs [][]byte) error {
+func verifyQuorum(s StateBackend, lim *execLimiter, d [32]byte, sigs [][]byte) error {
 	_, _, ds, e := snapshot(s)
 	if e != nil {
 		return e
 	}
-	if len(sigs) < CircuitBreakerQuorum || len(sigs) > 24 {
+	if len(sigs) < CircuitBreakerQuorum || len(sigs) > ActiveDelegateCount {
 		return ErrUnauthorized
 	}
 	var seen [24]bool
@@ -471,6 +790,9 @@ func verifyQuorum(s StateBackend, d [32]byte, sigs [][]byte) error {
 		sig := v[1:]
 		switch k.AuthAlgID {
 		case SchemeSLHDSA192s:
+			if err := lim.consumeFixed(NativeGasSLHDSA192s); err != nil {
+				return err
+			}
 			pk, e := pqcrypto.ParsePublicKey(pqcrypto.AlgSLHDSA192s, k.AuthPubKey)
 			if e != nil || !pk.Verify([]byte("IoTeX-PQ-Quarantine-v1"), d[:], sig) {
 				return ErrUnauthorized
@@ -492,12 +814,14 @@ func verifyQuorum(s StateBackend, d [32]byte, sigs [][]byte) error {
 	}
 	return nil
 }
+
 func (t *transition) quarantine(a []any) error {
-	s := t.r.find(a[0].(uint16))
-	if s == nil || s.Record.Tier == Tier3Quarantined {
+	id := a[0].(uint16)
+	s, err := t.findScheme(id)
+	if err != nil || s == nil || s.Record.Tier == Tier3Quarantined {
 		return ErrInvalidInput
 	}
-	epoch, set, _, e := snapshot(t.s)
+	epoch, set, _, e := t.snapshotAndFreeze()
 	if e != nil {
 		return e
 	}
@@ -505,7 +829,7 @@ func (t *transition) quarantine(a []any) error {
 		return ErrUnauthorized
 	}
 	d := QuarantineDigest(t.s.ChainID(), s.Record, epoch, set, s.QuarantineNonce, a[4].(uint64), a[5].([32]byte))
-	if e = verifyQuorum(t.s, d, a[6].([][]byte)); e != nil {
+	if e = verifyQuorum(t.s, t.limiter, d, a[6].([][]byte)); e != nil {
 		return e
 	}
 	if s.QuarantineNonce == ^uint64(0) {
@@ -518,10 +842,12 @@ func (t *transition) quarantine(a []any) error {
 	if s.Promotion != nil {
 		s.Promotion.Cancelled = true
 	}
+	t.markSchemeDirty(id)
 	return nil
 }
+
 func anchorValid(s StateBackend, anchor, registered uint64) error {
-	delay, e := addHeight(registered, 24)
+	delay, e := addHeight(registered, AnchorDelayBlocks)
 	if e != nil {
 		return e
 	}
