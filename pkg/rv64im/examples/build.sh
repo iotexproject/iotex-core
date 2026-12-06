@@ -18,7 +18,16 @@ fi
 
 mkdir -p "$TESTDATA_DIR"
 
-for crate in wots_sha256 toy_lattice canary_hash; do
+for crate in \
+  wots_sha256 \
+  toy_lattice \
+  canary_hash \
+  ml_dsa_44 \
+  xmss_10_192 \
+  lamport_ots_256 \
+  canary_rung1_trunc24 \
+  canary_rung2_tiny_lwe \
+  canary_rung3_affine_leak; do
   echo "Building $crate for pure RV64IM..."
   pushd "$SCRIPT_DIR/$crate" >/dev/null
   RUSTFLAGS="$RUSTFLAGS_BASE" cargo build --release --target "$TARGET" -Z build-std=core
