@@ -30,29 +30,62 @@ type PQVerifierPrecompile = PQVerifier
 
 var _ vm.PrecompiledContract = (*PQVerifier)(nil)
 
-func parsePQ(b []byte) (uint16, []byte, []byte, []byte, error) {
-	if len(b) < 9 || b[0] != 1 {
+const maxPQVerifierInputBytes = 9 + 3*65535
+
+func parsePQ(b []byte) (id uint16, pk, msg, sig []byte, err error) {
+	if len(b) < 9 || len(b) > maxPQVerifierInputBytes || b[0] != 1 {
 		return 0, nil, nil, nil, ErrInvalidInput
 	}
-	id := binary.BigEndian.Uint16(b[1:3])
-	b = b[3:]
-	v := make([][]byte, 3)
-	for i := range v {
-		if len(b) < 2 {
-			return 0, nil, nil, nil, ErrInvalidInput
-		}
-		n := int(binary.BigEndian.Uint16(b))
-		b = b[2:]
-		if n > len(b) {
-			return 0, nil, nil, nil, ErrInvalidInput
-		}
-		v[i] = b[:n]
-		b = b[n:]
-	}
-	if len(b) != 0 || len(v[1]) == 0 {
+	id = binary.BigEndian.Uint16(b[1:3])
+	pos := 3
+	n0 := int(binary.BigEndian.Uint16(b[pos : pos+2]))
+	pos += 2
+	if n0 > len(b)-pos {
 		return 0, nil, nil, nil, ErrInvalidInput
 	}
-	return id, v[0], v[1], v[2], nil
+	pk = b[pos : pos+n0]
+	pos += n0
+
+	if len(b)-pos < 2 {
+		return 0, nil, nil, nil, ErrInvalidInput
+	}
+	n1 := int(binary.BigEndian.Uint16(b[pos : pos+2]))
+	pos += 2
+	if n1 == 0 || n1 > len(b)-pos {
+		return 0, nil, nil, nil, ErrInvalidInput
+	}
+	msg = b[pos : pos+n1]
+	pos += n1
+
+	if len(b)-pos < 2 {
+		return 0, nil, nil, nil, ErrInvalidInput
+	}
+	n2 := int(binary.BigEndian.Uint16(b[pos : pos+2]))
+	pos += 2
+	if n2 != len(b)-pos {
+		return 0, nil, nil, nil, ErrInvalidInput
+	}
+	sig = b[pos:]
+	return id, pk, msg, sig, nil
+}
+
+func pqAdmissionGas(inputLen int) uint64 {
+	if inputLen < 0 {
+		return ^uint64(0)
+	}
+	words := (uint64(inputLen) + 31) / 32
+	maxWords := (^uint64(0) - uint64(rv64im.GasBase)) / 12
+	if words > maxWords {
+		return ^uint64(0)
+	}
+	return uint64(rv64im.GasBase) + words*12
+}
+
+func pqInputFloor(inputLen int) uint64 {
+	if inputLen > maxPQVerifierInputBytes {
+		return basePrecompileGas(true, inputLen)
+	}
+	return pqAdmissionGas(inputLen)
 }
 
 func PackPQInput(id uint16, pk, msg, sig []byte) ([]byte, error) {
@@ -147,11 +180,7 @@ func (p *PQVerifier) guard() *SandboxCallGuard {
 	return &p.localGuard
 }
 
-func (p *PQVerifier) execute(lim *execLimiter, b []byte) rv64im.Result {
-	id, pk, msg, sig, e := parsePQ(b)
-	if e != nil || p.Backend == nil {
-		return rv64im.Result{GasUsed: rv64im.GasBase, Trap: ErrInvalidInput}
-	}
+func (p *PQVerifier) executeParsed(lim *execLimiter, id uint16, pk, msg, sig []byte) rv64im.Result {
 	s, e := loadScheme(p.Backend, id)
 	if e != nil || s == nil || s.Record.Kind != Signature || s.Record.Tier == Tier3Quarantined {
 		return rv64im.Result{GasUsed: rv64im.GasBase, Trap: ErrInvalidInput}
@@ -190,13 +219,18 @@ func (p *PQVerifier) execute(lim *execLimiter, b []byte) rv64im.Result {
 }
 
 func (p *PQVerifier) RequiredGas(b []byte) uint64 {
-	if p.HasGasLimit && p.GasLimit < rv64im.GasBase {
-		return rv64im.GasBase
+	floor := pqInputFloor(len(b))
+	if p.HasGasLimit && p.GasLimit < floor {
+		return floor
+	}
+	id, pk, msg, sig, err := parsePQ(b)
+	if err != nil || p.Backend == nil {
+		return floor
 	}
 	g := p.guard()
 	lim := g.beginRequiredGas(p.Budget, b, p.HasGasLimit, p.GasLimit, 0)
-	r := p.execute(lim, b)
-	outGas := max(r.GasUsed, uint64(rv64im.GasBase))
+	r := p.executeParsed(lim, id, pk, msg, sig)
+	outGas := max(r.GasUsed, floor)
 	if lim.callExhausted {
 		outGas = p.GasLimit + 1
 	}
@@ -205,11 +239,22 @@ func (p *PQVerifier) RequiredGas(b []byte) uint64 {
 }
 
 func (p *PQVerifier) Run(b []byte) ([]byte, error) {
+	floor := pqInputFloor(len(b))
+	if p.HasGasLimit && p.GasLimit < floor {
+		return nil, rv64im.ErrOutOfGas
+	}
+	if len(b) > maxPQVerifierInputBytes {
+		return nil, ErrInvalidInput
+	}
+	id, pk, msg, sig, err := parsePQ(b)
+	if err != nil || p.Backend == nil {
+		return nil, ErrInvalidInput
+	}
 	lim, preErr := p.guard().beginRun(p.Budget, b, p.HasGasLimit, p.GasLimit)
 	if preErr != nil {
 		return nil, preErr
 	}
-	r := p.execute(lim, b)
+	r := p.executeParsed(lim, id, pk, msg, sig)
 	if r.Trap != nil || !r.Success {
 		if r.Trap != nil {
 			return nil, r.Trap

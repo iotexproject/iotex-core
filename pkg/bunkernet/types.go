@@ -269,6 +269,9 @@ func (c *SandboxCache) Execute(code, frame []byte, gas uint64) rv64im.Result {
 }
 
 func basePrecompileGas(readOnly bool, inputLen int) uint64 {
+	if inputLen < 0 || uint64(inputLen) > (^uint64(0)-30000)/16 {
+		return ^uint64(0)
+	}
 	if readOnly {
 		return 5000 + uint64(inputLen)*16
 	}

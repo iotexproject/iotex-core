@@ -67,9 +67,6 @@ func sandboxAdmissionGas(inputLen int) uint64 {
 }
 
 func (p *SandboxPrecompile) precheckSandbox(input []byte) (code, frame []byte, gas, floor uint64, valid bool) {
-	if len(input) < 0 || uint64(len(input)) > (^uint64(0)-5000)/16 {
-		return nil, nil, 0, ^uint64(0), false
-	}
 	if len(input) > maxABIPayloadBytes+4 {
 		return nil, nil, 0, basePrecompileGas(true, len(input)), false
 	}

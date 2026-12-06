@@ -1495,3 +1495,77 @@ func TestFrozenEpochCommitteeSnapshotWithField5AndFailClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestEVMPQVerifierMalformedRepeatedStaticCalls(t *testing.T) {
+	const forkHeight = uint64(5)
+	g := bunkerNetTestGenesis(forkHeight)
+	height := forkHeight + 5
+
+	ctrl := gomock.NewController(t)
+	sm, err := initMockStateManager(ctrl)
+	require.NoError(t, err)
+	sm.EXPECT().Height().Return(height, nil).AnyTimes()
+
+	caller := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	fundEVMAddress(t, sm, caller, unit.ConvertIotxToRau(100_000))
+
+	// Contract expands zero-filled EVM memory [0..bufSize) once, then runs `count` nested
+	// STATICCALLs to PQVerifier (0x64000B) forwarding `subGas`, returning (gasBefore, gasAfter, lastSuccess).
+	loopProbeAddr := common.HexToAddress("0x8888888888888888888888888888888888888888")
+	loopProbeCode := common.FromHex(
+		"60016000350360009053" + // expand mem[0..bufSize) once via MSTORE8(bufSize-1, 0)
+			"5a60003552" + // mem[bufSize] = gasBefore
+			"604035" + // loop counter = calldata[64:96]
+			"5b" + // loopHead (offset 0x12)
+			"8015603757" + // if count == 0 jump to 0x37
+			"6000600060003560006264000b602035fa" + // STATICCALL(subGas, 0x64000B, 0, bufSize, 0, 0)
+			"60406000350152" + // mem[bufSize+64] = success
+			"60019003601256" + // count--, jump to 0x12
+			"5b" + // loopEnd (offset 0x37)
+			"505a60206000350152" + // mem[bufSize+32] = gasAfter
+			"6060600035f3", // RETURN(bufSize, 96)
+	)
+	adapter, err := NewStateDBAdapter(sm, height, hash.ZeroHash256, EnableCancunEVMOption())
+	require.NoError(t, err)
+	adapter.CreateAccount(loopProbeAddr)
+	adapter.SetCode(loopProbeAddr, loopProbeCode)
+	require.NoError(t, adapter.CommitContracts())
+
+	packArgs := func(bufSize, subGas, count uint64) []byte {
+		b := make([]byte, 96)
+		binary.BigEndian.PutUint64(b[24:32], bufSize)
+		binary.BigEndian.PutUint64(b[56:64], subGas)
+		binary.BigEndian.PutUint64(b[88:96], count)
+		return b
+	}
+
+	// Compare 1 vs 8 repeated 192 KiB zero-filled malformed STATICCALLs forwarding 50M gas.
+	// Linear gas must be charged per call (far above flat 2,500 GasBase), and calls fail cleanly.
+	const buf192K = uint64(192 << 10)
+	out1, rcpt1 := execPrecompileTx(t, sm, g, height, caller, loopProbeAddr, nil, packArgs(buf192K, 50_000_000, 1), nil)
+	require.Equal(t, uint64(iotextypes.ReceiptStatus_Success), rcpt1.Status)
+	require.Zero(t, new(big.Int).SetBytes(out1[64:96]).Sign())
+	delta1 := new(big.Int).SetBytes(out1[:32]).Uint64() - new(big.Int).SetBytes(out1[32:64]).Uint64()
+
+	out8, rcpt8 := execPrecompileTx(t, sm, g, height, caller, loopProbeAddr, nil, packArgs(buf192K, 50_000_000, 8), nil)
+	require.Equal(t, uint64(iotextypes.ReceiptStatus_Success), rcpt8.Status)
+	require.Zero(t, new(big.Int).SetBytes(out8[64:96]).Sign())
+	delta8 := new(big.Int).SetBytes(out8[:32]).Uint64() - new(big.Int).SetBytes(out8[32:64]).Uint64()
+	perCall192K := (delta8 - delta1) / 7
+	require.Greater(t, perCall192K, uint64(70_000), "192 KiB malformed STATICCALL must charge proportional word gas, not 2,500")
+
+	// Repeated 1 MiB oversized malformed STATICCALLs forwarding only 50,000 gas trigger OOG immediately
+	// and consume all 50,000 forwarded gas per call without hashing 1 MiB.
+	const buf1M = uint64(1 << 20)
+	out1M1, rcpt1M1 := execPrecompileTx(t, sm, g, height, caller, loopProbeAddr, nil, packArgs(buf1M, 50_000, 1), nil)
+	require.Equal(t, uint64(iotextypes.ReceiptStatus_Success), rcpt1M1.Status)
+	require.Zero(t, new(big.Int).SetBytes(out1M1[64:96]).Sign())
+	delta1M1 := new(big.Int).SetBytes(out1M1[:32]).Uint64() - new(big.Int).SetBytes(out1M1[32:64]).Uint64()
+
+	out1M8, rcpt1M8 := execPrecompileTx(t, sm, g, height, caller, loopProbeAddr, nil, packArgs(buf1M, 50_000, 8), nil)
+	require.Equal(t, uint64(iotextypes.ReceiptStatus_Success), rcpt1M8.Status)
+	require.Zero(t, new(big.Int).SetBytes(out1M8[64:96]).Sign())
+	delta1M8 := new(big.Int).SetBytes(out1M8[:32]).Uint64() - new(big.Int).SetBytes(out1M8[32:64]).Uint64()
+	perCall1M := (delta1M8 - delta1M1) / 7
+	require.GreaterOrEqual(t, perCall1M, uint64(50_000), "undersized oversized STATICCALL must consume all forwarded gas via OOG")
+}

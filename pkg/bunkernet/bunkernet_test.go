@@ -1017,7 +1017,8 @@ func TestZeroAndLowGasCallsBounded(t *testing.T) {
 	slhIn, err := PackPQInput(SchemeSLHDSA192s, make([]byte, 48), []byte("msg"), make([]byte, 16224))
 	require.NoError(t, err)
 	pqSLHZero := &PQVerifier{Backend: m, IsBunkerNet: true, Budget: budget2, HasGasLimit: true, GasLimit: 1000}
-	require.Equal(t, uint64(rv64im.GasBase), pqSLHZero.RequiredGas(slhIn))
+	require.Equal(t, pqAdmissionGas(len(slhIn)), pqSLHZero.RequiredGas(slhIn))
+	require.Greater(t, pqSLHZero.RequiredGas(slhIn), uint64(rv64im.GasBase))
 	require.Equal(t, uint64(200_000), budget2.Used())
 
 	// Partial gas below NativeGasSLHDSA192s fails fast with GasLimit+1 without running SLH-DSA or debiting budget.
@@ -2006,4 +2007,79 @@ func TestCanonicalABIRejectsAliasedExpansionBombs(t *testing.T) {
 	require.Equal(t, quotedGas, sbExact.RequiredGas(validLargeIn))
 	_, err = sbExact.Run(validLargeIn)
 	require.NoError(t, err)
+}
+
+func TestPQVerifierMalformedZeroAllocAndProportionalGas(t *testing.T) {
+	m := newMemory()
+	malformedBounded := make([]byte, 128<<10) // zero-filled malformed buffer within maxPQVerifierInputBytes
+	oversizedZero := make([]byte, 1<<20)      // 1 MiB zero-filled oversized buffer (> maxPQVerifierInputBytes)
+
+	validFramedUnknown, err := PackPQInput(0x9999, make([]byte, 48), make([]byte, 65535), make([]byte, 65535))
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(validFramedUnknown), maxPQVerifierInputBytes)
+
+	cases := []struct {
+		name      string
+		input     []byte
+		wantFloor uint64
+	}{
+		{"malformed_128KiB_zero", malformedBounded, pqAdmissionGas(len(malformedBounded))},
+		{"oversized_1MiB_zero", oversizedZero, basePrecompileGas(true, len(oversizedZero))},
+		{"max_plus_one", make([]byte, maxPQVerifierInputBytes+1), basePrecompileGas(true, maxPQVerifierInputBytes+1)},
+		{"bad_tail_length", func() []byte { b := bytes.Clone(validFramedUnknown); return append(b, 0) }(), pqAdmissionGas(len(validFramedUnknown) + 1)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			budget := NewSandboxBudget(100_000_000)
+			pqZero := &PQVerifier{Backend: m, IsBunkerNet: true, Budget: budget, HasGasLimit: true, GasLimit: 0}
+			pqLow := &PQVerifier{Backend: m, IsBunkerNet: true, Budget: budget, HasGasLimit: true, GasLimit: 10_000}
+			pqHigh := &PQVerifier{Backend: m, IsBunkerNet: true, Budget: budget, HasGasLimit: true, GasLimit: 50_000_000}
+
+			// Proportional gas floor is charged (much greater than flat 2,500 GasBase), without budget debit or hashing.
+			require.Greater(t, tc.wantFloor, uint64(rv64im.GasBase))
+			require.Equal(t, tc.wantFloor, pqZero.RequiredGas(tc.input))
+			require.Equal(t, tc.wantFloor, pqLow.RequiredGas(tc.input))
+			require.Equal(t, tc.wantFloor, pqHigh.RequiredGas(tc.input))
+
+			_, err := pqZero.Run(tc.input)
+			require.ErrorIs(t, err, rv64im.ErrOutOfGas)
+			_, err = pqLow.Run(tc.input)
+			require.ErrorIs(t, err, rv64im.ErrOutOfGas)
+			_, err = pqHigh.Run(tc.input)
+			require.ErrorIs(t, err, ErrInvalidInput)
+
+			require.Zero(t, budget.Used())
+			require.Equal(t, common.Hash{}, pqZero.localGuard.inputHash)
+			require.Equal(t, common.Hash{}, pqLow.localGuard.inputHash)
+			require.Equal(t, common.Hash{}, pqHigh.localGuard.inputHash)
+
+			// Zero heap allocations across parsePQ, RequiredGas, and Run on malformed/oversized inputs.
+			require.Zero(t, testing.AllocsPerRun(50, func() {
+				_, _, _, _, _ = parsePQ(tc.input)
+			}))
+			require.Zero(t, testing.AllocsPerRun(20, func() {
+				_ = pqZero.RequiredGas(tc.input)
+				_, _ = pqZero.Run(tc.input)
+				_ = pqLow.RequiredGas(tc.input)
+				_, _ = pqLow.Run(tc.input)
+				_ = pqHigh.RequiredGas(tc.input)
+				_, _ = pqHigh.Run(tc.input)
+			}))
+		})
+	}
+
+	// Valid-framed unknown scheme still meters linearly above GasBase covering input hashing.
+	pqUnknown := &PQVerifier{Backend: m, IsBunkerNet: true, HasGasLimit: true, GasLimit: 50_000_000}
+	wantUnknownFloor := pqAdmissionGas(len(validFramedUnknown))
+	require.Greater(t, wantUnknownFloor, uint64(50_000))
+	require.Equal(t, wantUnknownFloor, pqUnknown.RequiredGas(validFramedUnknown))
+	_, err = pqUnknown.Run(validFramedUnknown)
+	require.ErrorIs(t, err, ErrInvalidInput)
+
+	// Overflow guards on basePrecompileGas and pqAdmissionGas.
+	maxInt := int(^uint(0) >> 1)
+	require.Equal(t, ^uint64(0), basePrecompileGas(true, -1))
+	require.Equal(t, ^uint64(0), basePrecompileGas(true, maxInt))
+	require.Equal(t, ^uint64(0), pqAdmissionGas(-1))
 }
