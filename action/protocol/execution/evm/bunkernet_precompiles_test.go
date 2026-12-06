@@ -1264,3 +1264,234 @@ func (r *epochCommitteeTestReader) State(v any, opts ...protocol.StateOption) (u
 	}
 	return r.StateReader.State(v, opts...)
 }
+
+type rawCommitteeStateBlob []byte
+
+func (b rawCommitteeStateBlob) Serialize() ([]byte, error) {
+	return b, nil
+}
+
+func buildProductionEpochCommitteeBytes(t *testing.T, epoch, startHeight, endHeight, snapshotHeight uint64, members []epochCommitteeMemberSnapshot) []byte {
+	t.Helper()
+	var b []byte
+	b = protowire.AppendTag(b, 1, protowire.VarintType)
+	b = protowire.AppendVarint(b, epoch)
+	if startHeight != 0 {
+		b = protowire.AppendTag(b, 2, protowire.VarintType)
+		b = protowire.AppendVarint(b, startHeight)
+	}
+	if endHeight != 0 {
+		b = protowire.AppendTag(b, 3, protowire.VarintType)
+		b = protowire.AppendVarint(b, endHeight)
+	}
+	for i := range members {
+		mb, err := members[i].marshal()
+		require.NoError(t, err)
+		b = protowire.AppendTag(b, 4, protowire.BytesType)
+		b = protowire.AppendBytes(b, mb)
+	}
+	if snapshotHeight != 0 {
+		b = protowire.AppendTag(b, 5, protowire.VarintType)
+		b = protowire.AppendVarint(b, snapshotHeight)
+	}
+	return b
+}
+
+func TestFrozenEpochCommitteeSnapshotWithField5AndFailClosed(t *testing.T) {
+	const forkHeight = uint64(5)
+	g := bunkerNetTestGenesis(forkHeight)
+	height := forkHeight + 5
+	epoch := height/360 + 1
+	snapshotHeight := height - 1 // nonzero -> serialized by staking as protobuf field 5
+
+	ctrl := gomock.NewController(t)
+	sm, err := initMockStateManager(ctrl)
+	require.NoError(t, err)
+	sm.EXPECT().Height().Return(height, nil).AnyTimes()
+
+	caller := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	fundEVMAddress(t, sm, caller, unit.ConvertIotxToRau(100_000))
+
+	slhKey, err := signer.NewKeyFromSeeds(pqcrypto.AlgSLHDSA192s, bytes.Repeat([]byte{0x41}, signer.SeedSize(pqcrypto.AlgSLHDSA192s)))
+	require.NoError(t, err)
+	rotKey, err := signer.NewKeyFromSeeds(pqcrypto.AlgSLHDSA192s, bytes.Repeat([]byte{0x92}, signer.SeedSize(pqcrypto.AlgSLHDSA192s)))
+	require.NoError(t, err)
+
+	ecdsaKeys := make([]*ecdsa.PrivateKey, 24)
+	cands := make(state.CandidateList, 24)
+	members := make([]epochCommitteeMemberSnapshot, 24)
+	guards := make(map[[20]byte][]byte)
+	var id0 [20]byte
+
+	for i := 0; i < 24; i++ {
+		k, kErr := crypto.ToECDSA(common.LeftPadBytes([]byte{byte(i + 50)}, 32))
+		require.NoError(t, kErr)
+		ecdsaKeys[i] = k
+		op := crypto.PubkeyToAddress(k.PublicKey)
+		opIo := evmAddrToIoTeX(t, op)
+		cands[i] = &state.Candidate{Address: opIo.String(), Identity: opIo.String(), Votes: big.NewInt(100)}
+		var addr20 [20]byte
+		copy(addr20[:], op[:])
+		members[i] = epochCommitteeMemberSnapshot{
+			candidateID:  addr20,
+			operatorAddr: addr20,
+			rewardAddr:   addr20,
+		}
+		if i == 0 {
+			id0 = addr20
+			members[i].hasGuard = true
+			members[i].guard = candguard.Guard{
+				RootAlgID:  pqcrypto.AlgSLHDSA192s,
+				RootPubKey: slhKey.PublicKey().Bytes(),
+				Generation: 1,
+			}
+		}
+	}
+
+	// Write production EpochCommitteeRecord bytes WITH nonzero SnapshotHeight (field 5) into state.
+	ecKey := binary.BigEndian.AppendUint64([]byte{stakingEpochCommitteePrefix}, epoch)
+	ecWithField5Raw := buildProductionEpochCommitteeBytes(t, epoch, 1, 360, snapshotHeight, members)
+	_, err = sm.PutState(rawCommitteeStateBlob(ecWithField5Raw), protocol.NamespaceOption(state.StakingNamespace), protocol.KeyOption(ecKey))
+	require.NoError(t, err)
+
+	// Mutate delegate[0]'s live CandidateGuard RootPubKey in state BEFORE BunkerNet's first ActiveDelegateSnapshot() read.
+	rotBytes, err := (&candguard.Guard{
+		RootAlgID:  pqcrypto.AlgSLHDSA192s,
+		RootPubKey: rotKey.PublicKey().Bytes(),
+		Generation: 2,
+	}).Serialize()
+	require.NoError(t, err)
+	guards[id0] = rotBytes
+
+	reg := protocol.NewRegistry()
+	require.NoError(t, reg.Register("rolldpos", testRolldposProto{}))
+	require.NoError(t, reg.Register("poll", testPollProto{cands: cands}))
+	require.NoError(t, reg.Register("staking", testStakingProto{guards: guards}))
+	ctx := protocol.WithFeatureWithHeightCtx(protocol.WithRegistry(makeBunkerNetCtx(g, height, evmAddrToIoTeX(t, caller), nil), reg))
+
+	// (a) defaultDelegateSnapshotFunc must decode field 5 and return the FROZEN RootPubKey (not rotKey).
+	snapFn := defaultDelegateSnapshotFunc(ctx, sm)
+	require.NotNil(t, snapFn)
+	gotEp, gotSet, gotDS, gotOK := snapFn()
+	require.True(t, gotOK)
+	require.Equal(t, epoch, gotEp)
+	require.Equal(t, uint16(bunkernet.SchemeSLHDSA192s), gotDS[0].AuthAlgID)
+	require.Equal(t, slhKey.PublicKey().Bytes(), gotDS[0].AuthPubKey)
+	require.NotEqual(t, rotKey.PublicKey().Bytes(), gotDS[0].AuthPubKey)
+
+	// Erigon GenericValueContainer path must decode the exact same field-5 frozen record.
+	erigonReader := &epochCommitteeTestReader{StateReader: sm, key: ecKey, raw: ecWithField5Raw, erigonOnly: true}
+	erigonFn := defaultDelegateSnapshotFunc(ctx, erigonReader)
+	require.NotNil(t, erigonFn)
+	eEp, eSet, eDS, eOK := erigonFn()
+	require.True(t, eOK)
+	require.Equal(t, gotEp, eEp)
+	require.Equal(t, gotSet, eSet)
+	require.Equal(t, slhKey.PublicKey().Bytes(), eDS[0].AuthPubKey)
+
+	// End-to-end BunkerNet precompile read: ExecuteContract with rotKey at slot 0 MUST fail while slhKey MUST succeed.
+	latticeCode := loadRustRV64IMFixture(t, "toy_lattice")
+	govRec := bunkernet.SchemeRecord{
+		SchemeId:         0x125,
+		Kind:             bunkernet.Signature,
+		Tier:             bunkernet.Tier2Anchor,
+		CodeHash:         crypto.Keccak256Hash(latticeCode),
+		PubKeyMinBytes:   48,
+		PubKeyMaxBytes:   48,
+		SigMaxBytes:      96,
+		MaxVerifyGas:     5_000_000,
+		TierUpdatedBlock: height,
+		MetadataURI:      "sha256:frozen-field5",
+	}
+	deadline := height + 10
+	govDig := bunkernet.GovernedEnactDigest(uint64(genesis.BunkerNetEVMChainID), govRec, height, gotEp, gotSet, deadline)
+	buildQuorumSigs := func(slot0Signer *signer.PrivateKey) [][]byte {
+		sigs := make([][]byte, 17)
+		s0, sErr := slot0Signer.Sign([]byte("IoTeX-PQ-Quarantine-v1"), govDig[:])
+		require.NoError(t, sErr)
+		sigs[0] = append([]byte{0}, s0...)
+		ethH := crypto.Keccak256([]byte("\x19Ethereum Signed Message:\n32"), govDig[:])
+		for i := 1; i < 17; i++ {
+			s, ecErr := crypto.Sign(ethH, ecdsaKeys[i])
+			require.NoError(t, ecErr)
+			s[64] += 27
+			sigs[i] = append([]byte{byte(i)}, s...)
+		}
+		return sigs
+	}
+
+	rotCall, err := bunkernet.PackRegistryCall("enactGovernedSchemeByQuorum",
+		govRec.SchemeId, uint8(govRec.Kind), uint8(govRec.Tier), latticeCode,
+		govRec.PubKeyMinBytes, govRec.PubKeyMaxBytes, govRec.SigMaxBytes, govRec.MaxVerifyGas,
+		govRec.TierUpdatedBlock, govRec.MetadataURI, gotEp, gotSet, deadline, buildQuorumSigs(rotKey))
+	require.NoError(t, err)
+	rotElp := (&action.EnvelopeBuilder{}).SetNonce(1).SetGasPrice(big.NewInt(1)).SetGasLimit(25_000_000).
+		SetAction(action.NewExecution(evmAddrToIoTeX(t, bunkernet.AddrCipherRegistry).String(), big.NewInt(0), rotCall)).Build()
+	_, rotRcpt, err := ExecuteContract(ctx, sm, rotElp)
+	require.NoError(t, err)
+	require.Equal(t, uint64(iotextypes.ReceiptStatus_ErrExecutionReverted), rotRcpt.Status)
+
+	frozenCall, err := bunkernet.PackRegistryCall("enactGovernedSchemeByQuorum",
+		govRec.SchemeId, uint8(govRec.Kind), uint8(govRec.Tier), latticeCode,
+		govRec.PubKeyMinBytes, govRec.PubKeyMaxBytes, govRec.SigMaxBytes, govRec.MaxVerifyGas,
+		govRec.TierUpdatedBlock, govRec.MetadataURI, gotEp, gotSet, deadline, buildQuorumSigs(slhKey))
+	require.NoError(t, err)
+	frozenElp := (&action.EnvelopeBuilder{}).SetNonce(2).SetGasPrice(big.NewInt(1)).SetGasLimit(25_000_000).
+		SetAction(action.NewExecution(evmAddrToIoTeX(t, bunkernet.AddrCipherRegistry).String(), big.NewInt(0), frozenCall)).Build()
+	_, frozenRcpt, err := ExecuteContract(ctx, sm, frozenElp)
+	require.NoError(t, err)
+	require.Equal(t, uint64(iotextypes.ReceiptStatus_Success), frozenRcpt.Status)
+
+	// (b) A corrupted, non-canonical, or undersized frozen snapshot record MUST fail closed (ok == false)
+	// instead of silently falling back to live CandidateGuard keys.
+	explicitZeroField5 := append(buildProductionEpochCommitteeBytes(t, epoch, 1, 360, 0, members), protowire.AppendTag(nil, 5, protowire.VarintType)...)
+	explicitZeroField5 = protowire.AppendVarint(explicitZeroField5, 0)
+	invalidField6 := append(buildProductionEpochCommitteeBytes(t, epoch, 1, 360, snapshotHeight, members), protowire.AppendTag(nil, 6, protowire.VarintType)...)
+	invalidField6 = protowire.AppendVarint(invalidField6, 1)
+
+	badPayloads := []struct {
+		name string
+		raw  []byte
+	}{
+		{"corrupt_bytes", []byte{0xff, 0x01, 0x02}},
+		{"empty_record", []byte{}},
+		{"non_canonical_zero_field5", explicitZeroField5},
+		{"unknown_field6", invalidField6},
+		{"epoch_mismatch", buildProductionEpochCommitteeBytes(t, epoch+1, 1, 360, snapshotHeight, members)},
+		{"too_few_members", buildProductionEpochCommitteeBytes(t, epoch, 1, 360, snapshotHeight, members[:23])},
+	}
+
+	for _, tc := range badPayloads {
+		t.Run(tc.name, func(t *testing.T) {
+			badSM, smErr := initMockStateManager(ctrl)
+			require.NoError(t, smErr)
+			badSM.EXPECT().Height().Return(height, nil).AnyTimes()
+			fundEVMAddress(t, badSM, caller, unit.ConvertIotxToRau(10_000))
+			_, putErr := badSM.PutState(rawCommitteeStateBlob(tc.raw), protocol.NamespaceOption(state.StakingNamespace), protocol.KeyOption(ecKey))
+			require.NoError(t, putErr)
+
+			fn := defaultDelegateSnapshotFunc(ctx, badSM)
+			require.NotNil(t, fn)
+			_, _, _, ok := fn()
+			require.False(t, ok, "corrupted/invalid frozen snapshot must fail closed rather than using live guards")
+
+			badErigon := &epochCommitteeTestReader{StateReader: sm, key: ecKey, raw: tc.raw, erigonOnly: true}
+			eFn := defaultDelegateSnapshotFunc(ctx, badErigon)
+			require.NotNil(t, eFn)
+			_, _, _, eOk := eFn()
+			require.False(t, eOk, "Erigon decode failure on existing frozen snapshot must fail closed")
+
+			// Full ExecuteContract quorum call must fail closed (revert) even if live CandidateGuard matches.
+			failCall, pErr := bunkernet.PackRegistryCall("enactGovernedSchemeByQuorum",
+				uint16(0x126), uint8(bunkernet.Signature), uint8(bunkernet.Tier2Anchor), latticeCode,
+				uint32(48), uint32(48), uint32(96), uint64(5_000_000), height, "sha256:failclosed",
+				gotEp, gotSet, deadline, buildQuorumSigs(rotKey))
+			require.NoError(t, pErr)
+			failElp := (&action.EnvelopeBuilder{}).SetNonce(1).SetGasPrice(big.NewInt(1)).SetGasLimit(25_000_000).
+				SetAction(action.NewExecution(evmAddrToIoTeX(t, bunkernet.AddrCipherRegistry).String(), big.NewInt(0), failCall)).Build()
+			_, failRcpt, execErr := ExecuteContract(ctx, badSM, failElp)
+			require.NoError(t, execErr)
+			require.Equal(t, uint64(iotextypes.ReceiptStatus_ErrExecutionReverted), failRcpt.Status)
+		})
+	}
+}

@@ -428,7 +428,11 @@ func defaultDelegateSnapshotFunc(ctx context.Context, sr protocol.StateReader) D
 
 		epoch := rp.GetEpochNum(blkCtx.BlockHeight)
 		var ds [24]bunkernet.DelegateKeyInfo
-		if ec, ecErr := readFrozenEpochCommittee(sr, epoch); ecErr == nil && ec.epoch == epoch && len(ec.members) >= bunkernet.ActiveDelegateCount {
+		ec, present, ecErr := readFrozenEpochCommittee(sr, epoch)
+		if present {
+			if ecErr != nil || ec == nil || ec.epoch != epoch || len(ec.members) < bunkernet.ActiveDelegateCount {
+				return 0, [32]byte{}, cachedDS, false
+			}
 			for i := 0; i < bunkernet.ActiveDelegateCount; i++ {
 				m := ec.members[i]
 				ds[i].OperatorAddr = common.BytesToAddress(m.operatorAddr[:])
@@ -504,14 +508,45 @@ func defaultDelegateSnapshotFunc(ctx context.Context, sr protocol.StateReader) D
 const stakingEpochCommitteePrefix = byte(18)
 
 type epochCommitteeMemberSnapshot struct {
-	operatorAddr [20]byte
-	hasGuard     bool
-	guard        candguard.Guard
+	candidateID          [20]byte
+	operatorAddr         [20]byte
+	rewardAddr           [20]byte
+	rewardAddressUpdated bool
+	hasGuard             bool
+	guard                candguard.Guard
 }
 
 type epochCommitteeSnapshot struct {
-	epoch   uint64
-	members []epochCommitteeMemberSnapshot
+	epoch          uint64
+	startHeight    uint64
+	endHeight      uint64
+	members        []epochCommitteeMemberSnapshot
+	snapshotHeight uint64
+}
+
+func (m *epochCommitteeMemberSnapshot) marshal() ([]byte, error) {
+	var b []byte
+	b = protowire.AppendTag(b, 1, protowire.BytesType)
+	b = protowire.AppendBytes(b, m.candidateID[:])
+	b = protowire.AppendTag(b, 2, protowire.BytesType)
+	b = protowire.AppendBytes(b, m.operatorAddr[:])
+	b = protowire.AppendTag(b, 3, protowire.BytesType)
+	b = protowire.AppendBytes(b, m.rewardAddr[:])
+	if m.rewardAddressUpdated {
+		b = protowire.AppendTag(b, 4, protowire.VarintType)
+		b = protowire.AppendVarint(b, 1)
+	}
+	if m.hasGuard {
+		gRaw, err := m.guard.Serialize()
+		if err != nil {
+			return nil, err
+		}
+		b = protowire.AppendTag(b, 5, protowire.VarintType)
+		b = protowire.AppendVarint(b, 1)
+		b = protowire.AppendTag(b, 6, protowire.BytesType)
+		b = protowire.AppendBytes(b, gRaw)
+	}
+	return b, nil
 }
 
 func (m *epochCommitteeMemberSnapshot) unmarshal(b []byte) error {
@@ -536,15 +571,21 @@ func (m *epochCommitteeMemberSnapshot) unmarshal(b []byte) error {
 			}
 			b = b[vn:]
 			switch num {
-			case 1, 3:
+			case 1:
 				if len(v) != 20 {
 					return candguard.ErrGuardScope
 				}
+				copy(out.candidateID[:], v)
 			case 2:
 				if len(v) != 20 {
 					return candguard.ErrGuardScope
 				}
 				copy(out.operatorAddr[:], v)
+			case 3:
+				if len(v) != 20 {
+					return candguard.ErrGuardScope
+				}
+				copy(out.rewardAddr[:], v)
 			case 6:
 				guardRaw = bytes.Clone(v)
 			}
@@ -560,7 +601,9 @@ func (m *epochCommitteeMemberSnapshot) unmarshal(b []byte) error {
 			if v != 1 {
 				return candguard.ErrGuardScope
 			}
-			if num == 5 {
+			if num == 4 {
+				out.rewardAddressUpdated = true
+			} else {
 				out.hasGuard = true
 			}
 		}
@@ -577,18 +620,49 @@ func (m *epochCommitteeMemberSnapshot) unmarshal(b []byte) error {
 	return nil
 }
 
+func (r *epochCommitteeSnapshot) serialize() ([]byte, error) {
+	if r.epoch == 0 || r.startHeight > r.endHeight {
+		return nil, candguard.ErrGuardScope
+	}
+	var b []byte
+	b = protowire.AppendTag(b, 1, protowire.VarintType)
+	b = protowire.AppendVarint(b, r.epoch)
+	if r.startHeight != 0 {
+		b = protowire.AppendTag(b, 2, protowire.VarintType)
+		b = protowire.AppendVarint(b, r.startHeight)
+	}
+	if r.endHeight != 0 {
+		b = protowire.AppendTag(b, 3, protowire.VarintType)
+		b = protowire.AppendVarint(b, r.endHeight)
+	}
+	for i := range r.members {
+		mb, err := r.members[i].marshal()
+		if err != nil {
+			return nil, err
+		}
+		b = protowire.AppendTag(b, 4, protowire.BytesType)
+		b = protowire.AppendBytes(b, mb)
+	}
+	if r.snapshotHeight != 0 {
+		b = protowire.AppendTag(b, 5, protowire.VarintType)
+		b = protowire.AppendVarint(b, r.snapshotHeight)
+	}
+	return b, nil
+}
+
 func (r *epochCommitteeSnapshot) Deserialize(b []byte) error {
+	orig := b
 	var out epochCommitteeSnapshot
 	var last protowire.Number
 	for len(b) > 0 {
 		num, typ, n := protowire.ConsumeTag(b)
-		if n < 0 || num > 4 || (num < last) || (num == last && num != 4) {
+		if n < 0 || num > 5 || (num < last) || (num == last && num != 4) {
 			return fmt.Errorf("epoch committee record: invalid field")
 		}
 		last = num
 		b = b[n:]
 		switch num {
-		case 1, 2, 3:
+		case 1, 2, 3, 5:
 			if typ != protowire.VarintType {
 				return fmt.Errorf("epoch committee record: bad wire type")
 			}
@@ -597,8 +671,15 @@ func (r *epochCommitteeSnapshot) Deserialize(b []byte) error {
 				return protowire.ParseError(vn)
 			}
 			b = b[vn:]
-			if num == 1 {
+			switch num {
+			case 1:
 				out.epoch = v
+			case 2:
+				out.startHeight = v
+			case 3:
+				out.endHeight = v
+			case 5:
+				out.snapshotHeight = v
 			}
 		case 4:
 			if typ != protowire.BytesType {
@@ -616,6 +697,13 @@ func (r *epochCommitteeSnapshot) Deserialize(b []byte) error {
 			out.members = append(out.members, m)
 		}
 	}
+	enc, err := out.serialize()
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(orig, enc) {
+		return fmt.Errorf("epoch committee record: non-canonical encoding")
+	}
 	*r = out
 	return nil
 }
@@ -632,13 +720,16 @@ func (r *epochCommitteeSnapshot) Decode(v systemcontracts.GenericValue) error {
 	return r.Deserialize(v.PrimaryData)
 }
 
-func readFrozenEpochCommittee(sr protocol.StateReader, epoch uint64) (*epochCommitteeSnapshot, error) {
+func readFrozenEpochCommittee(sr protocol.StateReader, epoch uint64) (*epochCommitteeSnapshot, bool, error) {
 	key := binary.BigEndian.AppendUint64([]byte{stakingEpochCommitteePrefix}, epoch)
 	var rec epochCommitteeSnapshot
 	if _, err := sr.State(&rec, protocol.NamespaceOption(state.StakingNamespace), protocol.KeyOption(key)); err != nil {
-		return nil, err
+		if errors.Is(err, state.ErrStateNotExist) {
+			return nil, false, nil
+		}
+		return nil, true, err
 	}
-	return &rec, nil
+	return &rec, true, nil
 }
 
 func defaultGovernanceAuthFunc(backend *evmStateBackend) GovernanceAuthFunc {
