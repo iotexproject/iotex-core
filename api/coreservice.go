@@ -1714,7 +1714,7 @@ func (core *coreService) checkContract(ctx context.Context, to *common.Address) 
 	if ioAddr == address.RewardingProtocol {
 		return false, false, true, nil
 	}
-	if core.isBunkerNetActive(ctx) && bunkernet.IsPrecompileAddress(*to) {
+	if evm.IsPotentialExecutionPrecompile(*to) && core.isExecutionTarget(ctx, *to) {
 		return true, false, false, nil
 	}
 	sender, err := accountutil.AccountState(ctx, core.sf, addr)
@@ -1722,6 +1722,31 @@ func (core *coreService) checkContract(ctx context.Context, to *common.Address) 
 		return false, false, false, errors.Wrapf(err, "failed to get account of %s", to.Hex())
 	}
 	return sender.IsContract(), false, false, nil
+}
+
+func (core *coreService) isExecutionTarget(ctx context.Context, to common.Address) bool {
+	if fCtx, ok := protocol.GetFeatureCtx(ctx); ok {
+		if !fCtx.DisableBlobAndKZG && !fCtx.EnableBunkerNet && !fCtx.DisablePairingPrecompiles {
+			return false
+		}
+		if fCtx.EnableBunkerNet && bunkernet.IsPrecompileAddress(to) {
+			return true
+		}
+	}
+	if core.bc == nil {
+		return false
+	}
+	g := core.bc.Genesis()
+	var execHeight uint64
+	if blkCtx, ok := protocol.GetBlockCtx(ctx); ok && blkCtx.BlockHeight > 0 {
+		execHeight = blkCtx.BlockHeight
+	} else {
+		execHeight = core.bc.TipHeight() + 1
+	}
+	if fCtx, ok := protocol.GetFeatureCtx(ctx); ok {
+		return evm.IsExecutionTargetWithFeatureCtx(fCtx, g.Blockchain, execHeight, to)
+	}
+	return evm.IsExecutionTarget(g, execHeight, to)
 }
 
 func (core *coreService) isBunkerNetActive(ctx context.Context) bool {
@@ -2339,6 +2364,13 @@ func (core *coreService) TraceTransaction(ctx context.Context, actHash string, c
 		return nil, nil, nil, err
 	}
 	defer ws.Close()
+	if provider, ok := ws.(interface {
+		SandboxBudget() *bunkernet.SandboxBudget
+	}); ok {
+		if budget := provider.SandboxBudget(); budget != nil {
+			ctx = evm.WithSandboxBudget(ctx, budget)
+		}
+	}
 	intrinsicGas, err := act.IntrinsicGas()
 	if err != nil {
 		return nil, nil, nil, err

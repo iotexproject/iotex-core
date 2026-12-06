@@ -279,6 +279,7 @@ func TestVaultTicketsBondsAndSettlement(t *testing.T) {
 	sword := common.HexToAddress("0x52")
 	mustCall(t, m, AddrBountyVault, shield, rau(20), "backShield", id)
 	mustCall(t, m, AddrBountyVault, sword, rau(30), "backSword", id)
+	m.advance(1)
 	out := mustCall(t, m, AddrBountyVault, attacker, rau(10), "submitAttackTicket", id, []byte("bad"))
 	require.Equal(t, byte(0), out[31])
 	assertMoney(t, rau(2), m.GetBalance(AddrBurnSink))
@@ -585,8 +586,14 @@ func TestCanonicalPreimageAndAnchorBoundaries(t *testing.T) {
 	out = mustCall(t, m, AddrCipherRegistry, creator, nil, "materializeCanonicalPreimage", id)
 	require.Equal(t, seed[:], out)
 	vid := hashVault(t, m, id, CanonicalPreimage, MinBountyStake, m.Height+MinLockBlocks+100)
-	out = mustCall(t, m, AddrBountyVault, attacker, MinAttackTicketFee, "submitAttackTicket", vid, bytes.Repeat(seed[:], 3))
-	require.Equal(t, byte(1), out[31])
+	canonProof := bytes.Repeat(seed[:], 3)
+	// Direct submitAttackTicket on hash-mode vaults must fail to prevent mempool MEV theft.
+	_, e = call(m, AddrBountyVault, attacker, MinAttackTicketFee, "submitAttackTicket", vid, canonProof)
+	require.Error(t, e)
+	salt := [32]byte{9}
+	canonCommit := mustCall(t, m, AddrBountyVault, attacker, ClaimBond, "commitBreak", vid, CommitHash(m.Chain, getVault(t, m, vid), attacker, salt, canonProof))
+	m.advance(MinRevealBlocks)
+	mustCall(t, m, AddrBountyVault, attacker, nil, "revealBreak", vid, new(big.Int).SetBytes(canonCommit).Uint64(), salt, canonProof)
 	r, _ := GetScheme(m, id)
 	require.Equal(t, Tier3Quarantined, r.Tier)
 	for _, age := range []uint64{0, 1, 256, 257} {
@@ -622,17 +629,20 @@ func promotedCandidate(t *testing.T) (*memoryState, uint16, uint64) {
 func TestPromotionAwardsVetoAndExpiry(t *testing.T) {
 	t.Run("locked award", func(t *testing.T) {
 		m, id, vid := promotedCandidate(t)
-		out := mustCall(t, m, AddrBountyVault, attacker, MinAttackTicketFee, "submitAttackTicket", vid, collisionProof(t))
-		require.Equal(t, byte(1), out[31])
+		proof := collisionProof(t)
+		salt := [32]byte{0x11}
+		cid := mustCall(t, m, AddrBountyVault, attacker, ClaimBond, "commitBreak", vid, CommitHash(m.Chain, getVault(t, m, vid), attacker, salt, proof))
+		m.advance(MinRevealBlocks)
+		mustCall(t, m, AddrBountyVault, attacker, nil, "revealBreak", vid, new(big.Int).SetBytes(cid).Uint64(), salt, proof)
 		c, _ := PendingCredit(m, attacker)
-		require.Zero(t, c.Sign())
+		assertMoney(t, ClaimBond, c)
 		a, e := GetAccountingTotals(m)
 		require.NoError(t, e)
 		require.Zero(t, a.PBond.Sign())
 		v := getVault(t, m, vid)
 		m.Height = v.LockUntilBlock
 		mustCall(t, m, AddrBountyVault, attacker, nil, "claimCredit")
-		assertMoney(t, PromotionBond, m.GetBalance(attacker))
+		assertMoney(t, new(big.Int).Add(PromotionBond, ClaimBond), m.GetBalance(attacker))
 		r, _ := GetScheme(m, id)
 		require.Equal(t, Tier3Quarantined, r.Tier)
 	})
@@ -647,9 +657,9 @@ func TestPromotionAwardsVetoAndExpiry(t *testing.T) {
 	t.Run("veto burn", func(t *testing.T) {
 		m, id, _ := promotedCandidate(t)
 		keys := installDelegates(t, m)
-		r, e := readRegistry(m)
+		s, e := loadScheme(m, id)
 		require.NoError(t, e)
-		s := r.find(id)
+		require.NotNil(t, s)
 		p := s.Promotion
 		deadline := m.Height + 5
 		report := [32]byte{5}
@@ -845,6 +855,7 @@ func TestSwordProRataAndStaticViews(t *testing.T) {
 	mustCall(t, m, AddrBountyVault, creator, rau(40), "backShield", vid)
 	mustCall(t, m, AddrBountyVault, attacker, rau(3), "backSword", vid)
 	mustCall(t, m, AddrBountyVault, other, rau(7), "backSword", vid)
+	m.advance(1)
 	for _, q := range []struct {
 		name string
 		args []any
@@ -857,11 +868,15 @@ func TestSwordProRataAndStaticViews(t *testing.T) {
 		require.Equal(t, before.State, m.State)
 		require.Equal(t, before.Logs, m.Logs)
 	}
-	mustCall(t, m, AddrBountyVault, attacker, MinAttackTicketFee, "submitAttackTicket", vid, collisionProof(t))
+	proof := collisionProof(t)
+	salt := [32]byte{0x22}
+	cid := mustCall(t, m, AddrBountyVault, attacker, ClaimBond, "commitBreak", vid, CommitHash(m.Chain, getVault(t, m, vid), attacker, salt, proof))
+	m.advance(MinRevealBlocks)
+	mustCall(t, m, AddrBountyVault, attacker, nil, "revealBreak", vid, new(big.Int).SetBytes(cid).Uint64(), salt, proof)
 	m.Height = getVault(t, m, vid).LockUntilBlock
 	mustCall(t, m, AddrBountyVault, attacker, nil, "claimCredit")
 	mustCall(t, m, AddrBountyVault, other, nil, "claimCredit")
-	assertMoney(t, rau(15), m.GetBalance(attacker))
+	assertMoney(t, new(big.Int).Add(rau(15), ClaimBond), m.GetBalance(attacker))
 	assertMoney(t, rau(35), m.GetBalance(other))
 }
 
@@ -915,4 +930,391 @@ func TestPQVerifierIsBunkerNetNon4691HighGas(t *testing.T) {
 	verifierDisabled := &PQVerifier{Backend: m, IsBunkerNet: false}
 	_, err = verifierDisabled.Run(pqIn)
 	require.Error(t, err)
+}
+
+type countingBackend struct {
+	StateBackend
+	reads uint64
+}
+
+func (c *countingBackend) GetState(a common.Address, k common.Hash) common.Hash {
+	c.reads++
+	return c.StateBackend.GetState(a, k)
+}
+
+func TestZeroAndLowGasCallsBounded(t *testing.T) {
+	// Single-instruction RV64IM infinite loop: jal x0, 0 (0x0000006f LE).
+	loopCode := []byte{0x6f, 0x00, 0x00, 0x00}
+	frame, err := rv64im.EncodeInputFrame(rv64im.SelectorVerify, make([]byte, 32), bytes.Repeat([]byte{1}, 32), make([]byte, 32))
+	require.NoError(t, err)
+
+	budget := NewSandboxBudget(rv64im.MaxSandboxGasPerBlockBunkerNet)
+	sbIn, err := PackSandboxCall("execute", loopCode, frame, uint64(25_000_000))
+	require.NoError(t, err)
+
+	// 0 forwarded gas: must reject above GasLimit without executing RV64IM or consuming Budget.
+	sbZero := &SandboxPrecompile{
+		MaxVerifyGas: 25_000_000,
+		Budget:       budget,
+		HasGasLimit:  true,
+		GasLimit:     0,
+	}
+	reqZero := sbZero.RequiredGas(sbIn)
+	require.Greater(t, reqZero, uint64(0))
+	require.Zero(t, budget.Used())
+
+	// Below SetupGas (~133,577): must reject BEFORE running RV64IM or consuming Budget.
+	sbBelow := &SandboxPrecompile{
+		MaxVerifyGas: 25_000_000,
+		Budget:       budget,
+		HasGasLimit:  true,
+		GasLimit:     50_000,
+	}
+	reqBelow := sbBelow.RequiredGas(sbIn)
+	require.Greater(t, reqBelow, uint64(50_000))
+	require.Zero(t, budget.Used())
+
+	// Partial gas above SetupGas (200,000): stops at 200k ceiling, charges 200k to budget, returns 200,001 > 200k.
+	sbCap := &SandboxPrecompile{
+		MaxVerifyGas: 25_000_000,
+		Budget:       budget,
+		HasGasLimit:  true,
+		GasLimit:     200_000,
+	}
+	reqCap := sbCap.RequiredGas(sbIn)
+	require.Equal(t, uint64(200_001), reqCap)
+	require.Equal(t, uint64(200_000), budget.Used())
+
+	// Same protection on PQVerifier (0x64000B) for both RV64IM and native SLH-DSA.
+	m := newMemory()
+	regIn, err := PackRegistryCall("registerArenaScheme", uint8(Signature), loopCode, uint32(32), uint32(32), uint32(64), uint64(25_000_000), "loop")
+	require.NoError(t, err)
+	out, err := (&CipherRegistry{Backend: m, Context: CallContext{Caller: creator, To: AddrCipherRegistry}, IsBunkerNet: true}).Run(regIn)
+	require.NoError(t, err)
+	loopID := uint16(new(big.Int).SetBytes(out).Uint64())
+
+	pqLoopIn, err := PackPQInput(loopID, make([]byte, 32), bytes.Repeat([]byte{2}, 32), make([]byte, 32))
+	require.NoError(t, err)
+
+	budget2 := NewSandboxBudget(rv64im.MaxSandboxGasPerBlockBunkerNet)
+	pqZero := &PQVerifier{Backend: m, IsBunkerNet: true, Budget: budget2, HasGasLimit: true, GasLimit: 0}
+	require.Greater(t, pqZero.RequiredGas(pqLoopIn), uint64(0))
+	require.Zero(t, budget2.Used())
+
+	pqLow := &PQVerifier{Backend: m, IsBunkerNet: true, Budget: budget2, HasGasLimit: true, GasLimit: 200_000}
+	require.Equal(t, uint64(200_001), pqLow.RequiredGas(pqLoopIn))
+	require.Equal(t, uint64(200_000), budget2.Used())
+
+	slhIn, err := PackPQInput(SchemeSLHDSA192s, make([]byte, 48), []byte("msg"), make([]byte, 16224))
+	require.NoError(t, err)
+	pqSLHZero := &PQVerifier{Backend: m, IsBunkerNet: true, Budget: budget2, HasGasLimit: true, GasLimit: 1000}
+	require.Equal(t, uint64(rv64im.GasBase), pqSLHZero.RequiredGas(slhIn))
+	require.Equal(t, uint64(200_000), budget2.Used())
+
+	// Partial gas below NativeGasSLHDSA192s fails fast with GasLimit+1 without running SLH-DSA or debiting budget.
+	pqSLHLow := &PQVerifier{Backend: m, IsBunkerNet: true, Budget: budget2, HasGasLimit: true, GasLimit: 10_000}
+	require.Equal(t, uint64(10_001), pqSLHLow.RequiredGas(slhIn))
+	require.Equal(t, uint64(200_000), budget2.Used())
+}
+
+func TestKeyedStorageScalingAndReservationIsolation(t *testing.T) {
+	m := newMemory()
+	code := module(t, "wots_sha256")
+	for i := 0; i < 20; i++ {
+		out := mustCall(t, m, AddrCipherRegistry, creator, nil, "registerArenaScheme", uint8(Signature), code, uint32(32), uint32(32), uint32(2144), uint64(5_000_000), fmt.Sprintf("s%d", i))
+		require.NotEmpty(t, out)
+	}
+	sid := register(t, m, "canary_hash", Hash)
+	vid := hashVault(t, m, sid, HashCollision, MinBountyStake, m.Height+MinLockBlocks+100)
+	mustCall(t, m, AddrBountyVault, creator, rau(10), "backShield", vid)
+
+	// 250 challenge reservations from another user must remain O(1) and never block vault withdrawal.
+	for i := 0; i < 250; i++ {
+		mustCall(t, m, AddrBountyVault, attacker, nil, "reserveChallenge", crypto.Keccak256Hash(u64(uint64(i+1))))
+	}
+
+	// Verify PQVerifier on scheme 0x8000 does O(1) reads regardless of 20 schemes + 250 reservations.
+	d := sha256.Sum256([]byte("msg"))
+	sk, pk := wotsKeygen(d)
+	pqIn, err := PackPQInput(0x8000, pk[:], d[:], wotsSign(sk, d))
+	require.NoError(t, err)
+
+	// Measure baseline O(1) reads with 1 scheme vs 20 schemes + 250 reservations:
+	// keyed reads depend only on the verified scheme's own code size (~9 KB = ~323 slots).
+	cb := &countingBackend{StateBackend: m}
+	out, err := (&PQVerifier{Backend: cb, IsBunkerNet: true}).Run(pqIn)
+	require.NoError(t, err)
+	require.Equal(t, byte(1), out[31])
+	require.Less(t, cb.reads, uint64(400))
+
+	// Register 20 MORE schemes and verify exact read count for scheme 0x8000 stays unchanged.
+	for i := 0; i < 20; i++ {
+		mustCall(t, m, AddrCipherRegistry, creator, nil, "registerArenaScheme", uint8(Signature), code, uint32(32), uint32(32), uint32(2144), uint64(5_000_000), fmt.Sprintf("extra%d", i))
+	}
+	cb2 := &countingBackend{StateBackend: m}
+	_, err = (&PQVerifier{Backend: cb2, IsBunkerNet: true}).Run(pqIn)
+	require.NoError(t, err)
+	require.Equal(t, cb.reads, cb2.reads)
+
+	// Invalid/unknown scheme reads <= 2 storage slots.
+	cbBad := &countingBackend{StateBackend: m}
+	badIn, _ := PackPQInput(0x9999, pk[:], d[:], wotsSign(sk, d))
+	_, err = (&PQVerifier{Backend: cbBad, IsBunkerNet: true}).Run(badIn)
+	require.Error(t, err)
+	require.LessOrEqual(t, cbBad.reads, uint64(2))
+
+	// Expired vault withdrawal and claim still succeed cleanly.
+	v := getVault(t, m, vid)
+	m.Height = v.LockUntilBlock
+	m.Finalized = m.Height
+	mustCall(t, m, AddrBountyVault, creator, nil, "withdrawExpiredVault", vid)
+	mustCall(t, m, AddrBountyVault, creator, nil, "claimCredit")
+	assertMoney(t, new(big.Int).Add(MinBountyStake, rau(10)), m.GetBalance(creator))
+}
+
+func TestAttackTicketRejectsHashWitnessMEV(t *testing.T) {
+	m := newMemory()
+	sid := register(t, m, "canary_hash", Hash)
+	vid := hashVault(t, m, sid, HashCollision, MinBountyStake, m.Height+MinLockBlocks+100)
+	v := getVault(t, m, vid)
+	proof := collisionProof(t)
+	salt := [32]byte{0x33}
+	ch := CommitHash(m.Chain, v, attacker, salt, proof)
+	cidOut := mustCall(t, m, AddrBountyVault, attacker, ClaimBond, "commitBreak", vid, ch)
+	cid := new(big.Int).SetBytes(cidOut).Uint64()
+
+	// Mempool searcher attempts to copy valid hash witness into submitAttackTicket.
+	searcher := common.HexToAddress("0xdead01")
+	before := m.clone()
+	_, err := call(m, AddrBountyVault, searcher, MinAttackTicketFee, "submitAttackTicket", vid, proof)
+	require.Error(t, err)
+	require.Equal(t, before.State, m.State)
+	require.Equal(t, Active, getVault(t, m, vid).Status)
+
+	// Invalid hash ticket still fails cleanly and feeds 40/40/20 split.
+	resOut := mustCall(t, m, AddrBountyVault, searcher, MinAttackTicketFee, "submitAttackTicket", vid, []byte("bad-proof"))
+	require.Equal(t, byte(0), resOut[31])
+
+	// Original researcher reveals after delay and wins cleanly.
+	m.advance(MinRevealBlocks)
+	mustCall(t, m, AddrBountyVault, attacker, nil, "revealBreak", vid, cid, salt, proof)
+	vAfter := getVault(t, m, vid)
+	require.Equal(t, Broken, vAfter.Status)
+	require.Equal(t, attacker, vAfter.Winner)
+}
+
+func TestBackSwordSnipingPrevention(t *testing.T) {
+	t.Run("one rau late sword cannot capture unopposed shield", func(t *testing.T) {
+		m := newMemory()
+		sid := register(t, m, "canary_hash", Hash)
+		vid := hashVault(t, m, sid, HashCollision, MinBountyStake, m.Height+MinLockBlocks+100)
+		shielder := common.HexToAddress("0x5101")
+		sniper := common.HexToAddress("0x5202")
+		mustCall(t, m, AddrBountyVault, shielder, rau(100), "backShield", vid)
+
+		v := getVault(t, m, vid)
+		proof := collisionProof(t)
+		salt := [32]byte{0x44}
+		cidOut := mustCall(t, m, AddrBountyVault, attacker, ClaimBond, "commitBreak", vid, CommitHash(m.Chain, v, attacker, salt, proof))
+		cid := new(big.Int).SetBytes(cidOut).Uint64()
+
+		// Sniper calls backSword AFTER commit (1 Rau), then reveals happen.
+		m.advance(1)
+		mustCall(t, m, AddrBountyVault, sniper, big.NewInt(1), "backSword", vid)
+		m.advance(MinRevealBlocks)
+		mustCall(t, m, AddrBountyVault, attacker, nil, "revealBreak", vid, cid, salt, proof)
+
+		// Sniper gets only 1 Rau refund; Creator gets unopposed Shield at lock expiry.
+		cSniper, err := PendingCredit(m, sniper)
+		require.NoError(t, err)
+		assertMoney(t, big.NewInt(1), cSniper)
+
+		m.Height = getVault(t, m, vid).LockUntilBlock
+		cCreator, err := PendingCredit(m, creator)
+		require.NoError(t, err)
+		assertMoney(t, rau(100), cCreator)
+	})
+
+	t.Run("late sword cannot dilute pre-commit sword", func(t *testing.T) {
+		m := newMemory()
+		sid := register(t, m, "canary_hash", Hash)
+		vid := hashVault(t, m, sid, HashCollision, MinBountyStake, m.Height+MinLockBlocks+100)
+		shielder := common.HexToAddress("0x5103")
+		earlySword := common.HexToAddress("0x5204")
+		sniper := common.HexToAddress("0x5205")
+		mustCall(t, m, AddrBountyVault, shielder, rau(100), "backShield", vid)
+		mustCall(t, m, AddrBountyVault, earlySword, rau(10), "backSword", vid)
+		m.advance(1)
+
+		v := getVault(t, m, vid)
+		proof := collisionProof(t)
+		salt := [32]byte{0x45}
+		cidOut := mustCall(t, m, AddrBountyVault, attacker, ClaimBond, "commitBreak", vid, CommitHash(m.Chain, v, attacker, salt, proof))
+		cid := new(big.Int).SetBytes(cidOut).Uint64()
+
+		// Late 1000 IOTX sniper after commit receives only principal refund.
+		mustCall(t, m, AddrBountyVault, sniper, rau(1000), "backSword", vid)
+		m.advance(MinRevealBlocks)
+		mustCall(t, m, AddrBountyVault, attacker, nil, "revealBreak", vid, cid, salt, proof)
+
+		mustCall(t, m, AddrBountyVault, sniper, nil, "claimCredit")
+		assertMoney(t, rau(1000), m.GetBalance(sniper))
+
+		m.Height = getVault(t, m, vid).LockUntilBlock
+		mustCall(t, m, AddrBountyVault, earlySword, nil, "claimCredit")
+		assertMoney(t, rau(110), m.GetBalance(earlySword))
+	})
+}
+
+func TestAggregateSandboxBlockBudget(t *testing.T) {
+	d := sha256.Sum256([]byte("budget-msg"))
+	sk, pk := wotsKeygen(d)
+	sig := wotsSign(sk, d)
+
+	m := newMemory()
+	id := register(t, m, "wots_sha256", Signature)
+	pqIn, err := PackPQInput(id, pk[:], d[:], sig)
+	require.NoError(t, err)
+
+	// Run once unbudgeted to measure single verification cost.
+	p0 := &PQVerifier{Backend: m, IsBunkerNet: true}
+	singleGas := p0.RequiredGas(pqIn)
+	require.Greater(t, singleGas, uint64(rv64im.GasBase))
+
+	// Budget allows exactly 2 verifications, rejects 3rd even when SandboxCache hits.
+	budget := NewSandboxBudget(2*singleGas + 100)
+	cache := &SandboxCache{}
+
+	for i := 0; i < 2; i++ {
+		p := &PQVerifier{Backend: m, IsBunkerNet: true, Cache: cache, Budget: budget, HasGasLimit: true, GasLimit: 5_000_000}
+		req := p.RequiredGas(pqIn)
+		require.Equal(t, singleGas, req)
+		out, runErr := p.Run(pqIn)
+		require.NoError(t, runErr)
+		require.Equal(t, byte(1), out[31])
+	}
+	require.Equal(t, 2*singleGas, budget.Used())
+
+	// Third call with identical inputs hits budget exhaustion.
+	p3 := &PQVerifier{Backend: m, IsBunkerNet: true, Cache: cache, Budget: budget, HasGasLimit: true, GasLimit: 5_000_000}
+	_ = p3.RequiredGas(pqIn)
+	_, err = p3.Run(pqIn)
+	require.ErrorIs(t, err, ErrOutOfBudget)
+	require.LessOrEqual(t, budget.Used(), budget.Limit())
+}
+
+func TestBrokenCanaryExcludedFromReadinessAndEpochSnapshotFrozen(t *testing.T) {
+	m := newMemory()
+	installDelegates(t, m)
+	id := register(t, m, "toy_lattice", Signature)
+	r, _ := GetScheme(m, id)
+
+	// Fund a qualified Signature vault with full ExposureCapRau and mature GraduationMinBlocks.
+	vSeed := []byte("sig-vault-exposure")
+	vpk, _ := toyKeygenAndSign(vSeed, [32]byte{})
+	lock := m.Height + GraduationMinBlocks + 2*OptimisticPromotionWindow + 1000
+	conf := ChallengeConfigHash(id, creator, lock, SigEUFCMA, vpk, nil)
+	bResv := mustCall(t, m, AddrBountyVault, creator, nil, "reserveChallenge", conf)
+	vAnchor := new(big.Int).SetBytes(bResv).Uint64()
+	m.advance(25)
+	da, db := SelfTestDigests(m.Chain, id, m.BlockHash(vAnchor), vpk)
+	_, vsa := toyKeygenAndSign(vSeed, da)
+	_, vsb := toyKeygenAndSign(vSeed, db)
+	mustCall(t, m, AddrBountyVault, creator, ExposureCapRau, "createSignatureVault", id, lock, vpk, [32]byte{}, artifactURI, vAnchor, vsa, vsb)
+	m.advance(GraduationMinBlocks)
+
+	// Register 18 canaries (0..17), activate 0..16 (17 ready), leaving 17 pending activation.
+	anchor := m.Height + 24
+	future := m.clone()
+	future.advance(25)
+	code := module(t, "toy_lattice")
+	seeds := make([][]byte, 18)
+	pks := make([][]byte, 18)
+	for i := uint64(0); i < 18; i++ {
+		for attempt := 0; attempt < 100; attempt++ {
+			seeds[i] = []byte(fmt.Sprintf("promo-canary-%d-%d", i, attempt))
+			pks[i], _ = toyKeygenAndSign(seeds[i], [32]byte{})
+			a, b := SelfTestDigests(m.Chain, id, future.BlockHash(anchor), pks[i])
+			_, sa := toyKeygenAndSign(seeds[i], a)
+			_, sb := toyKeygenAndSign(seeds[i], b)
+			if selfTests(future, r, code, pks[i], sa, sb, anchor, true) {
+				break
+			}
+		}
+		reg, e := PackCanaryRegistration(0, m.Epoch, i, pks[i], 0, nil, nil)
+		require.NoError(t, e)
+		mustCall(t, m, AddrCipherRegistry, m.Delegates[i].OperatorAddr, nil, "registerDelegateCanaryKey", id, reg)
+	}
+
+	// Simulate mid-epoch delegate guard rotation inside the SAME epoch: frozen bn:epochds must keep setHash unchanged.
+	frozenEpoch, frozenSet, _, err := snapshot(m)
+	require.NoError(t, err)
+	rotKey, err := crypto.ToECDSA(common.LeftPadBytes([]byte{0x77}, 32))
+	require.NoError(t, err)
+	m.Delegates[0].AuthPubKey = crypto.FromECDSAPub(&rotKey.PublicKey)
+	m.Set = DelegateSetHash(m.Epoch, m.Delegates)
+	curEp, curSet, _, err := snapshot(m)
+	require.NoError(t, err)
+	require.Equal(t, frozenEpoch, curEp)
+	require.Equal(t, frozenSet, curSet)
+
+	// Activate canaries 0..16 (17 intact ready canaries).
+	m.advance(25)
+	for i := uint64(0); i < 17; i++ {
+		a, b := SelfTestDigests(m.Chain, id, m.BlockHash(anchor), pks[i])
+		_, sa := toyKeygenAndSign(seeds[i], a)
+		_, sb := toyKeygenAndSign(seeds[i], b)
+		reg, _ := PackCanaryRegistration(1, m.Epoch, i, pks[i], anchor, sa, sb)
+		mustCall(t, m, AddrCipherRegistry, m.Delegates[i].OperatorAddr, nil, "registerDelegateCanaryKey", id, reg)
+	}
+
+	// Break canary 0 (using frozenSet): intact ready drops from 17 to 16 -> proposePromotion MUST fail.
+	target := CanaryTarget(m.Chain, r, m.Epoch, frozenSet, 0, attacker)
+	proof := forgeToyLattice(pks[0], target)
+	require.NotNil(t, proof)
+	ch := CanaryCommit(target, [32]byte{9}, proof)
+	bdy0, _ := PackCanaryProof(0, m.Epoch, 0, 0, ch, [32]byte{}, nil)
+	mustCall(t, m, AddrCipherRegistry, attacker, ClaimBond, "revealCanaryBreak", id, bdy0)
+	m.advance(24)
+	bdy1, _ := PackCanaryProof(1, m.Epoch, 0, 1, [32]byte{}, [32]byte{9}, proof)
+	mustCall(t, m, AddrCipherRegistry, attacker, nil, "revealCanaryBreak", id, bdy1)
+
+	_, err = call(m, AddrCipherRegistry, creator, PromotionBond, "proposePromotion", id, uint8(Tier1Combiner), [32]byte{1})
+	require.Error(t, err, "broken canary must reduce intact readiness below 17")
+
+	// Activate 18th canary (slot 17): intact ready returns to 17 -> proposePromotion succeeds.
+	a17, b17 := SelfTestDigests(m.Chain, id, m.BlockHash(anchor), pks[17])
+	_, sa17 := toyKeygenAndSign(seeds[17], a17)
+	_, sb17 := toyKeygenAndSign(seeds[17], b17)
+	reg17, _ := PackCanaryRegistration(1, m.Epoch, 17, pks[17], anchor, sa17, sb17)
+	mustCall(t, m, AddrCipherRegistry, m.Delegates[17].OperatorAddr, nil, "registerDelegateCanaryKey", id, reg17)
+	mustCall(t, m, AddrCipherRegistry, creator, PromotionBond, "proposePromotion", id, uint8(Tier1Combiner), [32]byte{1})
+
+	// Chunked credits + saveKey bound: >600 distinct future unlock awards partition cleanly without hitting maxRecordBytes.
+	bigOwner := common.HexToAddress("0xdead01")
+	m.Balances[AddrBountyVault] = new(big.Int).Add(m.GetBalance(AddrBountyVault), rau(1000))
+	tr, err := newTransition(m, CallContext{Caller: bigOwner, To: AddrBountyVault})
+	require.NoError(t, err)
+	tr.markTotalsDirty()
+	tr.totals.D.Add(tr.totals.D, rau(600))
+	baseH := m.Height + 10
+	for i := uint64(0); i < 600; i++ {
+		require.NoError(t, tr.award(bigOwner, rau(1), baseH+i))
+	}
+	require.NoError(t, tr.commit())
+
+	// Oversized single saveKey record must be rejected before writing unreadable state.
+	require.ErrorIs(t, saveKey(m, AddrBountyVault, SlotKey([]byte("oversize")), bytes.Repeat([]byte("a"), maxRecordBytes+1)), ErrInvalidInput)
+
+	// Half unlock -> claim 300 entries; then full unlock -> claim remaining 300 entries.
+	m.Height = baseH + 299
+	avail, err := PendingCredit(m, bigOwner)
+	require.NoError(t, err)
+	assertMoney(t, rau(300), avail)
+	mustCall(t, m, AddrBountyVault, bigOwner, nil, "claimCredit")
+	assertMoney(t, rau(300), m.GetBalance(bigOwner))
+
+	m.Height = baseH + 600
+	mustCall(t, m, AddrBountyVault, bigOwner, nil, "claimCredit")
+	assertMoney(t, rau(600), m.GetBalance(bigOwner))
 }

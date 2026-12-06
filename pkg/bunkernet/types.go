@@ -34,6 +34,7 @@ var (
 	ErrUnauthorized    = errors.New("bunkernet: unauthorized")
 	ErrReadOnly        = errors.New("bunkernet: write protection")
 	ErrOverflow        = errors.New("bunkernet: arithmetic overflow")
+	ErrOutOfBudget     = errors.New("bunkernet: sandbox block gas budget exceeded")
 )
 
 // IsPrecompileAddress reports whether addr is one of the BunkerNet / IIP-64
@@ -57,6 +58,8 @@ const (
 	MinRevealBlocks           = 24
 	MaxRevealBlocks           = 1440
 	MaxActiveCommitsPerVault  = 16
+	MaxBackersPerVault        = 256
+	MaxTranchesPerVault       = 256
 	MinLockBlocks             = 1036800
 	BlocksPerDay              = 34560
 	GraduationMinBlocks       = 6220800
@@ -108,10 +111,14 @@ const (
 )
 
 type CallContext struct {
-	Caller   common.Address
-	To       common.Address
-	Value    *big.Int
-	ReadOnly bool
+	Caller      common.Address
+	To          common.Address
+	Value       *big.Int
+	ReadOnly    bool
+	HasGasLimit bool
+	GasLimit    uint64
+	Budget      *SandboxBudget
+	CallGuard   *SandboxCallGuard
 }
 type DelegateKeyInfo struct {
 	OperatorAddr common.Address
@@ -186,22 +193,28 @@ func WriteBytes(s StateBackend, a common.Address, k common.Hash, b []byte) {
 		s.SetState(a, SlotKey(k[:], u64(i)), common.Hash{})
 	}
 }
-func load(s StateBackend, a common.Address, key string, v any) error {
-	b, e := ReadBytes(s, a, SlotKey([]byte(key)), 64<<20)
+func loadKey(s StateBackend, a common.Address, k common.Hash, limit uint64, v any) (bool, error) {
+	b, e := ReadBytes(s, a, k, limit)
 	if e != nil {
-		return e
+		return false, e
 	}
 	if len(b) == 0 {
-		return nil
+		return false, nil
 	}
-	return json.Unmarshal(b, v)
+	if e := json.Unmarshal(b, v); e != nil {
+		return false, e
+	}
+	return true, nil
 }
-func save(s StateBackend, a common.Address, key string, v any) error {
+func saveKey(s StateBackend, a common.Address, k common.Hash, v any) error {
 	b, e := json.Marshal(v)
 	if e != nil {
 		return e
 	}
-	WriteBytes(s, a, SlotKey([]byte(key)), b)
+	if uint64(len(b)) > maxRecordBytes {
+		return ErrInvalidInput
+	}
+	WriteBytes(s, a, k, b)
 	return nil
 }
 func addHeight(a, b uint64) (uint64, error) {
@@ -258,4 +271,268 @@ func basePrecompileGas(readOnly bool, inputLen int) uint64 {
 		return 5000 + uint64(inputLen)*16
 	}
 	return 30000 + uint64(inputLen)*16
+}
+
+// MaxSandboxGasPerBlockForChain returns the aggregate block sandbox gas cap.
+func MaxSandboxGasPerBlockForChain(chainID uint64, isBunkerNet bool) uint64 {
+	if isBunkerNet || chainID == BunkerNetEVMChainID {
+		return rv64im.MaxSandboxGasPerBlockBunkerNet
+	}
+	return rv64im.MaxSandboxGasPerBlockMainnet
+}
+
+// SandboxBudget deterministically enforces an aggregate per-block sandbox gas cap.
+type SandboxBudget struct {
+	mu    sync.Mutex
+	limit uint64
+	used  uint64
+}
+
+func NewSandboxBudget(limit uint64) *SandboxBudget {
+	return &SandboxBudget{limit: limit}
+}
+
+func (b *SandboxBudget) Limit() uint64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.limit
+}
+
+func (b *SandboxBudget) Used() uint64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.used
+}
+
+func (b *SandboxBudget) Remaining() uint64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.used >= b.limit {
+		return 0
+	}
+	return b.limit - b.used
+}
+
+func (b *SandboxBudget) Snapshot() uint64 {
+	return b.Used()
+}
+
+func (b *SandboxBudget) Restore(used uint64) {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if used > b.limit {
+		used = b.limit
+	}
+	b.used = used
+}
+
+func (b *SandboxBudget) TryReserve(ceiling uint64) bool {
+	if b == nil {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if ceiling > b.limit || b.used > b.limit-ceiling {
+		return false
+	}
+	b.used += ceiling
+	return true
+}
+
+func (b *SandboxBudget) Refund(unused uint64) {
+	if b == nil || unused == 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if unused >= b.used {
+		b.used = 0
+		return
+	}
+	b.used -= unused
+}
+
+// SandboxCallGuard coordinates RequiredGas and Run for a single precompile call
+// so SandboxBudget is debited once per logical call while replaying cached results.
+type SandboxCallGuard struct {
+	mu        sync.Mutex
+	inputHash common.Hash
+	hasLimit  bool
+	gasLimit  uint64
+	metered   bool
+	budgetErr error
+}
+
+type execLimiter struct {
+	budget        *SandboxBudget
+	hasLimit      bool
+	remainingCall uint64
+	callLimit     uint64
+	callExhausted bool
+	budgetErr     error
+}
+
+func newExecLimiter(budget *SandboxBudget, hasLimit bool, gasLimit uint64, baseCost uint64) *execLimiter {
+	rem := uint64(0)
+	if hasLimit && gasLimit > baseCost {
+		rem = gasLimit - baseCost
+	}
+	return &execLimiter{
+		budget:        budget,
+		hasLimit:      hasLimit,
+		remainingCall: rem,
+		callLimit:     gasLimit,
+	}
+}
+
+func (l *execLimiter) canAffordFixed(cost uint64) bool {
+	if l == nil {
+		return true
+	}
+	if l.hasLimit && l.remainingCall < cost {
+		l.callExhausted = true
+		return false
+	}
+	return true
+}
+
+func (l *execLimiter) consumeFixed(cost uint64) error {
+	if l == nil {
+		return nil
+	}
+	if !l.canAffordFixed(cost) {
+		return rv64im.ErrOutOfGas
+	}
+	if l.budget != nil && !l.budget.TryReserve(cost) {
+		l.budgetErr = ErrOutOfBudget
+		return ErrOutOfBudget
+	}
+	if l.hasLimit {
+		l.remainingCall -= cost
+	}
+	return nil
+}
+
+func (g *SandboxCallGuard) beginRequiredGas(budget *SandboxBudget, input []byte, hasLimit bool, gasLimit uint64, baseCost uint64) *execLimiter {
+	if g != nil {
+		g.mu.Lock()
+		g.inputHash = SlotKey(input)
+		g.hasLimit = hasLimit
+		g.gasLimit = gasLimit
+		g.metered = false
+		g.budgetErr = nil
+		g.mu.Unlock()
+	}
+	return newExecLimiter(budget, hasLimit, gasLimit, baseCost)
+}
+
+func (g *SandboxCallGuard) endRequiredGas(lim *execLimiter, returnedGas uint64) {
+	if g == nil || lim == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !lim.callExhausted && (!lim.hasLimit || returnedGas <= lim.callLimit) {
+		g.metered = true
+		g.budgetErr = lim.budgetErr
+	}
+}
+
+func (g *SandboxCallGuard) beginRun(budget *SandboxBudget, input []byte, hasLimit bool, gasLimit uint64) (*execLimiter, error) {
+	if g == nil {
+		return newExecLimiter(budget, hasLimit, gasLimit, 0), nil
+	}
+	h := SlotKey(input)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.metered && g.inputHash == h && g.hasLimit == hasLimit && g.gasLimit == gasLimit {
+		g.metered = false
+		err := g.budgetErr
+		g.budgetErr = nil
+		// Budget was already metered during RequiredGas for this exact call.
+		return newExecLimiter(nil, hasLimit, gasLimit, 0), err
+	}
+	g.metered = false
+	g.budgetErr = nil
+	return newExecLimiter(budget, hasLimit, gasLimit, 0), nil
+}
+
+func runSandboxMetered(lim *execLimiter, code, frame []byte, naturalCap uint64, cache *SandboxCache) rv64im.Result {
+	if len(code) == 0 || len(code) > rv64im.MaxModuleBytes || len(code)%4 != 0 || len(frame) > rv64im.MaxSandboxInputBytes {
+		return rv64im.Result{GasUsed: rv64im.GasBase, Trap: ErrInvalidInput}
+	}
+	setupGas := rv64im.SetupGas(len(code), len(frame))
+	minNeeded := naturalCap
+	floorGas := max(setupGas, uint64(rv64im.GasBase))
+	if minNeeded > floorGas {
+		minNeeded = floorGas
+	}
+	if lim != nil && lim.hasLimit && lim.remainingCall < minNeeded {
+		lim.callExhausted = true
+		return rv64im.Result{GasUsed: minNeeded, Trap: rv64im.ErrOutOfGas}
+	}
+	if err := rv64im.ValidateCode(code); err != nil {
+		return rv64im.Result{GasUsed: rv64im.GasBase, Trap: err}
+	}
+	execCap := naturalCap
+	callCapped := false
+	if lim != nil && lim.hasLimit && lim.remainingCall < execCap {
+		execCap = lim.remainingCall
+		callCapped = true
+	}
+	budgetCapped := false
+	if lim != nil && lim.budget != nil {
+		rem := lim.budget.Remaining()
+		if rem < minNeeded || rem == 0 {
+			lim.budgetErr = ErrOutOfBudget
+			return rv64im.Result{GasUsed: minNeeded, Trap: ErrOutOfBudget}
+		}
+		if rem < execCap {
+			execCap = rem
+			budgetCapped = true
+		}
+		if !lim.budget.TryReserve(execCap) {
+			lim.budgetErr = ErrOutOfBudget
+			return rv64im.Result{GasUsed: minNeeded, Trap: ErrOutOfBudget}
+		}
+	}
+	res := cache.Execute(code, frame, execCap)
+	if lim != nil && lim.budget != nil {
+		used := min(res.GasUsed, execCap)
+		if execCap > used {
+			lim.budget.Refund(execCap - used)
+		}
+	}
+	if lim != nil && lim.hasLimit {
+		if res.GasUsed > lim.remainingCall {
+			lim.remainingCall = 0
+		} else {
+			lim.remainingCall -= res.GasUsed
+		}
+	}
+	if res.Trap == rv64im.ErrOutOfGas {
+		if budgetCapped {
+			if lim != nil {
+				lim.budgetErr = ErrOutOfBudget
+			}
+			res.Trap = ErrOutOfBudget
+			return res
+		}
+		if callCapped && lim != nil {
+			lim.callExhausted = true
+		}
+	}
+	return res
 }

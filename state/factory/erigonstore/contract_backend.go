@@ -5,16 +5,26 @@ import (
 	"encoding/hex"
 	"math"
 	"math/big"
+	"slices"
 	"time"
 
 	"github.com/erigontech/erigon-lib/chain"
 	erigonComm "github.com/erigontech/erigon-lib/common"
+	erigontypes "github.com/erigontech/erigon-lib/types"
 	erigonstate "github.com/erigontech/erigon/core/state"
+	erigoncoretypes "github.com/erigontech/erigon/core/types"
 	erigonAcc "github.com/erigontech/erigon/core/types/accounts"
-	"github.com/erigontech/erigon/core/vm"
-	"github.com/erigontech/erigon/core/vm/evmtypes"
+	erigonvm "github.com/erigontech/erigon/core/vm"
+	erigonvmtypes "github.com/erigontech/erigon/core/vm/evmtypes"
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
+	ethstate "github.com/ethereum/go-ethereum/core/state"
+	"github.com/ethereum/go-ethereum/core/stateless"
+	"github.com/ethereum/go-ethereum/core/tracing"
+	gethtypes "github.com/ethereum/go-ethereum/core/types"
+	gethvm "github.com/ethereum/go-ethereum/core/vm"
+	gethparams "github.com/ethereum/go-ethereum/params"
+	"github.com/ethereum/go-ethereum/trie/utils"
 	"github.com/holiman/uint256"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
@@ -22,7 +32,6 @@ import (
 	"github.com/iotexproject/iotex-address/address"
 
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
-	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
 	iotexevm "github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
@@ -82,15 +91,11 @@ func NewContractBackend(intraBlockState *erigonstate.IntraBlockState, org erigon
 	}
 }
 
-// checkPrecompileSunset rejects calls targeting 0x0a after the blob/KZG sunset
-// and 0x06..0x08 / 0x0b..0x11 after the pairing precompile sunset, matching the
-// always-failing precompiles in the main EVM.
-//
-// Residual: the Erigon EVM reads its precompile table from global maps and
-// has no per-instance override, so nested calls to sunset precompiles from
-// system-contract bytecode are not blocked here. This is safe today because
-// this backend only targets fixed IoTeX system contracts, and none of them
-// call 0x0a, BN254, or BLS12-381.
+// checkPrecompileSunset rejects direct calls targeting 0x0a after the blob/KZG
+// sunset and 0x06..0x08 / 0x0b..0x11 after the pairing precompile sunset.
+// Execution runs inside a per-call go-ethereum vm.EVM configured via
+// ConfigureFeaturePrecompiles so nested calls and constructors also enforce
+// per-fork precompile overrides without mutating global precompile tables.
 func (backend *contractBackend) checkPrecompileSunset(callMsg *ethereum.CallMsg) error {
 	if callMsg.To == nil {
 		return nil
@@ -110,6 +115,20 @@ func (backend *contractBackend) checkPrecompileSunset(callMsg *ethereum.CallMsg)
 	return nil
 }
 
+func bigToUint256(v *big.Int) *uint256.Int {
+	if v == nil {
+		return uint256.NewInt(0)
+	}
+	return uint256.MustFromBig(v)
+}
+
+func bigOrZero(v *big.Int) *big.Int {
+	if v == nil {
+		return big.NewInt(0)
+	}
+	return new(big.Int).Set(v)
+}
+
 func (backend *contractBackend) Call(callMsg *ethereum.CallMsg) ([]byte, error) {
 	if err := backend.checkPrecompileSunset(callMsg); err != nil {
 		return nil, err
@@ -125,30 +144,90 @@ func (backend *contractBackend) Handle(callMsg *ethereum.CallMsg) error {
 	return err
 }
 
+func (backend *contractBackend) featureContext() (context.Context, protocol.FeatureCtx) {
+	ctx := protocol.WithBlockCtx(context.Background(), protocol.BlockCtx{
+		BlockHeight:    backend.height,
+		BlockTimeStamp: backend.timestamp,
+	})
+	ctx = genesis.WithGenesisContext(ctx, *backend.g)
+	ctx = protocol.WithBlockchainCtx(ctx, protocol.BlockchainCtx{
+		GetBlockTime: func(u uint64) (time.Time, error) {
+			if u == backend.height {
+				return backend.timestamp, nil
+			}
+			return time.Time{}, errors.New("only current block is supported")
+		},
+		EvmNetworkID: backend.evmNetworkID,
+	})
+	ctx = protocol.WithFeatureCtx(ctx)
+	return ctx, protocol.MustGetFeatureCtx(ctx)
+}
+
+func wrapDeployErr(callMsg *ethereum.CallMsg, ret []byte, err, revertSentinel error) error {
+	if errors.Is(err, revertSentinel) {
+		revertMsg, msgErr := iotexevm.ExtractRevertMessage(ret)
+		if msgErr != nil {
+			revertMsg = hex.EncodeToString(ret)
+		}
+		log.L().Error("EVM deployment reverted",
+			zap.String("from", callMsg.From.String()),
+			zap.String("data", hex.EncodeToString(callMsg.Data)),
+			zap.String("revertMessage", revertMsg),
+			zap.String("returnData", hex.EncodeToString(ret)),
+		)
+		return errors.Wrapf(err, "deployment reverted: %s", revertMsg)
+	}
+	return errors.Wrap(err, "failed to deploy contract")
+}
+
+func wrapCallErr(callMsg *ethereum.CallMsg, ret []byte, err, revertSentinel error) error {
+	if errors.Is(err, revertSentinel) {
+		revertMsg, msgErr := iotexevm.ExtractRevertMessage(ret)
+		if msgErr != nil {
+			revertMsg = hex.EncodeToString(ret)
+		}
+		log.L().Error("EVM call reverted",
+			zap.String("from", callMsg.From.String()),
+			zap.String("to", callMsg.To.String()),
+			zap.Uint64("dataSize", uint64(len(callMsg.Data))),
+			zap.String("revertMessage", revertMsg),
+			zap.String("returnData", hex.EncodeToString(ret)),
+		)
+		return errors.Wrapf(err, "execution reverted: %s", revertMsg)
+	}
+	return errors.Wrapf(err, "error when system contract %x action mutates states", callMsg.To.Bytes())
+}
+
 func (backend *contractBackend) Deploy(callMsg *ethereum.CallMsg) (address.Address, error) {
 	if err := backend.checkPrecompileSunset(callMsg); err != nil {
 		return nil, err
 	}
-	evm, err := backend.prepare(backend.intraBlockState)
+	ctx, fCtx := backend.featureContext()
+	if !fCtx.DisableBlobAndKZG && !fCtx.EnableBunkerNet && !fCtx.DisablePairingPrecompiles {
+		evm, err := backend.prepareErigon(ctx, backend.intraBlockState)
+		if err != nil {
+			return nil, errors.Wrap(err, "failed to prepare EVM for contract deployment")
+		}
+		ret, addr, leftGas, err := evm.Create(erigonvm.AccountRef(callMsg.From), callMsg.Data, callMsg.Gas, bigToUint256(callMsg.Value), true)
+		if err != nil {
+			return nil, wrapDeployErr(callMsg, ret, err, erigonvm.ErrExecutionReverted)
+		}
+		log.L().Debug("EVM deployment result",
+			zap.String("from", callMsg.From.String()),
+			zap.String("data", hex.EncodeToString(callMsg.Data)),
+			zap.String("ret", hex.EncodeToString(ret)),
+			zap.String("address", addr.String()),
+			zap.Uint64("gasLeft", leftGas),
+		)
+		return address.FromBytes(addr.Bytes())
+	}
+	evm, err := backend.prepareForMsg(ctx, backend.intraBlockState, callMsg)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to prepare EVM for contract deployment")
 	}
-	ret, addr, leftGas, err := evm.Create(vm.AccountRef(callMsg.From), callMsg.Data, callMsg.Gas, uint256.MustFromBig(callMsg.Value), true)
+	ret, addr, leftGas, err := evm.Create(callMsg.From, callMsg.Data, callMsg.Gas, bigToUint256(callMsg.Value))
 	if err != nil {
-		if errors.Is(err, vm.ErrExecutionReverted) {
-			revertMsg, msgErr := iotexevm.ExtractRevertMessage(ret)
-			if msgErr != nil {
-				revertMsg = hex.EncodeToString(ret)
-			}
-			log.L().Error("EVM deployment reverted",
-				zap.String("from", callMsg.From.String()),
-				zap.String("data", hex.EncodeToString(callMsg.Data)),
-				zap.String("revertMessage", revertMsg),
-				zap.String("returnData", hex.EncodeToString(ret)),
-			)
-			return nil, errors.Wrapf(err, "deployment reverted: %s", revertMsg)
-		}
-		return nil, errors.Wrap(err, "failed to deploy contract")
+		return nil, wrapDeployErr(callMsg, ret, err, gethvm.ErrExecutionReverted)
 	}
 	log.L().Debug("EVM deployment result",
 		zap.String("from", callMsg.From.String()),
@@ -173,22 +252,21 @@ func (backend *contractBackend) StorageAt(addr common.Address, slot common.Hash)
 	return stateVal.PaddedBytes(32), nil
 }
 
-func (backend *contractBackend) prepare(intra evmtypes.IntraBlockState) (*vm.EVM, error) {
-	blkCtxE := evmtypes.BlockContext{
-		CanTransfer: func(state evmtypes.IntraBlockState, addr erigonComm.Address, amount *uint256.Int) bool {
+func (backend *contractBackend) prepareErigon(ctx context.Context, intra erigonvmtypes.IntraBlockState) (*erigonvm.EVM, error) {
+	blkCtxE := erigonvmtypes.BlockContext{
+		CanTransfer: func(state erigonvmtypes.IntraBlockState, addr erigonComm.Address, amount *uint256.Int) bool {
 			log.L().Debug("CanTransfer called in erigon genesis state creation",
 				zap.String("address", addr.String()),
 				zap.String("amount", amount.String()),
 			)
 			return true
 		},
-		Transfer: func(state evmtypes.IntraBlockState, from erigonComm.Address, to erigonComm.Address, amount *uint256.Int, bailout bool) {
+		Transfer: func(state erigonvmtypes.IntraBlockState, from erigonComm.Address, to erigonComm.Address, amount *uint256.Int, bailout bool) {
 			log.L().Debug("Transfer called in erigon genesis state creation",
 				zap.String("from", from.String()),
 				zap.String("to", to.String()),
 				zap.String("amount", amount.String()),
 			)
-			return
 		},
 		GetHash: func(block uint64) erigonComm.Hash {
 			log.L().Debug("GetHash called in erigon genesis state creation",
@@ -196,12 +274,11 @@ func (backend *contractBackend) prepare(intra evmtypes.IntraBlockState) (*vm.EVM
 			)
 			return erigonComm.Hash{}
 		},
-		PostApplyMessage: func(ibs evmtypes.IntraBlockState, sender erigonComm.Address, coinbase erigonComm.Address, result *evmtypes.ExecutionResult) {
+		PostApplyMessage: func(ibs erigonvmtypes.IntraBlockState, sender erigonComm.Address, coinbase erigonComm.Address, result *erigonvmtypes.ExecutionResult) {
 			log.L().Debug("PostApplyMessage called in erigon genesis state creation",
 				zap.String("sender", sender.String()),
 				zap.String("coinbase", coinbase.String()),
 			)
-			return
 		},
 		Coinbase:    backend.producer,
 		GasLimit:    math.MaxUint64,
@@ -209,31 +286,11 @@ func (backend *contractBackend) prepare(intra evmtypes.IntraBlockState) (*vm.EVM
 		BlockNumber: backend.height,
 		Time:        uint64(backend.timestamp.Unix()),
 		Difficulty:  big.NewInt(50),
-		BaseFee:     nil,
-		PrevRanDao:  nil,
-		BlobBaseFee: nil,
 	}
-	txCtxE := evmtypes.TxContext{
-		TxHash:     erigonComm.Hash{},
-		Origin:     erigonComm.Address{},
-		GasPrice:   uint256.NewInt(0),
-		BlobFee:    nil,
-		BlobHashes: nil,
+	txCtxE := erigonvmtypes.TxContext{
+		GasPrice: uint256.NewInt(0),
 	}
-	ctx := protocol.WithBlockCtx(context.Background(), protocol.BlockCtx{
-		BlockHeight:    backend.height,
-		BlockTimeStamp: backend.timestamp})
-	ctx = genesis.WithGenesisContext(ctx, *backend.g)
-	ctx = protocol.WithBlockchainCtx(ctx, protocol.BlockchainCtx{
-		GetBlockTime: func(u uint64) (time.Time, error) {
-			if u == backend.height {
-				return backend.timestamp, nil
-			}
-			return time.Time{}, errors.New("only current block is supported")
-		},
-		EvmNetworkID: backend.evmNetworkID,
-	})
-	chainCfg, err := evm.NewChainConfig(ctx)
+	chainCfg, err := iotexevm.NewChainConfig(ctx)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to create chain config")
 	}
@@ -270,37 +327,97 @@ func (backend *contractBackend) prepare(intra evmtypes.IntraBlockState) (*vm.EVM
 		CancunTime:   cancunTime,
 		PragueTime:   pragueTime,
 	}
-	vmConfig := vm.Config{
+	return erigonvm.NewEVM(blkCtxE, txCtxE, intra, chainConfig, erigonvm.Config{NoBaseFee: true}), nil
+}
+
+func (backend *contractBackend) prepare(ctx context.Context, intra *erigonstate.IntraBlockState) (*gethvm.EVM, *intraBlockStateDB, gethparams.Rules, error) {
+	chainCfg, err := iotexevm.NewChainConfig(ctx)
+	if err != nil {
+		return nil, nil, gethparams.Rules{}, errors.Wrap(err, "failed to create chain config")
+	}
+	blkCtx := gethvm.BlockContext{
+		CanTransfer: func(gethvm.StateDB, common.Address, *uint256.Int) bool {
+			return true
+		},
+		Transfer: func(gethvm.StateDB, common.Address, common.Address, *uint256.Int) {},
+		GetHash: func(uint64) common.Hash {
+			return common.Hash{}
+		},
+		Coinbase:    common.Address(backend.producer),
+		GasLimit:    math.MaxUint64,
+		BlockNumber: new(big.Int).SetUint64(backend.height),
+		Time:        uint64(backend.timestamp.Unix()),
+		Difficulty:  big.NewInt(50),
+		BaseFee:     new(big.Int),
+	}
+	if backend.g.IsSumatra(backend.height) {
+		blkCtx.Random = &common.Hash{}
+	}
+	if backend.g.IsVanuatu(backend.height) {
+		blkCtx.BlobBaseFee = big.NewInt(0)
+	}
+	sdb := &intraBlockStateDB{intra: intra}
+	vmConfig := gethvm.Config{
 		NoBaseFee: true,
 	}
-	evm := vm.NewEVM(blkCtxE, txCtxE, intra, chainConfig, vmConfig)
+	evm := gethvm.NewEVM(blkCtx, sdb, chainCfg, vmConfig)
+	evm.SetTxContext(gethvm.TxContext{
+		GasPrice:   big.NewInt(0),
+		BlobFeeCap: big.NewInt(0),
+	})
+	fCtx := protocol.MustGetFeatureCtx(ctx)
+	iotexevm.ConfigureFeaturePrecompiles(ctx, evm, fCtx.DisableBlobAndKZG, fCtx.EnableBunkerNet, fCtx.DisablePairingPrecompiles)
+	rules := chainCfg.Rules(blkCtx.BlockNumber, blkCtx.Random != nil, blkCtx.Time)
+	return evm, sdb, rules, nil
+}
+
+func (backend *contractBackend) prepareForMsg(ctx context.Context, intra *erigonstate.IntraBlockState, callMsg *ethereum.CallMsg) (*gethvm.EVM, error) {
+	evm, sdb, rules, err := backend.prepare(ctx, intra)
+	if err != nil {
+		return nil, err
+	}
+	evm.SetTxContext(gethvm.TxContext{
+		Origin:     callMsg.From,
+		GasPrice:   bigOrZero(callMsg.GasPrice),
+		BlobHashes: callMsg.BlobHashes,
+		BlobFeeCap: bigOrZero(callMsg.BlobGasFeeCap),
+	})
+	sdb.Prepare(rules, callMsg.From, evm.Context.Coinbase, callMsg.To, iotexevm.ActivePrecompileAddrs(rules, backend.g.IsBunkerNet(backend.height)), nil)
 	return evm, nil
 }
 
-func (backend *contractBackend) call(callMsg *ethereum.CallMsg, intra evmtypes.IntraBlockState) ([]byte, error) {
-	evm, err := backend.prepare(intra)
+func (backend *contractBackend) call(callMsg *ethereum.CallMsg, intra *erigonstate.IntraBlockState) ([]byte, error) {
+	if callMsg.To == nil {
+		return nil, errors.New("contract address is nil")
+	}
+	ctx, fCtx := backend.featureContext()
+	t := time.Now()
+	if !fCtx.DisableBlobAndKZG && !fCtx.EnableBunkerNet && !fCtx.DisablePairingPrecompiles {
+		evm, err := backend.prepareErigon(ctx, intra)
+		if err != nil {
+			return nil, errors.Wrap(err, "failed to prepare EVM for contract call")
+		}
+		ret, gasLeft, err := evm.Call(erigonvm.AccountRef(callMsg.From), erigonComm.Address(*callMsg.To), callMsg.Data, callMsg.Gas, bigToUint256(callMsg.Value), true)
+		if err != nil {
+			return ret, wrapCallErr(callMsg, ret, err, erigonvm.ErrExecutionReverted)
+		}
+		log.L().Debug("EVM call result",
+			zap.String("from", callMsg.From.String()),
+			zap.String("to", callMsg.To.String()),
+			zap.Uint64("dataSize", uint64(len(callMsg.Data))),
+			zap.String("ret", hex.EncodeToString(ret)),
+			zap.Uint64("gasUsed", callMsg.Gas-gasLeft),
+			zap.Duration("duration", time.Since(t)),
+		)
+		return ret, nil
+	}
+	evm, err := backend.prepareForMsg(ctx, intra, callMsg)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to prepare EVM for contract call")
 	}
-	t := time.Now()
-	ret, gasLeft, err := evm.Call(vm.AccountRef(callMsg.From), erigonComm.Address(*callMsg.To), callMsg.Data, callMsg.Gas, uint256.MustFromBig(callMsg.Value), true)
+	ret, gasLeft, err := evm.Call(callMsg.From, *callMsg.To, callMsg.Data, callMsg.Gas, bigToUint256(callMsg.Value))
 	if err != nil {
-		// Check if it's a revert error and extract the revert message
-		if errors.Is(err, vm.ErrExecutionReverted) {
-			revertMsg, msgErr := iotexevm.ExtractRevertMessage(ret)
-			if msgErr != nil {
-				revertMsg = hex.EncodeToString(ret)
-			}
-			log.L().Error("EVM call reverted",
-				zap.String("from", callMsg.From.String()),
-				zap.String("to", callMsg.To.String()),
-				zap.Uint64("dataSize", uint64(len(callMsg.Data))),
-				zap.String("revertMessage", revertMsg),
-				zap.String("returnData", hex.EncodeToString(ret)),
-			)
-			return ret, errors.Wrapf(err, "execution reverted: %s", revertMsg)
-		}
-		return ret, errors.Wrapf(err, "error when system contract %x action mutates states", callMsg.To.Bytes())
+		return ret, wrapCallErr(callMsg, ret, err, gethvm.ErrExecutionReverted)
 	}
 	log.L().Debug("EVM call result",
 		zap.String("from", callMsg.From.String()),
@@ -311,6 +428,251 @@ func (backend *contractBackend) call(callMsg *ethereum.CallMsg, intra evmtypes.I
 		zap.Duration("duration", time.Since(t)),
 	)
 	return ret, nil
+}
+
+// intraBlockStateDB adapts Erigon's IntraBlockState to go-ethereum's vm.StateDB so
+// contractBackend runs with isolated per-instance precompile overrides.
+type intraBlockStateDB struct {
+	intra *erigonstate.IntraBlockState
+}
+
+var _ gethvm.StateDB = (*intraBlockStateDB)(nil)
+
+func (s *intraBlockStateDB) CreateAccount(addr common.Address) {
+	s.intra.CreateAccount(erigonComm.Address(addr), false)
+}
+
+func (s *intraBlockStateDB) CreateContract(addr common.Address) {
+	ea := erigonComm.Address(addr)
+	nonce := s.intra.GetNonce(ea)
+	s.intra.CreateAccount(ea, true)
+	if nonce != 0 {
+		s.intra.SetNonce(ea, nonce)
+	}
+}
+
+func (s *intraBlockStateDB) SubBalance(addr common.Address, amount *uint256.Int, _ tracing.BalanceChangeReason) uint256.Int {
+	ea := erigonComm.Address(addr)
+	prev := *s.intra.GetBalance(ea)
+	s.intra.SubBalance(ea, amount)
+	return prev
+}
+
+func (s *intraBlockStateDB) AddBalance(addr common.Address, amount *uint256.Int, _ tracing.BalanceChangeReason) uint256.Int {
+	ea := erigonComm.Address(addr)
+	prev := *s.intra.GetBalance(ea)
+	s.intra.AddBalance(ea, amount)
+	return prev
+}
+
+func (s *intraBlockStateDB) GetBalance(addr common.Address) *uint256.Int {
+	return new(uint256.Int).Set(s.intra.GetBalance(erigonComm.Address(addr)))
+}
+
+func (s *intraBlockStateDB) IsNewAccount(addr common.Address) bool {
+	return s.intra.GetNonce(erigonComm.Address(addr)) == 0
+}
+
+func (s *intraBlockStateDB) GetNonce(addr common.Address) uint64 {
+	return s.intra.GetNonce(erigonComm.Address(addr))
+}
+
+func (s *intraBlockStateDB) SetNonce(addr common.Address, nonce uint64, _ tracing.NonceChangeReason) {
+	s.intra.SetNonce(erigonComm.Address(addr), nonce)
+}
+
+func (s *intraBlockStateDB) GetCodeHash(addr common.Address) common.Hash {
+	return common.Hash(s.intra.GetCodeHash(erigonComm.Address(addr)))
+}
+
+func (s *intraBlockStateDB) GetCode(addr common.Address) []byte {
+	return s.intra.GetCode(erigonComm.Address(addr))
+}
+
+func (s *intraBlockStateDB) SetCode(addr common.Address, code []byte) []byte {
+	ea := erigonComm.Address(addr)
+	prev := slices.Clone(s.intra.GetCode(ea))
+	s.intra.SetCode(ea, code)
+	return prev
+}
+
+func (s *intraBlockStateDB) GetCodeSize(addr common.Address) int {
+	return s.intra.GetCodeSize(erigonComm.Address(addr))
+}
+
+func (s *intraBlockStateDB) AddRefund(gas uint64) {
+	s.intra.AddRefund(gas)
+}
+
+func (s *intraBlockStateDB) SubRefund(gas uint64) {
+	s.intra.SubRefund(gas)
+}
+
+func (s *intraBlockStateDB) GetRefund() uint64 {
+	return s.intra.GetRefund()
+}
+
+func (s *intraBlockStateDB) GetCommittedState(addr common.Address, key common.Hash) common.Hash {
+	ea := erigonComm.Address(addr)
+	ek := erigonComm.Hash(key)
+	var val uint256.Int
+	s.intra.GetCommittedState(ea, &ek, &val)
+	return common.Hash(val.Bytes32())
+}
+
+func (s *intraBlockStateDB) GetState(addr common.Address, key common.Hash) common.Hash {
+	ea := erigonComm.Address(addr)
+	ek := erigonComm.Hash(key)
+	var val uint256.Int
+	s.intra.GetState(ea, &ek, &val)
+	return common.Hash(val.Bytes32())
+}
+
+func (s *intraBlockStateDB) SetState(addr common.Address, key, value common.Hash) common.Hash {
+	ea := erigonComm.Address(addr)
+	ek := erigonComm.Hash(key)
+	prev := s.GetState(addr, key)
+	var v uint256.Int
+	v.SetBytes32(value[:])
+	s.intra.SetState(ea, &ek, v)
+	return prev
+}
+
+func (s *intraBlockStateDB) GetStorageRoot(common.Address) common.Hash {
+	return common.Hash{}
+}
+
+func (s *intraBlockStateDB) GetTransientState(addr common.Address, key common.Hash) common.Hash {
+	val := s.intra.GetTransientState(erigonComm.Address(addr), erigonComm.Hash(key))
+	return common.Hash(val.Bytes32())
+}
+
+func (s *intraBlockStateDB) SetTransientState(addr common.Address, key, value common.Hash) {
+	var v uint256.Int
+	v.SetBytes32(value[:])
+	s.intra.SetTransientState(erigonComm.Address(addr), erigonComm.Hash(key), v)
+}
+
+func (s *intraBlockStateDB) SelfDestruct(addr common.Address) uint256.Int {
+	ea := erigonComm.Address(addr)
+	prev := *s.intra.GetBalance(ea)
+	s.intra.Selfdestruct(ea)
+	return prev
+}
+
+func (s *intraBlockStateDB) HasSelfDestructed(addr common.Address) bool {
+	return s.intra.HasSelfdestructed(erigonComm.Address(addr))
+}
+
+func (s *intraBlockStateDB) SelfDestruct6780(addr common.Address) (uint256.Int, bool) {
+	ea := erigonComm.Address(addr)
+	prev := *s.intra.GetBalance(ea)
+	existed := s.intra.Exist(ea)
+	s.intra.Selfdestruct6780(ea)
+	return prev, existed && s.intra.HasSelfdestructed(ea)
+}
+
+func (s *intraBlockStateDB) Exist(addr common.Address) bool {
+	return s.intra.Exist(erigonComm.Address(addr))
+}
+
+func (s *intraBlockStateDB) Empty(addr common.Address) bool {
+	return s.intra.Empty(erigonComm.Address(addr))
+}
+
+func (s *intraBlockStateDB) AddressInAccessList(addr common.Address) bool {
+	return s.intra.AddressInAccessList(erigonComm.Address(addr))
+}
+
+func (s *intraBlockStateDB) SlotInAccessList(addr common.Address, slot common.Hash) (bool, bool) {
+	return s.intra.SlotInAccessList(erigonComm.Address(addr), erigonComm.Hash(slot))
+}
+
+func (s *intraBlockStateDB) AddAddressToAccessList(addr common.Address) {
+	s.intra.AddAddressToAccessList(erigonComm.Address(addr))
+}
+
+func (s *intraBlockStateDB) AddSlotToAccessList(addr common.Address, slot common.Hash) {
+	s.intra.AddSlotToAccessList(erigonComm.Address(addr), erigonComm.Hash(slot))
+}
+
+func (s *intraBlockStateDB) PointCache() *utils.PointCache {
+	return nil
+}
+
+func (s *intraBlockStateDB) Prepare(rules gethparams.Rules, sender, coinbase common.Address, dest *common.Address, precompiles []common.Address, txAccesses gethtypes.AccessList) {
+	var (
+		d      *erigonComm.Address
+		prec   = make([]erigonComm.Address, len(precompiles))
+		access = erigontypes.AccessList{}
+	)
+	if dest != nil {
+		dst := erigonComm.Address(*dest)
+		d = &dst
+	}
+	for i, p := range precompiles {
+		prec[i] = erigonComm.Address(p)
+	}
+	for _, a := range txAccesses {
+		acl := erigontypes.AccessTuple{
+			Address: erigonComm.Address(a.Address),
+		}
+		for _, k := range a.StorageKeys {
+			acl.StorageKeys = append(acl.StorageKeys, erigonComm.Hash(k))
+		}
+		access = append(access, acl)
+	}
+	erigonRules := toErigonChainRules(&rules)
+	s.intra.Prepare(erigonRules, erigonComm.Address(sender), erigonComm.Address(coinbase), d, prec, access, nil)
+}
+
+func (s *intraBlockStateDB) RevertToSnapshot(id int) {
+	s.intra.RevertToSnapshot(id)
+}
+
+func (s *intraBlockStateDB) Snapshot() int {
+	return s.intra.Snapshot()
+}
+
+func (s *intraBlockStateDB) AddLog(l *gethtypes.Log) {
+	if l == nil {
+		return
+	}
+	topics := make([]erigonComm.Hash, len(l.Topics))
+	for i, t := range l.Topics {
+		topics[i] = erigonComm.Hash(t)
+	}
+	s.intra.AddLog(&erigoncoretypes.Log{
+		Address: erigonComm.Address(l.Address),
+		Topics:  topics,
+		Data:    slices.Clone(l.Data),
+	})
+}
+
+func (s *intraBlockStateDB) AddPreimage(common.Hash, []byte) {}
+
+func (s *intraBlockStateDB) Witness() *stateless.Witness { return nil }
+
+func (s *intraBlockStateDB) AccessEvents() *ethstate.AccessEvents { return nil }
+
+func (s *intraBlockStateDB) Finalise(bool) {}
+
+func toErigonChainRules(rules *gethparams.Rules) *chain.Rules {
+	return &chain.Rules{
+		ChainID:            rules.ChainID,
+		IsHomestead:        rules.IsHomestead,
+		IsTangerineWhistle: rules.IsByzantium,
+		IsSpuriousDragon:   rules.IsByzantium,
+		IsByzantium:        rules.IsByzantium,
+		IsConstantinople:   rules.IsConstantinople,
+		IsPetersburg:       rules.IsPetersburg,
+		IsIstanbul:         rules.IsIstanbul,
+		IsBerlin:           rules.IsBerlin,
+		IsLondon:           rules.IsLondon,
+		IsShanghai:         rules.IsShanghai,
+		IsCancun:           rules.IsCancun,
+		IsPrague:           rules.IsPrague,
+	}
 }
 
 type intraStateReader struct {

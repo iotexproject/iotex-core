@@ -6,11 +6,13 @@
 package bunkernet
 
 import (
-	"encoding/hex"
-	"github.com/ethereum/go-ethereum/common"
 	"math/big"
 	"sort"
 	"strings"
+
+	"encoding/hex"
+
+	"github.com/ethereum/go-ethereum/common"
 )
 
 type promotion struct {
@@ -35,20 +37,24 @@ func artifactCommitment(uri string) [32]byte {
 	}
 	return h
 }
+
 func (t *transition) end(v *vaultState) uint64 {
 	end := min(t.s.BlockNumber(), v.Record.LockUntilBlock)
 	if v.Record.Status == Broken {
 		end = min(end, v.Record.BrokenBlock)
 	}
-	s := t.r.find(v.Record.SchemeId)
-	if s != nil && s.Record.Tier == Tier3Quarantined {
-		end = min(end, s.Record.TierUpdatedBlock)
-	}
-	if s != nil && s.Broken {
-		end = min(end, s.BrokenBlock)
+	s, e := t.findScheme(v.Record.SchemeId)
+	if e == nil && s != nil {
+		if s.Record.Tier == Tier3Quarantined {
+			end = min(end, s.Record.TierUpdatedBlock)
+		}
+		if s.Broken {
+			end = min(end, s.BrokenBlock)
+		}
 	}
 	return max(end, v.Record.CreatedBlock)
 }
+
 func (t *transition) survived(v *vaultState) uint64 {
 	if !v.Qualified {
 		return 0
@@ -62,13 +68,31 @@ type exposureEvent struct {
 	Count  int
 }
 
-// exposure scans deterministic interval endpoints, never individual blocks.
-// Production integration must meter history size or checkpoint these endpoints.
+func addTranche(tranches *[]tranche, amount *big.Int, start uint64) bool {
+	ts := *tranches
+	for i := len(ts) - 1; i >= 0; i-- {
+		if ts[i].Start == start {
+			ts[i].Amount.Add(ts[i].Amount, amount)
+			return true
+		}
+	}
+	if len(ts) >= MaxTranchesPerVault {
+		return false
+	}
+	*tranches = append(ts, tranche{Amount: new(big.Int).Set(amount), Start: start})
+	return true
+}
+
+// exposure scans deterministic interval endpoints across the scheme's indexed
+// qualified vaults, avoiding unscoped full-ledger iteration.
 func (t *transition) exposure(id uint16, since uint64) (uint64, *big.Int, error) {
 	events := []exposureEvent{}
-	for i := range t.l.Vaults {
-		v := &t.l.Vaults[i]
-		if v.Record.SchemeId != id || !v.Qualified {
+	for _, vid := range t.qualifiedVaultIDs(id) {
+		v, err := t.loadVault(vid)
+		if err != nil {
+			return 0, nil, err
+		}
+		if v == nil || v.Record.SchemeId != id || !v.Qualified {
 			continue
 		}
 		end := t.end(v)
@@ -118,8 +142,8 @@ func RecordVaultExposure(s StateBackend, id uint64, amount *big.Int) error {
 	if e != nil {
 		return e
 	}
-	v := t.l.find(id)
-	if v == nil || v.Record.Status != Active || t.s.BlockNumber() >= v.Record.LockUntilBlock || v.Record.LockUntilBlock-t.s.BlockNumber() < MinLockBlocks {
+	v, e := t.loadVault(id)
+	if e != nil || v == nil || v.Record.Status != Active || t.s.BlockNumber() >= v.Record.LockUntilBlock || v.Record.LockUntilBlock-t.s.BlockNumber() < MinLockBlocks {
 		return ErrInvalidInput
 	}
 	sum := zero()
@@ -130,14 +154,31 @@ func RecordVaultExposure(s StateBackend, id uint64, amount *big.Int) error {
 	if sum.Cmp(v.Record.BountyBalance) > 0 {
 		return ErrInvalidInput
 	}
-	v.Tranches = append(v.Tranches, tranche{new(big.Int).Set(amount), t.s.BlockNumber()})
+	if !addTranche(&v.Tranches, amount, t.s.BlockNumber()) {
+		return ErrInvalidInput
+	}
+	t.dirtyVaults[v.Record.VaultId] = true
 	return t.commit()
 }
-func (t *transition) ready(s *schemeState) bool {
+
+func (t *transition) intactCanaries(id uint16, epoch uint64, set [32]byte) uint64 {
+	ready := t.getCanaryReady(id, epoch, set)
+	broken := t.getCanaryBroken(id, epoch, set)
+	if ready <= broken {
+		return 0
+	}
+	return ready - broken
+}
+
+func (t *transition) ready(s *schemeMeta) bool {
 	if s.Record.Kind == Hash {
-		for i := range t.l.Vaults {
-			v := &t.l.Vaults[i]
-			if v.Record.SchemeId == s.Record.SchemeId && v.Qualified && v.Record.Status == Active && t.s.BlockNumber() < v.Record.LockUntilBlock && (v.Record.Mode == HashCollision || v.Record.Mode == CanonicalPreimage) {
+		for _, vid := range t.qualifiedVaultIDs(s.Record.SchemeId) {
+			v, err := t.loadVault(vid)
+			if err != nil || v == nil {
+				continue
+			}
+			if v.Record.SchemeId == s.Record.SchemeId && v.Qualified && v.Record.Status == Active &&
+				t.s.BlockNumber() < v.Record.LockUntilBlock && (v.Record.Mode == HashCollision || v.Record.Mode == CanonicalPreimage) {
 				return true
 			}
 		}
@@ -147,15 +188,10 @@ func (t *transition) ready(s *schemeState) bool {
 	if e != nil {
 		return false
 	}
-	n := 0
-	for _, c := range s.Canaries {
-		if c.Epoch == epoch && c.SetHash == set && c.Ready && !c.Broken {
-			n++
-		}
-	}
-	return n >= CanaryReadinessThreshold
+	return t.intactCanaries(s.Record.SchemeId, epoch, set) >= CanaryReadinessThreshold
 }
-func (t *transition) qualifies(s *schemeState, target SchemeTier) bool {
+
+func (t *transition) qualifies(s *schemeMeta, target SchemeTier) bool {
 	if s.Broken || s.Record.MaxVerifyGas > 5000000 || !((s.Record.Tier == Tier0Shadow && target == Tier1Combiner) || (s.Record.Tier == Tier1Combiner && target == Tier2Active)) || !t.ready(s) {
 		return false
 	}
@@ -174,9 +210,10 @@ func (t *transition) qualifies(s *schemeState, target SchemeTier) bool {
 	need := new(big.Int).Mul(rau(days), big.NewInt(BlocksPerDay))
 	return integral.Cmp(need) >= 0
 }
+
 func (t *transition) propose(id uint16, target SchemeTier, build [32]byte) error {
-	s := t.r.find(id)
-	if s == nil || build == ([32]byte{}) || (s.Promotion != nil && !s.Promotion.Resolved) || value(t.ctx).Cmp(PromotionBond) != 0 || !t.qualifies(s, target) {
+	s, e := t.findScheme(id)
+	if e != nil || s == nil || build == ([32]byte{}) || (s.Promotion != nil && !s.Promotion.Resolved) || value(t.ctx).Cmp(PromotionBond) != 0 || !t.qualifies(s, target) {
 		return ErrInvalidInput
 	}
 	end, e := addHeight(t.s.BlockNumber(), OptimisticPromotionWindow)
@@ -193,7 +230,11 @@ func (t *transition) propose(id uint16, target SchemeTier, build [32]byte) error
 		return e
 	}
 	s.ProposalNonce++
-	s.Promotion = &promotion{Proposer: t.ctx.Caller, Target: target, Build: build, Nonce: s.ProposalNonce, Start: t.s.BlockNumber(), End: end, Bond: value(t.ctx)}
+	bond := value(t.ctx)
+	t.markTotalsDirty()
+	t.totals.PBond.Add(t.totals.PBond, bond)
+	s.Promotion = &promotion{Proposer: t.ctx.Caller, Target: target, Build: build, Nonce: s.ProposalNonce, Start: t.s.BlockNumber(), End: end, Bond: bond}
+	t.markSchemeDirty(id)
 	return nil
 }
 
@@ -203,16 +244,17 @@ var vetoArgs = arguments("uint8", "uint64", "bytes32", "uint64", "bytes32", "byt
 func PackPromotionVeto(epoch uint64, set [32]byte, deadline uint64, report [32]byte, sigs [][]byte) ([]byte, error) {
 	return vetoArgs.Pack(uint8(1), epoch, set, deadline, report, sigs)
 }
+
 func (t *transition) veto(id uint16, b []byte) error {
-	s := t.r.find(id)
-	if s == nil || s.Promotion == nil || s.Promotion.Resolved || s.Promotion.Cancelled || t.s.BlockNumber() >= s.Promotion.End {
+	s, e := t.findScheme(id)
+	if e != nil || s == nil || s.Promotion == nil || s.Promotion.Resolved || s.Promotion.Cancelled || t.s.BlockNumber() >= s.Promotion.End {
 		return ErrInvalidInput
 	}
 	a, e := unpack(vetoArgs, b)
 	if e != nil {
 		return e
 	}
-	epoch, set, _, e := snapshot(t.s)
+	epoch, set, _, e := t.snapshotAndFreeze()
 	if e != nil {
 		return e
 	}
@@ -223,17 +265,21 @@ func (t *transition) veto(id uint16, b []byte) error {
 	}
 	p := s.Promotion
 	d := digest([]byte("IoTeX-IIP67-PromotionVeto-v4"), u64(t.s.ChainID()), AddrCipherRegistry[:], u16(id), s.Record.CodeHash[:], u64(epoch), set[:], u64(p.Nonce), []byte{byte(p.Target)}, p.Build[:], u64(p.End), u64(deadline), report[:])
-	if e = verifyQuorum(t.s, d, a[5].([][]byte)); e != nil {
+	if e = verifyQuorum(t.s, t.limiter, d, a[5].([][]byte)); e != nil {
 		return e
 	}
 	p.Cancelled = true
 	p.Resolved = true
+	t.markTotalsDirty()
+	t.totals.PBond.Sub(t.totals.PBond, p.Bond)
 	t.burn(p.Bond)
+	t.markSchemeDirty(id)
 	return nil
 }
+
 func (t *transition) finalize(id uint16, expire bool) error {
-	s := t.r.find(id)
-	if s == nil || s.Promotion == nil || s.Promotion.Resolved {
+	s, e := t.findScheme(id)
+	if e != nil || s == nil || s.Promotion == nil || s.Promotion.Resolved {
 		return ErrInvalidInput
 	}
 	p := s.Promotion
@@ -257,6 +303,11 @@ func (t *transition) finalize(id uint16, expire bool) error {
 		}
 	}
 	p.Resolved = true
-	t.award(p.Proposer, p.Bond, 0)
+	t.markTotalsDirty()
+	t.totals.PBond.Sub(t.totals.PBond, p.Bond)
+	if e = t.award(p.Proposer, p.Bond, 0); e != nil {
+		return e
+	}
+	t.markSchemeDirty(id)
 	return nil
 }

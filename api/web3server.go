@@ -589,13 +589,36 @@ func (svr *web3Handler) call(ctx context.Context, in *gjson.Result) (interface{}
 	if err != nil {
 		return nil, err
 	}
-	if receipt != nil && receipt.Status == uint64(iotextypes.ReceiptStatus_ErrExecutionReverted) {
-		if len(receipt.GetExecutionRevertMsg()) == 0 {
-			return "0x" + ret, status.Error(codes.InvalidArgument, "execution reverted")
+	if receipt != nil && receipt.Status != uint64(iotextypes.ReceiptStatus_Success) &&
+		receipt.Status != uint64(iotextypes.ReceiptStatus_Failure) {
+		if receipt.Status == uint64(iotextypes.ReceiptStatus_ErrExecutionReverted) {
+			if len(receipt.GetExecutionRevertMsg()) == 0 {
+				return "0x" + ret, status.Error(codes.InvalidArgument, "execution reverted")
+			}
+			return "0x" + ret, status.Error(codes.InvalidArgument, "execution reverted: "+receipt.GetExecutionRevertMsg())
 		}
-		return "0x" + ret, status.Error(codes.InvalidArgument, "execution reverted: "+receipt.GetExecutionRevertMsg())
+		return "0x" + ret, status.Errorf(codes.InvalidArgument, "execution failed: %s", formatReceiptStatus(receipt.Status))
 	}
 	return "0x" + ret, nil
+}
+
+func formatReceiptStatus(s uint64) string {
+	switch iotextypes.ReceiptStatus(s) {
+	case iotextypes.ReceiptStatus_ErrOutOfGas:
+		return "out of gas"
+	case iotextypes.ReceiptStatus_ErrCodeStoreOutOfGas:
+		return "code store out of gas"
+	case iotextypes.ReceiptStatus_ErrWriteProtection:
+		return "write protection"
+	case iotextypes.ReceiptStatus_ErrInvalidJump:
+		return "invalid jump destination"
+	case iotextypes.ReceiptStatus_ErrInsufficientBalance:
+		return "insufficient balance"
+	case iotextypes.ReceiptStatus_ErrDepth:
+		return "max call depth exceeded"
+	default:
+		return iotextypes.ReceiptStatus(s).String()
+	}
 }
 
 func (svr *web3Handler) estimateGas(ctx context.Context, in *gjson.Result) (interface{}, error) {

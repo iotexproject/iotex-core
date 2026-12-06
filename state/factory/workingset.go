@@ -112,6 +112,8 @@ type (
 		height                 uint64
 		views                  protocol.Views
 		viewsSnapshots         map[int]int
+		sandboxBudget          *bunkernet.SandboxBudget
+		sandboxBudgetSnapshots map[int]uint64
 		store                  workingSetStore
 		finalized              bool
 		txValidator            *protocol.GenericValidator
@@ -127,6 +129,7 @@ func newWorkingSet(height uint64, views protocol.Views, store workingSetStore, s
 		height:                 height,
 		views:                  views,
 		viewsSnapshots:         make(map[int]int),
+		sandboxBudgetSnapshots: make(map[int]uint64),
 		mintDeferred:           make(map[string]bool),
 		store:                  store,
 		workingSetStoreFactory: storeFactory,
@@ -268,6 +271,15 @@ func (ws *workingSet) runAction(
 		return nil, err
 	}
 	fCtx := protocol.MustGetFeatureCtx(ctx)
+	if fCtx.EnableBunkerNet {
+		if ws.sandboxBudget == nil {
+			blkChainCtx := protocol.MustGetBlockchainCtx(ctx)
+			ws.sandboxBudget = bunkernet.NewSandboxBudget(
+				bunkernet.MaxSandboxGasPerBlockForChain(uint64(blkChainCtx.EvmNetworkID), true),
+			)
+		}
+		ctx = evm.WithSandboxBudget(ctx, ws.sandboxBudget)
+	}
 	var receipt *action.Receipt
 	// System actions (e.g. GrantReward) are implementation details and must not
 	// appear in block-level traces (debug_traceBlock*). Skip TraceStart/TraceEnd
@@ -354,8 +366,20 @@ func (ws *workingSet) checkContract(ctx context.Context, to *common.Address) (bo
 	if ioAddr == address.RewardingProtocol {
 		return false, false, true, nil
 	}
-	if fCtx, ok := protocol.GetFeatureCtx(ctx); ok && fCtx.EnableBunkerNet && bunkernet.IsPrecompileAddress(*to) {
-		return true, false, false, nil
+	if evm.IsPotentialExecutionPrecompile(*to) {
+		g, hasGen := genesis.ExtractGenesisContext(ctx)
+		fCtx, hasFCtx := protocol.GetFeatureCtx(ctx)
+		execHeight := ws.height
+		if blkCtx, ok := protocol.GetBlockCtx(ctx); ok && blkCtx.BlockHeight > 0 {
+			execHeight = blkCtx.BlockHeight
+		}
+		if hasGen && hasFCtx {
+			if evm.IsExecutionTargetWithFeatureCtx(fCtx, g.Blockchain, execHeight, *to) {
+				return true, false, false, nil
+			}
+		} else if hasGen && evm.IsExecutionTarget(g, execHeight, *to) {
+			return true, false, false, nil
+		}
 	}
 	sender, err := accountutil.AccountState(ctx, ws, addr)
 	if err != nil {
@@ -386,8 +410,19 @@ func (ws *workingSet) Snapshot() int {
 	id := ws.store.Snapshot()
 	vid := ws.views.Snapshot()
 	ws.viewsSnapshots[id] = vid
+	var budgetUsed uint64
+	if ws.sandboxBudget != nil {
+		budgetUsed = ws.sandboxBudget.Snapshot()
+	}
+	ws.sandboxBudgetSnapshots[id] = budgetUsed
 
 	return id
+}
+
+// SandboxBudget returns the block-scoped BunkerNet sandbox gas budget
+// accumulated on this working set, or nil if none has been initialized.
+func (ws *workingSet) SandboxBudget() *bunkernet.SandboxBudget {
+	return ws.sandboxBudget
 }
 
 func (ws *workingSet) Revert(snapshot int) error {
@@ -1389,6 +1424,13 @@ func (ws *workingSet) revertDuringMint(si int) (err error) {
 	}()
 	if err := ws.Revert(si); err != nil {
 		return errors.Wrapf(err, "failed to revert snapshot %d", si)
+	}
+	// Restore block sandbox budget only when dropping an action/bundle from the draft
+	// (intra-tx EVM reverts via ws.Revert must retain consumed host CPU budget).
+	if ws.sandboxBudget != nil {
+		if used, ok := ws.sandboxBudgetSnapshots[si]; ok {
+			ws.sandboxBudget.Restore(used)
+		}
 	}
 	return nil
 }

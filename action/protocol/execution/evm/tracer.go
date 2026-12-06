@@ -122,6 +122,7 @@ func ToEthReceipt(receipt *action.Receipt) *types.Receipt {
 }
 
 func newEVM(ctx context.Context, sm protocol.StateManager, execution action.TxData) (*vm.EVM, error) {
+	ctx = withDefaultDelegateSnapshot(ctx, sm)
 	var stateDB stateDB
 	stateDB, err := prepareSimulateStateDB(ctx, sm)
 	if err != nil {

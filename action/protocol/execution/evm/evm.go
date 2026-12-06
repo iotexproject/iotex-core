@@ -393,6 +393,13 @@ func configurePrecompiles(ctx context.Context, evm *vm.EVM, disableBlobAndKZG, e
 	configureFeaturePrecompiles(ctx, evm, disableBlobAndKZG, enableBunkerNet, enableBunkerNet)
 }
 
+// ConfigureFeaturePrecompiles installs the EVM's per-fork precompile overrides
+// using explicit feature flags so PairingSunsetBlockHeight can disable
+// BN254/BLS12-381 independently of BunkerNet.
+func ConfigureFeaturePrecompiles(ctx context.Context, evm *vm.EVM, disableBlobAndKZG, enableBunkerNet, disablePairingPrecompiles bool) {
+	configureFeaturePrecompiles(ctx, evm, disableBlobAndKZG, enableBunkerNet, disablePairingPrecompiles)
+}
+
 // configureFeaturePrecompiles installs the EVM's per-fork precompile overrides
 // using explicit feature flags so PairingSunsetBlockHeight can disable
 // BN254/BLS12-381 independently of BunkerNet.
@@ -418,6 +425,7 @@ func configureFeaturePrecompiles(ctx context.Context, evm *vm.EVM, disableBlobAn
 
 // HandleSystemContractCall handles system contract call
 func HandleSystemContractCall(ctx context.Context, sm protocol.StateManager, execution action.TxData) ([]byte, error) {
+	ctx = withDefaultDelegateSnapshot(ctx, sm)
 	var stateDB stateDB
 	stateDB, err := prepareStateDB(ctx, sm)
 	if err != nil {
@@ -454,6 +462,7 @@ func ExecuteContract(
 ) ([]byte, *action.Receipt, error) {
 	ctx, span := tracer.NewSpan(ctx, "evm.ExecuteContract")
 	defer span.End()
+	ctx = withDefaultDelegateSnapshot(ctx, sm)
 	var stateDB stateDB
 	stateDB, err := prepareStateDB(ctx, sm)
 	if err != nil {
