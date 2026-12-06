@@ -37,7 +37,21 @@ import (
 )
 
 var (
-	kzgPrecompileAddr = common.BytesToAddress([]byte{0x0a})
+	kzgPrecompileAddr    = common.BytesToAddress([]byte{0x0a})
+	bn254PrecompileAddrs = []common.Address{
+		common.BytesToAddress([]byte{0x06}),
+		common.BytesToAddress([]byte{0x07}),
+		common.BytesToAddress([]byte{0x08}),
+	}
+	bls12381PrecompileAddrs = []common.Address{
+		common.BytesToAddress([]byte{0x0b}),
+		common.BytesToAddress([]byte{0x0c}),
+		common.BytesToAddress([]byte{0x0d}),
+		common.BytesToAddress([]byte{0x0e}),
+		common.BytesToAddress([]byte{0x0f}),
+		common.BytesToAddress([]byte{0x10}),
+		common.BytesToAddress([]byte{0x11}),
+	}
 	// TODO: whenever ActionGasLimit is removed from genesis, we need to hard code it to 5M to make it compatible with
 	// the mainnet.
 	_preAleutianActionGasLimit = genesis.Default.ActionGasLimit
@@ -304,6 +318,14 @@ func DeploySystemContracts(ctx context.Context, sm protocol.StateManager,
 // blob/KZG sunset.
 var ErrKZGPrecompileDisabled = errors.New("KZG point evaluation precompile is disabled")
 
+// ErrBN254PrecompileDisabled is returned by every call to 0x06..0x08 after
+// the pairing precompile sunset.
+var ErrBN254PrecompileDisabled = errors.New("BN254 elliptic curve precompile is disabled")
+
+// ErrBLS12381PrecompileDisabled is returned by every call to 0x0b..0x11 after
+// the pairing precompile sunset.
+var ErrBLS12381PrecompileDisabled = errors.New("BLS12-381 elliptic curve precompile is disabled")
+
 // disabledKZGPrecompile occupies 0x0a after the blob/KZG sunset. It keeps 0x0a
 // an active precompile, so the address stays in the EIP-2929 warm set and
 // CALL/STATICCALL/DELEGATECALL gas is the same before and after the fork, but
@@ -327,6 +349,32 @@ func (disabledKZGPrecompile) Run([]byte) ([]byte, error) {
 	return nil, ErrKZGPrecompileDisabled
 }
 
+// disabledPrecompile occupies a sunset elliptic-curve precompile address.
+// It keeps the address in the active precompile table and EIP-2929 warm set,
+// delegating RequiredGas to the pre-fork implementation so out-of-gas
+// boundaries and tracer gas events remain unchanged, while Run fails with err
+// so the call frame reverts and consumes all forwarded gas.
+type disabledPrecompile struct {
+	orig vm.PrecompiledContract
+	err  error
+}
+
+func (d disabledPrecompile) RequiredGas(input []byte) uint64 {
+	return d.orig.RequiredGas(input)
+}
+
+func (d disabledPrecompile) Run([]byte) ([]byte, error) {
+	return nil, d.err
+}
+
+func disablePrecompileGroup(precompiles vm.PrecompiledContracts, addrs []common.Address, err error) {
+	for _, addr := range addrs {
+		if orig, ok := precompiles[addr]; ok && orig != nil {
+			precompiles[addr] = disabledPrecompile{orig: orig, err: err}
+		}
+	}
+}
+
 // setPrecompiles installs the EVM's precompile table. After the blob/KZG
 // sunset it replaces the 0x0a KZG point evaluation precompile with
 // disabledKZGPrecompile. The table is a fresh copy for this EVM
@@ -338,10 +386,18 @@ func setPrecompiles(evm *vm.EVM, disableBlobAndKZG bool) {
 }
 
 // configurePrecompiles installs the EVM's per-fork precompile overrides:
-// replacing 0x0a after the blob/KZG sunset and mounting the IIP-67/IIP-64
-// BunkerNet precompiles (0x67000C, 0x670001, 0x670002, 0x64000B) once active.
+// replacing 0x0a after the blob/KZG sunset, disabling BN254/BLS12-381 when
+// BunkerNet is active, and mounting the IIP-67/IIP-64 BunkerNet precompiles
+// (0x67000C, 0x670001, 0x670002, 0x64000B) once active.
 func configurePrecompiles(ctx context.Context, evm *vm.EVM, disableBlobAndKZG, enableBunkerNet bool) {
-	if !disableBlobAndKZG && !enableBunkerNet {
+	configureFeaturePrecompiles(ctx, evm, disableBlobAndKZG, enableBunkerNet, enableBunkerNet)
+}
+
+// configureFeaturePrecompiles installs the EVM's per-fork precompile overrides
+// using explicit feature flags so PairingSunsetBlockHeight can disable
+// BN254/BLS12-381 independently of BunkerNet.
+func configureFeaturePrecompiles(ctx context.Context, evm *vm.EVM, disableBlobAndKZG, enableBunkerNet, disablePairingPrecompiles bool) {
+	if !disableBlobAndKZG && !enableBunkerNet && !disablePairingPrecompiles {
 		return
 	}
 	// same rules NewEVM used to build the EVM's default precompile table
@@ -351,6 +407,10 @@ func configurePrecompiles(ctx context.Context, evm *vm.EVM, disableBlobAndKZG, e
 		if _, ok := precompiles[kzgPrecompileAddr]; ok {
 			precompiles[kzgPrecompileAddr] = disabledKZGPrecompile{}
 		}
+	}
+	if disablePairingPrecompiles {
+		disablePrecompileGroup(precompiles, bn254PrecompileAddrs, ErrBN254PrecompileDisabled)
+		disablePrecompileGroup(precompiles, bls12381PrecompileAddrs, ErrBLS12381PrecompileDisabled)
 	}
 	installBunkerNetPrecompiles(ctx, evm, precompiles, enableBunkerNet)
 	evm.SetPrecompiles(precompiles)
@@ -372,7 +432,7 @@ func HandleSystemContractCall(ctx context.Context, sm protocol.StateManager, exe
 	}
 	evm := vm.NewEVM(params.context, stateDB, params.chainConfig, params.evmConfig)
 	evm.SetTxContext(params.txCtx)
-	configurePrecompiles(ctx, evm, params.featureCtx.DisableBlobAndKZG, params.featureCtx.EnableBunkerNet)
+	configureFeaturePrecompiles(ctx, evm, params.featureCtx.DisableBlobAndKZG, params.featureCtx.EnableBunkerNet, params.featureCtx.DisablePairingPrecompiles)
 	stateDB.AddAddressToAccessList(*params.contract)
 	warmBunkerNetPrecompiles(stateDB, params.featureCtx.EnableBunkerNet)
 	output, _, err := evm.Call(params.txCtx.Origin, *params.contract, params.data, params.gas, uint256.MustFromBig(params.amount))
@@ -793,7 +853,7 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 
 	// Set up the initial access list
 	rules := chainConfig.Rules(evm.Context.BlockNumber, g.IsSumatra(evmParams.blkCtx.BlockHeight), evmParams.context.Time)
-	configurePrecompiles(ctx, evm, evmParams.featureCtx.DisableBlobAndKZG, evmParams.featureCtx.EnableBunkerNet)
+	configureFeaturePrecompiles(ctx, evm, evmParams.featureCtx.DisableBlobAndKZG, evmParams.featureCtx.EnableBunkerNet, evmParams.featureCtx.DisablePairingPrecompiles)
 	if rules.IsBerlin {
 		stateDB.Prepare(rules, evmParams.txCtx.Origin, evmParams.context.Coinbase, evmParams.contract, activePrecompileAddrs(rules, evmParams.featureCtx.EnableBunkerNet), evmParams.accessList)
 	}

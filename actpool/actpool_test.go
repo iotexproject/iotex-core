@@ -1569,6 +1569,22 @@ func TestBlobTxSunsetPool(t *testing.T) {
 	r.Zero(ap.GetSize())
 }
 
+func TestBlobTxBunkerNetSunsetPool(t *testing.T) {
+	r := require.New(t)
+	c := newBlobSunsetChain(t)
+	c.g.ToBeEnabledBlockHeight = math.MaxUint64
+	c.g.BunkerNetBlockHeight = 6
+	ap := c.newPool(t)
+	t.Cleanup(func() { r.NoError(ap.Stop(context.Background())) })
+	sk := identityset.PrivateKey(1)
+	act := signSunsetBlob(t, sk, 1)
+	r.NoError(ap.Add(context.Background(), act))
+	// Transition to tip height 5 -> next block height 6 activates BunkerNet.
+	c.height = 5
+	r.ErrorIs(ap.Add(context.Background(), signSunsetBlob(t, sk, 2)), action.ErrInvalidAct)
+	r.ErrorIs(ap.Validate(ap.context(context.Background()), act), action.ErrInvalidAct)
+}
+
 func TestBlobTxSunsetResetKeepsLowerNonces(t *testing.T) {
 	r := require.New(t)
 	c := newBlobSunsetChain(t)

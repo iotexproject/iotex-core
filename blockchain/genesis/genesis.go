@@ -118,6 +118,7 @@ func defaultConfig() Genesis {
 			QConDualBlockHeight:        math.MaxUint64,
 			QConPureBlockHeight:        math.MaxUint64,
 			BunkerNetBlockHeight:       math.MaxUint64,
+			PairingSunsetBlockHeight:   math.MaxUint64,
 			// empty, not nil, for the same reason as TestnetGrants below
 			SetCodeAuthorityBlackList:        []string{},
 			SetCodeAuthorityBlackListRemoval: []string{},
@@ -568,6 +569,9 @@ type (
 		// BunkerNetBlockHeight activates the IIP-67 RV64IM cipher sandbox,
 		// CipherRegistry, BountyVaultRegistry, and IIP-64 modular verifier.
 		BunkerNetBlockHeight uint64 `yaml:"bunkerNetHeight"`
+		// PairingSunsetBlockHeight disables BN254 (0x06..0x08) and BLS12-381
+		// (0x0b..0x11) elliptic curve pairing precompiles.
+		PairingSunsetBlockHeight uint64 `yaml:"pairingSunsetHeight"`
 		// PersistStakingPatchBlock is the height from which the candidate center's name/operator
 		// maps are persisted to (and read back from) the staking patch file
 		PersistStakingPatchBlock uint64 `yaml:"persistStakingPatchBlock"`
@@ -1277,6 +1281,11 @@ func (g *Blockchain) IsToBeEnabled(height uint64) bool {
 // IsBunkerNet checks whether height is equal to or larger than bunkerNet height
 func (g *Blockchain) IsBunkerNet(height uint64) bool {
 	return g.isPost(g.BunkerNetBlockHeight, height)
+}
+
+// IsPairingSunset checks whether height is equal to or larger than pairingSunset height
+func (g *Blockchain) IsPairingSunset(height uint64) bool {
+	return g.isPost(g.PairingSunsetBlockHeight, height)
 }
 
 // BlockGasLimitByHeight returns the block gas limit by height

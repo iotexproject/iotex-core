@@ -43,3 +43,49 @@ func TestQConFeatureGates(t *testing.T) {
 	require.False(t, f.EnableQConDual)
 	require.False(t, f.EnableQConPure)
 }
+
+func TestBunkerNetAndPairingSunsetFeatureGates(t *testing.T) {
+	t.Run("BunkerNet disables blobs, KZG, and pairings", func(t *testing.T) {
+		g := genesis.TestDefault()
+		g.VanuatuBlockHeight = 1
+		g.BunkerNetBlockHeight = 10
+		for _, tc := range []struct {
+			height   uint64
+			disabled bool
+		}{
+			{9, false},
+			{10, true},
+			{11, true},
+		} {
+			ctx := genesis.WithGenesisContext(context.Background(), g)
+			ctx = WithBlockCtx(ctx, BlockCtx{BlockHeight: tc.height})
+			f := MustGetFeatureCtx(WithFeatureCtx(ctx))
+			require.Equal(t, tc.disabled, f.EnableBunkerNet)
+			require.Equal(t, tc.disabled, f.DisableBlobAndKZG)
+			require.Equal(t, !tc.disabled, f.EnableBlobTransaction)
+			require.Equal(t, tc.disabled, f.DisablePairingPrecompiles)
+		}
+	})
+
+	t.Run("PairingSunset disables pairings independently", func(t *testing.T) {
+		g := genesis.TestDefault()
+		g.VanuatuBlockHeight = 1
+		g.PairingSunsetBlockHeight = 15
+		for _, tc := range []struct {
+			height   uint64
+			disabled bool
+		}{
+			{14, false},
+			{15, true},
+			{16, true},
+		} {
+			ctx := genesis.WithGenesisContext(context.Background(), g)
+			ctx = WithBlockCtx(ctx, BlockCtx{BlockHeight: tc.height})
+			f := MustGetFeatureCtx(WithFeatureCtx(ctx))
+			require.False(t, f.EnableBunkerNet)
+			require.False(t, f.DisableBlobAndKZG)
+			require.True(t, f.EnableBlobTransaction)
+			require.Equal(t, tc.disabled, f.DisablePairingPrecompiles)
+		}
+	})
+}

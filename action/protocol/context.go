@@ -348,6 +348,10 @@ type (
 		// EnableBunkerNet gates the IIP-67 RV64IM cipher sandbox, CipherRegistry,
 		// BountyVaultRegistry, and IIP-64 modular PQ verifier precompiles.
 		EnableBunkerNet bool
+		// DisablePairingPrecompiles sunsets BN254 (0x06..0x08) and BLS12-381
+		// (0x0b..0x11) elliptic curve precompiles while preserving their
+		// EIP-2929 warm access list entries.
+		DisablePairingPrecompiles bool
 	}
 
 	// FeatureWithHeightCtx provides feature check functions.
@@ -504,8 +508,8 @@ func WithFeatureCtx(ctx context.Context) context.Context {
 			AddClaimRewardAddress:                   g.IsUpernavik(height),
 			EnforceLegacyEndorsement:                !g.IsUpernavik(height),
 			EnableDynamicFeeTx:                      g.IsVanuatu(height),
-			EnableBlobTransaction:                   g.IsVanuatu(height) && !g.IsToBeEnabled(height) && !g.IsQConStageA(height),
-			DisableBlobAndKZG:                       g.IsToBeEnabled(height) || g.IsQConStageA(height),
+			EnableBlobTransaction:                   g.IsVanuatu(height) && !g.IsToBeEnabled(height) && !g.IsQConStageA(height) && !g.IsBunkerNet(height),
+			DisableBlobAndKZG:                       g.IsToBeEnabled(height) || g.IsQConStageA(height) || g.IsBunkerNet(height),
 			EnableCancunEVM:                         g.IsVanuatu(height),
 			CorrectValidationOrder:                  g.IsVanuatu(height),
 			UnstakedButNotClearSelfStakeAmount:      !g.IsVanuatu(height),
@@ -550,8 +554,9 @@ func WithFeatureCtx(ctx context.Context) context.Context {
 			EnableQConDual:   g.IsQConStageA(height) && g.IsQConDual(height),
 			EnableQConPure:   g.IsQConStageA(height) && g.IsQConDual(height) && g.IsQConPure(height),
 			// Quantum-safe staking buckets (WIP).
-			EnableBucketGuard: g.IsToBeEnabled(height) && g.IsZanzibarGamma(height),
-			EnableBunkerNet:   g.IsBunkerNet(height),
+			EnableBucketGuard:         g.IsToBeEnabled(height) && g.IsZanzibarGamma(height),
+			EnableBunkerNet:           g.IsBunkerNet(height),
+			DisablePairingPrecompiles: g.IsBunkerNet(height) || g.IsPairingSunset(height),
 		},
 	)
 }

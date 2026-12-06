@@ -227,3 +227,15 @@ func TestQConGates(t *testing.T) {
 		require.True(t, tc.gate(tc.height))
 	}
 }
+
+func TestPairingSunsetGate(t *testing.T) {
+	g := defaultConfig()
+	require.Equal(t, uint64(math.MaxUint64), g.PairingSunsetBlockHeight)
+	require.False(t, g.IsPairingSunset(0))
+	require.False(t, g.IsPairingSunset(math.MaxUint64-1))
+
+	g.PairingSunsetBlockHeight = 42
+	require.False(t, g.IsPairingSunset(41))
+	require.True(t, g.IsPairingSunset(42))
+	require.True(t, g.IsPairingSunset(100))
+}

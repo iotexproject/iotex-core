@@ -31,6 +31,23 @@ import (
 // kzgPrecompileAddr is the EIP-4844 point evaluation precompile.
 var kzgPrecompileAddr = common.BytesToAddress([]byte{0x0a})
 
+var (
+	bn254PrecompileAddrs = map[common.Address]struct{}{
+		common.BytesToAddress([]byte{0x06}): {},
+		common.BytesToAddress([]byte{0x07}): {},
+		common.BytesToAddress([]byte{0x08}): {},
+	}
+	bls12381PrecompileAddrs = map[common.Address]struct{}{
+		common.BytesToAddress([]byte{0x0b}): {},
+		common.BytesToAddress([]byte{0x0c}): {},
+		common.BytesToAddress([]byte{0x0d}): {},
+		common.BytesToAddress([]byte{0x0e}): {},
+		common.BytesToAddress([]byte{0x0f}): {},
+		common.BytesToAddress([]byte{0x10}): {},
+		common.BytesToAddress([]byte{0x11}): {},
+	}
+)
+
 type (
 	contractBackend struct {
 		intraBlockState *erigonstate.IntraBlockState
@@ -65,30 +82,43 @@ func NewContractBackend(intraBlockState *erigonstate.IntraBlockState, org erigon
 	}
 }
 
-// checkKZGSunset rejects a call targeting 0x0a after the blob/KZG sunset, the
-// same outcome as the always-failing 0x0a in the main EVM (see
-// evm.ErrKZGPrecompileDisabled).
+// checkPrecompileSunset rejects calls targeting 0x0a after the blob/KZG sunset
+// and 0x06..0x08 / 0x0b..0x11 after the pairing precompile sunset, matching the
+// always-failing precompiles in the main EVM.
 //
 // Residual: the Erigon EVM reads its precompile table from global maps and
-// has no per-instance override, so nested calls to 0x0a from system-contract
-// bytecode are not blocked here. This is safe today because this backend only
-// targets fixed IoTeX system contracts, and none of them call 0x0a.
-func (backend *contractBackend) checkKZGSunset(callMsg *ethereum.CallMsg) error {
-	if callMsg.To != nil && *callMsg.To == kzgPrecompileAddr && (backend.g.IsToBeEnabled(backend.height) || backend.g.IsQConStageA(backend.height)) {
-		return errors.Wrapf(iotexevm.ErrKZGPrecompileDisabled, "system contract call to %x", callMsg.To.Bytes())
+// has no per-instance override, so nested calls to sunset precompiles from
+// system-contract bytecode are not blocked here. This is safe today because
+// this backend only targets fixed IoTeX system contracts, and none of them
+// call 0x0a, BN254, or BLS12-381.
+func (backend *contractBackend) checkPrecompileSunset(callMsg *ethereum.CallMsg) error {
+	if callMsg.To == nil {
+		return nil
+	}
+	to := *callMsg.To
+	if to == kzgPrecompileAddr && (backend.g.IsToBeEnabled(backend.height) || backend.g.IsQConStageA(backend.height) || backend.g.IsBunkerNet(backend.height)) {
+		return errors.Wrapf(iotexevm.ErrKZGPrecompileDisabled, "system contract call to %x", to.Bytes())
+	}
+	if backend.g.IsBunkerNet(backend.height) || backend.g.IsPairingSunset(backend.height) {
+		if _, ok := bn254PrecompileAddrs[to]; ok {
+			return errors.Wrapf(iotexevm.ErrBN254PrecompileDisabled, "system contract call to %x", to.Bytes())
+		}
+		if _, ok := bls12381PrecompileAddrs[to]; ok {
+			return errors.Wrapf(iotexevm.ErrBLS12381PrecompileDisabled, "system contract call to %x", to.Bytes())
+		}
 	}
 	return nil
 }
 
 func (backend *contractBackend) Call(callMsg *ethereum.CallMsg) ([]byte, error) {
-	if err := backend.checkKZGSunset(callMsg); err != nil {
+	if err := backend.checkPrecompileSunset(callMsg); err != nil {
 		return nil, err
 	}
 	return backend.call(callMsg, erigonstate.New(&intraStateReader{backend.intraBlockState, backend.org}))
 }
 
 func (backend *contractBackend) Handle(callMsg *ethereum.CallMsg) error {
-	if err := backend.checkKZGSunset(callMsg); err != nil {
+	if err := backend.checkPrecompileSunset(callMsg); err != nil {
 		return err
 	}
 	_, err := backend.call(callMsg, backend.intraBlockState)
@@ -96,7 +126,7 @@ func (backend *contractBackend) Handle(callMsg *ethereum.CallMsg) error {
 }
 
 func (backend *contractBackend) Deploy(callMsg *ethereum.CallMsg) (address.Address, error) {
-	if err := backend.checkKZGSunset(callMsg); err != nil {
+	if err := backend.checkPrecompileSunset(callMsg); err != nil {
 		return nil, err
 	}
 	evm, err := backend.prepare(backend.intraBlockState)
@@ -210,12 +240,16 @@ func (backend *contractBackend) prepare(intra evmtypes.IntraBlockState) (*vm.EVM
 	var (
 		shanghaiTime *big.Int
 		cancunTime   *big.Int
+		pragueTime   *big.Int
 	)
 	if chainCfg.ShanghaiTime != nil {
 		shanghaiTime = big.NewInt(int64(*chainCfg.ShanghaiTime))
 	}
 	if chainCfg.CancunTime != nil {
 		cancunTime = big.NewInt(int64(*chainCfg.CancunTime))
+	}
+	if chainCfg.PragueTime != nil {
+		pragueTime = big.NewInt(int64(*chainCfg.PragueTime))
 	}
 	chainConfig := &chain.Config{
 		HomesteadBlock:        chainCfg.ConstantinopleBlock,
@@ -234,6 +268,7 @@ func (backend *contractBackend) prepare(intra evmtypes.IntraBlockState) (*vm.EVM
 
 		ShanghaiTime: shanghaiTime,
 		CancunTime:   cancunTime,
+		PragueTime:   pragueTime,
 	}
 	vmConfig := vm.Config{
 		NoBaseFee: true,
