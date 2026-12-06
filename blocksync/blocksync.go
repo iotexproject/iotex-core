@@ -258,7 +258,10 @@ func (bs *blockSyncer) sync() {
 		return
 	}
 	// start syncing
-	bs.startingHeight = bs.tipHeightHandler()
+	tip := bs.tipHeightHandler()
+	bs.mu.Lock()
+	bs.startingHeight = tip
+	bs.mu.Unlock()
 	log.L().Info("block sync intervals.",
 		zap.Any("intervals", intervals),
 		zap.Uint64("targetHeight", targetHeight))
@@ -464,7 +467,11 @@ func (bs *blockSyncer) SyncStatus() (uint64, uint64, uint64, string) {
 	default:
 		syncSpeedDesc = fmt.Sprintf("sync in progress at %.1f blocks/sec", float64(syncBlockIncrease)/bs.cfg.Interval.Seconds())
 	}
-	return bs.startingHeight, bs.tipHeightHandler(), bs.targetHeight, syncSpeedDesc
+	bs.mu.RLock()
+	startingHeight := bs.startingHeight
+	targetHeight := bs.targetHeight
+	bs.mu.RUnlock()
+	return startingHeight, bs.tipHeightHandler(), targetHeight, syncSpeedDesc
 }
 
 // BuildReport builds a report of block syncer
