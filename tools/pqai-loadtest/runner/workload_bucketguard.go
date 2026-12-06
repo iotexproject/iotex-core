@@ -618,9 +618,29 @@ func runBucketGuardAdversarial(
 	stats *WorkloadStats,
 ) {
 	settleDur := AdvSettleDuration(cfg.BlockInterval)
-	submitAdv := func(w *Wallet, act ActionPayload, gas uint64) {
-		SubmitAdversarial(ctx, pool, w, act, gas, cfg.GasPrice, settleDur, stats,
+	submitAdv := func(w *Wallet, act ActionPayload, gas uint64, expect AdversarialExpectation) {
+		SubmitAdversarialExpect(ctx, pool, w, act, gas, cfg.GasPrice, settleDur, stats, expect,
 			fmt.Sprintf("ADVERSARIAL BUG: %T unexpectedly succeeded on guarded bucket %d", act, bs.bucketIndex))
+	}
+	expectGuardedBucket := AdversarialExpectation{
+		AllowSendReject:  false,
+		AllowReceiptFail: true,
+		ReceiptStatuses:  []iotextypes.ReceiptStatus{iotextypes.ReceiptStatus_ErrBucketGuarded, iotextypes.ReceiptStatus_Failure},
+	}
+	expectGuardMismatch := AdversarialExpectation{
+		AllowSendReject:  false,
+		AllowReceiptFail: true,
+		ReceiptStatuses:  []iotextypes.ReceiptStatus{iotextypes.ReceiptStatus_ErrGuardMismatch},
+	}
+	expectSponsorMismatch := AdversarialExpectation{
+		AllowSendReject:  false,
+		AllowReceiptFail: true,
+		ReceiptStatuses:  []iotextypes.ReceiptStatus{iotextypes.ReceiptStatus_ErrUnauthorizedOperator},
+	}
+	expectGuardSignature := AdversarialExpectation{
+		AllowSendReject:  false,
+		AllowReceiptFail: true,
+		ReceiptStatuses:  []iotextypes.ReceiptStatus{iotextypes.ReceiptStatus_ErrGuardSignature},
 	}
 
 	bs.mu.Lock()
@@ -639,17 +659,17 @@ func runBucketGuardAdversarial(
 	}
 
 	// 1. Classical staking mutations on guarded bucket (must all fail with ErrBucketGuarded).
-	submitAdv(owner, action.NewUnstake(bIdx, nil), 1_000_000)
-	submitAdv(owner, action.NewRestake(bIdx, dur+7, true, nil), 1_000_000)
-	submitAdv(owner, action.NewChangeCandidate(candNames[0], bIdx, nil), 1_000_000)
+	submitAdv(owner, action.NewUnstake(bIdx, nil), 1_000_000, expectGuardedBucket)
+	submitAdv(owner, action.NewRestake(bIdx, dur+7, true, nil), 1_000_000, expectGuardedBucket)
+	submitAdv(owner, action.NewChangeCandidate(candNames[0], bIdx, nil), 1_000_000, expectGuardedBucket)
 	if ts, err := action.NewTransferStake(otherWallet.AddrStr, bIdx, nil); err == nil {
-		submitAdv(owner, ts, 1_000_000)
+		submitAdv(owner, ts, 1_000_000, expectGuardedBucket)
 	}
 
 	// 2. Replay of previously confirmed GuardedBucketOp.
 	if lastOp != nil {
 		g, _ := lastOp.IntrinsicGas()
-		submitAdv(owner, lastOp, g+20_000)
+		submitAdv(owner, lastOp, g+20_000, expectGuardMismatch)
 	}
 
 	// 3. Wrong sponsor (op bound to owner, submitted signed by otherWallet).
@@ -662,7 +682,7 @@ func runBucketGuardAdversarial(
 		wrongSponsorOp.Sig = sig
 		act := action.NewGuardedBucketOp(wrongSponsorOp)
 		g, _ := act.IntrinsicGas()
-		submitAdv(otherWallet, act, g+20_000)
+		submitAdv(otherWallet, act, g+20_000, expectSponsorMismatch)
 	}
 
 	// 4. Tampered 1-bit SLH-DSA signature & wrong anchorHash.
@@ -676,7 +696,7 @@ func runBucketGuardAdversarial(
 		badSigOp.Sig = sig
 		act := action.NewGuardedBucketOp(badSigOp)
 		g, _ := act.IntrinsicGas()
-		submitAdv(owner, act, g+20_000)
+		submitAdv(owner, act, g+20_000, expectGuardSignature)
 	}
 
 	badHash := append([]byte(nil), anchorHash...)
@@ -690,7 +710,7 @@ func runBucketGuardAdversarial(
 		badHashOp.Sig = sig
 		act := action.NewGuardedBucketOp(badHashOp)
 		g, _ := act.IntrinsicGas()
-		submitAdv(owner, act, g+20_000)
+		submitAdv(owner, act, g+20_000, expectGuardMismatch)
 	}
 
 	// 5. Concurrent conflicting ops with same (Generation, Nonce) racing across endpoints!
@@ -750,14 +770,8 @@ func runBucketGuardAdversarial(
 				h, serr := pool.SendSealed(rpcCtx, pool.Clients[ep], selp)
 				rpcCancel()
 				if serr != nil {
-					if isTransportOrCancelErr(serr) {
-						stats.AdversarialUnresolved.Add(1)
-						stats.InvariantFailures.Add(1)
-						stats.RecordError(fmt.Errorf("ambiguous bucket race transport failure (bucket=%d): %v", bIdx, serr))
-					} else {
-						stats.AdversarialRejected.Add(1)
-					}
-					if strings.Contains(serr.Error(), "nonce") {
+					ClassifySendRejection(stats, expectGuardMismatch, fmt.Sprintf("bucket race (bucket=%d)", bIdx), serr)
+					if strings.Contains(strings.ToLower(serr.Error()), "nonce") {
 						syncCtx, syncCancel := context.WithTimeout(context.Background(), 3*time.Second)
 						_ = w.Sync(syncCtx, pool)
 						syncCancel()
@@ -769,7 +783,7 @@ func runBucketGuardAdversarial(
 				}
 				w.UnlockSend()
 				waitCtx, waitCancel := context.WithTimeout(context.Background(), settleDur)
-				rcpt, _, rerr := pool.WaitReceipt(waitCtx, h, settleDur)
+				rcpt, _, rerr := pool.WaitReceiptFrom(waitCtx, pool.Clients[ep], h, settleDur)
 				waitCancel()
 				if rerr != nil || rcpt == nil {
 					stats.AdversarialUnresolved.Add(1)
@@ -794,7 +808,7 @@ func runBucketGuardAdversarial(
 					successes.Add(1)
 					winIdx.Store(int32(idx))
 				} else {
-					stats.AdversarialFailedOnChain.Add(1)
+					ClassifyReceiptFailure(stats, expectGuardMismatch, fmt.Sprintf("bucket race loser (bucket=%d)", bIdx), rcpt, "bucket race unexpected pass")
 				}
 			}(idx, item.w, item.act, item.gas, item.ep)
 		}

@@ -47,6 +47,14 @@ type EndpointPool struct {
 	EVMNetworkID uint32
 	GenesisHash  [32]byte
 	rr           atomic.Uint64
+
+	healthMu sync.Mutex
+	health   []endpointHealth
+}
+
+type endpointHealth struct {
+	failures       uint32
+	unhealthyUntil time.Time
 }
 
 // DialEndpoints connects to every configured gRPC endpoint and fetches chain metadata.
@@ -112,15 +120,136 @@ func (p *EndpointPool) Close() {
 	}
 }
 
-// Next returns the next APIServiceClient round-robin.
-func (p *EndpointPool) Next() iotexapi.APIServiceClient {
-	idx := int((p.rr.Add(1) - 1) % uint64(len(p.Clients)))
-	return p.Clients[idx]
+func (p *EndpointPool) ensureHealthLocked() {
+	if len(p.health) != len(p.Clients) {
+		p.health = make([]endpointHealth, len(p.Clients))
+	}
 }
 
-// GetChainMeta queries GetChainMeta on client 0.
+func (p *EndpointPool) endpointIndex(client iotexapi.APIServiceClient) int {
+	if client == nil {
+		return -1
+	}
+	for i, c := range p.Clients {
+		if c == client {
+			return i
+		}
+	}
+	return -1
+}
+
+func isEndpointHealthyRPCError(ctx context.Context, err error) bool {
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled {
+		return true
+	}
+	if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return true
+	}
+	switch status.Code(err) {
+	case codes.NotFound, codes.InvalidArgument, codes.FailedPrecondition, codes.AlreadyExists:
+		return true
+	case codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted:
+		return false
+	}
+	// Note: coreService.SendAction wraps actpool validation errors with codes.Internal,
+	// so treat RPC/deadline timeouts (including expired per-call ctx deadlines) as
+	// endpoint degradation while keeping caller cancellations healthy.
+	if errors.Is(err, context.DeadlineExceeded) || (ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+		return false
+	}
+	return true
+}
+
+func (p *EndpointPool) recordEndpointOutcome(idx int, healthy bool) {
+	if idx < 0 || idx >= len(p.Clients) {
+		return
+	}
+	p.healthMu.Lock()
+	p.ensureHealthLocked()
+	if healthy {
+		p.health[idx].failures = 0
+		p.health[idx].unhealthyUntil = time.Time{}
+	} else {
+		f := p.health[idx].failures + 1
+		p.health[idx].failures = f
+		shift := min(f-1, uint32(3))
+		cooldown := min(30*time.Second, 3*time.Second<<shift)
+		p.health[idx].unhealthyUntil = time.Now().Add(cooldown)
+	}
+	p.healthMu.Unlock()
+}
+
+// NextWithIndex returns the next healthy APIServiceClient round-robin along with
+// its index, falling back to cooling-down endpoints only if all are degraded.
+func (p *EndpointPool) NextWithIndex() (iotexapi.APIServiceClient, int) {
+	n := len(p.Clients)
+	if n == 0 {
+		return nil, -1
+	}
+	start := int((p.rr.Add(1) - 1) % uint64(n))
+	now := time.Now()
+	p.healthMu.Lock()
+	p.ensureHealthLocked()
+	for off := 0; off < n; off++ {
+		idx := (start + off) % n
+		if !now.Before(p.health[idx].unhealthyUntil) {
+			p.healthMu.Unlock()
+			return p.Clients[idx], idx
+		}
+	}
+	p.healthMu.Unlock()
+	return p.Clients[start], start
+}
+
+// Next returns the next healthy APIServiceClient round-robin.
+func (p *EndpointPool) Next() iotexapi.APIServiceClient {
+	c, _ := p.NextWithIndex()
+	return c
+}
+
+func (p *EndpointPool) orderedCandidateIndices(preferredIdx int) ([]int, int) {
+	n := len(p.Clients)
+	if n == 0 {
+		return nil, 0
+	}
+	start := int((p.rr.Add(1) - 1) % uint64(n))
+	now := time.Now()
+	p.healthMu.Lock()
+	p.ensureHealthLocked()
+	healthy := make([]int, 0, n)
+	unhealthy := make([]int, 0, n)
+	prefAdded := false
+	if preferredIdx >= 0 && preferredIdx < n {
+		if !now.Before(p.health[preferredIdx].unhealthyUntil) {
+			healthy = append(healthy, preferredIdx)
+		} else {
+			unhealthy = append(unhealthy, preferredIdx)
+		}
+		prefAdded = true
+	}
+	for off := 0; off < n; off++ {
+		idx := (start + off) % n
+		if prefAdded && idx == preferredIdx {
+			continue
+		}
+		if !now.Before(p.health[idx].unhealthyUntil) {
+			healthy = append(healthy, idx)
+		} else {
+			unhealthy = append(unhealthy, idx)
+		}
+	}
+	p.healthMu.Unlock()
+	return append(healthy, unhealthy...), len(healthy)
+}
+
+// GetChainMeta queries GetChainMeta on a healthy endpoint.
 func (p *EndpointPool) GetChainMeta(ctx context.Context) (*iotextypes.ChainMeta, error) {
-	resp, err := p.Next().GetChainMeta(ctx, &iotexapi.GetChainMetaRequest{})
+	c, idx := p.NextWithIndex()
+	resp, err := c.GetChainMeta(ctx, &iotexapi.GetChainMetaRequest{})
+	p.recordEndpointOutcome(idx, isEndpointHealthyRPCError(ctx, err))
 	if err != nil {
 		return nil, err
 	}
@@ -145,11 +274,13 @@ func (p *EndpointPool) GetGenesisHash(ctx context.Context) ([32]byte, error) {
 
 // GetBlockHash returns the block hash at height.
 func (p *EndpointPool) GetBlockHash(ctx context.Context, height uint64) ([32]byte, error) {
-	resp, err := p.Next().GetBlockMetas(ctx, &iotexapi.GetBlockMetasRequest{
+	c, idx := p.NextWithIndex()
+	resp, err := c.GetBlockMetas(ctx, &iotexapi.GetBlockMetasRequest{
 		Lookup: &iotexapi.GetBlockMetasRequest_ByIndex{
 			ByIndex: &iotexapi.GetBlockMetasByIndexRequest{Start: height, Count: 1},
 		},
 	})
+	p.recordEndpointOutcome(idx, isEndpointHealthyRPCError(ctx, err))
 	if err != nil {
 		return [32]byte{}, err
 	}
@@ -161,7 +292,9 @@ func (p *EndpointPool) GetBlockHash(ctx context.Context, height uint64) ([32]byt
 
 // GetAccount queries account metadata.
 func (p *EndpointPool) GetAccount(ctx context.Context, addr string) (*iotextypes.AccountMeta, error) {
-	resp, err := p.Next().GetAccount(ctx, &iotexapi.GetAccountRequest{Address: addr})
+	c, idx := p.NextWithIndex()
+	resp, err := c.GetAccount(ctx, &iotexapi.GetAccountRequest{Address: addr})
+	p.recordEndpointOutcome(idx, isEndpointHealthyRPCError(ctx, err))
 	if err != nil {
 		return nil, err
 	}
@@ -283,15 +416,20 @@ func (p *EndpointPool) ReadContract(ctx context.Context, callerAddr string, to c
 	if callerAddr == "" {
 		callerAddr = address.ZeroAddress
 	}
-	resp, err := p.Next().ReadContract(ctx, &iotexapi.ReadContractRequest{
-		CallerAddress: callerAddr,
-		GasLimit:      25_000_000,
-		Execution: &iotextypes.Execution{
-			Contract: toIo.String(),
-			Amount:   "0",
-			Data:     data,
-		},
-	})
+	resp, err := func() (*iotexapi.ReadContractResponse, error) {
+		c, idx := p.NextWithIndex()
+		r, rerr := c.ReadContract(ctx, &iotexapi.ReadContractRequest{
+			CallerAddress: callerAddr,
+			GasLimit:      25_000_000,
+			Execution: &iotextypes.Execution{
+				Contract: toIo.String(),
+				Amount:   "0",
+				Data:     data,
+			},
+		})
+		p.recordEndpointOutcome(idx, isEndpointHealthyRPCError(ctx, rerr))
+		return r, rerr
+	}()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -302,48 +440,166 @@ func (p *EndpointPool) ReadContract(ctx context.Context, callerAddr string, to c
 	return raw, resp.GetReceipt(), nil
 }
 
-// SendSealed submits a pre-signed SealedEnvelope to a specific or round-robin endpoint.
+// SendSealed submits a pre-signed SealedEnvelope to a specific or healthy round-robin endpoint.
 func (p *EndpointPool) SendSealed(ctx context.Context, client iotexapi.APIServiceClient, selp *action.SealedEnvelope) (string, error) {
+	idx := p.endpointIndex(client)
 	if client == nil {
-		client = p.Next()
+		client, idx = p.NextWithIndex()
 	}
 	resp, err := client.SendAction(ctx, &iotexapi.SendActionRequest{Action: selp.Proto()})
+	p.recordEndpointOutcome(idx, isEndpointHealthyRPCError(ctx, err))
 	if err != nil {
 		return "", err
 	}
 	return resp.GetActionHash(), nil
 }
 
-// WaitReceipt polls GetReceiptByAction until confirmed or timeout.
+// WaitReceipt polls GetReceiptByAction across healthy endpoints until confirmed or timeout.
 func (p *EndpointPool) WaitReceipt(ctx context.Context, actHash string, timeout time.Duration) (*iotextypes.Receipt, string, error) {
+	return p.WaitReceiptFrom(ctx, nil, actHash, timeout)
+}
+
+// WaitReceiptFrom polls GetReceiptByAction preferring the submission endpoint when
+// healthy, round-robining across healthy endpoints, deprioritizing stalled/failed
+// endpoints, and issuing a single bounded hedge when the primary lookup stalls.
+func (p *EndpointPool) WaitReceiptFrom(ctx context.Context, preferred iotexapi.APIServiceClient, actHash string, timeout time.Duration) (*iotextypes.Receipt, string, error) {
+	if len(p.Clients) == 0 {
+		return nil, "", fmt.Errorf("no gRPC endpoints configured")
+	}
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	perCall := min(timeout, 3*time.Second)
-	for {
-		for _, c := range p.Clients {
-			callCtx, callCancel := context.WithTimeout(waitCtx, perCall)
-			resp, err := c.GetReceiptByAction(callCtx, &iotexapi.GetReceiptByActionRequest{ActionHash: actHash})
-			callCancel()
-			if err == nil && resp.GetReceiptInfo() != nil && resp.GetReceiptInfo().GetReceipt() != nil {
-				return resp.GetReceiptInfo().GetReceipt(), resp.GetReceiptInfo().GetBlkHash(), nil
+	if len(p.Clients) > 1 {
+		perCall = min(timeout, 2*time.Second)
+	}
+	preferredIdx := p.endpointIndex(preferred)
+
+	type lookupRes struct {
+		idx     int
+		rcpt    *iotextypes.Receipt
+		blkHash string
+		err     error
+	}
+
+	callOne := func(callParent context.Context, idx int) lookupRes {
+		callCtx, callCancel := context.WithTimeout(callParent, perCall)
+		resp, err := p.Clients[idx].GetReceiptByAction(callCtx, &iotexapi.GetReceiptByActionRequest{ActionHash: actHash})
+		callCancel()
+		if callParent.Err() == nil {
+			p.recordEndpointOutcome(idx, isEndpointHealthyRPCError(callParent, err))
+		}
+		if err == nil && resp.GetReceiptInfo() != nil && resp.GetReceiptInfo().GetReceipt() != nil {
+			return lookupRes{
+				idx:     idx,
+				rcpt:    resp.GetReceiptInfo().GetReceipt(),
+				blkHash: resp.GetReceiptInfo().GetBlkHash(),
 			}
+		}
+		return lookupRes{idx: idx, err: err}
+	}
+
+	for {
+		ordered, numHealthy := p.orderedCandidateIndices(preferredIdx)
+		startOffset := 0
+		if len(ordered) >= 2 && (numHealthy >= 2 || len(p.Clients) >= 2) {
+			roundCtx, roundCancel := context.WithCancel(waitCtx)
+			resCh := make(chan lookupRes, 2)
+			var roundWG sync.WaitGroup
+			roundWG.Add(1)
+			go func(idx int) {
+				defer roundWG.Done()
+				resCh <- callOne(roundCtx, idx)
+			}(ordered[0])
+
+			hedgeDelay := min(perCall/3, 350*time.Millisecond)
+			hedgeTimer := time.NewTimer(hedgeDelay)
+			hedged := false
+			var primarySlow bool
+
+		hedgeLoop:
+			for {
+				select {
+				case res := <-resCh:
+					hedgeTimer.Stop()
+					if res.rcpt != nil {
+						if hedged && res.idx != ordered[0] {
+							p.recordEndpointOutcome(ordered[0], false)
+						}
+						roundCancel()
+						roundWG.Wait()
+						return res.rcpt, res.blkHash, nil
+					}
+					if !hedged {
+						startOffset = 1
+						break hedgeLoop
+					}
+					if res.idx == ordered[0] {
+						// Primary returned (no receipt); wait for hedge result too.
+						select {
+						case res2 := <-resCh:
+							if res2.rcpt != nil {
+								roundCancel()
+								roundWG.Wait()
+								return res2.rcpt, res2.blkHash, nil
+							}
+						case <-waitCtx.Done():
+						}
+						startOffset = 2
+						break hedgeLoop
+					}
+					// Hedge returned NotFound/err first while primary is still blocked.
+					primarySlow = true
+					startOffset = 2
+					break hedgeLoop
+				case <-hedgeTimer.C:
+					hedged = true
+					roundWG.Add(1)
+					go func(idx int) {
+						defer roundWG.Done()
+						resCh <- callOne(roundCtx, idx)
+					}(ordered[1])
+				case <-waitCtx.Done():
+					hedgeTimer.Stop()
+					roundCancel()
+					roundWG.Wait()
+					if ctx.Err() != nil {
+						return nil, "", ctx.Err()
+					}
+					return nil, "", fmt.Errorf("receipt timeout for action %s", actHash)
+				}
+			}
+			if primarySlow {
+				p.recordEndpointOutcome(ordered[0], false)
+			}
+			roundCancel()
+			roundWG.Wait()
+		}
+
+		for _, idx := range ordered[startOffset:] {
 			if waitCtx.Err() != nil {
 				break
 			}
+			res := callOne(waitCtx, idx)
+			if res.rcpt != nil {
+				return res.rcpt, res.blkHash, nil
+			}
 		}
+
 		if waitCtx.Err() != nil {
 			if ctx.Err() != nil {
 				return nil, "", ctx.Err()
 			}
 			return nil, "", fmt.Errorf("receipt timeout for action %s", actHash)
 		}
+		pollTimer := time.NewTimer(150 * time.Millisecond)
 		select {
 		case <-waitCtx.Done():
+			pollTimer.Stop()
 			if ctx.Err() != nil {
 				return nil, "", ctx.Err()
 			}
 			return nil, "", fmt.Errorf("receipt timeout for action %s", actHash)
-		case <-time.After(150 * time.Millisecond):
+		case <-pollTimer.C:
 		}
 	}
 }
@@ -585,6 +841,20 @@ func SignAndSend(
 	gasPrice *big.Int,
 	waitReceipt bool,
 ) (string, *iotextypes.Receipt, time.Duration, error) {
+	actHash, epClient, rcpt, lat, err := signAndSendWithEndpoint(ctx, p, w, act, gasLimit, gasPrice, waitReceipt)
+	_ = epClient
+	return actHash, rcpt, lat, err
+}
+
+func signAndSendWithEndpoint(
+	ctx context.Context,
+	p *EndpointPool,
+	w *Wallet,
+	act ActionPayload,
+	gasLimit uint64,
+	gasPrice *big.Int,
+	waitReceipt bool,
+) (string, iotexapi.APIServiceClient, *iotextypes.Receipt, time.Duration, error) {
 	w.sendMu.Lock()
 	nonce := w.PopNonce()
 	elp := (&action.EnvelopeBuilder{}).
@@ -598,10 +868,11 @@ func SignAndSend(
 	if err != nil {
 		w.RollbackNonce(nonce)
 		w.sendMu.Unlock()
-		return "", nil, 0, err
+		return "", nil, nil, 0, err
 	}
 	start := time.Now()
-	actHash, err := p.SendSealed(ctx, nil, selp)
+	epClient := p.Next()
+	actHash, err := p.SendSealed(ctx, epClient, selp)
 	if err != nil {
 		// Resync nonce if out of sync; keep rollback for deterministic rejections.
 		if strings.Contains(err.Error(), "nonce") || strings.Contains(err.Error(), "Nonce") {
@@ -610,14 +881,14 @@ func SignAndSend(
 			w.RollbackNonce(nonce)
 		}
 		w.sendMu.Unlock()
-		return "", nil, time.Since(start), err
+		return "", epClient, nil, time.Since(start), err
 	}
 	w.sendMu.Unlock()
 	if !waitReceipt {
-		return actHash, nil, time.Since(start), nil
+		return actHash, epClient, nil, time.Since(start), nil
 	}
-	rcpt, _, err := p.WaitReceipt(ctx, actHash, 25*time.Second)
-	return actHash, rcpt, time.Since(start), err
+	rcpt, _, err := p.WaitReceiptFrom(ctx, epClient, actHash, 25*time.Second)
+	return actHash, epClient, rcpt, time.Since(start), err
 }
 
 // AdvSettleDuration computes a bounded receipt settlement timeout from BlockInterval.
@@ -702,7 +973,7 @@ func submitSealedValidLocked(
 		settleDur = 20 * time.Second
 	}
 	waitCtx, waitCancel := context.WithTimeout(context.Background(), settleDur)
-	rcpt, _, rerr := pool.WaitReceipt(waitCtx, actHash, settleDur)
+	rcpt, _, rerr := pool.WaitReceiptFrom(waitCtx, epClient, actHash, settleDur)
 	waitCancel()
 	lat := time.Since(start)
 	if rerr != nil || rcpt == nil {
@@ -743,9 +1014,145 @@ func isTransportOrCancelErr(err error) bool {
 	return false
 }
 
+// AdversarialExpectation specifies the deterministic rejection reason or on-chain
+// failure receipt status expected for an adversarial probe so unrelated failures
+// (e.g. nonce drift, insufficient balance, transport faults) cannot pass as valid
+// adversarial enforcement.
+type AdversarialExpectation struct {
+	AllowSendReject  bool
+	RejectSubstrings []string
+	AllowReceiptFail bool
+	ReceiptStatuses  []iotextypes.ReceiptStatus
+	RevertSubstrings []string
+}
+
+func isUnrelatedPreconditionErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	for _, pat := range []string{
+		"nonce too low",
+		"nonce too high",
+		"invalid nonce",
+		"not enough balance",
+		"insufficient funds",
+		"insufficient balance",
+		"existed in pool",
+		"already exists",
+		"txpool overflow",
+		"replace underpriced",
+		"underpriced",
+		"intrinsic gas",
+		"tip cap is too low",
+		"cannot cover base fee",
+		"failed to get account",
+		"chainid does not match",
+		"chain id",
+	} {
+		if strings.Contains(lower, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchesSendError reports whether err satisfies the expected ingress rejection.
+func (e AdversarialExpectation) MatchesSendError(err error) bool {
+	if err == nil || !e.AllowSendReject || isTransportOrCancelErr(err) || isUnrelatedPreconditionErr(err) {
+		return false
+	}
+	if len(e.RejectSubstrings) == 0 {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, sub := range e.RejectSubstrings {
+		if sub != "" && strings.Contains(lower, strings.ToLower(sub)) {
+			return true
+		}
+	}
+	return false
+}
+
+// MatchesReceipt reports whether a non-success receipt satisfies the expected on-chain failure.
+func (e AdversarialExpectation) MatchesReceipt(rcpt *iotextypes.Receipt) bool {
+	if rcpt == nil || rcpt.GetStatus() == uint64(iotextypes.ReceiptStatus_Success) || !e.AllowReceiptFail {
+		return false
+	}
+	st := iotextypes.ReceiptStatus(rcpt.GetStatus())
+	if len(e.ReceiptStatuses) > 0 {
+		matched := false
+		for _, want := range e.ReceiptStatuses {
+			if st == want {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return false
+		}
+	} else {
+		switch st {
+		case iotextypes.ReceiptStatus_ErrInsufficientBalance,
+			iotextypes.ReceiptStatus_ErrNotEnoughBalance,
+			iotextypes.ReceiptStatus_ErrOutOfGas:
+			return false
+		}
+	}
+	if len(e.RevertSubstrings) > 0 {
+		msgLower := strings.ToLower(rcpt.GetExecutionRevertMsg())
+		for _, sub := range e.RevertSubstrings {
+			if sub != "" && strings.Contains(msgLower, strings.ToLower(sub)) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// ClassifySendRejection records an adversarial SendAction error according to expect.
+// It returns true only if err == nil (the action was admitted into mempool).
+func ClassifySendRejection(stats *WorkloadStats, expect AdversarialExpectation, probeName string, err error) bool {
+	if err == nil {
+		return true
+	}
+	if isTransportOrCancelErr(err) {
+		stats.AdversarialUnresolved.Add(1)
+		stats.InvariantFailures.Add(1)
+		stats.RecordError(fmt.Errorf("ambiguous transport failure for adversarial %s: %v", probeName, err))
+		return false
+	}
+	if !expect.MatchesSendError(err) {
+		stats.AdversarialMismatched.Add(1)
+		stats.InvariantFailures.Add(1)
+		stats.RecordError(fmt.Errorf("adversarial %s rejected with unexpected reason (wantSendReject=%v wantSubstrs=%v): %v",
+			probeName, expect.AllowSendReject, expect.RejectSubstrings, err))
+		return false
+	}
+	stats.AdversarialRejected.Add(1)
+	return false
+}
+
+// ClassifyReceiptFailure records a settled adversarial transaction receipt against expect.
+func ClassifyReceiptFailure(stats *WorkloadStats, expect AdversarialExpectation, probeName string, rcpt *iotextypes.Receipt, unexpectedMsg string) {
+	if rcpt.GetStatus() == uint64(iotextypes.ReceiptStatus_Success) {
+		stats.AdversarialUnexpectedPass.Add(1)
+		stats.RecordError(fmt.Errorf("%s (height %d)", unexpectedMsg, rcpt.GetBlkHeight()))
+		return
+	}
+	if !expect.MatchesReceipt(rcpt) {
+		stats.AdversarialMismatched.Add(1)
+		stats.InvariantFailures.Add(1)
+		stats.RecordError(fmt.Errorf("adversarial %s failed on-chain with unexpected status=%d revert=%q (wantFail=%v wantStatuses=%v)",
+			probeName, rcpt.GetStatus(), rcpt.GetExecutionRevertMsg(), expect.AllowReceiptFail, expect.ReceiptStatuses))
+		return
+	}
+	stats.AdversarialFailedOnChain.Add(1)
+}
+
 // SubmitAdversarial submits an adversarial action expected to reject at ingress
-// or fail on-chain. Any accepted or transport-ambiguous submission is tracked
-// separately from deterministic validation rejections.
+// or fail on-chain while rejecting unrelated precondition or transport errors.
 func SubmitAdversarial(
 	ctx context.Context,
 	pool *EndpointPool,
@@ -757,28 +1164,41 @@ func SubmitAdversarial(
 	stats *WorkloadStats,
 	unexpectedMsg string,
 ) {
+	SubmitAdversarialExpect(ctx, pool, w, act, gas, gasPrice, settleDur, stats, AdversarialExpectation{
+		AllowSendReject:  true,
+		AllowReceiptFail: true,
+	}, unexpectedMsg)
+}
+
+// SubmitAdversarialExpect submits an adversarial action and requires any ingress
+// rejection or on-chain failure to match expect.
+func SubmitAdversarialExpect(
+	ctx context.Context,
+	pool *EndpointPool,
+	w *Wallet,
+	act ActionPayload,
+	gas uint64,
+	gasPrice *big.Int,
+	settleDur time.Duration,
+	stats *WorkloadStats,
+	expect AdversarialExpectation,
+	unexpectedMsg string,
+) {
 	if ctx.Err() != nil {
 		return
 	}
 	stats.AdversarialSent.Add(1)
 	rpcCtx, rpcCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	actHash, _, _, err := SignAndSend(rpcCtx, pool, w, act, gas, gasPrice, false)
+	actHash, epClient, _, _, err := signAndSendWithEndpoint(rpcCtx, pool, w, act, gas, gasPrice, false)
 	rpcCancel()
-	if err != nil {
-		if isTransportOrCancelErr(err) {
-			stats.AdversarialUnresolved.Add(1)
-			stats.InvariantFailures.Add(1)
-			stats.RecordError(fmt.Errorf("ambiguous transport failure for adversarial %T: %v", act, err))
-			return
-		}
-		stats.AdversarialRejected.Add(1)
+	if !ClassifySendRejection(stats, expect, fmt.Sprintf("%T", act), err) {
 		return
 	}
 	if settleDur <= 0 {
 		settleDur = 10 * time.Second
 	}
 	waitCtx, waitCancel := context.WithTimeout(context.Background(), settleDur)
-	rcpt, _, rerr := pool.WaitReceipt(waitCtx, actHash, settleDur)
+	rcpt, _, rerr := pool.WaitReceiptFrom(waitCtx, epClient, actHash, settleDur)
 	waitCancel()
 	if rerr != nil || rcpt == nil {
 		stats.AdversarialUnresolved.Add(1)
@@ -786,12 +1206,7 @@ func SubmitAdversarial(
 		stats.RecordError(fmt.Errorf("unresolved adversarial tx %s: %v", actHash, rerr))
 		return
 	}
-	if rcpt.GetStatus() != uint64(iotextypes.ReceiptStatus_Success) {
-		stats.AdversarialFailedOnChain.Add(1)
-		return
-	}
-	stats.AdversarialUnexpectedPass.Add(1)
-	stats.RecordError(fmt.Errorf("%s (height %d)", unexpectedMsg, rcpt.GetBlkHeight()))
+	ClassifyReceiptFailure(stats, expect, fmt.Sprintf("%T", act), rcpt, unexpectedMsg)
 }
 
 // KeyPairsYAML mirrors gentsfaddrs.yaml format.

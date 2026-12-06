@@ -15,14 +15,16 @@ import (
 	"math/big"
 	"math/rand"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/cenkalti/backoff"
 	"github.com/ethereum/go-ethereum/accounts/abi"
-	"github.com/iotexproject/go-pkgs/cache/ttl"
 	"github.com/iotexproject/go-pkgs/crypto"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-address/address"
@@ -33,7 +35,10 @@ import (
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	yaml "gopkg.in/yaml.v2"
 
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
@@ -57,22 +62,97 @@ type AddressKey struct {
 	PriKey      crypto.PrivateKey
 }
 
-type injectProcessor struct {
-	api      iotexapi.APIServiceClient
-	chainID  uint32
-	nonces   *ttl.Cache
-	accounts []*AddressKey
+type senderState struct {
+	mu      sync.Mutex
+	key     *AddressKey
+	antAcct account.Account
+	nonce   uint64
 }
 
-func newInjectionProcessor() (*injectProcessor, error) {
+type receiptTask struct {
+	hash   hash.Hash256
+	sentAt time.Time
+}
+
+type injectorStats struct {
+	TicksGenerated      atomic.Uint64
+	TicksDropped        atomic.Uint64
+	ActionsAttempted    atomic.Uint64
+	ActionBuildErrors   atomic.Uint64
+	SentSucceeded       atomic.Uint64
+	SendFailed          atomic.Uint64
+	NonceResyncs        atomic.Uint64
+	ReceiptsChecked     atomic.Uint64
+	ReceiptConfirmed    atomic.Uint64
+	ReceiptFailedStatus atomic.Uint64
+	ReceiptLookupFailed atomic.Uint64
+}
+
+type injectorOptions struct {
+	actionType        string
+	contract          string
+	transferAmount    *big.Int
+	transferGasLimit  uint64
+	transferGasPrice  *big.Int
+	executionAmount   *big.Int
+	executionGasLimit uint64
+	executionGasPrice *big.Int
+	aps               int
+	workers           uint64
+	retryNum          uint64
+	retryInterval     time.Duration
+	resetInterval     time.Duration
+	checkReceipt      bool
+	rpcTimeout        time.Duration
+	receiptTimeout    time.Duration
+	receiptInitDelay  time.Duration
+}
+
+type injectProcessor struct {
+	conn         *grpc.ClientConn
+	api          iotexapi.APIServiceClient
+	chainID      uint32
+	opts         injectorOptions
+	senders      []*senderState
+	accounts     []*AddressKey
+	contractAddr address.Address
+	parsedABI    abi.ABI
+	stats        injectorStats
+	rr           atomic.Uint64
+	receiptCh    chan receiptTask
+}
+
+func defaultOptionsFromInjectCfg() injectorOptions {
+	return injectorOptions{
+		actionType:        injectCfg.actionType,
+		contract:          injectCfg.contract,
+		transferAmount:    injectCfg.transferAmount,
+		transferGasLimit:  injectCfg.transferGasLimit,
+		transferGasPrice:  injectCfg.transferGasPrice,
+		executionAmount:   injectCfg.executionAmount,
+		executionGasLimit: injectCfg.executionGasLimit,
+		executionGasPrice: injectCfg.executionGasPrice,
+		aps:               injectCfg.aps,
+		workers:           injectCfg.workers,
+		retryNum:          injectCfg.retryNum,
+		retryInterval:     injectCfg.retryInterval,
+		resetInterval:     injectCfg.resetInterval,
+		checkReceipt:      injectCfg.checkReceipt,
+		rpcTimeout:        10 * time.Second,
+		receiptTimeout:    35 * time.Second,
+		receiptInitDelay:  0,
+	}
+}
+
+func newInjectionProcessor(ctx context.Context) (*injectProcessor, error) {
 	var conn *grpc.ClientConn
 	var err error
-	grpcctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	grpcctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	log.L().Info("Server Addr", zap.String("endpoint", injectCfg.serverAddr))
 	if injectCfg.insecure {
 		log.L().Info("insecure connection")
-		conn, err = grpc.DialContext(grpcctx, injectCfg.serverAddr, grpc.WithBlock(), grpc.WithInsecure())
+		conn, err = grpc.DialContext(grpcctx, injectCfg.serverAddr, grpc.WithBlock(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	} else {
 		log.L().Info("secure connection")
 		conn, err = grpc.DialContext(grpcctx, injectCfg.serverAddr, grpc.WithBlock(), grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12})))
@@ -81,47 +161,103 @@ func newInjectionProcessor() (*injectProcessor, error) {
 		return nil, err
 	}
 	api := iotexapi.NewAPIServiceClient(conn)
-	nonceCache, err := ttl.NewCache()
+	metaCtx, metaCancel := context.WithTimeout(ctx, 10*time.Second)
+	response, err := api.GetChainMeta(metaCtx, &iotexapi.GetChainMetaRequest{})
+	metaCancel()
 	if err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
-	response, err := api.GetChainMeta(context.Background(), &iotexapi.GetChainMetaRequest{})
+	opts := defaultOptionsFromInjectCfg()
+	p, err := newProcessorWithClient(api, response.ChainMeta.ChainID, opts, injectCfg.randAccounts)
 	if err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
-	p := &injectProcessor{
-		api:     api,
-		chainID: response.ChainMeta.ChainID,
-		nonces:  nonceCache,
-	}
-	if err = p.randAccounts(injectCfg.randAccounts); err != nil {
-		return p, err
-	}
+	p.conn = conn
 	if injectCfg.loadTokenAmount.BitLen() != 0 {
-		if err := p.loadAccounts(injectCfg.configPath); err != nil {
-			return p, err
+		if err := p.loadAccounts(ctx, injectCfg.configPath); err != nil {
+			_ = conn.Close()
+			return nil, err
 		}
 	}
-	p.syncNonces(context.Background())
+	if err := p.syncNonces(ctx); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("initial nonce sync: %w", err)
+	}
 	return p, nil
 }
 
+func newProcessorWithClient(api iotexapi.APIServiceClient, chainID uint32, opts injectorOptions, numRandAccounts int) (*injectProcessor, error) {
+	if opts.rpcTimeout <= 0 {
+		opts.rpcTimeout = 10 * time.Second
+	}
+	if opts.receiptTimeout <= 0 {
+		opts.receiptTimeout = 35 * time.Second
+	}
+	if opts.retryInterval <= 0 {
+		opts.retryInterval = time.Second
+	}
+	parsedABI, err := abi.JSON(strings.NewReader(_abiStr))
+	if err != nil {
+		return nil, errors.Wrap(err, "parse contract ABI")
+	}
+	var cAddr address.Address
+	if opts.actionType == "execution" || opts.actionType == "mixed" {
+		cAddr, err = address.FromString(opts.contract)
+		if err != nil {
+			return nil, errors.Wrapf(err, "invalid contract address %q", opts.contract)
+		}
+	}
+	p := &injectProcessor{
+		api:          api,
+		chainID:      chainID,
+		opts:         opts,
+		contractAddr: cAddr,
+		parsedABI:    parsedABI,
+	}
+	if err := p.randAccounts(numRandAccounts); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+func (p *injectProcessor) close() {
+	if p.conn != nil {
+		_ = p.conn.Close()
+		p.conn = nil
+	}
+}
+
 func (p *injectProcessor) randAccounts(num int) error {
+	if num <= 0 {
+		return fmt.Errorf("rand-accounts must be > 0, got %d", num)
+	}
 	addrKeys := make([]*AddressKey, 0, num)
+	senders := make([]*senderState, 0, num)
 	for i := 0; i < num; i++ {
 		private, err := crypto.GenerateKey()
 		if err != nil {
 			return err
 		}
-		a, _ := account.PrivateKeyToAccount(private)
-		p.nonces.Set(a.Address().String(), 1)
-		addrKeys = append(addrKeys, &AddressKey{PriKey: private, EncodedAddr: a.Address().String()})
+		a, err := account.PrivateKeyToAccount(private)
+		if err != nil {
+			return err
+		}
+		ak := &AddressKey{PriKey: private, EncodedAddr: a.Address().String()}
+		addrKeys = append(addrKeys, ak)
+		senders = append(senders, &senderState{
+			key:     ak,
+			antAcct: a,
+			nonce:   1,
+		})
 	}
 	p.accounts = addrKeys
+	p.senders = senders
 	return nil
 }
 
-func (p *injectProcessor) loadAccounts(keypairsPath string) error {
+func (p *injectProcessor) loadAccounts(ctx context.Context, keypairsPath string) error {
 	keyPairBytes, err := os.ReadFile(filepath.Clean(keypairsPath))
 	if err != nil {
 		return errors.Wrap(err, "failed to read key pairs file")
@@ -130,9 +266,12 @@ func (p *injectProcessor) loadAccounts(keypairsPath string) error {
 	if err := yaml.Unmarshal(keyPairBytes, &keypairs); err != nil {
 		return errors.Wrap(err, "failed to unmarshal key pairs bytes")
 	}
+	if len(keypairs.Pairs) == 0 {
+		return errors.New("no key pairs in config file")
+	}
 
 	// Construct iotex addresses from loaded key pairs
-	addrKeys := make([]*AddressKey, 0)
+	addrKeys := make([]*AddressKey, 0, len(keypairs.Pairs))
 	for _, pair := range keypairs.Pairs {
 		pk, err := crypto.HexStringToPublicKey(pair.PK)
 		if err != nil {
@@ -147,156 +286,406 @@ func (p *injectProcessor) loadAccounts(keypairsPath string) error {
 		if addr == nil {
 			return errors.New("failed to get address")
 		}
-		p.nonces.Set(addr.String(), 0)
 		addrKeys = append(addrKeys, &AddressKey{EncodedAddr: addr.String(), PriKey: sk})
 	}
 
-	// send tokens
+	// Fund generated accounts
 	for i, r := range p.accounts {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		sender := addrKeys[i%len(addrKeys)]
-		operatorAccount, _ := account.PrivateKeyToAccount(sender.PriKey)
-
-		recipient, _ := address.FromString(r.EncodedAddr)
+		operatorAccount, err := account.PrivateKeyToAccount(sender.PriKey)
+		if err != nil {
+			return err
+		}
+		recipient, err := address.FromString(r.EncodedAddr)
+		if err != nil {
+			return err
+		}
 		log.L().Info("generated account", zap.String("addr", recipient.String()))
 		c := iotex.NewAuthedClient(p.api, p.chainID, operatorAccount)
 		caller := c.Transfer(recipient, injectCfg.loadTokenAmount).SetGasPrice(injectCfg.transferGasPrice).SetGasLimit(injectCfg.transferGasLimit)
-		if _, err := caller.Call(context.Background()); err != nil {
-			log.L().Error("Failed to inject.", zap.Error(err))
+		callCtx, cancel := context.WithTimeout(ctx, p.opts.rpcTimeout)
+		_, callErr := caller.Call(callCtx)
+		cancel()
+		if callErr != nil {
+			log.L().Error("Failed to inject.", zap.Error(callErr))
 		}
 		if i != 0 && i%len(addrKeys) == 0 {
-			time.Sleep(10 * time.Second)
+			timer := time.NewTimer(10 * time.Second)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
 		}
 	}
 	return nil
 }
 
 func (p *injectProcessor) syncNoncesProcess(ctx context.Context) {
-	reset := time.NewTicker(injectCfg.resetInterval)
+	if p.opts.resetInterval <= 0 {
+		return
+	}
+	reset := time.NewTicker(p.opts.resetInterval)
+	defer reset.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-reset.C:
-			p.syncNonces(context.Background())
-		}
-	}
-}
-
-func (p *injectProcessor) syncNonces(ctx context.Context) {
-	var addrPool []string
-	for _, v := range p.nonces.Keys() {
-		addrPool = append(addrPool, v.(string))
-	}
-	for _, addr := range addrPool {
-		err := backoff.Retry(func() error {
-			resp, err := p.api.GetAccount(ctx, &iotexapi.GetAccountRequest{Address: addr})
-			if err != nil {
-				return err
+			if err := p.syncNonces(ctx); err != nil && ctx.Err() == nil {
+				log.L().Warn("Periodic nonce sync encountered errors.", zap.Error(err))
 			}
-			p.nonces.Set(addr, resp.GetAccountMeta().GetPendingNonce())
-			return nil
-		}, backoff.NewExponentialBackOff())
-		if err != nil {
-			log.L().Fatal("Failed to inject actions by APS",
-				zap.Error(err),
-				zap.String("addr", addr))
 		}
-		time.Sleep(10 * time.Millisecond)
 	}
 }
 
-func (p *injectProcessor) injectProcess(ctx context.Context) {
-	var workers sync.WaitGroup
-	ticks := make(chan uint64)
-	for i := uint64(0); i < injectCfg.workers; i++ {
-		workers.Add(1)
-		go p.inject(&workers, ticks)
-	}
-
-	defer workers.Wait()
-	defer close(ticks)
-	interval := uint64(time.Second.Nanoseconds() / int64(injectCfg.aps))
-	began, count := time.Now(), uint64(0)
-	for {
-		now, next := time.Now(), began.Add(time.Duration(count*interval))
-		time.Sleep(next.Sub(now))
+func (p *injectProcessor) syncNonces(ctx context.Context) error {
+	var firstErr error
+	for _, s := range p.senders {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := p.syncSenderNonce(ctx, s); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		timer := time.NewTimer(10 * time.Millisecond)
 		select {
 		case <-ctx.Done():
-			return
-		case ticks <- count:
-			count++
-		default:
-			workers.Add(1)
-			go p.inject(&workers, ticks)
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
 		}
 	}
+	return firstErr
 }
 
-func (p *injectProcessor) inject(workers *sync.WaitGroup, ticks <-chan uint64) {
-	defer workers.Done()
-	for range ticks {
+func (p *injectProcessor) syncSenderNonce(ctx context.Context, s *senderState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return p.syncSenderNonceLocked(ctx, s)
+}
+
+func (p *injectProcessor) syncSenderNonceLocked(ctx context.Context, s *senderState) error {
+	bo := backoff.WithContext(
+		backoff.WithMaxRetries(backoff.NewConstantBackOff(min(p.opts.retryInterval, 500*time.Millisecond)), 3),
+		ctx,
+	)
+	return backoff.Retry(func() error {
+		callCtx, cancel := context.WithTimeout(ctx, p.opts.rpcTimeout)
+		defer cancel()
+		resp, err := p.api.GetAccount(callCtx, &iotexapi.GetAccountRequest{Address: s.key.EncodedAddr})
+		if err != nil {
+			return err
+		}
+		if resp == nil || resp.GetAccountMeta() == nil {
+			return errors.New("empty GetAccount response")
+		}
+		s.nonce = resp.GetAccountMeta().GetPendingNonce()
+		return nil
+	}, bo)
+}
+
+func (p *injectProcessor) run(submitCtx, drainCtx context.Context, drainCancel context.CancelFunc) {
+	workers := max(int(p.opts.workers), 1)
+	aps := max(p.opts.aps, 1)
+
+	ticks := make(chan uint64, max(workers*4, 64))
+	var workerWG sync.WaitGroup
+	var receiptWG sync.WaitGroup
+	var syncWG sync.WaitGroup
+
+	if p.opts.checkReceipt {
+		receiptWorkers := min(max(workers, 4), 64)
+		p.receiptCh = make(chan receiptTask, max(aps*30, 1024))
+		for i := 0; i < receiptWorkers; i++ {
+			receiptWG.Add(1)
+			go func() {
+				defer receiptWG.Done()
+				for task := range p.receiptCh {
+					_ = p.checkActionTask(drainCtx, p.api, task)
+				}
+			}()
+		}
+	}
+
+	for i := 0; i < workers; i++ {
+		workerWG.Add(1)
 		go func() {
-			caller, err := p.pickAction()
-			if err != nil {
-				log.L().Error("Failed to create an action", zap.Error(err))
-			}
-			var actionHash hash.Hash256
-			bo := backoff.WithMaxRetries(backoff.NewConstantBackOff(injectCfg.retryInterval), injectCfg.retryNum)
-			if rerr := backoff.Retry(func() error {
-				actionHash, err = caller.Call(context.Background())
-				return err
-			}, bo); rerr != nil {
-				log.L().Error("Failed to inject.", zap.Error(rerr))
-			}
-
-			c := iotex.NewReadOnlyClient(p.api)
-
-			if injectCfg.checkReceipt {
-				time.Sleep(25 * time.Second)
-				var response *iotexapi.GetReceiptByActionResponse
-				if rerr := backoff.Retry(func() error {
-					response, err = c.GetReceipt(actionHash).Call(context.Background())
-					return err
-				}, bo); rerr != nil {
-					log.L().Error("Failed to get receipt.", zap.Error(rerr))
+			defer workerWG.Done()
+			for range ticks {
+				if submitCtx.Err() != nil {
+					return
 				}
-				if response.ReceiptInfo.Receipt.Status != 1 {
-					log.L().Error("Receipt has failed status.", zap.Uint64("status", response.ReceiptInfo.Receipt.Status))
-				}
+				p.submitOne(submitCtx, drainCtx)
 			}
 		}()
 	}
+
+	if p.opts.resetInterval > 0 {
+		syncWG.Add(1)
+		go func() {
+			defer syncWG.Done()
+			p.syncNoncesProcess(submitCtx)
+		}()
+	}
+
+	interval := time.Second / time.Duration(aps)
+	if interval < 100*time.Microsecond {
+		interval = 100 * time.Microsecond
+	}
+	began, count := time.Now(), uint64(0)
+	var stopPacing bool
+	for !stopPacing {
+		next := began.Add(time.Duration(count) * interval)
+		if delay := time.Until(next); delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-submitCtx.Done():
+				timer.Stop()
+				stopPacing = true
+			case <-timer.C:
+			}
+		} else if submitCtx.Err() != nil {
+			stopPacing = true
+		}
+		if stopPacing {
+			break
+		}
+		select {
+		case <-submitCtx.Done():
+			stopPacing = true
+		case ticks <- count:
+			count++
+			p.stats.TicksGenerated.Add(1)
+		default:
+			count++
+			p.stats.TicksDropped.Add(1)
+		}
+	}
+
+	close(ticks)
+	workerWG.Wait()
+	syncWG.Wait()
+	if p.receiptCh != nil {
+		close(p.receiptCh)
+		var drainTimer *time.Timer
+		if p.opts.receiptTimeout > 0 && drainCancel != nil {
+			drainTimer = time.AfterFunc(p.opts.receiptTimeout, drainCancel)
+		}
+		receiptWG.Wait()
+		if drainTimer != nil {
+			drainTimer.Stop()
+		}
+	}
 }
 
-func (p *injectProcessor) pickAction() (iotex.Caller, error) {
-	switch injectCfg.actionType {
+func (p *injectProcessor) pickSender() *senderState {
+	if len(p.senders) == 0 {
+		return nil
+	}
+	idx := (p.rr.Add(1) - 1) % uint64(len(p.senders))
+	return p.senders[idx]
+}
+
+func (p *injectProcessor) submitOne(submitCtx, rpcBaseCtx context.Context) {
+	sender := p.pickSender()
+	if sender == nil {
+		p.stats.ActionBuildErrors.Add(1)
+		return
+	}
+	if rpcBaseCtx == nil {
+		rpcBaseCtx = context.Background()
+	}
+
+	sender.mu.Lock()
+	if submitCtx.Err() != nil {
+		sender.mu.Unlock()
+		return
+	}
+	p.stats.ActionsAttempted.Add(1)
+	nonce := sender.nonce
+	caller, err := p.buildCaller(sender, nonce)
+	if err != nil {
+		sender.mu.Unlock()
+		log.L().Error("Failed to create an action", zap.Error(err))
+		p.stats.ActionBuildErrors.Add(1)
+		return
+	}
+
+	var actionHash hash.Hash256
+	bo := backoff.WithContext(
+		backoff.WithMaxRetries(backoff.NewConstantBackOff(p.opts.retryInterval), p.opts.retryNum),
+		submitCtx,
+	)
+	rerr := backoff.Retry(func() error {
+		callCtx, cancel := context.WithTimeout(rpcBaseCtx, p.opts.rpcTimeout)
+		defer cancel()
+		var callErr error
+		actionHash, callErr = caller.Call(callCtx)
+		return callErr
+	}, bo)
+	if rerr != nil {
+		p.stats.SendFailed.Add(1)
+		log.L().Error("Failed to inject.", zap.String("sender", sender.key.EncodedAddr), zap.Uint64("nonce", nonce), zap.Error(rerr))
+		if shouldResyncNonce(rerr) && submitCtx.Err() == nil {
+			if serr := p.syncSenderNonceLocked(submitCtx, sender); serr == nil {
+				p.stats.NonceResyncs.Add(1)
+			}
+		}
+		sender.mu.Unlock()
+		return
+	}
+
+	sender.nonce = nonce + 1
+	sender.mu.Unlock()
+	p.stats.SentSucceeded.Add(1)
+
+	if p.opts.checkReceipt && p.receiptCh != nil {
+		select {
+		case p.receiptCh <- receiptTask{hash: actionHash, sentAt: time.Now()}:
+		case <-rpcBaseCtx.Done():
+			p.stats.ReceiptsChecked.Add(1)
+			p.stats.ReceiptLookupFailed.Add(1)
+		}
+	}
+}
+
+func shouldResyncNonce(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	code := status.Code(err)
+	if code == codes.DeadlineExceeded || code == codes.Unavailable {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "nonce")
+}
+
+func (p *injectProcessor) checkAction(ctx context.Context, cli iotexapi.APIServiceClient, actionHash hash.Hash256) error {
+	return p.checkActionTask(ctx, cli, receiptTask{hash: actionHash, sentAt: time.Now()})
+}
+
+func (p *injectProcessor) checkActionTask(ctx context.Context, cli iotexapi.APIServiceClient, task receiptTask) error {
+	p.stats.ReceiptsChecked.Add(1)
+	if p.opts.receiptInitDelay > 0 {
+		timer := time.NewTimer(p.opts.receiptInitDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			p.stats.ReceiptLookupFailed.Add(1)
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+
+	pollInterval := p.opts.retryInterval
+	if pollInterval <= 0 {
+		pollInterval = 500 * time.Millisecond
+	}
+	pollCtx := ctx
+	var bo backoff.BackOff
+	if p.opts.receiptTimeout > 0 {
+		sentAt := task.sentAt
+		if sentAt.IsZero() {
+			sentAt = time.Now()
+		}
+		deadline := sentAt.Add(p.opts.receiptTimeout)
+		minProbe := p.opts.rpcTimeout
+		if minProbe <= 0 || minProbe > 2*time.Second {
+			minProbe = 2 * time.Second
+		}
+		if time.Until(deadline) < minProbe {
+			deadline = time.Now().Add(minProbe)
+		}
+		var pollCancel context.CancelFunc
+		pollCtx, pollCancel = context.WithDeadline(ctx, deadline)
+		defer pollCancel()
+		bo = backoff.WithContext(backoff.NewConstantBackOff(pollInterval), pollCtx)
+	} else {
+		bo = backoff.WithContext(
+			backoff.WithMaxRetries(backoff.NewConstantBackOff(pollInterval), p.opts.retryNum),
+			pollCtx,
+		)
+	}
+
+	callTimeout := p.opts.rpcTimeout
+	if callTimeout <= 0 {
+		callTimeout = 10 * time.Second
+	}
+
+	hashHex := hex.EncodeToString(task.hash[:])
+	var response *iotexapi.GetReceiptByActionResponse
+	rerr := backoff.Retry(func() error {
+		callCtx, cancel := context.WithTimeout(pollCtx, callTimeout)
+		defer cancel()
+		resp, err := cli.GetReceiptByAction(callCtx, &iotexapi.GetReceiptByActionRequest{ActionHash: hashHex})
+		if err != nil {
+			if status.Code(err) == codes.InvalidArgument {
+				return backoff.Permanent(err)
+			}
+			return err
+		}
+		if resp == nil || resp.GetReceiptInfo() == nil || resp.GetReceiptInfo().GetReceipt() == nil {
+			return errors.New("empty receipt in GetReceiptByAction response")
+		}
+		response = resp
+		return nil
+	}, bo)
+	if rerr != nil {
+		log.L().Error("Failed to get receipt.", zap.String("actionHash", hashHex), zap.Error(rerr))
+		p.stats.ReceiptLookupFailed.Add(1)
+		return rerr
+	}
+	if response == nil || response.ReceiptInfo == nil || response.ReceiptInfo.Receipt == nil {
+		err := errors.New("nil receipt in GetReceiptByAction response")
+		log.L().Error("Missing receipt.", zap.String("actionHash", hashHex), zap.Error(err))
+		p.stats.ReceiptLookupFailed.Add(1)
+		return err
+	}
+	if response.ReceiptInfo.Receipt.Status != 1 {
+		st := response.ReceiptInfo.Receipt.Status
+		log.L().Error("Receipt has failed status.", zap.String("actionHash", hashHex), zap.Uint64("status", st))
+		p.stats.ReceiptFailedStatus.Add(1)
+		return fmt.Errorf("receipt %s has failed status %d", hashHex, st)
+	}
+	p.stats.ReceiptConfirmed.Add(1)
+	return nil
+}
+
+func (p *injectProcessor) buildCaller(sender *senderState, nonce uint64) (iotex.Caller, error) {
+	switch p.opts.actionType {
 	case "transfer":
-		return p.transferCaller()
+		return p.transferCaller(sender, nonce)
 	case "execution":
-		return p.executionCaller()
+		return p.executionCaller(sender, nonce)
 	case "mixed":
 		if rand.Intn(2) == 0 {
-			return p.transferCaller()
+			return p.transferCaller(sender, nonce)
 		}
-		return p.executionCaller()
+		return p.executionCaller(sender, nonce)
 	default:
-		return p.transferCaller()
+		return p.transferCaller(sender, nonce)
 	}
 }
 
-func (p *injectProcessor) executionCaller() (iotex.Caller, error) {
-	var nonce uint64
-	sender := p.accounts[rand.Intn(len(p.accounts))]
-	if val, ok := p.nonces.Get(sender.EncodedAddr); ok {
-		nonce = val.(uint64)
+func (p *injectProcessor) executionCaller(sender *senderState, nonce uint64) (iotex.Caller, error) {
+	if p.contractAddr == nil {
+		cAddr, err := address.FromString(p.opts.contract)
+		if err != nil {
+			return nil, err
+		}
+		p.contractAddr = cAddr
 	}
-	p.nonces.Set(sender.EncodedAddr, nonce+1)
-
-	operatorAccount, _ := account.PrivateKeyToAccount(sender.PriKey)
-	c := iotex.NewAuthedClient(p.api, p.chainID, operatorAccount)
-	address, _ := address.FromString(injectCfg.contract)
-	abiJSONVar, _ := abi.JSON(strings.NewReader(_abiStr))
-	contract := c.Contract(address, abiJSONVar)
+	c := iotex.NewAuthedClient(p.api, p.chainID, sender.antAcct)
+	contract := c.Contract(p.contractAddr, p.parsedABI)
 
 	data := rand.Int63()
 	var dataBuf = make([]byte, 8)
@@ -305,35 +694,55 @@ func (p *injectProcessor) executionCaller() (iotex.Caller, error) {
 
 	caller := contract.Execute("addHash", uint64(time.Now().Unix()), hex.EncodeToString(dataHash[:])).
 		SetNonce(nonce).
-		SetAmount(injectCfg.executionAmount).
-		SetGasPrice(injectCfg.executionGasPrice).
-		SetGasLimit(injectCfg.executionGasLimit)
+		SetAmount(p.opts.executionAmount).
+		SetGasPrice(p.opts.executionGasPrice).
+		SetGasLimit(p.opts.executionGasLimit)
 
 	return caller, nil
 }
 
-func (p *injectProcessor) transferCaller() (iotex.SendActionCaller, error) {
-	var nonce uint64
-	sender := p.accounts[rand.Intn(len(p.accounts))]
-	if val, ok := p.nonces.Get(sender.EncodedAddr); ok {
-		nonce = val.(uint64)
+func (p *injectProcessor) transferCaller(sender *senderState, nonce uint64) (iotex.SendActionCaller, error) {
+	c := iotex.NewAuthedClient(p.api, p.chainID, sender.antAcct)
+
+	recipient, err := address.FromString(p.senders[rand.Intn(len(p.senders))].key.EncodedAddr)
+	if err != nil {
+		return nil, err
 	}
-	p.nonces.Set(sender.EncodedAddr, nonce+1)
-
-	operatorAccount, _ := account.PrivateKeyToAccount(sender.PriKey)
-	c := iotex.NewAuthedClient(p.api, p.chainID, operatorAccount)
-
-	recipient, _ := address.FromString(p.accounts[rand.Intn(len(p.accounts))].EncodedAddr)
 	data := rand.Int63()
 	var dataBuf = make([]byte, 8)
 	binary.BigEndian.PutUint64(dataBuf, uint64(data))
 	dataHash := sha256.Sum256(dataBuf)
-	caller := c.Transfer(recipient, injectCfg.transferAmount).
+	caller := c.Transfer(recipient, p.opts.transferAmount).
 		SetPayload(dataHash[:]).
 		SetNonce(nonce).
-		SetGasPrice(injectCfg.transferGasPrice).
-		SetGasLimit(injectCfg.transferGasLimit)
+		SetGasPrice(p.opts.transferGasPrice).
+		SetGasLimit(p.opts.transferGasLimit)
 	return caller, nil
+}
+
+func (p *injectProcessor) summary() string {
+	return fmt.Sprintf("ticks=%d dropped=%d sentOK=%d sendFail=%d receiptsChecked=%d confirmed=%d failedStatus=%d lookupFailed=%d",
+		p.stats.TicksGenerated.Load(),
+		p.stats.TicksDropped.Load(),
+		p.stats.SentSucceeded.Load(),
+		p.stats.SendFailed.Load(),
+		p.stats.ReceiptsChecked.Load(),
+		p.stats.ReceiptConfirmed.Load(),
+		p.stats.ReceiptFailedStatus.Load(),
+		p.stats.ReceiptLookupFailed.Load(),
+	)
+}
+
+func (p *injectProcessor) resultError() error {
+	lookupFailed := p.stats.ReceiptLookupFailed.Load()
+	failedStatus := p.stats.ReceiptFailedStatus.Load()
+	buildErrs := p.stats.ActionBuildErrors.Load()
+	sendFailed := p.stats.SendFailed.Load()
+	sentOK := p.stats.SentSucceeded.Load()
+	if lookupFailed > 0 || failedStatus > 0 || buildErrs > 0 || (sendFailed > 0 && sentOK == 0) {
+		return fmt.Errorf("injector detected failures: %s", p.summary())
+	}
+	return nil
 }
 
 // injectCmd represents the inject command
@@ -411,6 +820,9 @@ var injectCfg = struct {
 }{}
 
 func inject(_ []string) (string, error) {
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSig()
+
 	switch strings.ToLower(strings.TrimSpace(rawInjectCfg.actionType)) {
 	case pqairunner.ModeCandGuard, pqairunner.ModeBucketGuard, pqairunner.ModeBunkerNet,
 		pqairunner.ModeKZGAdversarial, pqairunner.ModeTPSFlood, pqairunner.ModePQAIAll:
@@ -454,7 +866,7 @@ func inject(_ []string) (string, error) {
 			EVMNetworkID:    rawInjectCfg.evmNetworkID,
 			JSONOutput:      rawInjectCfg.jsonOutput,
 		}
-		report, err := pqairunner.Run(context.Background(), cfg)
+		report, err := pqairunner.Run(sigCtx, cfg)
 		if err != nil {
 			return "", fmt.Errorf("pqai workload error: %w", err)
 		}
@@ -471,7 +883,7 @@ func inject(_ []string) (string, error) {
 	executionAmount := big.NewInt(rawInjectCfg.executionAmount)
 	loadTokenAmount, ok := new(big.Int).SetString(rawInjectCfg.loadTokenAmount, 10)
 	if !ok {
-		return "failed to load token amount", nil
+		return "", fmt.Errorf("failed to load token amount")
 	}
 
 	injectCfg.configPath = rawInjectCfg.configPath
@@ -497,17 +909,19 @@ func inject(_ []string) (string, error) {
 	injectCfg.randAccounts = rawInjectCfg.randAccounts
 	injectCfg.loadTokenAmount = loadTokenAmount
 
-	p, err := newInjectionProcessor()
+	p, err := newInjectionProcessor(sigCtx)
 	if err != nil {
-		return fmt.Sprintf("failed to create injector processor: %v.", err), nil
+		return "", fmt.Errorf("failed to create injector processor: %w", err)
 	}
+	defer p.close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), injectCfg.duration)
+	submitCtx, cancel := context.WithTimeout(sigCtx, injectCfg.duration)
 	defer cancel()
-	go p.injectProcess(ctx)
-	go p.syncNoncesProcess(ctx)
-	<-ctx.Done()
-	return "", nil
+	drainCtx, drainCancel := context.WithCancel(sigCtx)
+	defer drainCancel()
+
+	p.run(submitCtx, drainCtx, drainCancel)
+	return p.summary(), p.resultError()
 }
 
 func init() {

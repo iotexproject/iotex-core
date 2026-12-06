@@ -816,49 +816,42 @@ func runCandGuardAdversarial(
 	seqCounter *atomic.Uint64,
 ) {
 	settleDur := AdvSettleDuration(cfg.BlockInterval)
-	submitAdv := func(w *Wallet, act ActionPayload, gas uint64, expectRejectOrFail bool) {
-		if !expectRejectOrFail {
-			if ctx.Err() != nil {
-				return
-			}
-			stats.AdversarialSent.Add(1)
-			rpcCtx, rpcCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			actHash, _, _, err := SignAndSend(rpcCtx, pool, w, act, gas, cfg.GasPrice, false)
-			rpcCancel()
-			if err != nil {
-				if isTransportOrCancelErr(err) {
-					stats.AdversarialUnresolved.Add(1)
-					stats.InvariantFailures.Add(1)
-					stats.RecordError(fmt.Errorf("ambiguous transport failure on cand %d: %v", cs.idx, err))
-					return
-				}
-				stats.AdversarialRejected.Add(1)
-				return
-			}
-			waitCtx, waitCancel := context.WithTimeout(context.Background(), settleDur)
-			rcpt, _, rerr := pool.WaitReceipt(waitCtx, actHash, settleDur)
-			waitCancel()
-			if rerr != nil || rcpt == nil {
-				stats.AdversarialUnresolved.Add(1)
-				stats.InvariantFailures.Add(1)
-				stats.RecordError(fmt.Errorf("unresolved adversarial tx %s on cand %d: %v", actHash, cs.idx, rerr))
-				return
-			}
-			if rcpt.GetStatus() != uint64(iotextypes.ReceiptStatus_Success) {
-				stats.AdversarialFailedOnChain.Add(1)
-			}
-			return
-		}
-		SubmitAdversarial(ctx, pool, w, act, gas, cfg.GasPrice, settleDur, stats,
+	submitAdv := func(w *Wallet, act ActionPayload, gas uint64, expect AdversarialExpectation) {
+		SubmitAdversarialExpect(ctx, pool, w, act, gas, cfg.GasPrice, settleDur, stats, expect,
 			fmt.Sprintf("ADVERSARIAL BUG: %T unexpectedly succeeded on guarded cand %d", act, cs.idx))
+	}
+	expectGuardedCand := AdversarialExpectation{
+		AllowSendReject:  false,
+		AllowReceiptFail: true,
+		ReceiptStatuses:  []iotextypes.ReceiptStatus{iotextypes.ReceiptStatus_Failure},
+	}
+	expectGuardMismatch := AdversarialExpectation{
+		AllowSendReject:  false,
+		AllowReceiptFail: true,
+		ReceiptStatuses:  []iotextypes.ReceiptStatus{iotextypes.ReceiptStatus_ErrGuardMismatch},
+	}
+	expectGuardSignature := AdversarialExpectation{
+		AllowSendReject:  false,
+		AllowReceiptFail: true,
+		ReceiptStatuses:  []iotextypes.ReceiptStatus{iotextypes.ReceiptStatus_ErrGuardSignature},
+	}
+	expectOversized := AdversarialExpectation{
+		AllowSendReject:  true,
+		RejectSubstrings: []string{"canonical size", "exceeds", "invalid action"},
+		AllowReceiptFail: false,
+	}
+	expectDupSeq := AdversarialExpectation{
+		AllowSendReject:  false,
+		AllowReceiptFail: true,
+		ReceiptStatuses:  []iotextypes.ReceiptStatus{iotextypes.ReceiptStatus_ErrGuardMismatch, iotextypes.ReceiptStatus_ErrGuardScope},
 	}
 
 	// 1. Classical CandidateUpdate & CandidateTransferOwnership on a guarded candidate (must fail!).
 	if upd, err := action.NewCandidateUpdate("hackedname", "", ""); err == nil {
-		submitAdv(cs.wallet, upd, 2_000_000, true)
+		submitAdv(cs.wallet, upd, 2_000_000, expectGuardedCand)
 	}
 	if xfer, err := action.NewCandidateTransferOwnership(wallets[(cs.idx+1)%len(wallets)].AddrStr, nil); err == nil {
-		submitAdv(cs.wallet, xfer, 2_000_000, true)
+		submitAdv(cs.wallet, xfer, 2_000_000, expectGuardedCand)
 	}
 
 	cs.mu.Lock()
@@ -889,7 +882,7 @@ func runCandGuardAdversarial(
 		Op: candguard.OpUpdateProfile, Name: "badanchor",
 	}); act != nil {
 		g, _ := act.IntrinsicGas()
-		submitAdv(cs.wallet, act, g+20_000, true)
+		submitAdv(cs.wallet, act, g+20_000, expectGuardMismatch)
 	}
 
 	// 3. Future AnchorHeight & expired Deadline.
@@ -899,7 +892,7 @@ func runCandGuardAdversarial(
 		Op: candguard.OpUpdateProfile, Name: "futureanc",
 	}); act != nil {
 		g, _ := act.IntrinsicGas()
-		submitAdv(cs.wallet, act, g+20_000, true)
+		submitAdv(cs.wallet, act, g+20_000, expectGuardMismatch)
 	}
 	if anchorH > 2 {
 		if oldHash, herr := pool.GetBlockHash(ctx, 1); herr == nil {
@@ -909,7 +902,7 @@ func runCandGuardAdversarial(
 				Op: candguard.OpUpdateProfile, Name: "expiredop",
 			}); act != nil {
 				g, _ := act.IntrinsicGas()
-				submitAdv(cs.wallet, act, g+20_000, true)
+				submitAdv(cs.wallet, act, g+20_000, expectGuardMismatch)
 			}
 		}
 	}
@@ -925,7 +918,7 @@ func runCandGuardAdversarial(
 		gCopy.Sig[0] ^= 0x01
 		badAct := action.NewGuardedCandidateOp(&gCopy)
 		g, _ := badAct.IntrinsicGas()
-		submitAdv(cs.wallet, badAct, g+20_000, true)
+		submitAdv(cs.wallet, badAct, g+20_000, expectGuardSignature)
 	}
 
 	// 5. Oversized payload (> 36KB limit).
@@ -936,7 +929,7 @@ func runCandGuardAdversarial(
 		Op: candguard.OpUpdateProfile, Name: bigName,
 		Sig: make([]byte, 16224),
 	}); act != nil {
-		submitAdv(cs.wallet, act, 10_000_000, true)
+		submitAdv(cs.wallet, act, 10_000_000, expectOversized)
 	}
 
 	// 6. Concurrent conflicting ops with identical (Generation, Nonce) racing across endpoints!
@@ -1011,14 +1004,8 @@ func runCandGuardAdversarial(
 					h, serr := pool.SendSealed(rpcCtx, pool.Clients[ep], selp)
 					rpcCancel()
 					if serr != nil {
-						if isTransportOrCancelErr(serr) {
-							stats.AdversarialUnresolved.Add(1)
-							stats.InvariantFailures.Add(1)
-							stats.RecordError(fmt.Errorf("ambiguous race transport failure on cand %d: %v", cs.idx, serr))
-						} else {
-							stats.AdversarialRejected.Add(1)
-						}
-						if strings.Contains(serr.Error(), "nonce") {
+						ClassifySendRejection(stats, expectGuardMismatch, fmt.Sprintf("cand %d race", cs.idx), serr)
+						if strings.Contains(strings.ToLower(serr.Error()), "nonce") {
 							syncCtx, syncCancel := context.WithTimeout(context.Background(), 3*time.Second)
 							_ = w.Sync(syncCtx, pool)
 							syncCancel()
@@ -1030,7 +1017,7 @@ func runCandGuardAdversarial(
 					}
 					w.UnlockSend()
 					waitCtx, waitCancel := context.WithTimeout(context.Background(), settleDur)
-					rcpt, _, rerr := pool.WaitReceipt(waitCtx, h, settleDur)
+					rcpt, _, rerr := pool.WaitReceiptFrom(waitCtx, pool.Clients[ep], h, settleDur)
 					waitCancel()
 					if rerr != nil || rcpt == nil {
 						stats.AdversarialUnresolved.Add(1)
@@ -1048,7 +1035,7 @@ func runCandGuardAdversarial(
 						successes.Add(1)
 						winnerIdx.CompareAndSwap(-1, int32(idx))
 					} else {
-						stats.AdversarialFailedOnChain.Add(1)
+						ClassifyReceiptFailure(stats, expectGuardMismatch, fmt.Sprintf("cand %d race loser", cs.idx), rcpt, "cand race unexpected pass")
 					}
 				}(k, pair.w, pair.act, pair.gas, pair.ep)
 			}
@@ -1077,7 +1064,7 @@ func runCandGuardAdversarial(
 						dg, _ := dupOp.IntrinsicGas()
 						// Unlock while submitting dupOp so it doesn't hold cs.mu unnecessarily
 						cs.mu.Unlock()
-						submitAdv(cs.wallet, dupOp, dg+30_000, true)
+						submitAdv(cs.wallet, dupOp, dg+30_000, expectDupSeq)
 						cs.mu.Lock()
 					}
 				}

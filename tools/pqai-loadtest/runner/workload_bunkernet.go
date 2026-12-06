@@ -61,12 +61,22 @@ func RunBunkerNetWorkload(
 		act := action.NewExecution(to, val, data)
 		return SubmitValid(ctx, pool, w, act, gasLimit, cfg.GasPrice, settleDur, stats, fmt.Sprintf("sendEVM(%s)", to))
 	}
-	sendAdvEVM := func(w *Wallet, to string, val *big.Int, data []byte, gasLimit uint64, unexpectedMsg string) {
+	sendAdvEVM := func(w *Wallet, to string, val *big.Int, data []byte, gasLimit uint64, expect AdversarialExpectation, unexpectedMsg string) {
 		if val == nil {
 			val = big.NewInt(0)
 		}
 		act := action.NewExecution(to, val, data)
-		SubmitAdversarial(ctx, pool, w, act, gasLimit, cfg.GasPrice, settleDur, stats, unexpectedMsg)
+		SubmitAdversarialExpect(ctx, pool, w, act, gasLimit, cfg.GasPrice, settleDur, stats, expect, unexpectedMsg)
+	}
+	expectProxyRevert := AdversarialExpectation{
+		AllowSendReject:  false,
+		AllowReceiptFail: true,
+		ReceiptStatuses:  []iotextypes.ReceiptStatus{iotextypes.ReceiptStatus_ErrExecutionReverted},
+	}
+	expectPQVReject := AdversarialExpectation{
+		AllowSendReject:  false,
+		AllowReceiptFail: true,
+		ReceiptStatuses:  []iotextypes.ReceiptStatus{iotextypes.ReceiptStatus_ErrUnknown},
 	}
 
 	// 1. Deploy EVM Precompile Proxy Contract to test CALL / STATICCALL / DELEGATECALL rules.
@@ -164,7 +174,7 @@ func RunBunkerNetWorkload(
 	// then verify STATICCALL mutation on 0x670001 and DELEGATECALL on 0x670001/0x670002/0x64000B revert!
 	if proxyIo != "" {
 		if regCall, perr := bunkernet.PackRegistryCall("registerArenaScheme", uint8(bunkernet.Hash), fixtures.CanaryHashCode, uint32(0), uint32(0), uint32(0), uint64(5_000_000), "static-fail"); perr == nil {
-			sendAdvEVM(attacker, proxyIo, nil, PackProxyCall(1, bunkernet.AddrCipherRegistry, regCall), 5_000_000, "ADVERSARIAL BUG: STATICCALL mutating 0x670001 succeeded")
+			sendAdvEVM(attacker, proxyIo, nil, PackProxyCall(1, bunkernet.AddrCipherRegistry, regCall), 5_000_000, expectProxyRevert, "ADVERSARIAL BUG: STATICCALL mutating 0x670001 succeeded")
 		}
 		finCall, _ := bunkernet.PackRegistryCall("finalizedBlock")
 		acctCall, _ := bunkernet.PackVaultCall("accountingTotals")
@@ -191,7 +201,7 @@ func RunBunkerNetWorkload(
 				stats.RecordError(fmt.Errorf("ordinary CALL proxy probe failed for %s: err=%v status=%d", pt.target.Hex(), rerr, rcpt.GetStatus()))
 				continue
 			}
-			sendAdvEVM(attacker, proxyIo, nil, PackProxyCall(2, pt.target, pt.payload), 2_000_000, fmt.Sprintf("ADVERSARIAL BUG: DELEGATECALL on %s succeeded", pt.target.Hex()))
+			sendAdvEVM(attacker, proxyIo, nil, PackProxyCall(2, pt.target, pt.payload), 2_000_000, expectProxyRevert, fmt.Sprintf("ADVERSARIAL BUG: DELEGATECALL on %s succeeded", pt.target.Hex()))
 		}
 	}
 
@@ -845,9 +855,24 @@ func RunBunkerNetWorkload(
 					stats.AdversarialSent.Add(1)
 					raw, rcpt, rerr := pool.ReadContract(ctx, w.AddrStr, bunkernet.AddrSandbox, in)
 					if rerr != nil {
-						stats.AdversarialRejected.Add(1)
+						if isTransportOrCancelErr(rerr) {
+							if ctx.Err() == nil {
+								stats.AdversarialUnresolved.Add(1)
+								stats.InvariantFailures.Add(1)
+								stats.RecordError(fmt.Errorf("RV64IM ReadContract(%s) transport error: %w", tc.Name, rerr))
+							}
+						} else if isUnrelatedPreconditionErr(rerr) {
+							stats.AdversarialMismatched.Add(1)
+							stats.InvariantFailures.Add(1)
+							stats.RecordError(fmt.Errorf("RV64IM ReadContract(%s) precondition error: %w", tc.Name, rerr))
+						} else {
+							stats.AdversarialRejected.Add(1)
+						}
 					} else if rcpt != nil && rcpt.GetStatus() != uint64(iotextypes.ReceiptStatus_Success) {
-						stats.AdversarialFailedOnChain.Add(1)
+						ClassifyReceiptFailure(stats, AdversarialExpectation{
+							AllowReceiptFail: true,
+							ReceiptStatuses:  []iotextypes.ReceiptStatus{iotextypes.ReceiptStatus_ErrExecutionReverted, iotextypes.ReceiptStatus_ErrUnknown},
+						}, fmt.Sprintf("RV64IM ReadContract(%s)", tc.Name), rcpt, "unexpected RV64IM ReadContract pass")
 					} else if len(raw) >= 32 {
 						vals, uerr := bunkernet.SandboxABI.Methods["execute"].Outputs.Unpack(raw)
 						if uerr == nil && len(vals) >= 1 {
@@ -858,6 +883,10 @@ func RunBunkerNetWorkload(
 							} else {
 								stats.AdversarialFailedOnChain.Add(1)
 							}
+						} else {
+							stats.AdversarialMismatched.Add(1)
+							stats.InvariantFailures.Add(1)
+							stats.RecordError(fmt.Errorf("RV64IM ReadContract(%s) unpack error: %v", tc.Name, uerr))
 						}
 					}
 					// Also submit on-chain Execution so every node executes the adversarial RV64IM program in a block,
@@ -866,24 +895,22 @@ func RunBunkerNetWorkload(
 						stats.AdversarialSent.Add(1)
 						act := action.NewExecution(sandboxIo, big.NewInt(0), in)
 						rpcCtx, rpcCancel := context.WithTimeout(context.Background(), 5*time.Second)
-						h, _, _, oerr := SignAndSend(rpcCtx, pool, w, act, 2_000_000, cfg.GasPrice, false)
+						h, epClient, _, _, oerr := signAndSendWithEndpoint(rpcCtx, pool, w, act, 2_000_000, cfg.GasPrice, false)
 						rpcCancel()
 						if oerr != nil {
-							if isTransportOrCancelErr(oerr) {
-								stats.AdversarialUnresolved.Add(1)
-								stats.InvariantFailures.Add(1)
-								stats.RecordError(fmt.Errorf("on-chain adversarial RV64IM (%s) send failure: %w", tc.Name, oerr))
-							} else {
-								stats.AdversarialRejected.Add(1)
-							}
+							ClassifySendRejection(stats, AdversarialExpectation{AllowSendReject: false}, fmt.Sprintf("on-chain adversarial RV64IM (%s)", tc.Name), oerr)
 						} else {
 							wCtx, wCancel := context.WithTimeout(context.Background(), settleDur)
-							orcpt, _, werr := pool.WaitReceipt(wCtx, h, settleDur)
+							orcpt, _, werr := pool.WaitReceiptFrom(wCtx, epClient, h, settleDur)
 							wCancel()
 							if werr != nil || orcpt == nil {
 								stats.AdversarialUnresolved.Add(1)
 								stats.InvariantFailures.Add(1)
 								stats.RecordError(fmt.Errorf("on-chain adversarial RV64IM (%s) unresolved receipt (%s): %v", tc.Name, h, werr))
+							} else if orcpt.GetStatus() != uint64(iotextypes.ReceiptStatus_Success) {
+								stats.AdversarialMismatched.Add(1)
+								stats.InvariantFailures.Add(1)
+								stats.RecordError(fmt.Errorf("on-chain adversarial RV64IM (%s) failed with unexpected status=%d", tc.Name, orcpt.GetStatus()))
 							} else {
 								stats.TotalGasConsumed.Add(orcpt.GetGasConsumed())
 								stats.AdversarialFailedOnChain.Add(1)
@@ -892,13 +919,13 @@ func RunBunkerNetWorkload(
 					}
 				case 5: // Adversarial 0x64000B call with quarantined / unregistered scheme ID (must fail/return 0)
 					if latQuarantined.Load() {
-						sendAdvEVM(w, pqvIo, nil, latPQVIn, 2_000_000, fmt.Sprintf("ADVERSARIAL BUG: 0x64000B accepted quarantined scheme %d", latticeID))
+						sendAdvEVM(w, pqvIo, nil, latPQVIn, 2_000_000, expectPQVReject, fmt.Sprintf("ADVERSARIAL BUG: 0x64000B accepted quarantined scheme %d", latticeID))
 					} else if hashQuarantined.Load() {
 						badIn, _ := bunkernet.PackPQInput(canaryID, wotsPK[:], msgDigest[:], wotsSig)
-						sendAdvEVM(w, pqvIo, nil, badIn, 2_000_000, fmt.Sprintf("ADVERSARIAL BUG: 0x64000B accepted quarantined/hash scheme %d", canaryID))
+						sendAdvEVM(w, pqvIo, nil, badIn, 2_000_000, expectPQVReject, fmt.Sprintf("ADVERSARIAL BUG: 0x64000B accepted quarantined/hash scheme %d", canaryID))
 					} else {
 						badIn, _ := bunkernet.PackPQInput(uint16(0x9999), wotsPK[:], msgDigest[:], wotsSig)
-						sendAdvEVM(w, pqvIo, nil, badIn, 2_000_000, "ADVERSARIAL BUG: 0x64000B accepted unregistered scheme 0x9999")
+						sendAdvEVM(w, pqvIo, nil, badIn, 2_000_000, expectPQVReject, "ADVERSARIAL BUG: 0x64000B accepted unregistered scheme 0x9999")
 					}
 				}
 				step++

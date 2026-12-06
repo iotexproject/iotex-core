@@ -37,7 +37,7 @@ type blockVerifySummary struct {
 	Participated map[[20]byte]int
 }
 
-func (c *cluster) verifyRawBlocks(start, end uint64, seen map[leafKey]uint64) (*blockVerifySummary, error) {
+func (c *cluster) verifyRawBlocks(ctx context.Context, start, end uint64, seen map[leafKey]uint64) (*blockVerifySummary, error) {
 	if seen == nil {
 		seen = make(map[leafKey]uint64)
 	}
@@ -48,11 +48,14 @@ func (c *cluster) verifyRawBlocks(start, end uint64, seen map[leafKey]uint64) (*
 	v := c.validators[0]
 	const batch = uint64(50)
 	for cur := start; cur <= end; cur += batch {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		cnt := batch
 		if cur+cnt-1 > end {
 			cnt = end - cur + 1
 		}
-		blks, err := c.getRawBlocks(v, cur, cnt)
+		blks, err := c.getRawBlocks(ctx, v, cur, cnt)
 		if err != nil {
 			return nil, errors.Wrapf(err, "GetRawBlocks(%d, %d)", cur, cnt)
 		}
@@ -139,33 +142,33 @@ func recordAndCheckBlockLeaves(height uint64, candRaw, hdrSigRaw []byte, pqEndRa
 	return nil
 }
 
-func (c *cluster) runChaosTestA(seenLeaves map[leafKey]uint64, lastVerified uint64) (uint64, time.Duration, error) {
+func (c *cluster) runChaosTestA(ctx context.Context, seenLeaves map[leafKey]uint64, lastVerified uint64) (uint64, time.Duration, error) {
 	killedIndices := []int{20, 21, 22, 23}
 	skip := map[int]bool{20: true, 21: true, 22: true, 23: true}
 
-	hBefore, err := c.getHeight(c.validators[0])
+	hBefore, err := c.getHeight(ctx, c.validators[0])
 	if err != nil {
 		return 0, 0, err
 	}
 	fmt.Printf("[Chaos A] Sending SIGKILL to val-20..23 at height %d under live tx load...\n", hBefore)
 	for _, idx := range killedIndices {
-		if err := c.stopValidator(c.validators[idx], true); err != nil {
+		if err := c.stopValidator(ctx, c.validators[idx], true); err != nil {
 			return 0, 0, err
 		}
 	}
 
 	// Remaining 20 validators must keep finalizing >= 10 Stage C pure-XMSS blocks.
 	targetDuringCrash := hBefore + 10
-	if err := c.waitForAllHeight(targetDuringCrash, 120*time.Second, skip); err != nil {
+	if err := c.waitForAllHeight(ctx, targetDuringCrash, 120*time.Second, skip); err != nil {
 		return 0, 0, errors.Wrap(err, "20 healthy validators stalled during Chaos A")
 	}
-	hAfterCrash, err := c.getHeight(c.validators[0])
+	hAfterCrash, err := c.getHeight(ctx, c.validators[0])
 	if err != nil {
 		return 0, 0, err
 	}
 	verifyFrom := lastVerified + 1
 	if verifyFrom <= hAfterCrash {
-		if _, err := c.verifyRawBlocks(verifyFrom, hAfterCrash, seenLeaves); err != nil {
+		if _, err := c.verifyRawBlocks(ctx, verifyFrom, hAfterCrash, seenLeaves); err != nil {
 			return 0, 0, errors.Wrap(err, "verify Stage C blocks during 4-node crash")
 		}
 	}
@@ -175,17 +178,17 @@ func (c *cluster) runChaosTestA(seenLeaves map[leafKey]uint64, lastVerified uint
 	// Restart the 4 killed validators and verify catch-up + resumed participation.
 	recStart := time.Now()
 	for _, idx := range killedIndices {
-		if err := c.startValidator(c.validators[idx]); err != nil {
+		if err := c.startValidator(ctx, c.validators[idx]); err != nil {
 			return 0, 0, err
 		}
 	}
 	for _, idx := range killedIndices {
-		if err := c.waitForGRPCPort(c.validators[idx], 45*time.Second); err != nil {
+		if err := c.waitForGRPCPort(ctx, c.validators[idx], 45*time.Second); err != nil {
 			return 0, 0, err
 		}
 	}
 	targetResume := hAfterCrash + 8
-	if err := c.waitForAllHeight(targetResume, 120*time.Second, nil); err != nil {
+	if err := c.waitForAllHeight(ctx, targetResume, 120*time.Second, nil); err != nil {
 		return 0, 0, errors.Wrap(err, "restarted validators failed to catch up in Chaos A")
 	}
 	recDur := time.Since(recStart)
@@ -195,12 +198,15 @@ func (c *cluster) runChaosTestA(seenLeaves map[leafKey]uint64, lastVerified uint
 	resumedCount := 0
 	deadline := time.Now().Add(45 * time.Second)
 	for {
-		tipNow, err := c.getHeight(c.validators[0])
+		if err := ctx.Err(); err != nil {
+			return 0, 0, err
+		}
+		tipNow, err := c.getHeight(ctx, c.validators[0])
 		if err != nil {
 			return 0, 0, err
 		}
 		if tipNow > hFinal {
-			sum, err := c.verifyRawBlocks(hFinal+1, tipNow, seenLeaves)
+			sum, err := c.verifyRawBlocks(ctx, hFinal+1, tipNow, seenLeaves)
 			if err != nil {
 				return 0, 0, errors.Wrap(err, "verify Stage C blocks after 4-node recovery")
 			}
@@ -222,26 +228,31 @@ func (c *cluster) runChaosTestA(seenLeaves map[leafKey]uint64, lastVerified uint
 			return 0, 0, fmt.Errorf("only %d/%d restarted validators resumed signing Stage C blocks after Chaos A recovery",
 				resumedCount, len(killedIndices))
 		}
-		time.Sleep(500 * time.Millisecond)
+		if err := sleepContext(ctx, 500*time.Millisecond); err != nil {
+			return 0, 0, err
+		}
 	}
 	fmt.Printf("[Chaos A] All 4 SIGKILL'd validators recovered in %s, caught up to %d, and %d/4 signed Stage C blocks with zero XMSS leaf reuse.\n",
 		recDur.Round(time.Millisecond), hFinal, resumedCount)
 	return hFinal, recDur, nil
 }
 
-func (c *cluster) runChaosTestB() error {
+func (c *cluster) runChaosTestB(ctx context.Context) error {
 	val := c.validators[23]
 	fmt.Println("[Chaos B] Stopping val-23, deleting consensus.db while keeping qcon-key.json (QConAutoSynchronize=false)...")
-	if err := c.stopValidator(val, false); err != nil {
+	if err := c.stopValidator(ctx, val, false); err != nil {
 		return err
 	}
 	if c.remoteMode {
 		if val.SSHHost == "" {
 			return errors.New("val-23 has no sshHost configured for Chaos B")
 		}
-		rmArgs := append(val.sshArgs(), val.sshTarget(), "sudo rm -rf "+val.ConsensusDBPath)
-		cmd := exec.Command("ssh", rmArgs...)
-		if out, err := cmd.CombinedOutput(); err != nil {
+		rmCtx, rmCancel := context.WithTimeout(ctx, 15*time.Second)
+		rmArgs := append(val.sshArgs(), val.sshTarget(), "sudo rm -rf "+shellQuote(val.ConsensusDBPath))
+		cmd := exec.CommandContext(rmCtx, "ssh", rmArgs...)
+		out, err := cmd.CombinedOutput()
+		rmCancel()
+		if err != nil {
 			return fmt.Errorf("remote wipe consensus.db: %v (%s)", err, strings.TrimSpace(string(out)))
 		}
 	} else {
@@ -252,19 +263,24 @@ func (c *cluster) runChaosTestB() error {
 
 	if c.remoteMode {
 		sinceTS := time.Now().UTC().Add(-2 * time.Second).Format("2006-01-02 15:04:05")
-		if err := c.startValidator(val); err != nil {
+		if err := c.startValidator(ctx, val); err != nil {
 			return errors.Wrap(err, "remote start val-23 in Chaos B")
 		}
 		deadline := time.Now().Add(45 * time.Second)
 		var lastJStr string
 		for time.Now().Before(deadline) {
-			if err := c.waitForGRPCPort(val, 2*time.Second); err == nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := c.waitForGRPCPort(ctx, val, 2*time.Second); err == nil {
 				return errors.New("val-23 unexpectedly came online after consensus.db wipe")
 			}
+			jCtx, jCancel := context.WithTimeout(ctx, 10*time.Second)
 			jArgs := append(val.sshArgs(), val.sshTarget(),
 				fmt.Sprintf("sudo journalctl -u %s --since '%s UTC' -n 100 --no-pager", val.ServiceName, sinceTS))
-			jCmd := exec.Command("ssh", jArgs...)
+			jCmd := exec.CommandContext(jCtx, "ssh", jArgs...)
 			jOut, jErr := jCmd.CombinedOutput()
+			jCancel()
 			if jErr == nil {
 				lastJStr = string(jOut)
 				if strings.Contains(lastJStr, "signing watermark") ||
@@ -274,7 +290,9 @@ func (c *cluster) runChaosTestB() error {
 					return nil
 				}
 			}
-			time.Sleep(1 * time.Second)
+			if err := sleepContext(ctx, 1*time.Second); err != nil {
+				return err
+			}
 		}
 		return fmt.Errorf("val-23 failed to start remotely but lacked expected watermark/journal diagnostic:\n%s", lastJStr)
 	}
@@ -285,7 +303,7 @@ func (c *cluster) runChaosTestB() error {
 	}
 
 	// Launch val-23 directly and wait up to 15s for it to fail-closed and exit non-zero.
-	f, err := os.OpenFile(val.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(val.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
@@ -295,6 +313,7 @@ func (c *cluster) runChaosTestB() error {
 		"-config-path", val.ConfigPath,
 		"-plugin", "gateway",
 	)
+	configureChildProcess(cmd)
 	cmd.Stdout = f
 	cmd.Stderr = f
 	if err := cmd.Start(); err != nil {
@@ -303,7 +322,13 @@ func (c *cluster) runChaosTestB() error {
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
 	select {
+	case <-ctx.Done():
+		signalProcessGroup(cmd.Process.Pid, syscall.SIGKILL)
+		<-done
+		return ctx.Err()
 	case waitErr := <-done:
 		if waitErr == nil {
 			return errors.New("val-23 exited 0 after consensus.db wipe; expected fail-closed error")
@@ -317,8 +342,8 @@ func (c *cluster) runChaosTestB() error {
 		last := lines[len(lines)-1]
 		fmt.Printf("[Chaos B] Verified fail-closed protection: val-23 refused to sign and exited (%v): %s\n", waitErr, last)
 		return nil
-	case <-time.After(15 * time.Second):
-		_ = syscall.Kill(cmd.Process.Pid, syscall.SIGKILL)
+	case <-timer.C:
+		signalProcessGroup(cmd.Process.Pid, syscall.SIGKILL)
 		<-done
 		return errors.New("val-23 stayed alive >15s after consensus.db wipe; expected fail-closed abort")
 	}
@@ -356,7 +381,7 @@ func fileContainsFromOffset(path string, offset int64, substrs ...string) (bool,
 	return false, "", nil
 }
 
-func (c *cluster) verifyFinalConvergence(excludeIdx int) (uint64, string, string, error) {
+func (c *cluster) verifyFinalConvergence(ctx context.Context, excludeIdx int) (uint64, string, string, error) {
 	heights := make([]uint64, 0, numValidators-1)
 	minH := ^uint64(0)
 	maxH := uint64(0)
@@ -364,7 +389,7 @@ func (c *cluster) verifyFinalConvergence(excludeIdx int) (uint64, string, string
 		if v.Index == excludeIdx {
 			continue
 		}
-		h, err := c.getHeight(v)
+		h, err := c.getHeight(ctx, v)
 		if err != nil {
 			return 0, "", "", errors.Wrapf(err, "GetChainMeta val-%02d", v.Index)
 		}
@@ -389,8 +414,8 @@ func (c *cluster) verifyFinalConvergence(excludeIdx int) (uint64, string, string
 		if err != nil {
 			return 0, "", "", err
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		resp, err := cli.GetBlockMetas(ctx, &iotexapi.GetBlockMetasRequest{
+		callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		resp, err := cli.GetBlockMetas(callCtx, &iotexapi.GetBlockMetasRequest{
 			Lookup: &iotexapi.GetBlockMetasRequest_ByIndex{
 				ByIndex: &iotexapi.GetBlockMetasByIndexRequest{
 					Start: minH,

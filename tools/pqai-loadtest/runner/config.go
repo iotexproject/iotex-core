@@ -97,6 +97,7 @@ type WorkloadStats struct {
 	AdversarialRejected        atomic.Uint64 `json:"adversarialRejected"`
 	AdversarialFailedOnChain   atomic.Uint64 `json:"adversarialFailedOnChain"`
 	AdversarialUnresolved      atomic.Uint64 `json:"adversarialUnresolved"`
+	AdversarialMismatched      atomic.Uint64 `json:"adversarialMismatched"`
 	AdversarialUnexpectedPass  atomic.Uint64 `json:"adversarialUnexpectedPass"`
 	InvariantFailures          atomic.Uint64 `json:"invariantFailures"`
 	TotalGasConsumed           atomic.Uint64 `json:"totalGasConsumed"`
@@ -105,10 +106,12 @@ type WorkloadStats struct {
 	BunkerSchemesBroken        atomic.Uint64 `json:"bunkerSchemesBroken"`
 	BunkerConservationVerified atomic.Bool   `json:"bunkerConservationVerified"`
 
-	latMu     sync.Mutex
-	latencies []time.Duration
-	errMu     sync.Mutex
-	errors    []string
+	latMu       sync.Mutex
+	latencies   []time.Duration
+	queueMu     sync.Mutex
+	queueDelays []time.Duration
+	errMu       sync.Mutex
+	errors      []string
 }
 
 // RecordLatency records a confirmation latency sample.
@@ -116,6 +119,13 @@ func (s *WorkloadStats) RecordLatency(d time.Duration) {
 	s.latMu.Lock()
 	s.latencies = append(s.latencies, d)
 	s.latMu.Unlock()
+}
+
+// RecordQueueDelay records a receipt tracker queue delay sample.
+func (s *WorkloadStats) RecordQueueDelay(d time.Duration) {
+	s.queueMu.Lock()
+	s.queueDelays = append(s.queueDelays, d)
+	s.queueMu.Unlock()
 }
 
 // RecordError records up to 50 diagnostic errors.
@@ -143,6 +153,17 @@ func (s *WorkloadStats) Snapshot() WorkloadSummary {
 		idx := int(float64(len(lats)-1) * pct)
 		return float64(lats[idx].Microseconds()) / 1000.0
 	}
+	s.queueMu.Lock()
+	qDelays := append([]time.Duration(nil), s.queueDelays...)
+	s.queueMu.Unlock()
+	sort.Slice(qDelays, func(i, j int) bool { return qDelays[i] < qDelays[j] })
+	pq := func(pct float64) float64 {
+		if len(qDelays) == 0 {
+			return 0
+		}
+		idx := int(float64(len(qDelays)-1) * pct)
+		return float64(qDelays[idx].Microseconds()) / 1000.0
+	}
 	s.errMu.Lock()
 	errs := append([]string(nil), s.errors...)
 	s.errMu.Unlock()
@@ -156,6 +177,7 @@ func (s *WorkloadStats) Snapshot() WorkloadSummary {
 		AdversarialRejected:        s.AdversarialRejected.Load(),
 		AdversarialFailedOnChain:   s.AdversarialFailedOnChain.Load(),
 		AdversarialUnresolved:      s.AdversarialUnresolved.Load(),
+		AdversarialMismatched:      s.AdversarialMismatched.Load(),
 		AdversarialUnexpectedPass:  s.AdversarialUnexpectedPass.Load(),
 		InvariantFailures:          s.InvariantFailures.Load(),
 		TotalGasConsumed:           s.TotalGasConsumed.Load(),
@@ -166,6 +188,8 @@ func (s *WorkloadStats) Snapshot() WorkloadSummary {
 		P50LatencyMs:               p(0.50),
 		P95LatencyMs:               p(0.95),
 		P99LatencyMs:               p(0.99),
+		P50QueueDelayMs:            pq(0.50),
+		P95QueueDelayMs:            pq(0.95),
 		Errors:                     errs,
 	}
 }
@@ -181,6 +205,7 @@ type WorkloadSummary struct {
 	AdversarialRejected        uint64   `json:"adversarialRejected"`
 	AdversarialFailedOnChain   uint64   `json:"adversarialFailedOnChain"`
 	AdversarialUnresolved      uint64   `json:"adversarialUnresolved"`
+	AdversarialMismatched      uint64   `json:"adversarialMismatched"`
 	AdversarialUnexpectedPass  uint64   `json:"adversarialUnexpectedPass"`
 	InvariantFailures          uint64   `json:"invariantFailures"`
 	TotalGasConsumed           uint64   `json:"totalGasConsumed"`
@@ -191,6 +216,8 @@ type WorkloadSummary struct {
 	P50LatencyMs               float64  `json:"p50LatencyMs"`
 	P95LatencyMs               float64  `json:"p95LatencyMs"`
 	P99LatencyMs               float64  `json:"p99LatencyMs"`
+	P50QueueDelayMs            float64  `json:"p50QueueDelayMs,omitempty"`
+	P95QueueDelayMs            float64  `json:"p95QueueDelayMs,omitempty"`
 	Errors                     []string `json:"errors,omitempty"`
 }
 
@@ -215,6 +242,7 @@ type Report struct {
 	TotalFailed            uint64            `json:"totalFailed"`
 	TotalAdvRejected       uint64            `json:"totalAdversarialRejected"`
 	TotalAdvUnresolved     uint64            `json:"totalAdversarialUnresolved"`
+	TotalAdvMismatched     uint64            `json:"totalAdversarialMismatched"`
 	TotalAdvUnexpected     uint64            `json:"totalAdversarialUnexpectedPass"`
 	TotalInvariantFailures uint64            `json:"totalInvariantFailures"`
 	TotalGasConsumed       uint64            `json:"totalGasConsumed"`
@@ -231,13 +259,18 @@ type Report struct {
 func (r *Report) HasFailures() bool {
 	return r.TotalFailed > 0 ||
 		r.TotalAdvUnexpected > 0 ||
+		r.TotalAdvMismatched > 0 ||
 		r.TotalInvariantFailures > 0 ||
 		!r.ConvergenceOK ||
 		len(r.FatalErrors) > 0
 }
 
-// FailureSummary returns a concise description of detected failure counts.
+// FailureSummary returns a concise description of detected failure counts and fatal errors.
 func (r *Report) FailureSummary() string {
-	return fmt.Sprintf("failed=%d advUnexpected=%d invariantFailures=%d advUnresolved=%d convergence=%v fatal=%d",
-		r.TotalFailed, r.TotalAdvUnexpected, r.TotalInvariantFailures, r.TotalAdvUnresolved, r.ConvergenceOK, len(r.FatalErrors))
+	base := fmt.Sprintf("failed=%d advUnexpected=%d advMismatched=%d invariantFailures=%d advUnresolved=%d convergence=%v fatal=%d",
+		r.TotalFailed, r.TotalAdvUnexpected, r.TotalAdvMismatched, r.TotalInvariantFailures, r.TotalAdvUnresolved, r.ConvergenceOK, len(r.FatalErrors))
+	if len(r.FatalErrors) > 0 {
+		return fmt.Sprintf("%s fatalErrors=[%s]", base, strings.Join(r.FatalErrors, "; "))
+	}
+	return base
 }

@@ -10,7 +10,10 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math/big"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,12 +21,16 @@ import (
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/staking/bucketguard"
 	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 	"github.com/iotexproject/iotex-core/v2/pkg/rv64im"
+	"github.com/iotexproject/iotex-core/v2/test/identityset"
 	"github.com/iotexproject/iotex-core/v2/tools/pqai-loadtest/fixtures"
 )
 
@@ -99,7 +106,7 @@ func TestInprocClusterSmoke(t *testing.T) {
 		Duration:      4 * time.Second,
 	})
 	require.NoError(t, err)
-	require.False(t, report.HasFailures(), report.FailureSummary())
+	require.False(t, report.HasFailures(), FormatReport(report, false))
 	require.True(t, report.ConvergenceOK)
 	require.Zero(t, report.TotalAdvUnexpected)
 	require.Zero(t, report.TotalAdvUnresolved)
@@ -268,4 +275,234 @@ func TestReadStakingAtHeightFiltersLaggingNodes(t *testing.T) {
 	}
 	resyncBucketGuardState(context.Background(), lagPool, bs)
 	r.Equal(uint64(4), bs.nonce)
+}
+
+type mockReceiptEndpoint struct {
+	iotexapi.APIServiceClient
+	calls   atomic.Int64
+	delay   time.Duration
+	err     error
+	receipt *iotextypes.Receipt
+	blkHash string
+}
+
+func (m *mockReceiptEndpoint) GetReceiptByAction(ctx context.Context, _ *iotexapi.GetReceiptByActionRequest, _ ...grpc.CallOption) (*iotexapi.GetReceiptByActionResponse, error) {
+	m.calls.Add(1)
+	if m.delay > 0 {
+		t := time.NewTimer(m.delay)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, ctx.Err()
+		case <-t.C:
+		}
+	}
+	if m.err != nil {
+		return nil, m.err
+	}
+	if m.receipt == nil {
+		return nil, status.Error(codes.NotFound, "not mined yet")
+	}
+	return &iotexapi.GetReceiptByActionResponse{
+		ReceiptInfo: &iotexapi.ReceiptInfo{
+			Receipt: m.receipt,
+			BlkHash: m.blkHash,
+		},
+	}, nil
+}
+
+func (m *mockReceiptEndpoint) GetAccount(_ context.Context, _ *iotexapi.GetAccountRequest, _ ...grpc.CallOption) (*iotexapi.GetAccountResponse, error) {
+	return &iotexapi.GetAccountResponse{AccountMeta: &iotextypes.AccountMeta{PendingNonce: 1}}, nil
+}
+
+func (m *mockReceiptEndpoint) SendAction(ctx context.Context, _ *iotexapi.SendActionRequest, _ ...grpc.CallOption) (*iotexapi.SendActionResponse, error) {
+	m.calls.Add(1)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if m.delay > 0 {
+		t := time.NewTimer(m.delay)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, ctx.Err()
+		case <-t.C:
+		}
+	}
+	if m.err != nil {
+		return nil, m.err
+	}
+	return &iotexapi.SendActionResponse{ActionHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, nil
+}
+
+func TestWaitReceiptDeprioritizesUnhealthyEndpointAndKeepsAffinity(t *testing.T) {
+	r := require.New(t)
+	stalled := &mockReceiptEndpoint{
+		delay: 3 * time.Second,
+		err:   status.Error(codes.Unavailable, "stalled"),
+	}
+	healthy := &mockReceiptEndpoint{
+		receipt: &iotextypes.Receipt{Status: uint64(iotextypes.ReceiptStatus_Success), BlkHeight: 42},
+		blkHash: "0xbeef",
+	}
+
+	pool := &EndpointPool{
+		Endpoints: []string{"stalled:1", "healthy:2"},
+		Clients:   []iotexapi.APIServiceClient{stalled, healthy},
+	}
+
+	// Submission affinity: when healthy is preferred, stalled endpoint is not called at all.
+	start := time.Now()
+	rcpt, blk, err := pool.WaitReceiptFrom(context.Background(), healthy, "hash-1", 5*time.Second)
+	r.NoError(err)
+	r.Equal("0xbeef", blk)
+	r.Equal(uint64(42), rcpt.GetBlkHeight())
+	r.Less(time.Since(start), 200*time.Millisecond)
+	r.Equal(int64(0), stalled.calls.Load())
+
+	// Even when preferred is stalled, bounded hedge completes quickly and marks stalled unhealthy.
+	start = time.Now()
+	rcpt, _, err = pool.WaitReceiptFrom(context.Background(), stalled, "hash-2", 5*time.Second)
+	r.NoError(err)
+	r.Equal(uint64(42), rcpt.GetBlkHeight())
+	r.Less(time.Since(start), time.Second)
+	r.Equal(int64(1), stalled.calls.Load())
+
+	// Subsequent WaitReceipt calls and Next() must skip the cooled-down stalled endpoint!
+	for i := 0; i < 5; i++ {
+		r.Equal(healthy, pool.Next())
+		start = time.Now()
+		_, _, err = pool.WaitReceipt(context.Background(), fmt.Sprintf("hash-next-%d", i), 2*time.Second)
+		r.NoError(err)
+		r.Less(time.Since(start), 100*time.Millisecond)
+	}
+	r.Equal(int64(1), stalled.calls.Load(), "stalled endpoint must remain deprioritized during cooldown")
+}
+
+func TestAdversarialRejectionSpecificity(t *testing.T) {
+	r := require.New(t)
+	w, err := NewWallet(identityset.PrivateKey(0))
+	r.NoError(err)
+	act := action.NewTransfer(big.NewInt(1), w.AddrStr, nil)
+
+	blobExpect := AdversarialExpectation{
+		AllowSendReject:  true,
+		RejectSubstrings: []string{"blob transaction is disabled"},
+		AllowReceiptFail: false,
+	}
+
+	// 1. Exact matching SendAction rejection passes.
+	okClient := &mockReceiptEndpoint{
+		err: status.Error(codes.Internal, "invalid action type: blob transaction is disabled"),
+	}
+	okPool := &EndpointPool{Clients: []iotexapi.APIServiceClient{okClient}, ChainID: 1}
+	stOK := &WorkloadStats{Name: "ok-blob"}
+	SubmitAdversarialExpect(context.Background(), okPool, w, act, 20_000, big.NewInt(1), time.Second, stOK, blobExpect, "unexpected pass")
+	r.Equal(uint64(1), stOK.AdversarialSent.Load())
+	r.Equal(uint64(1), stOK.AdversarialRejected.Load())
+	r.Zero(stOK.AdversarialMismatched.Load())
+	r.Zero(stOK.InvariantFailures.Load())
+
+	// 2. Unrelated nonce / balance / pool rejections must NOT count as successful adversarial rejections!
+	for _, unrelatedMsg := range []string{
+		"nonce too low",
+		"not enough balance",
+		"already existed in pool",
+		"underpriced",
+	} {
+		t.Run("reject_unrelated_"+unrelatedMsg, func(t *testing.T) {
+			sr := require.New(t)
+			badCli := &mockReceiptEndpoint{err: status.Error(codes.Internal, unrelatedMsg)}
+			badPool := &EndpointPool{Clients: []iotexapi.APIServiceClient{badCli}, ChainID: 1}
+			st := &WorkloadStats{Name: unrelatedMsg}
+			SubmitAdversarialExpect(context.Background(), badPool, w, act, 20_000, big.NewInt(1), time.Second, st, blobExpect, "unexpected pass")
+			sr.Zero(st.AdversarialRejected.Load())
+			sr.Equal(uint64(1), st.AdversarialMismatched.Load())
+			sr.Equal(uint64(1), st.InvariantFailures.Load())
+			rep := &Report{ConvergenceOK: true, TotalAdvMismatched: st.AdversarialMismatched.Load(), TotalInvariantFailures: st.InvariantFailures.Load()}
+			sr.True(rep.HasFailures())
+		})
+	}
+
+	// 3. On-chain probe must reject SendAction errors and mismatched receipt statuses.
+	guardExpect := AdversarialExpectation{
+		AllowSendReject:  false,
+		AllowReceiptFail: true,
+		ReceiptStatuses:  []iotextypes.ReceiptStatus{iotextypes.ReceiptStatus_ErrGuardSignature},
+	}
+
+	sendRejectedCli := &mockReceiptEndpoint{err: status.Error(codes.InvalidArgument, "some send error")}
+	stSendRej := &WorkloadStats{Name: "unexpected-send-reject"}
+	SubmitAdversarialExpect(context.Background(), &EndpointPool{Clients: []iotexapi.APIServiceClient{sendRejectedCli}, ChainID: 1}, w, act, 20_000, big.NewInt(1), time.Second, stSendRej, guardExpect, "unexpected pass")
+	r.Zero(stSendRej.AdversarialRejected.Load())
+	r.Equal(uint64(1), stSendRej.AdversarialMismatched.Load())
+	r.Equal(uint64(1), stSendRej.InvariantFailures.Load())
+
+	wrongStatusCli := &mockReceiptEndpoint{
+		receipt: &iotextypes.Receipt{Status: uint64(iotextypes.ReceiptStatus_ErrOutOfGas)},
+	}
+	stWrongStatus := &WorkloadStats{Name: "wrong-receipt-status"}
+	SubmitAdversarialExpect(context.Background(), &EndpointPool{Clients: []iotexapi.APIServiceClient{wrongStatusCli}, ChainID: 1}, w, act, 20_000, big.NewInt(1), time.Second, stWrongStatus, guardExpect, "unexpected pass")
+	r.Zero(stWrongStatus.AdversarialFailedOnChain.Load())
+	r.Equal(uint64(1), stWrongStatus.AdversarialMismatched.Load())
+	r.Equal(uint64(1), stWrongStatus.InvariantFailures.Load())
+
+	rightStatusCli := &mockReceiptEndpoint{
+		receipt: &iotextypes.Receipt{Status: uint64(iotextypes.ReceiptStatus_ErrGuardSignature)},
+	}
+	stRight := &WorkloadStats{Name: "right-receipt-status"}
+	SubmitAdversarialExpect(context.Background(), &EndpointPool{Clients: []iotexapi.APIServiceClient{rightStatusCli}, ChainID: 1}, w, act, 20_000, big.NewInt(1), time.Second, stRight, guardExpect, "unexpected pass")
+	r.Equal(uint64(1), stRight.AdversarialFailedOnChain.Load())
+	r.Zero(stRight.AdversarialMismatched.Load())
+	r.Zero(stRight.InvariantFailures.Load())
+
+	// 4. Transport unavailability must be flagged unresolved rather than rejected.
+	unavailCli := &mockReceiptEndpoint{err: status.Error(codes.Unavailable, "dial failed")}
+	stUnavail := &WorkloadStats{Name: "transport-unavail"}
+	r.False(ClassifySendRejection(stUnavail, blobExpect, "probe", unavailCli.err))
+	r.Equal(uint64(1), stUnavail.AdversarialUnresolved.Load())
+	r.Equal(uint64(1), stUnavail.InvariantFailures.Load())
+	r.Zero(stUnavail.AdversarialRejected.Load())
+}
+
+func TestSendSealedDeadlineExceededDegradesEndpoint(t *testing.T) {
+	r := require.New(t)
+	w, err := NewWallet(identityset.PrivateKey(0))
+	r.NoError(err)
+	elp := (&action.EnvelopeBuilder{}).
+		SetChainID(1).
+		SetNonce(1).
+		SetGasLimit(20_000).
+		SetGasPrice(big.NewInt(1)).
+		SetAction(action.NewTransfer(big.NewInt(1), w.AddrStr, nil)).
+		Build()
+	selp, err := action.Sign(elp, w.PriKey)
+	r.NoError(err)
+
+	stalled := &mockReceiptEndpoint{delay: 300 * time.Millisecond}
+	healthy := &mockReceiptEndpoint{}
+	pool := &EndpointPool{
+		Endpoints: []string{"stalled:1", "healthy:2"},
+		Clients:   []iotexapi.APIServiceClient{stalled, healthy},
+		ChainID:   1,
+	}
+
+	// Explicit cancellation must NOT degrade an endpoint (both remain eligible in round-robin).
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = pool.SendSealed(cancelCtx, healthy, selp)
+	r.ErrorIs(err, context.Canceled)
+	seen := map[iotexapi.APIServiceClient]bool{}
+	for i := 0; i < 4; i++ {
+		seen[pool.Next()] = true
+	}
+	r.True(seen[stalled] && seen[healthy], "both endpoints should remain healthy after caller cancellation")
+	// Per-RPC deadline exhaustion on a stalled endpoint must cool it down and steer subsequent traffic to healthy.
+	rpcCtx, rpcCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	_, err = pool.SendSealed(rpcCtx, stalled, selp)
+	rpcCancel()
+	r.ErrorIs(err, context.DeadlineExceeded)
+	for i := 0; i < 6; i++ {
+		r.Equal(healthy, pool.Next(), "cooled-down endpoint stalled on RPC deadline must be skipped")
+	}
 }

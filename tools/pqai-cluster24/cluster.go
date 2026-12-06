@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -85,15 +86,19 @@ type validatorAccount struct {
 	SSHUser          string
 	SSHHost          string
 	SSHKey           string
+	KnownHostsPath   string
+	StrictKnownHosts bool
 	RemoteConfigPath string
 	RemoteDataDir    string
 	ServiceName      string
 
-	mu      sync.Mutex
-	stopped bool
-	cmd     *exec.Cmd
-	conn    *grpc.ClientConn
-	client  iotexapi.APIServiceClient
+	mu            sync.Mutex
+	stopped       bool
+	remoteStarted bool
+	cmd           *exec.Cmd
+	done          chan struct{}
+	conn          *grpc.ClientConn
+	client        iotexapi.APIServiceClient
 }
 
 type injectorAccount struct {
@@ -117,14 +122,19 @@ type remoteHostEntry struct {
 }
 
 type cluster struct {
-	repoRoot    string
-	workDir     string
-	serverBin   string
-	ioctlBin    string
-	genesisPath string
-	genesisCfg  genesis.Genesis
-	genesisHash [32]byte
-	remoteMode  bool
+	repoRoot         string
+	workDir          string
+	serverBin        string
+	ioctlBin         string
+	genesisPath      string
+	genesisCfg       genesis.Genesis
+	genesisHash      [32]byte
+	remoteMode       bool
+	sshKnownHosts    string
+	strictKnownHosts bool
+	sshPinMu         sync.Mutex
+	sshPinned        map[string]bool
+	receiptRR        atomic.Uint64
 
 	stageAHeight uint64
 	dualHeight   uint64
@@ -134,19 +144,58 @@ type cluster struct {
 	injectors  []*injectorAccount
 }
 
-func newCluster(repoRoot, workDir, serverBin, ioctlBin, hostsFile string, stageA, dual, pure uint64) (*cluster, error) {
-	if err := os.MkdirAll(workDir, 0o755); err != nil {
+func resolveSSHConfig(workDir, sshKnownHosts string) (string, bool, error) {
+	if sshKnownHosts != "" {
+		absPath, err := filepath.Abs(sshKnownHosts)
+		if err != nil {
+			return "", false, errors.Wrap(err, "resolve --ssh-known-hosts")
+		}
+		info, err := os.Stat(absPath)
+		if err != nil {
+			return "", false, errors.Wrapf(err, "stat --ssh-known-hosts %s", absPath)
+		}
+		if info.IsDir() {
+			return "", false, fmt.Errorf("--ssh-known-hosts %s is a directory", absPath)
+		}
+		return absPath, true, nil
+	}
+	kh := filepath.Join(workDir, "known_hosts")
+	f, err := os.OpenFile(kh, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return "", false, errors.Wrapf(err, "create known_hosts %s", kh)
+	}
+	if err := f.Close(); err != nil {
+		return "", false, err
+	}
+	if err := os.Chmod(kh, 0o600); err != nil {
+		return "", false, err
+	}
+	return kh, false, nil
+}
+
+func newCluster(repoRoot, workDir, serverBin, ioctlBin, hostsFile, sshKnownHosts string, stageA, dual, pure uint64) (*cluster, error) {
+	if err := os.MkdirAll(workDir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(workDir, 0o700); err != nil {
+		return nil, err
+	}
+	khPath, strictKH, err := resolveSSHConfig(workDir, sshKnownHosts)
+	if err != nil {
 		return nil, err
 	}
 	c := &cluster{
-		repoRoot:     repoRoot,
-		workDir:      workDir,
-		serverBin:    serverBin,
-		ioctlBin:     ioctlBin,
-		genesisPath:  filepath.Join(workDir, "genesis.yaml"),
-		stageAHeight: stageA,
-		dualHeight:   dual,
-		pureHeight:   pure,
+		repoRoot:         repoRoot,
+		workDir:          workDir,
+		serverBin:        serverBin,
+		ioctlBin:         ioctlBin,
+		genesisPath:      filepath.Join(workDir, "genesis.yaml"),
+		sshKnownHosts:    khPath,
+		strictKnownHosts: strictKH,
+		sshPinned:        make(map[string]bool),
+		stageAHeight:     stageA,
+		dualHeight:       dual,
+		pureHeight:       pure,
 	}
 
 	var remoteHosts map[int]remoteHostEntry
@@ -179,30 +228,42 @@ func newCluster(repoRoot, workDir, serverBin, ioctlBin, hostsFile string, stageA
 			return nil, err
 		}
 		vdir := filepath.Join(workDir, fmt.Sprintf("val-%02d", i))
-		if err := os.MkdirAll(vdir, 0o755); err != nil {
+		if err := os.MkdirAll(vdir, 0o700); err != nil {
+			return nil, err
+		}
+		if err := os.Chmod(vdir, 0o700); err != nil {
+			return nil, err
+		}
+		candGuardDir := filepath.Join(vdir, "candguard-keys")
+		if err := os.MkdirAll(candGuardDir, 0o700); err != nil {
+			return nil, err
+		}
+		if err := os.Chmod(candGuardDir, 0o700); err != nil {
 			return nil, err
 		}
 		v := &validatorAccount{
-			Index:           i,
-			Name:            fmt.Sprintf("val%02d", i),
-			PrivKey:         sk,
-			Addr:            addr,
-			CandID:          cid,
-			PeerID:          pid,
-			Host:            "127.0.0.1",
-			P2PPort:         baseP2PPort + i,
-			GRPCPort:        baseGRPCPort + i,
-			Web3Port:        baseWeb3Port + i,
-			WSPort:          baseWSPort + i,
-			StatsPort:       baseStatsPort + i,
-			Dir:             vdir,
-			ConfigPath:      filepath.Join(vdir, "config.yaml"),
-			PQTLSKeyPath:    filepath.Join(vdir, "pq-p2p-key.hex"),
-			QConKeyPath:     filepath.Join(vdir, "qcon-key.json"),
-			CandGuardKeyDir: filepath.Join(vdir, "candguard-keys"),
-			ConsensusDBPath: filepath.Join(vdir, "consensus.db"),
-			LogPath:         filepath.Join(vdir, "server.log"),
-			ServiceName:     "iotex-server",
+			Index:            i,
+			Name:             fmt.Sprintf("val%02d", i),
+			PrivKey:          sk,
+			Addr:             addr,
+			CandID:           cid,
+			PeerID:           pid,
+			Host:             "127.0.0.1",
+			P2PPort:          baseP2PPort + i,
+			GRPCPort:         baseGRPCPort + i,
+			Web3Port:         baseWeb3Port + i,
+			WSPort:           baseWSPort + i,
+			StatsPort:        baseStatsPort + i,
+			Dir:              vdir,
+			ConfigPath:       filepath.Join(vdir, "config.yaml"),
+			PQTLSKeyPath:     filepath.Join(vdir, "pq-p2p-key.hex"),
+			QConKeyPath:      filepath.Join(vdir, "qcon-key.json"),
+			CandGuardKeyDir:  candGuardDir,
+			ConsensusDBPath:  filepath.Join(vdir, "consensus.db"),
+			LogPath:          filepath.Join(vdir, "server.log"),
+			KnownHostsPath:   c.sshKnownHosts,
+			StrictKnownHosts: c.strictKnownHosts,
+			ServiceName:      "iotex-server",
 		}
 		if rh, ok := remoteHosts[i]; ok {
 			v.Host = rh.Host
@@ -267,14 +328,14 @@ func loadRemoteHosts(path string) ([]remoteHostEntry, error) {
 	return out, nil
 }
 
-func ensureBinaries(repoRoot, serverBin, ioctlBin, workDir string) (string, string, error) {
+func ensureBinaries(ctx context.Context, repoRoot, serverBin, ioctlBin, workDir string) (string, string, error) {
 	if serverBin == "" {
 		serverBin = filepath.Join(workDir, "bin", "iotex-server")
 		if err := os.MkdirAll(filepath.Dir(serverBin), 0o755); err != nil {
 			return "", "", err
 		}
 		fmt.Printf("Building iotex-server -> %s ...\n", serverBin)
-		cmd := exec.Command("go", "build", "-o", serverBin, "./server")
+		cmd := exec.CommandContext(ctx, "go", "build", "-o", serverBin, "./server")
 		cmd.Dir = repoRoot
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
@@ -288,7 +349,7 @@ func ensureBinaries(repoRoot, serverBin, ioctlBin, workDir string) (string, stri
 			return "", "", err
 		}
 		fmt.Printf("Building ioctl -> %s ...\n", ioctlBin)
-		cmd := exec.Command("go", "build", "-o", ioctlBin, "./tools/ioctl")
+		cmd := exec.CommandContext(ctx, "go", "build", "-o", ioctlBin, "./tools/ioctl")
 		cmd.Dir = repoRoot
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
@@ -316,6 +377,47 @@ func peerIDFromMasterKey(masterKey string) (string, error) {
 	return id.String(), nil
 }
 
+func writePrivateFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return os.Chmod(path, 0o600)
+}
+
 func generatePQTLSIdentityFile(path string) error {
 	seedLen := signer.SeedSize(pqcrypto.AlgSLHDSA192s)
 	seeds := make([]byte, seedLen)
@@ -323,7 +425,7 @@ func generatePQTLSIdentityFile(path string) error {
 	if _, err := io.ReadFull(rand.Reader, seeds); err != nil {
 		return err
 	}
-	return os.WriteFile(path, []byte(hex.EncodeToString(seeds)+"\n"), 0o600)
+	return writePrivateFile(path, []byte(hex.EncodeToString(seeds)+"\n"))
 }
 
 func (c *cluster) writeGenesisAndConfigs() error {
@@ -418,7 +520,7 @@ func (c *cluster) writeGenesisAndConfigs() error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(c.genesisPath, genYAML, 0o644); err != nil {
+	if err := writePrivateFile(c.genesisPath, genYAML); err != nil {
 		return err
 	}
 	gCfg, err := genesis.New(c.genesisPath)
@@ -595,7 +697,7 @@ func (c *cluster) writeValidatorConfig(v *validatorAccount, withQConKey bool, co
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(v.ConfigPath, raw, 0o644)
+	return writePrivateFile(v.ConfigPath, raw)
 }
 
 func (v *validatorAccount) sshTarget() string {
@@ -606,20 +708,69 @@ func (v *validatorAccount) sshTarget() string {
 }
 
 func (v *validatorAccount) sshArgs() []string {
-	args := []string{"-o", "StrictHostKeyChecking=no"}
+	mode := "accept-new"
+	if v.StrictKnownHosts {
+		mode = "yes"
+	}
+	args := []string{
+		"-o", "StrictHostKeyChecking=" + mode,
+	}
+	if v.KnownHostsPath != "" {
+		args = append(args, "-o", "UserKnownHostsFile="+v.KnownHostsPath)
+	}
 	if v.SSHKey != "" {
 		args = append(args, "-i", v.SSHKey)
 	}
 	return args
 }
 
-func (c *cluster) startValidator(v *validatorAccount) error {
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func (c *cluster) ensureSSHHostPinned(ctx context.Context, v *validatorAccount) error {
+	if v.StrictKnownHosts || v.SSHHost == "" {
+		return nil
+	}
+	target := v.sshTarget()
+	c.sshPinMu.Lock()
+	defer c.sshPinMu.Unlock()
+	if c.sshPinned[target] {
+		return nil
+	}
+	pinCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	args := append(v.sshArgs(), target, "true")
+	cmd := exec.CommandContext(pinCtx, "ssh", args...)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("pin ssh host key for val-%02d (%s): %v (%s)", v.Index, target, err, strings.TrimSpace(string(out)))
+	}
+	if v.KnownHostsPath != "" {
+		_ = os.Chmod(v.KnownHostsPath, 0o600)
+	}
+	c.sshPinned[target] = true
+	return nil
+}
+
+func (c *cluster) startValidator(ctx context.Context, v *validatorAccount) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if c.remoteMode {
 		if v.SSHHost == "" {
 			return fmt.Errorf("validator %d has no sshHost configured for lifecycle control", v.Index)
 		}
+		if err := c.ensureSSHHostPinned(ctx, v); err != nil {
+			return err
+		}
+		v.mu.Lock()
+		v.remoteStarted = true
+		v.mu.Unlock()
+		sshCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
 		args := append(v.sshArgs(), v.sshTarget(), "sudo systemctl start "+v.ServiceName)
-		cmd := exec.Command("ssh", args...)
+		cmd := exec.CommandContext(sshCtx, "ssh", args...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("remote start val-%02d: %v (%s)", v.Index, err, strings.TrimSpace(string(out)))
@@ -635,7 +786,7 @@ func (c *cluster) startValidator(v *validatorAccount) error {
 	if v.cmd != nil && v.cmd.Process != nil {
 		return fmt.Errorf("validator %d already running", v.Index)
 	}
-	f, err := os.OpenFile(v.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(v.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
@@ -644,31 +795,39 @@ func (c *cluster) startValidator(v *validatorAccount) error {
 		"-config-path", v.ConfigPath,
 		"-plugin", "gateway",
 	)
+	configureChildProcess(cmd)
 	cmd.Stdout = f
 	cmd.Stderr = f
 	if err := cmd.Start(); err != nil {
 		_ = f.Close()
 		return errors.Wrapf(err, "start val-%02d", v.Index)
 	}
+	done := make(chan struct{})
 	v.stopped = false
 	v.cmd = cmd
-	go func(c *exec.Cmd, logFile *os.File) {
+	v.done = done
+	go func(c *exec.Cmd, logFile *os.File, ch chan struct{}) {
 		_ = c.Wait()
 		_ = logFile.Close()
-	}(cmd, f)
+		close(ch)
+	}(cmd, f, done)
 	return nil
 }
 
-func (c *cluster) stopValidator(v *validatorAccount, kill bool) error {
+func (c *cluster) stopValidator(ctx context.Context, v *validatorAccount, kill bool) error {
 	v.mu.Lock()
 	v.stopped = true
 	if c.remoteMode {
+		wasStarted := v.remoteStarted
 		if v.conn != nil {
 			_ = v.conn.Close()
 			v.conn = nil
 			v.client = nil
 		}
 		v.mu.Unlock()
+		if !wasStarted {
+			return nil
+		}
 		if v.SSHHost == "" {
 			return fmt.Errorf("validator %d has no sshHost configured", v.Index)
 		}
@@ -676,8 +835,10 @@ func (c *cluster) stopValidator(v *validatorAccount, kill bool) error {
 		if kill {
 			sig = "kill -s SIGKILL"
 		}
+		sshCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
 		args := append(v.sshArgs(), v.sshTarget(), "sudo systemctl "+sig+" "+v.ServiceName)
-		cmd := exec.Command("ssh", args...)
+		cmd := exec.CommandContext(sshCtx, "ssh", args...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("remote stop val-%02d: %v (%s)", v.Index, err, strings.TrimSpace(string(out)))
@@ -686,6 +847,7 @@ func (c *cluster) stopValidator(v *validatorAccount, kill bool) error {
 	}
 
 	cmd := v.cmd
+	done := v.done
 	if cmd == nil || cmd.Process == nil {
 		v.mu.Unlock()
 		return nil
@@ -697,51 +859,126 @@ func (c *cluster) stopValidator(v *validatorAccount, kill bool) error {
 	}
 	pid := cmd.Process.Pid
 	v.cmd = nil
+	v.done = nil
 	v.mu.Unlock()
 
 	if kill {
-		_ = syscall.Kill(pid, syscall.SIGKILL)
+		signalProcessGroup(pid, syscall.SIGKILL)
 	} else {
-		_ = syscall.Kill(pid, syscall.SIGTERM)
+		signalProcessGroup(pid, syscall.SIGTERM)
 	}
-	deadline := time.Now().Add(15 * time.Second)
+	waitGrace := 12 * time.Second
+	if dl, ok := ctx.Deadline(); ok {
+		if rem := time.Until(dl) - 2*time.Second; rem > 0 && rem < waitGrace {
+			waitGrace = rem
+		} else if rem <= 0 {
+			waitGrace = time.Second
+		}
+	}
+	if done != nil {
+		timer := time.NewTimer(waitGrace)
+		select {
+		case <-done:
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+		signalProcessGroup(pid, syscall.SIGKILL)
+		killTimer := time.NewTimer(3 * time.Second)
+		select {
+		case <-done:
+		case <-killTimer.C:
+		}
+		killTimer.Stop()
+		return nil
+	}
+	deadline := time.Now().Add(waitGrace)
 	for time.Now().Before(deadline) {
 		if err := syscall.Kill(pid, 0); err != nil {
 			return nil
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	_ = syscall.Kill(pid, syscall.SIGKILL)
+	signalProcessGroup(pid, syscall.SIGKILL)
 	time.Sleep(200 * time.Millisecond)
 	return nil
 }
 
-func (c *cluster) stopAll() {
+// StopAll stops all validator processes or remote services within a bounded timeout.
+func (c *cluster) StopAll() {
+	stopCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
 	var wg sync.WaitGroup
 	for _, v := range c.validators {
+		if v == nil {
+			continue
+		}
 		wg.Add(1)
 		go func(val *validatorAccount) {
 			defer wg.Done()
-			_ = c.stopValidator(val, false)
+			_ = c.stopValidator(stopCtx, val, false)
 		}(v)
 	}
 	wg.Wait()
 }
 
-func (c *cluster) scpToRemote(v *validatorAccount, localPath, remotePath string) error {
+func (c *cluster) stopAll() {
+	c.StopAll()
+}
+
+func (c *cluster) scpToRemote(ctx context.Context, v *validatorAccount, localPath, remotePath string) error {
 	if v.SSHHost == "" {
 		return fmt.Errorf("validator %d has no sshHost configured for scp", v.Index)
 	}
-	args := append(v.sshArgs(), localPath, v.sshTarget()+":"+remotePath)
-	cmd := exec.Command("scp", args...)
-	out, err := cmd.CombinedOutput()
+	if err := os.Chmod(localPath, 0o600); err != nil {
+		return fmt.Errorf("chmod local %s: %w", localPath, err)
+	}
+	if err := c.ensureSSHHostPinned(ctx, v); err != nil {
+		return err
+	}
+	remoteDir := filepath.Dir(remotePath)
+	remoteTmp := fmt.Sprintf("%s/.%s.tmp.%d.%d", remoteDir, filepath.Base(remotePath), os.Getpid(), time.Now().UnixNano())
+	prepCmd := fmt.Sprintf("umask 077 && mkdir -p %s && chmod 700 %s && install -m 600 /dev/null %s",
+		shellQuote(remoteDir), shellQuote(remoteDir), shellQuote(remoteTmp))
+	prepCtx, prepCancel := context.WithTimeout(ctx, 15*time.Second)
+	prepOut, err := exec.CommandContext(prepCtx, "ssh", append(v.sshArgs(), v.sshTarget(), prepCmd)...).CombinedOutput()
+	prepCancel()
 	if err != nil {
-		return fmt.Errorf("scp %s -> val-%02d:%s: %v (%s)", localPath, v.Index, remotePath, err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("prepare remote path val-%02d:%s: %v (%s)", v.Index, remotePath, err, strings.TrimSpace(string(prepOut)))
+	}
+
+	scpCtx, scpCancel := context.WithTimeout(ctx, 30*time.Second)
+	scpArgs := append(v.sshArgs(), "-p", localPath, v.sshTarget()+":"+remoteTmp)
+	scpOut, err := exec.CommandContext(scpCtx, "scp", scpArgs...).CombinedOutput()
+	scpCancel()
+	if err != nil {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = exec.CommandContext(cleanCtx, "ssh", append(v.sshArgs(), v.sshTarget(), "rm -f "+shellQuote(remoteTmp))...).Run()
+		cleanCancel()
+		return fmt.Errorf("scp %s -> val-%02d:%s: %v (%s)", localPath, v.Index, remotePath, err, strings.TrimSpace(string(scpOut)))
+	}
+
+	finCmd := fmt.Sprintf("chmod 600 %s && mv -f %s %s", shellQuote(remoteTmp), shellQuote(remoteTmp), shellQuote(remotePath))
+	finCtx, finCancel := context.WithTimeout(ctx, 15*time.Second)
+	finOut, err := exec.CommandContext(finCtx, "ssh", append(v.sshArgs(), v.sshTarget(), finCmd)...).CombinedOutput()
+	finCancel()
+	if err != nil {
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = exec.CommandContext(cleanCtx, "ssh", append(v.sshArgs(), v.sshTarget(), "rm -f "+shellQuote(remoteTmp))...).Run()
+		cleanCancel()
+		return fmt.Errorf("finalize remote permissions val-%02d:%s: %v (%s)", v.Index, remotePath, err, strings.TrimSpace(string(finOut)))
 	}
 	return nil
 }
 
-func (c *cluster) deployAndStartRemoteAll() error {
+func (c *cluster) deployAndStartRemoteAll(ctx context.Context) error {
+	if !c.strictKnownHosts {
+		for _, val := range c.validators {
+			if err := c.ensureSSHHostPinned(ctx, val); err != nil {
+				return err
+			}
+		}
+	}
 	var wg sync.WaitGroup
 	errs := make(chan error, numValidators)
 	for _, val := range c.validators {
@@ -749,15 +986,15 @@ func (c *cluster) deployAndStartRemoteAll() error {
 		go func(v *validatorAccount) {
 			defer wg.Done()
 			remoteBase := filepath.Dir(v.RemoteConfigPath)
-			if err := c.scpToRemote(v, c.genesisPath, filepath.Join(remoteBase, "genesis.yaml")); err != nil {
+			if err := c.scpToRemote(ctx, v, c.genesisPath, filepath.Join(remoteBase, "genesis.yaml")); err != nil {
 				errs <- err
 				return
 			}
-			if err := c.scpToRemote(v, v.ConfigPath, v.RemoteConfigPath); err != nil {
+			if err := c.scpToRemote(ctx, v, v.ConfigPath, v.RemoteConfigPath); err != nil {
 				errs <- err
 				return
 			}
-			if err := c.scpToRemote(v, v.PQTLSKeyPath, filepath.Join(remoteBase, "pq-p2p-key.hex")); err != nil {
+			if err := c.scpToRemote(ctx, v, v.PQTLSKeyPath, filepath.Join(remoteBase, "pq-p2p-key.hex")); err != nil {
 				errs <- err
 				return
 			}
@@ -770,31 +1007,45 @@ func (c *cluster) deployAndStartRemoteAll() error {
 			return err
 		}
 	}
-	return c.startAllWaves()
+	return c.startAllWaves(ctx)
 }
 
-func (c *cluster) startAllLocal() error {
+func (c *cluster) startAllLocal(ctx context.Context) error {
 	if c.remoteMode {
 		return nil
 	}
-	return c.startAllWaves()
+	return c.startAllWaves(ctx)
 }
 
-func (c *cluster) startAllWaves() error {
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (c *cluster) startAllWaves(ctx context.Context) error {
 	// Start bootnode val-00 first, wait briefly for port bind, then start val-01..23.
-	if err := c.startValidator(c.validators[0]); err != nil {
+	if err := c.startValidator(ctx, c.validators[0]); err != nil {
 		return err
 	}
-	if err := c.waitForGRPCPort(c.validators[0], 30*time.Second); err != nil {
+	if err := c.waitForGRPCPort(ctx, c.validators[0], 30*time.Second); err != nil {
 		return err
 	}
 	for i := 1; i <= 2; i++ {
-		if err := c.startValidator(c.validators[i]); err != nil {
+		if err := c.startValidator(ctx, c.validators[i]); err != nil {
 			return err
 		}
 	}
 	for i := 1; i <= 2; i++ {
-		if err := c.waitForGRPCPort(c.validators[i], 30*time.Second); err != nil {
+		if err := c.waitForGRPCPort(ctx, c.validators[i], 30*time.Second); err != nil {
 			return err
 		}
 	}
@@ -804,10 +1055,12 @@ func (c *cluster) startAllWaves() error {
 			waveEnd = numValidators
 		}
 		for i := waveStart; i < waveEnd; i++ {
-			if err := c.startValidator(c.validators[i]); err != nil {
+			if err := c.startValidator(ctx, c.validators[i]); err != nil {
 				return err
 			}
-			time.Sleep(1000 * time.Millisecond)
+			if err := sleepContext(ctx, 1000*time.Millisecond); err != nil {
+				return err
+			}
 		}
 		var wg sync.WaitGroup
 		errs := make(chan error, waveEnd-waveStart)
@@ -815,7 +1068,7 @@ func (c *cluster) startAllWaves() error {
 			wg.Add(1)
 			go func(val *validatorAccount) {
 				defer wg.Done()
-				if err := c.waitForGRPCPort(val, 45*time.Second); err != nil {
+				if err := c.waitForGRPCPort(ctx, val, 45*time.Second); err != nil {
 					errs <- err
 				}
 			}(c.validators[i])
@@ -827,7 +1080,9 @@ func (c *cluster) startAllWaves() error {
 				return err
 			}
 		}
-		time.Sleep(2500 * time.Millisecond)
+		if err := sleepContext(ctx, 2500*time.Millisecond); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -859,47 +1114,55 @@ func (c *cluster) grpcClient(v *validatorAccount) (iotexapi.APIServiceClient, er
 	return v.client, nil
 }
 
-func (c *cluster) waitForGRPCPort(v *validatorAccount, timeout time.Duration) error {
+func (c *cluster) waitForGRPCPort(ctx context.Context, v *validatorAccount, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		cli, err := c.grpcClient(v)
 		if err == nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_, err = cli.GetChainMeta(ctx, &iotexapi.GetChainMetaRequest{})
+			callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			_, err = cli.GetChainMeta(callCtx, &iotexapi.GetChainMetaRequest{})
 			cancel()
 			if err == nil {
 				return nil
 			}
 		}
-		time.Sleep(250 * time.Millisecond)
+		if err := sleepContext(ctx, 250*time.Millisecond); err != nil {
+			return err
+		}
 	}
 	return fmt.Errorf("timeout waiting for val-%02d gRPC (%s)", v.Index, v.remoteEndpoint())
 }
 
-func (c *cluster) getHeight(v *validatorAccount) (uint64, error) {
+func (c *cluster) getHeight(ctx context.Context, v *validatorAccount) (uint64, error) {
 	cli, err := c.grpcClient(v)
 	if err != nil {
 		return 0, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	resp, err := cli.GetChainMeta(ctx, &iotexapi.GetChainMetaRequest{})
+	resp, err := cli.GetChainMeta(callCtx, &iotexapi.GetChainMetaRequest{})
 	if err != nil {
 		return 0, err
 	}
 	return resp.GetChainMeta().GetHeight(), nil
 }
 
-func (c *cluster) waitForAllHeight(target uint64, timeout time.Duration, skip map[int]bool) error {
+func (c *cluster) waitForAllHeight(ctx context.Context, target uint64, timeout time.Duration, skip map[int]bool) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		minH := ^uint64(0)
 		allReady := true
 		for _, v := range c.validators {
 			if skip[v.Index] {
 				continue
 			}
-			h, err := c.getHeight(v)
+			h, err := c.getHeight(ctx, v)
 			if err != nil {
 				allReady = false
 				break
@@ -914,20 +1177,25 @@ func (c *cluster) waitForAllHeight(target uint64, timeout time.Duration, skip ma
 		if allReady {
 			return nil
 		}
-		time.Sleep(500 * time.Millisecond)
+		if err := sleepContext(ctx, 500*time.Millisecond); err != nil {
+			return err
+		}
 	}
 	return fmt.Errorf("timeout waiting for cluster to reach height %d", target)
 }
 
-func (c *cluster) waitForAnyHeight(target uint64, timeout time.Duration, skip map[int]bool) (uint64, error) {
+func (c *cluster) waitForAnyHeight(ctx context.Context, target uint64, timeout time.Duration, skip map[int]bool) (uint64, error) {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		var maxH uint64
 		for _, v := range c.validators {
 			if skip[v.Index] {
 				continue
 			}
-			h, err := c.getHeight(v)
+			h, err := c.getHeight(ctx, v)
 			if err == nil && h > maxH {
 				maxH = h
 			}
@@ -935,26 +1203,28 @@ func (c *cluster) waitForAnyHeight(target uint64, timeout time.Duration, skip ma
 		if maxH >= target {
 			return maxH, nil
 		}
-		time.Sleep(400 * time.Millisecond)
+		if err := sleepContext(ctx, 400*time.Millisecond); err != nil {
+			return 0, err
+		}
 	}
 	return 0, fmt.Errorf("timeout waiting for any validator to reach height %d", target)
 }
 
-func (c *cluster) accountNonce(v *validatorAccount, addr string) (uint64, error) {
+func (c *cluster) accountNonce(ctx context.Context, v *validatorAccount, addr string) (uint64, error) {
 	cli, err := c.grpcClient(v)
 	if err != nil {
 		return 0, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	resp, err := cli.GetAccount(ctx, &iotexapi.GetAccountRequest{Address: addr})
+	resp, err := cli.GetAccount(callCtx, &iotexapi.GetAccountRequest{Address: addr})
 	if err != nil {
 		return 0, err
 	}
 	return resp.GetAccountMeta().GetPendingNonce(), nil
 }
 
-func (c *cluster) sendEnvelope(v *validatorAccount, elp action.Envelope, sk crypto.PrivateKey) (string, error) {
+func (c *cluster) sendEnvelope(ctx context.Context, v *validatorAccount, elp action.Envelope, sk crypto.PrivateKey) (string, error) {
 	selp, err := action.Sign(elp, sk)
 	if err != nil {
 		return "", err
@@ -963,24 +1233,35 @@ func (c *cluster) sendEnvelope(v *validatorAccount, elp action.Envelope, sk cryp
 	if err != nil {
 		return "", err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	resp, err := cli.SendAction(ctx, &iotexapi.SendActionRequest{Action: selp.Proto()})
+	resp, err := cli.SendAction(callCtx, &iotexapi.SendActionRequest{Action: selp.Proto()})
 	if err != nil {
 		return "", err
 	}
 	return resp.GetActionHash(), nil
 }
 
-func (c *cluster) waitReceiptSuccess(v *validatorAccount, actionHash string, timeout time.Duration) (*iotextypes.Receipt, error) {
+func (c *cluster) isValidatorRunning(v *validatorAccount) bool {
+	if v == nil {
+		return false
+	}
+	v.mu.Lock()
+	running := !v.stopped && (c.remoteMode || (v.cmd != nil && v.cmd.Process != nil))
+	v.mu.Unlock()
+	return running
+}
+
+func (c *cluster) waitReceiptSuccess(ctx context.Context, v *validatorAccount, actionHash string, timeout time.Duration) (*iotextypes.Receipt, error) {
 	cli, err := c.grpcClient(v)
 	if err != nil {
 		return nil, err
 	}
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		resp, err := cli.GetReceiptByAction(ctx, &iotexapi.GetReceiptByActionRequest{ActionHash: actionHash})
+	lookupCtx, lookupCancel := context.WithTimeout(ctx, timeout)
+	defer lookupCancel()
+	for lookupCtx.Err() == nil {
+		callCtx, cancel := context.WithTimeout(lookupCtx, 3*time.Second)
+		resp, err := cli.GetReceiptByAction(callCtx, &iotexapi.GetReceiptByActionRequest{ActionHash: actionHash})
 		cancel()
 		if err == nil && resp.GetReceiptInfo() != nil && resp.GetReceiptInfo().GetReceipt() != nil {
 			r := resp.GetReceiptInfo().GetReceipt()
@@ -989,19 +1270,82 @@ func (c *cluster) waitReceiptSuccess(v *validatorAccount, actionHash string, tim
 			}
 			return r, nil
 		}
-		time.Sleep(300 * time.Millisecond)
+		if err := sleepContext(lookupCtx, 300*time.Millisecond); err != nil {
+			break
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	return nil, fmt.Errorf("timeout waiting for receipt %s", actionHash)
 }
 
-func (c *cluster) blockHashAt(v *validatorAccount, height uint64) ([32]byte, error) {
+func (c *cluster) waitReceiptAcrossHealthy(ctx context.Context, preferred *validatorAccount, actionHash string, timeout time.Duration) (*iotextypes.Receipt, error) {
+	if len(c.validators) == 0 {
+		return nil, fmt.Errorf("no validators configured")
+	}
+	lookupCtx, lookupCancel := context.WithTimeout(ctx, timeout)
+	defer lookupCancel()
+	for lookupCtx.Err() == nil {
+		candidates := make([]*validatorAccount, 0, len(c.validators))
+		if preferred != nil && c.isValidatorRunning(preferred) {
+			candidates = append(candidates, preferred)
+		}
+		start := int(c.receiptRR.Add(1)-1) % len(c.validators)
+		for i := 0; i < len(c.validators); i++ {
+			cand := c.validators[(start+i)%len(c.validators)]
+			if cand == preferred || !c.isValidatorRunning(cand) {
+				continue
+			}
+			candidates = append(candidates, cand)
+		}
+		if len(candidates) == 0 {
+			for i := 0; i < len(c.validators); i++ {
+				if cand := c.validators[(start+i)%len(c.validators)]; cand != nil {
+					candidates = append(candidates, cand)
+				}
+			}
+		}
+		for _, cand := range candidates {
+			if lookupCtx.Err() != nil {
+				break
+			}
+			cli, err := c.grpcClient(cand)
+			if err != nil {
+				continue
+			}
+			callCtx, cancel := context.WithTimeout(lookupCtx, 2*time.Second)
+			resp, err := cli.GetReceiptByAction(callCtx, &iotexapi.GetReceiptByActionRequest{ActionHash: actionHash})
+			cancel()
+			if err == nil && resp.GetReceiptInfo() != nil && resp.GetReceiptInfo().GetReceipt() != nil {
+				r := resp.GetReceiptInfo().GetReceipt()
+				if r.GetStatus() != uint64(iotextypes.ReceiptStatus_Success) {
+					return r, fmt.Errorf("action %s failed receipt status=%d revert=%s", actionHash, r.GetStatus(), r.GetExecutionRevertMsg())
+				}
+				return r, nil
+			}
+		}
+		if lookupCtx.Err() != nil {
+			break
+		}
+		if err := sleepContext(lookupCtx, 300*time.Millisecond); err != nil {
+			break
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return nil, fmt.Errorf("timeout waiting for receipt %s", actionHash)
+}
+
+func (c *cluster) blockHashAt(ctx context.Context, v *validatorAccount, height uint64) ([32]byte, error) {
 	cli, err := c.grpcClient(v)
 	if err != nil {
 		return [32]byte{}, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	resp, err := cli.GetBlockMetas(ctx, &iotexapi.GetBlockMetasRequest{
+	resp, err := cli.GetBlockMetas(callCtx, &iotexapi.GetBlockMetasRequest{
 		Lookup: &iotexapi.GetBlockMetasRequest_ByIndex{
 			ByIndex: &iotexapi.GetBlockMetasByIndexRequest{
 				Start: height,
@@ -1025,14 +1369,14 @@ func (c *cluster) blockHashAt(v *validatorAccount, height uint64) ([32]byte, err
 	return out, nil
 }
 
-func (c *cluster) getRawBlocks(v *validatorAccount, start, count uint64) ([]*iotextypes.Block, error) {
+func (c *cluster) getRawBlocks(ctx context.Context, v *validatorAccount, start, count uint64) ([]*iotextypes.Block, error) {
 	cli, err := c.grpcClient(v)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	resp, err := cli.GetRawBlocks(ctx, &iotexapi.GetRawBlocksRequest{
+	resp, err := cli.GetRawBlocks(callCtx, &iotexapi.GetRawBlocksRequest{
 		StartHeight:  start,
 		Count:        count,
 		WithReceipts: false,
@@ -1048,8 +1392,10 @@ func (c *cluster) getRawBlocks(v *validatorAccount, start, count uint64) ([]*iot
 	return blks, nil
 }
 
-func (c *cluster) runIoctlJSON(args ...string) ([]byte, error) {
-	cmd := exec.Command(c.ioctlBin, args...)
+func (c *cluster) runIoctlJSON(ctx context.Context, args ...string) ([]byte, error) {
+	cmdCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, c.ioctlBin, args...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return out, fmt.Errorf("ioctl %v failed: %v (%s)", args, err, strings.TrimSpace(string(out)))

@@ -21,6 +21,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/iotexproject/iotex-address/address"
+	"github.com/iotexproject/iotex-proto/golang/iotexapi"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 
 	"github.com/iotexproject/iotex-core/v2/action"
@@ -77,10 +78,12 @@ func RunTPSFloodWorkload(
 	// Buffered channel of action dispatch ticks paced at cfg.APS.
 	ticks := make(chan uint64, max(activeWorkers*4, 64))
 	type inflightTx struct {
-		hash   string
-		sender string
-		nonce  uint64
-		sent   time.Time
+		hash       string
+		sender     string
+		nonce      uint64
+		ep         iotexapi.APIServiceClient
+		sent       time.Time
+		enqueuedAt time.Time
 	}
 	pendingCh := make(chan inflightTx, max(cfg.APS*20, 4096))
 
@@ -99,11 +102,12 @@ func RunTPSFloodWorkload(
 		go func() {
 			defer receiptWG.Done()
 			for tx := range pendingCh {
-				rcpt, _, rerr := pool.WaitReceipt(drainCtx, tx.hash, settleDur)
+				stats.RecordQueueDelay(time.Since(tx.enqueuedAt))
+				rcpt, _, rerr := pool.WaitReceiptFrom(drainCtx, tx.ep, tx.hash, settleDur)
 				if rerr != nil || rcpt == nil {
 					stats.TxFailed.Add(1)
 					stats.InvariantFailures.Add(1)
-					diag := FormatTimeoutDiag(drainCtx, pool, tx.sender, tx.nonce, tx.hash, nil)
+					diag := FormatTimeoutDiag(drainCtx, pool, tx.sender, tx.nonce, tx.hash, tx.ep)
 					if rerr != nil {
 						stats.RecordError(fmt.Errorf("tps tx %s %s: %w", tx.hash, diag, rerr))
 					} else {
@@ -240,8 +244,9 @@ func RunTPSFloodWorkload(
 
 				stats.TxCreated.Add(1)
 				sentAt := time.Now()
+				epClient := pool.Next()
 				rpcCtx, rpcCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				actHash, err := pool.SendSealed(rpcCtx, nil, selp)
+				actHash, err := pool.SendSealed(rpcCtx, epClient, selp)
 				rpcCancel()
 				if err != nil {
 					if strings.Contains(err.Error(), "nonce") || strings.Contains(err.Error(), "Nonce") {
@@ -259,7 +264,7 @@ func RunTPSFloodWorkload(
 				sender.UnlockSend()
 				stats.TxAccepted.Add(1)
 				select {
-				case pendingCh <- inflightTx{hash: actHash, sender: sender.AddrStr, nonce: n, sent: sentAt}:
+				case pendingCh <- inflightTx{hash: actHash, sender: sender.AddrStr, nonce: n, ep: epClient, sent: sentAt, enqueuedAt: time.Now()}:
 				case <-drainCtx.Done():
 					stats.TxFailed.Add(1)
 					stats.InvariantFailures.Add(1)

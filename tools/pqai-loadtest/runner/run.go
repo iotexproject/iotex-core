@@ -111,7 +111,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 		}
 	}
 
-	// Pre-generate real XMSS keys before starting the timed load window.
+	// Pre-generate real XMSS keys and KZG fixture before starting the timed load window.
 	var xmssPK, xmssAltPK [52]byte
 	if cfg.Mode == ModeCandGuard || cfg.Mode == ModePQAIAll {
 		var xErr error
@@ -122,6 +122,11 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 		xmssAltPK, _, xErr = NewXMSSPubKey()
 		if xErr != nil {
 			return nil, fmt.Errorf("generate XMSS tree 2: %w", xErr)
+		}
+	}
+	if cfg.Mode == ModeKZGAdversarial || cfg.Mode == ModePQAIAll {
+		if _, kzgErr := prepareKZGFixture(); kzgErr != nil {
+			return nil, fmt.Errorf("prepare KZG fixture: %w", kzgErr)
 		}
 	}
 
@@ -302,6 +307,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 		report.TotalFailed += snap.TxFailed
 		report.TotalAdvRejected += snap.AdversarialRejected + snap.AdversarialFailedOnChain
 		report.TotalAdvUnresolved += snap.AdversarialUnresolved
+		report.TotalAdvMismatched += snap.AdversarialMismatched
 		report.TotalAdvUnexpected += snap.AdversarialUnexpectedPass
 		report.TotalInvariantFailures += snap.InvariantFailures
 		report.TotalGasConsumed += snap.TotalGasConsumed
@@ -322,8 +328,8 @@ func FormatReport(r *Report, asJSON bool) string {
 	sb.WriteString(fmt.Sprintf("=== PQAI Load Test Report (mode=%s, elapsed=%.2fs, height %d -> %d) ===\n",
 		r.Mode, r.ElapsedSeconds, r.StartHeight, r.EndHeight))
 	sb.WriteString(fmt.Sprintf("Endpoints (%d): %s\n", len(r.Endpoints), strings.Join(r.Endpoints, ", ")))
-	sb.WriteString(fmt.Sprintf("Totals: created=%d confirmed=%d failed=%d effectiveTPS=%.2f gas=%d advRejected=%d advUnresolved=%d advUnexpectedPass=%d invariantFailures=%d\n",
-		r.TotalCreated, r.TotalConfirmed, r.TotalFailed, r.EffectiveTPS, r.TotalGasConsumed, r.TotalAdvRejected, r.TotalAdvUnresolved, r.TotalAdvUnexpected, r.TotalInvariantFailures))
+	sb.WriteString(fmt.Sprintf("Totals: created=%d confirmed=%d failed=%d effectiveTPS=%.2f gas=%d advRejected=%d advUnresolved=%d advMismatched=%d advUnexpectedPass=%d invariantFailures=%d\n",
+		r.TotalCreated, r.TotalConfirmed, r.TotalFailed, r.EffectiveTPS, r.TotalGasConsumed, r.TotalAdvRejected, r.TotalAdvUnresolved, r.TotalAdvMismatched, r.TotalAdvUnexpected, r.TotalInvariantFailures))
 	sb.WriteString(fmt.Sprintf("Convergence: ok=%v height=%d hash=%s\n", r.ConvergenceOK, r.ConvergenceHeight, r.ConvergenceHash))
 	for _, nt := range r.NodeTips {
 		sb.WriteString(fmt.Sprintf("  node %-22s tip=%d hash=%s stateRoot=%s\n", nt.Endpoint, nt.Height, nt.BlockHash, nt.StateRoot))

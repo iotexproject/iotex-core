@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -40,7 +41,7 @@ import (
 
 // verifyStageAKZGSunset verifies on the live node RPC that both the 0x0a KZG
 // precompile and post-sunset EIP-4844 blob transactions are rejected.
-func (c *cluster) verifyStageAKZGSunset() error {
+func (c *cluster) verifyStageAKZGSunset(ctx context.Context) error {
 	v := c.validators[0]
 	cli, err := c.grpcClient(v)
 	if err != nil {
@@ -72,7 +73,7 @@ func (c *cluster) verifyStageAKZGSunset() error {
 	kzgInput = append(kzgInput, vecCommit[:]...)
 	kzgInput = append(kzgInput, vecProof[:]...)
 	kzgExec := action.NewExecution(kzgAddr.String(), big.NewInt(0), kzgInput)
-	nonce, err := c.accountNonce(v, inj.Addr.String())
+	nonce, err := c.accountNonce(ctx, v, inj.Addr.String())
 	if err != nil {
 		return err
 	}
@@ -83,8 +84,8 @@ func (c *cluster) verifyStageAKZGSunset() error {
 		SetChainID(chainID).
 		SetAction(kzgExec).
 		Build()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	readResp, readErr := cli.ReadContract(ctx, &iotexapi.ReadContractRequest{
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	readResp, readErr := cli.ReadContract(readCtx, &iotexapi.ReadContractRequest{
 		Execution:     kzgExec.Proto(),
 		CallerAddress: inj.Addr.String(),
 		GasLimit:      200000,
@@ -104,11 +105,11 @@ func (c *cluster) verifyStageAKZGSunset() error {
 	}
 
 	// Also submit an on-chain execution targeting 0x0a and verify an explicit failed receipt.
-	h, sendErr := c.sendEnvelope(v, elp, inj.PrivKey)
+	h, sendErr := c.sendEnvelope(ctx, v, elp, inj.PrivKey)
 	if sendErr != nil {
 		return errors.Wrap(sendErr, "send on-chain 0x0a KZG precompile tx")
 	}
-	r, rErr := c.waitReceiptSuccess(v, h, 20*time.Second)
+	r, rErr := c.waitReceiptSuccess(ctx, v, h, 20*time.Second)
 	if r == nil {
 		return errors.Wrap(rErr, "0x0a KZG precompile receipt unavailable")
 	}
@@ -132,7 +133,7 @@ func (c *cluster) verifyStageAKZGSunset() error {
 		Commitments: []kzg4844.Commitment{commit},
 		Proofs:      []kzg4844.Proof{proof},
 	}
-	nonce, err = c.accountNonce(v, inj.Addr.String())
+	nonce, err = c.accountNonce(ctx, v, inj.Addr.String())
 	if err != nil {
 		return err
 	}
@@ -146,7 +147,7 @@ func (c *cluster) verifyStageAKZGSunset() error {
 		SetBlobTxData(uint256.NewInt(15), sidecar.BlobHashes(), sidecar).
 		SetAction(blobExec).
 		Build()
-	if _, err := c.sendEnvelope(v, blobElp, inj.PrivKey); err == nil {
+	if _, err := c.sendEnvelope(ctx, v, blobElp, inj.PrivKey); err == nil {
 		return errors.New("expected post-sunset EIP-4844 blob tx to be rejected by SendAction")
 	} else if !strings.Contains(strings.ToLower(err.Error()), "blob") {
 		return errors.Wrap(err, "expected EIP-4844 blob tx rejection error, got non-blob error")
@@ -168,10 +169,18 @@ func (c *cluster) generateAllQConKeys() error {
 	}
 
 	for i, v := range c.validators {
+		if err := os.MkdirAll(v.CandGuardKeyDir, 0o700); err != nil {
+			return errors.Wrapf(err, "mkdir candguard dir val-%02d", i)
+		}
+		if err := os.Chmod(v.CandGuardKeyDir, 0o700); err != nil {
+			return errors.Wrapf(err, "chmod candguard dir val-%02d", i)
+		}
 		meta, err := candguard.GenerateOperatorKeys(v.CandGuardKeyDir, true)
 		if err != nil {
 			return errors.Wrapf(err, "keygen val-%02d", i)
 		}
+		_ = os.Chmod(meta.RootKeyFile, 0o600)
+		_ = os.Chmod(meta.SubRootKeyFile, 0o600)
 		rootSK, _, err := candguard.LoadPrivateKey(meta.RootKeyFile)
 		if err != nil {
 			return err
@@ -212,6 +221,9 @@ func (c *cluster) generateAllQConKeys() error {
 		}); err != nil {
 			return errors.Wrapf(err, "save qcon-key val-%02d", i)
 		}
+		if err := os.Chmod(v.QConKeyPath, 0o600); err != nil {
+			return errors.Wrapf(err, "chmod qcon-key val-%02d", i)
+		}
 	}
 	fmt.Printf("[Keygen] Generated 24 XMSS-SHA2_16_192 subtrees + SubtreeCerts in %s.\n", time.Since(start).Round(time.Millisecond))
 	return nil
@@ -219,16 +231,16 @@ func (c *cluster) generateAllQConKeys() error {
 
 // setupStageACandGuards submits BindCandidateGuard + OpPublishSubtreeCert for all 24
 // validators, verifies via real `ioctl bc candguard`, and activates qcon-key.json.
-func (c *cluster) setupStageACandGuards() error {
+func (c *cluster) setupStageACandGuards(ctx context.Context) error {
 
 	// Submit BindCandidateGuard for all 24 validators.
 	bindHashes := make([]string, numValidators)
 	for i, v := range c.validators {
-		h, err := c.getHeight(v)
+		h, err := c.getHeight(ctx, v)
 		if err != nil {
 			return err
 		}
-		hHash, err := c.blockHashAt(v, h)
+		hHash, err := c.blockHashAt(ctx, v, h)
 		if err != nil {
 			return err
 		}
@@ -256,7 +268,7 @@ func (c *cluster) setupStageACandGuards() error {
 		if err != nil {
 			return err
 		}
-		nonce, err := c.accountNonce(v, v.Addr.String())
+		nonce, err := c.accountNonce(ctx, v, v.Addr.String())
 		if err != nil {
 			return err
 		}
@@ -264,13 +276,13 @@ func (c *cluster) setupStageACandGuards() error {
 		if err != nil {
 			return err
 		}
-		txHash, err := c.sendEnvelope(v, elp, v.PrivKey)
+		txHash, err := c.sendEnvelope(ctx, v, elp, v.PrivKey)
 		if err != nil {
 			return errors.Wrapf(err, "send BindCandidateGuard val-%02d", i)
 		}
 		bindHashes[i] = txHash
 	}
-	if err := c.waitReceiptsParallel(bindHashes, 60*time.Second); err != nil {
+	if err := c.waitReceiptsParallel(ctx, bindHashes, 60*time.Second); err != nil {
 		return errors.Wrap(err, "BindCandidateGuard receipts")
 	}
 	fmt.Println("[Stage A] All 24 BindCandidateGuard actions committed with Status=Success.")
@@ -278,11 +290,11 @@ func (c *cluster) setupStageACandGuards() error {
 	// Submit GuardedCandidateOp(OpPublishSubtreeCert) for all 24 validators.
 	// StartEpoch=3 is valid in both Epoch 2 (heights 49..96) and Epoch 3 (97..144).
 	blocksPerEpoch := uint64(numValidators) * c.genesisCfg.WakeNumSubEpochs
-	if err := c.waitForAllHeight(blocksPerEpoch+1, 60*time.Second, nil); err != nil {
+	if err := c.waitForAllHeight(ctx, blocksPerEpoch+1, 60*time.Second, nil); err != nil {
 		return errors.Wrap(err, "wait for Epoch 2 before OpPublishSubtreeCert")
 	}
 	pubHashes := make([]string, numValidators)
-	anchorH, err := c.getHeight(c.validators[0])
+	anchorH, err := c.getHeight(ctx, c.validators[0])
 	if err != nil {
 		return err
 	}
@@ -290,7 +302,7 @@ func (c *cluster) setupStageACandGuards() error {
 	if pubEpoch < 2 || pubEpoch > 3 {
 		return fmt.Errorf("cannot publish SubtreeCert with StartEpoch=3 during epoch %d (height %d)", pubEpoch, anchorH)
 	}
-	anchorHash, err := c.blockHashAt(c.validators[0], anchorH)
+	anchorHash, err := c.blockHashAt(ctx, c.validators[0], anchorH)
 	if err != nil {
 		return err
 	}
@@ -332,7 +344,7 @@ func (c *cluster) setupStageACandGuards() error {
 		if err != nil {
 			return err
 		}
-		nonce, err := c.accountNonce(v, v.Addr.String())
+		nonce, err := c.accountNonce(ctx, v, v.Addr.String())
 		if err != nil {
 			return err
 		}
@@ -340,20 +352,20 @@ func (c *cluster) setupStageACandGuards() error {
 		if err != nil {
 			return err
 		}
-		txHash, err := c.sendEnvelope(v, elp, v.PrivKey)
+		txHash, err := c.sendEnvelope(ctx, v, elp, v.PrivKey)
 		if err != nil {
 			return errors.Wrapf(err, "send OpPublishSubtreeCert val-%02d", i)
 		}
 		pubHashes[i] = txHash
 	}
-	if err := c.waitReceiptsParallel(pubHashes, 60*time.Second); err != nil {
+	if err := c.waitReceiptsParallel(ctx, pubHashes, 60*time.Second); err != nil {
 		return errors.Wrap(err, "OpPublishSubtreeCert receipts")
 	}
 	fmt.Println("[Stage A] All 24 OpPublishSubtreeCert actions committed with Status=Success.")
 
 	// Verify via real `ioctl bc candguard` for all 24 validators.
 	for i, v := range c.validators {
-		out, err := c.runIoctlJSON("bc", "candguard", v.Addr.String(),
+		out, err := c.runIoctlJSON(ctx, "bc", "candguard", v.Addr.String(),
 			"--endpoint", v.remoteEndpoint(), "--insecure", "-o", "json")
 		if err != nil {
 			return errors.Wrapf(err, "ioctl bc candguard val-%02d", i)
@@ -387,7 +399,7 @@ func (c *cluster) setupStageACandGuards() error {
 			stopWG.Add(1)
 			go func(v *validatorAccount) {
 				defer stopWG.Done()
-				if err := c.stopValidator(v, false); err != nil {
+				if err := c.stopValidator(ctx, v, false); err != nil {
 					stopErrs <- err
 					return
 				}
@@ -397,11 +409,11 @@ func (c *cluster) setupStageACandGuards() error {
 				}
 				if c.remoteMode {
 					remoteBase := filepath.Dir(v.RemoteConfigPath)
-					if err := c.scpToRemote(v, v.QConKeyPath, filepath.Join(remoteBase, "qcon-key.json")); err != nil {
+					if err := c.scpToRemote(ctx, v, v.QConKeyPath, filepath.Join(remoteBase, "qcon-key.json")); err != nil {
 						stopErrs <- err
 						return
 					}
-					if err := c.scpToRemote(v, v.ConfigPath, v.RemoteConfigPath); err != nil {
+					if err := c.scpToRemote(ctx, v, v.ConfigPath, v.RemoteConfigPath); err != nil {
 						stopErrs <- err
 						return
 					}
@@ -417,10 +429,12 @@ func (c *cluster) setupStageACandGuards() error {
 		}
 
 		for i := startIdx; i < endIdx; i++ {
-			if err := c.startValidator(c.validators[i]); err != nil {
+			if err := c.startValidator(ctx, c.validators[i]); err != nil {
 				return err
 			}
-			time.Sleep(500 * time.Millisecond)
+			if err := sleepContext(ctx, 500*time.Millisecond); err != nil {
+				return err
+			}
 		}
 		var wg sync.WaitGroup
 		errs := make(chan error, 6)
@@ -428,7 +442,7 @@ func (c *cluster) setupStageACandGuards() error {
 			wg.Add(1)
 			go func(val *validatorAccount) {
 				defer wg.Done()
-				if err := c.waitForGRPCPort(val, 45*time.Second); err != nil {
+				if err := c.waitForGRPCPort(ctx, val, 45*time.Second); err != nil {
 					errs <- err
 				}
 			}(c.validators[i])
@@ -440,29 +454,29 @@ func (c *cluster) setupStageACandGuards() error {
 				return err
 			}
 		}
-		tip, err := c.getHeight(c.validators[endIdx%numValidators])
+		tip, err := c.getHeight(ctx, c.validators[endIdx%numValidators])
 		if err == nil && tip > 0 {
 			var syncWG sync.WaitGroup
 			for i := startIdx; i < endIdx; i++ {
 				syncWG.Add(1)
 				go func(val *validatorAccount) {
 					defer syncWG.Done()
-					_ = c.waitForHeightSingle(val, tip, 30*time.Second)
+					_ = c.waitForHeightSingle(ctx, val, tip, 30*time.Second)
 				}(c.validators[i])
 			}
 			syncWG.Wait()
 		}
-		curTip, _ := c.getHeight(c.validators[0])
+		curTip, _ := c.getHeight(ctx, c.validators[0])
 		fmt.Printf("[Stage A] Rolling restart wave %d/4 complete (tip=%d, dualHeight=%d).\n", wave+1, curTip, c.dualHeight)
 	}
-	curTip, err := c.getHeight(c.validators[0])
+	curTip, err := c.getHeight(ctx, c.validators[0])
 	if err != nil {
 		return err
 	}
-	if err := c.waitForAllHeight(curTip, 90*time.Second, nil); err != nil {
+	if err := c.waitForAllHeight(ctx, curTip, 90*time.Second, nil); err != nil {
 		return errors.Wrap(err, "wait for all 24 validators to converge after rolling restart")
 	}
-	curTip, err = c.getHeight(c.validators[0])
+	curTip, err = c.getHeight(ctx, c.validators[0])
 	if err != nil {
 		return err
 	}
@@ -472,14 +486,14 @@ func (c *cluster) setupStageACandGuards() error {
 	return nil
 }
 
-func (c *cluster) waitReceiptsParallel(hashes []string, timeout time.Duration) error {
+func (c *cluster) waitReceiptsParallel(ctx context.Context, hashes []string, timeout time.Duration) error {
 	var wg sync.WaitGroup
 	errs := make(chan error, len(hashes))
 	for i, h := range hashes {
 		wg.Add(1)
 		go func(idx int, hash string) {
 			defer wg.Done()
-			if _, err := c.waitReceiptSuccess(c.validators[idx%numValidators], hash, timeout); err != nil {
+			if _, err := c.waitReceiptSuccess(ctx, c.validators[idx%numValidators], hash, timeout); err != nil {
 				errs <- fmt.Errorf("val-%02d: %w", idx, err)
 			}
 		}(i, h)
@@ -494,19 +508,24 @@ func (c *cluster) waitReceiptsParallel(hashes []string, timeout time.Duration) e
 	return nil
 }
 
-func (c *cluster) waitForHeightSingle(v *validatorAccount, target uint64, timeout time.Duration) error {
+func (c *cluster) waitForHeightSingle(ctx context.Context, v *validatorAccount, target uint64, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		h, err := c.getHeight(v)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		h, err := c.getHeight(ctx, v)
 		if err == nil && h >= target {
 			return nil
 		}
-		time.Sleep(250 * time.Millisecond)
+		if err := sleepContext(ctx, 250*time.Millisecond); err != nil {
+			return err
+		}
 	}
 	return fmt.Errorf("val-%02d failed to reach height %d", v.Index, target)
 }
 
-func (c *cluster) submitAndVerifyEpochCheckpoint(epochNum uint64) error {
+func (c *cluster) submitAndVerifyEpochCheckpoint(ctx context.Context, epochNum uint64) error {
 	v := c.validators[0]
 	cli, err := c.grpcClient(v)
 	if err != nil {
@@ -538,16 +557,16 @@ func (c *cluster) submitAndVerifyEpochCheckpoint(epochNum uint64) error {
 	endH = epochNum * blocksPerEpoch
 
 	// Wait until block > endH is committed on chain.
-	if _, err := c.waitForAnyHeight(endH+1, 120*time.Second, nil); err != nil {
+	if _, err := c.waitForAnyHeight(ctx, endH+1, 120*time.Second, nil); err != nil {
 		return err
 	}
-	termHash, err := c.blockHashAt(v, endH)
+	termHash, err := c.blockHashAt(ctx, v, endH)
 	if err != nil {
 		return err
 	}
 
 	// Query the actual active delegate order for epochNum+1 via ActiveBlockProducersByEpoch.
-	abpCtx, abpCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	abpCtx, abpCancel := context.WithTimeout(ctx, 5*time.Second)
 	abpResp, err := cli.ReadState(abpCtx, &iotexapi.ReadStateRequest{
 		ProtocolID: []byte("poll"),
 		MethodName: []byte("ActiveBlockProducersByEpoch"),
@@ -614,7 +633,7 @@ func (c *cluster) submitAndVerifyEpochCheckpoint(epochNum uint64) error {
 	})
 
 	inj := c.injectors[1]
-	nonce, err := c.accountNonce(v, inj.Addr.String())
+	nonce, err := c.accountNonce(ctx, v, inj.Addr.String())
 	if err != nil {
 		return err
 	}
@@ -632,16 +651,16 @@ func (c *cluster) submitAndVerifyEpochCheckpoint(epochNum uint64) error {
 	if err != nil {
 		return err
 	}
-	txHash, err := c.sendEnvelope(v, elp, inj.PrivKey)
+	txHash, err := c.sendEnvelope(ctx, v, elp, inj.PrivKey)
 	if err != nil {
 		return errors.Wrap(err, "send SubmitEpochCheckpoint")
 	}
-	if _, err := c.waitReceiptSuccess(v, txHash, 30*time.Second); err != nil {
+	if _, err := c.waitReceiptSuccess(ctx, v, txHash, 30*time.Second); err != nil {
 		return errors.Wrap(err, "SubmitEpochCheckpoint receipt")
 	}
 
 	// Verify via real `ioctl bc epochcheckpoint`!
-	out, err := c.runIoctlJSON("bc", "epochcheckpoint", fmt.Sprintf("%d", epochNum),
+	out, err := c.runIoctlJSON(ctx, "bc", "epochcheckpoint", fmt.Sprintf("%d", epochNum),
 		"--endpoint", v.remoteEndpoint(), "--insecure", "-o", "json")
 	if err != nil {
 		return errors.Wrap(err, "ioctl bc epochcheckpoint")
