@@ -1640,3 +1640,83 @@ func TestBlobTxSunsetResetAfterConfirmedBlob(t *testing.T) {
 	r.NoError(err)
 	r.Equal(uint64(4), pending)
 }
+
+func TestActPool_PendingActionMapClonesTxContainer(t *testing.T) {
+	r := require.New(t)
+	ctrl := gomock.NewController(t)
+	sf := mock_chainmanager.NewMockStateReader(ctrl)
+	Ap, err := NewActPool(genesis.TestDefault(), sf, getActPoolCfg())
+	r.NoError(err)
+	ap, ok := Ap.(*actPool)
+	r.True(ok)
+	ap.AddActionEnvelopeValidators(protocol.NewGenericValidator(sf, accountutil.AccountState))
+	sf.EXPECT().State(gomock.Any(), gomock.Any()).DoAndReturn(func(account interface{}, opts ...protocol.StateOption) (uint64, error) {
+		acct, ok := account.(*state.Account)
+		r.True(ok)
+		r.NoError(acct.SetPendingNonce(1))
+		r.NoError(acct.AddBalance(big.NewInt(100000000000000000)))
+		return 0, nil
+	}).AnyTimes()
+	sf.EXPECT().Height().Return(uint64(1), nil).AnyTimes()
+
+	g := genesis.TestDefault()
+	g.VanuatuBlockHeight = 1
+	ctx := genesis.WithGenesisContext(context.Background(), g)
+
+	sk := identityset.PrivateKey(27)
+	sender := sk.PublicKey().Address().String()
+	to := common.BytesToAddress(identityset.Address(28).Bytes())
+	tx := types.MustSignNewTx(
+		sk.EcdsaPrivateKey().(*ecdsa.PrivateKey),
+		types.NewLondonSigner(big.NewInt(4690)),
+		&types.DynamicFeeTx{
+			ChainID:   big.NewInt(4690),
+			Nonce:     1,
+			GasTipCap: big.NewInt(1),
+			GasFeeCap: big.NewInt(100),
+			Gas:       25000,
+			To:        &to,
+			Value:     big.NewInt(1),
+		},
+	)
+	_, sig, pub, err := action.ExtractTypeSigPubkey(tx)
+	r.NoError(err)
+	raw, err := tx.MarshalBinary()
+	r.NoError(err)
+	core, err := action.EthRawToContainer(1, hex.EncodeToString(raw))
+	r.NoError(err)
+	selp, err := (&action.Deserializer{}).SetEvmNetworkID(4690).ActionToSealedEnvelope(&iotextypes.Action{
+		Core:         core,
+		SenderPubKey: pub.Bytes(),
+		Signature:    sig,
+		Encoding:     iotextypes.Encoding_TX_CONTAINER,
+	})
+	r.NoError(err)
+	r.NoError(ap.Add(ctx, selp))
+
+	pending := ap.PendingActionMap()[sender]
+	r.Len(pending, 1)
+	r.NotSame(selp, pending[0])
+
+	checker := func(context.Context, *common.Address) (bool, bool, bool, error) {
+		return false, false, false, nil
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		c := pending[0].Envelope.(action.TxContainer)
+		r.NoError(c.Unfold(pending[0], context.Background(), checker))
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			_, herr := selp.Hash()
+			r.NoError(herr)
+		}
+	}()
+	wg.Wait()
+
+	r.EqualValues(iotextypes.Encoding_TX_CONTAINER, selp.Encoding())
+	r.NotEqualValues(iotextypes.Encoding_TX_CONTAINER, pending[0].Encoding())
+}

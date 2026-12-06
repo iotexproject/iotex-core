@@ -28,6 +28,17 @@ type SealedEnvelope struct {
 	hash         hash.Hash256
 }
 
+// Clone returns a shallow copy of SealedEnvelope so downstream callers (such as
+// block minting unfolding a TxContainer) can replace envelope state without racing
+// against or mutating pooled instances.
+func (sealed *SealedEnvelope) Clone() *SealedEnvelope {
+	if sealed == nil {
+		return nil
+	}
+	cp := *sealed
+	return &cp
+}
+
 // HasBlob reports blob transactions and envelopes carrying blob data, including
 // folded transaction containers and malformed blob transactions without hashes.
 func (sealed *SealedEnvelope) HasBlob() bool {
