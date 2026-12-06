@@ -772,26 +772,27 @@ func (t *transition) quarantineTier(s *schemeMeta, automatic bool) error {
 }
 
 func (t *transition) markBroken(s *schemeMeta, wide bool, winner common.Address, lock uint64) error {
+	// Creator-keyed / creator-seeded vault modes (SigEUFCMA, HashSecondPreimage) invoke markBroken with wide=false
+	// and must stay vault-local: never mark the scheme globally broken, quarantine it, or cancel promotion.
+	if !wide {
+		return nil
+	}
 	if !s.Broken {
 		s.Broken = true
 		s.BrokenBlock = t.s.BlockNumber()
 		t.markSchemeDirty(s.Record.SchemeId)
 	}
-	if wide {
-		if e := t.quarantineTier(s, true); e != nil {
-			return e
-		}
+	if e := t.quarantineTier(s, true); e != nil {
+		return e
 	}
 	if s.Promotion != nil && !s.Promotion.Resolved {
 		p := s.Promotion
 		p.Cancelled = true
-		if wide {
-			p.Resolved = true
-			t.markTotalsDirty()
-			t.totals.PBond.Sub(t.totals.PBond, p.Bond)
-			if e := t.award(winner, p.Bond, lock); e != nil {
-				return e
-			}
+		p.Resolved = true
+		t.markTotalsDirty()
+		t.totals.PBond.Sub(t.totals.PBond, p.Bond)
+		if e := t.award(winner, p.Bond, lock); e != nil {
+			return e
 		}
 		t.markSchemeDirty(s.Record.SchemeId)
 	}

@@ -543,7 +543,7 @@ func TestBunkerNetDay1ArsenalAndCanaryBreaks(t *testing.T) {
 		wantEscrow := new(big.Int).Add(bunkernet.MinBountyStake, rau(4))
 		require.Equal(t, 0, wantEscrow.Cmp(vAfter.WinnerEscrow))
 		require.Zero(t, vAfter.BountyBalance.Sign())
-		require.True(t, bunkernet.SchemeBroken(m, it.schemeID))
+		require.False(t, bunkernet.SchemeBroken(m, it.schemeID))
 
 		expectedAttackerClaim.Add(expectedAttackerClaim, wantEscrow)
 		expectedSwordClaim.Add(expectedSwordClaim, rau(50)) // Shield 20 + Sword 30
@@ -611,6 +611,7 @@ func TestBunkerNetDay1ArsenalAndCanaryBreaks(t *testing.T) {
 		}
 
 		// Zero-vote TIER_3_QUARANTINED auto-isolation must now be active.
+		require.True(t, bunkernet.SchemeBroken(m, it.schemeID))
 		qRec, err := bunkernet.GetScheme(m, it.schemeID)
 		require.NoError(t, err)
 		require.Equal(t, bunkernet.Tier3Quarantined, qRec.Tier)

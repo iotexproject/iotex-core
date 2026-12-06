@@ -264,6 +264,7 @@ func TestPQVerifierNativeAndRegistered(t *testing.T) {
 	require.Equal(t, byte(1), out[31])
 	require.EqualValues(t, 255000, p.RequiredGas(native))
 	require.NoError(t, MarkSchemeBrokenAndQuarantine(m, id, attacker))
+	require.True(t, SchemeBroken(m, id))
 	_, e = p.Run(in)
 	require.Error(t, e)
 	out, e = p.Run(native)
@@ -390,7 +391,8 @@ func TestSignatureVaultAndQuarantinedPinnedReveal(t *testing.T) {
 	mustCall(t, m, AddrBountyVault, attacker, nil, "revealBreak", vid, uint64(1), salt, proof)
 	r, _ := GetScheme(m, id)
 	require.Equal(t, Tier0Shadow, r.Tier)
-	require.True(t, SchemeBroken(m, id))
+	require.Equal(t, Broken, getVault(t, m, vid).Status)
+	require.False(t, SchemeBroken(m, id))
 	// A second vault remains provable after its scheme is quarantined.
 	lock = m.Height + MinLockBlocks + 100
 	conf = ChallengeConfigHash(id, creator, lock, SigEUFCMA, pk, nil)
@@ -406,6 +408,7 @@ func TestSignatureVaultAndQuarantinedPinnedReveal(t *testing.T) {
 	d = TargetDigest(m.Chain, v, attacker)
 	proof = forgeToyLattice(pk, d)
 	require.NoError(t, MarkSchemeBrokenAndQuarantine(m, id, attacker))
+	require.True(t, SchemeBroken(m, id))
 	out = mustCall(t, m, AddrBountyVault, attacker, MinAttackTicketFee, "submitAttackTicket", vid, proof)
 	require.Equal(t, byte(1), out[31])
 }
@@ -2181,4 +2184,205 @@ func TestValidateCanonicalABISliceOfDynamicTuples(t *testing.T) {
 	// Call[0].Data has 2 bytes -> 30 zero padding bytes precede Call[1]; corrupt the padding byte.
 	dirtyTuplePad[96+32+64+96+32+31] = 0xff
 	require.ErrorIs(t, ValidateCanonicalABI(batchArgs, dirtyTuplePad), ErrInvalidInput)
+}
+
+func TestCreatorSignedVaultSelfBreakCannotBlockPromotionOrGovernedActivation(t *testing.T) {
+	mallory := common.HexToAddress("0xbeefcafe")
+
+	// Helper: find a deterministic toy_lattice key seed whose self-tests pass at anchor.
+	findValidKey := func(s *memoryState, id uint16, anchor uint64, label string) ([]byte, []byte, []byte, []byte) {
+		code := module(t, "toy_lattice")
+		rec, err := GetScheme(s, id)
+		require.NoError(t, err)
+		future := s.clone()
+		future.advance(anchor - s.Height + 1)
+		for attempt := 0; attempt < 100; attempt++ {
+			seed := []byte(fmt.Sprintf("%s-%d", label, attempt))
+			pk, _ := toyKeygenAndSign(seed, [32]byte{})
+			da, db := SelfTestDigests(s.Chain, id, future.BlockHash(anchor), pk)
+			_, sa := toyKeygenAndSign(seed, da)
+			_, sb := toyKeygenAndSign(seed, db)
+			if selfTests(future, rec, code, pk, sa, sb, anchor, true) {
+				return seed, pk, sa, sb
+			}
+		}
+		t.Fatalf("failed to find valid key for %s", label)
+		return nil, nil, nil, nil
+	}
+
+	// Helper: mallory opens a creator-keyed SigEUFCMA vault and breaks it immediately with her own key.
+	openAndSelfBreakSigVault := func(m *memoryState, id uint16, stake *big.Int, lock uint64, label string) uint64 {
+		resvAnchor := m.Height + AnchorDelayBlocks
+		mSeed, mPK, mSA, mSB := findValidKey(m, id, resvAnchor, label)
+		conf := ChallengeConfigHash(id, mallory, lock, SigEUFCMA, mPK, nil)
+		out := mustCall(t, m, AddrBountyVault, mallory, nil, "reserveChallenge", conf)
+		anchor := new(big.Int).SetBytes(out).Uint64()
+		require.Equal(t, resvAnchor, anchor)
+		m.advance(25)
+		out = mustCall(t, m, AddrBountyVault, mallory, stake, "createSignatureVault", id, lock, mPK, [32]byte{}, artifactURI, anchor, mSA, mSB)
+		vid := new(big.Int).SetBytes(out).Uint64()
+		v := getVault(t, m, vid)
+		d := TargetDigest(m.Chain, v, mallory)
+		_, proof := toyKeygenAndSign(mSeed, d)
+		res := mustCall(t, m, AddrBountyVault, mallory, MinAttackTicketFee, "submitAttackTicket", vid, proof)
+		require.Equal(t, byte(1), res[31], "creator-signed proof must break creator vault")
+		require.Equal(t, Broken, getVault(t, m, vid).Status)
+		return vid
+	}
+
+	t.Run("healthy_signature_promotion_survives_self_breaks", func(t *testing.T) {
+		m := newMemory()
+		installDelegates(t, m)
+		id := register(t, m, "toy_lattice", Signature)
+
+		// Registrant opens a qualified SigEUFCMA vault sized for Tier1Combiner graduation.
+		vAnchor := m.Height + AnchorDelayBlocks
+		vSeed, vPK, vSA, vSB := findValidKey(m, id, vAnchor, "creator-good")
+		lock := m.Height + GraduationMinBlocks + 2*OptimisticPromotionWindow + 5000
+		conf := ChallengeConfigHash(id, creator, lock, SigEUFCMA, vPK, nil)
+		out := mustCall(t, m, AddrBountyVault, creator, nil, "reserveChallenge", conf)
+		anchor := new(big.Int).SetBytes(out).Uint64()
+		m.advance(25)
+		out = mustCall(t, m, AddrBountyVault, creator, ExposureCapRau, "createSignatureVault", id, lock, vPK, [32]byte{}, artifactURI, anchor, vSA, vSB)
+		goodVID := new(big.Int).SetBytes(out).Uint64()
+		_ = vSeed
+
+		// Register & activate 17/24 delegate canaries.
+		cAnchor := m.Height + AnchorDelayBlocks
+		cSeeds := make([][]byte, 17)
+		cPKs := make([][]byte, 17)
+		cSAs := make([][]byte, 17)
+		cSBs := make([][]byte, 17)
+		for i := uint64(0); i < 17; i++ {
+			cSeeds[i], cPKs[i], cSAs[i], cSBs[i] = findValidKey(m, id, cAnchor, fmt.Sprintf("canary-%d", i))
+			reg0, e := PackCanaryRegistration(0, m.Epoch, i, cPKs[i], 0, nil, nil)
+			require.NoError(t, e)
+			mustCall(t, m, AddrCipherRegistry, m.Delegates[i].OperatorAddr, nil, "registerDelegateCanaryKey", id, reg0)
+		}
+		m.advance(25)
+		for i := uint64(0); i < 17; i++ {
+			reg1, e := PackCanaryRegistration(1, m.Epoch, i, cPKs[i], cAnchor, cSAs[i], cSBs[i])
+			require.NoError(t, e)
+			mustCall(t, m, AddrCipherRegistry, m.Delegates[i].OperatorAddr, nil, "registerDelegateCanaryKey", id, reg1)
+		}
+
+		// Mature graduation exposure.
+		m.advance(GraduationMinBlocks)
+
+		// Mallory creates her own SigEUFCMA vault and breaks it with her own key BEFORE proposePromotion.
+		malVID1 := openAndSelfBreakSigVault(m, id, MinBountyStake, m.Height+MinLockBlocks+100, "mallory-pre")
+		require.Equal(t, Broken, getVault(t, m, malVID1).Status)
+		require.False(t, SchemeBroken(m, id), "creator-signed SigEUFCMA break must remain vault-local")
+		rec, err := GetScheme(m, id)
+		require.NoError(t, err)
+		require.Equal(t, Tier0Shadow, rec.Tier)
+		require.Equal(t, Active, getVault(t, m, goodVID).Status)
+
+		// proposePromotion MUST still succeed.
+		mustCall(t, m, AddrCipherRegistry, creator, PromotionBond, "proposePromotion", id, uint8(Tier1Combiner), [32]byte{0x42})
+
+		// Mallory creates & self-breaks a second vault WHILE promotion is pending.
+		malVID2 := openAndSelfBreakSigVault(m, id, MinBountyStake, m.Height+MinLockBlocks+100, "mallory-mid")
+		require.Equal(t, Broken, getVault(t, m, malVID2).Status)
+		require.False(t, SchemeBroken(m, id))
+		sMeta, err := loadScheme(m, id)
+		require.NoError(t, err)
+		require.NotNil(t, sMeta.Promotion)
+		require.False(t, sMeta.Promotion.Cancelled)
+		require.False(t, sMeta.Promotion.Resolved)
+
+		// finalizePromotion MUST still promote the healthy scheme to Tier1Combiner.
+		m.advance(OptimisticPromotionWindow)
+		mustCall(t, m, AddrCipherRegistry, creator, nil, "finalizePromotion", id)
+		recAfter, err := GetScheme(m, id)
+		require.NoError(t, err)
+		require.Equal(t, Tier1Combiner, recAfter.Tier)
+	})
+
+	t.Run("governed_effective_block_activation_survives_self_breaks", func(t *testing.T) {
+		m := newMemory()
+		code := module(t, "toy_lattice")
+		effective := m.Height + 500
+		input, err := PackRegistryCall("enactGovernedScheme", uint16(0x101), uint8(Signature), uint8(Tier2Anchor), code, uint32(48), uint32(48), uint32(96), uint64(5000000), effective, "")
+		require.NoError(t, err)
+		p := &CipherRegistry{
+			Backend: m,
+			Context: CallContext{To: AddrCipherRegistry, Caller: creator},
+			AuthorizeGovernance: func(c CallContext, r SchemeRecord) bool {
+				return c.Caller == creator && r.CodeHash == crypto.Keccak256Hash(code)
+			},
+		}
+		_, err = p.Run(input)
+		require.NoError(t, err)
+		rec, err := GetScheme(m, 0x101)
+		require.NoError(t, err)
+		require.Equal(t, Tier0Shadow, rec.Tier)
+
+		// Mallory creates & self-breaks a SigEUFCMA vault before EffectiveBlock.
+		malVID := openAndSelfBreakSigVault(m, 0x101, MinBountyStake, m.Height+MinLockBlocks+100, "mallory-gov")
+		require.Equal(t, Broken, getVault(t, m, malVID).Status)
+		require.False(t, SchemeBroken(m, 0x101))
+
+		// Advance to EffectiveBlock: scheme MUST still activate to Tier2Anchor.
+		m.Height = effective
+		m.Finalized = effective
+		recEff, err := GetScheme(m, 0x101)
+		require.NoError(t, err)
+		require.Equal(t, Tier2Anchor, recEff.Tier)
+		require.NoError(t, VerifyConservation(m))
+	})
+
+	t.Run("registrant_reserved_active_qv_slots_against_stuffing", func(t *testing.T) {
+		m := newMemory()
+		id := register(t, m, "canary_hash", Hash)
+		lock := m.Height + MinLockBlocks + 1000
+		nonRegLimit := MaxActiveQualifiedVaultsPerScheme - reservedRegistrantQVSlots
+
+		// Reserve 97 distinct HashSecondPreimage configs from mallory plus 1 HashCollision config from registrant.
+		resvBase := m.Height + AnchorDelayBlocks
+		for i := 0; i <= nonRegLimit; i++ {
+			seed := u64(uint64(i + 1))
+			conf := ChallengeConfigHash(id, mallory, lock, HashSecondPreimage, nil, seed)
+			out := mustCall(t, m, AddrBountyVault, mallory, nil, "reserveChallenge", conf)
+			require.Equal(t, resvBase, new(big.Int).SetBytes(out).Uint64())
+		}
+		regSeed := []byte("IoTeX-Canary-Input-Block-0000001")
+		regConf := ChallengeConfigHash(id, creator, lock, HashCollision, nil, regSeed)
+		out := mustCall(t, m, AddrBountyVault, creator, nil, "reserveChallenge", regConf)
+		require.Equal(t, resvBase, new(big.Int).SetBytes(out).Uint64())
+
+		m.advance(25)
+
+		// Mallory fills all 96 non-registrant activeQV slots.
+		var vid1 uint64
+		for i := 0; i < nonRegLimit; i++ {
+			seed := u64(uint64(i + 1))
+			vOut := mustCall(t, m, AddrBountyVault, mallory, MinBountyStake, "createHashVault", id, uint8(HashSecondPreimage), lock, resvBase, seed, artifactURI)
+			if i == 0 {
+				vid1 = new(big.Int).SetBytes(vOut).Uint64()
+			}
+		}
+		require.EqualValues(t, nonRegLimit, activeQualifiedVaultCount(m, id))
+
+		// Mallory's 97th active qualified vault is rejected because 32 slots are reserved for s.Record.Registrant.
+		extraSeed := u64(uint64(nonRegLimit + 1))
+		_, err := call(m, AddrBountyVault, mallory, MinBountyStake, "createHashVault", id, uint8(HashSecondPreimage), lock, resvBase, extraSeed, artifactURI)
+		require.ErrorIs(t, err, ErrInvalidInput)
+		require.EqualValues(t, nonRegLimit, activeQualifiedVaultCount(m, id))
+
+		// Registrant can STILL open a qualified HashCollision vault inside the 32 reserved slots while all 96 are Active.
+		mustCall(t, m, AddrBountyVault, creator, MinBountyStake, "createHashVault", id, uint8(HashCollision), lock, resvBase, regSeed, artifactURI)
+		require.EqualValues(t, nonRegLimit+1, activeQualifiedVaultCount(m, id))
+
+		// HashSecondPreimage vault break stays local too: break vid1 via commitBreak + revealBreak.
+		pre := append(u64(1), make([]byte, 24)...)
+		v1 := getVault(t, m, vid1)
+		salt := [32]byte{7}
+		cid := mustCall(t, m, AddrBountyVault, mallory, ClaimBond, "commitBreak", vid1, CommitHash(m.Chain, v1, mallory, salt, pre))
+		m.advance(MinRevealBlocks)
+		mustCall(t, m, AddrBountyVault, mallory, nil, "revealBreak", vid1, new(big.Int).SetBytes(cid).Uint64(), salt, pre)
+		require.Equal(t, Broken, getVault(t, m, vid1).Status)
+		require.False(t, SchemeBroken(m, id), "HashSecondPreimage break must remain vault-local")
+		require.NoError(t, VerifyConservation(m))
+	})
 }

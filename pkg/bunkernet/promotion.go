@@ -279,6 +279,22 @@ func (t *transition) advanceExposure(id uint16, limitH uint64, maxEvents uint64)
 	return targetH, nil
 }
 
+const reservedRegistrantQVSlots = 32
+
+func (t *transition) countNonRegistrantActiveQV(aqv []uint64, registrant common.Address) (int, error) {
+	nonReg := 0
+	for _, existingVid := range aqv {
+		existingVault, err := t.loadVault(existingVid)
+		if err != nil {
+			return 0, err
+		}
+		if existingVault != nil && existingVault.Record.Creator != registrant {
+			nonReg++
+		}
+	}
+	return nonReg, nil
+}
+
 func (t *transition) addActiveQV(id uint16, vid uint64) error {
 	if t.s.BlockNumber() > 0 {
 		if _, err := t.advanceExposure(id, t.s.BlockNumber()-1, 0); err != nil {
@@ -289,12 +305,26 @@ func (t *transition) addActiveQV(id uint16, vid uint64) error {
 	if err != nil {
 		return err
 	}
-	if len(aqv) >= MaxActiveQualifiedVaultsPerScheme {
-		return ErrInvalidInput
-	}
 	for _, existing := range aqv {
 		if existing == vid {
 			return nil
+		}
+	}
+	if len(aqv) >= MaxActiveQualifiedVaultsPerScheme {
+		return ErrInvalidInput
+	}
+	s, err := t.findScheme(id)
+	if err != nil {
+		return err
+	}
+	nonRegLimit := MaxActiveQualifiedVaultsPerScheme - reservedRegistrantQVSlots
+	if s != nil && s.Record.Registrant != (common.Address{}) && t.ctx.Caller != s.Record.Registrant && len(aqv) >= nonRegLimit {
+		nonReg, countErr := t.countNonRegistrantActiveQV(aqv, s.Record.Registrant)
+		if countErr != nil {
+			return countErr
+		}
+		if nonReg >= nonRegLimit {
+			return ErrInvalidInput
 		}
 	}
 	t.activeQVs[id] = append(aqv, vid)

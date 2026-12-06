@@ -919,7 +919,9 @@ func (t *transition) breakVault(v *vaultState, winning uint64) error {
 	if e != nil || s == nil {
 		return ErrInvalidInput
 	}
-	if e := t.markBroken(s, v.Record.Mode == HashCollision || v.Record.Mode == CanonicalPreimage, t.ctx.Caller, v.Record.LockUntilBlock); e != nil {
+	// Only creator-independent evidence modes (HashCollision, CanonicalPreimage) propagate scheme-wide.
+	wide := v.Record.Mode == HashCollision || v.Record.Mode == CanonicalPreimage
+	if e := t.markBroken(s, wide, t.ctx.Caller, v.Record.LockUntilBlock); e != nil {
 		return e
 	}
 	t.event(AddrBountyVault, "VaultBroken(uint64,uint16,address,uint256)", []common.Hash{EncodeUint64(v.Record.VaultId), EncodeUint64(uint64(v.Record.SchemeId)), EncodeAddress(t.ctx.Caller)}, arguments("uint256"), v.Record.WinnerEscrow)
