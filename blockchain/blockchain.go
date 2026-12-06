@@ -126,13 +126,25 @@ type (
 		Mint(context.Context, crypto.PrivateKey) (*block.Block, error)
 	}
 
+	// QConBlockVerifier verifies IIP-66 PQ block headers and optional footers against committee state.
+	QConBlockVerifier interface {
+		VerifyQConBlock(blk *block.Block) error
+	}
+
+	// QConProducerResolver resolves an IIP-66 candidate identity at height to its operator address.
+	QConProducerResolver interface {
+		ResolveQConProducer(height uint64, candID [20]byte) (address.Address, error)
+	}
+
 	// blockchain implements the Blockchain interface
 	blockchain struct {
 		mu             sync.RWMutex // mutex to protect utk, tipHeight and tipHash
+		qconMu         sync.RWMutex // protects qconVerifier independently of chain lock
 		dao            blockdao.BlockDAO
 		config         Config
 		genesis        genesis.Genesis
 		blockValidator block.Validator
+		qconVerifier   QConBlockVerifier
 		lifecycle      lifecycle.Lifecycle
 		clk            clock.Clock
 		pubSubManager  PubSubManager
@@ -175,6 +187,27 @@ func BlockValidatorOption(blockValidator block.Validator) Option {
 		bc.blockValidator = blockValidator
 		return nil
 	}
+}
+
+// QConBlockVerifierOption sets the IIP-66 post-quantum block verifier.
+func QConBlockVerifierOption(v QConBlockVerifier) Option {
+	return func(bc *blockchain) error {
+		bc.qconVerifier = v
+		return nil
+	}
+}
+
+// SetQConBlockVerifier attaches an IIP-66 post-quantum block verifier at construction.
+func (bc *blockchain) SetQConBlockVerifier(v QConBlockVerifier) {
+	bc.qconMu.Lock()
+	defer bc.qconMu.Unlock()
+	bc.qconVerifier = v
+}
+
+func (bc *blockchain) getQConVerifier() QConBlockVerifier {
+	bc.qconMu.RLock()
+	defer bc.qconMu.RUnlock()
+	return bc.qconVerifier
 }
 
 // ClockOption overrides the default clock
@@ -278,15 +311,135 @@ func (bc *blockchain) Pause(pause bool) {
 }
 
 func (bc *blockchain) BlockHeaderByHeight(height uint64) (*block.Header, error) {
-	return bc.dao.HeaderByHeight(height)
+	hdr, err := bc.dao.HeaderByHeight(height)
+	if err != nil {
+		return nil, err
+	}
+	return bc.resolvedHeaderCopy(hdr), nil
 }
 
 func (bc *blockchain) BlockHeader(hash hash.Hash256) (*block.Header, error) {
-	return bc.dao.Header(hash)
+	hdr, err := bc.dao.Header(hash)
+	if err != nil {
+		return nil, err
+	}
+	return bc.resolvedHeaderCopy(hdr), nil
+}
+
+func (bc *blockchain) resolvedHeaderCopy(hdr *block.Header) *block.Header {
+	if hdr == nil || hdr.HasClassicalPubKey() || !hdr.HasProducerCandidateID() || hdr.ProducerAddress() != "" {
+		return hdr
+	}
+	clone := *hdr
+	if err := bc.resolveHeaderProducer(&clone); err == nil && clone.ProducerAddress() != "" {
+		return &clone
+	}
+	return hdr
+}
+
+func (bc *blockchain) resolveHeaderProducer(hdr *block.Header) error {
+	if hdr == nil || hdr.HasClassicalPubKey() || !hdr.HasProducerCandidateID() {
+		return nil
+	}
+	verifier := bc.getQConVerifier()
+	if verifier == nil {
+		return nil
+	}
+	resolver, ok := verifier.(QConProducerResolver)
+	if !ok {
+		return nil
+	}
+	candID, _ := hdr.ProducerCandidateID()
+	opAddr, err := resolver.ResolveQConProducer(hdr.Height(), candID)
+	if err != nil {
+		return err
+	}
+	hdr.SetProducerAddress(opAddr)
+	return nil
 }
 
 func (bc *blockchain) BlockFooterByHeight(height uint64) (*block.Footer, error) {
 	return bc.dao.FooterByHeight(height)
+}
+
+// PutQConEpochSnapshot persists an authenticated epoch-boundary committee snapshot.
+func (bc *blockchain) PutQConEpochSnapshot(epoch uint64, data []byte) error {
+	if store, ok := bc.dao.(interface {
+		PutQConEpochSnapshot(uint64, []byte) error
+	}); ok {
+		return store.PutQConEpochSnapshot(epoch, data)
+	}
+	return filedao.ErrNotSupported
+}
+
+// QConEpochSnapshot loads a persisted epoch-boundary committee snapshot.
+func (bc *blockchain) QConEpochSnapshot(epoch uint64) ([]byte, error) {
+	if store, ok := bc.dao.(interface {
+		QConEpochSnapshot(uint64) ([]byte, error)
+	}); ok {
+		return store.QConEpochSnapshot(epoch)
+	}
+	return nil, filedao.ErrNotSupported
+}
+
+// PutQConConsensusCursor persists a finalized IIP-66 consensus cursor.
+func (bc *blockchain) PutQConConsensusCursor(candID [20]byte, data []byte) error {
+	if store, ok := bc.dao.(interface {
+		PutQConConsensusCursor([20]byte, []byte) error
+	}); ok {
+		return store.PutQConConsensusCursor(candID, data)
+	}
+	return filedao.ErrNotSupported
+}
+
+// QConConsensusCursor loads a persisted finalized IIP-66 consensus cursor.
+func (bc *blockchain) QConConsensusCursor(candID [20]byte) ([]byte, error) {
+	if store, ok := bc.dao.(interface {
+		QConConsensusCursor([20]byte) ([]byte, error)
+	}); ok {
+		return store.QConConsensusCursor(candID)
+	}
+	return nil, filedao.ErrNotSupported
+}
+
+// PutQConCanonicalState persists the atomic agreed canonical header IIP-66 cursor state.
+func (bc *blockchain) PutQConCanonicalState(data []byte) error {
+	if store, ok := bc.dao.(interface {
+		PutQConCanonicalState([]byte) error
+	}); ok {
+		return store.PutQConCanonicalState(data)
+	}
+	return filedao.ErrNotSupported
+}
+
+// QConCanonicalState loads the atomic agreed canonical header IIP-66 cursor state.
+func (bc *blockchain) QConCanonicalState() ([]byte, error) {
+	if store, ok := bc.dao.(interface {
+		QConCanonicalState() ([]byte, error)
+	}); ok {
+		return store.QConCanonicalState()
+	}
+	return nil, filedao.ErrNotSupported
+}
+
+// PutQConCursorHeight persists the highest block height reflected in persisted QCon cursors.
+func (bc *blockchain) PutQConCursorHeight(canonical bool, height uint64) error {
+	if store, ok := bc.dao.(interface {
+		PutQConCursorHeight(bool, uint64) error
+	}); ok {
+		return store.PutQConCursorHeight(canonical, height)
+	}
+	return filedao.ErrNotSupported
+}
+
+// QConCursorHeight loads the highest block height reflected in persisted QCon cursors.
+func (bc *blockchain) QConCursorHeight(canonical bool) (uint64, error) {
+	if store, ok := bc.dao.(interface {
+		QConCursorHeight(bool) (uint64, error)
+	}); ok {
+		return store.QConCursorHeight(canonical)
+	}
+	return 0, filedao.ErrNotSupported
 }
 
 // TipHash returns tip block's hash
@@ -354,14 +507,54 @@ func (bc *blockchain) ValidateBlock(blk *block.Block, opts ...BlockValidationOpt
 			return errors.Wrap(err, "failed to verify EIP1559 header (baseFee adjustment)")
 		}
 	}
-	if !blk.Header.VerifySignature() {
-		return errors.Errorf("failed to verify block's signature with public key: %x", blk.PublicKey())
+	h := blk.Height()
+	qconDual := bc.genesis.IsQConStageA(h) && bc.genesis.IsQConDual(h)
+	qconPure := qconDual && bc.genesis.IsQConPure(h)
+	switch {
+	case h == 0:
+		if !blk.Header.VerifySignature() {
+			return errors.Errorf("failed to verify block's signature with public key: %x", blk.PublicKey())
+		}
+	case !qconDual:
+		if blk.Header.HasPQSignature() || blk.Header.HasProducerCandidateID() || blk.Footer.HasPQData() {
+			return errors.New("unexpected IIP-66 fields before QConDual hardfork")
+		}
+		if !blk.Header.VerifySignature() {
+			return errors.Errorf("failed to verify block's signature with public key: %x", blk.PublicKey())
+		}
+	case !qconPure:
+		if !blk.Header.HasClassicalPubKey() || !blk.Header.VerifySignature() {
+			return errors.Errorf("failed to verify Stage B block's signature with public key: %x", blk.PublicKey())
+		}
+		if !blk.Header.HasPQSignature() || !blk.Header.HasProducerCandidateID() {
+			return errors.New("missing IIP-66 PQ header signature in Stage B block")
+		}
+	default:
+		if blk.Header.HasClassicalSignature() || len(blk.Footer.Endorsements()) > 0 {
+			return errors.New("unexpected classical signature or endorsements in Stage C block")
+		}
+		if !blk.Header.HasPQSignature() || !blk.Header.HasProducerCandidateID() {
+			return errors.New("missing IIP-66 PQ header signature in Stage C block")
+		}
+	}
+	if qconDual && h > 0 {
+		verifier := bc.getQConVerifier()
+		if verifier == nil {
+			return errors.New("IIP-66 QCon block verifier is unavailable")
+		}
+		if err := verifier.VerifyQConBlock(blk); err != nil {
+			return err
+		}
 	}
 	if err := blk.VerifyTxRoot(); err != nil {
 		return err
 	}
 
-	producerAddr := blk.PublicKey().Address()
+	pk := blk.PublicKey()
+	if pk == nil {
+		return errors.New("failed to get producer public key")
+	}
+	producerAddr := pk.Address()
 	if producerAddr == nil {
 		return errors.New("failed to get address")
 	}
@@ -485,13 +678,21 @@ func (bc *blockchain) MintNewBlock(timestamp time.Time, opts ...MintOption) (*bl
 // CommitBlock validates and appends a block to the chain
 func (bc *blockchain) CommitBlock(blk *block.Block) error {
 	bc.mu.Lock()
-	defer bc.mu.Unlock()
 	if bc.pause {
+		bc.mu.Unlock()
 		return errors.Wrapf(ErrPaused, "blockchain is paused, cannot commit block %d, %x", blk.Height(), blk.HashBlock())
 	}
 	timer := bc.timerFactory.NewTimer("CommitBlock")
-	defer timer.End()
-	return bc.commitBlock(blk)
+	err := bc.commitBlock(blk)
+	timer.End()
+	bc.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if hook, ok := bc.getQConVerifier().(interface{ OnQConBlockCommitted(*block.Block) }); ok && hook != nil {
+		hook.OnQConBlockCommitted(blk)
+	}
+	return nil
 }
 
 func (bc *blockchain) AddSubscriber(s BlockCreationSubscriber) error {
@@ -553,7 +754,16 @@ func (bc *blockchain) commitBlock(blk *block.Block) error {
 	if err != nil {
 		return err
 	}
-	ctx = bc.contextWithBlock(ctx, blk.PublicKey().Address(), blk.Height(), blk.Timestamp(), blk.BaseFee(), blk.ExcessBlobGas())
+	if blk.Height() > 0 && bc.genesis.IsQConStageA(blk.Height()) && bc.genesis.IsQConPure(blk.Height()) {
+		if err := bc.resolveHeaderProducer(&blk.Header); err != nil {
+			return err
+		}
+	}
+	pk := blk.PublicKey()
+	if pk == nil || pk.Address() == nil {
+		return errors.New("failed to get producer address")
+	}
+	ctx = bc.contextWithBlock(ctx, pk.Address(), blk.Height(), blk.Timestamp(), blk.BaseFee(), blk.ExcessBlobGas())
 	ctx = protocol.WithFeatureCtx(ctx)
 	// write block into DB
 	putTimer := bc.timerFactory.NewTimer("putBlock")

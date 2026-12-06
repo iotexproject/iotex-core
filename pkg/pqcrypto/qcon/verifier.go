@@ -40,6 +40,18 @@ func (c *CommitteeSnapshot) Member(id [20]byte) *CommitteeMember {
 	}
 	return nil
 }
+
+// MemberByOperator returns the committee member with the matching operator address, or nil.
+func (c *CommitteeSnapshot) MemberByOperator(op [20]byte) *CommitteeMember {
+	if c != nil {
+		for i := range c.Members {
+			if c.Members[i].OperatorAddr == op {
+				return &c.Members[i]
+			}
+		}
+	}
+	return nil
+}
 func (c *CommitteeSnapshot) Validate() error {
 	if c == nil || len(c.Members) != 24 || c.StartHeight > c.EndHeight {
 		return ErrInvalid
@@ -122,7 +134,10 @@ func VerifyVoteStageC(domain [32]byte, c *CommitteeSnapshot, height uint64, roun
 }
 func classicalMember(c *CommitteeSnapshot, id [20]byte, pk crypto.PublicKey, digest, sig []byte) bool {
 	m := c.Member(id)
-	if m == nil || pk == nil || m.ECDSAPubKey == nil || len(pk.Bytes()) != 65 || !bytes.Equal(pk.Bytes(), m.ECDSAPubKey.Bytes()) || pk.Address() == nil || !bytes.Equal(pk.Address().Bytes(), m.OperatorAddr[:]) || len(digest) != 32 || len(sig) != 65 {
+	if m == nil || pk == nil || len(pk.Bytes()) != 65 || pk.Address() == nil || !bytes.Equal(pk.Address().Bytes(), m.OperatorAddr[:]) || len(digest) != 32 || len(sig) != 65 {
+		return false
+	}
+	if m.ECDSAPubKey != nil && !bytes.Equal(pk.Bytes(), m.ECDSAPubKey.Bytes()) {
 		return false
 	}
 	return pk.Verify(digest, sig)
@@ -208,6 +223,81 @@ func VerifyQuorumStageC(domain [32]byte, c *CommitteeSnapshot, height uint64, ro
 		}
 	}
 	return verifyVotes(domain, c, votes, workers)
+}
+
+// ClassicalVote carries the classical ECDSA endorsement leg for Stage B quorum verification.
+type ClassicalVote struct {
+	CandidateID   [20]byte
+	PubKey        crypto.PublicKey
+	Digest        []byte
+	Signature     []byte
+	TimestampNano uint64
+}
+
+// VerifyPrecommitQuorumStageC verifies a Stage C block footer commit quorum.
+// All endorsements must resolve to the same round via CommitteeSnapshot.RoundInfo.
+func VerifyPrecommitQuorumStageC(domain [32]byte, c *CommitteeSnapshot, height uint64, blkHash [32]byte, ens []EndorsementV2, workers int) error {
+	if e := c.Validate(); e != nil {
+		return e
+	}
+	if blkHash == [32]byte{} || len(ens) < 17 || len(ens) > 24 || c.RoundInfo == nil {
+		return ErrInvalid
+	}
+	round, _, err := c.RoundInfo(height, ens[0].TimestampNano)
+	if err != nil {
+		return ErrInvalid
+	}
+	votes := make([]Vote, len(ens))
+	for i, en := range ens {
+		votes[i] = Vote{
+			Height:       height,
+			Round:        round,
+			Kind:         MsgKindCommitVote,
+			DocumentHash: blkHash,
+			Endorsement:  en,
+		}
+	}
+	return VerifyQuorumStageC(domain, c, height, round, MsgKindCommitVote, blkHash, votes, workers)
+}
+
+// VerifyPrecommitQuorumStageB verifies a Stage B dual-signed (ECDSA AND XMSS) block footer commit quorum.
+func VerifyPrecommitQuorumStageB(domain [32]byte, c *CommitteeSnapshot, height uint64, blkHash [32]byte, classical []ClassicalVote, ens []EndorsementV2, workers int) error {
+	if err := VerifyPrecommitQuorumStageC(domain, c, height, blkHash, ens, workers); err != nil {
+		return err
+	}
+	if len(classical) < 17 || len(classical) > 24 {
+		return ErrInvalid
+	}
+	round, _, err := c.RoundInfo(height, ens[0].TimestampNano)
+	if err != nil {
+		return ErrInvalid
+	}
+	pqByCand := make(map[[20]byte]EndorsementV2, len(ens))
+	for _, en := range ens {
+		pqByCand[en.CandidateID] = en
+	}
+	seen := make(map[[20]byte]bool, len(classical))
+	matched := 0
+	for _, cv := range classical {
+		if seen[cv.CandidateID] {
+			return ErrInvalid
+		}
+		seen[cv.CandidateID] = true
+		if !classicalMember(c, cv.CandidateID, cv.PubKey, cv.Digest, cv.Signature) {
+			return ErrInvalid
+		}
+		r, _, err := c.RoundInfo(height, cv.TimestampNano)
+		if err != nil || r != round {
+			return ErrInvalid
+		}
+		if pqEn, ok := pqByCand[cv.CandidateID]; ok && pqEn.TimestampNano == cv.TimestampNano {
+			matched++
+		}
+	}
+	if matched < 17 || matched != len(ens) {
+		return ErrInvalid
+	}
+	return nil
 }
 
 type Proposal struct {

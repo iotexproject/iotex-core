@@ -12,9 +12,11 @@ import (
 	"github.com/iotexproject/go-pkgs/bloom"
 	"github.com/iotexproject/go-pkgs/crypto"
 	"github.com/iotexproject/go-pkgs/hash"
+	"github.com/iotexproject/iotex-address/address"
 	"github.com/pkg/errors"
 
 	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/qcon"
 	"github.com/iotexproject/iotex-core/v2/pkg/version"
 )
 
@@ -108,6 +110,12 @@ func (b *Builder) SetExcessBlobGas(g uint64) *Builder {
 	return b
 }
 
+// SetPQSignature sets the IIP-66 producer candidate ID and PQ header signature.
+func (b *Builder) SetPQSignature(candidateID [20]byte, sig qcon.HeaderSigV2) *Builder {
+	b.blk.Header.SetPQSignature(candidateID, sig)
+	return b
+}
+
 // SignAndBuild signs and then builds a block.
 func (b *Builder) SignAndBuild(signerPrvKey crypto.PrivateKey) (Block, error) {
 	b.blk.Header.pubkey = signerPrvKey.PublicKey()
@@ -118,6 +126,14 @@ func (b *Builder) SignAndBuild(signerPrvKey crypto.PrivateKey) (Block, error) {
 	}
 	b.blk.Header.blockSig = sig
 	return b.blk, nil
+}
+
+// BuildStageC attaches a Stage C pure-PQ signature without classical pubkey/signature.
+func (b *Builder) BuildStageC(producerAddr address.Address, candidateID [20]byte, sig qcon.HeaderSigV2) Block {
+	b.blk.Header.ClearClassicalSignature()
+	b.blk.Header.SetProducerAddress(producerAddr)
+	b.blk.Header.SetPQSignature(candidateID, sig)
+	return b.blk
 }
 
 // GetCurrentBlockHeader returns the current hash of Block Header Core

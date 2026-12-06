@@ -370,6 +370,166 @@ func (fd *fileDAO) DeleteTipBlock() error {
 	return fd.currFd.DeleteTipBlock()
 }
 
+// PutQConEpochSnapshot persists an authenticated epoch-boundary committee snapshot.
+func (fd *fileDAO) PutQConEpochSnapshot(epoch uint64, data []byte) error {
+	fd.lock.Lock()
+	defer fd.lock.Unlock()
+	if fd.v2Fd != nil {
+		return fd.v2Fd.PutQConEpochSnapshot(epoch, data)
+	}
+	if store, ok := fd.currFd.(interface {
+		PutQConEpochSnapshot(uint64, []byte) error
+	}); ok {
+		return store.PutQConEpochSnapshot(epoch, data)
+	}
+	return ErrNotSupported
+}
+
+// QConEpochSnapshot loads a persisted epoch-boundary committee snapshot.
+func (fd *fileDAO) QConEpochSnapshot(epoch uint64) ([]byte, error) {
+	fd.lock.Lock()
+	defer fd.lock.Unlock()
+	if fd.v2Fd != nil {
+		data, err := fd.v2Fd.QConEpochSnapshot(epoch)
+		if err == nil || fd.legacyFd == nil ||
+			(errors.Cause(err) != db.ErrNotExist && errors.Cause(err) != db.ErrBucketNotExist) {
+			return data, err
+		}
+		if store, ok := fd.legacyFd.(interface {
+			QConEpochSnapshot(uint64) ([]byte, error)
+		}); ok {
+			return store.QConEpochSnapshot(epoch)
+		}
+		return nil, err
+	}
+	if store, ok := fd.currFd.(interface {
+		QConEpochSnapshot(uint64) ([]byte, error)
+	}); ok {
+		return store.QConEpochSnapshot(epoch)
+	}
+	return nil, db.ErrNotExist
+}
+
+// PutQConConsensusCursor persists a finalized IIP-66 consensus cursor.
+func (fd *fileDAO) PutQConConsensusCursor(candID [20]byte, data []byte) error {
+	fd.lock.Lock()
+	defer fd.lock.Unlock()
+	if fd.v2Fd != nil {
+		return fd.v2Fd.PutQConConsensusCursor(candID, data)
+	}
+	if store, ok := fd.currFd.(interface {
+		PutQConConsensusCursor([20]byte, []byte) error
+	}); ok {
+		return store.PutQConConsensusCursor(candID, data)
+	}
+	return ErrNotSupported
+}
+
+// QConConsensusCursor loads a persisted finalized IIP-66 consensus cursor.
+func (fd *fileDAO) QConConsensusCursor(candID [20]byte) ([]byte, error) {
+	fd.lock.Lock()
+	defer fd.lock.Unlock()
+	if fd.v2Fd != nil {
+		data, err := fd.v2Fd.QConConsensusCursor(candID)
+		if err == nil || fd.legacyFd == nil ||
+			(errors.Cause(err) != db.ErrNotExist && errors.Cause(err) != db.ErrBucketNotExist) {
+			return data, err
+		}
+		if store, ok := fd.legacyFd.(interface {
+			QConConsensusCursor([20]byte) ([]byte, error)
+		}); ok {
+			return store.QConConsensusCursor(candID)
+		}
+		return nil, err
+	}
+	if store, ok := fd.currFd.(interface {
+		QConConsensusCursor([20]byte) ([]byte, error)
+	}); ok {
+		return store.QConConsensusCursor(candID)
+	}
+	return nil, db.ErrNotExist
+}
+
+// PutQConCanonicalState persists the atomic agreed canonical header IIP-66 cursor state.
+func (fd *fileDAO) PutQConCanonicalState(data []byte) error {
+	fd.lock.Lock()
+	defer fd.lock.Unlock()
+	if fd.v2Fd != nil {
+		return fd.v2Fd.PutQConCanonicalState(data)
+	}
+	if store, ok := fd.currFd.(interface {
+		PutQConCanonicalState([]byte) error
+	}); ok {
+		return store.PutQConCanonicalState(data)
+	}
+	return ErrNotSupported
+}
+
+// QConCanonicalState loads the atomic agreed canonical header IIP-66 cursor state.
+func (fd *fileDAO) QConCanonicalState() ([]byte, error) {
+	fd.lock.Lock()
+	defer fd.lock.Unlock()
+	if fd.v2Fd != nil {
+		data, err := fd.v2Fd.QConCanonicalState()
+		if err == nil || fd.legacyFd == nil ||
+			(errors.Cause(err) != db.ErrNotExist && errors.Cause(err) != db.ErrBucketNotExist) {
+			return data, err
+		}
+		if store, ok := fd.legacyFd.(interface {
+			QConCanonicalState() ([]byte, error)
+		}); ok {
+			return store.QConCanonicalState()
+		}
+		return nil, err
+	}
+	if store, ok := fd.currFd.(interface {
+		QConCanonicalState() ([]byte, error)
+	}); ok {
+		return store.QConCanonicalState()
+	}
+	return nil, db.ErrNotExist
+}
+
+// PutQConCursorHeight persists the highest block height reflected in persisted QCon cursors.
+func (fd *fileDAO) PutQConCursorHeight(canonical bool, height uint64) error {
+	fd.lock.Lock()
+	defer fd.lock.Unlock()
+	if fd.v2Fd != nil {
+		return fd.v2Fd.PutQConCursorHeight(canonical, height)
+	}
+	if store, ok := fd.currFd.(interface {
+		PutQConCursorHeight(bool, uint64) error
+	}); ok {
+		return store.PutQConCursorHeight(canonical, height)
+	}
+	return ErrNotSupported
+}
+
+// QConCursorHeight loads the highest block height reflected in persisted QCon cursors.
+func (fd *fileDAO) QConCursorHeight(canonical bool) (uint64, error) {
+	fd.lock.Lock()
+	defer fd.lock.Unlock()
+	if fd.v2Fd != nil {
+		h, err := fd.v2Fd.QConCursorHeight(canonical)
+		if err == nil || fd.legacyFd == nil ||
+			(errors.Cause(err) != db.ErrNotExist && errors.Cause(err) != db.ErrBucketNotExist) {
+			return h, err
+		}
+		if store, ok := fd.legacyFd.(interface {
+			QConCursorHeight(bool) (uint64, error)
+		}); ok {
+			return store.QConCursorHeight(canonical)
+		}
+		return 0, err
+	}
+	if store, ok := fd.currFd.(interface {
+		QConCursorHeight(bool) (uint64, error)
+	}); ok {
+		return store.QConCursorHeight(canonical)
+	}
+	return 0, db.ErrNotExist
+}
+
 // CreateFileDAO creates FileDAO according to master file
 func CreateFileDAO(legacy bool, cfg db.Config, deser *block.Deserializer) (FileDAO, error) {
 	fd := fileDAO{splitHeight: 1, cfg: cfg, blockDeserializer: deser}

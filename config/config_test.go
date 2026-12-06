@@ -626,3 +626,45 @@ func TestNewSubConfigWithLookupEnv(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, cfg)
 }
+
+func TestQConConsensusConfigAndForkValidation(t *testing.T) {
+	r := require.New(t)
+
+	name := filepath.Join(t.TempDir(), "qcon_config.yaml")
+	r.NoError(os.WriteFile(name, []byte(`consensus:
+  scheme: ROLLDPOS
+  rollDPoS:
+    qConKeyFile: /tmp/validator.json
+    qConKeyFiles:
+      - /tmp/validator2.json
+    qConAutoSynchronize: true
+genesis:
+  blockchain:
+    qConStageAHeight: 100
+    qConDualHeight: 200
+    qConPureHeight: 300
+`), 0o600))
+
+	cfg, err := New([]string{name}, nil)
+	r.NoError(err)
+	r.Equal("/tmp/validator.json", cfg.Consensus.RollDPoS.QConKeyFile)
+	r.Equal([]string{"/tmp/validator2.json"}, cfg.Consensus.RollDPoS.QConKeyFiles)
+	r.True(cfg.Consensus.RollDPoS.QConAutoSynchronize)
+	r.Equal(uint64(100), cfg.Genesis.QConStageABlockHeight)
+	r.Equal(uint64(200), cfg.Genesis.QConDualBlockHeight)
+	r.Equal(uint64(300), cfg.Genesis.QConPureBlockHeight)
+
+	bad := cfg
+	bad.Consensus.RollDPoS.QConKeyFiles = []string{""}
+	r.ErrorIs(ValidateRollDPoS(bad), ErrInvalidCfg)
+
+	badFork := cfg
+	badFork.Genesis.QConStageABlockHeight = 250
+	badFork.Genesis.QConDualBlockHeight = 200
+	r.ErrorIs(ValidateForkHeights(badFork), ErrInvalidCfg)
+
+	badFork2 := cfg
+	badFork2.Genesis.QConDualBlockHeight = 350
+	badFork2.Genesis.QConPureBlockHeight = 300
+	r.ErrorIs(ValidateForkHeights(badFork2), ErrInvalidCfg)
+}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/iotexproject/go-pkgs/cache"
 	"github.com/iotexproject/go-pkgs/hash"
+	"github.com/iotexproject/iotex-address/address"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
@@ -244,7 +245,21 @@ func (fd *fileDAOLegacy) Header(h hash.Hash256) (*block.Header, error) {
 	if err := header.Deserialize(value); err != nil {
 		return nil, errors.Wrapf(err, "failed to deserialize block header %x", h)
 	}
+	fd.attachQConProducer(header)
 	return header, nil
+}
+
+func (fd *fileDAOLegacy) attachQConProducer(hdr *block.Header) {
+	if hdr == nil || hdr.HasClassicalPubKey() || !hdr.HasProducerCandidateID() || hdr.ProducerAddress() != "" {
+		return
+	}
+	raw, err := fd.kvStore.Get(_qconProducerNS, byteutil.Uint64ToBytesBigEndian(hdr.Height()))
+	if err != nil || len(raw) != 20 {
+		return
+	}
+	if addr, err := address.FromBytes(raw); err == nil {
+		hdr.SetProducerAddress(addr)
+	}
 }
 
 func (fd *fileDAOLegacy) body(h hash.Hash256) (*block.Body, error) {
@@ -373,6 +388,11 @@ func (fd *fileDAOLegacy) PutBlock(ctx context.Context, blk *block.Block) error {
 	hashKey := hashKey(hash)
 	b.Put(_blockHashHeightMappingNS, hashKey, heightValue, "failed to put hash -> height mapping")
 	b.Put(_blockHashHeightMappingNS, heightKey, hash[:], "failed to put height -> hash mapping")
+	if blk.HasPQSignature() {
+		if pk := blk.PublicKey(); pk != nil && pk.Address() != nil {
+			b.Put(_qconProducerNS, byteutil.Uint64ToBytesBigEndian(blkHeight), pk.Address().Bytes(), "failed to put QCon producer address")
+		}
+	}
 	tipHeight, err := fd.kvStore.Get(_blockNS, _topHeightKey)
 	if err != nil {
 		return errors.Wrap(err, "failed to get top height")
@@ -419,6 +439,7 @@ func (fd *fileDAOLegacy) DeleteTipBlock() error {
 	// Delete height -> hash mapping
 	heightKey := heightKey(height)
 	b.Delete(_blockHashHeightMappingNS, heightKey, "failed to delete height -> hash mapping")
+	b.Delete(_qconProducerNS, byteutil.Uint64ToBytesBigEndian(height), "failed to delete QCon producer address")
 
 	// Update tip height
 	b.Put(_blockNS, _topHeightKey, byteutil.Uint64ToBytes(height-1), "failed to put top height")
@@ -618,6 +639,53 @@ func (fd *fileDAOLegacy) openDB(idx uint64) (kvStore db.KVStore, index uint64, e
 	fd.lifecycle.Add(kvStore)
 	index = idx
 	return
+}
+
+// PutQConEpochSnapshot persists an authenticated epoch-boundary committee snapshot.
+func (fd *fileDAOLegacy) PutQConEpochSnapshot(epoch uint64, data []byte) error {
+	return fd.kvStore.Put(_qconEpochSnapshotNS, byteutil.Uint64ToBytesBigEndian(epoch), data)
+}
+
+// QConEpochSnapshot loads a persisted epoch-boundary committee snapshot.
+func (fd *fileDAOLegacy) QConEpochSnapshot(epoch uint64) ([]byte, error) {
+	return fd.kvStore.Get(_qconEpochSnapshotNS, byteutil.Uint64ToBytesBigEndian(epoch))
+}
+
+// PutQConConsensusCursor persists a finalized IIP-66 consensus cursor.
+func (fd *fileDAOLegacy) PutQConConsensusCursor(candID [20]byte, data []byte) error {
+	return fd.kvStore.Put(_qconCursorNS, candID[:], data)
+}
+
+// QConConsensusCursor loads a persisted finalized IIP-66 consensus cursor.
+func (fd *fileDAOLegacy) QConConsensusCursor(candID [20]byte) ([]byte, error) {
+	return fd.kvStore.Get(_qconCursorNS, candID[:])
+}
+
+// PutQConCanonicalState persists the atomic agreed canonical header IIP-66 cursor state.
+func (fd *fileDAOLegacy) PutQConCanonicalState(data []byte) error {
+	return fd.kvStore.Put(_qconCursorNS, []byte("c:state"), data)
+}
+
+// QConCanonicalState loads the atomic agreed canonical header IIP-66 cursor state.
+func (fd *fileDAOLegacy) QConCanonicalState() ([]byte, error) {
+	return fd.kvStore.Get(_qconCursorNS, []byte("c:state"))
+}
+
+// PutQConCursorHeight persists the highest block height reflected in persisted QCon cursors.
+func (fd *fileDAOLegacy) PutQConCursorHeight(canonical bool, height uint64) error {
+	return fd.kvStore.Put(_qconCursorNS, qconCursorHeightKey(canonical), byteutil.Uint64ToBytesBigEndian(height))
+}
+
+// QConCursorHeight loads the highest block height reflected in persisted QCon cursors.
+func (fd *fileDAOLegacy) QConCursorHeight(canonical bool) (uint64, error) {
+	raw, err := fd.kvStore.Get(_qconCursorNS, qconCursorHeightKey(canonical))
+	if err != nil {
+		return 0, err
+	}
+	if len(raw) != 8 {
+		return 0, ErrDataCorruption
+	}
+	return byteutil.BytesToUint64BigEndian(raw), nil
 }
 
 func heightKey(height uint64) []byte {

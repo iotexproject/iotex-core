@@ -5,6 +5,7 @@ import (
 	"sort"
 
 	"github.com/iotexproject/go-pkgs/hash"
+	"github.com/pkg/errors"
 
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/db"
@@ -140,4 +141,92 @@ func (fm *FileV2Manager) AddFileDAO(fd *fileDAOv2, start uint64) error {
 func (fm *FileV2Manager) TopFd() (BaseFileDAO, uint64) {
 	top := fm.Indices[len(fm.Indices)-1]
 	return top.fd, top.start
+}
+
+// PutQConEpochSnapshot persists an authenticated epoch-boundary committee snapshot.
+func (fm *FileV2Manager) PutQConEpochSnapshot(epoch uint64, data []byte) error {
+	if len(fm.Indices) == 0 {
+		return ErrNotSupported
+	}
+	return fm.Indices[len(fm.Indices)-1].fd.PutQConEpochSnapshot(epoch, data)
+}
+
+// QConEpochSnapshot loads a persisted epoch-boundary committee snapshot.
+func (fm *FileV2Manager) QConEpochSnapshot(epoch uint64) ([]byte, error) {
+	for i := len(fm.Indices) - 1; i >= 0; i-- {
+		data, err := fm.Indices[i].fd.QConEpochSnapshot(epoch)
+		if err == nil {
+			return data, nil
+		}
+		if errors.Cause(err) != db.ErrNotExist && errors.Cause(err) != db.ErrBucketNotExist {
+			return nil, err
+		}
+	}
+	return nil, db.ErrNotExist
+}
+
+// PutQConConsensusCursor persists a finalized IIP-66 consensus cursor.
+func (fm *FileV2Manager) PutQConConsensusCursor(candID [20]byte, data []byte) error {
+	if len(fm.Indices) == 0 {
+		return ErrNotSupported
+	}
+	return fm.Indices[len(fm.Indices)-1].fd.PutQConConsensusCursor(candID, data)
+}
+
+// QConConsensusCursor loads a persisted finalized IIP-66 consensus cursor.
+func (fm *FileV2Manager) QConConsensusCursor(candID [20]byte) ([]byte, error) {
+	for i := len(fm.Indices) - 1; i >= 0; i-- {
+		data, err := fm.Indices[i].fd.QConConsensusCursor(candID)
+		if err == nil {
+			return data, nil
+		}
+		if errors.Cause(err) != db.ErrNotExist && errors.Cause(err) != db.ErrBucketNotExist {
+			return nil, err
+		}
+	}
+	return nil, db.ErrNotExist
+}
+
+// PutQConCanonicalState persists the atomic agreed canonical header IIP-66 cursor state.
+func (fm *FileV2Manager) PutQConCanonicalState(data []byte) error {
+	if len(fm.Indices) == 0 {
+		return ErrNotSupported
+	}
+	return fm.Indices[len(fm.Indices)-1].fd.PutQConCanonicalState(data)
+}
+
+// QConCanonicalState loads the atomic agreed canonical header IIP-66 cursor state.
+func (fm *FileV2Manager) QConCanonicalState() ([]byte, error) {
+	for i := len(fm.Indices) - 1; i >= 0; i-- {
+		data, err := fm.Indices[i].fd.QConCanonicalState()
+		if err == nil {
+			return data, nil
+		}
+		if errors.Cause(err) != db.ErrNotExist && errors.Cause(err) != db.ErrBucketNotExist {
+			return nil, err
+		}
+	}
+	return nil, db.ErrNotExist
+}
+
+// PutQConCursorHeight persists the highest block height reflected in persisted QCon cursors.
+func (fm *FileV2Manager) PutQConCursorHeight(canonical bool, height uint64) error {
+	if len(fm.Indices) == 0 {
+		return ErrNotSupported
+	}
+	return fm.Indices[len(fm.Indices)-1].fd.PutQConCursorHeight(canonical, height)
+}
+
+// QConCursorHeight loads the highest block height reflected in persisted QCon cursors.
+func (fm *FileV2Manager) QConCursorHeight(canonical bool) (uint64, error) {
+	for i := len(fm.Indices) - 1; i >= 0; i-- {
+		h, err := fm.Indices[i].fd.QConCursorHeight(canonical)
+		if err == nil {
+			return h, nil
+		}
+		if errors.Cause(err) != db.ErrNotExist && errors.Cause(err) != db.ErrBucketNotExist {
+			return 0, err
+		}
+	}
+	return 0, db.ErrNotExist
 }

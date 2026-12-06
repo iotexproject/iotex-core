@@ -7,6 +7,7 @@ package consensus
 
 import (
 	"context"
+	"math"
 
 	"github.com/facebookgo/clock"
 	"github.com/iotexproject/go-pkgs/crypto"
@@ -21,10 +22,12 @@ import (
 	"github.com/iotexproject/iotex-core/v2/blockchain"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
+	"github.com/iotexproject/iotex-core/v2/consensus/consensusfsm"
 	"github.com/iotexproject/iotex-core/v2/consensus/scheme"
 	"github.com/iotexproject/iotex-core/v2/consensus/scheme/rolldpos"
 	"github.com/iotexproject/iotex-core/v2/pkg/lifecycle"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
+	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/qcon"
 	"github.com/iotexproject/iotex-core/v2/state"
 )
 
@@ -167,9 +170,71 @@ func NewConsensus(
 			SetDelegatesByEpochFunc(delegatesByEpochFunc).
 			SetProposersByEpochFunc(proposersByEpochFunc).
 			RegisterProtocol(ops.rp)
+		keyPaths := collectQConKeyPaths(cfg.Consensus)
+		qconConfigured := len(keyPaths) > 0 ||
+			cfg.Genesis.QConStageABlockHeight != math.MaxUint64 ||
+			cfg.Genesis.QConDualBlockHeight != math.MaxUint64 ||
+			cfg.Genesis.QConPureBlockHeight != math.MaxUint64
+		if qconConfigured {
+			localSigners := make([]*rolldpos.QConLocalSigner, 0, len(keyPaths))
+			for _, kp := range keyPaths {
+				loaded, err := qcon.LoadKeystoreFile(kp)
+				if err != nil {
+					for _, s := range localSigners {
+						s.Signer.Close()
+					}
+					return nil, errors.Wrapf(err, "failed to load IIP-66 keystore %s", kp)
+				}
+				localSigners = append(localSigners, &rolldpos.QConLocalSigner{
+					CandidateID:  loaded.CandidateID,
+					Certificate:  loaded.Certificate,
+					Signer:       loaded.Signer,
+					ResumeHeight: loaded.InitialResumeHeight,
+				})
+			}
+			consensusCfg := consensusfsm.NewConsensusConfig(cfg.Consensus.FSM, cfg.DardanellesUpgrade, cfg.WakeUpgrade, cfg.Genesis, cfg.Consensus.Delay)
+			var snapshotStore rolldpos.EpochSnapshotStore
+			if ss, ok := bc.(rolldpos.EpochSnapshotStore); ok {
+				snapshotStore = ss
+			}
+			var cursorStore rolldpos.ConsensusCursorStore
+			if csStore, ok := bc.(rolldpos.ConsensusCursorStore); ok {
+				cursorStore = csStore
+			}
+			committeeProvider := rolldpos.NewStateCommitteeProvider(rolldpos.StateCommitteeConfig{
+				Chain:              bc,
+				SnapshotStore:      snapshotStore,
+				StateReaderFactory: sf,
+				ChainMgr:           chainMgr,
+				RollDPoSProtocol:   ops.rp,
+				PollProtocol:       ops.pp,
+				Genesis:            cfg.Genesis,
+				BlockIntervalFunc:  consensusCfg.BlockInterval,
+				BeringHeight:       cfg.Genesis.BeringBlockHeight,
+			})
+			bd.SetQConConfig(rolldpos.QConConfig{
+				QConStageAHeight:    cfg.Genesis.QConStageABlockHeight,
+				QConDualHeight:      cfg.Genesis.QConDualBlockHeight,
+				QConPureHeight:      cfg.Genesis.QConPureBlockHeight,
+				QConDomain:          qcon.QConDomain(bc.ChainID(), cfg.Genesis.Hash()),
+				QConAutoSynchronize: cfg.Consensus.QConAutoSynchronize,
+				CommitteeProvider:   committeeProvider,
+				CursorStore:         cursorStore,
+				LocalSigners:        localSigners,
+			})
+		}
 		cs.scheme, err = bd.Build()
 		if err != nil {
 			log.Logger("consensus").Panic("Error when constructing RollDPoS.", zap.Error(err))
+		}
+		if qconConfigured {
+			if setter, ok := bc.(interface {
+				SetQConBlockVerifier(blockchain.QConBlockVerifier)
+			}); ok {
+				if verifier, ok := cs.scheme.(blockchain.QConBlockVerifier); ok {
+					setter.SetQConBlockVerifier(verifier)
+				}
+			}
 		}
 	case NOOPScheme:
 		cs.scheme = scheme.NewNoop()
@@ -274,4 +339,24 @@ func (c *IotxConsensus) UpdateProducerKeys(keys []crypto.PrivateKey) error {
 		return errors.Errorf("consensus scheme %T does not support producer key updates", c.scheme)
 	}
 	return updater.UpdateProducerKeys(keys)
+}
+
+func collectQConKeyPaths(cfg rolldpos.Config) []string {
+	seen := make(map[string]struct{})
+	var paths []string
+	if cfg.QConKeyFile != "" {
+		seen[cfg.QConKeyFile] = struct{}{}
+		paths = append(paths, cfg.QConKeyFile)
+	}
+	for _, p := range cfg.QConKeyFiles {
+		if p == "" {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		paths = append(paths, p)
+	}
+	return paths
 }

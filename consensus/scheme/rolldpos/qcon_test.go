@@ -67,19 +67,18 @@ func TestQConLegacyForkBoundary(t *testing.T) {
 	WithQConConfig(QConConfig{QConStageAHeight: 1, QConDualHeight: 52, QConPureHeight: 53})(n.ctx)
 	_, err := n.ctx.newEndorsement([]byte("block"), PROPOSAL, time.Unix(rlRound0TS, 0))
 	require.NoError(t, err)
-	n.ctx.qconConfig.QConDualHeight = 51
-	_, err = n.ctx.newEndorsement([]byte("block"), PROPOSAL, time.Unix(rlRound0TS, 0))
-	require.ErrorIs(t, err, ErrQConWireUnavailable)
-	require.ErrorIs(t, n.ctx.CheckVoteEndorser(51, NewConsensusVote(nil, PROPOSAL), nil), ErrQConWireUnavailable)
-	_, err = n.ctx.verifyVote(nil, []ConsensusVoteTopic{COMMIT})
-	require.ErrorIs(t, err, ErrQConWireUnavailable)
-	_, err = n.ctx.mintNewBlock(keys[1])
-	require.ErrorIs(t, err, ErrQConWireUnavailable)
+	// Pre-fork height 51 must reject any IIP-66 PQ metadata on votes and proposals.
+	pqVote := NewEndorsedConsensusMessageWithQCon(51, 0, NewConsensusVote([]byte("block"), PROPOSAL), nil, &qcon.EndorsementV2{})
+	require.Error(t, n.ctx.CheckVoteEndorserMsg(pqVote))
+	pqProp := NewEndorsedConsensusMessageWithQCon(51, 0, newBlockProposal(&block.Block{}, nil), nil, &qcon.EndorsementV2{})
+	require.Error(t, n.ctx.CheckBlockProposerMsg(pqProp))
+
 	// At activation premint returns before accessing a chain or allocating a leaf.
 	ctx := &rollDPoSCtx{}
 	WithQConConfig(QConConfig{QConDualHeight: 100, QConPureHeight: 200})(ctx)
 	require.NoError(t, ctx.prepareNextProposal(99, [32]byte{}))
-	require.ErrorIs(t, ctx.CheckBlockProposer(100, newBlockProposal(&block.Block{}, nil), nil), ErrQConWireUnavailable)
+	// Active height 100 without CommitteeProvider/PQ endorsement fails cleanly.
+	require.Error(t, ctx.CheckBlockProposerMsg(NewEndorsedConsensusMessage(100, newBlockProposal(&block.Block{}, nil), nil)))
 }
 
 func TestQConBridgeSignAndVerify(t *testing.T) {

@@ -158,6 +158,62 @@ func (fc *forkChain) BlockCommitTime(height uint64) (time.Time, error) {
 	return fc.cm.BlockCommitTime(height)
 }
 
+func (cm *chainManager) BlockHeaderByHeight(height uint64) (*block.Header, error) {
+	return cm.bc.BlockHeaderByHeight(height)
+}
+
+func (cm *chainManager) BlockFooterByHeight(height uint64) (*block.Footer, error) {
+	return cm.bc.BlockFooterByHeight(height)
+}
+
+// PutQConConsensusCursor persists a finalized IIP-66 consensus cursor via the backing blockchain.
+func (cm *chainManager) PutQConConsensusCursor(candID [20]byte, data []byte) error {
+	if store, ok := cm.bc.(ConsensusCursorStore); ok {
+		return store.PutQConConsensusCursor(candID, data)
+	}
+	return errors.New("IIP-66 consensus cursor persistence not supported")
+}
+
+// QConConsensusCursor loads a persisted finalized IIP-66 consensus cursor via the backing blockchain.
+func (cm *chainManager) QConConsensusCursor(candID [20]byte) ([]byte, error) {
+	if store, ok := cm.bc.(ConsensusCursorStore); ok {
+		return store.QConConsensusCursor(candID)
+	}
+	return nil, errors.New("IIP-66 consensus cursor persistence not supported")
+}
+
+// PutQConCanonicalState persists the atomic agreed canonical header IIP-66 cursor state.
+func (cm *chainManager) PutQConCanonicalState(data []byte) error {
+	if store, ok := cm.bc.(qconCanonicalStateStore); ok {
+		return store.PutQConCanonicalState(data)
+	}
+	return errors.New("IIP-66 canonical state persistence not supported")
+}
+
+// QConCanonicalState loads the atomic agreed canonical header IIP-66 cursor state.
+func (cm *chainManager) QConCanonicalState() ([]byte, error) {
+	if store, ok := cm.bc.(qconCanonicalStateStore); ok {
+		return store.QConCanonicalState()
+	}
+	return nil, errors.New("IIP-66 canonical state persistence not supported")
+}
+
+// PutQConCursorHeight persists the highest block height reflected in persisted QCon cursors.
+func (cm *chainManager) PutQConCursorHeight(canonical bool, height uint64) error {
+	if store, ok := cm.bc.(qconCursorHeightStore); ok {
+		return store.PutQConCursorHeight(canonical, height)
+	}
+	return errors.New("IIP-66 cursor height persistence not supported")
+}
+
+// QConCursorHeight loads the highest block height reflected in persisted QCon cursors.
+func (cm *chainManager) QConCursorHeight(canonical bool) (uint64, error) {
+	if store, ok := cm.bc.(qconCursorHeightStore); ok {
+		return store.QConCursorHeight(canonical)
+	}
+	return 0, errors.New("IIP-66 cursor height persistence not supported")
+}
+
 func (cm *chainManager) BlockCommitTime(height uint64) (time.Time, error) {
 	footer, err := cm.bc.BlockFooterByHeight(height)
 	if err != nil {
@@ -170,14 +226,24 @@ func (cm *chainManager) BlockCommitTime(height uint64) (time.Time, error) {
 }
 
 func (fc *forkChain) MintNewBlock(timestamp time.Time, pk crypto.PrivateKey, prevHash hash.Hash256) (*block.Block, error) {
-	return fc.cm.mintNewBlock(timestamp, pk, prevHash, fc.tipInfo())
+	return fc.cm.mintNewBlock(timestamp, pk, prevHash, fc.tipInfo(), nil)
+}
+
+// MintNewBlockFinalized mints a block, invokes finalize before caching it in the proposal pool, and returns it.
+func (fc *forkChain) MintNewBlockFinalized(timestamp time.Time, pk crypto.PrivateKey, prevHash hash.Hash256, finalize func(*block.Block) error) (*block.Block, error) {
+	return fc.cm.mintNewBlock(timestamp, pk, prevHash, fc.tipInfo(), finalize)
 }
 
 func (cm *chainManager) MintNewBlock(timestamp time.Time, pk crypto.PrivateKey, prevHash hash.Hash256) (*block.Block, error) {
-	return cm.mintNewBlock(timestamp, pk, prevHash, cm.tipInfo())
+	return cm.mintNewBlock(timestamp, pk, prevHash, cm.tipInfo(), nil)
 }
 
-func (cm *chainManager) mintNewBlock(timestamp time.Time, pk crypto.PrivateKey, prevHash hash.Hash256, tipInfo *protocol.TipInfo) (*block.Block, error) {
+// MintNewBlockFinalized mints a block, invokes finalize before caching it in the proposal pool, and returns it.
+func (cm *chainManager) MintNewBlockFinalized(timestamp time.Time, pk crypto.PrivateKey, prevHash hash.Hash256, finalize func(*block.Block) error) (*block.Block, error) {
+	return cm.mintNewBlock(timestamp, pk, prevHash, cm.tipInfo(), finalize)
+}
+
+func (cm *chainManager) mintNewBlock(timestamp time.Time, pk crypto.PrivateKey, prevHash hash.Hash256, tipInfo *protocol.TipInfo, finalize func(*block.Block) error) (*block.Block, error) {
 	mintNewBlockTimer := cm.timerFactory.NewTimer("MintBlock")
 	defer mintNewBlockTimer.End()
 	var (
@@ -197,6 +263,21 @@ func (cm *chainManager) mintNewBlock(timestamp time.Time, pk crypto.PrivateKey, 
 	blk, err := cm.bbf.Mint(ctx, pk)
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to create block")
+	}
+	if finalize != nil {
+		preHash := blk.HashBlock()
+		if err := finalize(blk); err != nil {
+			return nil, err
+		}
+		if blk.HashBlock() != preHash {
+			if validator, ok := cm.srf.(interface {
+				Validate(context.Context, *block.Block) error
+			}); ok {
+				if err := validator.Validate(ctx, blk); err != nil {
+					return nil, err
+				}
+			}
+		}
 	}
 	if err = cm.pool.AddBlock(blk); err != nil {
 		blkHash := blk.HashBlock()
@@ -260,14 +341,17 @@ func (cm *chainManager) Fork(hash hash.Hash256) (ForkChain, error) {
 		head *block.Header
 		err  error
 	)
+	g := cm.bc.Genesis()
 	if blk := cm.pool.BlockByHash(hash); blk != nil {
 		head = &blk.Header
+	} else if hash == g.Hash() {
+		head = &block.Header{}
 	} else if head, err = cm.bc.BlockHeader(hash); err != nil {
 		return nil, errors.Wrapf(err, "failed to get block header %x", hash)
 	}
 	sr, err := cm.srf.StateReaderAt(head.Height(), hash)
 	if err != nil {
-		return nil, errors.Wrapf(err, "failed to create state reader at %d, hash %x", head.Height(), head.HashBlock())
+		return nil, errors.Wrapf(err, "failed to create state reader at %d, hash %x", head.Height(), hash)
 	}
 	return newForkChain(cm, head, sr), nil
 }
@@ -325,6 +409,14 @@ func (cm *chainManager) tipInfo() *protocol.TipInfo {
 }
 
 func (fc *forkChain) tipInfo() *protocol.TipInfo {
+	if fc.head.Height() == 0 {
+		g := fc.cm.bc.Genesis()
+		return &protocol.TipInfo{
+			Height:    0,
+			Hash:      g.Hash(),
+			Timestamp: time.Unix(g.Timestamp, 0),
+		}
+	}
 	return &protocol.TipInfo{
 		Height:        fc.head.Height(),
 		GasUsed:       fc.head.GasUsed(),

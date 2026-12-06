@@ -6,6 +6,7 @@
 package config
 
 import (
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -263,6 +264,11 @@ func ValidateRollDPoS(cfg Config) error {
 	if fsm.EventChanSize <= 0 {
 		return errors.Wrap(ErrInvalidCfg, "roll-DPoS event chan size should be greater than 0")
 	}
+	for _, p := range rollDPoS.QConKeyFiles {
+		if strings.TrimSpace(p) == "" {
+			return errors.Wrap(ErrInvalidCfg, "roll-DPoS qConKeyFiles must not contain empty paths")
+		}
+	}
 	return nil
 }
 
@@ -353,6 +359,10 @@ func ValidateForkHeights(cfg Config) error {
 		return errors.Wrap(ErrInvalidCfg, "XinguBeta is heigher than Yap")
 	case hu.YapBlockHeight > hu.YapBetaBlockHeight:
 		return errors.Wrap(ErrInvalidCfg, "Yap is heigher than YapBeta")
+	case hu.QConDualBlockHeight != math.MaxUint64 && hu.QConDualBlockHeight < hu.QConStageABlockHeight:
+		return errors.Wrap(ErrInvalidCfg, "QConStageA is higher than QConDual")
+	case hu.QConPureBlockHeight != math.MaxUint64 && hu.QConPureBlockHeight < hu.QConDualBlockHeight:
+		return errors.Wrap(ErrInvalidCfg, "QConDual is higher than QConPure")
 	}
 	return nil
 }

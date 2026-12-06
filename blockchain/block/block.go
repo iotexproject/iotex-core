@@ -18,6 +18,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/endorsement"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
+	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/qcon"
 )
 
 // Block defines the struct of block
@@ -76,12 +77,38 @@ func (b *Block) RunnableActions() RunnableActions {
 
 // Finalize creates a footer for the block
 func (b *Block) Finalize(endorsements []*endorsement.Endorsement, ts time.Time) error {
-	if len(b.endorsements) != 0 {
+	if len(b.endorsements) != 0 || len(b.pqEndorsements) != 0 {
 		return errors.New("the block has been finalized")
 	}
 	b.endorsements = endorsements
 	b.commitTime = ts
 
+	return nil
+}
+
+// FinalizeQCon creates a footer for a Stage B or Stage C block with optional epoch checkpoint.
+func (b *Block) FinalizeQCon(
+	endorsements []*endorsement.Endorsement,
+	pqEndorsements []qcon.EndorsementV2,
+	checkpoint *qcon.EpochFinalityCheckpoint,
+	ts time.Time,
+) error {
+	if len(b.endorsements) != 0 || len(b.pqEndorsements) != 0 {
+		return errors.New("the block has been finalized")
+	}
+	b.endorsements = endorsements
+	if len(pqEndorsements) > 0 {
+		b.pqEndorsements = append([]qcon.EndorsementV2(nil), pqEndorsements...)
+	}
+	if checkpoint != nil {
+		if _, err := checkpoint.MarshalBinary(); err != nil {
+			return errors.Wrap(err, "invalid epoch finality checkpoint")
+		}
+		cp := *checkpoint
+		cp.Signers = append([]qcon.EpochFinalSigner(nil), checkpoint.Signers...)
+		b.epochCheckpoint = &cp
+	}
+	b.commitTime = ts
 	return nil
 }
 

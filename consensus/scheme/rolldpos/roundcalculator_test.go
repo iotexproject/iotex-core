@@ -265,12 +265,12 @@ func makeRoundCalculator(t *testing.T) *roundCalculator {
 		return addrs, nil
 	}
 	return &roundCalculator{
-		NewChainManager(bc, sf, &dummyBlockBuildFactory{}),
-		true,
-		rp,
-		delegatesByEpoch,
-		delegatesByEpoch,
-		0,
-		true,
+		chain:                NewChainManager(bc, sf, &dummyBlockBuildFactory{}),
+		timeBasedRotation:    true,
+		rp:                   rp,
+		delegatesByEpochFunc: delegatesByEpoch,
+		proposersByEpochFunc: delegatesByEpoch,
+		beringHeight:         0,
+		enforceRoundLock:     true,
 	}
 }

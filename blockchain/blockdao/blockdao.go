@@ -489,6 +489,86 @@ func (dao *blockDAO) GetBlobsByHeight(height uint64) ([]*types.BlobTxSidecar, []
 	return dao.blobStore.GetBlobsByHeight(height)
 }
 
+// PutQConEpochSnapshot persists an authenticated epoch-boundary committee snapshot.
+func (dao *blockDAO) PutQConEpochSnapshot(epoch uint64, data []byte) error {
+	if store, ok := dao.blockStore.(interface {
+		PutQConEpochSnapshot(uint64, []byte) error
+	}); ok {
+		return store.PutQConEpochSnapshot(epoch, data)
+	}
+	return nil
+}
+
+// QConEpochSnapshot loads a persisted epoch-boundary committee snapshot.
+func (dao *blockDAO) QConEpochSnapshot(epoch uint64) ([]byte, error) {
+	if store, ok := dao.blockStore.(interface {
+		QConEpochSnapshot(uint64) ([]byte, error)
+	}); ok {
+		return store.QConEpochSnapshot(epoch)
+	}
+	return nil, db.ErrNotExist
+}
+
+// PutQConConsensusCursor persists a finalized IIP-66 consensus cursor.
+func (dao *blockDAO) PutQConConsensusCursor(candID [20]byte, data []byte) error {
+	if store, ok := dao.blockStore.(interface {
+		PutQConConsensusCursor([20]byte, []byte) error
+	}); ok {
+		return store.PutQConConsensusCursor(candID, data)
+	}
+	return errors.New("IIP-66 consensus cursor persistence not supported")
+}
+
+// QConConsensusCursor loads a persisted finalized IIP-66 consensus cursor.
+func (dao *blockDAO) QConConsensusCursor(candID [20]byte) ([]byte, error) {
+	if store, ok := dao.blockStore.(interface {
+		QConConsensusCursor([20]byte) ([]byte, error)
+	}); ok {
+		return store.QConConsensusCursor(candID)
+	}
+	return nil, db.ErrNotExist
+}
+
+// PutQConCanonicalState persists the atomic agreed canonical header IIP-66 cursor state.
+func (dao *blockDAO) PutQConCanonicalState(data []byte) error {
+	if store, ok := dao.blockStore.(interface {
+		PutQConCanonicalState([]byte) error
+	}); ok {
+		return store.PutQConCanonicalState(data)
+	}
+	return errors.New("IIP-66 canonical state persistence not supported")
+}
+
+// QConCanonicalState loads the atomic agreed canonical header IIP-66 cursor state.
+func (dao *blockDAO) QConCanonicalState() ([]byte, error) {
+	if store, ok := dao.blockStore.(interface {
+		QConCanonicalState() ([]byte, error)
+	}); ok {
+		return store.QConCanonicalState()
+	}
+	return nil, db.ErrNotExist
+}
+
+// PutQConCursorHeight persists the highest block height reflected in persisted QCon cursors.
+func (dao *blockDAO) PutQConCursorHeight(canonical bool, height uint64) error {
+	if store, ok := dao.blockStore.(interface {
+		PutQConCursorHeight(bool, uint64) error
+	}); ok {
+		return store.PutQConCursorHeight(canonical, height)
+	}
+	return errors.New("IIP-66 cursor height persistence not supported")
+}
+
+// QConCursorHeight loads the highest block height reflected in persisted QCon cursors.
+func (dao *blockDAO) QConCursorHeight(canonical bool) (uint64, error) {
+	if store, ok := dao.blockStore.(interface {
+		QConCursorHeight(bool) (uint64, error)
+	}); ok {
+		return store.QConCursorHeight(canonical)
+	}
+	return 0, db.ErrNotExist
+}
+
 func lruCacheGet(c cache.LRUCache, key interface{}) (interface{}, bool) {
 	if c != nil {
 		return c.Get(key)
