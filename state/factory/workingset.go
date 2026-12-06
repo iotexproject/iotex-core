@@ -39,6 +39,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/db"
+	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 	"github.com/iotexproject/iotex-core/v2/state"
 	"github.com/iotexproject/iotex-core/v2/state/factory/erigonstore"
@@ -352,6 +353,9 @@ func (ws *workingSet) checkContract(ctx context.Context, to *common.Address) (bo
 	}
 	if ioAddr == address.RewardingProtocol {
 		return false, false, true, nil
+	}
+	if fCtx, ok := protocol.GetFeatureCtx(ctx); ok && fCtx.EnableBunkerNet && bunkernet.IsPrecompileAddress(*to) {
+		return true, false, false, nil
 	}
 	sender, err := accountutil.AccountState(ctx, ws, addr)
 	if err != nil {

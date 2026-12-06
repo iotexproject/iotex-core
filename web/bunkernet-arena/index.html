@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>IoTeX BunkerNet (4691) — Cryptographic Arena</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="top-header">
+    <div class="header-row">
+      <div class="brand">
+        <div class="brand-mark">BN</div>
+        <div>
+          <div class="brand-title">IoTeX BunkerNet Cryptographic Arena</div>
+          <div class="brand-sub">IIP-67 RV64IM Sandbox • IIP-66 Post-Quantum Defense • ChainID 4691 (0x1253)</div>
+        </div>
+      </div>
+
+      <div class="header-controls">
+        <div class="rpc-bar">
+          <select id="rpcPresetSelect" title="Select RPC Endpoint">
+            <option value="/rpc">Proxied (/rpc)</option>
+            <option value="http://127.0.0.1:15014">Localhost (:15014)</option>
+            <option value="custom">Custom RPC</option>
+          </select>
+          <input id="rpcUrlInput" type="text" value="/rpc" aria-label="RPC Endpoint" />
+          <button id="rpcApplyBtn" class="btn">Connect RPC</button>
+        </div>
+
+        <span id="chainBadge" class="badge badge-warn">ChainID: --</span>
+        <span id="pqTlsBadge" class="badge badge-anchor">PQ-TLS: Strict SLH-DSA</span>
+
+        <button id="walletConnectBtn" class="btn btn-primary">
+          Add / Connect BunkerNet (4691)
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <section class="telemetry-strip">
+    <div class="metric-card">
+      <div class="metric-label">Live Block Height</div>
+      <div class="metric-value" id="blockHeightVal">--</div>
+      <div class="metric-sub" id="finalizedBlockVal">Finalized: -- | Auto-Poll: ON</div>
+    </div>
+
+    <div class="metric-card burn-card">
+      <div class="metric-label">Constitutional Burn Sink (0x...dEaD)</div>
+      <div class="metric-value" id="burnBalanceVal">0 IOTX</div>
+      <div class="metric-sub" id="burnAddrSub">0x000000000000000000000000000000000000dEaD</div>
+    </div>
+
+    <div class="metric-card">
+      <div class="metric-label">Rolling Jackpot TVL</div>
+      <div class="metric-value" id="totalBountyVal">0 IOTX</div>
+      <div class="metric-sub" id="accountingSummarySub">Shield: 0 | Sword: 0 | Deposited: 0</div>
+    </div>
+
+    <div class="metric-card">
+      <div class="metric-label">Connected Web3 Wallet</div>
+      <div class="metric-value" id="walletAddrVal">Not Connected</div>
+      <div class="metric-sub" id="walletBalVal">Connect MetaMask to stake, attack, or publish</div>
+    </div>
+  </section>
+
+  <main class="main-container">
+    <!-- Panel 1: Live Bounty Vaults & Sword-vs-Shield Leaderboard -->
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <div class="panel-title">Panel 1 — Live Bounty Vaults &amp; Sword-vs-Shield Leaderboard</div>
+          <div class="panel-addr">CipherRegistry 0x670001 • BountyVault 0x670002 • PQVerifier 0x64000B</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;">
+          <button id="refreshArenaBtn" class="btn">Refresh State</button>
+        </div>
+      </div>
+
+      <div class="cipher-table-wrap">
+        <table class="cipher-table">
+          <thead>
+            <tr>
+              <th>algId</th>
+              <th>Kind</th>
+              <th>Tier</th>
+              <th>Code Hash</th>
+              <th>Verify Cap</th>
+              <th>Survived Blocks</th>
+              <th>Metadata</th>
+            </tr>
+          </thead>
+          <tbody id="cipherTableBody">
+            <tr><td colspan="7" class="mono" style="color:var(--text-muted)">Loading 0x670001 schemes...</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="vaultList" class="vault-list">
+        <div class="empty-state">Scanning 0x670002 BountyVaults...</div>
+      </div>
+    </section>
+
+    <!-- Panel 2: Supplier Studio -->
+    <section class="panel">
+      <div class="panel-header">
+        <div>
+          <div class="panel-title">Panel 2 — Supplier Studio (RV64IM Cipher Lab)</div>
+          <div class="panel-addr">Free Sandbox 0x67000C (eth_call) • Publish 0x670001 • Create Vault 0x670002</div>
+        </div>
+        <button id="loadSampleBtn" class="btn">Load Canary Sample</button>
+      </div>
+
+      <div class="form-section">
+        <div class="file-drop">
+          <div>
+            <div style="font-weight:600;font-size:13px;">RV64IM Compiled Verifier Binary (<code>.bin</code>)</div>
+            <div id="binFileMeta" class="mono" style="font-size:11px;color:var(--text-muted);">
+              No module selected (max 131,072 bytes, 4-byte aligned)
+            </div>
+          </div>
+          <input id="binFileInput" type="file" accept=".bin,application/octet-stream" />
+        </div>
+
+        <div class="field-row">
+          <div class="field-group">
+            <label for="studioKind">Scheme Kind</label>
+            <select id="studioKind">
+              <option value="1">1 — SIGNATURE (Verify Selector 1)</option>
+              <option value="2">2 — HASH (Hash Selector 2)</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="studioMaxGas">Max Verify Gas</label>
+            <input id="studioMaxGas" type="number" value="5000000" min="150000" max="25000000" />
+          </div>
+        </div>
+
+        <div class="field-row">
+          <div class="field-group">
+            <label for="studioPkMin">PubKey Min Bytes</label>
+            <input id="studioPkMin" type="number" value="48" min="0" max="12288" />
+          </div>
+          <div class="field-group">
+            <label for="studioPkMax">PubKey Max Bytes</label>
+            <input id="studioPkMax" type="number" value="48" min="0" max="12288" />
+          </div>
+          <div class="field-group">
+            <label for="studioSigMax">Sig Max Bytes</label>
+            <input id="studioSigMax" type="number" value="96" min="0" max="12288" />
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label for="studioDigest">Digest / Hash Input (hex, e.g. 32-byte digest or UTF-8 via 0x...)</label>
+          <input id="studioDigest" type="text" placeholder="0x..." />
+        </div>
+
+        <div class="field-row">
+          <div class="field-group">
+            <label for="studioPubKey">Public Key (hex)</label>
+            <textarea id="studioPubKey" placeholder="0x... (leave empty for HASH mode)"></textarea>
+          </div>
+          <div class="field-group">
+            <label for="studioSig">Signature / Aux (hex)</label>
+            <textarea id="studioSig" placeholder="0x... (leave empty for HASH mode)"></textarea>
+          </div>
+        </div>
+
+        <div style="display:flex;flex-wrap:wrap;gap:8px;">
+          <button id="sandboxTestBtn" class="btn btn-primary">
+            Run Free Sandbox Test (0x67000C eth_call)
+          </button>
+          <button id="publishCipherBtn" class="btn btn-shield">
+            Publish Cipher (0x670001)
+          </button>
+        </div>
+
+        <div id="sandboxResultBox" class="sandbox-result">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <span>Sandbox Status: <strong id="sandboxStatusText">IDLE</strong></span>
+            <span id="sandboxGasText">0 / 5,000,000 gas</span>
+          </div>
+          <div class="gas-meter-bar">
+            <div id="sandboxGasFill" class="gas-meter-fill" style="width:0%"></div>
+          </div>
+          <div id="sandboxDetailsText" style="color:var(--text-secondary);">
+            Load a .bin verifier and run 0x67000C eth_call to inspect deterministic RV64IM gas + 1-bit-flip negative test.
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div style="font-weight:700;font-size:13px;">Create Bounty Vault (<code>0x670002</code>)</div>
+        <div class="field-row">
+          <div class="field-group">
+            <label for="vaultSchemeId">Scheme algId (e.g. 32768)</label>
+            <input id="vaultSchemeId" type="number" value="32768" min="256" />
+          </div>
+          <div class="field-group">
+            <label for="vaultMode">Challenge Mode</label>
+            <select id="vaultMode">
+              <option value="2">2 — HASH_COLLISION</option>
+              <option value="3">3 — HASH_SECOND_PREIMAGE</option>
+              <option value="1">1 — SIG_EUF_CMA</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="vaultBountyIOTX">Bounty Stake (IOTX, min 10,000)</label>
+            <input id="vaultBountyIOTX" type="number" value="10000" min="10000" />
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label for="vaultSeedOrPk">Seed Input (Hash) or Challenge PubKey (Sig) Hex</label>
+          <input id="vaultSeedOrPk" type="text" value="0x496f5465582d43616e6172792d496e7075742d426c6f636b2d30303030303031" />
+        </div>
+
+        <div class="field-row" id="sigSelfTestRow" style="display:none;">
+          <div class="field-group">
+            <label for="vaultSigA">SelfTest Sig A (hex)</label>
+            <input id="vaultSigA" type="text" placeholder="0x..." />
+          </div>
+          <div class="field-group">
+            <label for="vaultSigB">SelfTest Sig B (hex)</label>
+            <input id="vaultSigB" type="text" placeholder="0x..." />
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label for="vaultCorpusURI">Corpus URI (<code>sha256:...</code> for promotion qualification)</label>
+          <input id="vaultCorpusURI" type="text" value="sha256:1111111111111111111111111111111111111111111111111111111111111111" />
+        </div>
+
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+          <button id="reserveChallengeBtn" class="btn btn-amber">
+            1. Reserve Challenge (R+24 Anchor)
+          </button>
+          <button id="createVaultBtn" class="btn btn-primary" disabled>
+            2. Create Bounty Vault
+          </button>
+          <span id="vaultAnchorStatus" class="mono" style="font-size:11px;color:var(--text-secondary);"></span>
+        </div>
+
+        <div id="activityLog" class="status-log">Arena ready.</div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Interactive Action Modal -->
+  <div id="actionModalBackdrop" class="modal-backdrop">
+    <div class="modal">
+      <div class="modal-header">
+        <div class="modal-title" id="modalTitle">Vault Action</div>
+        <button id="modalCloseBtn" class="btn">Close</button>
+      </div>
+      <div id="modalBody" class="form-section"></div>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

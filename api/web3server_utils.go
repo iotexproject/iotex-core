@@ -34,6 +34,7 @@ import (
 	logfilter "github.com/iotexproject/iotex-core/v2/api/logfilter"
 	apitypes "github.com/iotexproject/iotex-core/v2/api/types"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
+	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 	"github.com/iotexproject/iotex-core/v2/pkg/util/addrutil"
 )
@@ -212,6 +213,10 @@ func (svr *web3Handler) parseBlockRange(fromStr string, toStr string) (from uint
 }
 
 func (svr *web3Handler) ethTxToEnvelope(tx *types.Transaction) (action.Envelope, error) {
+	return svr.ethTxToEnvelopeAt(tx, nil)
+}
+
+func (svr *web3Handler) ethTxToEnvelopeAt(tx *types.Transaction, height *uint64) (action.Envelope, error) {
 	to := ""
 	if tx.To() != nil {
 		ioAddr, _ := address.FromBytes(tx.To().Bytes())
@@ -224,7 +229,7 @@ func (svr *web3Handler) ethTxToEnvelope(tx *types.Transaction) (action.Envelope,
 	if to == address.RewardingProtocol {
 		return elpBuilder.BuildRewardingAction(tx)
 	}
-	isContract, err := svr.checkContractAddr(to)
+	isContract, err := svr.checkContractAddrAt(to, height)
 	if err != nil {
 		return nil, err
 	}
@@ -261,12 +266,27 @@ func isNativeProtocolTx(tx *types.Transaction) bool {
 }
 
 func (svr *web3Handler) checkContractAddr(to string) (bool, error) {
+	return svr.checkContractAddrAt(to, nil)
+}
+
+func (svr *web3Handler) checkContractAddrAt(to string, height *uint64) (bool, error) {
 	if to == "" {
 		return true, nil
 	}
 	ioAddr, err := address.FromString(to)
 	if err != nil {
 		return false, err
+	}
+	if bunkernet.IsPrecompileAddress(common.BytesToAddress(ioAddr.Bytes())) {
+		var execHeight uint64
+		if height == nil || *height == 0 {
+			execHeight = svr.coreService.TipHeight() + 1
+		} else {
+			execHeight = *height + 1
+		}
+		if g := svr.coreService.Genesis(); g.IsBunkerNet(execHeight) {
+			return true, nil
+		}
 	}
 	accountMeta, _, err := svr.coreService.Account(ioAddr)
 	if err != nil {
