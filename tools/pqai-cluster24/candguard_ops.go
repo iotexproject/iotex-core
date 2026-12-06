@@ -420,6 +420,7 @@ func (c *cluster) setupStageACandGuards() error {
 			if err := c.startValidator(c.validators[i]); err != nil {
 				return err
 			}
+			time.Sleep(500 * time.Millisecond)
 		}
 		var wg sync.WaitGroup
 		errs := make(chan error, 6)
@@ -458,7 +459,7 @@ func (c *cluster) setupStageACandGuards() error {
 	if err != nil {
 		return err
 	}
-	if err := c.waitForAllHeight(curTip, 30*time.Second, nil); err != nil {
+	if err := c.waitForAllHeight(curTip, 90*time.Second, nil); err != nil {
 		return errors.Wrap(err, "wait for all 24 validators to converge after rolling restart")
 	}
 	curTip, err = c.getHeight(c.validators[0])

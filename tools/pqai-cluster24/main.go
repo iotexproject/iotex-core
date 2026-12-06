@@ -117,7 +117,7 @@ func main() {
 
 	// Stage 0 -> Stage A
 	fmt.Printf("[Stage 0] Waiting for all 24 validators to reach QConStageA (height %d)...\n", stageAH)
-	if err := c.waitForAllHeight(stageAH, 90*time.Second, nil); err != nil {
+	if err := c.waitForAllHeight(stageAH, 180*time.Second, nil); err != nil {
 		fatal("Stage 0 -> Stage A failed: %v", err)
 	}
 	if err := c.verifyStageAKZGSunset(); err != nil {

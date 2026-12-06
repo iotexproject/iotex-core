@@ -251,29 +251,32 @@ func (c *cluster) runChaosTestB() error {
 	}
 
 	if c.remoteMode {
-		sinceTS := time.Now().UTC().Format("2006-01-02 15:04:05")
+		sinceTS := time.Now().UTC().Add(-2 * time.Second).Format("2006-01-02 15:04:05")
 		if err := c.startValidator(val); err != nil {
 			return errors.Wrap(err, "remote start val-23 in Chaos B")
 		}
-		time.Sleep(5 * time.Second)
-		if err := c.waitForGRPCPort(val, 5*time.Second); err == nil {
-			return errors.New("val-23 unexpectedly came online after consensus.db wipe")
+		deadline := time.Now().Add(45 * time.Second)
+		var lastJStr string
+		for time.Now().Before(deadline) {
+			if err := c.waitForGRPCPort(val, 2*time.Second); err == nil {
+				return errors.New("val-23 unexpectedly came online after consensus.db wipe")
+			}
+			jArgs := append(val.sshArgs(), val.sshTarget(),
+				fmt.Sprintf("sudo journalctl -u %s --since '%s UTC' -n 100 --no-pager", val.ServiceName, sinceTS))
+			jCmd := exec.Command("ssh", jArgs...)
+			jOut, jErr := jCmd.CombinedOutput()
+			if jErr == nil {
+				lastJStr = string(jOut)
+				if strings.Contains(lastJStr, "signing watermark") ||
+					strings.Contains(lastJStr, "empty signing journal") ||
+					strings.Contains(lastJStr, "ErrWatermark") {
+					fmt.Println("[Chaos B] Verified val-23 refused to start/sign after consensus.db wipe (fail-closed).")
+					return nil
+				}
+			}
+			time.Sleep(1 * time.Second)
 		}
-		jArgs := append(val.sshArgs(), val.sshTarget(),
-			fmt.Sprintf("sudo journalctl -u iotex-server --since '%s UTC' -n 100 --no-pager", sinceTS))
-		jCmd := exec.Command("ssh", jArgs...)
-		jOut, jErr := jCmd.CombinedOutput()
-		if jErr != nil {
-			return errors.Wrap(jErr, "inspect remote val-23 journal after consensus.db wipe")
-		}
-		jStr := string(jOut)
-		if !strings.Contains(jStr, "signing watermark") &&
-			!strings.Contains(jStr, "empty signing journal") &&
-			!strings.Contains(jStr, "ErrWatermark") {
-			return fmt.Errorf("val-23 failed to start remotely but lacked expected watermark/journal diagnostic:\n%s", jStr)
-		}
-		fmt.Println("[Chaos B] Verified val-23 refused to start/sign after consensus.db wipe (fail-closed).")
-		return nil
+		return fmt.Errorf("val-23 failed to start remotely but lacked expected watermark/journal diagnostic:\n%s", lastJStr)
 	}
 
 	var startOffset int64

@@ -87,6 +87,7 @@ type validatorAccount struct {
 	SSHKey           string
 	RemoteConfigPath string
 	RemoteDataDir    string
+	ServiceName      string
 
 	mu      sync.Mutex
 	stopped bool
@@ -102,16 +103,17 @@ type injectorAccount struct {
 }
 
 type remoteHostEntry struct {
-	Index      int    `json:"index"`
-	Host       string `json:"host"`
-	P2PPort    int    `json:"p2pPort"`
-	GRPCPort   int    `json:"grpcPort"`
-	Web3Port   int    `json:"web3Port"`
-	SSHUser    string `json:"sshUser,omitempty"`
-	SSHHost    string `json:"sshHost,omitempty"`
-	SSHKey     string `json:"sshKey,omitempty"`
-	ConfigPath string `json:"configPath,omitempty"`
-	DataDir    string `json:"dataDir,omitempty"`
+	Index       int    `json:"index"`
+	Host        string `json:"host"`
+	P2PPort     int    `json:"p2pPort"`
+	GRPCPort    int    `json:"grpcPort"`
+	Web3Port    int    `json:"web3Port"`
+	SSHUser     string `json:"sshUser,omitempty"`
+	SSHHost     string `json:"sshHost,omitempty"`
+	SSHKey      string `json:"sshKey,omitempty"`
+	ConfigPath  string `json:"configPath,omitempty"`
+	DataDir     string `json:"dataDir,omitempty"`
+	ServiceName string `json:"serviceName,omitempty"`
 }
 
 type cluster struct {
@@ -200,6 +202,7 @@ func newCluster(repoRoot, workDir, serverBin, ioctlBin, hostsFile string, stageA
 			CandGuardKeyDir: filepath.Join(vdir, "candguard-keys"),
 			ConsensusDBPath: filepath.Join(vdir, "consensus.db"),
 			LogPath:         filepath.Join(vdir, "server.log"),
+			ServiceName:     "iotex-server",
 		}
 		if rh, ok := remoteHosts[i]; ok {
 			v.Host = rh.Host
@@ -226,6 +229,9 @@ func newCluster(repoRoot, workDir, serverBin, ioctlBin, hostsFile string, stageA
 				v.RemoteDataDir = "/opt/iotex/data"
 			}
 			v.ConsensusDBPath = filepath.Join(v.RemoteDataDir, "consensus.db")
+			if rh.ServiceName != "" {
+				v.ServiceName = rh.ServiceName
+			}
 		}
 		if err := generatePQTLSIdentityFile(v.PQTLSKeyPath); err != nil {
 			return nil, err
@@ -338,7 +344,7 @@ func (c *cluster) writeGenesisAndConfigs() error {
 		initBalances[inj.Addr.String()] = initBalanceRau
 	}
 
-	genTS := time.Now().Add(-2 * time.Second).Unix()
+	genTS := time.Now().Add(4*time.Minute + 5*time.Second).Unix()
 	genMap := map[string]any{
 		"blockchain": map[string]any{
 			"timestamp":                genTS,
@@ -447,15 +453,12 @@ func (c *cluster) writeValidatorConfig(v *validatorAccount, withQConKey bool, co
 			boot = append(boot, addr)
 		}
 		if withQConKey {
-			// Connect across striped rolling-restart waves + hub nodes so every
-			// validator maintains a connected GossipSub mesh across wave restarts.
+			// Connect across 3 cross-wave hubs so every validator maintains a
+			// connected mesh across wave restarts while leaving 20+ peers for blocksync.
 			for _, target := range []int{
-				0, 1, 2,
-				(v.Index + 1) % numValidators,
 				(v.Index + 6) % numValidators,
 				(v.Index + 12) % numValidators,
 				(v.Index + 18) % numValidators,
-				(v.Index + numValidators - 1) % numValidators,
 			} {
 				addBoot(target)
 			}
@@ -464,7 +467,7 @@ func (c *cluster) writeValidatorConfig(v *validatorAccount, withQConKey bool, co
 			if v.Index >= 3 {
 				addBoot(1)
 				addBoot(2)
-				addBoot(v.Index - 1)
+				addBoot(v.Index - 3)
 			}
 		}
 	}
@@ -615,7 +618,7 @@ func (c *cluster) startValidator(v *validatorAccount) error {
 		if v.SSHHost == "" {
 			return fmt.Errorf("validator %d has no sshHost configured for lifecycle control", v.Index)
 		}
-		args := append(v.sshArgs(), v.sshTarget(), "sudo systemctl start iotex-server")
+		args := append(v.sshArgs(), v.sshTarget(), "sudo systemctl start "+v.ServiceName)
 		cmd := exec.Command("ssh", args...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -673,7 +676,7 @@ func (c *cluster) stopValidator(v *validatorAccount, kill bool) error {
 		if kill {
 			sig = "kill -s SIGKILL"
 		}
-		args := append(v.sshArgs(), v.sshTarget(), "sudo systemctl "+sig+" iotex-server")
+		args := append(v.sshArgs(), v.sshTarget(), "sudo systemctl "+sig+" "+v.ServiceName)
 		cmd := exec.Command("ssh", args...)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -795,8 +798,8 @@ func (c *cluster) startAllWaves() error {
 			return err
 		}
 	}
-	for waveStart := 3; waveStart < numValidators; waveStart += 6 {
-		waveEnd := waveStart + 6
+	for waveStart := 3; waveStart < numValidators; waveStart += 3 {
+		waveEnd := waveStart + 3
 		if waveEnd > numValidators {
 			waveEnd = numValidators
 		}
@@ -804,7 +807,7 @@ func (c *cluster) startAllWaves() error {
 			if err := c.startValidator(c.validators[i]); err != nil {
 				return err
 			}
-			time.Sleep(150 * time.Millisecond)
+			time.Sleep(1000 * time.Millisecond)
 		}
 		var wg sync.WaitGroup
 		errs := make(chan error, waveEnd-waveStart)
@@ -824,7 +827,7 @@ func (c *cluster) startAllWaves() error {
 				return err
 			}
 		}
-		time.Sleep(500 * time.Millisecond)
+		time.Sleep(2500 * time.Millisecond)
 	}
 	return nil
 }
