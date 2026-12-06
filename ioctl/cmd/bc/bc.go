@@ -51,6 +51,8 @@ func init() {
 	BCCmd.AddCommand(_bcBucketCmd)
 	BCCmd.AddCommand(_bcDelegateCmd)
 	BCCmd.AddCommand(_bcVersionCmd)
+	BCCmd.AddCommand(_bcCandGuardCmd)
+	BCCmd.AddCommand(_bcEpochCheckpointCmd)
 	BCCmd.PersistentFlags().StringVar(&config.ReadConfig.Endpoint, "endpoint",
 		config.ReadConfig.Endpoint, config.TranslateInLang(_flagEndpointUsages, config.UILanguage))
 	BCCmd.PersistentFlags().BoolVar(&config.Insecure, "insecure", config.Insecure,
