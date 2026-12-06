@@ -174,13 +174,14 @@ type payment struct {
 	Amount   *big.Int
 }
 type transition struct {
-	s        StateBackend
-	ctx      CallContext
-	cache    *SandboxCache
-	r        registryState
-	l        vaultLedger
-	logs     []pendingLog
-	payments []payment
+	s           StateBackend
+	ctx         CallContext
+	isBunkerNet bool
+	cache       *SandboxCache
+	r           registryState
+	l           vaultLedger
+	logs        []pendingLog
+	payments    []payment
 }
 
 func newTransition(s StateBackend, c CallContext) (*transition, error) {

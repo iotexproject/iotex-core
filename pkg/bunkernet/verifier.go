@@ -61,7 +61,7 @@ func PackPQInput(id uint16, pk, msg, sig []byte) ([]byte, error) {
 	}
 	return b, nil
 }
-func verifySignature(r SchemeRecord, code, pk, msg, sig []byte, chain uint64, cache *SandboxCache) rv64im.Result {
+func verifySignature(r SchemeRecord, code, pk, msg, sig []byte, chain uint64, isBunkerNet bool, cache *SandboxCache) rv64im.Result {
 	if r.Kind != Signature || len(pk) < int(r.PubKeyMinBytes) || len(pk) > int(r.PubKeyMaxBytes) || len(sig) == 0 || len(sig) > int(r.SigMaxBytes) || len(msg) == 0 {
 		return rv64im.Result{Trap: ErrInvalidInput}
 	}
@@ -86,7 +86,7 @@ func verifySignature(r SchemeRecord, code, pk, msg, sig []byte, chain uint64, ca
 	if e != nil {
 		return rv64im.Result{Trap: e}
 	}
-	return cache.Execute(code, frame, min(r.MaxVerifyGas, MaxVerifyGasForChain(chain, false)))
+	return cache.Execute(code, frame, min(r.MaxVerifyGas, MaxVerifyGasForChain(chain, isBunkerNet)))
 }
 func (p *PQVerifier) execute(b []byte) rv64im.Result {
 	id, pk, msg, sig, e := parsePQ(b)
@@ -105,7 +105,7 @@ func (p *PQVerifier) execute(b []byte) rv64im.Result {
 	if c == nil {
 		c = &p.local
 	}
-	return verifySignature(s.Record, s.Code, pk, msg, sig, p.Backend.ChainID(), c)
+	return verifySignature(s.Record, s.Code, pk, msg, sig, p.Backend.ChainID(), p.IsBunkerNet, c)
 }
 func (p *PQVerifier) RequiredGas(b []byte) uint64 {
 	r := p.execute(b)

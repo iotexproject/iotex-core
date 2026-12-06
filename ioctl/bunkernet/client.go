@@ -33,11 +33,12 @@ type EventLog struct {
 
 // TxResult captures the outcome of a sent execution action.
 type TxResult struct {
-	TxHash      string     `json:"txHash"`
-	ReturnData  []byte     `json:"returnData,omitempty"`
-	GasUsed     uint64     `json:"gasUsed,omitempty"`
-	BlockHeight uint64     `json:"blockHeight,omitempty"`
-	Logs        []EventLog `json:"logs,omitempty"`
+	TxHash          string     `json:"txHash"`
+	ContractAddress string     `json:"contractAddress,omitempty"`
+	ReturnData      []byte     `json:"returnData,omitempty"`
+	GasUsed         uint64     `json:"gasUsed,omitempty"`
+	BlockHeight     uint64     `json:"blockHeight,omitempty"`
+	Logs            []EventLog `json:"logs,omitempty"`
 }
 
 // ActionPayload represents an encoded contract invocation for offline/dry-run output.
@@ -240,9 +241,10 @@ func (b *LocalBackend) ReadContract(to common.Address, calldata []byte) ([]byte,
 		return p.Run(calldata)
 	case bn.AddrBountyVault:
 		p := &bn.BountyVaultRegistry{
-			Backend: adapter,
-			Context: bn.CallContext{Caller: b.Caller, To: to, ReadOnly: true},
-			Cache:   b.Cache,
+			Backend:     adapter,
+			Context:     bn.CallContext{Caller: b.Caller, To: to, ReadOnly: true},
+			IsBunkerNet: b.IsBunkerNet,
+			Cache:       b.Cache,
 		}
 		return p.Run(calldata)
 	case bn.AddrPQVerifier:
@@ -289,9 +291,10 @@ func (b *LocalBackend) SendExecution(to common.Address, amountRau *big.Int, call
 		ret, err = p.Run(calldata)
 	case bn.AddrBountyVault:
 		p := &bn.BountyVaultRegistry{
-			Backend: adapter,
-			Context: ctx,
-			Cache:   b.Cache,
+			Backend:     adapter,
+			Context:     ctx,
+			IsBunkerNet: b.IsBunkerNet,
+			Cache:       b.Cache,
 		}
 		gas = p.RequiredGas(calldata)
 		ret, err = p.Run(calldata)

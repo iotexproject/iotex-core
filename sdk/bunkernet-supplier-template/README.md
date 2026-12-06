@@ -139,3 +139,66 @@ Submit an anti-frontrunning commit-reveal break (or direct attack ticket via `su
 # 3. Inspect scheme tier, jackpot, pools, and accounting
 ./ioctl bunkernet status --scheme-id 32768 --vault-id 1
 ```
+
+---
+
+## 6. Drive an Ethereum-Compatible Smart Account with `ABC` (`PluggableCipherAccount`)
+
+Once `ABC` is published on `CipherRegistry` (`0x670001`), any user can hold a standard `0x...` Ethereum address (including counterfactual `CREATE2` pre-funding or `EIP-7702` delegated EOA mode), send/receive native `IOTX`, call Solidity contracts (e.g. `ERC-20`), and validate `ERC-1271` signatures — authorized purely by `ABC` via `PQVerifier` (`0x64000B`) and rotatable via `SLH-DSA-SHA2-192s` (`0x0012`) if `ABC` is quarantined.
+
+1. Deploy `CipherAccountFactory` (one-time per chain; also deploys the `EIP-7702` `PluggableCipherAccount` implementation):
+   ```bash
+   ./ioctl bunkernet account deploy-factory --wait -y -s relayer
+   ```
+2. Predict your counterfactual `0x...` account address before sending any funds (optionally binding a `0x0012` recovery key):
+   ```bash
+   ./ioctl bunkernet account address \
+     --factory 0x<FACTORY_ADDRESS> \
+     --scheme-id 32768 \
+     --abc-secret "my-abc-secret" \
+     --recovery-scheme-id 0x0012 \
+     --recovery-pubkey 0x<SLH_DSA_48B_PUBKEY>
+   ```
+3. Deploy and initialize the smart account (pre-funded or funded via `--amount`):
+   ```bash
+   ./ioctl bunkernet account create \
+     --factory 0x<FACTORY_ADDRESS> \
+     --scheme-id 32768 \
+     --abc-secret "my-abc-secret" \
+     --recovery-scheme-id 0x0012 \
+     --recovery-pubkey 0x<SLH_DSA_48B_PUBKEY> \
+     --amount 20 \
+     --wait -y -s relayer
+   ```
+4. Execute a native `IOTX` transfer or Solidity contract call (e.g. `ERC-20` `transfer`), signed with `ABC` and submitted by any relayer:
+   ```bash
+   # Native IOTX transfer (using --abc-secret convenience or --sig 0x... over `ioctl bunkernet account digest`)
+   ./ioctl bunkernet account exec \
+     --account 0x<ACCOUNT_ADDRESS> \
+     --to 0x<RECIPIENT> \
+     --amount 5 \
+     --abc-secret "my-abc-secret" \
+     --wait -y -s relayer
+
+   # Arbitrary Solidity contract call (pass ABI-encoded calldata in --data and --sig from your external cipher signer)
+   ./ioctl bunkernet account digest \
+     --account 0x<ACCOUNT_ADDRESS> \
+     --to 0x<ERC20_CONTRACT> \
+     --data 0xa9059cbb...
+   ./ioctl bunkernet account exec \
+     --account 0x<ACCOUNT_ADDRESS> \
+     --to 0x<ERC20_CONTRACT> \
+     --data 0xa9059cbb... \
+     --sig 0x<64B_ABC_OR_CUSTOM_CIPHER_SIG> \
+     --wait -y -s relayer
+   ```
+5. Keyless-lossless rotation if `ABC` is quarantined in `0x670001`:
+   ```bash
+   ./ioctl bunkernet account rotate \
+     --account 0x<ACCOUNT_ADDRESS> \
+     --new-scheme-id <NEW_SCHEME_ID> \
+     --new-pubkey 0x<NEW_PUBKEY> \
+     --recovery-slh-seed 0x<72B_SLH_DSA_SEED> \
+     --wait -y -s relayer
+   ```
+   (Or pass `--recovery-pubkey` and `--sig` over `ioctl bunkernet account digest --mode rotate ...` for any recovery scheme.)

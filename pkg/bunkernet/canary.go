@@ -90,7 +90,7 @@ func (t *transition) registerCanary(id uint16, b []byte) error {
 		if e = anchorValid(t.s, c.Anchor, s.Record.RegisteredBlock); e != nil {
 			return e
 		}
-		if !selfTests(t.s, s.Record, s.Code, key, a[6].([]byte), a[7].([]byte), c.Anchor) {
+		if !selfTests(t.s, s.Record, s.Code, key, a[6].([]byte), a[7].([]byte), c.Anchor, t.isBunkerNet) {
 			return ErrInvalidInput
 		}
 		c.Ready = true
@@ -200,7 +200,7 @@ func (t *transition) canaryBreak(id uint16, b []byte) error {
 		if b == nil || b.Owner != t.ctx.Caller || t.s.BlockNumber() < b.Block || t.s.BlockNumber()-b.Block < 24 || t.s.BlockNumber()-b.Block > 1440 || a[5].([32]byte) != ([32]byte{}) || len(proof) == 0 || len(proof) > int(s.Record.SigMaxBytes) || b.Hash != CanaryCommit(target, a[6].([32]byte), proof) || target == c.TestA || target == c.TestB {
 			return ErrInvalidInput
 		}
-		r := verifySignature(s.Record, s.Code, c.Key, target[:], proof, t.s.ChainID(), nil)
+		r := verifySignature(s.Record, s.Code, c.Key, target[:], proof, t.s.ChainID(), t.isBunkerNet, nil)
 		if !r.Success || !r.Valid {
 			return ErrInvalidInput
 		}

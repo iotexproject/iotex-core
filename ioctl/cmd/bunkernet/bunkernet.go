@@ -53,6 +53,7 @@ Contracts:
 		newClaimCreditCmd(),
 		newDigestsCmd(),
 		newStatusCmd(),
+		newAccountCmd(),
 	)
 
 	cmd.PersistentFlags().StringVar(&config.ReadConfig.Endpoint, "endpoint",

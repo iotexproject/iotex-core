@@ -19,6 +19,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto"
 	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/signer"
+	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/xmss"
 	"github.com/iotexproject/iotex-core/v2/pkg/rv64im"
 	"github.com/stretchr/testify/require"
 )
@@ -466,7 +467,7 @@ func TestCanaryEighthBreak(t *testing.T) {
 			a, b := SelfTestDigests(m.Chain, id, future.BlockHash(anchor), pk)
 			_, sa := toyKeygenAndSign(seeds[i], a)
 			_, sb := toyKeygenAndSign(seeds[i], b)
-			if selfTests(future, r, code, pk, sa, sb, anchor) {
+			if selfTests(future, r, code, pk, sa, sb, anchor, true) {
 				break
 			}
 			require.Less(t, attempt, 99)
@@ -862,4 +863,56 @@ func TestSwordProRataAndStaticViews(t *testing.T) {
 	mustCall(t, m, AddrBountyVault, other, nil, "claimCredit")
 	assertMoney(t, rau(15), m.GetBalance(attacker))
 	assertMoney(t, rau(35), m.GetBalance(other))
+}
+
+func TestPQVerifierIsBunkerNetNon4691HighGas(t *testing.T) {
+	m := newMemory()
+	m.Chain = 4690 // non-4691 test chain ID with IsBunkerNet enabled
+
+	xmssCode := module(t, "xmss_10_192")
+	regCall, err := PackRegistryCall(
+		"registerArenaScheme",
+		uint8(Signature),
+		xmssCode,
+		uint32(xmss.PubKeySize),
+		uint32(xmss.PubKeySize),
+		uint32(xmss.SigSizeH10),
+		uint64(15_000_000),
+		"sha256:xmss-test",
+	)
+	require.NoError(t, err)
+	reg := &CipherRegistry{
+		Backend:     m,
+		Context:     CallContext{Caller: creator, To: AddrCipherRegistry},
+		IsBunkerNet: true,
+	}
+	out, err := reg.Run(regCall)
+	require.NoError(t, err)
+	schemeID := uint16(new(big.Int).SetBytes(out).Uint64())
+
+	skSeed := bytes.Repeat([]byte{0x11}, xmss.N)
+	skPRF := bytes.Repeat([]byte{0x22}, xmss.N)
+	pubSeed := bytes.Repeat([]byte{0x33}, xmss.N)
+	xs, err := xmss.GenerateTreeParallel(skSeed, skPRF, pubSeed, 10, 0)
+	require.NoError(t, err)
+	defer xs.Close()
+
+	digest32 := sha256.Sum256([]byte("bunkernet-xmss-non-4691"))
+	_, sig, err := xs.SignNext(digest32[:])
+	require.NoError(t, err)
+
+	pqIn, err := PackPQInput(schemeID, xs.PublicKeyBytes(), digest32[:], sig)
+	require.NoError(t, err)
+
+	verifierEnabled := &PQVerifier{Backend: m, IsBunkerNet: true}
+	gas := verifierEnabled.RequiredGas(pqIn)
+	require.Greater(t, gas, uint64(5_000_000))
+	out, err = verifierEnabled.Run(pqIn)
+	require.NoError(t, err)
+	require.Len(t, out, 32)
+	require.Equal(t, byte(1), out[31])
+
+	verifierDisabled := &PQVerifier{Backend: m, IsBunkerNet: false}
+	_, err = verifierDisabled.Run(pqIn)
+	require.Error(t, err)
 }

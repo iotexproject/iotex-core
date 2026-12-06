@@ -101,14 +101,18 @@ func (c *rpcClient) SendExecution(to common.Address, amountRau *big.Int, calldat
 }
 
 func (c *rpcClient) sendExecution(to common.Address, amountRau *big.Int, calldata []byte, wait bool) (*bncli.TxResult, error) {
-	ioAddr, err := address.FromBytes(to.Bytes())
-	if err != nil {
-		return nil, output.NewError(output.AddressError, "invalid contract address", err)
+	contractStr := ""
+	if to != (common.Address{}) {
+		ioAddr, err := address.FromBytes(to.Bytes())
+		if err != nil {
+			return nil, output.NewError(output.AddressError, "invalid contract address", err)
+		}
+		contractStr = ioAddr.String()
 	}
 	if amountRau == nil {
 		amountRau = big.NewInt(0)
 	}
-	resp, err := action.ExecuteAndResponse(ioAddr.String(), amountRau, calldata)
+	resp, err := action.ExecuteAndResponse(contractStr, amountRau, calldata)
 	if err != nil {
 		return nil, err
 	}
@@ -123,6 +127,13 @@ func (c *rpcClient) sendExecution(to common.Address, amountRau *big.Int, calldat
 		}
 		res.GasUsed = receipt.GetGasConsumed()
 		res.BlockHeight = receipt.GetBlkHeight()
+		if receipt.GetContractAddress() != "" {
+			if addr, err := bncli.ParseCommonAddress(receipt.GetContractAddress()); err == nil {
+				res.ContractAddress = addr.Hex()
+			} else {
+				res.ContractAddress = receipt.GetContractAddress()
+			}
+		}
 		if receipt.GetStatus() == uint64(iotextypes.ReceiptStatus_ErrExecutionReverted) {
 			return res, output.NewError(output.APIError, fmt.Sprintf("execution reverted: %s", receipt.GetExecutionRevertMsg()), nil)
 		}

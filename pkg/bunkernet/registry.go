@@ -150,8 +150,8 @@ func (p *CipherRegistry) RequiredGas(input []byte) uint64 {
 		}
 		m1, m2 := a[1].([]byte), a[2].([]byte)
 		if len(m1) >= 1 && len(m1) <= 4096 && len(m2) >= 1 && len(m2) <= 4096 {
-			ra := hashModuleCached(s.Record, s.Code, m1, p.Backend.ChainID(), p.Cache)
-			rb := hashModuleCached(s.Record, s.Code, m2, p.Backend.ChainID(), p.Cache)
+			ra := hashModuleCached(s.Record, s.Code, m1, p.Backend.ChainID(), p.IsBunkerNet, p.Cache)
+			rb := hashModuleCached(s.Record, s.Code, m2, p.Backend.ChainID(), p.IsBunkerNet, p.Cache)
 			gas += ra.GasUsed + rb.GasUsed
 		}
 	case "quarantineScheme", "vetoPromotion":
@@ -203,6 +203,7 @@ func (p *CipherRegistry) Run(input []byte) ([]byte, error) {
 	if e != nil {
 		return nil, e
 	}
+	t.isBunkerNet = p.IsBunkerNet
 	t.cache = p.Cache
 	var out []any
 	switch m.Name {
@@ -251,7 +252,7 @@ func (p *CipherRegistry) Run(input []byte) ([]byte, error) {
 		}
 	case "proveHashCollision":
 		s := t.r.find(a[0].(uint16))
-		if s == nil || s.Record.Kind != Hash || !collisionCached(s.Record, s.Code, a[1].([]byte), a[2].([]byte), p.Backend.ChainID(), p.Cache) {
+		if s == nil || s.Record.Kind != Hash || !collisionCached(s.Record, s.Code, a[1].([]byte), a[2].([]byte), p.Backend.ChainID(), p.IsBunkerNet, p.Cache) {
 			return nil, ErrInvalidInput
 		}
 		e = t.markBroken(s, true, p.Context.Caller, 0)
@@ -329,25 +330,25 @@ func digest(parts ...[]byte) [32]byte {
 	copy(d[:], h.Sum(nil))
 	return d
 }
-func hashModule(r SchemeRecord, code, input []byte, chain uint64) rv64im.Result {
-	return hashModuleCached(r, code, input, chain, nil)
+func hashModule(r SchemeRecord, code, input []byte, chain uint64, isBunkerNet bool) rv64im.Result {
+	return hashModuleCached(r, code, input, chain, isBunkerNet, nil)
 }
-func hashModuleCached(r SchemeRecord, code, input []byte, chain uint64, cache *SandboxCache) rv64im.Result {
+func hashModuleCached(r SchemeRecord, code, input []byte, chain uint64, isBunkerNet bool, cache *SandboxCache) rv64im.Result {
 	f, e := rv64im.EncodeInputFrame(rv64im.SelectorHash, nil, input, nil)
 	if e != nil {
 		return rv64im.Result{Trap: e}
 	}
-	return cache.Execute(code, f, min(r.MaxVerifyGas, MaxVerifyGasForChain(chain, false)))
+	return cache.Execute(code, f, min(r.MaxVerifyGas, MaxVerifyGasForChain(chain, isBunkerNet)))
 }
-func collision(r SchemeRecord, code, m1, m2 []byte, chain uint64) bool {
-	return collisionCached(r, code, m1, m2, chain, nil)
+func collision(r SchemeRecord, code, m1, m2 []byte, chain uint64, isBunkerNet bool) bool {
+	return collisionCached(r, code, m1, m2, chain, isBunkerNet, nil)
 }
-func collisionCached(r SchemeRecord, code, m1, m2 []byte, chain uint64, cache *SandboxCache) bool {
+func collisionCached(r SchemeRecord, code, m1, m2 []byte, chain uint64, isBunkerNet bool, cache *SandboxCache) bool {
 	if len(m1) < 1 || len(m2) < 1 || len(m1) > 4096 || len(m2) > 4096 || crypto.Keccak256Hash(m1) == crypto.Keccak256Hash(m2) {
 		return false
 	}
-	a := hashModuleCached(r, code, m1, chain, cache)
-	b := hashModuleCached(r, code, m2, chain, cache)
+	a := hashModuleCached(r, code, m1, chain, isBunkerNet, cache)
+	b := hashModuleCached(r, code, m2, chain, isBunkerNet, cache)
 	return a.Success && b.Success && a.Output == b.Output
 }
 func (t *transition) quarantineTier(s *schemeState, automatic bool) error {

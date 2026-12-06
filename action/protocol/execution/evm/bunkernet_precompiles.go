@@ -232,17 +232,19 @@ func (p *cipherRegistryPrecompile) Run(input []byte) ([]byte, error) {
 }
 
 type bountyVaultPrecompile struct {
-	backend *evmStateBackend
-	tracker *evmCallTracker
-	cache   *bunkernet.SandboxCache
+	backend     *evmStateBackend
+	tracker     *evmCallTracker
+	cache       *bunkernet.SandboxCache
+	isBunkerNet bool
 }
 
 func (p *bountyVaultPrecompile) engine() *bunkernet.BountyVaultRegistry {
 	f := p.tracker.current(bunkernet.AddrBountyVault)
 	return &bunkernet.BountyVaultRegistry{
-		Backend: p.backend,
-		Context: f.ctx,
-		Cache:   p.cache,
+		Backend:     p.backend,
+		Context:     f.ctx,
+		IsBunkerNet: p.isBunkerNet,
+		Cache:       p.cache,
 	}
 }
 
@@ -326,9 +328,10 @@ func installBunkerNetPrecompiles(ctx context.Context, evm *vm.EVM, precompiles v
 		isBunkerNet: true,
 	}
 	precompiles[bunkernet.AddrBountyVault] = &bountyVaultPrecompile{
-		backend: backend,
-		tracker: tracker,
-		cache:   cache,
+		backend:     backend,
+		tracker:     tracker,
+		cache:       cache,
+		isBunkerNet: true,
 	}
 	precompiles[bunkernet.AddrPQVerifier] = &pqVerifierPrecompile{
 		backend:     backend,

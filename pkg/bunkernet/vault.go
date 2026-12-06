@@ -36,9 +36,10 @@ type Vault struct {
 	CorpusURI               string
 }
 type BountyVaultRegistry struct {
-	Backend StateBackend
-	Context CallContext
-	Cache   *SandboxCache
+	Backend     StateBackend
+	Context     CallContext
+	IsBunkerNet bool
+	Cache       *SandboxCache
 }
 type BountyVaultRegistryPrecompile = BountyVaultRegistry
 
@@ -61,7 +62,7 @@ func (p *BountyVaultRegistry) RequiredGas(input []byte) uint64 {
 		if s == nil {
 			return gas
 		}
-		_, g := selfTestsGas(p.Backend, s.Record, s.Code, a[2].([]byte), a[6].([]byte), a[7].([]byte), a[5].(uint64), p.Cache)
+		_, g := selfTestsGas(p.Backend, s.Record, s.Code, a[2].([]byte), a[6].([]byte), a[7].([]byte), a[5].(uint64), p.IsBunkerNet, p.Cache)
 		gas += g
 	case "createHashVault":
 		r, err := readRegistry(p.Backend)
@@ -85,11 +86,11 @@ func (p *BountyVaultRegistry) RequiredGas(input []byte) uint64 {
 			effective = append(h[:], seed...)
 		}
 		if len(effective) > 0 {
-			x := hashModuleCached(s.Record, s.Code, effective, p.Backend.ChainID(), p.Cache)
-			y := hashModuleCached(s.Record, s.Code, effective, p.Backend.ChainID(), p.Cache)
+			x := hashModuleCached(s.Record, s.Code, effective, p.Backend.ChainID(), p.IsBunkerNet, p.Cache)
+			y := hashModuleCached(s.Record, s.Code, effective, p.Backend.ChainID(), p.IsBunkerNet, p.Cache)
 			flip := bytes.Clone(effective)
 			flip[0] ^= 1
-			z := hashModuleCached(s.Record, s.Code, flip, p.Backend.ChainID(), p.Cache)
+			z := hashModuleCached(s.Record, s.Code, flip, p.Backend.ChainID(), p.IsBunkerNet, p.Cache)
 			gas += x.GasUsed + y.GasUsed + z.GasUsed
 		}
 	case "submitAttackTicket", "revealBreak":
@@ -107,7 +108,7 @@ func (p *BountyVaultRegistry) RequiredGas(input []byte) uint64 {
 		}
 		proof := a[proofIdx].([]byte)
 		r, _ := readRegistry(p.Backend)
-		tr := transition{s: p.Backend, ctx: p.Context, cache: p.Cache, r: r, l: l}
+		tr := transition{s: p.Backend, ctx: p.Context, isBunkerNet: p.IsBunkerNet, cache: p.Cache, r: r, l: l}
 		_, g := tr.proofWithGas(v, proof)
 		gas += g
 	}
@@ -143,6 +144,7 @@ func (p *BountyVaultRegistry) Run(input []byte) ([]byte, error) {
 	if e != nil {
 		return nil, e
 	}
+	t.isBunkerNet = p.IsBunkerNet
 	t.cache = p.Cache
 	var out []any
 	switch m.Name {
@@ -301,11 +303,11 @@ func CommitHash(chain uint64, v Vault, caller common.Address, salt [32]byte, pro
 	h := crypto.Keccak256Hash(proof)
 	return crypto.Keccak256Hash([]byte("IoTeX-BunkerNet-Commit-v3"), u64(chain), AddrBountyVault[:], u16(v.SchemeId), []byte{byte(v.Mode)}, u64(v.VaultId), caller[:], salt[:], h[:])
 }
-func selfTests(s StateBackend, r SchemeRecord, code, pk, a, b []byte, anchor uint64) bool {
-	ok, _ := selfTestsGas(s, r, code, pk, a, b, anchor, nil)
+func selfTests(s StateBackend, r SchemeRecord, code, pk, a, b []byte, anchor uint64, isBunkerNet bool) bool {
+	ok, _ := selfTestsGas(s, r, code, pk, a, b, anchor, isBunkerNet, nil)
 	return ok
 }
-func selfTestsGas(s StateBackend, r SchemeRecord, code, pk, a, b []byte, anchor uint64, cache *SandboxCache) (bool, uint64) {
+func selfTestsGas(s StateBackend, r SchemeRecord, code, pk, a, b []byte, anchor uint64, isBunkerNet bool, cache *SandboxCache) (bool, uint64) {
 	if len(a) == 0 || len(b) == 0 || len(a) > int(r.SigMaxBytes) || len(b) > int(r.SigMaxBytes) {
 		return false, 0
 	}
@@ -319,7 +321,7 @@ func selfTestsGas(s StateBackend, r SchemeRecord, code, pk, a, b []byte, anchor 
 		m, s []byte
 		want bool
 	}{{da[:], a, true}, {db[:], b, true}, {bad[:], a, false}, {da[:], bs, false}} {
-		res := verifySignature(r, code, pk, v.m, v.s, s.ChainID(), cache)
+		res := verifySignature(r, code, pk, v.m, v.s, s.ChainID(), isBunkerNet, cache)
 		totalGas += res.GasUsed
 		if !res.Success || res.Valid != v.want {
 			return false, totalGas
@@ -355,7 +357,7 @@ func (t *transition) createVault(id uint16, mode ChallengeMode, lock, anchor uin
 	}
 	v := vaultState{Record: Vault{VaultId: t.l.NextVault, SchemeId: id, Mode: mode, Status: Active, Creator: t.ctx.Caller, BountyBalance: value(t.ctx), CreatedBlock: t.s.BlockNumber(), LockUntilBlock: lock, PinnedCodeHash: s.Record.CodeHash, WinnerEscrow: zero(), ChallengePubKey: bytes.Clone(pk), OracleCorpusRoot: root, CorpusURI: uri}, Pinned: s.Record, Code: bytes.Clone(s.Code), NextCommit: 1, ShieldPool: zero(), SwordPool: zero(), DefenderYield: zero()}
 	if mode == SigEUFCMA {
-		ok, _ := selfTestsGas(t.s, s.Record, s.Code, pk, a, b, anchor, t.cache)
+		ok, _ := selfTestsGas(t.s, s.Record, s.Code, pk, a, b, anchor, t.isBunkerNet, t.cache)
 		if s.Record.Kind != Signature || len(seed) != 0 || !ok {
 			return 0, ErrInvalidInput
 		}
@@ -378,11 +380,11 @@ func (t *transition) createVault(id uint16, mode ChallengeMode, lock, anchor uin
 				effective = append(h[:], seed...)
 			}
 		}
-		x := hashModuleCached(s.Record, s.Code, effective, t.s.ChainID(), t.cache)
-		y := hashModuleCached(s.Record, s.Code, effective, t.s.ChainID(), t.cache)
+		x := hashModuleCached(s.Record, s.Code, effective, t.s.ChainID(), t.isBunkerNet, t.cache)
+		y := hashModuleCached(s.Record, s.Code, effective, t.s.ChainID(), t.isBunkerNet, t.cache)
 		flip := bytes.Clone(effective)
 		flip[0] ^= 1
-		z := hashModuleCached(s.Record, s.Code, flip, t.s.ChainID(), t.cache)
+		z := hashModuleCached(s.Record, s.Code, flip, t.s.ChainID(), t.isBunkerNet, t.cache)
 		if !x.Success || !y.Success || !z.Success || x.Output != y.Output || x.Output == z.Output {
 			return 0, ErrInvalidInput
 		}
@@ -494,7 +496,7 @@ func (t *transition) proofWithGas(v *vaultState, proof []byte) (bool, uint64) {
 	switch v.Record.Mode {
 	case SigEUFCMA:
 		d := TargetDigest(t.s.ChainID(), v.Record, t.ctx.Caller)
-		r := verifySignature(v.Pinned, v.Code, v.Record.ChallengePubKey, d[:], proof, t.s.ChainID(), t.cache)
+		r := verifySignature(v.Pinned, v.Code, v.Record.ChallengePubKey, d[:], proof, t.s.ChainID(), t.isBunkerNet, t.cache)
 		return r.Success && r.Valid, r.GasUsed
 	case HashCollision:
 		a, e := unpack(collisionArgs, proof)
@@ -505,14 +507,14 @@ func (t *transition) proofWithGas(v *vaultState, proof []byte) (bool, uint64) {
 		if len(m1) < 1 || len(m2) < 1 || len(m1) > 4096 || len(m2) > 4096 || crypto.Keccak256Hash(m1) == crypto.Keccak256Hash(m2) {
 			return false, 0
 		}
-		r1 := hashModuleCached(v.Pinned, v.Code, m1, t.s.ChainID(), t.cache)
-		r2 := hashModuleCached(v.Pinned, v.Code, m2, t.s.ChainID(), t.cache)
+		r1 := hashModuleCached(v.Pinned, v.Code, m1, t.s.ChainID(), t.isBunkerNet, t.cache)
+		r2 := hashModuleCached(v.Pinned, v.Code, m2, t.s.ChainID(), t.isBunkerNet, t.cache)
 		return r1.Success && r2.Success && r1.Output == r2.Output, r1.GasUsed + r2.GasUsed
 	case HashSecondPreimage, CanonicalPreimage:
 		if len(proof) < 1 || len(proof) > 4096 || crypto.Keccak256Hash(proof) == v.Record.SeedInputHash {
 			return false, 0
 		}
-		r := hashModuleCached(v.Pinned, v.Code, proof, t.s.ChainID(), t.cache)
+		r := hashModuleCached(v.Pinned, v.Code, proof, t.s.ChainID(), t.isBunkerNet, t.cache)
 		gas := r.GasUsed
 		if !r.Success || r.Output != v.Record.TargetHash {
 			return false, gas
@@ -522,7 +524,7 @@ func (t *transition) proofWithGas(v *vaultState, proof []byte) (bool, uint64) {
 			if s == nil || !s.Materialized {
 				return false, gas
 			}
-			r2 := hashModuleCached(v.Pinned, v.Code, s.CanonicalSeed[:], t.s.ChainID(), t.cache)
+			r2 := hashModuleCached(v.Pinned, v.Code, s.CanonicalSeed[:], t.s.ChainID(), t.isBunkerNet, t.cache)
 			return r2.Success && r2.Output == v.Record.TargetHash, gas + r2.GasUsed
 		}
 		return true, gas
