@@ -133,7 +133,7 @@ func newEVM(ctx context.Context, sm protocol.StateManager, execution action.TxDa
 	}
 	evm := vm.NewEVM(evmParams.context, stateDB, evmParams.chainConfig, evmParams.evmConfig)
 	evm.SetTxContext(evmParams.txCtx)
-	configurePrecompiles(ctx, evm, evmParams.featureCtx.DisableBlobAndKZG, evmParams.featureCtx.EnableBunkerNet)
+	configureFeaturePrecompiles(ctx, evm, evmParams.featureCtx.DisableBlobAndKZG, evmParams.featureCtx.EnableBunkerNet, evmParams.featureCtx.DisablePairingPrecompiles)
 	warmBunkerNetPrecompiles(stateDB, evmParams.featureCtx.EnableBunkerNet)
 	return evm, nil
 }
