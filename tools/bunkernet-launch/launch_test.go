@@ -30,6 +30,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/config"
 	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet"
+	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet/arsenal"
 	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto"
 	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/signer"
 	"github.com/iotexproject/iotex-core/v2/pkg/rv64im"
@@ -57,6 +58,10 @@ func TestGenerateNetworkConfigs(t *testing.T) {
 	loadedGen, err := genesis.New(manifest.GenesisPath)
 	r.NoError(err)
 	r.Equal(loadedGen.Hash(), cfgs[0].Genesis.Hash())
+	r.Equal(uint64(100_000_000), loadedGen.BlockGasLimit)
+	r.Equal(uint64(100_000_000), loadedGen.TsunamiBlockGasLimit)
+	r.Equal(uint64(100_000_000), loadedGen.WakeBlockGasLimit)
+	r.Equal(uint64(80_000_000), loadedGen.ActionGasLimit)
 
 	// Verify KZG/blobs are disabled from block 1 and BunkerNet is active from block 1.
 	ctx := protocol.WithFeatureCtx(genesis.WithGenesisContext(
@@ -156,20 +161,61 @@ func TestDiscoverRV64IMModulesIncludesExtraBinaries(t *testing.T) {
 
 	mods, err := DiscoverRV64IMModules(tmp)
 	r.NoError(err)
-	r.Len(mods, 4)
+	r.Len(mods, 10)
 
 	byName := make(map[string]ModuleSpec)
 	for _, m := range mods {
 		byName[m.Name] = m
 	}
-	r.Contains(byName, "wots_sha256")
-	r.Contains(byName, "toy_lattice")
-	r.Contains(byName, "canary_hash")
-	r.Contains(byName, "custom_hash_module")
+	for _, expected := range []string{
+		"wots_sha256",
+		"toy_lattice",
+		"canary_hash",
+		"ml_dsa_44",
+		"xmss_10_192",
+		"lamport_ots_256",
+		"canary_rung1_trunc24",
+		"canary_rung2_tiny_lwe",
+		"canary_rung3_affine_leak",
+		"custom_hash_module",
+	} {
+		r.Contains(byName, expected)
+	}
 	r.Equal(bunkernet.Signature, byName["wots_sha256"].Kind)
 	r.Equal(bunkernet.Signature, byName["toy_lattice"].Kind)
 	r.Equal(bunkernet.Hash, byName["canary_hash"].Kind)
 	r.Equal(bunkernet.Hash, byName["custom_hash_module"].Kind)
+
+	r.Equal(uint64(15_000_000), byName["xmss_10_192"].MaxVerifyGas)
+	r.Equal(uint32(22), byName["canary_rung2_tiny_lwe"].PubKeyMinBytes)
+	r.Equal(uint32(22), byName["canary_rung2_tiny_lwe"].PubKeyMaxBytes)
+	r.Equal(uint32(44), byName["canary_rung2_tiny_lwe"].SigMaxBytes)
+	r.Equal(uint32(10240), byName["lamport_ots_256"].PubKeyMinBytes)
+	r.Equal(uint32(160), byName["lamport_ots_256"].SigMaxBytes)
+
+	allArsenal, err := arsenal.Day1Arsenal()
+	r.NoError(err)
+	r.Len(allArsenal, 6)
+	for _, desc := range allArsenal {
+		m, ok := byName[string(desc.ID)]
+		r.True(ok, "missing arsenal module %s", desc.ID)
+		r.Equal(desc.Kind, m.Kind)
+		r.Equal(desc.PubKeySize, m.PubKeyMinBytes)
+		r.Equal(desc.PubKeySize, m.PubKeyMaxBytes)
+		r.Equal(desc.SigSize, m.SigMaxBytes)
+		r.Equal(desc.MaxVerifyGas, m.MaxVerifyGas)
+		r.Equal(desc.MetadataURI, m.MetadataURI)
+	}
+
+	// Replacing a module binary on disk must not inherit the embedded arsenal manifest URI.
+	overrideDir := t.TempDir()
+	r.NoError(os.WriteFile(filepath.Join(overrideDir, "ml_dsa_44.bin"), canaryBytes, 0o644))
+	overrideMods, err := DiscoverRV64IMModules(overrideDir)
+	r.NoError(err)
+	r.Len(overrideMods, 1)
+	r.NotEqual(byName["ml_dsa_44"].CodeHash, overrideMods[0].CodeHash)
+	r.NotEqual(byName["ml_dsa_44"].MetadataURI, overrideMods[0].MetadataURI)
+	r.Contains(overrideMods[0].MetadataURI, fmt.Sprintf("sha256:%x", sha256.Sum256(canaryBytes)))
 }
 
 func TestABIJSParityWithGo(t *testing.T) {
@@ -342,21 +388,21 @@ console.log(JSON.stringify(out));
 
 func TestLiveClusterSmokeTestAndArenaProxy(t *testing.T) {
 	r := require.New(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 
 	td, err := ResolveTestdataDir("")
 	r.NoError(err)
 	modules, err := DiscoverRV64IMModules(td)
 	r.NoError(err)
-	r.GreaterOrEqual(len(modules), 3)
+	r.GreaterOrEqual(len(modules), 9)
 
 	arenaDir, err := ResolveArenaDir("")
 	r.NoError(err)
 
 	cluster, err := StartCluster(ctx, NetworkOptions{
 		Validators:    4,
-		BlockInterval: 500 * time.Millisecond,
+		BlockInterval: 2 * time.Second,
 	}, "127.0.0.1:0", arenaDir)
 	r.NoError(err)
 	defer func() {
@@ -365,12 +411,29 @@ func TestLiveClusterSmokeTestAndArenaProxy(t *testing.T) {
 		r.NoError(cluster.Stop(stopCtx))
 	}()
 
-	// Seed demo vaults with real Rust RV64IM verifiers (wots_sha256, toy_lattice, canary_hash).
+	// Seed demo vaults with all Day-1 Arsenal and legacy RV64IM verifiers.
 	seedRes, err := SeedDemoVaults(ctx, cluster.RPC, cluster.Manifest, modules)
 	r.NoError(err)
 	cluster.SetSeedResult(seedRes)
 	r.Len(seedRes.Schemes, len(modules))
-	r.Len(seedRes.Vaults, 3)
+	r.Len(seedRes.Vaults, 9)
+	seededVaultNames := make(map[string]SeededVault, len(seedRes.Vaults))
+	for _, v := range seedRes.Vaults {
+		seededVaultNames[v.Name] = v
+	}
+	for _, expected := range []string{
+		"wots_sha256",
+		"toy_lattice",
+		"canary_hash",
+		"ml_dsa_44",
+		"xmss_10_192",
+		"lamport_ots_256",
+		"canary_rung1_trunc24",
+		"canary_rung2_tiny_lwe",
+		"canary_rung3_affine_leak",
+	} {
+		r.Contains(seededVaultNames, expected)
+	}
 
 	// Run full Web3 smoke test (eth_chainId=0x1253, 0x67000C, 0x670001, 0x670002, Shield/Sword, 20% burn, TIER_3_QUARANTINED).
 	r.NoError(RunSmokeTest(ctx, cluster.RPC, cluster.Manifest, modules))
