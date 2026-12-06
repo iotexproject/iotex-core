@@ -4,9 +4,11 @@
 package rolldpos
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"math"
+	"sort"
 	"sync"
 	"time"
 
@@ -18,10 +20,12 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action/protocol/poll"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rolldpos"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/staking"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/staking/candguard"
 	"github.com/iotexproject/iotex-core/v2/blockchain"
 	"github.com/iotexproject/iotex-core/v2/blockchain/filedao"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/db"
+	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto"
 	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/qcon"
 	"github.com/iotexproject/iotex-core/v2/state"
 	"github.com/iotexproject/iotex-core/v2/state/factory"
@@ -31,6 +35,7 @@ const (
 	_stakingSubtreeCertPrefix byte = 15
 	_qconBoundSnapshotMagic        = "QCS\x02"
 	_qconBoundSnapshotHeader       = 4 + 8 + 32
+	_maxFrozenEpochCache           = 16
 )
 
 type frozenEpochEntry struct {
@@ -91,8 +96,32 @@ type StateCommitteeConfig struct {
 func NewStateCommitteeProvider(cfg StateCommitteeConfig) func(uint64) (*qcon.CommitteeSnapshot, error) {
 	var (
 		mu            sync.Mutex
-		frozenByEpoch = make(map[uint64]frozenEpochEntry)
+		frozenByEpoch = make(map[uint64]frozenEpochEntry, _maxFrozenEpochCache)
+		frozenOrder   = make([]uint64, 0, _maxFrozenEpochCache)
+		domain        [32]byte
+		hasDomain     bool
 	)
+	if cfg.Chain != nil {
+		domain = qcon.QConDomain(cfg.Chain.ChainID(), cfg.Genesis.Hash())
+		hasDomain = true
+	}
+	cacheFrozenEpoch := func(epoch uint64, entry frozenEpochEntry) *qcon.CommitteeSnapshot {
+		mu.Lock()
+		defer mu.Unlock()
+		if existing, ok := frozenByEpoch[epoch]; ok && existing.boundaryHeight == entry.boundaryHeight && existing.boundaryHash == entry.boundaryHash {
+			return existing.snap
+		}
+		if _, exists := frozenByEpoch[epoch]; !exists {
+			for len(frozenOrder) >= _maxFrozenEpochCache {
+				oldest := frozenOrder[0]
+				frozenOrder = frozenOrder[1:]
+				delete(frozenByEpoch, oldest)
+			}
+			frozenOrder = append(frozenOrder, epoch)
+		}
+		frozenByEpoch[epoch] = entry
+		return entry.snap
+	}
 	attachRoundInfo := func(snap *qcon.CommitteeSnapshot) error {
 		if snap == nil || len(snap.Members) != 24 {
 			return qcon.ErrInvalid
@@ -133,7 +162,15 @@ func NewStateCommitteeProvider(cfg StateCommitteeConfig) func(uint64) (*qcon.Com
 			}
 			return r, cid, nil
 		}
-		return snap.Validate()
+		if err := snap.Validate(); err != nil {
+			return err
+		}
+		if hasDomain {
+			if err := snap.PreVerify(domain); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	return func(height uint64) (*qcon.CommitteeSnapshot, error) {
 		if cfg.ChainMgr == nil || cfg.RollDPoSProtocol == nil || cfg.PollProtocol == nil || cfg.BlockIntervalFunc == nil {
@@ -206,18 +243,11 @@ func NewStateCommitteeProvider(cfg StateCommitteeConfig) func(uint64) (*qcon.Com
 						if aerr := attachRoundInfo(snap); aerr != nil {
 							return nil, aerr
 						}
-						mu.Lock()
-						if existing, ok := frozenByEpoch[epoch]; ok && existing.boundaryHeight == boundaryHeight && existing.boundaryHash == boundaryHash {
-							mu.Unlock()
-							return existing.snap, nil
-						}
-						frozenByEpoch[epoch] = frozenEpochEntry{
+						return cacheFrozenEpoch(epoch, frozenEpochEntry{
 							boundaryHeight: boundaryHeight,
 							boundaryHash:   boundaryHash,
 							snap:           snap,
-						}
-						mu.Unlock()
-						return snap, nil
+						}), nil
 					}
 				case serr == nil, errors.Is(serr, db.ErrNotExist), errors.Is(serr, db.ErrBucketNotExist), errors.Is(serr, filedao.ErrNotSupported):
 				default:
@@ -336,12 +366,22 @@ func NewStateCommitteeProvider(cfg StateCommitteeConfig) func(uint64) (*qcon.Com
 				}
 				rewUpdated = updated
 			}
+			var (
+				guardPtr *candguard.Guard
+				certs    []*qcon.SubtreeCert
+			)
 			guardRec, err := staking.ReadCandidateGuard(sr, candID)
-			if err != nil {
-				return nil, err
-			}
-			certs, err := readCandidateSubtreeCerts(sr, candID)
-			if err != nil {
+			switch {
+			case err == nil && guardRec != nil:
+				gCopy := guardRec.Guard
+				guardPtr = &gCopy
+				certs, err = readEligibleCandidateSubtreeCerts(sr, candID, guardPtr, epoch, domain, hasDomain)
+				if err != nil {
+					return nil, err
+				}
+			case errors.Cause(err) == state.ErrStateNotExist || errors.Is(err, state.ErrStateNotExist):
+				// Allow unguarded/unready minority seats; snap.Validate() enforces the >= 17 consensus-key quorum threshold.
+			default:
 				return nil, err
 			}
 			members[i] = qcon.CommitteeMember{
@@ -349,7 +389,7 @@ func NewStateCommitteeProvider(cfg StateCommitteeConfig) func(uint64) (*qcon.Com
 				OperatorAddr:         opBytes,
 				RewardAddr:           rewBytes,
 				RewardAddressUpdated: rewUpdated,
-				Guard:                &guardRec.Guard,
+				Guard:                guardPtr,
 				SubtreeCerts:         certs,
 			}
 		}
@@ -374,17 +414,11 @@ func NewStateCommitteeProvider(cfg StateCommitteeConfig) func(uint64) (*qcon.Com
 					return nil, perr
 				}
 			}
-			mu.Lock()
-			if existing, ok := frozenByEpoch[epoch]; ok && existing.boundaryHeight == boundaryHeight && existing.boundaryHash == boundaryHash {
-				mu.Unlock()
-				return existing.snap, nil
-			}
-			frozenByEpoch[epoch] = frozenEpochEntry{
+			return cacheFrozenEpoch(epoch, frozenEpochEntry{
 				boundaryHeight: boundaryHeight,
 				boundaryHash:   boundaryHash,
 				snap:           snap,
-			}
-			mu.Unlock()
+			}), nil
 		}
 
 		return snap, nil
@@ -421,5 +455,39 @@ func readCandidateSubtreeCerts(sr protocol.StateReader, candID [20]byte) ([]*qco
 		}
 		certs = append(certs, c)
 	}
+	return certs, nil
+}
+
+func readEligibleCandidateSubtreeCerts(sr protocol.StateReader, candID [20]byte, guard *candguard.Guard, epoch uint64, domain [32]byte, hasDomain bool) ([]*qcon.SubtreeCert, error) {
+	if guard == nil || guard.Generation == 0 ||
+		guard.SubRootAlgID != pqcrypto.AlgSLHDSA192s ||
+		len(guard.ConsensusSubRootPK) != pqcrypto.AlgSLHDSA192s.PublicKeySize() {
+		return nil, nil
+	}
+	all, err := readCandidateSubtreeCerts(sr, candID)
+	if err != nil {
+		return nil, err
+	}
+	certs := make([]*qcon.SubtreeCert, 0, len(all))
+	for _, c := range all {
+		if c == nil || c.CandidateID != candID || c.Generation != guard.Generation ||
+			c.SubtreeSeq < guard.MinSubtreeSeqFloor ||
+			epoch < c.StartEpoch || epoch > c.EndEpoch {
+			continue
+		}
+		if hasDomain {
+			if verr := qcon.VerifySubtreeCert(domain, c, guard.RootPubKey, guard.ConsensusSubRootPK, guard.Generation, guard.MinSubtreeSeqFloor, epoch); verr != nil {
+				continue
+			}
+		}
+		certs = append(certs, c)
+	}
+	sort.Slice(certs, func(i, j int) bool {
+		if certs[i].SubtreeSeq != certs[j].SubtreeSeq {
+			return certs[i].SubtreeSeq < certs[j].SubtreeSeq
+		}
+		idA, idB := certs[i].CertID(), certs[j].CertID()
+		return bytes.Compare(idA[:], idB[:]) < 0
+	})
 	return certs, nil
 }

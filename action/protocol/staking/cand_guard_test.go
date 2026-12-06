@@ -164,7 +164,7 @@ func TestCandidateGuardTransitions(t *testing.T) {
 	g, err = ReadCandidateGuard(sm, id)
 	r.NoError(err)
 	r.Equal(uint64(2), g.Generation)
-	r.Empty(g.ConsensusSubRootPK)
+	r.Equal(sub.PublicKey().Bytes(), g.ConsensusSubRootPK)
 	set := &candguard.GuardedCandidateOp{Op: candguard.OpSetConsensusSubRoot, SubRootAlgID: pqcrypto.AlgSLHDSA192s, ConsensusSubRootPK: sub.PublicKey().Bytes(), MinSubtreeSeqFloor: 7}
 	sign(set, replacement)
 	call, err = candguard.EncodeCall(qconDomain(ctx), rawAddress(identityset.Address(3)), set)

@@ -219,6 +219,13 @@ func TestGuardedCandidateOpProtoAndGas(t *testing.T) {
 			}),
 			verifies: 1,
 		},
+		"releaseSelfStake": {
+			m: makeOp(candguard.OpReleaseSelfStake, func(m *candguard.GuardedCandidateOp) {
+				m.SelfStakeBucketIndex = 9
+				m.DeactivateOp = 3
+			}),
+			verifies: 1,
+		},
 	}
 
 	for name, tc := range ops {

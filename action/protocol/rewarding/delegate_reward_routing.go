@@ -24,19 +24,63 @@ const _basisPointsDenom uint64 = 10_000
 // opt-in and commission rates come from the era snapshot.
 type delegateRewardRouting struct {
 	candidate            *staking.Candidate
+	lockedRewardAddress  address.Address
 	onchainRewardEnabled bool
+	autoDeposit          bool
+	autoDepositBucketIdx uint64
 	blockCommissionBPs   uint64
 	epochCommissionBPs   uint64
 }
 
 func (r *delegateRewardRouting) PayoutAddress() address.Address {
+	if r.lockedRewardAddress != nil {
+		return r.lockedRewardAddress
+	}
 	if r.onchainRewardEnabled {
 		return r.candidate.Owner
 	}
 	return r.candidate.Reward
 }
 
+func resolveLockedCandidateRouting(
+	ctx context.Context,
+	sr protocol.StateReader,
+	candID address.Address,
+) (address.Address, bool, uint64, error) {
+	if sr == nil || candID == nil {
+		return nil, false, 0, nil
+	}
+	if fCtx, ok := protocol.GetFeatureCtx(ctx); ok && !fCtx.EnableQConStageA {
+		return nil, false, 0, nil
+	}
+	var cid [20]byte
+	copy(cid[:], candID.Bytes())
+	guard, err := staking.ReadCandidateGuard(sr, cid)
+	if errors.Is(err, state.ErrStateNotExist) || errors.Cause(err) == state.ErrStateNotExist {
+		return nil, false, 0, nil
+	}
+	if err != nil {
+		return nil, false, 0, err
+	}
+	if guard == nil || !guard.RewardRoutingLocked || guard.Routing == nil || len(guard.Routing.RewardAddress) != 20 {
+		return nil, false, 0, nil
+	}
+	addr, err := address.FromBytes(guard.Routing.RewardAddress)
+	if err != nil {
+		return nil, false, 0, err
+	}
+	return addr, guard.Routing.AutoDeposit, guard.Routing.AutoDepositBucketIndex, nil
+}
+
 func resolveDelegateRewardRouting(
+	sr protocol.StateReader,
+	candID address.Address,
+) (*delegateRewardRouting, error) {
+	return resolveDelegateRewardRoutingWithCtx(context.Background(), sr, candID)
+}
+
+func resolveDelegateRewardRoutingWithCtx(
+	ctx context.Context,
 	sr protocol.StateReader,
 	candID address.Address,
 ) (*delegateRewardRouting, error) {
@@ -62,6 +106,15 @@ func resolveDelegateRewardRouting(
 		routing.onchainRewardEnabled = false
 	default:
 		return nil, err
+	}
+	lockedAddr, autoDeposit, autoBucketIdx, err := resolveLockedCandidateRouting(ctx, sr, candID)
+	if err != nil {
+		return nil, err
+	}
+	if lockedAddr != nil {
+		routing.lockedRewardAddress = lockedAddr
+		routing.autoDeposit = autoDeposit
+		routing.autoDepositBucketIdx = autoBucketIdx
 	}
 	return routing, nil
 }

@@ -208,7 +208,7 @@ func (sc *stakingCommittee) CalculateCandidatesByHeight(ctx context.Context, sr 
 	rp := rolldpos.MustGetProtocol(protocol.MustGetRegistry(ctx))
 	// convert to epoch start height
 	if !featureCtx.EnableNativeStaking(rp.GetEpochHeight(rp.GetEpochNum(height))) {
-		return sc.filterCandidates(cand), nil
+		return filterQConReadyCandidates(ctx, sr, sc.filterCandidates(cand), height, 0)
 	}
 	// native staking using contract starts from Cook
 	if sc.nativeStaking == nil {
@@ -221,14 +221,14 @@ func (sc *stakingCommittee) CalculateCandidatesByHeight(ctx context.Context, sr 
 	timer.End()
 	if err == ErrNoData {
 		// no native staking data
-		return sc.filterCandidates(cand), nil
+		return filterQConReadyCandidates(ctx, sr, sc.filterCandidates(cand), height, 0)
 	}
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to get native chain candidates")
 	}
 	sc.currentNativeBuckets = nativeVotes.Buckets
 
-	return sc.mergeCandidates(cand, nativeVotes, bcCtx.Tip.Timestamp), nil
+	return filterQConReadyCandidates(ctx, sr, sc.mergeCandidates(cand, nativeVotes, bcCtx.Tip.Timestamp), height, 0)
 }
 
 func (sc *stakingCommittee) CalculateUnproductiveDelegates(

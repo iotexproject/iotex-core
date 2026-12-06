@@ -7,9 +7,12 @@ package poll
 
 import (
 	"context"
+	"fmt"
+	"math"
 	"math/big"
 	"strconv"
 
+	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-election/util"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
@@ -17,6 +20,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rolldpos"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/vote"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/vote/candidatesutil"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/crypto"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
@@ -98,7 +102,9 @@ func (sh *Slasher) CreatePreStates(ctx context.Context, sm protocol.StateManager
 		if err != nil {
 			return err
 		}
-		return setNextEpochProbationList(sm, indexer, nextEpochStartHeight, unqualifiedList)
+		if err := setNextEpochProbationList(sm, indexer, nextEpochStartHeight, unqualifiedList); err != nil {
+			return err
+		}
 	}
 	if blkCtx.BlockHeight == epochStartHeight && featureWithHeightCtx.CalculateProbationList(epochStartHeight) {
 		prevHeight, err := shiftCandidates(sm)
@@ -113,7 +119,131 @@ func (sh *Slasher) CreatePreStates(ctx context.Context, sm protocol.StateManager
 			return errors.Wrap(ErrInconsistentHeight, "shifting candidate height is not same as shifting probation height")
 		}
 	}
+	if g, hasGen := genesis.ExtractGenesisContext(ctx); hasGen && g.QConDualBlockHeight != math.MaxUint64 {
+		atEpochBoundary := blkCtx.BlockHeight == epochStartHeight && epochStartHeight >= g.QConDualBlockHeight
+		atMidEpochDual := epochStartHeight < g.QConDualBlockHeight && g.QConDualBlockHeight <= epochLastHeight && blkCtx.BlockHeight == g.QConDualBlockHeight
+		if atEpochBoundary || atMidEpochDual {
+			if err := sh.freezeQConReadyForEpoch(ctx, sm, indexer, epochStartHeight, false); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
+}
+
+func qconReadyStateKey(epochStartHeight uint64) hash.Hash256 {
+	return candidatesutil.ConstructKey(fmt.Sprintf("QConReady.%d", epochStartHeight))
+}
+
+func readQConReadyListFromSR(sr protocol.StateReader, epochStartHeight uint64) (state.CandidateList, bool, error) {
+	if sr == nil {
+		return nil, false, nil
+	}
+	var readyList state.CandidateList
+	key := qconReadyStateKey(epochStartHeight)
+	if _, err := sr.State(&readyList, protocol.KeyOption(key[:]), protocol.NamespaceOption(protocol.SystemNamespace)); err != nil {
+		if errors.Cause(err) == state.ErrStateNotExist || errors.Is(err, state.ErrStateNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return readyList, true, nil
+}
+
+func (sh *Slasher) freezeQConReadyForEpoch(ctx context.Context, sm protocol.StateManager, indexer *CandidateIndexer, epochStartHeight uint64, readFromNext bool) error {
+	if sh == nil || sh.getCandidates == nil || sm == nil {
+		return nil
+	}
+	reg, ok := protocol.GetRegistry(ctx)
+	if !ok {
+		return nil
+	}
+	rp := rolldpos.FindProtocol(reg)
+	if rp == nil {
+		return nil
+	}
+	epochLastHeight := rp.GetEpochLastBlockHeight(rp.GetEpochNum(epochStartHeight))
+	if !isQConDualPollActive(ctx, sm, epochLastHeight) {
+		return nil
+	}
+	loadCandidatesLegacy := false
+	if fwCtx, ok := protocol.GetFeatureWithHeightCtx(ctx); ok {
+		if fwCtx.LoadCandidatesLegacy != nil {
+			loadCandidatesLegacy = fwCtx.LoadCandidatesLegacy(epochStartHeight)
+		} else if fwCtx.CalculateProbationList != nil {
+			loadCandidatesLegacy = !fwCtx.CalculateProbationList(epochStartHeight)
+		}
+	} else if g, ok := genesis.ExtractGenesisContext(ctx); ok {
+		loadCandidatesLegacy = !g.IsEaster(epochStartHeight)
+	}
+	cands, _, err := sh.getCandidates(sm, epochStartHeight, loadCandidatesLegacy, readFromNext && !loadCandidatesLegacy)
+	if err != nil {
+		if errors.Cause(err) == state.ErrStateNotExist || errors.Is(err, state.ErrStateNotExist) {
+			return nil
+		}
+		return err
+	}
+	readyList, err := buildQConReadyList(sm, cands)
+	if err != nil {
+		return err
+	}
+	key := qconReadyStateKey(epochStartHeight)
+	if _, err := sm.PutState(&readyList, protocol.KeyOption(key[:]), protocol.NamespaceOption(protocol.SystemNamespace)); err != nil {
+		return err
+	}
+	if indexer != nil {
+		if err := indexer.PutQConReadyList(epochStartHeight, &readyList); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (sh *Slasher) resolveFrozenOrBoundaryQConReadySet(
+	ctx context.Context,
+	sr protocol.StateReader,
+	cands state.CandidateList,
+	targetEpochStartHeight, targetEpochEnd, srHeight uint64,
+	readFromNext bool,
+) (map[string]bool, error) {
+	if len(cands) == 0 || !isQConDualPollActive(ctx, sr, targetEpochEnd) {
+		return nil, nil
+	}
+	readyList, found, err := readQConReadyListFromSR(sr, targetEpochStartHeight)
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		return candidateReadyMap(readyList), nil
+	}
+	if readFromNext {
+		liveReady, err := buildQConReadyList(sr, cands)
+		if err != nil {
+			return nil, err
+		}
+		return candidateReadyMap(liveReady), nil
+	}
+	// Transition epoch only: before blk == QConDualBlockHeight executes, consensus/committee
+	// freeze reads at QConDualBlockHeight - 1 (or pre-tx QConDualBlockHeight) before the
+	// transition freeze record has been written. Never consult live mid-epoch guards before
+	// QConDualBlockHeight - 1 or after the transition block freezes state.
+	if g, ok := genesis.ExtractGenesisContext(ctx); ok &&
+		g.QConDualBlockHeight != math.MaxUint64 &&
+		targetEpochStartHeight < g.QConDualBlockHeight &&
+		g.QConDualBlockHeight <= targetEpochEnd {
+		dualBoundary := uint64(0)
+		if g.QConDualBlockHeight > 0 {
+			dualBoundary = g.QConDualBlockHeight - 1
+		}
+		if srHeight >= dualBoundary && srHeight <= g.QConDualBlockHeight {
+			liveReady, err := buildQConReadyList(sr, cands)
+			if err != nil {
+				return nil, err
+			}
+			return candidateReadyMap(liveReady), nil
+		}
+	}
+	return nil, nil
 }
 
 // ReadState defines slasher's read methods.
@@ -242,13 +372,12 @@ func (sh *Slasher) ReadState(
 	}
 }
 
-// GetCandidates returns filtered candidate list
-func (sh *Slasher) GetCandidates(ctx context.Context, sr protocol.StateReader, readFromNext bool) (state.CandidateList, uint64, error) {
+func (sh *Slasher) getCandidatesWithReadySet(ctx context.Context, sr protocol.StateReader, readFromNext bool) (state.CandidateList, uint64, map[string]bool, error) {
 	rp := rolldpos.MustGetProtocol(protocol.MustGetRegistry(ctx))
 	featureWithHeightCtx := protocol.MustGetFeatureWithHeightCtx(ctx)
 	targetHeight, err := sr.Height()
 	if err != nil {
-		return nil, uint64(0), err
+		return nil, uint64(0), nil, err
 	}
 	// make sure it's epochStartHeight
 	targetEpochStartHeight := rp.GetEpochHeight(rp.GetEpochNum(targetHeight))
@@ -259,27 +388,42 @@ func (sh *Slasher) GetCandidates(ctx context.Context, sr protocol.StateReader, r
 	calculate := !featureWithHeightCtx.CalculateProbationList(targetEpochStartHeight)
 	candidates, stateHeight, err := sh.getCandidates(sr, targetEpochStartHeight, calculate, readFromNext)
 	if err != nil {
-		return nil, uint64(0), errors.Wrapf(err, "failed to get candidates at height %d", targetEpochStartHeight)
+		return nil, uint64(0), nil, errors.Wrapf(err, "failed to get candidates at height %d", targetEpochStartHeight)
 	}
 	// to catch the corner case that since the new block is committed, shift occurs in the middle of processing the request
 	if rp.GetEpochNum(targetEpochStartHeight) < rp.GetEpochNum(stateHeight) {
-		return nil, uint64(0), errors.Wrap(ErrInconsistentHeight, "state factory epoch number became larger than target epoch number")
+		return nil, uint64(0), nil, errors.Wrap(ErrInconsistentHeight, "state factory epoch number became larger than target epoch number")
 	}
+	targetEpochEnd := rp.GetEpochLastBlockHeight(rp.GetEpochNum(targetEpochStartHeight))
 	if calculate {
-		return candidates, stateHeight, nil
+		readySet, err := sh.resolveFrozenOrBoundaryQConReadySet(ctx, sr, candidates, targetEpochStartHeight, targetEpochEnd, targetHeight, readFromNext)
+		if err != nil {
+			return nil, uint64(0), nil, err
+		}
+		return prioritizeQConReadyCandidatesWithMap(candidates, readySet), stateHeight, readySet, nil
 	}
 	// After Easter height, probation unqualified delegates based on productivity
 	unqualifiedList, _, err := sh.GetProbationList(ctx, sr, readFromNext)
 	if err != nil {
-		return nil, uint64(0), errors.Wrapf(err, "failed to get probation list at height %d", targetEpochStartHeight)
+		return nil, uint64(0), nil, errors.Wrapf(err, "failed to get probation list at height %d", targetEpochStartHeight)
 	}
 	// recalculate the voting power for probationlist delegates
 	fallbackEmptyIdentity := featureWithHeightCtx.EnableQConStageA != nil && featureWithHeightCtx.EnableQConStageA(targetEpochStartHeight)
 	filteredCandidate, err := filterCandidates(candidates, unqualifiedList, targetEpochStartHeight, featureWithHeightCtx.CandidateWithoutIdentity(targetEpochStartHeight), fallbackEmptyIdentity)
 	if err != nil {
-		return nil, uint64(0), err
+		return nil, uint64(0), nil, err
 	}
-	return filteredCandidate, stateHeight, nil
+	readySet, err := sh.resolveFrozenOrBoundaryQConReadySet(ctx, sr, filteredCandidate, targetEpochStartHeight, targetEpochEnd, targetHeight, readFromNext)
+	if err != nil {
+		return nil, uint64(0), nil, err
+	}
+	return prioritizeQConReadyCandidatesWithMap(filteredCandidate, readySet), stateHeight, readySet, nil
+}
+
+// GetCandidates returns filtered candidate list
+func (sh *Slasher) GetCandidates(ctx context.Context, sr protocol.StateReader, readFromNext bool) (state.CandidateList, uint64, error) {
+	cands, height, _, err := sh.getCandidatesWithReadySet(ctx, sr, readFromNext)
+	return cands, height, err
 }
 
 // GetBlockProducers returns BP list
@@ -308,35 +452,78 @@ func (sh *Slasher) GetActiveBlockProducers(ctx context.Context, sr protocol.Stat
 		targetEpochNum := rp.GetEpochNum(targetEpochStartHeight) + 1
 		targetEpochStartHeight = rp.GetEpochHeight(targetEpochNum) // next epoch start height
 	}
-	blockProducers, height, err := sh.GetBlockProducers(ctx, sr, readFromNext)
+	candidates, height, readySet, err := sh.getCandidatesWithReadySet(ctx, sr, readFromNext)
 	if err != nil {
 		return nil, uint64(0), errors.Wrapf(err, "failed to read block producers at height %d", targetEpochStartHeight)
 	}
-	abp, err := sh.calculateActiveBlockProducer(ctx, blockProducers, targetEpochStartHeight)
+	blockProducers, err := sh.calculateBlockProducer(candidates)
+	if err != nil {
+		return nil, uint64(0), err
+	}
+	abp, err := sh.calculateActiveBlockProducerWithReady(ctx, blockProducers, targetEpochStartHeight, readySet)
 	if err != nil {
 		return nil, uint64(0), err
 	}
 	return abp, height, nil
 }
 
-// GetCandidatesFromIndexer returns candidate list from indexer
-func (sh *Slasher) GetCandidatesFromIndexer(ctx context.Context, epochStartHeight uint64) (state.CandidateList, error) {
+func (sh *Slasher) resolveIndexerFrozenQConReadySet(ctx context.Context, epochStartHeight uint64) (map[string]bool, error) {
+	if sh == nil || sh.indexer == nil {
+		return nil, nil
+	}
+	reg, ok := protocol.GetRegistry(ctx)
+	if !ok {
+		return nil, nil
+	}
+	rp := rolldpos.FindProtocol(reg)
+	if rp == nil {
+		return nil, nil
+	}
+	targetEpochEnd := rp.GetEpochLastBlockHeight(rp.GetEpochNum(epochStartHeight))
+	if !isQConDualPollActive(ctx, nil, targetEpochEnd) {
+		return nil, nil
+	}
+	readyList, err := sh.indexer.QConReadyList(epochStartHeight)
+	if err != nil {
+		if errors.Cause(err) == ErrIndexerNotExist || errors.Is(err, ErrIndexerNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return candidateReadyMap(readyList), nil
+}
+
+func (sh *Slasher) getCandidatesFromIndexerWithReadySet(ctx context.Context, epochStartHeight uint64) (state.CandidateList, map[string]bool, error) {
 	featureWithHeightCtx := protocol.MustGetFeatureWithHeightCtx(ctx)
 	candidates, err := sh.indexer.CandidateList(epochStartHeight)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	readySet, err := sh.resolveIndexerFrozenQConReadySet(ctx, epochStartHeight)
+	if err != nil {
+		return nil, nil, err
 	}
 	if !featureWithHeightCtx.CalculateProbationList(epochStartHeight) {
-		return candidates, nil
+		return prioritizeQConReadyCandidatesWithMap(candidates, readySet), readySet, nil
 	}
 	// After Easter height, probation unqualified delegates based on productivity
 	probationList, err := sh.indexer.ProbationList(epochStartHeight)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// recalculate the voting power for probationlist delegates
 	fallbackEmptyIdentity := featureWithHeightCtx.EnableQConStageA != nil && featureWithHeightCtx.EnableQConStageA(epochStartHeight)
-	return filterCandidates(candidates, probationList, epochStartHeight, featureWithHeightCtx.CandidateWithoutIdentity(epochStartHeight), fallbackEmptyIdentity)
+	filtered, err := filterCandidates(candidates, probationList, epochStartHeight, featureWithHeightCtx.CandidateWithoutIdentity(epochStartHeight), fallbackEmptyIdentity)
+	if err != nil {
+		return nil, nil, err
+	}
+	return prioritizeQConReadyCandidatesWithMap(filtered, readySet), readySet, nil
+}
+
+// GetCandidatesFromIndexer returns candidate list from indexer
+func (sh *Slasher) GetCandidatesFromIndexer(ctx context.Context, epochStartHeight uint64) (state.CandidateList, error) {
+	cands, _, err := sh.getCandidatesFromIndexerWithReadySet(ctx, epochStartHeight)
+	return cands, err
 }
 
 // GetBPFromIndexer returns BP list from indexer
@@ -350,11 +537,15 @@ func (sh *Slasher) GetBPFromIndexer(ctx context.Context, epochStartHeight uint64
 
 // GetABPFromIndexer returns active BP list from indexer
 func (sh *Slasher) GetABPFromIndexer(ctx context.Context, epochStartHeight uint64) (state.CandidateList, error) {
-	blockProducers, err := sh.GetBPFromIndexer(ctx, epochStartHeight)
+	candidates, readySet, err := sh.getCandidatesFromIndexerWithReadySet(ctx, epochStartHeight)
 	if err != nil {
 		return nil, err
 	}
-	return sh.calculateActiveBlockProducer(ctx, blockProducers, epochStartHeight)
+	blockProducers, err := sh.calculateBlockProducer(candidates)
+	if err != nil {
+		return nil, err
+	}
+	return sh.calculateActiveBlockProducerWithReady(ctx, blockProducers, epochStartHeight, readySet)
 }
 
 // GetProbationList returns the probation list at given epoch
@@ -585,27 +776,56 @@ func (sh *Slasher) calculateActiveBlockProducer(
 	blockProducers state.CandidateList,
 	epochStartHeight uint64,
 ) (state.CandidateList, error) {
-	var blockProducerList []string
-	blockProducerMap := make(map[string]*state.Candidate)
-	for _, bp := range blockProducers {
-		blockProducerList = append(blockProducerList, bp.Address)
-		blockProducerMap[bp.Address] = bp
+	return sh.calculateActiveBlockProducerWithReady(ctx, blockProducers, epochStartHeight, nil)
+}
+
+func (sh *Slasher) calculateActiveBlockProducerWithReady(
+	ctx context.Context,
+	blockProducers state.CandidateList,
+	epochStartHeight uint64,
+	readySet map[string]bool,
+) (state.CandidateList, error) {
+	blockProducerMap := make(map[string]*state.Candidate, len(blockProducers))
+	var ordered []string
+	if len(readySet) == 0 {
+		ordered = make([]string, 0, len(blockProducers))
+		for _, bp := range blockProducers {
+			ordered = append(ordered, bp.Address)
+			blockProducerMap[bp.Address] = bp
+		}
+		crypto.SortCandidates(ordered, epochStartHeight, crypto.CryptoSeed)
+	} else {
+		var unreadyList []string
+		for _, bp := range blockProducers {
+			blockProducerMap[bp.Address] = bp
+			if readySet[candidateReadinessKey(bp)] {
+				ordered = append(ordered, bp.Address)
+			} else {
+				unreadyList = append(unreadyList, bp.Address)
+			}
+		}
+		if len(ordered) > 0 {
+			crypto.SortCandidates(ordered, epochStartHeight, crypto.CryptoSeed)
+		}
+		if len(unreadyList) > 0 && len(ordered) < int(sh.numDelegates) {
+			crypto.SortCandidates(unreadyList, epochStartHeight, crypto.CryptoSeed)
+			ordered = append(ordered, unreadyList...)
+		}
 	}
-	crypto.SortCandidates(blockProducerList, epochStartHeight, crypto.CryptoSeed)
 
 	length := int(sh.numDelegates)
-	if len(blockProducerList) < length {
+	if len(ordered) < length {
 		// TODO: if the number of delegates is smaller than expected, should it return error or not?
-		length = len(blockProducerList)
+		length = len(ordered)
 		log.L().Warn(
 			"the number of block producer is less than expected",
-			zap.Int("actual block producer", len(blockProducerList)),
+			zap.Int("actual block producer", len(ordered)),
 			zap.Uint64("expected", sh.numDelegates),
 		)
 	}
-	var activeBlockProducers state.CandidateList
+	activeBlockProducers := make(state.CandidateList, 0, length)
 	for i := 0; i < length; i++ {
-		activeBlockProducers = append(activeBlockProducers, blockProducerMap[blockProducerList[i]])
+		activeBlockProducers = append(activeBlockProducers, blockProducerMap[ordered[i]])
 	}
 	return activeBlockProducers, nil
 }

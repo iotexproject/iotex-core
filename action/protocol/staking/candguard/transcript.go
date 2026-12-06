@@ -37,6 +37,7 @@ const (
 	OpPublishSubtreeCert  Op = 7
 	OpRotateRoot          Op = 8
 	OpSetRewardRouting    Op = 9
+	OpReleaseSelfStake    Op = 10
 )
 
 type CandidateField uint32
@@ -154,6 +155,9 @@ func (m *GuardedCandidateOp) payload() ([]byte, error) {
 		b = binary.BigEndian.AppendUint32(b, r.EpochCommissionBps)
 		b = append(b, byte(boolean(r.AutoDeposit)))
 		b = binary.BigEndian.AppendUint64(b, r.AutoDepositBucketIndex)
+	case OpReleaseSelfStake:
+		b = binary.BigEndian.AppendUint64(b, m.SelfStakeBucketIndex)
+		b = binary.BigEndian.AppendUint32(b, m.DeactivateOp)
 	default:
 		return nil, ErrGuardScope
 	}
@@ -238,7 +242,7 @@ func (g *Grant) Covers(id [20]byte, cur *Guard, fields CandidateField, buckets .
 	return true
 }
 func (m *GuardedCandidateOp) Validate() error {
-	if m.CandidateID == ([20]byte{}) || m.Op < 1 || m.Op > 9 || !utf8.ValidString(m.Name) || m.AnchorHeight == 0 || m.Deadline < m.AnchorHeight || m.Deadline-m.AnchorHeight > MaxDeadlineWindow || len(m.Sig) != 16224 {
+	if m.CandidateID == ([20]byte{}) || m.Op < 1 || m.Op > OpReleaseSelfStake || !utf8.ValidString(m.Name) || m.AnchorHeight == 0 || m.Deadline < m.AnchorHeight || m.Deadline-m.AnchorHeight > MaxDeadlineWindow || len(m.Sig) != 16224 {
 		return ErrGuardScope
 	}
 	for _, a := range [][]byte{m.OperatorAddress, m.RewardAddress, m.NewOwner, m.Sponsor} {
@@ -262,8 +266,22 @@ func (m *GuardedCandidateOp) Validate() error {
 	} else if m.Op == OpRotateRoot {
 		return ErrGuardScope
 	}
-	if m.Op != OpActivateSelfStake && m.SelfStakeBucketIndex != 0 || m.Op != OpDeactivate && m.DeactivateOp != 0 || m.DeactivateOp > 1 {
+	if m.Op != OpActivateSelfStake && m.Op != OpReleaseSelfStake && m.SelfStakeBucketIndex != 0 {
 		return ErrGuardScope
+	}
+	switch m.Op {
+	case OpDeactivate:
+		if m.DeactivateOp > 1 {
+			return ErrGuardScope
+		}
+	case OpReleaseSelfStake:
+		if m.DeactivateOp > 3 {
+			return ErrGuardScope
+		}
+	default:
+		if m.DeactivateOp != 0 {
+			return ErrGuardScope
+		}
 	}
 	if m.Op != OpSetConsensusSubRoot && (m.SubRootAlgID != 0 || len(m.ConsensusSubRootPK)+len(m.SubRootAcceptSig) > 0 || m.MinSubtreeSeqFloor != 0) {
 		return ErrGuardScope
@@ -381,6 +399,8 @@ func VerifyOp(domain [32]byte, owner [20]byte, cur *Guard, m *GuardedCandidateOp
 		g.permittedFieldMask = FieldVoterRewardOnchainOptIn
 	case OpSetRewardRouting:
 		g.permittedFieldMask = FieldReward | FieldRewardAddressUpdated
+	case OpReleaseSelfStake:
+		g.bucketIndices = []uint64{m.SelfStakeBucketIndex}
 	}
 	return g, nil
 }

@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"math"
 
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/iotexproject/go-pkgs/hash"
@@ -22,6 +23,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rolldpos"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/staking/candguard"
+	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/qcon"
 	"github.com/iotexproject/iotex-core/v2/state"
 	"github.com/iotexproject/iotex-core/v2/systemcontracts"
@@ -48,10 +50,11 @@ type EpochCommitteeMember struct {
 // epoch in consensus state so epoch checkpoints verify against historical keys
 // and generations regardless of subsequent guard rotations or optional indexers.
 type EpochCommitteeRecord struct {
-	Epoch       uint64
-	StartHeight uint64
-	EndHeight   uint64
-	Members     []EpochCommitteeMember
+	Epoch          uint64
+	StartHeight    uint64
+	EndHeight      uint64
+	Members        []EpochCommitteeMember
+	SnapshotHeight uint64
 }
 
 func (m *EpochCommitteeMember) marshal() ([]byte, error) {
@@ -174,6 +177,10 @@ func (r *EpochCommitteeRecord) Serialize() ([]byte, error) {
 		b = protowire.AppendTag(b, 4, protowire.BytesType)
 		b = protowire.AppendBytes(b, mb)
 	}
+	if r.SnapshotHeight != 0 {
+		b = protowire.AppendTag(b, 5, protowire.VarintType)
+		b = protowire.AppendVarint(b, r.SnapshotHeight)
+	}
 	return b, nil
 }
 
@@ -184,13 +191,13 @@ func (r *EpochCommitteeRecord) Deserialize(b []byte) error {
 	var last protowire.Number
 	for len(b) > 0 {
 		num, typ, n := protowire.ConsumeTag(b)
-		if n < 0 || num > 4 || (num < last) || (num == last && num != 4) {
+		if n < 0 || num > 5 || (num < last) || (num == last && num != 4) {
 			return fmt.Errorf("epoch committee record: invalid field")
 		}
 		last = num
 		b = b[n:]
 		switch num {
-		case 1, 2, 3:
+		case 1, 2, 3, 5:
 			if typ != protowire.VarintType {
 				return fmt.Errorf("epoch committee record: bad wire type for field %d", num)
 			}
@@ -206,6 +213,8 @@ func (r *EpochCommitteeRecord) Deserialize(b []byte) error {
 				out.StartHeight = v
 			case 3:
 				out.EndHeight = v
+			case 5:
+				out.SnapshotHeight = v
 			}
 		case 4:
 			if typ != protowire.BytesType {
@@ -277,19 +286,17 @@ func (r *EpochCommitteeRecord) toCommitteeSnapshot() (*qcon.CommitteeSnapshot, e
 		EndHeight:   r.EndHeight,
 		Members:     make([]qcon.CommitteeMember, 0, len(r.Members)),
 	}
+	guardedCount := 0
 	for i := range r.Members {
 		m := &r.Members[i]
-		if !m.HasGuard {
-			idAddr, err := address.FromBytes(m.CandidateID[:])
-			candLabel := ""
-			if err == nil {
-				candLabel = idAddr.String()
+		var guardCopy *candguard.Guard
+		if m.HasGuard {
+			var err error
+			guardCopy, err = cloneGuard(&m.Guard)
+			if err != nil {
+				return nil, err
 			}
-			return nil, errors.Wrapf(candguard.ErrCandidateNotGuarded, "delegate %s is not guarded for epoch %d", candLabel, r.Epoch)
-		}
-		guardCopy, err := cloneGuard(&m.Guard)
-		if err != nil {
-			return nil, err
+			guardedCount++
 		}
 		snap.Members = append(snap.Members, qcon.CommitteeMember{
 			CandidateID:          m.CandidateID,
@@ -298,6 +305,9 @@ func (r *EpochCommitteeRecord) toCommitteeSnapshot() (*qcon.CommitteeSnapshot, e
 			RewardAddressUpdated: m.RewardAddressUpdated,
 			Guard:                guardCopy,
 		})
+	}
+	if guardedCount < 17 {
+		return nil, errors.Wrapf(candguard.ErrCandidateNotGuarded, "only %d guarded delegates for epoch %d", guardedCount, r.Epoch)
 	}
 	if err := snap.Validate(); err != nil {
 		return nil, errors.Wrap(candguard.ErrGuardScope, err.Error())
@@ -351,10 +361,19 @@ func (p *Protocol) validateSubmitEpochCheckpoint(ctx context.Context, elp action
 	return checkGuardEnvelope(elp)
 }
 
+func isMidEpochDualTransition(ctx context.Context, startHeight, endHeight uint64) (uint64, bool) {
+	g := genesis.MustExtractGenesisContext(ctx)
+	if g.QConDualBlockHeight != math.MaxUint64 && g.QConDualBlockHeight > 0 &&
+		startHeight < g.QConDualBlockHeight && g.QConDualBlockHeight <= endHeight {
+		return g.QConDualBlockHeight, true
+	}
+	return 0, false
+}
+
 // ensureEpochCommitteeFrozenInPreStates snapshots the active epoch's committee
 // and guards once poll.CreatePreStates has shifted the epoch's candidate list
-// (heights > epochStartHeight). Block epochStartHeight itself is covered before
-// any guard mutation executes in handle().
+// (heights > epochStartHeight), and refreshes once at QConDualBlockHeight so a
+// Stage B transition epoch uses the exact QConDualBlockHeight - 1 boundary state.
 func (p *Protocol) ensureEpochCommitteeFrozenInPreStates(ctx context.Context, sm protocol.StateManager) error {
 	reg, ok := protocol.GetRegistry(ctx)
 	if !ok {
@@ -370,14 +389,16 @@ func (p *Protocol) ensureEpochCommitteeFrozenInPreStates(ctx context.Context, sm
 		return nil
 	}
 	startHeight := rp.GetEpochHeight(epochNum)
-	if blkCtx.BlockHeight <= startHeight {
+	endHeight := rp.GetEpochLastBlockHeight(epochNum)
+	dualHeight, isTransition := isMidEpochDualTransition(ctx, startHeight, endHeight)
+	if blkCtx.BlockHeight <= startHeight && (!isTransition || blkCtx.BlockHeight < dualHeight) {
 		return nil
 	}
 	csm, err := NewCandidateStateManagerWithContext(ctx, sm)
 	if err != nil {
 		return err
 	}
-	return p.ensureEpochCommitteeFrozen(ctx, csm, epochNum, startHeight, rp.GetEpochLastBlockHeight(epochNum))
+	return p.ensureEpochCommitteeFrozen(ctx, csm, epochNum, startHeight, endHeight, dualHeight, isTransition)
 }
 
 func (p *Protocol) ensureEpochCommitteeFrozenForHandle(ctx context.Context, csm CandidateStateManager) error {
@@ -394,15 +415,21 @@ func (p *Protocol) ensureEpochCommitteeFrozenForHandle(ctx context.Context, csm 
 	if epochNum == 0 {
 		return nil
 	}
-	return p.ensureEpochCommitteeFrozen(ctx, csm, epochNum, rp.GetEpochHeight(epochNum), rp.GetEpochLastBlockHeight(epochNum))
+	startHeight := rp.GetEpochHeight(epochNum)
+	endHeight := rp.GetEpochLastBlockHeight(epochNum)
+	dualHeight, isTransition := isMidEpochDualTransition(ctx, startHeight, endHeight)
+	return p.ensureEpochCommitteeFrozen(ctx, csm, epochNum, startHeight, endHeight, dualHeight, isTransition)
 }
 
-func (p *Protocol) ensureEpochCommitteeFrozen(ctx context.Context, csm CandidateStateManager, epochNum, startHeight, endHeight uint64) error {
-	_, err := ReadEpochCommittee(csm.SR(), epochNum)
-	if err == nil {
-		return nil
-	}
-	if errors.Cause(err) != state.ErrStateNotExist {
+func (p *Protocol) ensureEpochCommitteeFrozen(ctx context.Context, csm CandidateStateManager, epochNum, startHeight, endHeight, dualHeight uint64, isTransition bool) error {
+	blkHeight := protocol.MustGetBlockCtx(ctx).BlockHeight
+	existing, err := ReadEpochCommittee(csm.SR(), epochNum)
+	switch {
+	case err == nil:
+		if !isTransition || blkHeight < dualHeight || existing.SnapshotHeight >= dualHeight {
+			return nil
+		}
+	case errors.Cause(err) != state.ErrStateNotExist:
 		return err
 	}
 	reg, ok := protocol.GetRegistry(ctx)
@@ -428,10 +455,11 @@ func (p *Protocol) ensureEpochCommitteeFrozen(ctx context.Context, csm Candidate
 		return nil
 	}
 	rec := &EpochCommitteeRecord{
-		Epoch:       epochNum,
-		StartHeight: startHeight,
-		EndHeight:   endHeight,
-		Members:     make([]EpochCommitteeMember, 0, len(cands)),
+		Epoch:          epochNum,
+		StartHeight:    startHeight,
+		EndHeight:      endHeight,
+		Members:        make([]EpochCommitteeMember, 0, len(cands)),
+		SnapshotHeight: blkHeight,
 	}
 	for _, cand := range cands {
 		var sc *Candidate

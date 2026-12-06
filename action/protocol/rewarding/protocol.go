@@ -592,7 +592,7 @@ func (p *Protocol) ReadState(
 		if err != nil {
 			return nil, uint64(0), err
 		}
-		routing, err := resolveDelegateRewardRouting(sr, candID)
+		routing, err := resolveDelegateRewardRoutingWithCtx(ctx, sr, candID)
 		if err != nil {
 			return nil, uint64(0), err
 		}

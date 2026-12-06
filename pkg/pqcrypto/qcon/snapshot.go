@@ -44,12 +44,15 @@ func (c *CommitteeSnapshot) MarshalBinary() ([]byte, error) {
 		out = binary.BigEndian.AppendUint16(out, uint16(len(pkBytes)))
 		out = append(out, pkBytes...)
 
-		if m.Guard == nil {
+		var guardBytes []byte
+		if m.Guard != nil {
+			var err error
+			guardBytes, err = m.Guard.Serialize()
+			if err != nil {
+				return nil, err
+			}
+		} else if len(m.SubtreeCerts) > 0 {
 			return nil, ErrInvalid
-		}
-		guardBytes, err := m.Guard.Serialize()
-		if err != nil {
-			return nil, err
 		}
 		out = binary.BigEndian.AppendUint32(out, uint32(len(guardBytes)))
 		out = append(out, guardBytes...)
@@ -128,15 +131,20 @@ func (c *CommitteeSnapshot) UnmarshalBinary(data []byte) error {
 		if len(data)-off < guardLen+2 {
 			return ErrInvalid
 		}
-		var g candguard.Guard
-		if err := g.Deserialize(data[off : off+guardLen]); err != nil {
-			return err
+		if guardLen > 0 {
+			var g candguard.Guard
+			if err := g.Deserialize(data[off : off+guardLen]); err != nil {
+				return err
+			}
+			m.Guard = &g
+			off += guardLen
 		}
-		m.Guard = &g
-		off += guardLen
 
 		certCount := int(binary.BigEndian.Uint16(data[off : off+2]))
 		off += 2
+		if m.Guard == nil && certCount > 0 {
+			return ErrInvalid
+		}
 		m.SubtreeCerts = make([]*SubtreeCert, certCount)
 		for j := 0; j < certCount; j++ {
 			if len(data)-off < 4 {

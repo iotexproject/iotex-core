@@ -19,12 +19,29 @@ func NextEpochCommitteeRoot(members []CommitteeMember) ([32]byte, error) {
 		return [32]byte{}, ErrInvalid
 	}
 	b := binary.BigEndian.AppendUint32(nil, uint32(len(members)))
-	seen := make(map[[20]byte]bool)
+	seen := make(map[[20]byte]bool, 24)
+	ready := 0
 	for _, m := range members {
-		if seen[m.CandidateID] || m.Guard == nil || m.Guard.Generation == 0 || m.Guard.SubRootAlgID != pqcrypto.AlgSLHDSA192s || len(m.Guard.ConsensusSubRootPK) != 48 {
+		if seen[m.CandidateID] {
 			return [32]byte{}, ErrInvalid
 		}
 		seen[m.CandidateID] = true
+		var (
+			gen        uint64
+			subRootAlg uint32
+			subRootPK  []byte
+		)
+		if m.HasValidConsensusKey() {
+			gen = m.Guard.Generation
+			subRootAlg = uint32(m.Guard.SubRootAlgID)
+			subRootPK = m.Guard.ConsensusSubRootPK
+			ready++
+		} else if m.Guard != nil {
+			if m.Guard.Generation == 0 || m.Guard.SubRootAlgID != 0 || len(m.Guard.ConsensusSubRootPK) != 0 {
+				return [32]byte{}, ErrInvalid
+			}
+			gen = m.Guard.Generation
+		}
 		b = append(b, m.CandidateID[:]...)
 		b = append(b, m.OperatorAddr[:]...)
 		b = append(b, m.RewardAddr[:]...)
@@ -33,9 +50,12 @@ func NextEpochCommitteeRoot(members []CommitteeMember) ([32]byte, error) {
 			flag = 1
 		}
 		b = append(b, flag)
-		b = binary.BigEndian.AppendUint64(b, m.Guard.Generation)
-		b = binary.BigEndian.AppendUint32(b, uint32(m.Guard.SubRootAlgID))
-		b = blob(b, m.Guard.ConsensusSubRootPK)
+		b = binary.BigEndian.AppendUint64(b, gen)
+		b = binary.BigEndian.AppendUint32(b, subRootAlg)
+		b = blob(b, subRootPK)
+	}
+	if ready < 17 {
+		return [32]byte{}, ErrInvalid
 	}
 	return sha256.Sum256(b), nil
 }
@@ -97,7 +117,7 @@ func VerifyEpochFinalityCheckpoint(domain [32]byte, committee *CommitteeSnapshot
 			return ErrInvalid
 		}
 		m := committee.Member(s.CandidateID)
-		if m == nil || m.Guard.Generation != s.Generation || m.Guard.SubRootAlgID != pqcrypto.AlgSLHDSA192s {
+		if !m.HasValidConsensusKey() || m.Guard.Generation != s.Generation {
 			return ErrInvalid
 		}
 		pk, e := pqcrypto.ParsePublicKey(pqcrypto.AlgSLHDSA192s, m.Guard.ConsensusSubRootPK)

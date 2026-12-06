@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -128,6 +129,9 @@ type (
 		EnablePQTLS       bool                `yaml:"enablePQTLS"`
 		StrictPQTLS       bool                `yaml:"strictPQTLS"`
 		PQIdentityKeyFile string              `yaml:"pqIdentityKeyFile"`
+		TrustedPQPeers    map[string]string   `yaml:"trustedPQPeers"`
+		StrictPQPeerPins  bool                `yaml:"strictPQPeerPins"`
+		PQKnownPeersFile  string              `yaml:"pqKnownPeersFile"`
 	}
 
 	// Agent is the agent to help the blockchain node connect into the P2P networks and send/receive messages
@@ -170,6 +174,8 @@ type (
 		isUnifiedTopic             func(height uint64) bool
 		enableBundleTopic          bool
 		pqIdentityKey              *signer.PrivateKey
+		pqPeerPins                 map[string]string
+		strictPQPeerPins           bool
 	}
 
 	cacheValue struct {
@@ -199,6 +205,20 @@ var WithBundleEnabledOption = func() Option {
 func WithPQIdentityKey(sk *signer.PrivateKey) Option {
 	return func(a *agent) {
 		a.pqIdentityKey = sk
+	}
+}
+
+// WithPQPeerPins configures static PeerID->PQ pubkey/fingerprint pins and
+// optional strict allowlist enforcement for mutual PQ peer authentication.
+func WithPQPeerPins(pins map[string]string, strict bool) Option {
+	return func(a *agent) {
+		if len(pins) > 0 {
+			a.pqPeerPins = make(map[string]string, len(pins))
+			for k, v := range pins {
+				a.pqPeerPins[k] = v
+			}
+		}
+		a.strictPQPeerPins = strict
 	}
 }
 
@@ -343,7 +363,27 @@ func (p *agent) Start(ctx context.Context) error {
 	if p.cfg.StrictPQTLS {
 		opts = append(opts, p2p.WithStrictPQTLS())
 	}
-	if p.pqIdentityKey != nil || p.cfg.PQIdentityKeyFile != "" {
+	mergedPins := make(map[string]string, len(p.cfg.TrustedPQPeers)+len(p.pqPeerPins))
+	for k, v := range p.cfg.TrustedPQPeers {
+		mergedPins[k] = v
+	}
+	for k, v := range p.pqPeerPins {
+		mergedPins[k] = v
+	}
+	strictPins := p.cfg.StrictPQPeerPins || p.strictPQPeerPins
+	hasPQIdentity := p.pqIdentityKey != nil || p.cfg.PQIdentityKeyFile != ""
+	if (strictPins || len(mergedPins) > 0 || p.cfg.PQKnownPeersFile != "") && !hasPQIdentity {
+		return errors.New("pq-identity: PQ peer pinning requires a PQ identity key")
+	}
+	knownPeersPath := p.cfg.PQKnownPeersFile
+	if knownPeersPath == "" && p.cfg.PQIdentityKeyFile != "" {
+		knownPeersPath = filepath.Join(filepath.Dir(filepath.Clean(p.cfg.PQIdentityKeyFile)), "pq_known_peers.json")
+	}
+	peerVerifier, err := newPQPeerVerifier(mergedPins, strictPins, knownPeersPath)
+	if err != nil {
+		return errors.Wrap(err, "error when configuring PQ peer pins")
+	}
+	if hasPQIdentity {
 		sk := p.pqIdentityKey
 		if sk == nil {
 			var keyErr error
@@ -352,7 +392,7 @@ func (p *agent) Start(ctx context.Context) error {
 				return errors.Wrap(keyErr, "error when loading PQ identity key")
 			}
 		}
-		pqIDCfg, pqErr := newPQPeerIdentityConfig(sk)
+		pqIDCfg, pqErr := newPQPeerIdentityConfigWithVerifier(sk, peerVerifier.verify)
 		if pqErr != nil {
 			return errors.Wrap(pqErr, "error when configuring PQ peer identity")
 		}

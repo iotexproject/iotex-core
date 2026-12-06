@@ -2,16 +2,21 @@ package poll
 
 import (
 	"context"
+	"math"
 	"math/big"
 	"time"
 
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/iotexproject/iotex-election/util"
+	"github.com/pkg/errors"
 
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/rolldpos"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/staking"
+	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
+	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto"
 	"github.com/iotexproject/iotex-core/v2/state"
 )
 
@@ -61,7 +66,13 @@ func (ns *nativeStakingV2) CreateGenesisStates(ctx context.Context, sm protocol.
 	// Genesis states carry no receipt, so freeze logs (which cannot occur at
 	// height 1 anyway) are discarded.
 	_, err = setCandidates(ctx, sm, ns.candIndexer, cands, uint64(1))
-	return err
+	if err != nil {
+		return err
+	}
+	if g, ok := genesis.ExtractGenesisContext(ctx); ok && g.QConDualBlockHeight <= 1 {
+		return ns.slasher.freezeQConReadyForEpoch(ctx, sm, ns.candIndexer, uint64(1), true)
+	}
+	return nil
 }
 
 func (ns *nativeStakingV2) CreatePreStates(ctx context.Context, sm protocol.StateManager) error {
@@ -88,7 +99,12 @@ func (ns *nativeStakingV2) CalculateCandidatesByHeight(ctx context.Context, sr p
 	}
 	bcCtx := protocol.MustGetBlockchainCtx(ctx)
 	// TODO: put candidates which will expired during current or next epoch behind the active candidates
-	return ns.filterAndSortCandidatesByVoteScore(cands, bcCtx.Tip.Timestamp), nil
+	sorted := ns.filterAndSortCandidatesByVoteScore(cands, bcCtx.Tip.Timestamp)
+	var numDelegates uint64
+	if ns.slasher != nil {
+		numDelegates = ns.slasher.numDelegates
+	}
+	return filterQConReadyCandidates(ctx, sr, sorted, height, numDelegates)
 }
 
 func (ns *nativeStakingV2) CalculateUnproductiveDelegates(
@@ -155,4 +171,143 @@ func (ns *nativeStakingV2) filterAndSortCandidatesByVoteScore(list state.Candida
 		res = append(res, candidates[name])
 	}
 	return res
+}
+
+func isCandidateQConReady(sr protocol.StateReader, cand *state.Candidate) (bool, error) {
+	if sr == nil || cand == nil {
+		return false, nil
+	}
+	idStr := cand.Identity
+	if idStr == "" {
+		idStr = cand.Address
+	}
+	if idStr == "" {
+		return false, nil
+	}
+	addr, err := address.FromString(idStr)
+	if err != nil {
+		return false, nil
+	}
+	var cid [20]byte
+	copy(cid[:], addr.Bytes())
+	rec, err := staking.ReadCandidateGuard(sr, cid)
+	if err != nil {
+		if errors.Cause(err) == state.ErrStateNotExist || errors.Is(err, state.ErrStateNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return rec != nil && rec.IsGuarded() && rec.Generation > 0 &&
+		rec.SubRootAlgID == pqcrypto.AlgSLHDSA192s && len(rec.ConsensusSubRootPK) == pqcrypto.AlgSLHDSA192s.PublicKeySize(), nil
+}
+
+func candidateReadinessKey(cand *state.Candidate) string {
+	if cand == nil {
+		return ""
+	}
+	if cand.Identity != "" {
+		return cand.Identity
+	}
+	return cand.Address
+}
+
+func isQConDualPollActive(ctx context.Context, sr protocol.StateReader, targetEpochEnd uint64) bool {
+	g, ok := genesis.ExtractGenesisContext(ctx)
+	if !ok || g.QConDualBlockHeight == math.MaxUint64 || targetEpochEnd < g.QConDualBlockHeight {
+		return false
+	}
+	if fCtx, ok := protocol.GetFeatureCtx(ctx); ok {
+		return fCtx.EnableQConStageA
+	}
+	if fwCtx, ok := protocol.GetFeatureWithHeightCtx(ctx); ok && fwCtx.EnableQConStageA != nil {
+		if sr != nil {
+			if h, err := sr.Height(); err == nil {
+				return fwCtx.EnableQConStageA(h) || fwCtx.EnableQConStageA(targetEpochEnd)
+			}
+		}
+		return fwCtx.EnableQConStageA(targetEpochEnd)
+	}
+	return g.IsQConStageA(targetEpochEnd)
+}
+
+func candidateReadyMap(readyList state.CandidateList) map[string]bool {
+	m := make(map[string]bool, len(readyList))
+	for _, c := range readyList {
+		if key := candidateReadinessKey(c); key != "" {
+			m[key] = true
+		}
+	}
+	return m
+}
+
+func buildQConReadyList(sr protocol.StateReader, candidates state.CandidateList) (state.CandidateList, error) {
+	if sr == nil || len(candidates) == 0 {
+		return nil, nil
+	}
+	ready := make(state.CandidateList, 0, len(candidates))
+	for _, c := range candidates {
+		ok, err := isCandidateQConReady(sr, c)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			ready = append(ready, c.Clone())
+		}
+	}
+	return ready, nil
+}
+
+func prioritizeQConReadyCandidatesWithMap(sorted state.CandidateList, readySet map[string]bool) state.CandidateList {
+	if len(sorted) == 0 || len(readySet) == 0 {
+		return sorted
+	}
+	var readyActive, unreadyActive, zeroVotes state.CandidateList
+	for _, c := range sorted {
+		if c == nil || c.Votes == nil || c.Votes.Sign() <= 0 {
+			zeroVotes = append(zeroVotes, c)
+			continue
+		}
+		if readySet[candidateReadinessKey(c)] {
+			readyActive = append(readyActive, c)
+		} else {
+			unreadyActive = append(unreadyActive, c)
+		}
+	}
+	if len(readyActive) == 0 {
+		return sorted
+	}
+	// Preserve vote-score order within each tier without truncating candidates so
+	// downstream probation filtering retains enough replacements to fill all seats.
+	out := make(state.CandidateList, 0, len(sorted))
+	out = append(out, readyActive...)
+	out = append(out, unreadyActive...)
+	out = append(out, zeroVotes...)
+	return out
+}
+
+func prioritizeQConReadyCandidates(ctx context.Context, sr protocol.StateReader, sorted state.CandidateList, targetEpochEnd uint64) (state.CandidateList, error) {
+	if sr == nil || len(sorted) == 0 || !isQConDualPollActive(ctx, sr, targetEpochEnd) {
+		return sorted, nil
+	}
+	readyList, err := buildQConReadyList(sr, sorted)
+	if err != nil {
+		return nil, err
+	}
+	return prioritizeQConReadyCandidatesWithMap(sorted, candidateReadyMap(readyList)), nil
+}
+
+func filterQConReadyCandidates(ctx context.Context, sr protocol.StateReader, sorted state.CandidateList, height, _ uint64) (state.CandidateList, error) {
+	if sr == nil || len(sorted) == 0 {
+		return sorted, nil
+	}
+	reg, hasReg := protocol.GetRegistry(ctx)
+	if !hasReg {
+		return sorted, nil
+	}
+	rp := rolldpos.FindProtocol(reg)
+	if rp == nil {
+		return sorted, nil
+	}
+	nextEpochEnd := rp.GetEpochLastBlockHeight(rp.GetEpochNum(height) + 1)
+	return prioritizeQConReadyCandidates(ctx, sr, sorted, nextEpochEnd)
 }

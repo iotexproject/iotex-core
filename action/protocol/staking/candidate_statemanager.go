@@ -353,7 +353,11 @@ func (csm *candSM) putBucket(bucket *VoteBucket) (uint64, error) {
 }
 
 func (csm *candSM) delBucket(index uint64) error {
-	if err := csm.checkCandidateBucketWrite(index, nil, nil, legacyAuth); err != nil {
+	return csm.delBucketWithAuth(index, legacyAuth)
+}
+
+func (csm *candSM) delBucketWithAuth(index uint64, auth bucketAuth) error {
+	if err := csm.checkCandidateBucketWrite(index, nil, nil, auth); err != nil {
 		return err
 	}
 	// IIP-59: a withdrawn bucket still counted towards the era being drained,
@@ -409,7 +413,7 @@ func (csm *candSM) delBucketAndIndex(owner, cand address.Address, index uint64, 
 			return err
 		}
 	}
-	if err := csm.delBucket(index); err != nil {
+	if err := csm.delBucketWithAuth(index, auth); err != nil {
 		return errors.Wrap(err, "failed to delete bucket")
 	}
 
