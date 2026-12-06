@@ -295,7 +295,11 @@ func (ap *actPool) PendingActionMap() map[string][]*action.SealedEnvelope {
 	ret := make(map[string][]*action.SealedEnvelope, totalAccounts)
 	for _, v := range actsFromWorker {
 		for _, w := range v {
-			ret[w.sender] = w.acts
+			cloned := make([]*action.SealedEnvelope, len(w.acts))
+			for idx, act := range w.acts {
+				cloned[idx] = act.Clone()
+			}
+			ret[w.sender] = cloned
 		}
 	}
 	return ret
