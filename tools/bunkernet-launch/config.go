@@ -413,10 +413,10 @@ func LoadNetwork(outDir string) (*Manifest, []config.Config, error) {
 func buildBunkerNetGenesis(opts NetworkOptions, valKeys []crypto.PrivateKey, accounts []AccountInfo) genesis.Genesis {
 	g := genesis.TestDefault()
 	g.Timestamp = opts.GenesisTimestamp
-	g.BlockGasLimit = 50_000_000
-	g.TsunamiBlockGasLimit = 50_000_000
-	g.WakeBlockGasLimit = 50_000_000
-	g.ActionGasLimit = 25_000_000
+	g.BlockGasLimit = 100_000_000
+	g.TsunamiBlockGasLimit = 100_000_000
+	g.WakeBlockGasLimit = 100_000_000
+	g.ActionGasLimit = 80_000_000
 	g.BlockInterval = opts.BlockInterval
 	g.NumSubEpochs = 1
 	g.DardanellesNumSubEpochs = 2

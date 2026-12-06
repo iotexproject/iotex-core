@@ -24,6 +24,7 @@ import (
 	"github.com/pkg/errors"
 
 	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet"
+	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet/arsenal"
 	"github.com/iotexproject/iotex-core/v2/pkg/rv64im"
 	"github.com/iotexproject/iotex-core/v2/pkg/unit"
 )
@@ -100,8 +101,9 @@ func ResolveTestdataDir(explicit string) (string, error) {
 	return "", errors.New("could not locate pkg/rv64im/testdata directory; pass --testdata-dir")
 }
 
-// DiscoverRV64IMModules loads wots_sha256.bin, toy_lattice.bin, canary_hash.bin,
-// and any additional *.bin files present in testdataDir.
+// DiscoverRV64IMModules loads all RV64IM *.bin modules present in testdataDir,
+// applying exact Day-1 arsenal metadata when recognized, built-in demo defaults
+// for legacy test modules, and sandbox auto-detection for custom modules.
 func DiscoverRV64IMModules(testdataDir string) ([]ModuleSpec, error) {
 	entries, err := os.ReadDir(testdataDir)
 	if err != nil {
@@ -138,37 +140,46 @@ func DiscoverRV64IMModules(testdataDir string) ([]ModuleSpec, error) {
 			MaxVerifyGas: rv64im.MaxVerifyGasMainnet,
 			MetadataURI:  fmt.Sprintf("sha256:%x name=%s", sum, name),
 		}
-		switch name {
-		case "wots_sha256":
-			spec.Kind = bunkernet.Signature
-			spec.PubKeyMinBytes = 32
-			spec.PubKeyMaxBytes = 32
-			spec.SigMaxBytes = 2144
-		case "toy_lattice":
-			spec.Kind = bunkernet.Signature
-			spec.PubKeyMinBytes = 48
-			spec.PubKeyMaxBytes = 48
-			spec.SigMaxBytes = 96
-		case "canary_hash":
-			spec.Kind = bunkernet.Hash
-		default:
-			// Auto-detect hash vs signature module by probing SelectorHash in the RV64IM sandbox.
-			hashFrame, err := rv64im.EncodeInputFrame(rv64im.SelectorHash, nil, []byte("bunkernet-probe"), nil)
-			if err == nil {
-				res := rv64im.Execute(code, hashFrame, rv64im.MaxVerifyGasMainnet)
-				if res.Success && res.Output != ([32]byte{}) {
-					spec.Kind = bunkernet.Hash
+		if desc, err := arsenal.GetCipher(arsenal.CipherID(name)); err == nil && spec.CodeHash == desc.CodeHash {
+			spec.Kind = desc.Kind
+			spec.PubKeyMinBytes = desc.PubKeySize
+			spec.PubKeyMaxBytes = desc.PubKeySize
+			spec.SigMaxBytes = desc.SigSize
+			spec.MaxVerifyGas = desc.MaxVerifyGas
+			spec.MetadataURI = desc.MetadataURI
+		} else {
+			switch name {
+			case "wots_sha256":
+				spec.Kind = bunkernet.Signature
+				spec.PubKeyMinBytes = 32
+				spec.PubKeyMaxBytes = 32
+				spec.SigMaxBytes = 2144
+			case "toy_lattice":
+				spec.Kind = bunkernet.Signature
+				spec.PubKeyMinBytes = 48
+				spec.PubKeyMaxBytes = 48
+				spec.SigMaxBytes = 96
+			case "canary_hash":
+				spec.Kind = bunkernet.Hash
+			default:
+				// Auto-detect hash vs signature module by probing SelectorHash in the RV64IM sandbox.
+				hashFrame, err := rv64im.EncodeInputFrame(rv64im.SelectorHash, nil, []byte("bunkernet-probe"), nil)
+				if err == nil {
+					res := rv64im.Execute(code, hashFrame, rv64im.MaxVerifyGasMainnet)
+					if res.Success && res.Output != ([32]byte{}) {
+						spec.Kind = bunkernet.Hash
+					} else {
+						spec.Kind = bunkernet.Signature
+						spec.PubKeyMinBytes = 32
+						spec.PubKeyMaxBytes = 4096
+						spec.SigMaxBytes = 4096
+					}
 				} else {
 					spec.Kind = bunkernet.Signature
 					spec.PubKeyMinBytes = 32
 					spec.PubKeyMaxBytes = 4096
 					spec.SigMaxBytes = 4096
 				}
-			} else {
-				spec.Kind = bunkernet.Signature
-				spec.PubKeyMinBytes = 32
-				spec.PubKeyMaxBytes = 4096
-				spec.SigMaxBytes = 4096
 			}
 		}
 		modules = append(modules, spec)
@@ -210,6 +221,28 @@ func waitForTargetBlock(ctx context.Context, rpc *RPCClient, manifest *Manifest,
 	return rpc.WaitForBlock(ctx, targetHeight, timeout)
 }
 
+func arsenalPoolStakes(id arsenal.CipherID, isCanary bool) (shieldAmt, swordAmt int64) {
+	switch id {
+	case arsenal.CipherMLDSA44:
+		return 2400, 300
+	case arsenal.CipherXMSS10192:
+		return 1800, 250
+	case arsenal.CipherLamportOTS256:
+		return 1200, 200
+	case arsenal.CipherCanaryRung1Trunc:
+		return 150, 1400
+	case arsenal.CipherCanaryRung2Tiny:
+		return 200, 1100
+	case arsenal.CipherCanaryRung3Affine:
+		return 300, 950
+	default:
+		if isCanary {
+			return 200, 1000
+		}
+		return 1000, 250
+	}
+}
+
 // SeedDemoVaults registers all discovered RV64IM modules on 0x670001 and opens
 // demo BountyVaults on 0x670002 with initial Shield & Sword pools.
 func SeedDemoVaults(ctx context.Context, rpc *RPCClient, manifest *Manifest, modules []ModuleSpec) (*SeedResult, error) {
@@ -223,7 +256,13 @@ func SeedDemoVaults(ctx context.Context, rpc *RPCClient, manifest *Manifest, mod
 	txTimeout := txWaitTimeout(manifest)
 	res := &SeedResult{}
 	schemeByName := make(map[string]uint16)
+	codeHashByName := make(map[string]common.Hash)
 
+	type pendingReg struct {
+		mod    ModuleSpec
+		txHash common.Hash
+	}
+	regPending := make([]pendingReg, 0, len(modules))
 	for _, mod := range modules {
 		calldata, err := bunkernet.PackRegistryCall(
 			"registerArenaScheme",
@@ -238,20 +277,28 @@ func SeedDemoVaults(ctx context.Context, rpc *RPCClient, manifest *Manifest, mod
 		if err != nil {
 			return nil, errors.Wrapf(err, "pack registerArenaScheme for %s", mod.Name)
 		}
-		rcpt, err := rpc.SendAndWait(ctx, supplier.PrivKeyHex, bunkernet.AddrCipherRegistry, nil, calldata, 20_000_000, txTimeout)
+		txHash, err := rpc.SendTx(ctx, supplier.PrivKeyHex, bunkernet.AddrCipherRegistry, nil, calldata, 20_000_000)
 		if err != nil {
-			return nil, errors.Wrapf(err, "register %s", mod.Name)
+			return nil, errors.Wrapf(err, "submit register %s", mod.Name)
+		}
+		regPending = append(regPending, pendingReg{mod: mod, txHash: txHash})
+	}
+	for _, pr := range regPending {
+		rcpt, err := rpc.WaitReceipt(ctx, pr.txHash, txTimeout*2)
+		if err != nil {
+			return nil, errors.Wrapf(err, "register %s", pr.mod.Name)
 		}
 		schemeID, err := parseSchemeRegisteredID(rcpt)
 		if err != nil {
-			return nil, errors.Wrapf(err, "parse schemeId for %s", mod.Name)
+			return nil, errors.Wrapf(err, "parse schemeId for %s", pr.mod.Name)
 		}
-		schemeByName[mod.Name] = schemeID
+		schemeByName[pr.mod.Name] = schemeID
+		codeHashByName[pr.mod.Name] = pr.mod.CodeHash
 		res.Schemes = append(res.Schemes, SeededScheme{
-			Name:     mod.Name,
+			Name:     pr.mod.Name,
 			SchemeID: schemeID,
-			Kind:     uint8(mod.Kind),
-			CodeHash: mod.CodeHash.Hex(),
+			Kind:     uint8(pr.mod.Kind),
+			CodeHash: pr.mod.CodeHash.Hex(),
 		})
 	}
 
@@ -259,20 +306,21 @@ func SeedDemoVaults(ctx context.Context, rpc *RPCClient, manifest *Manifest, mod
 	if err != nil {
 		return nil, err
 	}
-	lockUntil := tip + 60 + bunkernet.MinLockBlocks + 1000
+	lockUntil := tip + 120 + bunkernet.MinLockBlocks + 1000
 	supplierAddr := common.HexToAddress(supplier.EthAddr)
 
 	type pendingVault struct {
-		name      string
-		schemeID  uint16
-		mode      bunkernet.ChallengeMode
-		pk        []byte
-		seed      []byte
-		wotsSK    [67][32]byte
-		anchor    uint64
-		uri       string
-		shieldAmt int64
-		swordAmt  int64
+		name        string
+		schemeID    uint16
+		mode        bunkernet.ChallengeMode
+		pk          []byte
+		seed        []byte
+		wotsSK      [67][32]byte
+		arsenalDesc *arsenal.CipherDescriptor
+		anchor      uint64
+		uri         string
+		shieldAmt   int64
+		swordAmt    int64
 	}
 	var pending []pendingVault
 
@@ -317,7 +365,37 @@ func SeedDemoVaults(ctx context.Context, rpc *RPCClient, manifest *Manifest, mod
 		})
 	}
 
-	var maxAnchor uint64
+	day1Arsenal, err := arsenal.Day1Arsenal()
+	if err != nil {
+		return nil, errors.Wrap(err, "load Day-1 arsenal ciphers")
+	}
+	for i := range day1Arsenal {
+		desc := day1Arsenal[i]
+		sid, ok := schemeByName[string(desc.ID)]
+		if !ok || codeHashByName[string(desc.ID)] != desc.CodeHash {
+			continue
+		}
+		seed := []byte(fmt.Sprintf("BunkerNet-Demo-%s-Vault-Seed-v1", desc.ID))
+		pk, err := desc.PublicKey(seed)
+		if err != nil {
+			return nil, errors.Wrapf(err, "derive public key for %s", desc.ID)
+		}
+		shieldAmt, swordAmt := arsenalPoolStakes(desc.ID, desc.IsCanary)
+		descCopy := desc
+		pending = append(pending, pendingVault{
+			name:        string(desc.ID),
+			schemeID:    sid,
+			mode:        bunkernet.SigEUFCMA,
+			pk:          pk,
+			seed:        seed,
+			arsenalDesc: &descCopy,
+			uri:         desc.CorpusURI,
+			shieldAmt:   shieldAmt,
+			swordAmt:    swordAmt,
+		})
+	}
+
+	resvHashes := make([]common.Hash, len(pending))
 	for i := range pending {
 		pv := &pending[i]
 		var seedArg []byte
@@ -329,7 +407,16 @@ func SeedDemoVaults(ctx context.Context, rpc *RPCClient, manifest *Manifest, mod
 		if err != nil {
 			return nil, err
 		}
-		rcpt, err := rpc.SendAndWait(ctx, supplier.PrivKeyHex, bunkernet.AddrBountyVault, nil, resvData, 1_000_000, txTimeout)
+		txHash, err := rpc.SendTx(ctx, supplier.PrivKeyHex, bunkernet.AddrBountyVault, nil, resvData, 1_000_000)
+		if err != nil {
+			return nil, errors.Wrapf(err, "submit reserveChallenge for %s", pv.name)
+		}
+		resvHashes[i] = txHash
+	}
+	var maxAnchor uint64
+	for i := range pending {
+		pv := &pending[i]
+		rcpt, err := rpc.WaitReceipt(ctx, resvHashes[i], txTimeout*2)
 		if err != nil {
 			return nil, errors.Wrapf(err, "reserveChallenge for %s", pv.name)
 		}
@@ -349,6 +436,12 @@ func SeedDemoVaults(ctx context.Context, rpc *RPCClient, manifest *Manifest, mod
 		}
 	}
 
+	type pendingPoolStake struct {
+		label  string
+		txHash common.Hash
+	}
+	var poolStakes []pendingPoolStake
+
 	bountyStake := new(big.Int).Set(bunkernet.MinBountyStake)
 	for _, pv := range pending {
 		var createData []byte
@@ -359,7 +452,16 @@ func SeedDemoVaults(ctx context.Context, rpc *RPCClient, manifest *Manifest, mod
 			}
 			da, db := bunkernet.SelfTestDigests(rpc.ChainIDN, pv.schemeID, anchorHash, pv.pk)
 			var sigA, sigB []byte
-			if pv.name == "wots_sha256" {
+			if pv.arsenalDesc != nil {
+				var pk2 []byte
+				pk2, sigA, sigB, err = pv.arsenalDesc.SignSelfTests(pv.seed, da, db)
+				if err != nil {
+					return nil, errors.Wrapf(err, "sign self-tests for %s", pv.name)
+				}
+				if !bytes.Equal(pk2, pv.pk) {
+					return nil, errors.Errorf("derived pubkey mismatch for %s", pv.name)
+				}
+			} else if pv.name == "wots_sha256" {
 				sigA = wotsSign(pv.wotsSK, da)
 				sigB = wotsSign(pv.wotsSK, db)
 			} else {
@@ -376,7 +478,7 @@ func SeedDemoVaults(ctx context.Context, rpc *RPCClient, manifest *Manifest, mod
 				return nil, err
 			}
 		}
-		rcpt, err := rpc.SendAndWait(ctx, supplier.PrivKeyHex, bunkernet.AddrBountyVault, bountyStake, createData, 20_000_000, txTimeout)
+		rcpt, err := rpc.SendAndWait(ctx, supplier.PrivKeyHex, bunkernet.AddrBountyVault, bountyStake, createData, 45_000_000, txTimeout)
 		if err != nil {
 			return nil, errors.Wrapf(err, "createVault for %s", pv.name)
 		}
@@ -385,18 +487,22 @@ func SeedDemoVaults(ctx context.Context, rpc *RPCClient, manifest *Manifest, mod
 			return nil, errors.Wrapf(err, "parse vaultId for %s", pv.name)
 		}
 
-		// Stake Shield and Sword pools for live Arena visualization.
+		// Queue Shield and Sword pool stakes per vault; confirm batch once all vaults exist.
 		if pv.shieldAmt > 0 {
 			shieldData, _ := bunkernet.PackVaultCall("backShield", vaultID)
-			if _, err := rpc.SendAndWait(ctx, shieldBacker.PrivKeyHex, bunkernet.AddrBountyVault, unit.ConvertIotxToRau(pv.shieldAmt), shieldData, 2_000_000, txTimeout); err != nil {
-				return nil, errors.Wrapf(err, "backShield vault %d", vaultID)
+			h, err := rpc.SendTx(ctx, shieldBacker.PrivKeyHex, bunkernet.AddrBountyVault, unit.ConvertIotxToRau(pv.shieldAmt), shieldData, 2_000_000)
+			if err != nil {
+				return nil, errors.Wrapf(err, "submit backShield vault %d", vaultID)
 			}
+			poolStakes = append(poolStakes, pendingPoolStake{label: fmt.Sprintf("backShield vault %d", vaultID), txHash: h})
 		}
 		if pv.swordAmt > 0 {
 			swordData, _ := bunkernet.PackVaultCall("backSword", vaultID)
-			if _, err := rpc.SendAndWait(ctx, swordBacker.PrivKeyHex, bunkernet.AddrBountyVault, unit.ConvertIotxToRau(pv.swordAmt), swordData, 2_000_000, txTimeout); err != nil {
-				return nil, errors.Wrapf(err, "backSword vault %d", vaultID)
+			h, err := rpc.SendTx(ctx, swordBacker.PrivKeyHex, bunkernet.AddrBountyVault, unit.ConvertIotxToRau(pv.swordAmt), swordData, 2_000_000)
+			if err != nil {
+				return nil, errors.Wrapf(err, "submit backSword vault %d", vaultID)
 			}
+			poolStakes = append(poolStakes, pendingPoolStake{label: fmt.Sprintf("backSword vault %d", vaultID), txHash: h})
 		}
 
 		res.Vaults = append(res.Vaults, SeededVault{
@@ -407,6 +513,11 @@ func SeedDemoVaults(ctx context.Context, rpc *RPCClient, manifest *Manifest, mod
 			PubKeyHex: hex.EncodeToString(pv.pk),
 			SeedHex:   hex.EncodeToString(pv.seed),
 		})
+	}
+	for _, ps := range poolStakes {
+		if _, err := rpc.WaitReceipt(ctx, ps.txHash, txTimeout*2); err != nil {
+			return nil, errors.Wrap(err, ps.label)
+		}
 	}
 	return res, nil
 }
