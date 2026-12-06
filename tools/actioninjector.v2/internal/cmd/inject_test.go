@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/iotexproject/go-pkgs/crypto"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-proto/golang/iotexapi"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
@@ -32,6 +33,7 @@ type fakeInjectorAPI struct {
 	seenNonces     map[string][]uint64
 	sendDelay      time.Duration
 	receiptDelay   time.Duration
+	sendErr        error
 	curInFlight    atomic.Int64
 	maxInFlight    atomic.Int64
 	sendSeq        atomic.Uint64
@@ -72,6 +74,9 @@ func (f *fakeInjectorAPI) SendAction(ctx context.Context, req *iotexapi.SendActi
 			return nil, ctx.Err()
 		case <-timer.C:
 		}
+	}
+	if f.sendErr != nil {
+		return nil, f.sendErr
 	}
 
 	pkHex := hex.EncodeToString(req.GetAction().GetSenderPubKey())
@@ -310,4 +315,75 @@ func TestCheckActionPollsUntilReceiptTimeout(t *testing.T) {
 	r.Equal(uint64(1), p.stats.ReceiptConfirmed.Load())
 	r.Equal(uint64(0), p.stats.ReceiptLookupFailed.Load())
 	r.GreaterOrEqual(fake.receiptCalls.Load(), int64(6))
+}
+
+func TestFundAccountsConfirmsReceiptsAndFailsOnFundingError(t *testing.T) {
+	mkOperator := func() *AddressKey {
+		sk, err := crypto.GenerateKey()
+		require.NoError(t, err)
+		return &AddressKey{EncodedAddr: sk.PublicKey().Address().String(), PriKey: sk}
+	}
+	baseOpts := injectorOptions{
+		actionType:        "transfer",
+		transferAmount:    big.NewInt(1),
+		transferGasLimit:  20000,
+		transferGasPrice:  big.NewInt(1),
+		executionAmount:   big.NewInt(0),
+		executionGasLimit: 100000,
+		executionGasPrice: big.NewInt(1),
+		aps:               10,
+		workers:           1,
+		retryNum:          1,
+		retryInterval:     5 * time.Millisecond,
+		rpcTimeout:        time.Second,
+		receiptTimeout:    150 * time.Millisecond,
+	}
+
+	// 1. Healthy funding confirms receipts for every generated sender (across multiple operator batches).
+	t.Run("success_confirms_all_batches", func(t *testing.T) {
+		r := require.New(t)
+		fake := &fakeInjectorAPI{receiptUntilOK: 2}
+		p, err := newProcessorWithClient(fake, 1, baseOpts, 4)
+		r.NoError(err)
+		ops := []*AddressKey{mkOperator(), mkOperator()}
+		err = p.fundAccounts(context.Background(), ops, big.NewInt(1000), big.NewInt(1), 20000)
+		r.NoError(err)
+		r.Equal(uint64(4), fake.sendSeq.Load())
+		r.GreaterOrEqual(fake.receiptCalls.Load(), int64(4))
+	})
+
+	// 2. Submission failure must return an explicit error instead of silently continuing.
+	t.Run("send_failure_aborts", func(t *testing.T) {
+		r := require.New(t)
+		fake := &fakeInjectorAPI{sendErr: status.Error(codes.Unavailable, "operator send failed")}
+		p, err := newProcessorWithClient(fake, 1, baseOpts, 2)
+		r.NoError(err)
+		err = p.fundAccounts(context.Background(), []*AddressKey{mkOperator()}, big.NewInt(1000), big.NewInt(1), 20000)
+		r.Error(err)
+		r.Contains(err.Error(), "submit funding transfer")
+	})
+
+	// 3. Reverted funding receipt must return an explicit error before injection starts.
+	t.Run("failed_receipt_aborts", func(t *testing.T) {
+		r := require.New(t)
+		fake := &fakeInjectorAPI{receiptMode: "fail_status"}
+		p, err := newProcessorWithClient(fake, 1, baseOpts, 2)
+		r.NoError(err)
+		err = p.fundAccounts(context.Background(), []*AddressKey{mkOperator()}, big.NewInt(1000), big.NewInt(1), 20000)
+		r.Error(err)
+		r.Contains(err.Error(), "confirm funding receipt")
+	})
+
+	// 4. Unconfirmed/timed-out funding receipt must return an error.
+	t.Run("missing_receipt_timeout_aborts", func(t *testing.T) {
+		r := require.New(t)
+		opts := baseOpts
+		opts.receiptTimeout = 40 * time.Millisecond
+		fake := &fakeInjectorAPI{receiptMode: "err"}
+		p, err := newProcessorWithClient(fake, 1, opts, 1)
+		r.NoError(err)
+		err = p.fundAccounts(context.Background(), []*AddressKey{mkOperator()}, big.NewInt(1000), big.NewInt(1), 20000)
+		r.Error(err)
+		r.Contains(err.Error(), "confirm funding receipt")
+	})
 }

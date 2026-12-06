@@ -996,19 +996,51 @@ async function wotsChainAsync(variant, seed, chainIdx, startStep, endStep) {
   return cur;
 }
 
-async function wotsDeriveSecretChains(variant, secretInput) {
+export function wotsCanonicalVariant(variant = "wots_sha256") {
+  return variant === "abc" ? "abc" : "wots_sha256";
+}
+
+export function normalizeWotsPublicKeyHex(publicKeyInput) {
+  const hex = typeof publicKeyInput === "string"
+    ? strip0x(publicKeyInput).toLowerCase()
+    : bytesToHex(publicKeyInput, false).toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(hex)) {
+    throw new Error(`Expected 32-byte WOTS public key hex, got len=${hex.length}`);
+  }
+  return `0x${hex}`;
+}
+
+export function wotsCanonicalKey(variant, publicKeyHex) {
+  const v = wotsCanonicalVariant(variant);
+  const pk = strip0x(normalizeWotsPublicKeyHex(publicKeyHex));
+  return `${v}:${pk}`;
+}
+
+export function wotsBurnStorageKey(variant, publicKeyHex) {
+  return `bunkernet_arena_wots_pk_v3:${wotsCanonicalKey(variant, publicKeyHex)}`;
+}
+
+export function wotsLockName(variant, publicKeyHex) {
+  const v = wotsCanonicalVariant(variant);
+  const pk = strip0x(normalizeWotsPublicKeyHex(publicKeyHex));
+  return `bunkernet_wots_pk_${v}_${pk}`;
+}
+
+export async function wotsMasterKey(secretInput, variant = "wots_sha256") {
   const secretBytes = typeof secretInput === "string" ? hexToBytes(secretInput) : secretInput;
   if (!secretBytes || secretBytes.length === 0) {
     throw new Error("WOTS secret seed cannot be empty");
   }
-  let master;
   if (variant === "abc") {
-    master = await sha256WebCrypto(concatBytes(ABC_MASTER_PREFIX, secretBytes));
-  } else {
-    master = secretBytes.length === 32
-      ? secretBytes
-      : await sha256WebCrypto(concatBytes(WOTS_MASTER_PREFIX, secretBytes));
+    return sha256WebCrypto(concatBytes(ABC_MASTER_PREFIX, secretBytes));
   }
+  return secretBytes.length === 32
+    ? secretBytes
+    : sha256WebCrypto(concatBytes(WOTS_MASTER_PREFIX, secretBytes));
+}
+
+async function wotsDeriveSecretChains(variant, secretInput) {
+  const master = await wotsMasterKey(secretInput, variant);
   const skPrefix = variant === "abc" ? ABC_SK_PREFIX : WOTS_SK_PREFIX;
   const sk = new Array(67);
   for (let i = 0; i < 67; i++) {

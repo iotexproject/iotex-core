@@ -6,6 +6,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -15,8 +16,10 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -904,6 +907,7 @@ func TestArenaSecurityMiddlewareAndRelayValidation(t *testing.T) {
 		ServeAddr:        "127.0.0.1:0",
 		ArenaDir:         arenaDir,
 		AllowCORSOrigins: []string{"https://arena.example.org"},
+		BodyReadTimeout:  150 * time.Millisecond,
 	}, upstream.URL)
 	r.NoError(err)
 	defer func() {
@@ -987,4 +991,79 @@ func TestArenaSecurityMiddlewareAndRelayValidation(t *testing.T) {
 	r.False(ok3)
 	rel1()
 	rel2()
+
+	// 8. Four slow-loris partial uploads to /api/relay-cipher-tx must time out cleanly without holding relay slots.
+	parsedArenaURL, err := url.Parse(c.ArenaURL)
+	r.NoError(err)
+	stalledResps := make(chan int, 4)
+	var stallConns []net.Conn
+	for i := 0; i < 4; i++ {
+		conn, derr := net.DialTimeout("tcp", parsedArenaURL.Host, time.Second)
+		r.NoError(derr)
+		stallConns = append(stallConns, conn)
+		_, werr := fmt.Fprintf(conn, "POST /api/relay-cipher-tx HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{\"to\":\"0x77", parsedArenaURL.Host)
+		r.NoError(werr)
+		go func(cn net.Conn) {
+			_ = cn.SetReadDeadline(time.Now().Add(3 * time.Second))
+			resp, rerr := http.ReadResponse(bufio.NewReader(cn), nil)
+			if rerr != nil {
+				stalledResps <- -1
+				return
+			}
+			_ = resp.Body.Close()
+			stalledResps <- resp.StatusCode
+		}(conn)
+	}
+	defer func() {
+		for _, cn := range stallConns {
+			_ = cn.Close()
+		}
+	}()
+
+	// Verify a 5th request completes promptly while the 4 uploads are stalled mid-body.
+	time.Sleep(30 * time.Millisecond)
+	fastStart := time.Now()
+	reqFast, _ := http.NewRequest(http.MethodPost, c.ArenaURL+"/api/relay-cipher-tx", strings.NewReader(`{"to":"0x7777777777777777777777777777777777777777","data":"0xdeadbeef0000"}`))
+	respFast, err := client.Do(reqFast)
+	r.NoError(err)
+	_ = respFast.Body.Close()
+	r.Equal(http.StatusForbidden, respFast.StatusCode)
+	r.Less(time.Since(fastStart), time.Second, "5th relay request must not block behind stalled uploads")
+
+	for i := 0; i < 4; i++ {
+		code := <-stalledResps
+		r.Equal(http.StatusRequestTimeout, code, "stalled upload must expire cleanly with 408 Request Timeout")
+	}
+
+	// Verify /rpc slow-loris partial upload also times out with 408 without draining forever.
+	rpcConn, err := net.DialTimeout("tcp", parsedArenaURL.Host, time.Second)
+	r.NoError(err)
+	defer func() { _ = rpcConn.Close() }()
+	_, err = fmt.Fprintf(rpcConn, "POST /rpc HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: 64\r\n\r\n{\"jsonrpc\":", parsedArenaURL.Host)
+	r.NoError(err)
+	_ = rpcConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	rpcResp, err := http.ReadResponse(bufio.NewReader(rpcConn), nil)
+	r.NoError(err)
+	_ = rpcResp.Body.Close()
+	r.Equal(http.StatusRequestTimeout, rpcResp.StatusCode)
+
+	// Verify complete JSON object followed by stalled trailing body also times out cleanly with 408.
+	trailConn, err := net.DialTimeout("tcp", parsedArenaURL.Host, time.Second)
+	r.NoError(err)
+	defer func() { _ = trailConn.Close() }()
+	completePrefix := `{"to":"0x7777777777777777777777777777777777777777","data":"0xdeadbeef0000"}`
+	_, err = fmt.Fprintf(trailConn, "POST /api/relay-cipher-tx HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s", parsedArenaURL.Host, len(completePrefix)+64, completePrefix)
+	r.NoError(err)
+	_ = trailConn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	trailResp, err := http.ReadResponse(bufio.NewReader(trailConn), nil)
+	r.NoError(err)
+	_ = trailResp.Body.Close()
+	r.Equal(http.StatusRequestTimeout, trailResp.StatusCode)
+
+	// Verify trailing non-whitespace tokens after valid JSON are rejected with 400.
+	reqTrailGarbage, _ := http.NewRequest(http.MethodPost, c.ArenaURL+"/api/relay-cipher-tx", strings.NewReader(completePrefix+` {"extra":1}`))
+	respTrailGarbage, err := client.Do(reqTrailGarbage)
+	r.NoError(err)
+	_ = respTrailGarbage.Body.Close()
+	r.Equal(http.StatusBadRequest, respTrailGarbage.StatusCode)
 }

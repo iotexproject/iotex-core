@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -538,4 +539,99 @@ func TestWaitReceiptAcrossHealthyEnforcesOverallTimeout(t *testing.T) {
 	r.Nil(rcpt)
 	// Without overall lookupCtx, 6 validators x 500ms would take ~3s; overall timeout must bound the sweep cleanly.
 	r.Less(elapsed, 400*time.Millisecond)
+}
+
+func TestExitedValidatorExcludedFromLivenessAndRotation(t *testing.T) {
+	r := require.New(t)
+	lisDead, err := net.Listen("tcp", "127.0.0.1:0")
+	r.NoError(err)
+	defer lisDead.Close()
+	lisLive, err := net.Listen("tcp", "127.0.0.1:0")
+	r.NoError(err)
+	defer lisLive.Close()
+
+	deadAPI := &mockClusterAPIServer{receiptDelay: 2 * time.Second}
+	liveAPI := &mockClusterAPIServer{
+		receipts: map[string]*iotextypes.Receipt{
+			strings.Repeat("ab", 32): {Status: uint64(iotextypes.ReceiptStatus_Success), BlkHeight: 5},
+		},
+	}
+
+	srvDead := grpc.NewServer()
+	iotexapi.RegisterAPIServiceServer(srvDead, deadAPI)
+	go func() { _ = srvDead.Serve(lisDead) }()
+	defer srvDead.Stop()
+
+	srvLive := grpc.NewServer()
+	iotexapi.RegisterAPIServiceServer(srvLive, liveAPI)
+	go func() { _ = srvLive.Serve(lisLive) }()
+	defer srvLive.Stop()
+
+	_, deadPortStr, _ := net.SplitHostPort(lisDead.Addr().String())
+	deadPort, _ := strconv.Atoi(deadPortStr)
+	_, livePortStr, _ := net.SplitHostPort(lisLive.Addr().String())
+	livePort, _ := strconv.Atoi(livePortStr)
+
+	exitedDone := make(chan struct{})
+	liveDone := make(chan struct{})
+	defer close(liveDone)
+
+	sk, err := crypto.GenerateKey()
+	r.NoError(err)
+	injAcct := &injectorAccount{Index: 0, PrivKey: sk, Addr: sk.PublicKey().Address()}
+
+	vals := make([]*validatorAccount, numValidators)
+	vals[0] = &validatorAccount{
+		Index:    0,
+		Host:     "127.0.0.1",
+		GRPCPort: deadPort,
+		cmd:      &exec.Cmd{Process: &os.Process{Pid: 1111}},
+		done:     exitedDone,
+	}
+	for i := 1; i < numValidators; i++ {
+		vals[i] = &validatorAccount{
+			Index:    i,
+			Host:     "127.0.0.1",
+			GRPCPort: livePort,
+			cmd:      &exec.Cmd{Process: &os.Process{Pid: 2000 + i}},
+			done:     liveDone,
+		}
+	}
+	c := &cluster{
+		remoteMode: false,
+		validators: vals,
+		injectors:  []*injectorAccount{injAcct},
+	}
+	defer func() {
+		for _, v := range vals {
+			v.mu.Lock()
+			if v.conn != nil {
+				_ = v.conn.Close()
+				v.conn = nil
+			}
+			v.cmd = nil
+			v.done = nil
+			v.mu.Unlock()
+		}
+	}()
+
+	r.True(c.isValidatorRunning(vals[0]), "open done channel should report running")
+	// Simulate unexpected process exit without stopValidator having been called.
+	close(exitedDone)
+	r.False(c.isValidatorRunning(vals[0]), "closed done channel must immediately mark exited validator dead")
+
+	inj, err := newStressInjector(c, 10)
+	r.NoError(err)
+	picked := inj.pickHealthyValidator(0)
+	r.NotEqual(0, picked.Index, "exited validator 0 must not be picked for traffic")
+
+	var deadPolls atomic.Int64
+	deadAPI.mu.Lock()
+	deadAPI.onReceiptPoll = func(string) { deadPolls.Add(1) }
+	deadAPI.mu.Unlock()
+
+	rcpt, err := c.waitReceiptAcrossHealthy(context.Background(), vals[0], strings.Repeat("ab", 32), time.Second)
+	r.NoError(err)
+	r.Equal(uint64(5), rcpt.GetBlkHeight())
+	r.Zero(deadPolls.Load(), "receipt polling must skip exited validator even when passed as preferred")
 }

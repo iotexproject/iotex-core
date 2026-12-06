@@ -218,6 +218,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 
 	case ModeBunkerNet:
 		st := &WorkloadStats{Name: ModeBunkerNet}
+		st.BunkerLifecycleRequired.Store(true)
 		statsList = append(statsList, st)
 		launch(ModeBunkerNet, func() error {
 			return RunBunkerNetWorkload(runCtx, pool, funded, st, cfg)
@@ -246,6 +247,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 		stCG := &WorkloadStats{Name: ModeCandGuard}
 		stBG := &WorkloadStats{Name: ModeBucketGuard}
 		stBN := &WorkloadStats{Name: ModeBunkerNet}
+		stBN.BunkerLifecycleRequired.Store(true)
 		stKZG := &WorkloadStats{Name: ModeKZGAdversarial}
 		stTPS := &WorkloadStats{Name: ModeTPSFlood}
 		statsList = append(statsList, stCG, stBG, stBN, stKZG, stTPS)
@@ -346,7 +348,8 @@ func FormatReport(r *Report, asJSON bool) string {
 			sb.WriteString(fmt.Sprintf("  candguard extras: epochCheckpoints=%d subtreeCerts=%d\n", w.CheckpointsSubmitted, w.SubtreeCertsPublished))
 		}
 		if w.Name == ModeBunkerNet {
-			sb.WriteString(fmt.Sprintf("  bunkernet extras: schemesBroken=%d conservation40_40_20=%v\n", w.BunkerSchemesBroken, w.BunkerConservationVerified))
+			sb.WriteString(fmt.Sprintf("  bunkernet extras: vaultsCreated=%v lifecycleCompleted=%v schemesBroken=%d conservation40_40_20=%v\n",
+				w.BunkerVaultsCreated, w.BunkerLifecycleCompleted, w.BunkerSchemesBroken, w.BunkerConservationVerified))
 		}
 		for i, e := range w.Errors {
 			if i >= 5 {

@@ -38,6 +38,13 @@ import (
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
 )
 
+const (
+	defaultStartupRPCTimeout    = 12 * time.Second
+	defaultRPCCallTimeout       = 3 * time.Second
+	defaultStakingReadBudget    = 5 * time.Second
+	defaultStakingAttemptBudget = 1500 * time.Millisecond
+)
+
 // EndpointPool manages gRPC connections to one or more iotex-server nodes.
 type EndpointPool struct {
 	Endpoints    []string
@@ -48,8 +55,42 @@ type EndpointPool struct {
 	GenesisHash  [32]byte
 	rr           atomic.Uint64
 
+	// Optional test overrides; zero selects production defaults.
+	StartupRPCTimeout    time.Duration
+	RPCCallTimeout       time.Duration
+	StakingReadTimeout   time.Duration
+	StakingAttemptBudget time.Duration
+
 	healthMu sync.Mutex
 	health   []endpointHealth
+}
+
+func (p *EndpointPool) startupTimeout() time.Duration {
+	if p != nil && p.StartupRPCTimeout > 0 {
+		return p.StartupRPCTimeout
+	}
+	return defaultStartupRPCTimeout
+}
+
+func (p *EndpointPool) rpcCallTimeout() time.Duration {
+	if p != nil && p.RPCCallTimeout > 0 {
+		return p.RPCCallTimeout
+	}
+	return defaultRPCCallTimeout
+}
+
+func (p *EndpointPool) stakingReadBudget() time.Duration {
+	if p != nil && p.StakingReadTimeout > 0 {
+		return p.StakingReadTimeout
+	}
+	return defaultStakingReadBudget
+}
+
+func (p *EndpointPool) stakingAttemptBudget() time.Duration {
+	if p != nil && p.StakingAttemptBudget > 0 {
+		return p.StakingAttemptBudget
+	}
+	return defaultStakingAttemptBudget
 }
 
 type endpointHealth struct {
@@ -86,12 +127,12 @@ func DialEndpoints(ctx context.Context, endpoints []string, insecureConn bool, e
 		pool.Clients = append(pool.Clients, iotexapi.NewAPIServiceClient(conn))
 	}
 
-	meta, err := pool.Clients[0].GetChainMeta(ctx, &iotexapi.GetChainMetaRequest{})
+	meta, err := pool.GetChainMeta(ctx)
 	if err != nil {
 		pool.Close()
 		return nil, fmt.Errorf("get chain meta: %w", err)
 	}
-	pool.ChainID = meta.GetChainMeta().GetChainID()
+	pool.ChainID = meta.GetChainID()
 	if pool.EVMNetworkID == 0 {
 		switch pool.ChainID {
 		case 1:
@@ -245,60 +286,158 @@ func (p *EndpointPool) orderedCandidateIndices(preferredIdx int) ([]int, int) {
 	return append(healthy, unhealthy...), len(healthy)
 }
 
-// GetChainMeta queries GetChainMeta on a healthy endpoint.
-func (p *EndpointPool) GetChainMeta(ctx context.Context) (*iotextypes.ChainMeta, error) {
-	c, idx := p.NextWithIndex()
-	resp, err := c.GetChainMeta(ctx, &iotexapi.GetChainMetaRequest{})
-	p.recordEndpointOutcome(idx, isEndpointHealthyRPCError(ctx, err))
-	if err != nil {
-		return nil, err
+func cappedAttemptContext(parent context.Context, budget time.Duration) (context.Context, context.CancelFunc) {
+	if budget <= 0 {
+		return parent, func() {}
 	}
-	return resp.GetChainMeta(), nil
+	if dl, ok := parent.Deadline(); ok {
+		if rem := time.Until(dl); rem <= budget {
+			return context.WithCancel(parent)
+		}
+	}
+	return context.WithTimeout(parent, budget)
 }
 
-// GetGenesisHash returns the genesis hash via block 1's previous block hash.
+// GetChainMeta queries GetChainMeta rotating across healthy endpoints within bounded per-attempt timeouts.
+func (p *EndpointPool) GetChainMeta(ctx context.Context) (*iotextypes.ChainMeta, error) {
+	if len(p.Clients) == 0 {
+		return nil, fmt.Errorf("no gRPC endpoints configured")
+	}
+	opCtx, opCancel := cappedAttemptContext(ctx, p.startupTimeout())
+	defer opCancel()
+
+	ordered, _ := p.orderedCandidateIndices(-1)
+	var lastErr error
+	for _, idx := range ordered {
+		if opCtx.Err() != nil {
+			break
+		}
+		callCtx, cancel := cappedAttemptContext(opCtx, p.rpcCallTimeout())
+		resp, err := p.Clients[idx].GetChainMeta(callCtx, &iotexapi.GetChainMetaRequest{})
+		cancel()
+		p.recordEndpointOutcome(idx, isEndpointHealthyRPCError(opCtx, err))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if resp.GetChainMeta() == nil {
+			lastErr = fmt.Errorf("empty chain meta response")
+			continue
+		}
+		return resp.GetChainMeta(), nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, opCtx.Err()
+}
+
+// GetGenesisHash returns the genesis hash via block 1's previous block hash, rotating on stall/failure.
 func (p *EndpointPool) GetGenesisHash(ctx context.Context) ([32]byte, error) {
-	resp, err := p.Clients[0].GetBlockMetas(ctx, &iotexapi.GetBlockMetasRequest{
+	if len(p.Clients) == 0 {
+		return [32]byte{}, fmt.Errorf("no gRPC endpoints configured")
+	}
+	opCtx, opCancel := cappedAttemptContext(ctx, p.startupTimeout())
+	defer opCancel()
+
+	req := &iotexapi.GetBlockMetasRequest{
 		Lookup: &iotexapi.GetBlockMetasRequest_ByIndex{
 			ByIndex: &iotexapi.GetBlockMetasByIndexRequest{Start: 1, Count: 1},
 		},
-	})
-	if err != nil {
-		return [32]byte{}, err
 	}
-	if len(resp.GetBlkMetas()) == 0 {
-		return [32]byte{}, fmt.Errorf("block 1 metadata unavailable")
+	ordered, _ := p.orderedCandidateIndices(-1)
+	var lastErr error
+	for _, idx := range ordered {
+		if opCtx.Err() != nil {
+			break
+		}
+		callCtx, cancel := cappedAttemptContext(opCtx, p.rpcCallTimeout())
+		resp, err := p.Clients[idx].GetBlockMetas(callCtx, req)
+		cancel()
+		p.recordEndpointOutcome(idx, isEndpointHealthyRPCError(opCtx, err))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if len(resp.GetBlkMetas()) == 0 {
+			lastErr = fmt.Errorf("block 1 metadata unavailable")
+			continue
+		}
+		return parseHexHash32(resp.GetBlkMetas()[0].GetPreviousBlockHash())
 	}
-	return parseHexHash32(resp.GetBlkMetas()[0].GetPreviousBlockHash())
+	if lastErr != nil {
+		return [32]byte{}, lastErr
+	}
+	return [32]byte{}, opCtx.Err()
 }
 
-// GetBlockHash returns the block hash at height.
+// GetBlockHash returns the block hash at height, rotating across healthy endpoints cleanly.
 func (p *EndpointPool) GetBlockHash(ctx context.Context, height uint64) ([32]byte, error) {
-	c, idx := p.NextWithIndex()
-	resp, err := c.GetBlockMetas(ctx, &iotexapi.GetBlockMetasRequest{
+	if len(p.Clients) == 0 {
+		return [32]byte{}, fmt.Errorf("no gRPC endpoints configured")
+	}
+	opCtx, opCancel := cappedAttemptContext(ctx, p.startupTimeout())
+	defer opCancel()
+
+	req := &iotexapi.GetBlockMetasRequest{
 		Lookup: &iotexapi.GetBlockMetasRequest_ByIndex{
 			ByIndex: &iotexapi.GetBlockMetasByIndexRequest{Start: height, Count: 1},
 		},
-	})
-	p.recordEndpointOutcome(idx, isEndpointHealthyRPCError(ctx, err))
-	if err != nil {
-		return [32]byte{}, err
 	}
-	if len(resp.GetBlkMetas()) == 0 || resp.GetBlkMetas()[0].GetHeight() != height {
-		return [32]byte{}, fmt.Errorf("block %d metadata not found", height)
+	ordered, _ := p.orderedCandidateIndices(-1)
+	var lastErr error
+	for _, idx := range ordered {
+		if opCtx.Err() != nil {
+			break
+		}
+		callCtx, cancel := cappedAttemptContext(opCtx, p.rpcCallTimeout())
+		resp, err := p.Clients[idx].GetBlockMetas(callCtx, req)
+		cancel()
+		p.recordEndpointOutcome(idx, isEndpointHealthyRPCError(opCtx, err))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if len(resp.GetBlkMetas()) == 0 || resp.GetBlkMetas()[0].GetHeight() != height {
+			lastErr = fmt.Errorf("block %d metadata not found", height)
+			continue
+		}
+		return parseHexHash32(resp.GetBlkMetas()[0].GetHash())
 	}
-	return parseHexHash32(resp.GetBlkMetas()[0].GetHash())
+	if lastErr != nil {
+		return [32]byte{}, lastErr
+	}
+	return [32]byte{}, opCtx.Err()
 }
 
-// GetAccount queries account metadata.
+// GetAccount queries account metadata within bounded timeouts and rotates across healthy endpoints.
 func (p *EndpointPool) GetAccount(ctx context.Context, addr string) (*iotextypes.AccountMeta, error) {
-	c, idx := p.NextWithIndex()
-	resp, err := c.GetAccount(ctx, &iotexapi.GetAccountRequest{Address: addr})
-	p.recordEndpointOutcome(idx, isEndpointHealthyRPCError(ctx, err))
-	if err != nil {
-		return nil, err
+	if len(p.Clients) == 0 {
+		return nil, fmt.Errorf("no gRPC endpoints configured")
 	}
-	return resp.GetAccountMeta(), nil
+	opCtx, opCancel := cappedAttemptContext(ctx, p.startupTimeout())
+	defer opCancel()
+
+	ordered, _ := p.orderedCandidateIndices(-1)
+	var lastErr error
+	for _, idx := range ordered {
+		if opCtx.Err() != nil {
+			break
+		}
+		callCtx, cancel := cappedAttemptContext(opCtx, p.rpcCallTimeout())
+		resp, err := p.Clients[idx].GetAccount(callCtx, &iotexapi.GetAccountRequest{Address: addr})
+		cancel()
+		p.recordEndpointOutcome(idx, isEndpointHealthyRPCError(opCtx, err))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		return resp.GetAccountMeta(), nil
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, opCtx.Err()
 }
 
 // GetAccountBalance returns the big.Int balance of addr.
@@ -354,6 +493,9 @@ func (p *EndpointPool) ReadStakingRawAtHeight(ctx context.Context, method string
 }
 
 func (p *EndpointPool) readStakingBytesAtHeight(ctx context.Context, methodName, arg []byte, minHeight uint64) ([]byte, uint64, error) {
+	if len(p.Clients) == 0 {
+		return nil, 0, fmt.Errorf("no gRPC endpoints configured")
+	}
 	req := &iotexapi.ReadStateRequest{
 		ProtocolID: []byte("staking"),
 		MethodName: methodName,
@@ -365,22 +507,47 @@ func (p *EndpointPool) readStakingBytesAtHeight(ctx context.Context, methodName,
 		}
 		return 0
 	}
-	if minHeight == 0 || len(p.Clients) == 0 {
-		resp, err := p.Next().ReadState(ctx, req)
-		if err != nil {
-			return nil, 0, err
+
+	budget := p.stakingReadBudget()
+	attemptBudget := p.stakingAttemptBudget()
+	opCtx, opCancel := cappedAttemptContext(ctx, budget)
+	defer opCancel()
+
+	if minHeight == 0 {
+		ordered, _ := p.orderedCandidateIndices(-1)
+		var lastErr error
+		for _, idx := range ordered {
+			if opCtx.Err() != nil {
+				break
+			}
+			callCtx, cancel := cappedAttemptContext(opCtx, attemptBudget)
+			resp, err := p.Clients[idx].ReadState(callCtx, req)
+			cancel()
+			p.recordEndpointOutcome(idx, isEndpointHealthyRPCError(opCtx, err))
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			return resp.GetData(), extractHeight(resp), nil
 		}
-		return resp.GetData(), extractHeight(resp), nil
+		if lastErr != nil {
+			return nil, 0, lastErr
+		}
+		return nil, 0, opCtx.Err()
 	}
 
-	start := int(p.rr.Add(1)-1) % len(p.Clients)
-	deadline := time.Now().Add(5 * time.Second)
 	var bestH uint64
 	var lastErr error
 	for {
-		for i := 0; i < len(p.Clients); i++ {
-			c := p.Clients[(start+i)%len(p.Clients)]
-			resp, err := c.ReadState(ctx, req)
+		ordered, _ := p.orderedCandidateIndices(-1)
+		for _, idx := range ordered {
+			if opCtx.Err() != nil {
+				break
+			}
+			callCtx, cancel := cappedAttemptContext(opCtx, attemptBudget)
+			resp, err := p.Clients[idx].ReadState(callCtx, req)
+			cancel()
+			p.recordEndpointOutcome(idx, isEndpointHealthyRPCError(opCtx, err))
 			if err != nil {
 				lastErr = err
 				continue
@@ -393,21 +560,32 @@ func (p *EndpointPool) readStakingBytesAtHeight(ctx context.Context, methodName,
 				return resp.GetData(), h, nil
 			}
 		}
-		if time.Now().After(deadline) {
+		if opCtx.Err() != nil {
 			if lastErr != nil {
 				return nil, bestH, lastErr
 			}
+			if ctx.Err() != nil {
+				return nil, bestH, ctx.Err()
+			}
 			return nil, bestH, fmt.Errorf("staking read height %d below required %d", bestH, minHeight)
 		}
+		timer := time.NewTimer(100 * time.Millisecond)
 		select {
-		case <-ctx.Done():
-			return nil, bestH, ctx.Err()
-		case <-time.After(100 * time.Millisecond):
+		case <-opCtx.Done():
+			timer.Stop()
+			if lastErr != nil {
+				return nil, bestH, lastErr
+			}
+			if ctx.Err() != nil {
+				return nil, bestH, ctx.Err()
+			}
+			return nil, bestH, fmt.Errorf("staking read height %d below required %d", bestH, minHeight)
+		case <-timer.C:
 		}
 	}
 }
 
-// ReadContract calls a view method / EVM simulation on an endpoint.
+// ReadContract calls a view method / EVM simulation on an endpoint with bounded RPC deadline.
 func (p *EndpointPool) ReadContract(ctx context.Context, callerAddr string, to common.Address, data []byte) ([]byte, *iotextypes.Receipt, error) {
 	toIo, err := address.FromBytes(to.Bytes())
 	if err != nil {
@@ -416,9 +594,14 @@ func (p *EndpointPool) ReadContract(ctx context.Context, callerAddr string, to c
 	if callerAddr == "" {
 		callerAddr = address.ZeroAddress
 	}
+	opCtx, opCancel := cappedAttemptContext(ctx, p.startupTimeout())
+	defer opCancel()
+
 	resp, err := func() (*iotexapi.ReadContractResponse, error) {
 		c, idx := p.NextWithIndex()
-		r, rerr := c.ReadContract(ctx, &iotexapi.ReadContractRequest{
+		callCtx, cancel := cappedAttemptContext(opCtx, p.rpcCallTimeout())
+		defer cancel()
+		r, rerr := c.ReadContract(callCtx, &iotexapi.ReadContractRequest{
 			CallerAddress: callerAddr,
 			GasLimit:      25_000_000,
 			Execution: &iotextypes.Execution{
@@ -427,7 +610,7 @@ func (p *EndpointPool) ReadContract(ctx context.Context, callerAddr string, to c
 				Data:     data,
 			},
 		})
-		p.recordEndpointOutcome(idx, isEndpointHealthyRPCError(ctx, rerr))
+		p.recordEndpointOutcome(idx, isEndpointHealthyRPCError(opCtx, rerr))
 		return r, rerr
 	}()
 	if err != nil {
@@ -672,7 +855,10 @@ func (p *EndpointPool) CheckConvergence(ctx context.Context, minTargetHeight uin
 	tips = make([]NodeTip, len(p.Clients))
 	targetH := minTargetHeight
 	for i, c := range p.Clients {
-		metaResp, merr := c.GetChainMeta(ctx, &iotexapi.GetChainMetaRequest{})
+		callCtx, cancel := cappedAttemptContext(ctx, p.rpcCallTimeout())
+		metaResp, merr := c.GetChainMeta(callCtx, &iotexapi.GetChainMetaRequest{})
+		cancel()
+		p.recordEndpointOutcome(i, isEndpointHealthyRPCError(ctx, merr))
 		if merr != nil {
 			return false, 0, "", tips, fmt.Errorf("endpoint %s GetChainMeta: %w", p.Endpoints[i], merr)
 		}
@@ -693,7 +879,10 @@ func (p *EndpointPool) CheckConvergence(ctx context.Context, minTargetHeight uin
 			if tips[i].Height >= targetH {
 				continue
 			}
-			metaResp, merr := c.GetChainMeta(ctx, &iotexapi.GetChainMetaRequest{})
+			callCtx, cancel := cappedAttemptContext(ctx, p.rpcCallTimeout())
+			metaResp, merr := c.GetChainMeta(callCtx, &iotexapi.GetChainMetaRequest{})
+			cancel()
+			p.recordEndpointOutcome(i, isEndpointHealthyRPCError(ctx, merr))
 			if merr == nil {
 				tips[i].Height = metaResp.GetChainMeta().GetHeight()
 			}
@@ -721,11 +910,14 @@ func (p *EndpointPool) CheckConvergence(ctx context.Context, minTargetHeight uin
 	var refHash, refState string
 	allMatch := true
 	for i, c := range p.Clients {
-		bmResp, berr := c.GetBlockMetas(ctx, &iotexapi.GetBlockMetasRequest{
+		callCtx, cancel := cappedAttemptContext(ctx, p.rpcCallTimeout())
+		bmResp, berr := c.GetBlockMetas(callCtx, &iotexapi.GetBlockMetasRequest{
 			Lookup: &iotexapi.GetBlockMetasRequest_ByIndex{
 				ByIndex: &iotexapi.GetBlockMetasByIndexRequest{Start: targetH, Count: 1},
 			},
 		})
+		cancel()
+		p.recordEndpointOutcome(i, isEndpointHealthyRPCError(ctx, berr))
 		if berr != nil || len(bmResp.GetBlkMetas()) == 0 {
 			allMatch = false
 			continue
@@ -769,24 +961,74 @@ func NewWallet(sk crypto.PrivateKey) (*Wallet, error) {
 	}, nil
 }
 
-// Sync refreshes the wallet's nonce from the highest PendingNonce across cluster endpoints.
+// Sync refreshes the wallet's nonce from the highest PendingNonce across all cluster endpoints
+// concurrently within a single bounded per-call timeout so stalled prefix nodes, cooling-down
+// recovering nodes, or stale nonces cannot hide fresher ones.
 func (w *Wallet) Sync(ctx context.Context, p *EndpointPool) error {
-	var best uint64
-	var lastErr error
-	got := false
-	for _, c := range p.Clients {
-		resp, err := c.GetAccount(ctx, &iotexapi.GetAccountRequest{Address: w.AddrStr})
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		if pn := resp.GetAccountMeta().GetPendingNonce(); !got || pn > best {
-			best = pn
-			got = true
+	if p == nil || len(p.Clients) == 0 {
+		return fmt.Errorf("no gRPC endpoints configured")
+	}
+	opCtx, opCancel := cappedAttemptContext(ctx, p.startupTimeout())
+	defer opCancel()
+
+	n := len(p.Clients)
+	type syncRes struct {
+		pendingNonce uint64
+		hasMeta      bool
+		err          error
+	}
+	results := make(chan syncRes, n)
+	callBudget := p.rpcCallTimeout()
+
+	for i, cli := range p.Clients {
+		go func(idx int, c iotexapi.APIServiceClient) {
+			if c == nil {
+				results <- syncRes{err: fmt.Errorf("nil gRPC client at index %d", idx)}
+				return
+			}
+			callCtx, cancel := cappedAttemptContext(opCtx, callBudget)
+			resp, err := c.GetAccount(callCtx, &iotexapi.GetAccountRequest{Address: w.AddrStr})
+			cancel()
+			p.recordEndpointOutcome(idx, isEndpointHealthyRPCError(opCtx, err))
+			var meta *iotextypes.AccountMeta
+			if err == nil && resp != nil {
+				meta = resp.GetAccountMeta()
+				if meta == nil {
+					err = fmt.Errorf("empty account metadata from endpoint %d", idx)
+				}
+			}
+			results <- syncRes{
+				pendingNonce: meta.GetPendingNonce(),
+				hasMeta:      err == nil && meta != nil,
+				err:          err,
+			}
+		}(i, cli)
+	}
+
+	var (
+		best    uint64
+		got     bool
+		lastErr error
+	)
+	for completed := 0; completed < n; completed++ {
+		select {
+		case res := <-results:
+			if res.err != nil {
+				lastErr = res.err
+			} else if res.hasMeta && (!got || res.pendingNonce > best) {
+				best = res.pendingNonce
+				got = true
+			}
+		case <-opCtx.Done():
+			completed = n
 		}
 	}
+
 	if !got {
-		return lastErr
+		if lastErr != nil {
+			return lastErr
+		}
+		return opCtx.Err()
 	}
 	w.mu.Lock()
 	w.nonce = best
