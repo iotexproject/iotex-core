@@ -45,16 +45,16 @@ func (p *testPollProtocol) Handle(context.Context, action.Envelope, protocol.Sta
 	return nil, nil
 }
 
+func (p *testPollProtocol) Delegates(context.Context, protocol.StateReader) (state.CandidateList, error) {
+	return p.delegates, nil
+}
+
 func (p *testPollProtocol) ReadState(_ context.Context, sr protocol.StateReader, method []byte, _ ...[]byte) ([]byte, uint64, error) {
 	h, err := sr.Height()
 	if err != nil {
 		return nil, 0, err
 	}
-	if string(method) == "ActiveBlockProducersByEpoch" {
-		data, err := p.delegates.Serialize()
-		return data, h, err
-	}
-	return nil, h, errors.New("unsupported poll method")
+	return nil, h, errors.New("consensus must not use indexer-backed poll.ReadState")
 }
 
 func (p *testPollProtocol) Register(r *protocol.Registry) error {
@@ -492,6 +492,7 @@ func TestSubmitEpochCheckpointAction(t *testing.T) {
 	r.NoError(err)
 
 	subKeys := make([]*signer.PrivateKey, 24)
+	rootKeys := make([]*signer.PrivateKey, 24)
 	binds := make([]*candguard.BindCandidateGuard, 24)
 	bindErrs := make([]error, 24)
 	var wg sync.WaitGroup
@@ -501,6 +502,7 @@ func TestSubmitEpochCheckpointAction(t *testing.T) {
 			defer wg.Done()
 			root := testGuardKey(t, byte(40+i))
 			sub := testGuardKey(t, byte(80+i))
+			rootKeys[i] = root
 			subKeys[i] = sub
 			id := rawAddress(identityset.Address(i))
 			bind := &candguard.BindCandidateGuard{
@@ -566,10 +568,93 @@ func TestSubmitEpochCheckpointAction(t *testing.T) {
 	cpAct := action.NewSubmitEpochCheckpoint(cp)
 	cpGas, err := cpAct.IntrinsicGas()
 	r.NoError(err)
-	elp := (&action.EnvelopeBuilder{}).SetNonce(0).SetGasLimit(cpGas).SetGasPrice(big.NewInt(0)).SetAction(cpAct).Build()
+	nonce := uint64(0)
+	nextNonce := func() uint64 {
+		n := nonce
+		nonce++
+		return n
+	}
+
+	// Missing frozen committee snapshot fails cleanly with ErrGuardMismatch.
+	nMissing := nextNonce()
+	elpMissing := (&action.EnvelopeBuilder{}).SetNonce(nMissing).SetGasLimit(cpGas).SetGasPrice(big.NewInt(0)).SetAction(cpAct).Build()
+	recMissing, err := p.Handle(protocol.WithActionCtx(ctx, protocol.ActionCtx{Caller: caller, Nonce: nMissing, IntrinsicGas: cpGas, GasPrice: big.NewInt(0)}), elpMissing, sm)
+	r.NoError(err)
+	r.Equal(uint64(iotextypes.ReceiptStatus_ErrGuardMismatch), recMissing.Status)
+
+	// Freeze epoch 1 committee at height 2 (> epoch 1 startHeight 1) from consensus state.
+	ctxEpoch1 := qconStageContext(t, 2, 1, 50, 100, caller, reg)
+	r.NoError(p.CreatePreStates(ctxEpoch1, sm))
+	frozen1, err := ReadEpochCommittee(sm, 1)
+	r.NoError(err)
+	var roundtrip EpochCommitteeRecord
+	frozenRaw, err := frozen1.Serialize()
+	r.NoError(err)
+	r.NoError(roundtrip.Deserialize(frozenRaw))
+	r.Equal(*frozen1, roundtrip)
+
+	// Delegate 0 rotates its ConsensusSubRootPK to generation 2 during epoch 1 (height 10)
+	// AFTER epoch 1's snapshot was frozen; epoch 1 checkpoint verification must still use
+	// the immutable epoch 1 snapshot (gen 1) and epoch 2 will pick up gen 2.
+	ctxRot := qconStageContext(t, 10, 1, 50, 100, caller, reg)
+	rotatedSub0 := testGuardKey(t, 150)
+	rotSubOp := &candguard.GuardedCandidateOp{
+		CandidateID:        rawAddress(identityset.Address(0)),
+		Generation:         1,
+		Nonce:              0,
+		AnchorHeight:       5,
+		Deadline:           100,
+		Op:                 candguard.OpSetConsensusSubRoot,
+		SubRootAlgID:       pqcrypto.AlgSLHDSA192s,
+		ConsensusSubRootPK: rotatedSub0.PublicKey().Bytes(),
+		MinSubtreeSeqFloor: 1,
+	}
+	rotSubOp.AnchorHash, _ = testBlockHash(5)
+	rotSubCall, err := candguard.EncodeCall(qconDomain(ctxRot), rawAddress(identityset.Address(0)), rotSubOp)
+	r.NoError(err)
+	rotSubOp.Sig, err = rootKeys[0].Sign([]byte(candguard.CallContext), rotSubCall)
+	r.NoError(err)
+	rotSubOp.SubRootAcceptSig, err = rotatedSub0.Sign([]byte(candguard.SubRootAcceptContext), candguard.EncodeSubRootAccept(qconDomain(ctxRot), rotSubOp.CandidateID, 2, rotSubOp.SubRootAlgID, rotSubOp.ConsensusSubRootPK, sha512.Sum512(rotSubCall)))
+	r.NoError(err)
+	rotSubAct := action.NewGuardedCandidateOp(rotSubOp)
+	rotSubGas, err := rotSubAct.IntrinsicGas()
+	r.NoError(err)
+	nRotSub := nextNonce()
+	recRot, err := p.Handle(
+		protocol.WithActionCtx(ctxRot, protocol.ActionCtx{Caller: caller, Nonce: nRotSub, IntrinsicGas: rotSubGas, GasPrice: big.NewInt(0)}),
+		(&action.EnvelopeBuilder{}).SetNonce(nRotSub).SetGasLimit(rotSubGas).SetGasPrice(big.NewInt(0)).SetAction(rotSubAct).Build(),
+		sm,
+	)
+	r.NoError(err)
+	r.Equal(uint64(iotextypes.ReceiptStatus_Success), recRot.Status)
+
+	// Checkpoint for epoch 1 signed with post-rotation generation 2 key must be rejected.
+	wrongGenCP := *cp
+	wrongGenCP.Signers = append([]qcon.EpochFinalSigner(nil), cp.Signers...)
+	gen2Sig0, err := qcon.SignEpochFinal(qconDomain(ctx), &wrongGenCP, rawAddress(identityset.Address(0)), 2, rotatedSub0)
+	r.NoError(err)
+	for i := range wrongGenCP.Signers {
+		if wrongGenCP.Signers[i].CandidateID == gen2Sig0.CandidateID {
+			wrongGenCP.Signers[i] = gen2Sig0
+			break
+		}
+	}
+	wrongGenAct := action.NewSubmitEpochCheckpoint(&wrongGenCP)
+	wrongGenGas, _ := wrongGenAct.IntrinsicGas()
+	nWrongGen := nextNonce()
+	recWrongGen, err := p.Handle(
+		protocol.WithActionCtx(ctx, protocol.ActionCtx{Caller: caller, Nonce: nWrongGen, IntrinsicGas: wrongGenGas, GasPrice: big.NewInt(0)}),
+		(&action.EnvelopeBuilder{}).SetNonce(nWrongGen).SetGasLimit(wrongGenGas).SetGasPrice(big.NewInt(0)).SetAction(wrongGenAct).Build(),
+		sm,
+	)
+	r.NoError(err)
+	r.Equal(uint64(iotextypes.ReceiptStatus_ErrGuardSignature), recWrongGen.Status)
+
+	nSubmit := nextNonce()
+	elp := (&action.EnvelopeBuilder{}).SetNonce(nSubmit).SetGasLimit(cpGas).SetGasPrice(big.NewInt(0)).SetAction(cpAct).Build()
 	r.NoError(p.Validate(ctx, elp, sm))
 
-	handleCtx := protocol.WithActionCtx(ctx, protocol.ActionCtx{Caller: caller, Nonce: 0, IntrinsicGas: cpGas, GasPrice: big.NewInt(0)})
+	handleCtx := protocol.WithActionCtx(ctx, protocol.ActionCtx{Caller: caller, Nonce: nSubmit, IntrinsicGas: cpGas, GasPrice: big.NewInt(0)})
 	rec, err := p.Handle(handleCtx, elp, sm)
 	r.NoError(err)
 	r.Equal(uint64(iotextypes.ReceiptStatus_Success), rec.Status)
@@ -590,8 +675,9 @@ func TestSubmitEpochCheckpointAction(t *testing.T) {
 	}
 
 	// Idempotent resubmission succeeds.
-	elp2 := (&action.EnvelopeBuilder{}).SetNonce(1).SetGasLimit(cpGas).SetGasPrice(big.NewInt(0)).SetAction(cpAct).Build()
-	rec2, err := p.Handle(protocol.WithActionCtx(ctx, protocol.ActionCtx{Caller: caller, Nonce: 1, IntrinsicGas: cpGas, GasPrice: big.NewInt(0)}), elp2, sm)
+	nIdem := nextNonce()
+	elp2 := (&action.EnvelopeBuilder{}).SetNonce(nIdem).SetGasLimit(cpGas).SetGasPrice(big.NewInt(0)).SetAction(cpAct).Build()
+	rec2, err := p.Handle(protocol.WithActionCtx(ctx, protocol.ActionCtx{Caller: caller, Nonce: nIdem, IntrinsicGas: cpGas, GasPrice: big.NewInt(0)}), elp2, sm)
 	r.NoError(err)
 	r.Equal(uint64(iotextypes.ReceiptStatus_Success), rec2.Status)
 
@@ -602,32 +688,36 @@ func TestSubmitEpochCheckpointAction(t *testing.T) {
 	signCheckpoint(ctx, &conflict)
 	conflictAct := action.NewSubmitEpochCheckpoint(&conflict)
 	conflictGas, _ := conflictAct.IntrinsicGas()
+	nConflict := nextNonce()
 	rec3, err := p.Handle(
-		protocol.WithActionCtx(ctx, protocol.ActionCtx{Caller: caller, Nonce: 2, IntrinsicGas: conflictGas, GasPrice: big.NewInt(0)}),
-		(&action.EnvelopeBuilder{}).SetNonce(2).SetGasLimit(conflictGas).SetGasPrice(big.NewInt(0)).SetAction(conflictAct).Build(),
+		protocol.WithActionCtx(ctx, protocol.ActionCtx{Caller: caller, Nonce: nConflict, IntrinsicGas: conflictGas, GasPrice: big.NewInt(0)}),
+		(&action.EnvelopeBuilder{}).SetNonce(nConflict).SetGasLimit(conflictGas).SetGasPrice(big.NewInt(0)).SetAction(conflictAct).Build(),
 		sm,
 	)
 	r.NoError(err)
 	r.Equal(uint64(iotextypes.ReceiptStatus_ErrGuardMismatch), rec3.Status)
 
-	// Checkpoint for epoch 2 (wrong signature) fails with ErrGuardSignature.
-	badSigCP := &qcon.EpochFinalityCheckpoint{
+	// Freeze epoch 2 committee at height 74 (> epoch 2 startHeight 73), picking up delegate 0's generation 2 key.
+	ctxEpoch2 := qconStageContext(t, 74, 1, 50, 100, caller, reg)
+	r.NoError(p.CreatePreStates(ctxEpoch2, sm))
+
+	// Checkpoint for epoch 2 signed with stale generation-1 key for delegate 0 fails with ErrGuardSignature.
+	ctx145 := qconStageContext(t, 145, 1, 50, 100, caller, reg)
+	staleCP := &qcon.EpochFinalityCheckpoint{
 		EpochNum:               2,
 		TerminalHeight:         144,
 		TerminalBlockHash:      [32]byte{0xdd},
 		EpochStateCommitment:   [32]byte{0xee},
 		NextEpochCommitteeRoot: [32]byte{0xff},
 	}
-	// Test at height 145 where epoch 2 is finalized.
-	ctx145 := qconStageContext(t, 145, 10, 50, 100, caller, reg)
-	badSigCP.TerminalBlockHash, _ = testBlockHash(144)
-	signCheckpoint(ctx145, badSigCP)
-	badSigCP.Signers[0].SLHSignature[0] ^= 1
-	badSigAct := action.NewSubmitEpochCheckpoint(badSigCP)
-	badSigGas, _ := badSigAct.IntrinsicGas()
+	staleCP.TerminalBlockHash, _ = testBlockHash(144)
+	signCheckpoint(ctx145, staleCP)
+	staleAct := action.NewSubmitEpochCheckpoint(staleCP)
+	staleGas, _ := staleAct.IntrinsicGas()
+	nStale := nextNonce()
 	rec4, err := p.Handle(
-		protocol.WithActionCtx(ctx145, protocol.ActionCtx{Caller: caller, Nonce: 3, IntrinsicGas: badSigGas, GasPrice: big.NewInt(0)}),
-		(&action.EnvelopeBuilder{}).SetNonce(3).SetGasLimit(badSigGas).SetGasPrice(big.NewInt(0)).SetAction(badSigAct).Build(),
+		protocol.WithActionCtx(ctx145, protocol.ActionCtx{Caller: caller, Nonce: nStale, IntrinsicGas: staleGas, GasPrice: big.NewInt(0)}),
+		(&action.EnvelopeBuilder{}).SetNonce(nStale).SetGasLimit(staleGas).SetGasPrice(big.NewInt(0)).SetAction(staleAct).Build(),
 		sm,
 	)
 	r.NoError(err)

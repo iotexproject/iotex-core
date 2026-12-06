@@ -87,6 +87,7 @@ const (
 	_subtreeCert     byte = 15
 	_consensusCursor byte = 16
 	_epochCheckpoint byte = 17
+	_epochCommittee  byte = 18
 )
 
 // Errors
@@ -702,6 +703,12 @@ func (p *Protocol) CreatePreStates(ctx context.Context, sm protocol.StateManager
 		}
 	}
 
+	if featureCtx.EnableQConStageA {
+		if err := p.ensureEpochCommitteeFrozenInPreStates(ctx, sm); err != nil {
+			return err
+		}
+	}
+
 	if p.candBucketsIndexer == nil {
 		return nil
 	}
@@ -959,7 +966,9 @@ func (p *Protocol) handle(ctx context.Context, elp action.Envelope, csm Candidat
 		if err := checkGuardEnvelope(elp); err != nil {
 			return nil, err
 		}
-		logs, err = p.ApplyBindCandidateGuard(ctx, csm, act.Guard())
+		if err = p.ensureEpochCommitteeFrozenForHandle(ctx, csm); err == nil {
+			logs, err = p.ApplyBindCandidateGuard(ctx, csm, act.Guard())
+		}
 	case *action.GuardedCandidateOp:
 		if !protocol.MustGetFeatureCtx(ctx).EnableQConStageA {
 			return nil, errors.Wrap(action.ErrInvalidAct, "candidate guard is disabled")
@@ -967,7 +976,9 @@ func (p *Protocol) handle(ctx context.Context, elp action.Envelope, csm Candidat
 		if err := checkGuardEnvelope(elp); err != nil {
 			return nil, err
 		}
-		logs, err = p.ApplyGuardedCandidateOp(ctx, csm, act.Guard())
+		if err = p.ensureEpochCommitteeFrozenForHandle(ctx, csm); err == nil {
+			logs, err = p.ApplyGuardedCandidateOp(ctx, csm, act.Guard())
+		}
 	case *action.SubmitEpochCheckpoint:
 		if !protocol.MustGetFeatureCtx(ctx).EnableQConStageA {
 			return nil, errors.Wrap(action.ErrInvalidAct, "epoch checkpoint is disabled")
