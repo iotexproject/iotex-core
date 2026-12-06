@@ -129,6 +129,34 @@ func TestReportHasFailures(t *testing.T) {
 
 	split := &Report{ConvergenceOK: false}
 	r.True(split.HasFailures())
+
+	// Required BunkerNet workload must fail HasFailures if lifecycle milestones remain incomplete.
+	bunkerIncomplete := &Report{
+		ConvergenceOK: true,
+		Workloads: []WorkloadSummary{{
+			Name:                       ModeBunkerNet,
+			BunkerLifecycleRequired:    true,
+			BunkerVaultsCreated:        true,
+			BunkerConservationVerified: true,
+			BunkerSchemesBroken:        2,
+			BunkerLifecycleCompleted:   false,
+		}},
+	}
+	r.True(bunkerIncomplete.HasFailures())
+	r.Contains(bunkerIncomplete.FailureSummary(), "bunkerIncomplete=1")
+
+	bunkerComplete := &Report{
+		ConvergenceOK: true,
+		Workloads: []WorkloadSummary{{
+			Name:                       ModeBunkerNet,
+			BunkerLifecycleRequired:    true,
+			BunkerVaultsCreated:        true,
+			BunkerConservationVerified: true,
+			BunkerSchemesBroken:        3,
+			BunkerLifecycleCompleted:   true,
+		}},
+	}
+	r.False(bunkerComplete.HasFailures())
 }
 
 func TestPartitionPQAIAllWallets(t *testing.T) {
@@ -505,4 +533,179 @@ func TestSendSealedDeadlineExceededDegradesEndpoint(t *testing.T) {
 	for i := 0; i < 6; i++ {
 		r.Equal(healthy, pool.Next(), "cooled-down endpoint stalled on RPC deadline must be skipped")
 	}
+}
+
+type stalledStakingClient struct {
+	iotexapi.APIServiceClient
+	readDelay time.Duration
+	metaDelay time.Duration
+	acctDelay time.Duration
+	height    uint64
+	guard     *iotextypes.BucketGuard
+	nonce     uint64
+	err       error
+	calls     atomic.Int64
+}
+
+func (s *stalledStakingClient) ReadState(ctx context.Context, _ *iotexapi.ReadStateRequest, _ ...grpc.CallOption) (*iotexapi.ReadStateResponse, error) {
+	s.calls.Add(1)
+	if s.readDelay > 0 {
+		t := time.NewTimer(s.readDelay)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, ctx.Err()
+		case <-t.C:
+		}
+	}
+	if s.err != nil {
+		return nil, s.err
+	}
+	data, _ := proto.Marshal(s.guard)
+	return &iotexapi.ReadStateResponse{
+		Data:            data,
+		BlockIdentifier: &iotextypes.BlockIdentifier{Height: s.height},
+	}, nil
+}
+
+func (s *stalledStakingClient) GetChainMeta(ctx context.Context, _ *iotexapi.GetChainMetaRequest, _ ...grpc.CallOption) (*iotexapi.GetChainMetaResponse, error) {
+	s.calls.Add(1)
+	if s.metaDelay > 0 {
+		t := time.NewTimer(s.metaDelay)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, ctx.Err()
+		case <-t.C:
+		}
+	}
+	if s.err != nil {
+		return nil, s.err
+	}
+	return &iotexapi.GetChainMetaResponse{ChainMeta: &iotextypes.ChainMeta{Height: s.height, ChainID: 3}}, nil
+}
+
+func (s *stalledStakingClient) GetAccount(ctx context.Context, _ *iotexapi.GetAccountRequest, _ ...grpc.CallOption) (*iotexapi.GetAccountResponse, error) {
+	s.calls.Add(1)
+	if s.acctDelay > 0 {
+		t := time.NewTimer(s.acctDelay)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, ctx.Err()
+		case <-t.C:
+		}
+	}
+	if s.err != nil {
+		return nil, s.err
+	}
+	return &iotexapi.GetAccountResponse{AccountMeta: &iotextypes.AccountMeta{PendingNonce: s.nonce}}, nil
+}
+
+func TestStakingReadAndSyncBoundStalledEndpoints(t *testing.T) {
+	r := require.New(t)
+	hung := &stalledStakingClient{
+		readDelay: 5 * time.Second,
+		metaDelay: 5 * time.Second,
+		acctDelay: 5 * time.Second,
+	}
+	healthy := &stalledStakingClient{
+		height: 15,
+		guard:  &iotextypes.BucketGuard{Generation: 2, Nonce: 9},
+		nonce:  7,
+	}
+	pool := &EndpointPool{
+		Endpoints:            []string{"hung:1", "healthy:2"},
+		Clients:              []iotexapi.APIServiceClient{hung, healthy},
+		StartupRPCTimeout:    600 * time.Millisecond,
+		RPCCallTimeout:       80 * time.Millisecond,
+		StakingReadTimeout:   400 * time.Millisecond,
+		StakingAttemptBudget: 80 * time.Millisecond,
+	}
+
+	// 1. minHeight > 0 rotates away from hung endpoint cleanly within staking attempt budget.
+	start := time.Now()
+	raw, h, err := pool.ReadStakingRawAtHeight(context.Background(), "get", []byte{0x01}, 10)
+	r.NoError(err)
+	r.Equal(uint64(15), h)
+	r.NotEmpty(raw)
+	r.Less(time.Since(start), 300*time.Millisecond)
+
+	// 2. minHeight == 0 also bounds per-attempt calls and rotates rather than hanging.
+	hungAll := &stalledStakingClient{readDelay: 5 * time.Second}
+	poolMin0 := &EndpointPool{
+		Endpoints:            []string{"hung:1", "healthy:2"},
+		Clients:              []iotexapi.APIServiceClient{hungAll, healthy},
+		RPCCallTimeout:       60 * time.Millisecond,
+		StakingReadTimeout:   300 * time.Millisecond,
+		StakingAttemptBudget: 60 * time.Millisecond,
+	}
+	start = time.Now()
+	raw, h, err = poolMin0.ReadStakingRawAtHeight(context.Background(), "get", []byte{0x01}, 0)
+	r.NoError(err)
+	r.Equal(uint64(15), h)
+	r.NotEmpty(raw)
+	r.Less(time.Since(start), 250*time.Millisecond)
+
+	// 3. Wallet.Sync and GetChainMeta tolerate a stalled endpoint without blocking startup.
+	w, err := NewWallet(identityset.PrivateKey(0))
+	r.NoError(err)
+	start = time.Now()
+	meta, err := pool.GetChainMeta(context.Background())
+	r.NoError(err)
+	r.Equal(uint64(15), meta.GetHeight())
+	r.Less(time.Since(start), 250*time.Millisecond)
+
+	start = time.Now()
+	r.NoError(w.Sync(context.Background(), pool))
+	r.Equal(uint64(7), w.PeekNonce())
+	r.Less(time.Since(start), 250*time.Millisecond)
+
+	// 4. Multiple stalled prefix endpoints plus stale-nonce node must still discover highest PendingNonce concurrently.
+	hung1 := &stalledStakingClient{acctDelay: 5 * time.Second}
+	hung2 := &stalledStakingClient{acctDelay: 5 * time.Second}
+	hung3 := &stalledStakingClient{acctDelay: 5 * time.Second}
+	staleHealthy := &stalledStakingClient{nonce: 5}
+	fresherHealthy := &stalledStakingClient{acctDelay: 5 * time.Millisecond, nonce: 11}
+	prefixPool := &EndpointPool{
+		Endpoints:         []string{"h1", "h2", "h3", "stale", "fresher"},
+		Clients:           []iotexapi.APIServiceClient{hung1, hung2, hung3, staleHealthy, fresherHealthy},
+		StartupRPCTimeout: 180 * time.Millisecond,
+		RPCCallTimeout:    60 * time.Millisecond,
+	}
+	start = time.Now()
+	r.NoError(w.Sync(context.Background(), prefixPool))
+	r.Equal(uint64(11), w.PeekNonce(), "must reach fresher healthy node past 3 stalled prefix nodes")
+	r.Less(time.Since(start), 160*time.Millisecond)
+
+	// A recovering (previously cooled-down) endpoint still gets its per-call timeout to contribute its higher nonce.
+	recovering := &stalledStakingClient{acctDelay: 35 * time.Millisecond, nonce: 15}
+	prefixPool.recordEndpointOutcome(4, false) // put index 4 in cooldown while slower than fast healthy nodes
+	prefixPool.Clients[4] = recovering
+	start = time.Now()
+	r.NoError(w.Sync(context.Background(), prefixPool))
+	r.Equal(uint64(15), w.PeekNonce(), "cooling-down recovering endpoint must still contribute higher PendingNonce within RPCCallTimeout")
+	r.Less(time.Since(start), 160*time.Millisecond)
+}
+
+func TestBoundedReservoirSamplingCapsTelemetryMemory(t *testing.T) {
+	r := require.New(t)
+	st := &WorkloadStats{Name: "tps-flood"}
+	const total = 50000
+	for i := 1; i <= total; i++ {
+		st.RecordLatency(time.Duration(i) * time.Microsecond)
+		st.RecordQueueDelay(time.Duration(i*2) * time.Microsecond)
+	}
+	r.Len(st.latencies.samples, maxTelemetrySamples)
+	r.Len(st.queueDelays.samples, maxTelemetrySamples)
+
+	snap := st.Snapshot()
+	r.Equal(uint64(total), snap.LatencySampleCount)
+	r.Equal(uint64(total), snap.QueueDelaySampleCount)
+	r.InDelta(25.0005, snap.AvgLatencyMs, 0.01)
+	r.InDelta(50.0, snap.MaxLatencyMs, 0.01)
+	r.InDelta(100.0, snap.MaxQueueDelayMs, 0.01)
+	r.InDelta(25.0, snap.P50LatencyMs, 2.0)
+	r.InDelta(47.5, snap.P95LatencyMs, 2.0)
+	r.InDelta(49.5, snap.P99LatencyMs, 1.0)
 }

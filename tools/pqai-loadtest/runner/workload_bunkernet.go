@@ -36,6 +36,9 @@ func RunBunkerNetWorkload(
 	stats *WorkloadStats,
 	cfg Config,
 ) error {
+	if stats != nil {
+		stats.BunkerLifecycleRequired.Store(true)
+	}
 	if len(wallets) < 3 {
 		return fmt.Errorf("bunkernet workload requires at least 3 funded wallets, got %d", len(wallets))
 	}
@@ -323,7 +326,7 @@ func RunBunkerNetWorkload(
 		return bunkernet.SchemeTier(rec.Tier), nil
 	}
 
-	// Track whether latticeID / canaryID have been quarantined yet.
+	// Track mandatory lifecycle milestones cleanly across coordinator exit paths.
 	var latQuarantined atomic.Bool
 	var hashQuarantined atomic.Bool
 
@@ -332,9 +335,35 @@ func RunBunkerNetWorkload(
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		var directBroken, hashRevealOK, latRevealOK bool
+		defer func() {
+			if stats == nil {
+				return
+			}
+			ok := stats.BunkerVaultsCreated.Load() &&
+				stats.BunkerConservationVerified.Load() &&
+				directBroken &&
+				hashRevealOK &&
+				latRevealOK
+			if ok {
+				stats.BunkerLifecycleCompleted.Store(true)
+			} else {
+				stats.RecordError(fmt.Errorf(
+					"bunkernet lifecycle incomplete: vaultsCreated=%v conservation=%v directBreak=%v hashReveal=%v latticeReveal=%v schemesBroken=%d",
+					stats.BunkerVaultsCreated.Load(),
+					stats.BunkerConservationVerified.Load(),
+					directBroken,
+					hashRevealOK,
+					latRevealOK,
+					stats.BunkerSchemesBroken.Load(),
+				))
+			}
+		}()
+
 		bal, berr := pool.GetAccountBalance(ctx, creator.AddrStr)
 		if berr != nil || bal.Cmp(unit.ConvertIotxToRau(30_000)) < 0 {
-			stats.RecordError(fmt.Errorf("skipping bounty vault creation: insufficient creator balance"))
+			stats.InvariantFailures.Add(1)
+			stats.RecordError(fmt.Errorf("bunkernet lifecycle aborted: insufficient creator balance (err=%v, bal=%v)", berr, bal))
 			return
 		}
 
@@ -386,6 +415,7 @@ func RunBunkerNetWorkload(
 		}
 		waitAnchor++
 		if !waitForHeight(ctx, pool, waitAnchor) {
+			stats.RecordError(fmt.Errorf("wait anchor height %d aborted: %v", waitAnchor, ctx.Err()))
 			return
 		}
 
@@ -431,6 +461,7 @@ func RunBunkerNetWorkload(
 		}
 		rcptLatVault, err := sendEVM(creator, vaultIo, unit.ConvertIotxToRau(10_000), createLatCall, 10_000_000)
 		if err != nil || rcptLatVault.GetStatus() != uint64(iotextypes.ReceiptStatus_Success) {
+			stats.InvariantFailures.Add(1)
 			stats.RecordError(fmt.Errorf("createSignatureVault failed: %v (status=%d msg=%s)", err, rcptLatVault.GetStatus(), rcptLatVault.GetExecutionRevertMsg()))
 			return
 		}
@@ -453,7 +484,8 @@ func RunBunkerNetWorkload(
 		}
 		rcptHashVault, err := sendEVM(creator, vaultIo, unit.ConvertIotxToRau(10_000), createHashCall, 10_000_000)
 		if err != nil || rcptHashVault.GetStatus() != uint64(iotextypes.ReceiptStatus_Success) {
-			stats.RecordError(fmt.Errorf("createHashVault failed: %v", err))
+			stats.InvariantFailures.Add(1)
+			stats.RecordError(fmt.Errorf("createHashVault failed: %v (status=%d msg=%s)", err, rcptHashVault.GetStatus(), rcptHashVault.GetExecutionRevertMsg()))
 			return
 		}
 		var hashVaultID uint64
@@ -467,9 +499,11 @@ func RunBunkerNetWorkload(
 		// Wait until all endpoints have materialized both vaults before capturing pre-ticket baseline.
 		vaultVisH := max(rcptLatVault.GetBlkHeight(), rcptHashVault.GetBlkHeight())
 		if err := pool.WaitAllNodesHeight(ctx, vaultVisH); err != nil {
+			stats.InvariantFailures.Add(1)
 			stats.RecordError(fmt.Errorf("wait vault baseline visibility (h=%d): %w", vaultVisH, err))
 			return
 		}
+		stats.BunkerVaultsCreated.Store(true)
 
 		// Concurrent backShield, backSword, and failed attack tickets with exact 40/40/20 burn verification.
 		burnBefore, err := pool.GetAccountBalance(ctx, burnIo)
@@ -694,6 +728,7 @@ func RunBunkerNetWorkload(
 					return
 				}
 				if tier, terr := readSchemeTier(colID); terr == nil && tier == bunkernet.Tier3Quarantined {
+					directBroken = true
 					stats.BunkerSchemesBroken.Add(1)
 				} else {
 					stats.InvariantFailures.Add(1)
@@ -704,6 +739,7 @@ func RunBunkerNetWorkload(
 
 		if commitHeight > 0 {
 			if !waitForHeight(ctx, pool, commitHeight+25) {
+				stats.RecordError(fmt.Errorf("wait reveal height %d aborted: %v", commitHeight+25, ctx.Err()))
 				return
 			}
 			if hashCommitID > 0 {
@@ -719,6 +755,7 @@ func RunBunkerNetWorkload(
 					}
 					if tier, terr := readSchemeTier(canaryID); terr == nil && tier == bunkernet.Tier3Quarantined {
 						hashQuarantined.Store(true)
+						hashRevealOK = true
 						stats.BunkerSchemesBroken.Add(1)
 					} else {
 						stats.InvariantFailures.Add(1)
@@ -742,6 +779,7 @@ func RunBunkerNetWorkload(
 					// A single SigEUFCMA vault break sets Vault.Status=Broken without global Tier3Quarantined
 					// (global signature quarantine requires canary quorum or governance).
 					if vStatus, _, verr := readVaultState(latVaultID); verr == nil && bunkernet.VaultStatus(vStatus) == bunkernet.Broken {
+						latRevealOK = true
 						stats.BunkerSchemesBroken.Add(1)
 						if tier, terr := readSchemeTier(latticeID); terr == nil && tier == bunkernet.Tier3Quarantined {
 							latQuarantined.Store(true)

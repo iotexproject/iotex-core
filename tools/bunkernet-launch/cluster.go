@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -44,6 +45,7 @@ const (
 	relayRateLimitWindow     = 10 * time.Second
 	relayRateLimitBurst      = 20
 	relayMaxConcurrent       = 4
+	defaultBodyReadTimeout   = 15 * time.Second
 	maxBunkerNetActionGas    = 80_000_000
 )
 
@@ -53,6 +55,7 @@ type ArenaOptions struct {
 	ArenaDir         string
 	AllowRemote      bool
 	AllowCORSOrigins []string
+	BodyReadTimeout  time.Duration
 }
 
 // Cluster manages a running multi-validator BunkerNet (ChainID=4691) cluster
@@ -416,6 +419,10 @@ func (c *Cluster) startArenaServerWithOpts(opts ArenaOptions, rpcEndpoint string
 	}
 
 	limiter := newRelayRateLimiter(relayRateLimitBurst, relayRateLimitWindow, relayMaxConcurrent)
+	bodyReadTimeout := opts.BodyReadTimeout
+	if bodyReadTimeout <= 0 {
+		bodyReadTimeout = defaultBodyReadTimeout
+	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/rpc", func(w http.ResponseWriter, r *http.Request) {
@@ -428,6 +435,27 @@ func (c *Cluster) startArenaServerWithOpts(opts ArenaOptions, rpcEndpoint string
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, maxArenaRequestBodyBytes)
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(bodyReadTimeout))
+		bodyBytes, rerr := io.ReadAll(r.Body)
+		if rerr != nil {
+			// Skip post-handler body draining and close slow/broken connections immediately.
+			w.Header().Set("Connection", "close")
+			var maxErr *http.MaxBytesError
+			if errors.As(rerr, &maxErr) {
+				http.Error(w, "request body exceeds maximum allowed size", http.StatusRequestEntityTooLarge)
+				return
+			}
+			if isReadTimeoutErr(rerr) {
+				http.Error(w, "request body read timeout", http.StatusRequestTimeout)
+				return
+			}
+			http.Error(w, "failed reading request body", http.StatusBadRequest)
+			return
+		}
+		_ = rc.SetReadDeadline(time.Time{})
+		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		r.ContentLength = int64(len(bodyBytes))
 		proxy.ServeHTTP(w, r)
 	})
 
@@ -482,7 +510,7 @@ func (c *Cluster) startArenaServerWithOpts(opts ArenaOptions, rpcEndpoint string
 	}
 	mux.HandleFunc("/api/cluster", networkMetaHandler)
 	mux.HandleFunc("/api/network", networkMetaHandler)
-	mux.HandleFunc("/api/relay-cipher-tx", c.handleRelayCipherTx(limiter))
+	mux.HandleFunc("/api/relay-cipher-tx", c.handleRelayCipherTx(limiter, bodyReadTimeout))
 	mux.Handle("/", http.FileServer(http.Dir(opts.ArenaDir)))
 
 	protected := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -512,6 +540,7 @@ func (c *Cluster) startArenaServerWithOpts(opts ArenaOptions, rpcEndpoint string
 	c.arenaSvr = &http.Server{
 		Handler:           protected,
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 	go func() {
 		if err := c.arenaSvr.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -533,7 +562,21 @@ func writeJSONError(w http.ResponseWriter, code int, msg string) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
 }
 
-func (c *Cluster) handleRelayCipherTx(limiter *relayRateLimiter) http.HandlerFunc {
+func isReadTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func (c *Cluster) handleRelayCipherTx(limiter *relayRateLimiter, bodyReadTimeout time.Duration) http.HandlerFunc {
+	if bodyReadTimeout <= 0 {
+		bodyReadTimeout = defaultBodyReadTimeout
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -560,26 +603,36 @@ func (c *Cluster) handleRelayCipherTx(limiter *relayRateLimiter) http.HandlerFun
 			return
 		}
 
-		release, ok := limiter.tryAcquire()
-		if !ok {
-			writeJSONError(w, http.StatusTooManyRequests, "relayer rate limit exceeded; retry shortly")
-			return
-		}
-		defer release()
+		// Bound and read the full request body to EOF BEFORE acquiring the concurrency slot so slow/partial uploads cannot stall the relayer.
+		rc := http.NewResponseController(w)
+		_ = rc.SetReadDeadline(time.Now().Add(bodyReadTimeout))
 
-		var req relayTxRequest
-		dec := json.NewDecoder(r.Body)
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&req); err != nil {
+		bodyBytes, rerr := io.ReadAll(r.Body)
+		if rerr != nil {
+			w.Header().Set("Connection", "close")
 			var maxErr *http.MaxBytesError
-			if errors.As(err, &maxErr) {
+			if errors.As(rerr, &maxErr) {
 				writeJSONError(w, http.StatusRequestEntityTooLarge, "request body exceeds 256 KiB limit")
 				return
 			}
+			if isReadTimeoutErr(rerr) {
+				writeJSONError(w, http.StatusRequestTimeout, "request body read timeout")
+				return
+			}
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("failed reading request body: %v", rerr))
+			return
+		}
+		_ = rc.SetReadDeadline(time.Time{})
+
+		var req relayTxRequest
+		dec := json.NewDecoder(bytes.NewReader(bodyBytes))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
 			return
 		}
-		if dec.More() {
+		var trailing any
+		if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
 			writeJSONError(w, http.StatusBadRequest, "unexpected trailing JSON data")
 			return
 		}
@@ -609,6 +662,7 @@ func (c *Cluster) handleRelayCipherTx(limiter *relayRateLimiter) http.HandlerFun
 		execMethod := account.AccountABI.Methods["executeWithCipher"]
 		execBatchMethod := account.AccountABI.Methods["executeBatchWithCipher"]
 
+		var isExecCall bool
 		switch {
 		case bytes.Equal(sel, createMethod.ID):
 			if toAddr != factoryAddr {
@@ -650,7 +704,21 @@ func (c *Cluster) handleRelayCipherTx(limiter *relayRateLimiter) http.HandlerFun
 				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("non-canonical %s calldata", method.Name))
 				return
 			}
+			isExecCall = true
 
+		default:
+			writeJSONError(w, http.StatusForbidden, "relayer permits only CipherAccountFactory.createAccount or PluggableCipherAccount.executeWithCipher / executeBatchWithCipher")
+			return
+		}
+
+		release, ok := limiter.tryAcquire()
+		if !ok {
+			writeJSONError(w, http.StatusTooManyRequests, "relayer rate limit exceeded; retry shortly")
+			return
+		}
+		defer release()
+
+		if isExecCall {
 			code, cerr := c.RPC.CodeAt(r.Context(), toAddr)
 			if cerr != nil {
 				writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("verify smart account code: %v", cerr))
@@ -661,10 +729,6 @@ func (c *Cluster) handleRelayCipherTx(limiter *relayRateLimiter) http.HandlerFun
 				writeJSONError(w, http.StatusForbidden, "target is not a deployed EIP-1167 PluggableCipherAccount clone from this cluster factory")
 				return
 			}
-
-		default:
-			writeJSONError(w, http.StatusForbidden, "relayer permits only CipherAccountFactory.createAccount or PluggableCipherAccount.executeWithCipher / executeBatchWithCipher")
-			return
 		}
 
 		relayCtx, cancel := context.WithTimeout(r.Context(), 90*time.Second)

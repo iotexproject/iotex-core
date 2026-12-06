@@ -783,9 +783,11 @@ func (c *cluster) startValidator(ctx context.Context, v *validatorAccount) error
 
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.cmd != nil && v.cmd.Process != nil {
+	if c.isValidatorAliveLocked(v) {
 		return fmt.Errorf("validator %d already running", v.Index)
 	}
+	v.cmd = nil
+	v.done = nil
 	f, err := os.OpenFile(v.LogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
@@ -1242,12 +1244,32 @@ func (c *cluster) sendEnvelope(ctx context.Context, v *validatorAccount, elp act
 	return resp.GetActionHash(), nil
 }
 
+func (c *cluster) isValidatorAliveLocked(v *validatorAccount) bool {
+	if v == nil || v.stopped {
+		return false
+	}
+	if c.remoteMode {
+		return true
+	}
+	if v.cmd == nil || v.cmd.Process == nil {
+		return false
+	}
+	if v.done != nil {
+		select {
+		case <-v.done:
+			return false
+		default:
+		}
+	}
+	return true
+}
+
 func (c *cluster) isValidatorRunning(v *validatorAccount) bool {
 	if v == nil {
 		return false
 	}
 	v.mu.Lock()
-	running := !v.stopped && (c.remoteMode || (v.cmd != nil && v.cmd.Process != nil))
+	running := c.isValidatorAliveLocked(v)
 	v.mu.Unlock()
 	return running
 }

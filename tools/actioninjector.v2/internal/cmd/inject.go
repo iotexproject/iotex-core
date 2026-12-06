@@ -289,7 +289,48 @@ func (p *injectProcessor) loadAccounts(ctx context.Context, keypairsPath string)
 		addrKeys = append(addrKeys, &AddressKey{EncodedAddr: addr.String(), PriKey: sk})
 	}
 
-	// Fund generated accounts
+	return p.fundAccounts(ctx, addrKeys, injectCfg.loadTokenAmount, injectCfg.transferGasPrice, injectCfg.transferGasLimit)
+}
+
+func (p *injectProcessor) fundAccounts(ctx context.Context, addrKeys []*AddressKey, amount, gasPrice *big.Int, gasLimit uint64) error {
+	if len(addrKeys) == 0 {
+		return errors.New("no funding key pairs available")
+	}
+	if amount == nil || amount.Sign() <= 0 || len(p.accounts) == 0 {
+		return nil
+	}
+	rpcTimeout := p.opts.rpcTimeout
+	if rpcTimeout <= 0 {
+		rpcTimeout = 10 * time.Second
+	}
+	receiptTimeout := p.opts.receiptTimeout
+	if receiptTimeout <= 0 {
+		receiptTimeout = 60 * time.Second
+	}
+
+	type pendingFunding struct {
+		recipient string
+		task      receiptTask
+	}
+	waitBatch := func(batch []pendingFunding) error {
+		for _, pf := range batch {
+			if _, _, err := pollReceiptSuccess(
+				ctx,
+				p.api,
+				pf.task,
+				rpcTimeout,
+				receiptTimeout,
+				p.opts.retryInterval,
+				p.opts.retryNum,
+				0,
+			); err != nil {
+				return errors.Wrapf(err, "confirm funding receipt for %s (tx=%s)", pf.recipient, hex.EncodeToString(pf.task.hash[:]))
+			}
+		}
+		return nil
+	}
+
+	batch := make([]pendingFunding, 0, len(addrKeys))
 	for i, r := range p.accounts {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -303,23 +344,24 @@ func (p *injectProcessor) loadAccounts(ctx context.Context, keypairsPath string)
 		if err != nil {
 			return err
 		}
-		log.L().Info("generated account", zap.String("addr", recipient.String()))
+		log.L().Info("funding generated account", zap.String("addr", recipient.String()))
 		c := iotex.NewAuthedClient(p.api, p.chainID, operatorAccount)
-		caller := c.Transfer(recipient, injectCfg.loadTokenAmount).SetGasPrice(injectCfg.transferGasPrice).SetGasLimit(injectCfg.transferGasLimit)
-		callCtx, cancel := context.WithTimeout(ctx, p.opts.rpcTimeout)
-		_, callErr := caller.Call(callCtx)
+		caller := c.Transfer(recipient, new(big.Int).Set(amount)).SetGasPrice(gasPrice).SetGasLimit(gasLimit)
+		callCtx, cancel := context.WithTimeout(ctx, rpcTimeout)
+		actionHash, callErr := caller.Call(callCtx)
 		cancel()
 		if callErr != nil {
-			log.L().Error("Failed to inject.", zap.Error(callErr))
+			return errors.Wrapf(callErr, "submit funding transfer to %s", recipient.String())
 		}
-		if i != 0 && i%len(addrKeys) == 0 {
-			timer := time.NewTimer(10 * time.Second)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
+		batch = append(batch, pendingFunding{
+			recipient: recipient.String(),
+			task:      receiptTask{hash: actionHash, sentAt: time.Now()},
+		})
+		if len(batch) >= len(addrKeys) || i == len(p.accounts)-1 {
+			if err := waitBatch(batch); err != nil {
+				return err
 			}
+			batch = batch[:0]
 		}
 	}
 	return nil
@@ -573,32 +615,39 @@ func (p *injectProcessor) checkAction(ctx context.Context, cli iotexapi.APIServi
 	return p.checkActionTask(ctx, cli, receiptTask{hash: actionHash, sentAt: time.Now()})
 }
 
-func (p *injectProcessor) checkActionTask(ctx context.Context, cli iotexapi.APIServiceClient, task receiptTask) error {
-	p.stats.ReceiptsChecked.Add(1)
-	if p.opts.receiptInitDelay > 0 {
-		timer := time.NewTimer(p.opts.receiptInitDelay)
+func pollReceiptSuccess(
+	ctx context.Context,
+	cli iotexapi.APIServiceClient,
+	task receiptTask,
+	rpcTimeout time.Duration,
+	receiptTimeout time.Duration,
+	retryInterval time.Duration,
+	retryNum uint64,
+	initDelay time.Duration,
+) (lookupFailed bool, statusFailed bool, err error) {
+	if initDelay > 0 {
+		timer := time.NewTimer(initDelay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			p.stats.ReceiptLookupFailed.Add(1)
-			return ctx.Err()
+			return true, false, ctx.Err()
 		case <-timer.C:
 		}
 	}
 
-	pollInterval := p.opts.retryInterval
+	pollInterval := retryInterval
 	if pollInterval <= 0 {
 		pollInterval = 500 * time.Millisecond
 	}
 	pollCtx := ctx
 	var bo backoff.BackOff
-	if p.opts.receiptTimeout > 0 {
+	if receiptTimeout > 0 {
 		sentAt := task.sentAt
 		if sentAt.IsZero() {
 			sentAt = time.Now()
 		}
-		deadline := sentAt.Add(p.opts.receiptTimeout)
-		minProbe := p.opts.rpcTimeout
+		deadline := sentAt.Add(receiptTimeout)
+		minProbe := rpcTimeout
 		if minProbe <= 0 || minProbe > 2*time.Second {
 			minProbe = 2 * time.Second
 		}
@@ -611,12 +660,12 @@ func (p *injectProcessor) checkActionTask(ctx context.Context, cli iotexapi.APIS
 		bo = backoff.WithContext(backoff.NewConstantBackOff(pollInterval), pollCtx)
 	} else {
 		bo = backoff.WithContext(
-			backoff.WithMaxRetries(backoff.NewConstantBackOff(pollInterval), p.opts.retryNum),
+			backoff.WithMaxRetries(backoff.NewConstantBackOff(pollInterval), retryNum),
 			pollCtx,
 		)
 	}
 
-	callTimeout := p.opts.rpcTimeout
+	callTimeout := rpcTimeout
 	if callTimeout <= 0 {
 		callTimeout = 10 * time.Second
 	}
@@ -641,20 +690,40 @@ func (p *injectProcessor) checkActionTask(ctx context.Context, cli iotexapi.APIS
 	}, bo)
 	if rerr != nil {
 		log.L().Error("Failed to get receipt.", zap.String("actionHash", hashHex), zap.Error(rerr))
-		p.stats.ReceiptLookupFailed.Add(1)
-		return rerr
+		return true, false, rerr
 	}
 	if response == nil || response.ReceiptInfo == nil || response.ReceiptInfo.Receipt == nil {
 		err := errors.New("nil receipt in GetReceiptByAction response")
 		log.L().Error("Missing receipt.", zap.String("actionHash", hashHex), zap.Error(err))
-		p.stats.ReceiptLookupFailed.Add(1)
-		return err
+		return true, false, err
 	}
 	if response.ReceiptInfo.Receipt.Status != 1 {
 		st := response.ReceiptInfo.Receipt.Status
 		log.L().Error("Receipt has failed status.", zap.String("actionHash", hashHex), zap.Uint64("status", st))
-		p.stats.ReceiptFailedStatus.Add(1)
-		return fmt.Errorf("receipt %s has failed status %d", hashHex, st)
+		return false, true, fmt.Errorf("receipt %s has failed status %d", hashHex, st)
+	}
+	return false, false, nil
+}
+
+func (p *injectProcessor) checkActionTask(ctx context.Context, cli iotexapi.APIServiceClient, task receiptTask) error {
+	p.stats.ReceiptsChecked.Add(1)
+	lookupFailed, statusFailed, err := pollReceiptSuccess(
+		ctx,
+		cli,
+		task,
+		p.opts.rpcTimeout,
+		p.opts.receiptTimeout,
+		p.opts.retryInterval,
+		p.opts.retryNum,
+		p.opts.receiptInitDelay,
+	)
+	if err != nil {
+		if lookupFailed {
+			p.stats.ReceiptLookupFailed.Add(1)
+		} else if statusFailed {
+			p.stats.ReceiptFailedStatus.Add(1)
+		}
+		return err
 	}
 	p.stats.ReceiptConfirmed.Add(1)
 	return nil

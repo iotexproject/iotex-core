@@ -29,7 +29,11 @@ import {
   sha256,
   strip0x,
   targetDigest,
+  wotsBurnStorageKey,
+  wotsCanonicalKey,
   wotsKeypairFromSecret,
+  wotsLockName,
+  wotsMasterKey,
   wotsSignDigest,
 } from "./abi.js";
 
@@ -44,6 +48,7 @@ const VAULT_PAGE_SIZE = 25;
 const LOG_CHUNK_BLOCKS = 1500n;
 
 const COMMIT_STORAGE_KEY = "bunkernet_arena_pending_commits_v1";
+const COMMIT_ATTEMPT_PREFIX = "bunkernet_arena_commit_attempt_v2:";
 const POOL_INDEX_PREFIX = "bunkernet_arena_pool_index_v1:";
 const WOTS_SIGNED_STORAGE_KEY = "bunkernet_arena_wots_signed_v1";
 const WOTS_SIGNED_KEY_PREFIX = "bunkernet_arena_wots_key_v2:";
@@ -280,7 +285,11 @@ function commitStorageKey(vaultId, caller = state.walletAddress) {
   return `${net}:${who}:${String(vaultId)}`;
 }
 
-function loadCommits() {
+function commitAttemptStorageKey(vaultKey, attemptId) {
+  return `${COMMIT_ATTEMPT_PREFIX}${vaultKey}:${attemptId}`;
+}
+
+function loadLegacyCommits() {
   try {
     return JSON.parse(localStorage.getItem(COMMIT_STORAGE_KEY) || "{}");
   } catch {
@@ -288,27 +297,122 @@ function loadCommits() {
   }
 }
 
-function getCommitByKey(key) {
-  const all = loadCommits();
-  return all[key] || null;
+function migrateLegacyCommitForVaultKey(vaultKey) {
+  try {
+    const all = loadLegacyCommits();
+    const legacy = all[vaultKey];
+    if (!legacy) return;
+    const attemptId = legacy.attemptId || "legacy";
+    const destKey = commitAttemptStorageKey(vaultKey, attemptId);
+    if (!localStorage.getItem(destKey)) {
+      localStorage.setItem(destKey, JSON.stringify({ ...legacy, attemptId }));
+    }
+    delete all[vaultKey];
+    if (Object.keys(all).length === 0) {
+      localStorage.removeItem(COMMIT_STORAGE_KEY);
+    } else {
+      localStorage.setItem(COMMIT_STORAGE_KEY, JSON.stringify(all));
+    }
+  } catch {
+    // Preserve best-effort migration without dropping legacy entry on read errors.
+  }
 }
 
-function saveCommitByKey(key, entry) {
-  const all = loadCommits();
-  all[key] = entry;
-  localStorage.setItem(COMMIT_STORAGE_KEY, JSON.stringify(all));
+function listCommitAttemptsForVaultKey(vaultKey) {
+  migrateLegacyCommitForVaultKey(vaultKey);
+  const prefix = `${COMMIT_ATTEMPT_PREFIX}${vaultKey}:`;
+  const attempts = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (!k || !k.startsWith(prefix)) continue;
+    try {
+      const raw = localStorage.getItem(k);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && parsed.attemptId) {
+        attempts.push(parsed);
+      }
+    } catch {
+      // Ignore corrupt unrelated entry cleanly.
+    }
+  }
+  const rank = (s) => (s === "confirmed" ? 0 : s === "submitted" ? 1 : 2);
+  attempts.sort((a, b) => rank(a.status) - rank(b.status) || Number(b.createdAt || 0) - Number(a.createdAt || 0));
+  return attempts;
 }
 
-function clearCommitByKey(key) {
-  const all = loadCommits();
-  if (!(key in all)) return;
-  delete all[key];
-  localStorage.setItem(COMMIT_STORAGE_KEY, JSON.stringify(all));
+function getCommitAttempt(vaultKey, attemptId) {
+  if (!attemptId) return null;
+  try {
+    const raw = localStorage.getItem(commitAttemptStorageKey(vaultKey, attemptId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && parsed.attemptId === attemptId ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function createCommitAttempt(vaultKey, entry) {
+  if (!entry?.attemptId) {
+    throw new Error("Missing attemptId for commit attempt");
+  }
+  const key = commitAttemptStorageKey(vaultKey, entry.attemptId);
+  localStorage.setItem(key, JSON.stringify(entry));
+}
+
+function updateCommitAttemptIfMatch(vaultKey, attemptId, patch) {
+  const cur = getCommitAttempt(vaultKey, attemptId);
+  if (!cur || cur.attemptId !== attemptId) {
+    return null;
+  }
+  const next = { ...cur, ...patch, attemptId };
+  localStorage.setItem(commitAttemptStorageKey(vaultKey, attemptId), JSON.stringify(next));
+  return next;
+}
+
+function clearCommitAttemptIfMatch(vaultKey, attemptId) {
+  const cur = getCommitAttempt(vaultKey, attemptId);
+  if (!cur || cur.attemptId !== attemptId) {
+    return;
+  }
+  localStorage.removeItem(commitAttemptStorageKey(vaultKey, attemptId));
+}
+
+function clearAllCommitsForVaultKey(vaultKey) {
+  for (const att of listCommitAttemptsForVaultKey(vaultKey)) {
+    localStorage.removeItem(commitAttemptStorageKey(vaultKey, att.attemptId));
+  }
 }
 
 function getPendingCommit(vaultId, caller = state.walletAddress) {
   if (!caller) return null;
-  return getCommitByKey(commitStorageKey(vaultId, caller));
+  const attempts = listCommitAttemptsForVaultKey(commitStorageKey(vaultId, caller));
+  return attempts.length > 0 ? attempts[0] : null;
+}
+
+const commitLockQueues = new Map();
+
+async function withCrossTabCommitLock(vaultKey, fn) {
+  if (typeof globalThis.navigator !== "undefined" && typeof globalThis.navigator?.locks?.request === "function") {
+    return globalThis.navigator.locks.request(`bunkernet_commit_${vaultKey}`, fn);
+  }
+  const prev = commitLockQueues.get(vaultKey) || Promise.resolve();
+  let release;
+  const gate = new Promise((r) => {
+    release = r;
+  });
+  const chained = prev.then(() => gate);
+  commitLockQueues.set(vaultKey, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (commitLockQueues.get(vaultKey) === chained) {
+      commitLockQueues.delete(vaultKey);
+    }
+  }
 }
 
 // --- Abortable Fetch & JSON-RPC Helpers ---
@@ -1074,7 +1178,7 @@ function cleanupSettledLocalCommits(vaults) {
   if (!state.walletAddress || !state.instanceBlock1Hash) return;
   for (const v of vaults) {
     if (v.status !== 1) {
-      clearCommitByKey(commitStorageKey(v.vaultId, state.walletAddress));
+      clearAllCommitsForVaultKey(commitStorageKey(v.vaultId, state.walletAddress));
     }
   }
 }
@@ -1486,8 +1590,8 @@ function encodeAddressTopic(addr) {
   return "0x" + clean.padStart(64, "0");
 }
 
-async function recoverPendingCommit(vault, pending, commitKey, rpcEndpoint = state.rpcUrl) {
-  if (!pending) return { status: "missing", entry: null };
+async function recoverSinglePendingCommit(vault, pending, commitKey, rpcEndpoint = state.rpcUrl) {
+  if (!pending || !pending.attemptId) return { status: "missing", entry: null };
 
   // 1. If txHash is known, inspect transaction receipt first.
   if ((!pending.commitBlock || !pending.commitId) && pending.txHash) {
@@ -1496,11 +1600,12 @@ async function recoverPendingCommit(vault, pending, commitKey, rpcEndpoint = sta
       if (recovered && recovered.blockNumber && recovered.status !== undefined && recovered.status !== null) {
         const minedStatus = BigInt(recovered.status);
         if (minedStatus === 1n) {
-          pending.commitId = extractCommitIdFromReceipt(recovered).toString();
-          pending.commitBlock = BigInt(recovered.blockNumber).toString();
-          pending.status = "confirmed";
-          saveCommitByKey(commitKey, pending);
-          return { status: "confirmed", entry: pending };
+          const updated = updateCommitAttemptIfMatch(commitKey, pending.attemptId, {
+            commitId: extractCommitIdFromReceipt(recovered).toString(),
+            commitBlock: BigInt(recovered.blockNumber).toString(),
+            status: "confirmed",
+          });
+          return { status: "confirmed", entry: updated || pending };
         }
         // Only treat as definitively reverted if on-chain log check below also finds nothing.
       }
@@ -1544,12 +1649,13 @@ async function recoverPendingCommit(vault, pending, commitKey, rpcEndpoint = sta
           if (Array.isArray(logs)) {
             for (const lg of logs) {
               if (lg.data && lg.data.toLowerCase() === targetCommitment && lg.topics && lg.topics.length >= 3) {
-                pending.commitId = BigInt(lg.topics[2]).toString();
-                pending.commitBlock = BigInt(lg.blockNumber || "0x0").toString();
-                pending.txHash = lg.transactionHash || pending.txHash || null;
-                pending.status = "confirmed";
-                saveCommitByKey(commitKey, pending);
-                return { status: "confirmed", entry: pending };
+                const updated = updateCommitAttemptIfMatch(commitKey, pending.attemptId, {
+                  commitId: BigInt(lg.topics[2]).toString(),
+                  commitBlock: BigInt(lg.blockNumber || "0x0").toString(),
+                  txHash: lg.transactionHash || pending.txHash || null,
+                  status: "confirmed",
+                });
+                return { status: "confirmed", entry: updated || pending };
               }
             }
           }
@@ -1567,7 +1673,7 @@ async function recoverPendingCommit(vault, pending, commitKey, rpcEndpoint = sta
     try {
       const rcpt = await rpcCall("eth_getTransactionReceipt", [pending.txHash], rpcEndpoint);
       if (rcpt && rcpt.blockNumber && rcpt.status !== undefined && rcpt.status !== null && BigInt(rcpt.status) !== 1n) {
-        clearCommitByKey(commitKey);
+        clearCommitAttemptIfMatch(commitKey, pending.attemptId);
         return { status: "reverted", entry: null };
       }
     } catch {
@@ -1576,6 +1682,28 @@ async function recoverPendingCommit(vault, pending, commitKey, rpcEndpoint = sta
   }
 
   return { status: pending.commitBlock && pending.commitId ? "confirmed" : "pending", entry: pending };
+}
+
+async function recoverPendingCommits(vault, pendingList, commitKey, rpcEndpoint = state.rpcUrl) {
+  let firstUnresolved = null;
+  let sawReverted = false;
+  for (const att of pendingList) {
+    const res = await recoverSinglePendingCommit(vault, att, commitKey, rpcEndpoint);
+    if (res.status === "confirmed" && res.entry) {
+      return res;
+    }
+    if (res.status === "reverted") {
+      sawReverted = true;
+      continue;
+    }
+    if (!firstUnresolved && res.entry) {
+      firstUnresolved = res.entry;
+    }
+  }
+  if (firstUnresolved) {
+    return { status: "pending", entry: firstUnresolved };
+  }
+  return { status: sawReverted ? "reverted" : "missing", entry: null };
 }
 
 // --- Modal & Payout Workflows ---
@@ -1879,26 +2007,26 @@ async function handleVaultAction(action, vaultId) {
     const targetRpcUrl = state.rpcUrl;
     const targetInstanceHash = state.instanceBlock1Hash;
     const commitKey = commitStorageKey(vaultId, owner);
-    let pending = getCommitByKey(commitKey);
+    let pendingList = listCommitAttemptsForVaultKey(commitKey);
     const { vault: snapVault, blockNumber: snapBlk } = await fetchConsistentVaultSnapshot(vaultId, targetRpcUrl);
 
     if (snapVault && snapVault.status !== 1) {
-      if (pending) {
-        clearCommitByKey(commitKey);
+      if (pendingList.length > 0) {
+        clearAllCommitsForVaultKey(commitKey);
       }
       alert(`Vault #${vaultId} is already settled (${VAULT_STATUS_LABELS[snapVault.status] || snapVault.status}).`);
       await refreshArena({ force: true });
       return;
     }
 
-    if (pending) {
-      const recovery = await recoverPendingCommit(snapVault || vault, pending, commitKey, targetRpcUrl);
+    if (pendingList.length > 0) {
+      const recovery = await recoverPendingCommits(snapVault || vault, pendingList, commitKey, targetRpcUrl);
       if (recovery.status === "reverted") {
         alert("Previous commitBreak transaction reverted on-chain; local pending secret cleared.");
         await refreshArena({ force: true });
         return;
       }
-      pending = recovery.entry;
+      let pending = recovery.entry;
 
       const hasReceipt = pending.commitBlock !== null && pending.commitBlock !== undefined && pending.commitId;
       const commitBlk = hasReceipt ? BigInt(pending.commitBlock) : 0n;
@@ -1913,6 +2041,7 @@ async function handleVaultAction(action, vaultId) {
         `
           <div class="sandbox-result">
             <div>Commit ID: <strong>${hasReceipt ? pending.commitId : "Pending on-chain recovery"}</strong>${hasReceipt ? ` (block #${commitBlk})` : ""}</div>
+            <div>Attempt ID: <code>${escapeHtml(pending.attemptId)}</code></div>
             <div>Commitment: <code>${escapeHtml(pending.commitment || pending.commitHash || "--")}</code></div>
             ${pending.txHash ? `<div>Tx Hash: <code>${escapeHtml(pending.txHash)}</code></div>` : ""}
             ${hasReceipt
@@ -1934,7 +2063,7 @@ async function handleVaultAction(action, vaultId) {
         if (!window.confirm("Discard the saved commit salt and proof? If this commit mined on-chain, you will lose the ability to reveal and reclaim your bond.")) {
           return;
         }
-        clearCommitByKey(commitKey);
+        clearCommitAttemptIfMatch(commitKey, pending.attemptId);
         closeModal();
         renderVaults();
       };
@@ -1966,7 +2095,7 @@ async function handleVaultAction(action, vaultId) {
               rpcEndpoint: targetRpcUrl,
               expectedInstanceHash: targetInstanceHash,
             });
-            clearCommitByKey(commitKey);
+            clearCommitAttemptIfMatch(commitKey, pending.attemptId);
             closeModal();
             await refreshArena({ force: true });
           } catch (err) {
@@ -2037,90 +2166,52 @@ async function handleVaultAction(action, vaultId) {
       const vaultKey = commitKey;
       const capturedRpcUrl = targetRpcUrl;
       const capturedInstanceHash = targetInstanceHash;
-      if (state.committingVaults.has(vaultKey) || getCommitByKey(vaultKey)) {
+      if (state.committingVaults.has(vaultKey)) {
         return;
       }
       state.committingVaults.add(vaultKey);
       commitBtn.disabled = true;
       const attemptId = bytesToHex(crypto.getRandomValues(new Uint8Array(8)), false);
       try {
-        if (!state.walletAddress || state.walletAddress.toLowerCase() !== owner.toLowerCase()) {
-          throw new Error("Connected wallet changed; reopen Break Challenge modal.");
-        }
-        assertModalNetworkMatch(capturedRpcUrl, capturedInstanceHash, "Break Challenge");
-        if (getCommitByKey(vaultKey)) {
-          throw new Error("A pending commit already exists for this vault");
-        }
-        const { vault: liveVault, blockNumber: liveTip } = await fetchConsistentVaultSnapshot(modalVault.vaultId, capturedRpcUrl);
-        if (liveVault.schemeId !== modalVault.schemeId || liveVault.mode !== modalVault.mode) {
-          throw new Error("Vault parameters changed on-chain; reopen Break Challenge modal.");
-        }
-        const proofBytes = hexToBytes(document.getElementById("modalBreakProof").value);
-        const saltBytes = crypto.getRandomValues(new Uint8Array(32));
-        const saltHex = bytesToHex(saltBytes, true);
-        const cHash = commitHash(
-          BUNKERNET_CHAIN_ID,
-          liveVault.vaultId,
-          liveVault.schemeId,
-          liveVault.mode,
-          owner,
-          saltHex,
-          proofBytes,
-        );
-        const liveK = await computePostPruneActiveCommits(liveVault, capturedRpcUrl, liveTip);
-        const liveBondIOTX = CONSTANTS.CLAIM_BOND_IOTX * (liveK + 1n) * (liveK + 1n);
-        const data = Vault.encodeCommitBreak(liveVault.vaultId, cHash);
-        const bondWei = liveBondIOTX * 1000000000000000000n;
-        const proofHex = bytesToHex(proofBytes, true);
-        let submittedTxHash = null;
+        const proofInputHex = document.getElementById("modalBreakProof").value;
+        const reserved = await withCrossTabCommitLock(vaultKey, async () => {
+          if (!state.walletAddress || state.walletAddress.toLowerCase() !== owner.toLowerCase()) {
+            throw new Error("Connected wallet changed; reopen Break Challenge modal.");
+          }
+          assertModalNetworkMatch(capturedRpcUrl, capturedInstanceHash, "Break Challenge");
+          if (listCommitAttemptsForVaultKey(vaultKey).length > 0) {
+            throw new Error("A pending commit attempt already exists for this vault.");
+          }
+          const { vault: liveVault, blockNumber: liveTip } = await fetchConsistentVaultSnapshot(modalVault.vaultId, capturedRpcUrl);
+          if (liveVault.status !== 1) {
+            throw new Error(`Vault #${modalVault.vaultId} is already settled (${VAULT_STATUS_LABELS[liveVault.status] || liveVault.status}).`);
+          }
+          if (liveVault.schemeId !== modalVault.schemeId || liveVault.mode !== modalVault.mode) {
+            throw new Error("Vault parameters changed on-chain; reopen Break Challenge modal.");
+          }
+          const proofBytes = hexToBytes(proofInputHex);
+          const saltBytes = crypto.getRandomValues(new Uint8Array(32));
+          const saltHex = bytesToHex(saltBytes, true);
+          const cHash = commitHash(
+            BUNKERNET_CHAIN_ID,
+            liveVault.vaultId,
+            liveVault.schemeId,
+            liveVault.mode,
+            owner,
+            saltHex,
+            proofBytes,
+          );
+          const liveK = await computePostPruneActiveCommits(liveVault, capturedRpcUrl, liveTip);
+          const liveBondIOTX = CONSTANTS.CLAIM_BOND_IOTX * (liveK + 1n) * (liveK + 1n);
+          const data = Vault.encodeCommitBreak(liveVault.vaultId, cHash);
+          const bondWei = liveBondIOTX * 1000000000000000000n;
+          const proofHex = bytesToHex(proofBytes, true);
 
-        // Persist commit secret & proof BEFORE submitting commitBreak so ambiguous RPC failures never lose secrets.
-        saveCommitByKey(vaultKey, {
-          attemptId,
-          commitment: cHash,
-          commitHash: cHash,
-          vaultId: String(liveVault.vaultId),
-          owner,
-          saltHex,
-          proofHex,
-          createdAt: Date.now(),
-          createdBlockHint: liveTip.toString(),
-          status: "submitting",
-          commitId: null,
-          commitBlock: null,
-          txHash: null,
-        });
-
-        try {
-          const rcpt = await sendWalletTx({
-            to: ADDR.VAULT,
-            data,
-            valueRau: bondWei,
-            gas: 5000000n,
-            expectedFrom: owner,
-            rpcEndpoint: capturedRpcUrl,
-            expectedInstanceHash: capturedInstanceHash,
-            onSubmitted: (txHash) => {
-              submittedTxHash = txHash;
-              const existing = getCommitByKey(vaultKey) || {};
-              saveCommitByKey(vaultKey, {
-                ...existing,
-                attemptId,
-                commitment: cHash,
-                commitHash: cHash,
-                vaultId: String(liveVault.vaultId),
-                owner,
-                saltHex,
-                proofHex,
-                status: "submitted",
-                txHash,
-              });
-            },
-          });
-          const commitId = extractCommitIdFromReceipt(rcpt);
-          const existing = getCommitByKey(vaultKey) || {};
-          saveCommitByKey(vaultKey, {
-            ...existing,
+          if (listCommitAttemptsForVaultKey(vaultKey).length > 0) {
+            throw new Error("Another tab reserved a pending commit attempt for this vault.");
+          }
+          // Persist commit secret & proof under its own attempt key BEFORE submitting commitBreak.
+          createCommitAttempt(vaultKey, {
             attemptId,
             commitment: cHash,
             commitHash: cHash,
@@ -2128,6 +2219,36 @@ async function handleVaultAction(action, vaultId) {
             owner,
             saltHex,
             proofHex,
+            createdAt: Date.now(),
+            createdBlockHint: liveTip.toString(),
+            status: "submitting",
+            commitId: null,
+            commitBlock: null,
+            txHash: null,
+          });
+          return { data, bondWei };
+        });
+
+        let submittedTxHash = null;
+        try {
+          const rcpt = await sendWalletTx({
+            to: ADDR.VAULT,
+            data: reserved.data,
+            valueRau: reserved.bondWei,
+            gas: 5000000n,
+            expectedFrom: owner,
+            rpcEndpoint: capturedRpcUrl,
+            expectedInstanceHash: capturedInstanceHash,
+            onSubmitted: (txHash) => {
+              submittedTxHash = txHash;
+              updateCommitAttemptIfMatch(vaultKey, attemptId, {
+                status: "submitted",
+                txHash,
+              });
+            },
+          });
+          const commitId = extractCommitIdFromReceipt(rcpt);
+          updateCommitAttemptIfMatch(vaultKey, attemptId, {
             status: "confirmed",
             commitId: commitId.toString(),
             commitBlock: BigInt(rcpt.blockNumber).toString(),
@@ -2136,20 +2257,17 @@ async function handleVaultAction(action, vaultId) {
           closeModal();
           await refreshArena({ force: true });
         } catch (submitErr) {
-          // Only delete stored secret on definitive pre-broadcast user rejection (code 4001) or definitive pre-broadcast client failure.
+          // Only delete stored attempt on definitive pre-broadcast user rejection (code 4001) or definitive pre-broadcast client failure.
           // NEVER delete on ambiguous network/RPC timeout errors or receipt timeouts!
-          const cur = getCommitByKey(vaultKey);
-          if (cur && cur.attemptId === attemptId) {
-            if (!submittedTxHash && (submitErr?.preBroadcastRejected || isUserRejectedError(submitErr))) {
-              clearCommitByKey(vaultKey);
-            } else {
-              saveCommitByKey(vaultKey, {
-                ...cur,
-                status: submittedTxHash ? "submitted" : "ambiguous",
-                lastError: String(submitErr?.message || submitErr),
-              });
-              renderVaults();
-            }
+          if (!submittedTxHash && (submitErr?.preBroadcastRejected || isUserRejectedError(submitErr))) {
+            clearCommitAttemptIfMatch(vaultKey, attemptId);
+          } else {
+            updateCommitAttemptIfMatch(vaultKey, attemptId, {
+              status: submittedTxHash ? "submitted" : "ambiguous",
+              ...(submittedTxHash ? { txHash: submittedTxHash } : {}),
+              lastError: String(submitErr?.message || submitErr),
+            });
+            renderVaults();
           }
           throw submitErr;
         }
@@ -2902,87 +3020,7 @@ function wotsKeyStorageName(keyFp) {
   return `${WOTS_SIGNED_KEY_PREFIX}${keyFp}`;
 }
 
-function getLegacyStoredWotsEntry(keyFp) {
-  let raw = null;
-  try {
-    raw = localStorage.getItem(WOTS_SIGNED_STORAGE_KEY);
-  } catch (err) {
-    throw new Error(`Cannot access legacy localStorage WOTS store: ${err.message}`);
-  }
-  if (!raw) return null;
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw new Error("Legacy WOTS one-time key tracking store in localStorage is corrupted; refusing to sign to protect OTS keys.");
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return null;
-  }
-  const val = parsed[keyFp];
-  if (!val) return null;
-  if (typeof val === "string") {
-    return { digest: val.toLowerCase(), inFlight: false, token: "" };
-  }
-  return val;
-}
-
-function getStoredWotsEntry(keyFp) {
-  const storageKey = wotsKeyStorageName(keyFp);
-  let raw = null;
-  try {
-    raw = localStorage.getItem(storageKey);
-  } catch (err) {
-    throw new Error(`Cannot access localStorage for WOTS one-time key tracking: ${err.message}`);
-  }
-  if (!raw) {
-    return getLegacyStoredWotsEntry(keyFp);
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw new Error("WOTS one-time key tracking entry in localStorage is corrupted; refusing to sign to protect OTS key.");
-  }
-  if (typeof parsed === "string") {
-    return { digest: parsed.toLowerCase(), inFlight: false, token: "" };
-  }
-  if (!parsed || typeof parsed !== "object" || typeof parsed.digest !== "string") {
-    throw new Error("WOTS one-time key tracking entry in localStorage has invalid format.");
-  }
-  return parsed;
-}
-
-function saveStoredWotsEntry(keyFp, entry) {
-  const storageKey = wotsKeyStorageName(keyFp);
-  try {
-    localStorage.setItem(storageKey, JSON.stringify(entry));
-    const check = getStoredWotsEntry(keyFp);
-    if (!check || check.digest !== entry.digest) {
-      throw new Error("storage read-back verification failed");
-    }
-  } catch (err) {
-    throw new Error(
-      `Cannot persist WOTS one-time digest binding to localStorage (${err.message}); aborted before signing to protect OTS key.`,
-    );
-  }
-}
-
-function deleteStoredWotsInFlight(keyFp, token) {
-  try {
-    const storageKey = wotsKeyStorageName(keyFp);
-    const raw = localStorage.getItem(storageKey);
-    if (!raw) return;
-    const cur = JSON.parse(raw);
-    if (cur && typeof cur === "object" && cur.inFlight && cur.token === token) {
-      localStorage.removeItem(storageKey);
-    }
-  } catch {
-    // Ignore storage errors on cleanup.
-  }
-}
-
-function computeWotsKeyFingerprint(variant, secretBytes) {
+function computeLegacySeedFingerprint(variant, secretBytes) {
   return bytesToHex(
     sha256(
       new TextEncoder().encode(
@@ -2993,9 +3031,160 @@ function computeWotsKeyFingerprint(variant, secretBytes) {
   ).toLowerCase();
 }
 
-async function withCrossTabWotsLock(keyFp, fn) {
+function normalizeParsedWotsEntry(parsed, label = "WOTS one-time key tracking entry") {
+  if (typeof parsed === "string") {
+    const trimmed = parsed.trim().toLowerCase();
+    if (!trimmed) {
+      throw new Error(`${label} in localStorage has invalid empty digest; refusing to sign to protect OTS key.`);
+    }
+    return { digest: trimmed, inFlight: false, token: "" };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || typeof parsed.digest !== "string" || !parsed.digest.trim()) {
+    throw new Error(`${label} in localStorage has invalid format; refusing to sign to protect OTS key.`);
+  }
+  return { ...parsed, digest: parsed.digest.trim().toLowerCase() };
+}
+
+function parseStoredWotsEntryRaw(raw, label = "WOTS one-time key tracking entry") {
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error(`${label} in localStorage is corrupted; refusing to sign to protect OTS key.`);
+  }
+  return normalizeParsedWotsEntry(parsed, label);
+}
+
+function collectLegacyV1WotsEntries(legacyFps) {
+  let raw = null;
+  try {
+    raw = localStorage.getItem(WOTS_SIGNED_STORAGE_KEY);
+  } catch (err) {
+    throw new Error(`Cannot access legacy localStorage WOTS store: ${err.message}`);
+  }
+  if (!raw) return [];
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error("Legacy WOTS one-time key tracking store in localStorage is corrupted; refusing to sign to protect OTS keys.");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Legacy WOTS one-time key tracking store in localStorage has invalid format; refusing to sign to protect OTS keys.");
+  }
+  const out = [];
+  for (const fp of legacyFps) {
+    if (!Object.prototype.hasOwnProperty.call(parsed, fp)) continue;
+    const val = parsed[fp];
+    if (val === undefined) continue;
+    out.push(normalizeParsedWotsEntry(val, "Legacy WOTS one-time key tracking entry"));
+  }
+  return out;
+}
+
+function collectLegacyV2WotsEntries(legacyFps) {
+  const out = [];
+  for (const fp of legacyFps) {
+    let raw = null;
+    try {
+      raw = localStorage.getItem(wotsKeyStorageName(fp));
+    } catch (err) {
+      throw new Error(`Cannot access legacy localStorage WOTS entry: ${err.message}`);
+    }
+    if (!raw) continue;
+    out.push(parseStoredWotsEntryRaw(raw, "Legacy WOTS one-time key entry"));
+  }
+  return out;
+}
+
+function writeAndVerifyWotsSlot(storageKey, serialized, expectedDigest) {
+  localStorage.setItem(storageKey, serialized);
+  const readRaw = localStorage.getItem(storageKey);
+  const check = readRaw ? parseStoredWotsEntryRaw(readRaw) : null;
+  if (!check || check.digest !== expectedDigest) {
+    throw new Error("storage read-back verification failed");
+  }
+}
+
+function getStoredWotsEntry(variant, publicKeyHex, legacyFps = []) {
+  const storageKey = wotsBurnStorageKey(variant, publicKeyHex);
+  let raw = null;
+  try {
+    raw = localStorage.getItem(storageKey);
+  } catch (err) {
+    throw new Error(`Cannot access localStorage for WOTS one-time key tracking: ${err.message}`);
+  }
+  const canonicalEntry = raw ? parseStoredWotsEntryRaw(raw) : null;
+  const legacyEntries = legacyFps.length > 0
+    ? [...collectLegacyV2WotsEntries(legacyFps), ...collectLegacyV1WotsEntries(legacyFps)]
+    : [];
+
+  const allEntries = canonicalEntry ? [canonicalEntry, ...legacyEntries] : legacyEntries;
+  if (allEntries.length === 0) {
+    return null;
+  }
+
+  let selected = allEntries.find((e) => !e.inFlight) || allEntries[0];
+  for (const e of allEntries) {
+    if (e.digest !== selected.digest) {
+      throw new Error("Conflicting WOTS one-time digest bindings in localStorage; refusing to sign to protect OTS key.");
+    }
+  }
+
+  // Keep canonical v3 and legacy v2 slots synchronized so older open tabs and equivalent seed encodings both stay protected.
+  const promoted = { ...selected, publicKeyHex };
+  if (!canonicalEntry || (!promoted.inFlight && canonicalEntry.inFlight)) {
+    saveStoredWotsEntry(variant, publicKeyHex, promoted, legacyFps);
+  } else if (legacyFps.length > 0 && !promoted.inFlight) {
+    saveStoredWotsEntry(variant, publicKeyHex, promoted, legacyFps);
+  }
+  return selected;
+}
+
+function saveStoredWotsEntry(variant, publicKeyHex, entry, legacyFps = []) {
+  const storageKey = wotsBurnStorageKey(variant, publicKeyHex);
+  const normDigest = String(entry.digest || "").toLowerCase();
+  const next = { ...entry, digest: normDigest, publicKeyHex };
+  const serialized = JSON.stringify(next);
+  try {
+    writeAndVerifyWotsSlot(storageKey, serialized, normDigest);
+    // Mirror to v2 seed-keyed slots so open pre-upgrade tabs cannot reuse the same seed while active.
+    for (const fp of legacyFps) {
+      writeAndVerifyWotsSlot(wotsKeyStorageName(fp), serialized, normDigest);
+    }
+  } catch (err) {
+    throw new Error(
+      `Cannot persist WOTS one-time digest binding to localStorage (${err.message}); aborted before signing to protect OTS key.`,
+    );
+  }
+}
+
+function deleteStoredWotsInFlight(variant, publicKeyHex, token, legacyFps = []) {
+  const keys = [wotsBurnStorageKey(variant, publicKeyHex), ...legacyFps.map((fp) => wotsKeyStorageName(fp))];
+  for (const storageKey of keys) {
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (!raw) continue;
+      const cur = JSON.parse(raw);
+      if (cur && typeof cur === "object" && cur.inFlight && cur.token === token) {
+        localStorage.removeItem(storageKey);
+      }
+    } catch {
+      // Ignore storage errors on cleanup.
+    }
+  }
+}
+
+async function withCrossTabWotsLock(variant, publicKeyHex, legacyFps, fn) {
   if (typeof globalThis.navigator !== "undefined" && typeof globalThis.navigator?.locks?.request === "function") {
-    return globalThis.navigator.locks.request(`bunkernet_wots_${keyFp}`, fn);
+    const legacyLocks = Array.from(new Set(legacyFps.map((fp) => `bunkernet_wots_${fp}`))).sort();
+    const acquireAll = async (idx) => {
+      if (idx >= legacyLocks.length) {
+        return fn();
+      }
+      return globalThis.navigator.locks.request(legacyLocks[idx], () => acquireAll(idx + 1));
+    };
+    return globalThis.navigator.locks.request(wotsLockName(variant, publicKeyHex), () => acquireAll(0));
   }
   throw new Error(
     "Browser WOTS signing requires a secure context (localhost or HTTPS) with navigator.locks enabled to prevent cross-tab one-time-key reuse. Switch to Custom Hex mode for offline CLI signing.",
@@ -3003,7 +3192,10 @@ async function withCrossTabWotsLock(keyFp, fn) {
 }
 
 async function signIntentBrowserWots() {
-  let reservedKeyFp = null;
+  let reservedCanonicalKey = null;
+  let reservedVariant = null;
+  let reservedPubKeyHex = null;
+  let reservedLegacyFps = [];
   let reservedDigest = null;
   let attemptToken = null;
   let committedToSign = false;
@@ -3038,54 +3230,69 @@ async function signIntentBrowserWots() {
     );
 
     const variant = resolvedWotsVariant();
-    const wotsKeyFp = computeWotsKeyFingerprint(variant, secretBytes);
+    // Derive canonical publicKeyHex FIRST so all equivalent seeds (e.g. non-32B S vs SHA256("WOTS-MASTER-v1"||S)) share one lock and burn record.
+    const [{ publicKeyHex }, masterBytes] = await Promise.all([
+      wotsKeypairFromSecret(secretBytes, variant),
+      wotsMasterKey(secretBytes, variant),
+    ]);
+    const normDerivedPk = strip0x(publicKeyHex).toLowerCase();
+    const uiPk = els.saPubKeyInput.value.trim();
+    if (uiPk && strip0x(uiPk).toLowerCase() !== normDerivedPk) {
+      throw new Error("Derived WOTS public key does not match Smart Account Cipher Public Key input; regenerate or recompute before signing.");
+    }
+
+    const wotsCanonicalId = wotsCanonicalKey(variant, publicKeyHex);
+    const legacySeedFps = [computeLegacySeedFingerprint(variant, secretBytes)];
+    if (variant !== "abc" && secretBytes.length !== 32) {
+      legacySeedFps.push(computeLegacySeedFingerprint(variant, masterBytes));
+    }
+
     const normalizedDigest = digest.toLowerCase();
     attemptToken = bytesToHex(crypto.getRandomValues(new Uint8Array(16)), true);
 
-    // Synchronously check both in-memory state and shared storage before any await.
-    const priorEntry = state.wotsSignedDigests.get(wotsKeyFp);
-    const storedEntry = getStoredWotsEntry(wotsKeyFp);
-    const recordedDigest = priorEntry?.digest || storedEntry?.digest || null;
-    if (recordedDigest && recordedDigest !== normalizedDigest) {
-      throw new Error(
-        `Refusing WOTS one-time key reuse: this key already signed (or is signing) digest ${shortHex(recordedDigest)}. Generate a fresh keypair before signing a new intent.`,
-      );
-    }
-    if (priorEntry?.inFlight) {
-      throw new Error("WOTS signing is already in progress for this key.");
-    }
-    if (priorEntry && !priorEntry.inFlight && priorEntry.digest === normalizedDigest) {
-      priorCompletedEntry = { ...priorEntry };
-    } else if (storedEntry && !storedEntry.inFlight && storedEntry.digest === normalizedDigest) {
-      priorCompletedEntry = { digest: storedEntry.digest, inFlight: false, token: storedEntry.token || "" };
-    }
-    state.wotsSignedDigests.set(wotsKeyFp, { digest: normalizedDigest, inFlight: true, token: attemptToken });
-    reservedKeyFp = wotsKeyFp;
-    reservedDigest = normalizedDigest;
-
-    const sigHex = await withCrossTabWotsLock(wotsKeyFp, async () => {
-      const latestStored = getStoredWotsEntry(wotsKeyFp);
-      if (latestStored?.digest && latestStored.digest !== normalizedDigest) {
+    const sigHex = await withCrossTabWotsLock(variant, publicKeyHex, legacySeedFps, async () => {
+      const priorEntry = state.wotsSignedDigests.get(wotsCanonicalId);
+      const latestStored = getStoredWotsEntry(variant, publicKeyHex, legacySeedFps);
+      const recordedDigest = priorEntry?.digest || latestStored?.digest || null;
+      if (recordedDigest && recordedDigest !== normalizedDigest) {
         throw new Error(
-          `Refusing WOTS one-time key reuse: this key already signed (or is signing) digest ${shortHex(latestStored.digest)}. Generate a fresh keypair before signing a new intent.`,
+          `Refusing WOTS one-time key reuse: this key (${shortHex(publicKeyHex)}) already signed (or is signing) digest ${shortHex(recordedDigest)}. Generate a fresh keypair before signing a new intent.`,
         );
       }
-      if (latestStored && !latestStored.inFlight && latestStored.digest === normalizedDigest && !priorCompletedEntry) {
+      if (priorEntry?.inFlight) {
+        throw new Error("WOTS signing is already in progress for this key.");
+      }
+      if (priorEntry && !priorEntry.inFlight && priorEntry.digest === normalizedDigest) {
+        priorCompletedEntry = { ...priorEntry };
+      } else if (latestStored && !latestStored.inFlight && latestStored.digest === normalizedDigest) {
         priorCompletedEntry = { digest: latestStored.digest, inFlight: false, token: latestStored.token || "" };
       }
       if (latestStored?.inFlight && latestStored.token !== attemptToken && Date.now() - (latestStored.ts || 0) < 30000) {
         throw new Error("WOTS signing is already in progress for this key in another tab.");
       }
+
+      state.wotsSignedDigests.set(wotsCanonicalId, { digest: normalizedDigest, inFlight: true, token: attemptToken });
+      reservedCanonicalKey = wotsCanonicalId;
+      reservedVariant = variant;
+      reservedPubKeyHex = publicKeyHex;
+      reservedLegacyFps = legacySeedFps;
+      reservedDigest = normalizedDigest;
+
       // Never overwrite an already-completed digest binding with an in-flight marker in persistent storage.
       if (!latestStored || latestStored.inFlight) {
-        saveStoredWotsEntry(wotsKeyFp, {
-          digest: normalizedDigest,
-          inFlight: true,
-          token: attemptToken,
-          ts: Date.now(),
-        });
+        saveStoredWotsEntry(
+          variant,
+          publicKeyHex,
+          {
+            digest: normalizedDigest,
+            inFlight: true,
+            token: attemptToken,
+            ts: Date.now(),
+          },
+          legacySeedFps,
+        );
       }
-      const verifyReserve = getStoredWotsEntry(wotsKeyFp);
+      const verifyReserve = getStoredWotsEntry(variant, publicKeyHex, legacySeedFps);
       if (verifyReserve && verifyReserve.digest !== normalizedDigest) {
         throw new Error("Refusing concurrent WOTS signing conflict with another tab.");
       }
@@ -3125,18 +3332,23 @@ async function signIntentBrowserWots() {
         }
       }
 
-      const preCommit = getStoredWotsEntry(wotsKeyFp);
+      const preCommit = getStoredWotsEntry(variant, publicKeyHex, legacySeedFps);
       if (preCommit && preCommit.digest !== normalizedDigest) {
         throw new Error("Refusing WOTS one-time key reuse after concurrent digest reservation.");
       }
 
-      saveStoredWotsEntry(wotsKeyFp, {
-        digest: normalizedDigest,
-        inFlight: false,
-        token: attemptToken,
-        ts: Date.now(),
-      });
-      state.wotsSignedDigests.set(wotsKeyFp, { digest: normalizedDigest, inFlight: false, token: attemptToken });
+      saveStoredWotsEntry(
+        variant,
+        publicKeyHex,
+        {
+          digest: normalizedDigest,
+          inFlight: false,
+          token: attemptToken,
+          ts: Date.now(),
+        },
+        legacySeedFps,
+      );
+      state.wotsSignedDigests.set(wotsCanonicalId, { digest: normalizedDigest, inFlight: false, token: attemptToken });
       committedToSign = true;
 
       const signed = await wotsSignDigest(secretBytes, digest, variant);
@@ -3145,20 +3357,20 @@ async function signIntentBrowserWots() {
 
     els.saExecSigInput.value = sigHex;
     logSmartAccountActivity(
-      `Signed IntentDigest ${shortHex(digest)} (nonce=${expectedNonce}) with ${variant} WOTS-SHA256. OTS key bound to this digest.`,
+      `Signed IntentDigest ${shortHex(digest)} (nonce=${expectedNonce}) with ${variant} WOTS-SHA256 (pk=${shortHex(publicKeyHex)}). OTS key bound to this digest.`,
     );
   } catch (err) {
-    if (reservedKeyFp && !committedToSign) {
-      const cur = state.wotsSignedDigests.get(reservedKeyFp);
+    if (reservedCanonicalKey && !committedToSign) {
+      const cur = state.wotsSignedDigests.get(reservedCanonicalKey);
       if (cur?.inFlight && cur.digest === reservedDigest && cur.token === attemptToken) {
         if (priorCompletedEntry) {
-          state.wotsSignedDigests.set(reservedKeyFp, { ...priorCompletedEntry, inFlight: false });
+          state.wotsSignedDigests.set(reservedCanonicalKey, { ...priorCompletedEntry, inFlight: false });
         } else {
-          state.wotsSignedDigests.delete(reservedKeyFp);
+          state.wotsSignedDigests.delete(reservedCanonicalKey);
         }
       }
-      if (attemptToken && !priorCompletedEntry) {
-        deleteStoredWotsInFlight(reservedKeyFp, attemptToken);
+      if (attemptToken && !priorCompletedEntry && reservedVariant && reservedPubKeyHex) {
+        deleteStoredWotsInFlight(reservedVariant, reservedPubKeyHex, attemptToken, reservedLegacyFps);
       }
     }
     logSmartAccountActivity(`Intent signing failed: ${err.message}`);

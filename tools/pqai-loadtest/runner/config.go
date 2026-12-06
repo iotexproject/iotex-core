@@ -7,13 +7,17 @@ package runner
 
 import (
 	"fmt"
+	"math"
 	"math/big"
+	"math/rand"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
+
+const maxTelemetrySamples = 16384
 
 // Supported workload modes.
 const (
@@ -105,27 +109,81 @@ type WorkloadStats struct {
 	SubtreeCertsPublished      atomic.Uint64 `json:"subtreeCertsPublished"`
 	BunkerSchemesBroken        atomic.Uint64 `json:"bunkerSchemesBroken"`
 	BunkerConservationVerified atomic.Bool   `json:"bunkerConservationVerified"`
+	BunkerLifecycleRequired    atomic.Bool   `json:"bunkerLifecycleRequired,omitempty"`
+	BunkerVaultsCreated        atomic.Bool   `json:"bunkerVaultsCreated,omitempty"`
+	BunkerLifecycleCompleted   atomic.Bool   `json:"bunkerLifecycleCompleted,omitempty"`
 
-	latMu       sync.Mutex
-	latencies   []time.Duration
-	queueMu     sync.Mutex
-	queueDelays []time.Duration
+	latencies   boundedSampleReservoir
+	queueDelays boundedSampleReservoir
 	errMu       sync.Mutex
 	errors      []string
 }
 
-// RecordLatency records a confirmation latency sample.
-func (s *WorkloadStats) RecordLatency(d time.Duration) {
-	s.latMu.Lock()
-	s.latencies = append(s.latencies, d)
-	s.latMu.Unlock()
+// boundedSampleReservoir maintains exact count/sum/max alongside an O(1)-memory
+// Algorithm R reservoir sample for bounded percentile estimation.
+type boundedSampleReservoir struct {
+	mu      sync.Mutex
+	count   uint64
+	sumMs   float64
+	max     time.Duration
+	samples []time.Duration
+	rng     *rand.Rand
 }
 
-// RecordQueueDelay records a receipt tracker queue delay sample.
+func (r *boundedSampleReservoir) record(d time.Duration) {
+	if d < 0 {
+		d = 0
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.rng == nil {
+		r.rng = rand.New(rand.NewSource(0x50514149))
+	}
+	r.count++
+	r.sumMs += float64(d.Microseconds()) / 1000.0
+	if d > r.max {
+		r.max = d
+	}
+	if len(r.samples) < maxTelemetrySamples {
+		r.samples = append(r.samples, d)
+		return
+	}
+	if r.count <= math.MaxInt64 {
+		if j := uint64(r.rng.Int63n(int64(r.count))); j < maxTelemetrySamples {
+			r.samples[j] = d
+		}
+	}
+}
+
+func (r *boundedSampleReservoir) stats() (count uint64, avgMs, maxMs, p50, p95, p99 float64) {
+	r.mu.Lock()
+	count = r.count
+	if count > 0 {
+		avgMs = r.sumMs / float64(count)
+		maxMs = float64(r.max.Microseconds()) / 1000.0
+	}
+	copied := append([]time.Duration(nil), r.samples...)
+	r.mu.Unlock()
+
+	if len(copied) == 0 {
+		return count, avgMs, maxMs, 0, 0, 0
+	}
+	sort.Slice(copied, func(i, j int) bool { return copied[i] < copied[j] })
+	pct := func(q float64) float64 {
+		idx := int(float64(len(copied)-1) * q)
+		return float64(copied[idx].Microseconds()) / 1000.0
+	}
+	return count, avgMs, maxMs, pct(0.50), pct(0.95), pct(0.99)
+}
+
+// RecordLatency records a confirmation latency sample using bounded reservoir sampling.
+func (s *WorkloadStats) RecordLatency(d time.Duration) {
+	s.latencies.record(d)
+}
+
+// RecordQueueDelay records a receipt tracker queue delay sample using bounded reservoir sampling.
 func (s *WorkloadStats) RecordQueueDelay(d time.Duration) {
-	s.queueMu.Lock()
-	s.queueDelays = append(s.queueDelays, d)
-	s.queueMu.Unlock()
+	s.queueDelays.record(d)
 }
 
 // RecordError records up to 50 diagnostic errors.
@@ -140,30 +198,11 @@ func (s *WorkloadStats) RecordError(err error) {
 	s.errMu.Unlock()
 }
 
-// Snapshot returns a JSON-friendly snapshot with percentiles.
+// Snapshot returns a JSON-friendly snapshot with percentiles and exact aggregates.
 func (s *WorkloadStats) Snapshot() WorkloadSummary {
-	s.latMu.Lock()
-	lats := append([]time.Duration(nil), s.latencies...)
-	s.latMu.Unlock()
-	sort.Slice(lats, func(i, j int) bool { return lats[i] < lats[j] })
-	p := func(pct float64) float64 {
-		if len(lats) == 0 {
-			return 0
-		}
-		idx := int(float64(len(lats)-1) * pct)
-		return float64(lats[idx].Microseconds()) / 1000.0
-	}
-	s.queueMu.Lock()
-	qDelays := append([]time.Duration(nil), s.queueDelays...)
-	s.queueMu.Unlock()
-	sort.Slice(qDelays, func(i, j int) bool { return qDelays[i] < qDelays[j] })
-	pq := func(pct float64) float64 {
-		if len(qDelays) == 0 {
-			return 0
-		}
-		idx := int(float64(len(qDelays)-1) * pct)
-		return float64(qDelays[idx].Microseconds()) / 1000.0
-	}
+	latCount, avgLat, maxLat, p50Lat, p95Lat, p99Lat := s.latencies.stats()
+	qCount, _, maxQ, p50Q, p95Q, _ := s.queueDelays.stats()
+
 	s.errMu.Lock()
 	errs := append([]string(nil), s.errors...)
 	s.errMu.Unlock()
@@ -185,11 +224,19 @@ func (s *WorkloadStats) Snapshot() WorkloadSummary {
 		SubtreeCertsPublished:      s.SubtreeCertsPublished.Load(),
 		BunkerSchemesBroken:        s.BunkerSchemesBroken.Load(),
 		BunkerConservationVerified: s.BunkerConservationVerified.Load(),
-		P50LatencyMs:               p(0.50),
-		P95LatencyMs:               p(0.95),
-		P99LatencyMs:               p(0.99),
-		P50QueueDelayMs:            pq(0.50),
-		P95QueueDelayMs:            pq(0.95),
+		BunkerLifecycleRequired:    s.BunkerLifecycleRequired.Load(),
+		BunkerVaultsCreated:        s.BunkerVaultsCreated.Load(),
+		BunkerLifecycleCompleted:   s.BunkerLifecycleCompleted.Load(),
+		LatencySampleCount:         latCount,
+		AvgLatencyMs:               avgLat,
+		MaxLatencyMs:               maxLat,
+		P50LatencyMs:               p50Lat,
+		P95LatencyMs:               p95Lat,
+		P99LatencyMs:               p99Lat,
+		QueueDelaySampleCount:      qCount,
+		MaxQueueDelayMs:            maxQ,
+		P50QueueDelayMs:            p50Q,
+		P95QueueDelayMs:            p95Q,
 		Errors:                     errs,
 	}
 }
@@ -213,12 +260,25 @@ type WorkloadSummary struct {
 	SubtreeCertsPublished      uint64   `json:"subtreeCertsPublished"`
 	BunkerSchemesBroken        uint64   `json:"bunkerSchemesBroken"`
 	BunkerConservationVerified bool     `json:"bunkerConservationVerified"`
+	BunkerLifecycleRequired    bool     `json:"bunkerLifecycleRequired,omitempty"`
+	BunkerVaultsCreated        bool     `json:"bunkerVaultsCreated,omitempty"`
+	BunkerLifecycleCompleted   bool     `json:"bunkerLifecycleCompleted,omitempty"`
+	LatencySampleCount         uint64   `json:"latencySampleCount,omitempty"`
+	AvgLatencyMs               float64  `json:"avgLatencyMs,omitempty"`
+	MaxLatencyMs               float64  `json:"maxLatencyMs,omitempty"`
 	P50LatencyMs               float64  `json:"p50LatencyMs"`
 	P95LatencyMs               float64  `json:"p95LatencyMs"`
 	P99LatencyMs               float64  `json:"p99LatencyMs"`
+	QueueDelaySampleCount      uint64   `json:"queueDelaySampleCount,omitempty"`
+	MaxQueueDelayMs            float64  `json:"maxQueueDelayMs,omitempty"`
 	P50QueueDelayMs            float64  `json:"p50QueueDelayMs,omitempty"`
 	P95QueueDelayMs            float64  `json:"p95QueueDelayMs,omitempty"`
 	Errors                     []string `json:"errors,omitempty"`
+}
+
+// MissingBunkerMilestones reports whether a required BunkerNet workload failed to complete its full lifecycle.
+func (w WorkloadSummary) MissingBunkerMilestones() bool {
+	return w.BunkerLifecycleRequired && (!w.BunkerVaultsCreated || !w.BunkerConservationVerified || !w.BunkerLifecycleCompleted || w.BunkerSchemesBroken < 3)
 }
 
 // NodeTip captures tip block metadata for convergence checking.
@@ -255,8 +315,13 @@ type Report struct {
 }
 
 // HasFailures reports whether any valid action failure, adversarial escape,
-// invariant mismatch, convergence split, or fatal error was detected during the run.
+// invariant mismatch, missing mandatory BunkerNet milestone, convergence split, or fatal error was detected.
 func (r *Report) HasFailures() bool {
+	for _, w := range r.Workloads {
+		if w.MissingBunkerMilestones() {
+			return true
+		}
+	}
 	return r.TotalFailed > 0 ||
 		r.TotalAdvUnexpected > 0 ||
 		r.TotalAdvMismatched > 0 ||
@@ -267,8 +332,14 @@ func (r *Report) HasFailures() bool {
 
 // FailureSummary returns a concise description of detected failure counts and fatal errors.
 func (r *Report) FailureSummary() string {
-	base := fmt.Sprintf("failed=%d advUnexpected=%d advMismatched=%d invariantFailures=%d advUnresolved=%d convergence=%v fatal=%d",
-		r.TotalFailed, r.TotalAdvUnexpected, r.TotalAdvMismatched, r.TotalInvariantFailures, r.TotalAdvUnresolved, r.ConvergenceOK, len(r.FatalErrors))
+	bunkerIncomplete := 0
+	for _, w := range r.Workloads {
+		if w.MissingBunkerMilestones() {
+			bunkerIncomplete++
+		}
+	}
+	base := fmt.Sprintf("failed=%d advUnexpected=%d advMismatched=%d invariantFailures=%d advUnresolved=%d bunkerIncomplete=%d convergence=%v fatal=%d",
+		r.TotalFailed, r.TotalAdvUnexpected, r.TotalAdvMismatched, r.TotalInvariantFailures, r.TotalAdvUnresolved, bunkerIncomplete, r.ConvergenceOK, len(r.FatalErrors))
 	if len(r.FatalErrors) > 0 {
 		return fmt.Sprintf("%s fatalErrors=[%s]", base, strings.Join(r.FatalErrors, "; "))
 	}
