@@ -22,6 +22,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/ioctl/output"
 	"github.com/iotexproject/iotex-core/v2/ioctl/util"
 	bn "github.com/iotexproject/iotex-core/v2/pkg/bunkernet"
+	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet/account"
 )
 
 func runBunkerNetCLI(t *testing.T, args ...string) (string, error) {
@@ -248,10 +249,9 @@ func TestBunkerNetCLIEndToEndWithMockBackend(t *testing.T) {
 }
 
 func TestBunkerNetCLIWithABCTemplateBinary(t *testing.T) {
-	abcPath := filepath.Clean("../../../sdk/bunkernet-supplier-template/build/abc.bin")
-	if _, err := os.Stat(abcPath); err != nil {
-		t.Skipf("pre-built %s not present: %v", abcPath, err)
-	}
+	abcPath := filepath.Clean("../../../sdk/bunkernet-supplier-template/testdata/abc.bin")
+	_, err := os.Stat(abcPath)
+	require.NoError(t, err)
 
 	r := require.New(t)
 	origFactory := clientFactory
@@ -270,31 +270,9 @@ func TestBunkerNetCLIWithABCTemplateBinary(t *testing.T) {
 	}
 
 	secret := []byte("bunkernet-abc-demo-secret-key-01")
-	pk := func() []byte {
-		h := sha256.New()
-		h.Write([]byte("ABC-PK-v1"))
-		h.Write(secret)
-		return h.Sum(nil)
-	}()
-	signABC := func(digest []byte) []byte {
-		rh := sha256.New()
-		rh.Write([]byte("ABC-NONCE-v1"))
-		rh.Write(secret)
-		rh.Write(digest)
-		rBytes := rh.Sum(nil)
-		th := sha256.New()
-		th.Write([]byte("ABC-SIG-v1"))
-		th.Write(pk)
-		th.Write(digest)
-		th.Write(rBytes)
-		sig := make([]byte, 64)
-		copy(sig[:32], rBytes)
-		copy(sig[32:], th.Sum(nil))
-		return sig
-	}
-
+	pk := account.ABCPublicKey(secret)
 	digest := sha256.Sum256([]byte("hello-bunkernet-abc"))
-	sig := signABC(digest[:])
+	sig := account.ABCSign(secret, digest)
 
 	// 1. Local sandbox test
 	output.Format = ""
@@ -314,8 +292,8 @@ func TestBunkerNetCLIWithABCTemplateBinary(t *testing.T) {
 	out, err = runBunkerNetCLI(t,
 		"publish-cipher",
 		"--elf", abcPath,
-		"--pubkey-size", "32",
-		"--sig-size", "64",
+		"--pubkey-size", strconv.Itoa(account.ABCPubKeySize),
+		"--sig-size", strconv.Itoa(account.ABCSigSize),
 		"--witness-mode", "forgery",
 		"--pubkey", bncli.EncodeHex(pk),
 		"--sig-a", bncli.EncodeHex(sig),
@@ -329,14 +307,16 @@ func TestBunkerNetCLIWithABCTemplateBinary(t *testing.T) {
 	r.NoError(json.Unmarshal([]byte(out), &pubEnv))
 	r.Equal(uint16(0x8000), pubEnv.Message.SchemeID)
 
-	// 3. Reserve vault -> advance 25 -> digests -> create-vault
+	// 3. Reserve vault -> advance 25 -> digests -> create-vault (with dedicated OTS key)
+	vaultSecret := []byte("bunkernet-abc-vault-secret-key-02")
+	vaultPK := account.ABCPublicKey(vaultSecret)
 	out, err = runBunkerNetCLI(t,
 		"create-vault",
 		"--phase", "reserve",
 		"--scheme-id", strconv.Itoa(int(pubEnv.Message.SchemeID)),
 		"--witness-mode", "forgery",
 		"--creator", creator.Hex(),
-		"--pubkey", bncli.EncodeHex(pk),
+		"--pubkey", bncli.EncodeHex(vaultPK),
 		"--duration", "1036900",
 	)
 	r.NoError(err)
@@ -351,16 +331,16 @@ func TestBunkerNetCLIWithABCTemplateBinary(t *testing.T) {
 		"digests",
 		"--scheme-id", strconv.Itoa(int(pubEnv.Message.SchemeID)),
 		"--anchor", strconv.FormatUint(resEnv.Message.AnchorBlock, 10),
-		"--pubkey", bncli.EncodeHex(pk),
+		"--pubkey", bncli.EncodeHex(vaultPK),
 	)
 	r.NoError(err)
 	var digEnv struct {
 		Message bncli.DigestsReport `json:"message"`
 	}
 	r.NoError(json.Unmarshal([]byte(out), &digEnv))
-	digA, err := bncli.DecodeHex(digEnv.Message.SelfTestA)
+	digA, err := bncli.DecodeHex32(digEnv.Message.SelfTestA)
 	r.NoError(err)
-	digB, err := bncli.DecodeHex(digEnv.Message.SelfTestB)
+	digB, err := bncli.DecodeHex32(digEnv.Message.SelfTestB)
 	r.NoError(err)
 
 	out, err = runBunkerNetCLI(t,
@@ -372,9 +352,9 @@ func TestBunkerNetCLIWithABCTemplateBinary(t *testing.T) {
 		"--anchor", strconv.FormatUint(resEnv.Message.AnchorBlock, 10),
 		"--lock-until", strconv.FormatUint(resEnv.Message.LockUntilBlock, 10),
 		"--bounty", "10000",
-		"--pubkey", bncli.EncodeHex(pk),
-		"--sig-a", bncli.EncodeHex(signABC(digA)),
-		"--sig-b", bncli.EncodeHex(signABC(digB)),
+		"--pubkey", bncli.EncodeHex(vaultPK),
+		"--sig-a", bncli.EncodeHex(account.ABCSign(vaultSecret, digA)),
+		"--sig-b", bncli.EncodeHex(account.ABCSign(vaultSecret, digB)),
 		"--corpus-uri", "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 	)
 	r.NoError(err)
@@ -384,47 +364,24 @@ func TestBunkerNetCLIWithABCTemplateBinary(t *testing.T) {
 	r.NoError(json.Unmarshal([]byte(out), &cvEnv))
 	r.Equal(uint64(1), cvEnv.Message.VaultID)
 
-	// 4. Challenger computes TargetDigest via `digests`, forges ABC sig, commits & reveals break
+	// 4. Challenger attempts to forge without secret seed: submit-break returns BreakSucceeded=false.
 	backend.Caller = challenger
-	out, err = runBunkerNetCLI(t, "digests", "--vault-id", "1", "--challenger", challenger.Hex())
-	r.NoError(err)
-	r.NoError(json.Unmarshal([]byte(out), &digEnv))
-	targetDig, err := bncli.DecodeHex(digEnv.Message.TargetDigest)
-	r.NoError(err)
-
-	rBytes := bytes.Repeat([]byte{0x77}, 32)
-	th := sha256.New()
-	th.Write([]byte("ABC-SIG-v1"))
-	th.Write(pk)
-	th.Write(targetDig)
-	th.Write(rBytes)
-	forged := append(rBytes, th.Sum(nil)...)
-
+	forgedGuess := bytes.Repeat([]byte{0x77}, account.ABCSigSize)
 	out, err = runBunkerNetCLI(t,
-		"commit-break",
+		"submit-break",
 		"--vault-id", "1",
-		"--challenger", challenger.Hex(),
-		"--proof", bncli.EncodeHex(forged),
+		"--fee", "10",
+		"--proof", bncli.EncodeHex(forgedGuess),
 	)
 	r.NoError(err)
-	var cbEnv struct {
-		Message bncli.CommitBreakResult `json:"message"`
+	var ticketEnv struct {
+		Message bncli.SubmitBreakResult `json:"message"`
 	}
-	r.NoError(json.Unmarshal([]byte(out), &cbEnv))
+	r.NoError(json.Unmarshal([]byte(out), &ticketEnv))
+	r.False(ticketEnv.Message.BreakSucceeded)
 
-	backend.AdvanceBlocks(24)
 	output.Format = ""
-	_, err = runBunkerNetCLI(t,
-		"reveal-break",
-		"--vault-id", "1",
-		"--commit-id", strconv.FormatUint(cbEnv.Message.CommitID, 10),
-		"--salt", cbEnv.Message.Salt,
-		"--proof", bncli.EncodeHex(forged),
-	)
-	r.NoError(err)
-
 	out, err = runBunkerNetCLI(t, "status", "--vault-id", "1")
 	r.NoError(err)
-	r.Contains(out, "Status             : Broken")
-	r.Contains(out, "Winner / Escrow    : 0x000000000000000000000000000000000000bEEF / 10000 IOTX")
+	r.Contains(out, "Status             : Active")
 }

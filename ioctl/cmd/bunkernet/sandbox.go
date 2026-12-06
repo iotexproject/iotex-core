@@ -82,12 +82,16 @@ func newTestSandboxCmd() *cobra.Command {
 				params.Sig = sig
 			}
 
-			var client bncli.Client
+			var (
+				client      bncli.Client
+				closeClient = func() {}
+			)
 			if !local && !isOffline {
-				client, err = clientFactory(false)
+				client, closeClient, err = openClient(false)
 				if err != nil {
 					return output.PrintError(err)
 				}
+				defer closeClient()
 			}
 
 			report, err := bncli.RunSandboxTest(params, client)
@@ -133,13 +137,17 @@ func newDigestsCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cmd.SilenceUsage = true
 			if vaultID > 0 {
-				var client bncli.Client
-				var err error
+				var (
+					client      bncli.Client
+					closeClient = func() {}
+					err         error
+				)
 				if chainID == 0 || schemeIDRaw == "" {
-					client, err = clientFactory(false)
+					client, closeClient, err = openClient(false)
 					if err != nil {
 						return output.PrintError(err)
 					}
+					defer closeClient()
 				}
 				cid := chainID
 				var v bn.Vault
@@ -194,10 +202,11 @@ func newDigestsCmd() *cobra.Command {
 					return output.PrintError(output.NewError(output.ConvertError, "invalid --anchor-hash", err))
 				}
 			} else if anchor > 0 {
-				client, err := clientFactory(false)
+				client, closeClient, err := openClient(false)
 				if err != nil {
 					return output.PrintError(err)
 				}
+				defer closeClient()
 				ah, err = client.BlockHash(anchor)
 				if err != nil {
 					return output.PrintError(err)

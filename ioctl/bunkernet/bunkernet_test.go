@@ -15,53 +15,13 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/stretchr/testify/require"
 
 	bn "github.com/iotexproject/iotex-core/v2/pkg/bunkernet"
+	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet/account"
 	"github.com/iotexproject/iotex-core/v2/pkg/rv64im"
 )
-
-func abcKeygen(secret []byte) []byte {
-	h := sha256.New()
-	h.Write([]byte("ABC-PK-v1"))
-	h.Write(secret)
-	return h.Sum(nil)
-}
-
-func abcSign(secret, pk, digest []byte) []byte {
-	rh := sha256.New()
-	rh.Write([]byte("ABC-NONCE-v1"))
-	rh.Write(secret)
-	rh.Write(digest)
-	r := rh.Sum(nil)
-
-	th := sha256.New()
-	th.Write([]byte("ABC-SIG-v1"))
-	th.Write(pk)
-	th.Write(digest)
-	th.Write(r)
-	tag := th.Sum(nil)
-
-	sig := make([]byte, 64)
-	copy(sig[:32], r)
-	copy(sig[32:], tag)
-	return sig
-}
-
-func abcForge(pk, digest []byte) []byte {
-	r := bytes.Repeat([]byte{0x42}, 32)
-	th := sha256.New()
-	th.Write([]byte("ABC-SIG-v1"))
-	th.Write(pk)
-	th.Write(digest)
-	th.Write(r)
-	tag := th.Sum(nil)
-
-	sig := make([]byte, 64)
-	copy(sig[:32], r)
-	copy(sig[32:], tag)
-	return sig
-}
 
 func loadFixtureModule(t *testing.T, rel string) []byte {
 	t.Helper()
@@ -276,17 +236,16 @@ func TestHashCollisionFullLifecycle(t *testing.T) {
 }
 
 func TestABCSupplierTemplateFullLifecycle(t *testing.T) {
-	abcPath := filepath.Clean("../../sdk/bunkernet-supplier-template/build/abc.bin")
-	code, err := os.ReadFile(abcPath)
-	if err != nil {
-		t.Skipf("pre-built %s not present (run sdk/bunkernet-supplier-template/build.sh to enable): %v", abcPath, err)
-	}
-
 	r := require.New(t)
+	abcPath := filepath.Clean("../../sdk/bunkernet-supplier-template/testdata/abc.bin")
+	code, err := os.ReadFile(abcPath)
+	r.NoError(err)
+	r.Equal(account.ABCTemplateCodeHash, crypto.Keccak256Hash(code))
+
 	secret := []byte("bunkernet-abc-demo-secret-key-01")
-	pk := abcKeygen(secret)
+	pk := account.ABCPublicKey(secret)
 	msgDigest := sha256.Sum256([]byte("hello-bunkernet-abc"))
-	sig := abcSign(secret, pk, msgDigest[:])
+	sig := account.ABCSign(secret, msgDigest)
 
 	// 1. Test-sandbox local (positive + 1-bit flipped digest + 1-bit flipped sig)
 	st, err := RunSandboxTest(SandboxTestParams{
@@ -338,9 +297,9 @@ func TestABCSupplierTemplateFullLifecycle(t *testing.T) {
 	pubRes, err := PublishCipher(PublishCipherParams{
 		Code:           code,
 		WitnessMode:    "forgery",
-		PubKeyMinBytes: 32,
-		PubKeyMaxBytes: 32,
-		SigMaxBytes:    64,
+		PubKeyMinBytes: account.ABCPubKeySize,
+		PubKeyMaxBytes: account.ABCPubKeySize,
+		SigMaxBytes:    account.ABCSigSize,
 		CorpusURI:      "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 		PubKey:         pk,
 		SigA:           sig,
@@ -350,7 +309,9 @@ func TestABCSupplierTemplateFullLifecycle(t *testing.T) {
 	r.Equal("SELF_TEST_READY", pubRes.SelfTestStatus)
 	r.Equal(uint16(0x8000), pubRes.SchemeID)
 
-	// 3. Reserve + Create Signature Vault
+	// 3. Reserve + Create Signature Vault (using a separate key pair for OTS hygiene)
+	vaultSecret := []byte("bunkernet-abc-vault-secret-02")
+	vaultPK := account.ABCPublicKey(vaultSecret)
 	lockUntil := backend.Height + bn.MinLockBlocks + 500
 	resv, err := CreateVault(CreateVaultParams{
 		Phase:          "reserve",
@@ -358,16 +319,16 @@ func TestABCSupplierTemplateFullLifecycle(t *testing.T) {
 		WitnessMode:    "forgery",
 		Creator:        creator,
 		LockUntilBlock: lockUntil,
-		PubKey:         pk,
+		PubKey:         vaultPK,
 	}, backend)
 	r.NoError(err)
 	backend.AdvanceBlocks(25)
 
 	ah, err := backend.BlockHash(resv.AnchorBlock)
 	r.NoError(err)
-	digA, digB := bn.SelfTestDigests(backend.ChainIDVal, pubRes.SchemeID, ah, pk)
-	sigA := abcSign(secret, pk, digA[:])
-	sigB := abcSign(secret, pk, digB[:])
+	digA, digB := bn.SelfTestDigests(backend.ChainIDVal, pubRes.SchemeID, ah, vaultPK)
+	sigA := account.ABCSign(vaultSecret, digA)
+	sigB := account.ABCSign(vaultSecret, digB)
 
 	vaultRes, err := CreateVault(CreateVaultParams{
 		Phase:          "create",
@@ -377,7 +338,7 @@ func TestABCSupplierTemplateFullLifecycle(t *testing.T) {
 		BountyRau:      bn.MinBountyStake,
 		LockUntilBlock: lockUntil,
 		AnchorBlock:    resv.AnchorBlock,
-		PubKey:         pk,
+		PubKey:         vaultPK,
 		SigA:           sigA,
 		SigB:           sigB,
 		CorpusURI:      "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -385,34 +346,31 @@ func TestABCSupplierTemplateFullLifecycle(t *testing.T) {
 	r.NoError(err)
 	r.Equal(uint64(1), vaultRes.VaultID)
 
-	// 4. Whitehat computes TargetDigest, forges ABC signature, commits & reveals break
+	// 4. Challenger attempts to forge without secret seed: submit-break and reveal-break MUST FAIL.
 	backend.Caller = challenger
-	v, err := QueryVault(backend, vaultRes.VaultID)
+	forgedGuess := bytes.Repeat([]byte{0x42}, account.ABCSigSize)
+	ticketRes, err := SubmitBreak(vaultRes.VaultID, bn.MinAttackTicketFee, forgedGuess, false, backend)
 	r.NoError(err)
-	td := bn.TargetDigest(backend.ChainIDVal, v, challenger)
-	forged := abcForge(pk, td[:])
+	r.True(ticketRes.HasReturnResult)
+	r.False(ticketRes.BreakSucceeded)
 
 	commitRes, err := CommitBreak(CommitBreakParams{
 		VaultID: vaultRes.VaultID,
 		Caller:  challenger,
-		Proof:   forged,
+		Proof:   forgedGuess,
 	}, backend)
 	r.NoError(err)
-	r.Equal(uint64(1), commitRes.CommitID)
-	r.Equal(EncodeHex(td[:]), commitRes.TargetDigest)
-
 	salt, err := DecodeHex32(commitRes.Salt)
 	r.NoError(err)
 	backend.AdvanceBlocks(24)
 
-	_, err = RevealBreak(vaultRes.VaultID, commitRes.CommitID, salt, forged, false, backend)
-	r.NoError(err)
+	_, err = RevealBreak(vaultRes.VaultID, commitRes.CommitID, salt, forgedGuess, false, backend)
+	r.Error(err)
 
 	statusRep, err := QueryStatus(backend, &pubRes.SchemeID, &vaultRes.VaultID, nil)
 	r.NoError(err)
-	r.Equal("Broken", statusRep.Vault.Status)
-	r.Equal("10000", statusRep.Vault.WinnerEscrowIOTX)
-	r.Equal(challenger.Hex(), statusRep.Vault.Winner)
+	r.Equal("Active", statusRep.Vault.Status)
+	r.False(statusRep.Scheme.Quarantined)
 }
 
 type stubReceiptClient struct {

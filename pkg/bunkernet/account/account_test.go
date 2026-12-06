@@ -10,7 +10,9 @@ import (
 	"crypto/sha256"
 	"math/big"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -24,6 +26,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet"
+	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto"
+	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/signer"
 	"github.com/iotexproject/iotex-core/v2/pkg/rv64im"
 )
 
@@ -65,54 +69,157 @@ func (b *gethStateBackend) ActiveDelegateSnapshot() (uint64, [32]byte, [24]bunke
 	return 0, [32]byte{}, [24]bunkernet.DelegateKeyInfo{}, false
 }
 
-func abcKeygen(secret []byte) []byte {
-	h := sha256.New()
-	h.Write([]byte("ABC-PK-v1"))
-	h.Write(secret)
-	return h.Sum(nil)
-}
-
-func abcSign(secret, pk, digest []byte) []byte {
-	rh := sha256.New()
-	rh.Write([]byte("ABC-NONCE-v1"))
-	rh.Write(secret)
-	rh.Write(digest)
-	rBytes := rh.Sum(nil)
-
-	th := sha256.New()
-	th.Write([]byte("ABC-SIG-v1"))
-	th.Write(pk)
-	th.Write(digest)
-	th.Write(rBytes)
-	tag := th.Sum(nil)
-
-	sig := make([]byte, 64)
-	copy(sig[:32], rBytes)
-	copy(sig[32:], tag)
-	return sig
-}
-
-func TestArtifactsAndDigestParity(t *testing.T) {
-	require.NotEmpty(t, AccountBytecode)
-	require.NotEmpty(t, AccountRuntimeBytecode)
-	require.NotEmpty(t, FactoryBytecode)
-	require.LessOrEqual(t, len(AccountRuntimeBytecode), 24576)
-	require.LessOrEqual(t, len(FactoryBytecode), 24576)
-
-	_, err := IntentDigest(4691, common.Address{}, common.Address{}, big.NewInt(-1), nil, 0, 0)
-	require.ErrorIs(t, err, ErrInvalidValue)
-	_, err = PackExecuteWithCipher(common.Address{}, big.NewInt(-1), nil, 0, nil)
-	require.ErrorIs(t, err, ErrInvalidValue)
-
-	// Set up an in-memory geth EVM with BunkerNet precompiles at 0x670001 and 0x64000B.
-	sdb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+func TestABCFixtureParityAndBuild(t *testing.T) {
+	pkgBin, err := os.ReadFile(filepath.Join("testdata", "abc.bin"))
 	require.NoError(t, err)
-	caller := common.HexToAddress("0x1000000000000000000000000000000000000001")
-	recipient := common.HexToAddress("0x2000000000000000000000000000000000000002")
-	sdb.AddBalance(caller, uint256.NewInt(1e18), tracing.BalanceChangeUnspecified)
+	sdkDir := filepath.Join("..", "..", "..", "sdk", "bunkernet-supplier-template")
+	sdkBin, err := os.ReadFile(filepath.Join(sdkDir, "testdata", "abc.bin"))
+	require.NoError(t, err)
 
-	cfg := *params.AllDevChainProtocolChanges
-	cfg.ChainID = big.NewInt(int64(bunkernet.BunkerNetEVMChainID))
+	pkgSum := sha256.Sum256(pkgBin)
+	sdkSum := sha256.Sum256(sdkBin)
+	require.Equal(t, sdkSum, pkgSum, "pkg/bunkernet/account/testdata/abc.bin must match sdk/bunkernet-supplier-template/testdata/abc.bin")
+	require.NoError(t, rv64im.ValidateCode(pkgBin))
+
+	if tc, pinned, ok := selectRV64IMToolchain(); ok {
+		cmd := exec.Command("./build.sh")
+		cmd.Dir = sdkDir
+		if tc != "" {
+			cmd.Env = append(os.Environ(), "RUSTUP_TOOLCHAIN="+tc)
+		}
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "build.sh failed: %s", string(out))
+		builtBin, err := os.ReadFile(filepath.Join(sdkDir, "build", "abc.bin"))
+		require.NoError(t, err)
+		require.NoError(t, rv64im.ValidateCode(builtBin))
+		if pinned {
+			require.Equal(t, sdkSum, sha256.Sum256(builtBin), "rebuilt build/abc.bin must match checked-in testdata/abc.bin")
+		}
+		pkgBin = builtBin
+	}
+
+	secret := []byte("abc-wots-test-secret-01")
+	pk := ABCPublicKey(secret)
+	require.Len(t, pk, ABCPubKeySize)
+	digest := sha256.Sum256([]byte("abc-wots-test-message"))
+	sig := ABCSign(secret, digest)
+	require.Len(t, sig, ABCSigSize)
+	require.True(t, ABCVerifyLocal(pk, digest, sig))
+
+	frame, err := rv64im.EncodeInputFrame(rv64im.SelectorVerify, pk, digest[:], sig)
+	require.NoError(t, err)
+	res := rv64im.Execute(pkgBin, frame, rv64im.MaxVerifyGasMainnet)
+	require.True(t, res.Success, "trap: %v", res.Trap)
+	require.True(t, res.Valid)
+	require.Less(t, res.GasUsed, uint64(rv64im.MaxVerifyGasMainnet))
+	t.Logf("WOTS-w16 abc.bin verify gas: %d (steps=%d, code=%d bytes)", res.GasUsed, res.Steps, len(pkgBin))
+
+	// Worst-case all-zero digest (maximum 990 WOTS chain steps) must also fit well within MaxVerifyGasMainnet.
+	zeroDigest := [32]byte{}
+	zeroSig := ABCSign(secret, zeroDigest)
+	zeroFrame, err := rv64im.EncodeInputFrame(rv64im.SelectorVerify, pk, zeroDigest[:], zeroSig)
+	require.NoError(t, err)
+	zeroRes := rv64im.Execute(pkgBin, zeroFrame, rv64im.MaxVerifyGasMainnet)
+	require.True(t, zeroRes.Success && zeroRes.Valid, "trap: %v", zeroRes.Trap)
+	require.Less(t, zeroRes.GasUsed, uint64(rv64im.MaxVerifyGasMainnet))
+	t.Logf("WOTS-w16 abc.bin worst-case verify gas: %d (steps=%d)", zeroRes.GasUsed, zeroRes.Steps)
+
+	// Naive forgery attempts without the secret seed must fail.
+	forgedZero := make([]byte, ABCSigSize)
+	badFrame, err := rv64im.EncodeInputFrame(rv64im.SelectorVerify, pk, digest[:], forgedZero)
+	require.NoError(t, err)
+	badRes := rv64im.Execute(pkgBin, badFrame, rv64im.MaxVerifyGasMainnet)
+	require.True(t, badRes.Success)
+	require.False(t, badRes.Valid)
+
+	// Old toy-ABC style forgery (r || tag) must fail length/verification.
+	forgedToy := make([]byte, 64)
+	toyFrame, err := rv64im.EncodeInputFrame(rv64im.SelectorVerify, pk, digest[:], forgedToy)
+	require.NoError(t, err)
+	toyRes := rv64im.Execute(pkgBin, toyFrame, rv64im.MaxVerifyGasMainnet)
+	require.True(t, toyRes.Success)
+	require.False(t, toyRes.Valid)
+
+	// Verify the checked-in README sample test vector against abc.bin.
+	sampleSigRaw, err := os.ReadFile(filepath.Join(sdkDir, "testdata", "abc.sig.hex"))
+	require.NoError(t, err)
+	sampleSig := common.FromHex(strings.TrimSpace(string(sampleSigRaw)))
+	require.Len(t, sampleSig, ABCSigSize)
+	samplePK := common.FromHex("0x81e4d0ef4ff23d2c4449e02feeeb4670aa4e58478b6c00112dadf3343d29edd1")
+	sampleDig := common.HexToHash("0x9a0ab1d6b9c121804409a011120cc40693e4bdb271da5b14818f2e0164353cb2")
+	sampleFrame, err := rv64im.EncodeInputFrame(rv64im.SelectorVerify, samplePK, sampleDig[:], sampleSig)
+	require.NoError(t, err)
+	sampleRes := rv64im.Execute(pkgBin, sampleFrame, rv64im.MaxVerifyGasMainnet)
+	require.True(t, sampleRes.Success && sampleRes.Valid, "README sample vector failed: trap=%v", sampleRes.Trap)
+
+	// 1-bit flip in signature must fail.
+	flipped := bytes.Clone(sig)
+	flipped[0] ^= 1
+	flipFrame, err := rv64im.EncodeInputFrame(rv64im.SelectorVerify, pk, digest[:], flipped)
+	require.NoError(t, err)
+	flipRes := rv64im.Execute(pkgBin, flipFrame, rv64im.MaxVerifyGasMainnet)
+	require.True(t, flipRes.Success)
+	require.False(t, flipRes.Valid)
+}
+
+const pinnedABCNightlyToolchain = "nightly-2026-03-18"
+
+func selectRV64IMToolchain() (toolchain string, pinned bool, ok bool) {
+	for _, bin := range []string{"cargo", "rustup", "rustc"} {
+		if _, err := exec.LookPath(bin); err != nil {
+			return "", false, false
+		}
+	}
+	if listOut, err := exec.Command("rustup", "toolchain", "list").Output(); err == nil &&
+		strings.Contains(string(listOut), pinnedABCNightlyToolchain) &&
+		rv64imToolchainReady(pinnedABCNightlyToolchain) {
+		return pinnedABCNightlyToolchain, true, true
+	}
+	if rv64imToolchainReady("") {
+		verOut, _ := exec.Command("rustc", "--version").Output()
+		isPinnedVer := strings.Contains(string(verOut), "1.96.0-nightly (91021ccc7")
+		return "", isPinnedVer, true
+	}
+	return "", false, false
+}
+
+func rv64imToolchainReady(tc string) bool {
+	withTC := func(name string, args ...string) *exec.Cmd {
+		cmd := exec.Command(name, args...)
+		if tc != "" {
+			cmd.Env = append(os.Environ(), "RUSTUP_TOOLCHAIN="+tc)
+		}
+		return cmd
+	}
+	verOut, err := withTC("rustc", "--version").Output()
+	if err != nil || !strings.Contains(string(verOut), "nightly") {
+		return false
+	}
+	tgtOut, err := withTC("rustup", "target", "list", "--installed").Output()
+	if err != nil || !strings.Contains(string(tgtOut), "riscv64imac-unknown-none-elf") {
+		return false
+	}
+	compOut, err := withTC("rustup", "component", "list", "--installed").Output()
+	if err != nil || !strings.Contains(string(compOut), "rust-src") {
+		return false
+	}
+	sysrootOut, err := withTC("rustc", "--print", "sysroot").Output()
+	if err == nil {
+		sysroot := strings.TrimSpace(string(sysrootOut))
+		if matches, _ := filepath.Glob(filepath.Join(sysroot, "lib", "rustlib", "*", "bin", "llvm-objcopy")); len(matches) > 0 {
+			return true
+		}
+	}
+	if _, err := exec.LookPath("llvm-objcopy"); err == nil {
+		return true
+	}
+	_, err = exec.LookPath("rust-objcopy")
+	return err == nil
+}
+
+func configureAccountTestEVM(sdb *state.StateDB, caller common.Address, cfg vm.Config) *vm.EVM {
+	chainCfg := *params.AllDevChainProtocolChanges
+	chainCfg.ChainID = big.NewInt(int64(bunkernet.BunkerNetEVMChainID))
 
 	evm := vm.NewEVM(vm.BlockContext{
 		BlockNumber: big.NewInt(100),
@@ -125,11 +232,11 @@ func TestArtifactsAndDigestParity(t *testing.T) {
 			db.SubBalance(sender, amount, tracing.BalanceChangeTransfer)
 			db.AddBalance(recipient, amount, tracing.BalanceChangeTransfer)
 		},
-	}, sdb, &cfg, vm.Config{})
+	}, sdb, &chainCfg, cfg)
 
 	backend := &gethStateBackend{db: sdb, chainID: bunkernet.BunkerNetEVMChainID, height: 100}
 	evm.SetPrecompiles(vm.PrecompiledContracts{
-		common.BytesToAddress([]byte{2}): vm.PrecompiledContractsCancun[common.BytesToAddress([]byte{2})], // sha256
+		common.BytesToAddress([]byte{2}): vm.PrecompiledContractsCancun[common.BytesToAddress([]byte{2})],
 		bunkernet.AddrCipherRegistry: &bunkernet.CipherRegistry{
 			Backend:     backend,
 			Context:     bunkernet.CallContext{Caller: caller, To: bunkernet.AddrCipherRegistry},
@@ -140,19 +247,45 @@ func TestArtifactsAndDigestParity(t *testing.T) {
 			IsBunkerNet: true,
 		},
 	})
+	return evm
+}
 
-	// Register ABC RV64IM module.
+func newAccountTestEVM(t *testing.T, caller common.Address) (*vm.EVM, *state.StateDB) {
+	t.Helper()
+	sdb, err := state.New(types.EmptyRootHash, state.NewDatabaseForTesting())
+	require.NoError(t, err)
+	sdb.AddBalance(caller, uint256.MustFromBig(new(big.Int).Mul(big.NewInt(100), big.NewInt(1e18))), tracing.BalanceChangeUnspecified)
+	return configureAccountTestEVM(sdb, caller, vm.Config{}), sdb
+}
+
+func TestArtifactsAndDigestParity(t *testing.T) {
+	require.NotEmpty(t, AccountBytecode)
+	require.NotEmpty(t, AccountRuntimeBytecode)
+	require.NotEmpty(t, FactoryBytecode)
+	require.LessOrEqual(t, len(AccountRuntimeBytecode), 24576)
+	require.LessOrEqual(t, len(FactoryBytecode), 49152)
+
+	_, err := IntentDigest(4691, common.Address{}, common.Address{}, big.NewInt(-1), nil, 0, 0)
+	require.ErrorIs(t, err, ErrInvalidValue)
+	_, err = PackExecuteWithCipher(common.Address{}, big.NewInt(-1), nil, 0, nil)
+	require.ErrorIs(t, err, ErrInvalidValue)
+
+	caller := common.HexToAddress("0x1000000000000000000000000000000000000001")
+	recipient := common.HexToAddress("0x2000000000000000000000000000000000000002")
+	evm, sdb := newAccountTestEVM(t, caller)
+
+	// Register WOTS-w16 ABC module and a Hash module on 0x670001.
 	abcCode, err := os.ReadFile(filepath.Join("testdata", "abc.bin"))
 	require.NoError(t, err)
 	regData, err := bunkernet.PackRegistryCall(
 		"registerArenaScheme",
 		uint8(bunkernet.Signature),
 		abcCode,
-		uint32(32),
-		uint32(32),
-		uint32(64),
+		uint32(ABCPubKeySize),
+		uint32(ABCPubKeySize),
+		uint32(ABCSigSize),
 		uint64(rv64im.MaxVerifyGasMainnet),
-		"sha256:abc",
+		"sha256:abc-wots",
 	)
 	require.NoError(t, err)
 	regOut, _, err := evm.Call(caller, bunkernet.AddrCipherRegistry, regData, 5_000_000, new(uint256.Int))
@@ -160,13 +293,68 @@ func TestArtifactsAndDigestParity(t *testing.T) {
 	schemeID := uint16(new(big.Int).SetBytes(regOut).Uint64())
 	require.Equal(t, uint16(0x8000), schemeID)
 
+	canaryHashCode, err := os.ReadFile(filepath.Join("..", "..", "rv64im", "testdata", "canary_hash.bin"))
+	require.NoError(t, err)
+	regHashData, err := bunkernet.PackRegistryCall(
+		"registerArenaScheme",
+		uint8(bunkernet.Hash),
+		canaryHashCode,
+		uint32(0),
+		uint32(0),
+		uint32(0),
+		uint64(rv64im.MaxVerifyGasMainnet),
+		"sha256:canary-hash",
+	)
+	require.NoError(t, err)
+	regHashOut, _, err := evm.Call(caller, bunkernet.AddrCipherRegistry, regHashData, 5_000_000, new(uint256.Int))
+	require.NoError(t, err)
+	hashSchemeID := uint16(new(big.Int).SetBytes(regHashOut).Uint64())
+	require.Equal(t, uint16(0x8001), hashSchemeID)
+
 	// Deploy CipherAccountFactory.
 	_, factoryAddr, _, err := evm.Create(caller, FactoryBytecode, 10_000_000, new(uint256.Int))
 	require.NoError(t, err)
 
-	pk := abcKeygen([]byte("abc-secret"))
+	acctImplCall, err := PackFactoryAccountImplementation()
+	require.NoError(t, err)
+	acctImplOut, _, err := evm.StaticCall(caller, factoryAddr, acctImplCall, 100_000)
+	require.NoError(t, err)
+	acctImplAddr, err := UnpackFactoryAddress("accountImplementation", acctImplOut)
+	require.NoError(t, err)
+	require.Equal(t, crypto.CreateAddress(factoryAddr, 1), acctImplAddr)
+
+	implCall, err := PackFactoryImplementation()
+	require.NoError(t, err)
+	implOut, _, err := evm.StaticCall(caller, factoryAddr, implCall, 100_000)
+	require.NoError(t, err)
+	implAddr, err := UnpackFactoryAddress("implementation", implOut)
+	require.NoError(t, err)
+	require.Equal(t, crypto.CreateAddress(factoryAddr, 2), implAddr)
+
+	pk := ABCPublicKey([]byte("abc-secret"))
 	recPKHash := crypto.Keccak256Hash([]byte("recovery-pk"))
 	salt := crypto.Keccak256Hash([]byte("salt-1"))
+
+	// Registry validation: reject unregistered, Hash-kind, or wrong-length pubkey on createAccount.
+	badCreateUnreg, err := PackFactoryCreateAccount(0x9999, pk, bunkernet.SchemeSLHDSA192s, recPKHash, salt)
+	require.NoError(t, err)
+	_, _, err = evm.Call(caller, factoryAddr, badCreateUnreg, 2_000_000, new(uint256.Int))
+	require.Error(t, err)
+
+	badCreateHash, err := PackFactoryCreateAccount(hashSchemeID, pk, bunkernet.SchemeSLHDSA192s, recPKHash, salt)
+	require.NoError(t, err)
+	_, _, err = evm.Call(caller, factoryAddr, badCreateHash, 2_000_000, new(uint256.Int))
+	require.Error(t, err)
+
+	badCreateLen, err := PackFactoryCreateAccount(schemeID, []byte{1, 2, 3}, bunkernet.SchemeSLHDSA192s, recPKHash, salt)
+	require.NoError(t, err)
+	_, _, err = evm.Call(caller, factoryAddr, badCreateLen, 2_000_000, new(uint256.Int))
+	require.Error(t, err)
+
+	badCreateRecHash, err := PackFactoryCreateAccount(schemeID, pk, hashSchemeID, recPKHash, salt)
+	require.NoError(t, err)
+	_, _, err = evm.Call(caller, factoryAddr, badCreateRecHash, 2_000_000, new(uint256.Int))
+	require.Error(t, err)
 
 	// Verify CREATE2 address parity (Go vs Solidity).
 	predictedGo, err := ComputeCreate2Address(factoryAddr, schemeID, pk, bunkernet.SchemeSLHDSA192s, recPKHash, salt)
@@ -179,16 +367,21 @@ func TestArtifactsAndDigestParity(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, predictedGo, predictedSol)
 
-	// Create account and fund it.
+	// Create 45-byte EIP-1167 clone and assert < 200k total deployment gas!
 	createData, err := PackFactoryCreateAccount(schemeID, pk, bunkernet.SchemeSLHDSA192s, recPKHash, salt)
 	require.NoError(t, err)
-	createOut, _, err := evm.Call(caller, factoryAddr, createData, 5_000_000, uint256.NewInt(1e17))
+	const deployGasLimit = uint64(5_000_000)
+	createOut, leftGas, err := evm.Call(caller, factoryAddr, createData, deployGasLimit, uint256.NewInt(1e17))
 	require.NoError(t, err)
+	deployGasUsed := deployGasLimit - leftGas
+	t.Logf("EIP-1167 clone createAccount gasUsed=%d", deployGasUsed)
+	require.Less(t, deployGasUsed, uint64(200_000), "EIP-1167 clone deployment must stay under 200k gas")
 	createdAddr, err := UnpackFactoryAddress("createAccount", createOut)
 	require.NoError(t, err)
 	require.Equal(t, predictedGo, createdAddr)
+	require.Len(t, sdb.GetCode(createdAddr), 45)
 
-	// Verify IntentDigest, RotateDigest, and ERC1271Digest parity (Go vs Solidity).
+	// Verify all domain-separated digests (Go vs Solidity).
 	callData := []byte{0xde, 0xad, 0xbe, 0xef}
 	val := big.NewInt(12345)
 	goIntent, err := IntentDigest(bunkernet.BunkerNetEVMChainID, createdAddr, recipient, val, callData, 0, 1700001000)
@@ -201,6 +394,30 @@ func TestArtifactsAndDigestParity(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, goIntent, solIntent)
 
+	batchCalls := []Call{
+		{To: recipient, Value: big.NewInt(100), Data: []byte{0x01}},
+		{To: caller, Value: big.NewInt(0), Data: []byte{0x02, 0x03}},
+	}
+	goBatch, err := BatchDigest(bunkernet.BunkerNetEVMChainID, createdAddr, batchCalls, 7, 1700001234)
+	require.NoError(t, err)
+	batchDigestCall, err := PackGetBatchDigest(batchCalls, 7, 1700001234)
+	require.NoError(t, err)
+	batchOut, _, err := evm.StaticCall(caller, createdAddr, batchDigestCall, 1_000_000)
+	require.NoError(t, err)
+	solBatch, err := UnpackBytes32Output("getBatchDigest", batchOut)
+	require.NoError(t, err)
+	require.Equal(t, goBatch, solBatch)
+
+	goDeploy, err := DeployDigest(bunkernet.BunkerNetEVMChainID, createdAddr, big.NewInt(5), []byte{0x60, 0x00}, salt, true, 3, 1700001500)
+	require.NoError(t, err)
+	deployDigestCall, err := PackGetDeployDigest(big.NewInt(5), []byte{0x60, 0x00}, salt, true, 3, 1700001500)
+	require.NoError(t, err)
+	deployOut, _, err := evm.StaticCall(caller, createdAddr, deployDigestCall, 1_000_000)
+	require.NoError(t, err)
+	solDeploy, err := UnpackBytes32Output("getDeployDigest", deployOut)
+	require.NoError(t, err)
+	require.Equal(t, goDeploy, solDeploy)
+
 	newPK := bytes.Repeat([]byte{0xab}, 48)
 	goRot := RotateDigest(bunkernet.BunkerNetEVMChainID, createdAddr, 1, bunkernet.SchemeSLHDSA192s, newPK, 1700002000)
 	rotCall, err := PackGetRotateDigest(bunkernet.SchemeSLHDSA192s, newPK, 1, 1700002000)
@@ -210,6 +427,24 @@ func TestArtifactsAndDigestParity(t *testing.T) {
 	solRot, err := UnpackBytes32Output("getRotateDigest", rotOut)
 	require.NoError(t, err)
 	require.Equal(t, goRot, solRot)
+
+	goRotRec := RotateRecoveryDigest(bunkernet.BunkerNetEVMChainID, createdAddr, 2, bunkernet.SchemeSLHDSA192s, recPKHash, 1700003000)
+	rotRecCall, err := PackGetRotateRecoveryDigest(bunkernet.SchemeSLHDSA192s, recPKHash, 2, 1700003000)
+	require.NoError(t, err)
+	rotRecOut, _, err := evm.StaticCall(caller, createdAddr, rotRecCall, 1_000_000)
+	require.NoError(t, err)
+	solRotRec, err := UnpackBytes32Output("getRotateRecoveryDigest", rotRecOut)
+	require.NoError(t, err)
+	require.Equal(t, goRotRec, solRotRec)
+
+	goRepRec := ReplaceRecoveryDigest(bunkernet.BunkerNetEVMChainID, createdAddr, 2, bunkernet.SchemeSLHDSA192s, recPKHash, 1700003000)
+	repRecCall, err := PackGetReplaceRecoveryDigest(bunkernet.SchemeSLHDSA192s, recPKHash, 2, 1700003000)
+	require.NoError(t, err)
+	repRecOut, _, err := evm.StaticCall(caller, createdAddr, repRecCall, 1_000_000)
+	require.NoError(t, err)
+	solRepRec, err := UnpackBytes32Output("getReplaceRecoveryDigest", repRecOut)
+	require.NoError(t, err)
+	require.Equal(t, goRepRec, solRepRec)
 
 	appHash := crypto.Keccak256Hash([]byte("permit-order"))
 	goERC := ERC1271Digest(bunkernet.BunkerNetEVMChainID, createdAddr, appHash)
@@ -221,16 +456,36 @@ func TestArtifactsAndDigestParity(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, goERC, solERC)
 
-	// Verify executeWithCipher via ABC signature and 0x64000B -> RV64IM.
-	sig := abcSign([]byte("abc-secret"), pk, goIntent[:])
+	userOpHash := crypto.Keccak256Hash([]byte("userop-1"))
+	goUOp := UserOpDigest(bunkernet.BunkerNetEVMChainID, createdAddr, userOpHash)
+	uopCall, err := PackGetUserOpDigest(userOpHash)
+	require.NoError(t, err)
+	uopOut, _, err := evm.StaticCall(caller, createdAddr, uopCall, 1_000_000)
+	require.NoError(t, err)
+	solUOp, err := UnpackBytes32Output("getUserOpDigest", uopOut)
+	require.NoError(t, err)
+	require.Equal(t, goUOp, solUOp)
+
+	goInit7702, err := EIP7702InitDigest(bunkernet.BunkerNetEVMChainID, createdAddr, schemeID, pk, bunkernet.SchemeSLHDSA192s, recPKHash, 1700004000)
+	require.NoError(t, err)
+	init7702Call, err := PackGetEIP7702InitDigest(schemeID, pk, bunkernet.SchemeSLHDSA192s, recPKHash, 1700004000)
+	require.NoError(t, err)
+	init7702Out, _, err := evm.StaticCall(caller, createdAddr, init7702Call, 1_000_000)
+	require.NoError(t, err)
+	solInit7702, err := UnpackBytes32Output("getEIP7702InitDigest", init7702Out)
+	require.NoError(t, err)
+	require.Equal(t, goInit7702, solInit7702)
+
+	// Verify executeWithCipher via WOTS-w16 ABC signature and 0x64000B -> RV64IM.
+	sig := ABCSign([]byte("abc-secret"), goIntent)
 	execCall, err := PackExecuteWithCipher(recipient, val, callData, 1700001000, sig)
 	require.NoError(t, err)
 	_, _, err = evm.Call(caller, createdAddr, execCall, 5_000_000, new(uint256.Int))
 	require.NoError(t, err)
 	require.Equal(t, uint256.NewInt(12345), sdb.GetBalance(recipient))
 
-	// Verify ERC-1271 isValidSignature via ABC.
-	ercSig := abcSign([]byte("abc-secret"), pk, goERC[:])
+	// Verify ERC-1271 isValidSignature via WOTS-w16 ABC (fresh secret or single-sig parity check).
+	ercSig := ABCSign([]byte("abc-secret"), goERC)
 	isValidCall, err := PackIsValidSignature(appHash, ercSig)
 	require.NoError(t, err)
 	isValidOut, _, err := evm.StaticCall(caller, createdAddr, isValidCall, 5_000_000)
@@ -239,15 +494,123 @@ func TestArtifactsAndDigestParity(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, ERC1271MagicValue, magic)
 
-	// Verify factory.implementation() is locked against unauthorized initialization.
-	implCall, err := PackFactoryImplementation()
+	// Verify ERC-165 supportsInterface.
+	for _, iid := range [][4]byte{ERC165InterfaceID, ERC1271MagicValue, ERC721ReceiverMagic, ERC1155ReceiverInterfaceID} {
+		supCall, err := PackSupportsInterface(iid)
+		require.NoError(t, err)
+		supOut, _, err := evm.StaticCall(caller, createdAddr, supCall, 100_000)
+		require.NoError(t, err)
+		supported, err := UnpackBoolOutput("supportsInterface", supOut)
+		require.NoError(t, err)
+		require.True(t, supported)
+	}
+
+	// Verify malformed 1-byte signature on SLH-DSA account returns ERC1271InvalidValue cheaply (< 60k gas).
+	slhKey, err := signer.NewKeyFromSeeds(pqcrypto.AlgSLHDSA192s, bytes.Repeat([]byte{0x11}, signer.SeedSize(pqcrypto.AlgSLHDSA192s)))
 	require.NoError(t, err)
-	implOut, _, err := evm.StaticCall(caller, factoryAddr, implCall, 100_000)
+	slhPK := slhKey.PublicKey().Bytes()
+	slhCreate, err := PackFactoryCreateAccount(bunkernet.SchemeSLHDSA192s, slhPK, 0, [32]byte{}, salt)
 	require.NoError(t, err)
-	implAddr, err := UnpackFactoryAddress("implementation", implOut)
+	slhOut, _, err := evm.Call(caller, factoryAddr, slhCreate, 2_000_000, new(uint256.Int))
 	require.NoError(t, err)
+	slhAcct, err := UnpackFactoryAddress("createAccount", slhOut)
+	require.NoError(t, err)
+
+	badSLHCall, err := PackIsValidSignature(appHash, []byte{0x01})
+	require.NoError(t, err)
+	const badSLHGas = uint64(5_000_000)
+	badSLHOut, badSLHLeft, err := evm.StaticCall(caller, slhAcct, badSLHCall, badSLHGas)
+	require.NoError(t, err)
+	badSLHMagic, err := UnpackBytes4Output("isValidSignature", badSLHOut)
+	require.NoError(t, err)
+	require.Equal(t, ERC1271InvalidValue, badSLHMagic)
+	require.Less(t, badSLHGas-badSLHLeft, uint64(60_000), "malformed SLH-DSA sig must fail cheaply before 0x64000B")
+
+	// Verify both singletons are locked against unauthorized initialization.
 	initCall, err := PackAccountInitialize(schemeID, pk, 0, [32]byte{})
 	require.NoError(t, err)
 	_, _, err = evm.Call(caller, implAddr, initCall, 500_000, new(uint256.Int))
 	require.Error(t, err)
+	_, _, err = evm.Call(caller, acctImplAddr, initCall, 500_000, new(uint256.Int))
+	require.Error(t, err)
+
+	// Verify ERC-4337 validateUserOp obeys ERC-7562 bundler opcode rules:
+	// - OP-012: GAS (0x5a) may ONLY be followed immediately by CALL/CALLCODE/DELEGATECALL/STATICCALL.
+	// - OP-011: banned environment/creation opcodes are never executed during validation.
+	// Note: WOTS-w16 key is OTS; create a fresh account for validateUserOp validation tracing.
+	uopSecret := []byte("erc7562-bundler-validation-secret")
+	uopPK := ABCPublicKey(uopSecret)
+	uopCreate, err := PackFactoryCreateAccount(schemeID, uopPK, 0, [32]byte{}, salt)
+	require.NoError(t, err)
+	uopCreateOut, _, err := evm.Call(caller, factoryAddr, uopCreate, 2_000_000, uint256.NewInt(1e16))
+	require.NoError(t, err)
+	uopAcct, err := UnpackFactoryAddress("createAccount", uopCreateOut)
+	require.NoError(t, err)
+
+	epAddr := CanonicalEntryPointV07
+	uopDigest := UserOpDigest(bunkernet.BunkerNetEVMChainID, uopAcct, userOpHash)
+	uopSig := ABCSign(uopSecret, uopDigest)
+	valCall, err := PackValidateUserOp(PackedUserOperation{
+		Sender:    uopAcct,
+		Nonce:     big.NewInt(0),
+		Signature: uopSig,
+	}, userOpHash, big.NewInt(1e15))
+	require.NoError(t, err)
+
+	var violations []string
+	prevOpByDepth := make(map[int]vm.OpCode)
+	banned7562 := map[vm.OpCode]bool{
+		vm.ORIGIN:       true,
+		vm.GASPRICE:     true,
+		vm.BLOCKHASH:    true,
+		vm.COINBASE:     true,
+		vm.TIMESTAMP:    true,
+		vm.NUMBER:       true,
+		vm.DIFFICULTY:   true,
+		vm.GASLIMIT:     true,
+		vm.BASEFEE:      true,
+		vm.SELFBALANCE:  true,
+		vm.CREATE:       true,
+		vm.CREATE2:      true,
+		vm.SELFDESTRUCT: true,
+	}
+	hooks := &tracing.Hooks{
+		OnOpcode: func(pc uint64, rawOp byte, gas, cost uint64, scope tracing.OpContext, rData []byte, depth int, opErr error) {
+			op := vm.OpCode(rawOp)
+			if prev, ok := prevOpByDepth[depth]; ok && prev == vm.GAS {
+				if op != vm.CALL && op != vm.CALLCODE && op != vm.DELEGATECALL && op != vm.STATICCALL {
+					violations = append(violations, "OP-012: standalone GAS before "+op.String())
+				}
+			}
+			if banned7562[op] {
+				violations = append(violations, "OP-011: banned opcode "+op.String())
+			}
+			prevOpByDepth[depth] = op
+		},
+		OnExit: func(depth int, output []byte, gasUsed uint64, exitErr error, reverted bool) {
+			delete(prevOpByDepth, depth)
+		},
+	}
+	tracedEVM := configureAccountTestEVM(sdb, caller, vm.Config{Tracer: hooks})
+	valOut, _, err := tracedEVM.Call(epAddr, uopAcct, valCall, 5_000_000, new(uint256.Int))
+	require.NoError(t, err)
+	valData, err := UnpackUint256Output("validateUserOp", valOut)
+	require.NoError(t, err)
+	require.Zero(t, valData.Uint64())
+	require.Empty(t, violations, "validateUserOp violated ERC-7562 bundler opcode rules: %v", violations)
+
+	// Also trace invalid signature validateUserOp returning validationData == 1.
+	badValCall, err := PackValidateUserOp(PackedUserOperation{
+		Sender:    uopAcct,
+		Nonce:     big.NewInt(0),
+		Signature: []byte{0x01},
+	}, userOpHash, big.NewInt(0))
+	require.NoError(t, err)
+	prevOpByDepth = make(map[int]vm.OpCode)
+	badValOut, _, err := tracedEVM.Call(epAddr, uopAcct, badValCall, 1_000_000, new(uint256.Int))
+	require.NoError(t, err)
+	badValData, err := UnpackUint256Output("validateUserOp", badValOut)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), badValData.Uint64())
+	require.Empty(t, violations, "invalid-sig validateUserOp violated ERC-7562 bundler opcode rules: %v", violations)
 }
