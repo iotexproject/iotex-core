@@ -123,9 +123,254 @@ const SHA256_K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-const SHA256_INIT: [u32; 8] = [
+pub const SHA256_INIT: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
+
+core::arch::global_asm!(
+    r#"
+.macro SHA_ROUND a, b, c, d, e, f, g, h, wi, koff
+    lwu   t0, \koff(a2)
+    addw  t0, t0, \h
+    addw  t0, t0, \wi
+    xor   t1, \f, \g
+    and   t1, t1, \e
+    xor   t1, t1, \g
+    addw  t0, t0, t1
+    srliw t1, \e, 6
+    slliw t2, \e, 26
+    or    t1, t1, t2
+    srliw t2, \e, 11
+    slliw a0, \e, 21
+    or    t2, t2, a0
+    xor   t1, t1, t2
+    srliw t2, \e, 25
+    slliw a0, \e, 7
+    or    t2, t2, a0
+    xor   t1, t1, t2
+    addw  t0, t0, t1
+    addw  \d, \d, t0
+    srliw t1, \a, 2
+    slliw t2, \a, 30
+    or    t1, t1, t2
+    srliw t2, \a, 13
+    slliw a0, \a, 19
+    or    t2, t2, a0
+    xor   t1, t1, t2
+    srliw t2, \a, 22
+    slliw a0, \a, 10
+    or    t2, t2, a0
+    xor   t1, t1, t2
+    or    t2, \a, \b
+    and   t2, t2, \c
+    and   a0, \a, \b
+    or    t2, t2, a0
+    addw  \h, t0, t1
+    addw  \h, \h, t2
+.endm
+
+.macro SHA_SCHED wi, w15, w7, w2
+    srliw t0, \w15, 7
+    slliw t1, \w15, 25
+    or    t0, t0, t1
+    srliw t1, \w15, 18
+    slliw t2, \w15, 14
+    or    t1, t1, t2
+    xor   t0, t0, t1
+    srliw t1, \w15, 3
+    xor   t0, t0, t1
+    addw  \wi, \wi, t0
+    addw  \wi, \wi, \w7
+    srliw t0, \w2, 17
+    slliw t1, \w2, 15
+    or    t0, t0, t1
+    srliw t1, \w2, 19
+    slliw t2, \w2, 13
+    or    t1, t1, t2
+    xor   t0, t0, t1
+    srliw t1, \w2, 10
+    xor   t0, t0, t1
+    addw  \wi, \wi, t0
+.endm
+
+.macro SHA_STEP a, b, c, d, e, f, g, h, wi, w15, w7, w2, koff
+    SHA_SCHED \wi, \w15, \w7, \w2
+    SHA_ROUND \a, \b, \c, \d, \e, \f, \g, \h, \wi, \koff
+.endm
+
+.section .text
+.global sha256_compress_asm
+sha256_compress_asm:
+    addi sp, sp, -128
+    sd   ra,   0(sp)
+    sd   gp,   8(sp)
+    sd   tp,  16(sp)
+    sd   s0,  24(sp)
+    sd   s1,  32(sp)
+    sd   s2,  40(sp)
+    sd   s3,  48(sp)
+    sd   s4,  56(sp)
+    sd   s5,  64(sp)
+    sd   s6,  72(sp)
+    sd   s7,  80(sp)
+    sd   s8,  88(sp)
+    sd   s9,  96(sp)
+    sd   s10, 104(sp)
+    sd   s11, 112(sp)
+    sd   a0,  120(sp)
+
+    lw   s0,  0(a0)
+    lw   s1,  4(a0)
+    lw   s2,  8(a0)
+    lw   s3, 12(a0)
+    lw   s4, 16(a0)
+    lw   s5, 20(a0)
+    lw   s6, 24(a0)
+    lw   s7, 28(a0)
+
+    lw   s8,   0(a1)
+    lw   s9,   4(a1)
+    lw   s10,  8(a1)
+    lw   s11, 12(a1)
+    lw   a3,  16(a1)
+    lw   a4,  20(a1)
+    lw   a5,  24(a1)
+    lw   a6,  28(a1)
+    lw   a7,  32(a1)
+    lw   t3,  36(a1)
+    lw   t4,  40(a1)
+    lw   t5,  44(a1)
+    lw   t6,  48(a1)
+    lw   gp,  52(a1)
+    lw   tp,  56(a1)
+    lw   ra,  60(a1)
+
+    SHA_ROUND s0, s1, s2, s3, s4, s5, s6, s7, s8,   0
+    SHA_ROUND s7, s0, s1, s2, s3, s4, s5, s6, s9,   4
+    SHA_ROUND s6, s7, s0, s1, s2, s3, s4, s5, s10,  8
+    SHA_ROUND s5, s6, s7, s0, s1, s2, s3, s4, s11, 12
+    SHA_ROUND s4, s5, s6, s7, s0, s1, s2, s3, a3,  16
+    SHA_ROUND s3, s4, s5, s6, s7, s0, s1, s2, a4,  20
+    SHA_ROUND s2, s3, s4, s5, s6, s7, s0, s1, a5,  24
+    SHA_ROUND s1, s2, s3, s4, s5, s6, s7, s0, a6,  28
+    SHA_ROUND s0, s1, s2, s3, s4, s5, s6, s7, a7,  32
+    SHA_ROUND s7, s0, s1, s2, s3, s4, s5, s6, t3,  36
+    SHA_ROUND s6, s7, s0, s1, s2, s3, s4, s5, t4,  40
+    SHA_ROUND s5, s6, s7, s0, s1, s2, s3, s4, t5,  44
+    SHA_ROUND s4, s5, s6, s7, s0, s1, s2, s3, t6,  48
+    SHA_ROUND s3, s4, s5, s6, s7, s0, s1, s2, gp,  52
+    SHA_ROUND s2, s3, s4, s5, s6, s7, s0, s1, tp,  56
+    SHA_ROUND s1, s2, s3, s4, s5, s6, s7, s0, ra,  60
+
+    SHA_STEP s0, s1, s2, s3, s4, s5, s6, s7, s8,  s9,  t3,  tp,   64
+    SHA_STEP s7, s0, s1, s2, s3, s4, s5, s6, s9,  s10, t4,  ra,   68
+    SHA_STEP s6, s7, s0, s1, s2, s3, s4, s5, s10, s11, t5,  s8,   72
+    SHA_STEP s5, s6, s7, s0, s1, s2, s3, s4, s11, a3,  t6,  s9,   76
+    SHA_STEP s4, s5, s6, s7, s0, s1, s2, s3, a3,  a4,  gp,  s10,  80
+    SHA_STEP s3, s4, s5, s6, s7, s0, s1, s2, a4,  a5,  tp,  s11,  84
+    SHA_STEP s2, s3, s4, s5, s6, s7, s0, s1, a5,  a6,  ra,  a3,   88
+    SHA_STEP s1, s2, s3, s4, s5, s6, s7, s0, a6,  a7,  s8,  a4,   92
+    SHA_STEP s0, s1, s2, s3, s4, s5, s6, s7, a7,  t3,  s9,  a5,   96
+    SHA_STEP s7, s0, s1, s2, s3, s4, s5, s6, t3,  t4,  s10, a6,  100
+    SHA_STEP s6, s7, s0, s1, s2, s3, s4, s5, t4,  t5,  s11, a7,  104
+    SHA_STEP s5, s6, s7, s0, s1, s2, s3, s4, t5,  t6,  a3,  t3,  108
+    SHA_STEP s4, s5, s6, s7, s0, s1, s2, s3, t6,  gp,  a4,  t4,  112
+    SHA_STEP s3, s4, s5, s6, s7, s0, s1, s2, gp,  tp,  a5,  t5,  116
+    SHA_STEP s2, s3, s4, s5, s6, s7, s0, s1, tp,  ra,  a6,  t6,  120
+    SHA_STEP s1, s2, s3, s4, s5, s6, s7, s0, ra,  s8,  a7,  gp,  124
+
+    SHA_STEP s0, s1, s2, s3, s4, s5, s6, s7, s8,  s9,  t3,  tp,  128
+    SHA_STEP s7, s0, s1, s2, s3, s4, s5, s6, s9,  s10, t4,  ra,  132
+    SHA_STEP s6, s7, s0, s1, s2, s3, s4, s5, s10, s11, t5,  s8,  136
+    SHA_STEP s5, s6, s7, s0, s1, s2, s3, s4, s11, a3,  t6,  s9,  140
+    SHA_STEP s4, s5, s6, s7, s0, s1, s2, s3, a3,  a4,  gp,  s10, 144
+    SHA_STEP s3, s4, s5, s6, s7, s0, s1, s2, a4,  a5,  tp,  s11, 148
+    SHA_STEP s2, s3, s4, s5, s6, s7, s0, s1, a5,  a6,  ra,  a3,  152
+    SHA_STEP s1, s2, s3, s4, s5, s6, s7, s0, a6,  a7,  s8,  a4,  156
+    SHA_STEP s0, s1, s2, s3, s4, s5, s6, s7, a7,  t3,  s9,  a5,  160
+    SHA_STEP s7, s0, s1, s2, s3, s4, s5, s6, t3,  t4,  s10, a6,  164
+    SHA_STEP s6, s7, s0, s1, s2, s3, s4, s5, t4,  t5,  s11, a7,  168
+    SHA_STEP s5, s6, s7, s0, s1, s2, s3, s4, t5,  t6,  a3,  t3,  172
+    SHA_STEP s4, s5, s6, s7, s0, s1, s2, s3, t6,  gp,  a4,  t4,  176
+    SHA_STEP s3, s4, s5, s6, s7, s0, s1, s2, gp,  tp,  a5,  t5,  180
+    SHA_STEP s2, s3, s4, s5, s6, s7, s0, s1, tp,  ra,  a6,  t6,  184
+    SHA_STEP s1, s2, s3, s4, s5, s6, s7, s0, ra,  s8,  a7,  gp,  188
+
+    SHA_STEP s0, s1, s2, s3, s4, s5, s6, s7, s8,  s9,  t3,  tp,  192
+    SHA_STEP s7, s0, s1, s2, s3, s4, s5, s6, s9,  s10, t4,  ra,  196
+    SHA_STEP s6, s7, s0, s1, s2, s3, s4, s5, s10, s11, t5,  s8,  200
+    SHA_STEP s5, s6, s7, s0, s1, s2, s3, s4, s11, a3,  t6,  s9,  204
+    SHA_STEP s4, s5, s6, s7, s0, s1, s2, s3, a3,  a4,  gp,  s10, 208
+    SHA_STEP s3, s4, s5, s6, s7, s0, s1, s2, a4,  a5,  tp,  s11, 212
+    SHA_STEP s2, s3, s4, s5, s6, s7, s0, s1, a5,  a6,  ra,  a3,  216
+    SHA_STEP s1, s2, s3, s4, s5, s6, s7, s0, a6,  a7,  s8,  a4,  220
+    SHA_STEP s0, s1, s2, s3, s4, s5, s6, s7, a7,  t3,  s9,  a5,  224
+    SHA_STEP s7, s0, s1, s2, s3, s4, s5, s6, t3,  t4,  s10, a6,  228
+    SHA_STEP s6, s7, s0, s1, s2, s3, s4, s5, t4,  t5,  s11, a7,  232
+    SHA_STEP s5, s6, s7, s0, s1, s2, s3, s4, t5,  t6,  a3,  t3,  236
+    SHA_STEP s4, s5, s6, s7, s0, s1, s2, s3, t6,  gp,  a4,  t4,  240
+    SHA_STEP s3, s4, s5, s6, s7, s0, s1, s2, gp,  tp,  a5,  t5,  244
+    SHA_STEP s2, s3, s4, s5, s6, s7, s0, s1, tp,  ra,  a6,  t6,  248
+    SHA_STEP s1, s2, s3, s4, s5, s6, s7, s0, ra,  s8,  a7,  gp,  252
+
+    ld   a0, 120(sp)
+    lw   t0,  0(a0)
+    lw   t1,  4(a0)
+    lw   t2,  8(a0)
+    lw   a3, 12(a0)
+    addw s0, s0, t0
+    addw s1, s1, t1
+    addw s2, s2, t2
+    addw s3, s3, a3
+    sw   s0,  0(a0)
+    sw   s1,  4(a0)
+    sw   s2,  8(a0)
+    sw   s3, 12(a0)
+
+    lw   t0, 16(a0)
+    lw   t1, 20(a0)
+    lw   t2, 24(a0)
+    lw   a3, 28(a0)
+    addw s4, s4, t0
+    addw s5, s5, t1
+    addw s6, s6, t2
+    addw s7, s7, a3
+    sw   s4, 16(a0)
+    sw   s5, 20(a0)
+    sw   s6, 24(a0)
+    sw   s7, 28(a0)
+
+    ld   ra,   0(sp)
+    ld   gp,   8(sp)
+    ld   tp,  16(sp)
+    ld   s0,  24(sp)
+    ld   s1,  32(sp)
+    ld   s2,  40(sp)
+    ld   s3,  48(sp)
+    ld   s4,  56(sp)
+    ld   s5,  64(sp)
+    ld   s6,  72(sp)
+    ld   s7,  80(sp)
+    ld   s8,  88(sp)
+    ld   s9,  96(sp)
+    ld   s10, 104(sp)
+    ld   s11, 112(sp)
+    addi sp, sp, 128
+    ret
+    "#
+);
+
+extern "C" {
+    fn sha256_compress_asm(state: *mut u32, block_words: *const u32, k_ptr: *const u32);
+}
+
+/// Compresses a single 16-word big-endian SHA-256 block into `state`.
+pub fn sha256_compress_words(state: &mut [u32; 8], words: &[u32; 16]) {
+    // SAFETY: state is [u32; 8], words is [u32; 16], SHA256_K is [u32; 64] in .rodata.
+    unsafe {
+        sha256_compress_asm(state.as_mut_ptr(), words.as_ptr(), SHA256_K.as_ptr());
+    }
+}
 
 /// Minimal `#![no_std]` SHA-256 helper for RV64IM signature verifiers.
 pub struct Sha256 {
@@ -146,54 +391,14 @@ impl Sha256 {
     }
 
     fn compress(&mut self, block: &[u8; 64]) {
-        let mut w = [0u32; 64];
+        let mut w = [0u32; 16];
         let mut i = 0;
         while i < 16 {
             let j = i * 4;
             w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
             i += 1;
         }
-        while i < 64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-            i += 1;
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
-        i = 0;
-        while i < 64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(SHA256_K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-            i += 1;
-        }
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
-        self.state[5] = self.state[5].wrapping_add(f);
-        self.state[6] = self.state[6].wrapping_add(g);
-        self.state[7] = self.state[7].wrapping_add(h);
+        sha256_compress_words(&mut self.state, &w);
     }
 
     pub fn update(&mut self, data: &[u8]) {

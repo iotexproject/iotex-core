@@ -56,6 +56,7 @@ type ActionPayload struct {
 type Client interface {
 	ReadContract(to common.Address, calldata []byte) ([]byte, error)
 	SendExecution(to common.Address, amountRau *big.Int, calldata []byte) (*TxResult, error)
+	ContractCode(addr common.Address) ([]byte, error)
 	ChainInfo() (ChainInfo, error)
 	BlockHash(height uint64) ([32]byte, error)
 	CallerAddress() (common.Address, error)
@@ -219,6 +220,14 @@ func (b *LocalBackend) ChainInfo() (ChainInfo, error) {
 // CallerAddress implements Client.
 func (b *LocalBackend) CallerAddress() (common.Address, error) {
 	return b.Caller, nil
+}
+
+// ContractCode implements Client for in-memory precompile simulation.
+func (b *LocalBackend) ContractCode(addr common.Address) ([]byte, error) {
+	if bn.IsPrecompileAddress(addr) {
+		return []byte{0xfe}, nil
+	}
+	return nil, nil
 }
 
 // ReadContract implements Client by invoking the corresponding pkg/bunkernet precompile in ReadOnly mode.

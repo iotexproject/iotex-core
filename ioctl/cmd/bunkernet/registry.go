@@ -94,13 +94,17 @@ func newPublishCipherCmd() *cobra.Command {
 				return output.PrintError(output.NewError(output.ConvertError, "invalid --digest", err))
 			}
 
-			var client bncli.Client
+			var (
+				client      bncli.Client
+				closeClient = func() {}
+			)
 			if !isOffline {
 				waitFlag, _ := cmd.Flags().GetBool("wait")
-				client, err = clientFactory(waitFlag)
+				client, closeClient, err = openClient(waitFlag)
 				if err != nil {
 					return output.PrintError(err)
 				}
+				defer closeClient()
 			}
 
 			res, err := bncli.PublishCipher(bncli.PublishCipherParams{

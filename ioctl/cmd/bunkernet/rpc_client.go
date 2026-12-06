@@ -6,11 +6,13 @@
 package bunkernet
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"fmt"
 	"math/big"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -18,18 +20,20 @@ import (
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/iotexproject/iotex-proto/golang/iotexapi"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
 	bncli "github.com/iotexproject/iotex-core/v2/ioctl/bunkernet"
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/account"
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/action"
-	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/bc"
 	"github.com/iotexproject/iotex-core/v2/ioctl/config"
 	"github.com/iotexproject/iotex-core/v2/ioctl/output"
 	"github.com/iotexproject/iotex-core/v2/ioctl/util"
 	bn "github.com/iotexproject/iotex-core/v2/pkg/bunkernet"
 )
+
+const defaultRPCTimeout = 15 * time.Second
 
 var evmChainIDFallback = map[uint32]uint64{
 	1: bn.MainnetEVMChainID,
@@ -40,6 +44,49 @@ var evmChainIDFallback = map[uint32]uint64{
 type rpcClient struct {
 	wait         bool
 	cachedSigner *common.Address
+
+	mu   sync.Mutex
+	conn *grpc.ClientConn
+	api  iotexapi.APIServiceClient
+}
+
+// Close closes the underlying pooled gRPC connection if opened.
+func (c *rpcClient) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn == nil {
+		return nil
+	}
+	err := c.conn.Close()
+	c.conn = nil
+	c.api = nil
+	return err
+}
+
+func (c *rpcClient) apiClient() (iotexapi.APIServiceClient, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.api != nil {
+		return c.api, nil
+	}
+	conn, err := util.ConnectToEndpoint(config.ReadConfig.SecureConnect && !config.Insecure)
+	if err != nil {
+		return nil, output.NewError(output.NetworkError, "failed to connect to endpoint", err)
+	}
+	c.conn = conn
+	c.api = iotexapi.NewAPIServiceClient(conn)
+	return c.api, nil
+}
+
+func (c *rpcClient) rpcContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		timeout = defaultRPCTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	if jwtMD, err := util.JwtAuth(); err == nil {
+		ctx = metautils.NiceMD(jwtMD).ToOutgoing(ctx)
+	}
+	return ctx, cancel
 }
 
 func (c *rpcClient) ReadContract(to common.Address, calldata []byte) ([]byte, error) {
@@ -47,15 +94,9 @@ func (c *rpcClient) ReadContract(to common.Address, calldata []byte) ([]byte, er
 	if err != nil {
 		return nil, output.NewError(output.AddressError, "invalid contract address", err)
 	}
-	conn, err := util.ConnectToEndpoint(config.ReadConfig.SecureConnect && !config.Insecure)
+	api, err := c.apiClient()
 	if err != nil {
-		return nil, output.NewError(output.NetworkError, "failed to connect to endpoint", err)
-	}
-	defer conn.Close()
-
-	ctx := context.Background()
-	if jwtMD, err := util.JwtAuth(); err == nil {
-		ctx = metautils.NiceMD(jwtMD).ToOutgoing(ctx)
+		return nil, err
 	}
 
 	callerAddr := address.ZeroAddress
@@ -67,7 +108,9 @@ func (c *rpcClient) ReadContract(to common.Address, calldata []byte) ([]byte, er
 		callerAddr = s
 	}
 
-	res, err := iotexapi.NewAPIServiceClient(conn).ReadContract(
+	ctx, cancel := c.rpcContext(defaultRPCTimeout)
+	defer cancel()
+	res, err := api.ReadContract(
 		ctx,
 		&iotexapi.ReadContractRequest{
 			Execution: &iotextypes.Execution{
@@ -90,6 +133,37 @@ func (c *rpcClient) ReadContract(to common.Address, calldata []byte) ([]byte, er
 		return nil, output.NewError(output.ConvertError, "failed to decode ReadContract hex output", err)
 	}
 	return raw, nil
+}
+
+func (c *rpcClient) ContractCode(addr common.Address) ([]byte, error) {
+	ioAddr, err := address.FromBytes(addr.Bytes())
+	if err != nil {
+		return nil, output.NewError(output.AddressError, "invalid contract address", err)
+	}
+	api, err := c.apiClient()
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := c.rpcContext(defaultRPCTimeout)
+	defer cancel()
+	resp, err := api.GetAccount(ctx, &iotexapi.GetAccountRequest{Address: ioAddr.String()})
+	if err != nil {
+		if sta, ok := status.FromError(err); ok {
+			return nil, output.NewError(output.APIError, sta.Message(), nil)
+		}
+		return nil, output.NewError(output.NetworkError, "failed to invoke GetAccount api", err)
+	}
+	meta := resp.GetAccountMeta()
+	if meta == nil {
+		return nil, nil
+	}
+	if len(meta.GetContractByteCode()) > 0 {
+		return bytes.Clone(meta.GetContractByteCode()), nil
+	}
+	if meta.GetIsContract() {
+		return []byte{0xfe}, nil
+	}
+	return nil, nil
 }
 
 func (c *rpcClient) SendExecutionAndWait(to common.Address, amountRau *big.Int, calldata []byte) (*bncli.TxResult, error) {
@@ -121,7 +195,7 @@ func (c *rpcClient) sendExecution(to common.Address, amountRau *big.Int, calldat
 	}
 	res := &bncli.TxResult{TxHash: resp.ActionHash}
 	if wait && resp.ActionHash != "" {
-		receipt, err := pollReceipt(resp.ActionHash)
+		receipt, err := c.pollReceipt(resp.ActionHash)
 		if err != nil {
 			return res, err
 		}
@@ -160,9 +234,22 @@ func (c *rpcClient) sendExecution(to common.Address, amountRau *big.Int, calldat
 }
 
 func (c *rpcClient) ChainInfo() (bncli.ChainInfo, error) {
-	meta, err := bc.GetChainMeta()
+	api, err := c.apiClient()
 	if err != nil {
 		return bncli.ChainInfo{}, err
+	}
+	ctx, cancel := c.rpcContext(defaultRPCTimeout)
+	defer cancel()
+	resp, err := api.GetChainMeta(ctx, &iotexapi.GetChainMetaRequest{})
+	if err != nil {
+		if sta, ok := status.FromError(err); ok {
+			return bncli.ChainInfo{}, output.NewError(output.APIError, sta.Message(), nil)
+		}
+		return bncli.ChainInfo{}, output.NewError(output.NetworkError, "failed to invoke GetChainMeta api", err)
+	}
+	meta := resp.GetChainMeta()
+	if meta == nil {
+		return bncli.ChainInfo{}, output.NewError(output.APIError, "empty ChainMeta response", nil)
 	}
 	nativeID := meta.GetChainID()
 	evmID, ok := evmChainIDFallback[nativeID]
@@ -178,7 +265,40 @@ func (c *rpcClient) ChainInfo() (bncli.ChainInfo, error) {
 }
 
 func (c *rpcClient) BlockHash(height uint64) ([32]byte, error) {
-	return bc.GetBlockHash(height)
+	var out [32]byte
+	api, err := c.apiClient()
+	if err != nil {
+		return out, err
+	}
+	ctx, cancel := c.rpcContext(defaultRPCTimeout)
+	defer cancel()
+	resp, err := api.GetBlockMetas(ctx, &iotexapi.GetBlockMetasRequest{
+		Lookup: &iotexapi.GetBlockMetasRequest_ByIndex{
+			ByIndex: &iotexapi.GetBlockMetasByIndexRequest{
+				Start: height,
+				Count: 1,
+			},
+		},
+	})
+	if err != nil {
+		if sta, ok := status.FromError(err); ok {
+			return out, output.NewError(output.APIError, sta.Message(), nil)
+		}
+		return out, output.NewError(output.NetworkError, "failed to invoke GetBlockMetas api", err)
+	}
+	metas := resp.GetBlkMetas()
+	if len(metas) == 0 || metas[0] == nil {
+		return out, output.NewError(output.APIError, fmt.Sprintf("block meta not found for height %d", height), nil)
+	}
+	if metas[0].GetHeight() != height {
+		return out, output.NewError(output.APIError, fmt.Sprintf("asked for block %d, got block %d", height, metas[0].GetHeight()), nil)
+	}
+	b, err := hex.DecodeString(strings.TrimPrefix(strings.TrimSpace(metas[0].GetHash()), "0x"))
+	if err != nil || len(b) != len(out) {
+		return out, output.NewError(output.ConvertError, fmt.Sprintf("invalid hash %q of block %d", metas[0].GetHash(), height), err)
+	}
+	copy(out[:], b)
+	return out, nil
 }
 
 func (c *rpcClient) CallerAddress() (common.Address, error) {
@@ -217,20 +337,13 @@ func resolveSignerString(signer string) (common.Address, error) {
 	return addr, nil
 }
 
-func pollReceipt(txHash string) (*iotextypes.Receipt, error) {
-	conn, err := util.ConnectToEndpoint(config.ReadConfig.SecureConnect && !config.Insecure)
+func (c *rpcClient) pollReceipt(txHash string) (*iotextypes.Receipt, error) {
+	api, err := c.apiClient()
 	if err != nil {
-		return nil, output.NewError(output.NetworkError, "failed to connect to endpoint", err)
+		return nil, err
 	}
-	defer conn.Close()
-	cli := iotexapi.NewAPIServiceClient(conn)
-
-	baseCtx := context.Background()
-	if jwtMD, err := util.JwtAuth(); err == nil {
-		baseCtx = metautils.NiceMD(jwtMD).ToOutgoing(baseCtx)
-	}
-	outerCtx, cancel := context.WithTimeout(baseCtx, 60*time.Second)
-	defer cancel()
+	outerCtx, outerCancel := c.rpcContext(60 * time.Second)
+	defer outerCancel()
 
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -240,8 +353,8 @@ func pollReceipt(txHash string) (*iotextypes.Receipt, error) {
 		case <-outerCtx.Done():
 			return nil, fmt.Errorf("timeout waiting for receipt of %s", txHash)
 		case <-ticker.C:
-			rpcCtx, rpcCancel := context.WithTimeout(outerCtx, 10*time.Second)
-			resp, err := cli.GetReceiptByAction(rpcCtx, &iotexapi.GetReceiptByActionRequest{ActionHash: txHash})
+			rpcCtx, rpcCancel := context.WithTimeout(outerCtx, defaultRPCTimeout)
+			resp, err := api.GetReceiptByAction(rpcCtx, &iotexapi.GetReceiptByActionRequest{ActionHash: txHash})
 			rpcCancel()
 			if err != nil {
 				if sta, ok := status.FromError(err); ok && (sta.Code() == codes.NotFound || sta.Code() == codes.DeadlineExceeded) {

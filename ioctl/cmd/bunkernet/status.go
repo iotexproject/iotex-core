@@ -49,10 +49,11 @@ func newStatusCmd() *cobra.Command {
 				accountPtr = &addr
 			}
 
-			client, err := clientFactory(false)
+			client, closeClient, err := openClient(false)
 			if err != nil {
 				return output.PrintError(err)
 			}
+			defer closeClient()
 
 			rep, err := bncli.QueryStatus(client, schemePtr, vaultPtr, accountPtr)
 			if err != nil {

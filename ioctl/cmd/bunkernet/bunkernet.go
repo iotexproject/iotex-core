@@ -8,6 +8,7 @@ package bunkernet
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/spf13/cobra"
@@ -24,6 +25,19 @@ var BunkerNetCmd = NewBunkerNetCmd()
 // clientFactory allows tests to inject an in-memory LocalBackend without touching RPC config.
 var clientFactory = func(waitForReceipt bool) (bncli.Client, error) {
 	return &rpcClient{wait: waitForReceipt}, nil
+}
+
+func openClient(waitForReceipt bool) (bncli.Client, func(), error) {
+	client, err := clientFactory(waitForReceipt)
+	if err != nil {
+		return nil, func() {}, err
+	}
+	cleanup := func() {
+		if closer, ok := client.(io.Closer); ok {
+			_ = closer.Close()
+		}
+	}
+	return client, cleanup, nil
 }
 
 // NewBunkerNetCmd constructs a fresh `ioctl bunkernet` command tree.

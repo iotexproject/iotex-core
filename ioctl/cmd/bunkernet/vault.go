@@ -49,13 +49,17 @@ func newCreateVaultCmd() *cobra.Command {
 				return output.PrintError(output.NewError(output.FlagError, err.Error(), nil))
 			}
 
-			var client bncli.Client
+			var (
+				client      bncli.Client
+				closeClient = func() {}
+			)
 			if !isOffline {
 				waitFlag, _ := cmd.Flags().GetBool("wait")
-				client, err = clientFactory(waitFlag)
+				client, closeClient, err = openClient(waitFlag)
 				if err != nil {
 					return output.PrintError(err)
 				}
+				defer closeClient()
 			}
 
 			creator, err := resolveCallerAddress(creatorOverride, isOffline, client)
@@ -159,13 +163,17 @@ func newPoolCmd(side, short string) *cobra.Command {
 				return output.PrintError(output.NewError(output.ConvertError, "invalid --amount", err))
 			}
 
-			var client bncli.Client
+			var (
+				client      bncli.Client
+				closeClient = func() {}
+			)
 			if !isOffline {
 				waitFlag, _ := cmd.Flags().GetBool("wait")
-				client, err = clientFactory(waitFlag)
+				client, closeClient, err = openClient(waitFlag)
 				if err != nil {
 					return output.PrintError(err)
 				}
+				defer closeClient()
 			}
 
 			res, err := bncli.BackPool(vaultID, side, amountRau, isOffline, client)
@@ -224,13 +232,17 @@ func newCommitBreakCmd() *cobra.Command {
 				return output.PrintError(output.NewError(output.FlagError, err.Error(), nil))
 			}
 
-			var client bncli.Client
+			var (
+				client      bncli.Client
+				closeClient = func() {}
+			)
 			if !isOffline {
 				waitFlag, _ := cmd.Flags().GetBool("wait")
-				client, err = clientFactory(waitFlag)
+				client, closeClient, err = openClient(waitFlag)
 				if err != nil {
 					return output.PrintError(err)
 				}
+				defer closeClient()
 			}
 
 			caller, err := resolveCallerAddress(challengerOverride, isOffline, client)
@@ -347,13 +359,17 @@ func newRevealBreakCmd() *cobra.Command {
 				return output.PrintError(output.NewError(output.FlagError, err.Error(), nil))
 			}
 
-			var client bncli.Client
+			var (
+				client      bncli.Client
+				closeClient = func() {}
+			)
 			if !isOffline {
 				waitFlag, _ := cmd.Flags().GetBool("wait")
-				client, err = clientFactory(waitFlag)
+				client, closeClient, err = openClient(waitFlag)
 				if err != nil {
 					return output.PrintError(err)
 				}
+				defer closeClient()
 			}
 
 			res, err := bncli.RevealBreak(vaultID, commitID, salt, proof, isOffline, client)
@@ -407,13 +423,17 @@ func newSubmitBreakCmd() *cobra.Command {
 				return output.PrintError(output.NewError(output.FlagError, err.Error(), nil))
 			}
 
-			var client bncli.Client
+			var (
+				client      bncli.Client
+				closeClient = func() {}
+			)
 			if !isOffline {
 				waitFlag, _ := cmd.Flags().GetBool("wait")
-				client, err = clientFactory(waitFlag)
+				client, closeClient, err = openClient(waitFlag)
 				if err != nil {
 					return output.PrintError(err)
 				}
+				defer closeClient()
 			}
 
 			res, err := bncli.SubmitBreak(vaultID, feeRau, proof, isOffline, client)
@@ -450,15 +470,17 @@ func newReleaseAwardCmd() *cobra.Command {
 			cmd.SilenceUsage = true
 			isOffline := offline || dryRun
 			var (
-				client bncli.Client
-				err    error
+				client      bncli.Client
+				closeClient = func() {}
+				err         error
 			)
 			if !isOffline {
 				waitFlag, _ := cmd.Flags().GetBool("wait")
-				client, err = clientFactory(waitFlag)
+				client, closeClient, err = openClient(waitFlag)
 				if err != nil {
 					return output.PrintError(err)
 				}
+				defer closeClient()
 			}
 			res, err := bncli.ReleaseAward(vaultID, isOffline, client)
 			if err != nil {
@@ -487,15 +509,17 @@ func newClaimCreditCmd() *cobra.Command {
 			cmd.SilenceUsage = true
 			isOffline := offline || dryRun
 			var (
-				client bncli.Client
-				err    error
+				client      bncli.Client
+				closeClient = func() {}
+				err         error
 			)
 			if !isOffline {
 				waitFlag, _ := cmd.Flags().GetBool("wait")
-				client, err = clientFactory(waitFlag)
+				client, closeClient, err = openClient(waitFlag)
 				if err != nil {
 					return output.PrintError(err)
 				}
+				defer closeClient()
 			}
 			res, err := bncli.ClaimCredit(isOffline, client)
 			if err != nil {
