@@ -8,6 +8,7 @@ package filedao
 import (
 	"github.com/pkg/errors"
 
+	"github.com/iotexproject/iotex-address/address"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 
 	"github.com/iotexproject/iotex-core/v2/action"
@@ -38,6 +39,7 @@ func (fd *fileDAOv2) populateStagingBuffer() (*stagingBuffer, error) {
 		if err != nil {
 			return nil, err
 		}
+		fd.attachQConProducer(&info.Block.Header)
 
 		// populate to staging buffer, if the block is in latest round
 		height := info.Block.Height()
@@ -182,7 +184,25 @@ func (fd *fileDAOv2) getBlock(height uint64) (*block.Block, error) {
 	if err != nil {
 		return nil, err
 	}
-	return fd.deser.BlockFromBlockStoreProto(blockStore)
+	blk, err := fd.deser.BlockFromBlockStoreProto(blockStore)
+	if err != nil {
+		return nil, err
+	}
+	fd.attachQConProducer(&blk.Header)
+	return blk, nil
+}
+
+func (fd *fileDAOv2) attachQConProducer(hdr *block.Header) {
+	if hdr == nil || hdr.HasClassicalPubKey() || !hdr.HasProducerCandidateID() || hdr.ProducerAddress() != "" {
+		return
+	}
+	raw, err := fd.kvStore.Get(_qconProducerNS, byteutil.Uint64ToBytesBigEndian(hdr.Height()))
+	if err != nil || len(raw) != 20 {
+		return
+	}
+	if addr, err := address.FromBytes(raw); err == nil {
+		hdr.SetProducerAddress(addr)
+	}
 }
 
 func (fd *fileDAOv2) getReceipt(height uint64) ([]*action.Receipt, error) {

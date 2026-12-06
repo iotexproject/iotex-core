@@ -12,6 +12,7 @@ import (
 	"github.com/facebookgo/clock"
 	"github.com/iotexproject/go-fsm"
 	"github.com/iotexproject/go-pkgs/crypto"
+	"github.com/iotexproject/iotex-address/address"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
@@ -47,7 +48,10 @@ type (
 		// EnforceRoundLock binds this node's endorsements to its round lock.
 		// Keep it enabled; disabling restores the legacy behaviour and is only
 		// an operational escape hatch.
-		EnforceRoundLock bool `yaml:"enforceRoundLock"`
+		EnforceRoundLock    bool     `yaml:"enforceRoundLock"`
+		QConKeyFile         string   `yaml:"qConKeyFile"`
+		QConKeyFiles        []string `yaml:"qConKeyFiles"`
+		QConAutoSynchronize bool     `yaml:"qConAutoSynchronize"`
 	}
 )
 
@@ -66,6 +70,7 @@ var DefaultConfig = Config{
 	Delay:             5 * time.Second,
 	ConsensusDBPath:   "/var/data/consensus.db",
 	EnforceRoundLock:  true,
+	QConKeyFiles:      []string{},
 }
 
 // RollDPoS is Roll-DPoS consensus main entrance
@@ -130,19 +135,37 @@ func (r *RollDPoS) HandleConsensusMsg(msg *iotextypes.ConsensusMessage) error {
 	if err := endorsedMessage.LoadProto(msg, r.ctx.BlockDeserializer()); err != nil {
 		return errors.Wrapf(err, "failed to decode endorsed consensus message")
 	}
-	if !endorsement.VerifyEndorsedDocument(endorsedMessage) {
-		return errors.New("failed to verify signature in endorsement")
+	rc, hasRC := r.ctx.(*rollDPoSCtx)
+	qconActive := hasRC && rc.qconActive(endorsedMessage.Height())
+	qconPure := hasRC && rc.qconPure(endorsedMessage.Height())
+	if !qconActive {
+		if endorsedMessage.Endorsement() == nil || !endorsement.VerifyEndorsedDocument(endorsedMessage) {
+			return errors.New("failed to verify signature in endorsement")
+		}
+	} else if !qconPure {
+		if endorsedMessage.Endorsement() == nil || !endorsement.VerifyEndorsedDocument(endorsedMessage) {
+			return errors.New("failed to verify classical signature in Stage B endorsement")
+		}
+		if endorsedMessage.PQEndorsement() == nil {
+			return errors.New("missing PQ endorsement in Stage B message")
+		}
+	} else {
+		if endorsedMessage.Endorsement() != nil {
+			return errors.New("Stage C rejects classical endorsement")
+		}
+		if endorsedMessage.PQEndorsement() == nil {
+			return errors.New("missing PQ endorsement in Stage C message")
+		}
 	}
-	en := endorsedMessage.Endorsement()
 	switch consensusMessage := endorsedMessage.Document().(type) {
 	case *blockProposal:
-		if err := r.ctx.CheckBlockProposer(endorsedMessage.Height(), consensusMessage, en); err != nil {
+		if err := r.ctx.CheckBlockProposerMsg(endorsedMessage); err != nil {
 			return errors.Wrap(err, "failed to verify block proposal")
 		}
 		r.cfsm.ProduceReceiveBlockEvent(endorsedMessage)
 		return nil
 	case *ConsensusVote:
-		if err := r.ctx.CheckVoteEndorser(endorsedMessage.Height(), consensusMessage, en); err != nil {
+		if err := r.ctx.CheckVoteEndorserMsg(endorsedMessage); err != nil {
 			// When an endorsement for a block is received after the block has already been committed,
 			// the system will attempt to fork at the previous block, which is not supported in non-archive mode.
 			// This situation is possible and can be safely ignored.
@@ -175,6 +198,31 @@ func (r *RollDPoS) Calibrate(height uint64) {
 // ValidateBlockFooter validates the signatures in the block footer
 func (r *RollDPoS) ValidateBlockFooter(blk *block.Block) error {
 	height := blk.Height()
+	if rc, ok := r.ctx.(*rollDPoSCtx); ok && rc.qconActive(height) {
+		if err := rc.VerifyQConBlock(blk); err != nil {
+			return err
+		}
+		if len(blk.Footer.PQEndorsements()) == 0 {
+			return ErrInsufficientEndorsements
+		}
+		if !rc.qconPure(height) {
+			roundCalc := r.ctx.RoundCalculator().Fork(r.ctx.Chain())
+			round, err := roundCalc.NewRound(height, r.ctx.BlockInterval(height), blk.Timestamp(), nil)
+			if err != nil {
+				return err
+			}
+			if !round.IsDelegate(blk.ProducerAddress()) {
+				return errors.Errorf(
+					"block proposer %s is not a valid delegate",
+					blk.ProducerAddress(),
+				)
+			}
+		}
+		return nil
+	}
+	if blk.Header.HasPQSignature() || blk.Header.HasProducerCandidateID() || blk.Footer.HasPQData() {
+		return errors.New("unexpected IIP-66 fields before QConDual hardfork")
+	}
 	roundCalc := r.ctx.RoundCalculator().Fork(r.ctx.Chain())
 	round, err := roundCalc.NewRound(height, r.ctx.BlockInterval(height), blk.Timestamp(), nil)
 	if err != nil {
@@ -203,6 +251,27 @@ func (r *RollDPoS) ValidateBlockFooter(blk *block.Block) error {
 	}
 
 	return nil
+}
+
+// VerifyQConBlock verifies an IIP-66 block header and optional footer.
+func (r *RollDPoS) VerifyQConBlock(blk *block.Block) error {
+	return r.ctx.VerifyQConBlock(blk)
+}
+
+// ResolveQConProducer resolves an IIP-66 candidate identity to its operator address at height.
+func (r *RollDPoS) ResolveQConProducer(height uint64, candID [20]byte) (address.Address, error) {
+	if rc, ok := r.ctx.(*rollDPoSCtx); ok {
+		return rc.ResolveQConProducer(height, candID)
+	}
+	return nil, errors.New("IIP-66 producer resolver unavailable")
+}
+
+// OnQConBlockCommitted advances persisted cursors and freezes and persists
+// the boundary committee snapshot when a block commits (via consensus or P2P block sync).
+func (r *RollDPoS) OnQConBlockCommitted(blk *block.Block) {
+	if rc, ok := r.ctx.(*rollDPoSCtx); ok {
+		rc.OnQConBlockCommitted(blk)
+	}
 }
 
 // Metrics returns RollDPoS consensus metrics
@@ -279,8 +348,17 @@ type (
 		rp                   *rolldpos.Protocol
 		delegatesByEpochFunc NodesSelectionByEpochFunc
 		proposersByEpochFunc NodesSelectionByEpochFunc
+		qconConfig           *QConConfig
 	}
 )
+
+// SetQConConfig sets IIP-66 QCon configuration on the builder.
+func (b *Builder) SetQConConfig(cfg QConConfig) *Builder {
+	cp := cfg
+	cp.LocalSigners = append([]*QConLocalSigner(nil), cfg.LocalSigners...)
+	b.qconConfig = &cp
+	return b
+}
 
 // NewRollDPoSBuilder instantiates a Builder instance
 func NewRollDPoSBuilder() *Builder {
@@ -367,6 +445,9 @@ func (b *Builder) Build() (*RollDPoS, error) {
 	// a workingset from scratch.
 	if len(b.cfg.Chain.HistoryIndexPath) > 0 {
 		opts = append(opts, WithPremintDisabled())
+	}
+	if b.qconConfig != nil {
+		opts = append(opts, WithQConConfig(*b.qconConfig))
 	}
 	ctx, err := NewRollDPoSCtx(
 		consensusfsm.NewConsensusConfig(b.cfg.Consensus.FSM, b.cfg.DardanellesUpgrade, b.cfg.WakeUpgrade, b.cfg.Genesis, b.cfg.Consensus.Delay),

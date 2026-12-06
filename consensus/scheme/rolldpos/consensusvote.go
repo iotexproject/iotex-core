@@ -29,6 +29,7 @@ const (
 type ConsensusVote struct {
 	blkHash []byte
 	topic   ConsensusVoteTopic
+	round   uint32
 }
 
 // NewConsensusVote creates a consensus vote
@@ -40,6 +41,27 @@ func NewConsensusVote(
 		blkHash: blkHash,
 		topic:   topic,
 	}
+}
+
+// NewConsensusVoteWithRound creates a consensus vote bound to an explicit round
+func NewConsensusVoteWithRound(
+	blkHash []byte,
+	topic ConsensusVoteTopic,
+	round uint32,
+) *ConsensusVote {
+	return &ConsensusVote{
+		blkHash: blkHash,
+		topic:   topic,
+		round:   round,
+	}
+}
+
+// Round returns the round of the consensus vote
+func (v *ConsensusVote) Round() uint32 {
+	if v == nil {
+		return 0
+	}
+	return v.round
 }
 
 // BlockHash returns the block hash of the consensus vote
@@ -73,6 +95,7 @@ func (v *ConsensusVote) Proto() (*iotextypes.ConsensusVote, error) {
 	return &iotextypes.ConsensusVote{
 		BlockHash: hash,
 		Topic:     topic,
+		Round:     v.round,
 	}, nil
 }
 
@@ -90,6 +113,7 @@ func (v *ConsensusVote) LoadProto(msg *iotextypes.ConsensusVote) error {
 	}
 	v.blkHash = make([]byte, len(msg.BlockHash))
 	copy(v.blkHash, msg.BlockHash)
+	v.round = msg.GetRound()
 	return nil
 }
 

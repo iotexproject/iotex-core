@@ -8,6 +8,7 @@ package itx
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/pprof"
 	"runtime"
@@ -112,6 +113,17 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 	}
 	chains := make(map[uint32]*chainservice.ChainService)
 	apiServers := make(map[uint32]*api.ServerV2)
+	if cfg.Consensus.Scheme == config.RollDPoSScheme &&
+		(cfg.Consensus.RollDPoS.QConKeyFile != "" || len(cfg.Consensus.RollDPoS.QConKeyFiles) > 0 || cfg.Genesis.QConStageABlockHeight != math.MaxUint64) {
+		log.L().Info("IIP-66 consensus configuration enabled.",
+			zap.Uint64("qConStageAHeight", cfg.Genesis.QConStageABlockHeight),
+			zap.Uint64("qConDualHeight", cfg.Genesis.QConDualBlockHeight),
+			zap.Uint64("qConPureHeight", cfg.Genesis.QConPureBlockHeight),
+			zap.Bool("qConAutoSynchronize", cfg.Consensus.RollDPoS.QConAutoSynchronize),
+			zap.Bool("hasKeyFile", cfg.Consensus.RollDPoS.QConKeyFile != ""),
+			zap.Int("keyFilesCount", len(cfg.Consensus.RollDPoS.QConKeyFiles)),
+		)
+	}
 	var cs *chainservice.ChainService
 	builder := chainservice.NewBuilder(cfg, opts...)
 	builder.SetP2PAgent(p2pAgent)

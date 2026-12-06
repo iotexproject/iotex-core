@@ -25,9 +25,12 @@ import (
 
 // namespace for hash, block, and header storage
 const (
-	_hashDataNS   = "hsh"
-	_blockDataNS  = "bdn"
-	_headerDataNs = "hdr"
+	_hashDataNS          = "hsh"
+	_blockDataNS         = "bdn"
+	_headerDataNs        = "hdr"
+	_qconProducerNS      = "qcp"
+	_qconEpochSnapshotNS = "qce"
+	_qconCursorNS        = "qcc"
 )
 
 var (
@@ -240,6 +243,12 @@ func (fd *fileDAOv2) PutBlock(_ context.Context, blk *block.Block) error {
 		return errors.Wrap(err, "failed to write block")
 	}
 
+	if !blk.Header.HasClassicalPubKey() && blk.Header.HasProducerCandidateID() {
+		if pk := blk.PublicKey(); pk != nil && pk.Address() != nil {
+			b.Put(_qconProducerNS, byteutil.Uint64ToBytesBigEndian(blk.Height()), pk.Address().Bytes(), "failed to put QCon producer address")
+		}
+	}
+
 	// write receipt and transaction log
 	applyLog, err := fd.putTransactionLog(b, blk)
 	if err != nil {
@@ -287,6 +296,7 @@ func (fd *fileDAOv2) DeleteTipBlock() error {
 	// delete hash -> height mapping
 	b := batch.NewBatch()
 	b.Delete(_blockHashHeightMappingNS, hashKey(tip.Hash), "failed to delete hash -> height mapping")
+	b.Delete(_qconProducerNS, byteutil.Uint64ToBytesBigEndian(height), "failed to delete QCon producer address")
 
 	// update file tip
 	var (
@@ -311,6 +321,52 @@ func (fd *fileDAOv2) DeleteTipBlock() error {
 	}
 	fd.storeTip(tip)
 	return nil
+}
+
+func (fd *fileDAOv2) PutQConEpochSnapshot(epoch uint64, data []byte) error {
+	return fd.kvStore.Put(_qconEpochSnapshotNS, byteutil.Uint64ToBytesBigEndian(epoch), data)
+}
+
+func (fd *fileDAOv2) QConEpochSnapshot(epoch uint64) ([]byte, error) {
+	return fd.kvStore.Get(_qconEpochSnapshotNS, byteutil.Uint64ToBytesBigEndian(epoch))
+}
+
+func (fd *fileDAOv2) PutQConConsensusCursor(candID [20]byte, data []byte) error {
+	return fd.kvStore.Put(_qconCursorNS, candID[:], data)
+}
+
+func (fd *fileDAOv2) QConConsensusCursor(candID [20]byte) ([]byte, error) {
+	return fd.kvStore.Get(_qconCursorNS, candID[:])
+}
+
+func (fd *fileDAOv2) PutQConCanonicalState(data []byte) error {
+	return fd.kvStore.Put(_qconCursorNS, []byte("c:state"), data)
+}
+
+func (fd *fileDAOv2) QConCanonicalState() ([]byte, error) {
+	return fd.kvStore.Get(_qconCursorNS, []byte("c:state"))
+}
+
+func qconCursorHeightKey(canonical bool) []byte {
+	if canonical {
+		return []byte("h:canon")
+	}
+	return []byte("h:local")
+}
+
+func (fd *fileDAOv2) PutQConCursorHeight(canonical bool, height uint64) error {
+	return fd.kvStore.Put(_qconCursorNS, qconCursorHeightKey(canonical), byteutil.Uint64ToBytesBigEndian(height))
+}
+
+func (fd *fileDAOv2) QConCursorHeight(canonical bool) (uint64, error) {
+	raw, err := fd.kvStore.Get(_qconCursorNS, qconCursorHeightKey(canonical))
+	if err != nil {
+		return 0, err
+	}
+	if len(raw) != 8 {
+		return 0, ErrDataCorruption
+	}
+	return byteutil.BytesToUint64BigEndian(raw), nil
 }
 
 func (fd *fileDAOv2) loadTip() *FileTip {

@@ -6,12 +6,14 @@
 package block
 
 import (
+	"bytes"
 	"math/big"
 	"time"
 
 	"github.com/iotexproject/go-pkgs/bloom"
 	"github.com/iotexproject/go-pkgs/crypto"
 	"github.com/iotexproject/go-pkgs/hash"
+	"github.com/iotexproject/iotex-address/address"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
@@ -19,8 +21,23 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
+	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/qcon"
 	"github.com/iotexproject/iotex-core/v2/pkg/util/byteutil"
 )
+
+// pqProducerPubKey adapts a Stage C PQ-only header's resolved producer address
+// to crypto.PublicKey so downstream callers of PublicKey().Address() never
+// nil-dereference while classical pubkey/verification remains disabled.
+type pqProducerPubKey struct {
+	addr address.Address
+}
+
+func (k pqProducerPubKey) Bytes() []byte               { return nil }
+func (k pqProducerPubKey) HexString() string           { return "" }
+func (k pqProducerPubKey) EcdsaPublicKey() interface{} { return nil }
+func (k pqProducerPubKey) Hash() []byte                { return nil }
+func (k pqProducerPubKey) Verify([]byte, []byte) bool  { return false }
+func (k pqProducerPubKey) Address() address.Address    { return k.addr }
 
 // Header defines the struct of block header
 // make sure the variable type and order of this struct is same as "BlockHeaderPb" in blockchain.pb.go
@@ -41,6 +58,12 @@ type Header struct {
 	// added by EIP-4844 and is ignored in legacy headers.
 	blobGasUsed   uint64
 	excessBlobGas uint64
+
+	// added by IIP-66.
+	producerCandidateID    [20]byte
+	hasProducerCandidateID bool
+	pqSig                  *qcon.HeaderSigV2
+	producerAddr           address.Address
 }
 
 // Errors
@@ -73,8 +96,81 @@ func (h *Header) TxRoot() hash.Hash256 { return h.txRoot }
 // DeltaStateDigest returns the delta sate digest after applying this block.
 func (h *Header) DeltaStateDigest() hash.Hash256 { return h.deltaStateDigest }
 
-// PublicKey returns the public key of this header.
-func (h *Header) PublicKey() crypto.PublicKey { return h.pubkey }
+// PublicKey returns the public key of this header. For Stage C PQ-only blocks
+// where the classical pubkey is omitted, it returns a non-nil address adapter
+// once the operator address has been resolved via SetProducerAddress.
+//
+//go:noinline
+func (h *Header) PublicKey() crypto.PublicKey {
+	if h.pubkey != nil {
+		return h.pubkey
+	}
+	if addr := h.resolvedProducerAddress(); addr != nil {
+		return pqProducerPubKey{addr: addr}
+	}
+	return nil
+}
+
+// ClassicalPublicKey returns the classical ECDSA public key, or nil for Stage C headers.
+func (h *Header) ClassicalPublicKey() crypto.PublicKey { return h.pubkey }
+
+// HasClassicalPubKey reports whether a classical producer public key is attached.
+func (h *Header) HasClassicalPubKey() bool { return h.pubkey != nil }
+
+// HasClassicalSignature reports whether any classical pubkey or signature bytes are attached.
+func (h *Header) HasClassicalSignature() bool { return h.pubkey != nil || len(h.blockSig) > 0 }
+
+// BlockSignature returns a copy of the classical header signature bytes.
+func (h *Header) BlockSignature() []byte { return bytes.Clone(h.blockSig) }
+
+// ProducerCandidateID returns the IIP-66 producer candidate ID and whether it is set.
+func (h *Header) ProducerCandidateID() ([20]byte, bool) {
+	return h.producerCandidateID, h.hasProducerCandidateID
+}
+
+// HasProducerCandidateID reports whether an IIP-66 producer candidate ID is attached.
+func (h *Header) HasProducerCandidateID() bool { return h.hasProducerCandidateID }
+
+// PQSignature returns a copy of the IIP-66 post-quantum header signature, or nil.
+func (h *Header) PQSignature() *qcon.HeaderSigV2 {
+	if h.pqSig == nil {
+		return nil
+	}
+	cp := *h.pqSig
+	return &cp
+}
+
+// HasPQSignature reports whether an IIP-66 post-quantum header signature is attached.
+func (h *Header) HasPQSignature() bool { return h.pqSig != nil }
+
+// SetPQSignature attaches the IIP-66 producer candidate ID and XMSS header signature.
+func (h *Header) SetPQSignature(candidateID [20]byte, sig qcon.HeaderSigV2) {
+	h.producerCandidateID = candidateID
+	h.hasProducerCandidateID = true
+	cp := sig
+	h.pqSig = &cp
+}
+
+// ClearClassicalSignature removes the classical producer public key and signature for Stage C blocks.
+func (h *Header) ClearClassicalSignature() {
+	h.pubkey = nil
+	h.blockSig = nil
+}
+
+// SetProducerAddress records the runtime-resolved operator address for Stage C headers.
+func (h *Header) SetProducerAddress(addr address.Address) {
+	h.producerAddr = addr
+}
+
+func (h *Header) resolvedProducerAddress() address.Address {
+	if h.producerAddr != nil {
+		return h.producerAddr
+	}
+	if h.pubkey != nil {
+		return h.pubkey.Address()
+	}
+	return nil
+}
 
 // ReceiptRoot returns the receipt root after apply this block
 func (h *Header) ReceiptRoot() hash.Hash256 { return h.receiptRoot }
@@ -110,8 +206,20 @@ func (h *Header) Proto() *iotextypes.BlockHeader {
 	}
 
 	if h.height > 0 {
-		header.ProducerPubkey = h.pubkey.Bytes()
-		header.Signature = h.blockSig
+		if h.pubkey != nil {
+			header.ProducerPubkey = h.pubkey.Bytes()
+		}
+		if len(h.blockSig) > 0 {
+			header.Signature = bytes.Clone(h.blockSig)
+		}
+		if h.hasProducerCandidateID {
+			header.ProducerCandidateID = bytes.Clone(h.producerCandidateID[:])
+		}
+		if h.pqSig != nil {
+			if raw, err := h.pqSig.MarshalBinary(); err == nil {
+				header.PqSignature = raw
+			}
+		}
 	}
 	return &header
 }
@@ -145,9 +253,42 @@ func (h *Header) LoadFromBlockHeaderProto(pb *iotextypes.BlockHeader) error {
 	if err := h.loadFromBlockHeaderCoreProto(pb.GetCore()); err != nil {
 		return err
 	}
+	h.pubkey = nil
+	h.blockSig = nil
+	h.producerCandidateID = [20]byte{}
+	h.hasProducerCandidateID = false
+	h.pqSig = nil
+	h.producerAddr = nil
+
 	sig := pb.GetSignature()
-	h.blockSig = make([]byte, len(sig))
-	copy(h.blockSig, sig)
+	if len(sig) > 0 {
+		h.blockSig = bytes.Clone(sig)
+	}
+
+	candID := pb.GetProducerCandidateID()
+	pqRaw := pb.GetPqSignature()
+	if len(candID) > 0 {
+		if len(candID) != 20 {
+			return errors.Errorf("invalid producer candidate ID length %d", len(candID))
+		}
+		copy(h.producerCandidateID[:], candID)
+		h.hasProducerCandidateID = true
+	}
+	if len(pqRaw) > 0 {
+		pqSig := &qcon.HeaderSigV2{}
+		if err := pqSig.UnmarshalBinary(pqRaw); err != nil {
+			return err
+		}
+		h.pqSig = pqSig
+	}
+	if (len(pqRaw) > 0) != (len(candID) > 0) {
+		return errors.New("inconsistent PQ header signature and producer candidate ID")
+	}
+
+	// Stage C pure PQ block omits classical ProducerPubkey when PqSignature is present.
+	if len(pb.GetProducerPubkey()) == 0 && len(pqRaw) > 0 {
+		return nil
+	}
 	pubKey, err := crypto.BytesToPublicKey(pb.GetProducerPubkey())
 	if err != nil {
 		return err
@@ -254,8 +395,10 @@ func (h *Header) VerifyBlobGasUsed(blobGasUsed uint64) bool {
 
 // ProducerAddress returns the address of producer
 func (h *Header) ProducerAddress() string {
-	addr := h.pubkey.Address()
-	return addr.String()
+	if addr := h.resolvedProducerAddress(); addr != nil {
+		return addr.String()
+	}
+	return ""
 }
 
 // HeaderLogger returns a new logger with block header fields' value.

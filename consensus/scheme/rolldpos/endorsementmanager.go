@@ -6,8 +6,11 @@
 package rolldpos
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
+	"sort"
 	"time"
 
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
@@ -20,6 +23,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/db"
 	"github.com/iotexproject/iotex-core/v2/endorsement"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
+	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/qcon"
 )
 
 const (
@@ -30,6 +34,7 @@ var (
 	// ErrExpiredEndorsement indicates that the endorsement is expired
 	ErrExpiredEndorsement = errors.New("the endorsement has been replaced or expired")
 	_statusKey            = []byte("status")
+	_qconStatusKey        = []byte("qconStatus")
 	// _lockStateKey stores the round lock separately from _statusKey so that
 	// older binaries, which never read it, are unaffected by its presence.
 	_lockStateKey = []byte("lockState")
@@ -40,8 +45,9 @@ var (
 )
 
 const (
-	_lockStateVersion   = byte(1)
-	_signedVotesVersion = byte(1)
+	_lockStateVersion     = byte(1)
+	_lockStateQConVersion = byte(2)
+	_signedVotesVersion   = byte(1)
 )
 
 // signedVote is the last vote signed by this node for a topic
@@ -102,11 +108,13 @@ func deserializeSignedVotes(buf []byte) (map[ConsensusVoteTopic]*signedVote, err
 // lockState is the persisted round lock of a height. It survives restarts so
 // that a node does not forget a lock it has already acted on.
 type lockState struct {
-	height      uint64
-	round       uint32
-	status      status
-	blkHash     []byte
-	proofOfLock []*endorsement.Endorsement
+	height        uint64
+	round         uint32
+	polRound      uint32
+	status        status
+	blkHash       []byte
+	proofOfLock   []*endorsement.Endorsement
+	pqProofOfLock []qcon.EndorsementV2
 }
 
 func (ls *lockState) serialize() ([]byte, error) {
@@ -117,9 +125,26 @@ func (ls *lockState) serialize() ([]byte, error) {
 	for _, en := range ls.proofOfLock {
 		footer.Endorsements = append(footer.Endorsements, en.Proto())
 	}
+	for _, pq := range ls.pqProofOfLock {
+		raw, err := pq.MarshalBinary()
+		if err != nil {
+			return nil, err
+		}
+		footer.PqEndorsements = append(footer.PqEndorsements, raw)
+	}
 	pol, err := proto.Marshal(footer)
 	if err != nil {
 		return nil, err
+	}
+	if len(ls.pqProofOfLock) > 0 || ls.polRound > 0 {
+		buf := make([]byte, 0, 19+len(ls.blkHash)+len(pol))
+		buf = append(buf, _lockStateQConVersion)
+		buf = binary.BigEndian.AppendUint64(buf, ls.height)
+		buf = binary.BigEndian.AppendUint32(buf, ls.round)
+		buf = binary.BigEndian.AppendUint32(buf, ls.polRound)
+		buf = append(buf, byte(ls.status), byte(len(ls.blkHash)))
+		buf = append(buf, ls.blkHash...)
+		return append(buf, pol...), nil
 	}
 	buf := make([]byte, 0, 15+len(ls.blkHash)+len(pol))
 	buf = append(buf, _lockStateVersion)
@@ -131,21 +156,45 @@ func (ls *lockState) serialize() ([]byte, error) {
 }
 
 func deserializeLockState(buf []byte) (*lockState, error) {
-	if len(buf) < 15 || buf[0] != _lockStateVersion {
+	if len(buf) < 15 {
 		return nil, errors.New("invalid lock state encoding")
 	}
-	ls := &lockState{
-		height: binary.BigEndian.Uint64(buf[1:9]),
-		round:  binary.BigEndian.Uint32(buf[9:13]),
-		status: status(buf[13]),
-	}
-	hashLen := int(buf[14])
-	if len(buf) < 15+hashLen {
+	var ls *lockState
+	var off int
+	switch buf[0] {
+	case _lockStateVersion:
+		ls = &lockState{
+			height: binary.BigEndian.Uint64(buf[1:9]),
+			round:  binary.BigEndian.Uint32(buf[9:13]),
+			status: status(buf[13]),
+		}
+		hashLen := int(buf[14])
+		if len(buf) < 15+hashLen {
+			return nil, errors.New("invalid lock state encoding")
+		}
+		ls.blkHash = append([]byte{}, buf[15:15+hashLen]...)
+		off = 15 + hashLen
+	case _lockStateQConVersion:
+		if len(buf) < 19 {
+			return nil, errors.New("invalid lock state encoding")
+		}
+		ls = &lockState{
+			height:   binary.BigEndian.Uint64(buf[1:9]),
+			round:    binary.BigEndian.Uint32(buf[9:13]),
+			polRound: binary.BigEndian.Uint32(buf[13:17]),
+			status:   status(buf[17]),
+		}
+		hashLen := int(buf[18])
+		if len(buf) < 19+hashLen {
+			return nil, errors.New("invalid lock state encoding")
+		}
+		ls.blkHash = append([]byte{}, buf[19:19+hashLen]...)
+		off = 19 + hashLen
+	default:
 		return nil, errors.New("invalid lock state encoding")
 	}
-	ls.blkHash = append([]byte{}, buf[15:15+hashLen]...)
 	footer := &iotextypes.BlockFooter{}
-	if err := proto.Unmarshal(buf[15+hashLen:], footer); err != nil {
+	if err := proto.Unmarshal(buf[off:], footer); err != nil {
 		return nil, err
 	}
 	for _, enPb := range footer.Endorsements {
@@ -154,6 +203,13 @@ func deserializeLockState(buf []byte) (*lockState, error) {
 			return nil, err
 		}
 		ls.proofOfLock = append(ls.proofOfLock, en)
+	}
+	for _, pqRaw := range footer.PqEndorsements {
+		var pq qcon.EndorsementV2
+		if err := pq.UnmarshalBinary(pqRaw); err != nil {
+			return nil, err
+		}
+		ls.pqProofOfLock = append(ls.pqProofOfLock, pq)
 	}
 	return ls, nil
 }
@@ -231,15 +287,25 @@ func (ee *endorserEndorsementCollection) Endorsement(
 	return ee.endorsements[topic]
 }
 
+type pqVoteEntry struct {
+	en        qcon.EndorsementV2
+	round     uint32
+	classical *endorsement.Endorsement
+}
+
 type blockEndorsementCollection struct {
-	blk       *block.Block
-	endorsers map[string]*endorserEndorsementCollection
+	blk         *block.Block
+	endorsers   map[string]*endorserEndorsementCollection
+	pqEndorsers map[string]map[ConsensusVoteTopic]*pqVoteEntry
+	pqCommits   map[uint32]map[string]*pqVoteEntry
 }
 
 func newBlockEndorsementCollection(blk *block.Block) *blockEndorsementCollection {
 	return &blockEndorsementCollection{
-		blk:       blk,
-		endorsers: map[string]*endorserEndorsementCollection{},
+		blk:         blk,
+		endorsers:   map[string]*endorserEndorsementCollection{},
+		pqEndorsers: map[string]map[ConsensusVoteTopic]*pqVoteEntry{},
+		pqCommits:   map[uint32]map[string]*pqVoteEntry{},
 	}
 }
 
@@ -322,7 +388,137 @@ func (bc *blockEndorsementCollection) Cleanup(timestamp time.Time) *blockEndorse
 	for endorser, ee := range bc.endorsers {
 		cleaned.endorsers[endorser] = ee.Cleanup(timestamp)
 	}
+	cutoffNano := uint64(0)
+	if !timestamp.IsZero() && timestamp.UnixNano() > 0 {
+		cutoffNano = uint64(timestamp.UnixNano())
+	}
+	for candHex, topics := range bc.pqEndorsers {
+		kept := map[ConsensusVoteTopic]*pqVoteEntry{}
+		for topic, entry := range topics {
+			if entry != nil && entry.en.TimestampNano >= cutoffNano {
+				kept[topic] = entry
+			}
+		}
+		if len(kept) > 0 {
+			cleaned.pqEndorsers[candHex] = kept
+		}
+	}
+	for r, entries := range bc.pqCommits {
+		cp := make(map[string]*pqVoteEntry, len(entries))
+		for candHex, entry := range entries {
+			cp[candHex] = entry
+		}
+		cleaned.pqCommits[r] = cp
+	}
 	return cleaned
+}
+
+func (bc *blockEndorsementCollection) AddPQVoteEndorsement(
+	topic ConsensusVoteTopic,
+	round uint32,
+	en *endorsement.Endorsement,
+	pqEn qcon.EndorsementV2,
+) error {
+	candHex := hex.EncodeToString(pqEn.CandidateID[:])
+	if topic == COMMIT {
+		if bc.pqCommits == nil {
+			bc.pqCommits = map[uint32]map[string]*pqVoteEntry{}
+		}
+		byRound, ok := bc.pqCommits[round]
+		if !ok {
+			byRound = map[string]*pqVoteEntry{}
+			bc.pqCommits[round] = byRound
+		}
+		if old, exists := byRound[candHex]; exists && old.en.TimestampNano > pqEn.TimestampNano {
+			return ErrExpiredEndorsement
+		}
+		byRound[candHex] = &pqVoteEntry{en: pqEn, round: round, classical: en}
+		return nil
+	}
+	if bc.pqEndorsers == nil {
+		bc.pqEndorsers = map[string]map[ConsensusVoteTopic]*pqVoteEntry{}
+	}
+	byCand, exists := bc.pqEndorsers[candHex]
+	if !exists {
+		byCand = map[ConsensusVoteTopic]*pqVoteEntry{}
+		bc.pqEndorsers[candHex] = byCand
+	}
+	if old, ok := byCand[topic]; ok {
+		if old.round > round || (old.round == round && old.en.TimestampNano > pqEn.TimestampNano) {
+			return ErrExpiredEndorsement
+		}
+	}
+	byCand[topic] = &pqVoteEntry{en: pqEn, round: round, classical: en}
+	return nil
+}
+
+func sortPQVoteEntries(entries []*pqVoteEntry) []*pqVoteEntry {
+	sort.Slice(entries, func(i, j int) bool {
+		return bytes.Compare(entries[i].en.CandidateID[:], entries[j].en.CandidateID[:]) < 0
+	})
+	return entries
+}
+
+func (bc *blockEndorsementCollection) sortedPQCommitRounds() []uint32 {
+	rounds := make([]uint32, 0, len(bc.pqCommits))
+	for r := range bc.pqCommits {
+		rounds = append(rounds, r)
+	}
+	sort.Slice(rounds, func(i, j int) bool { return rounds[i] < rounds[j] })
+	return rounds
+}
+
+func (bc *blockEndorsementCollection) PQEndorsementsForRound(
+	topics []ConsensusVoteTopic,
+	currentRound uint32,
+	quorum int,
+) ([]*pqVoteEntry, uint32) {
+	if bc == nil {
+		return nil, 0
+	}
+	hasCommit := false
+	var primaryTopic *ConsensusVoteTopic
+	for i := range topics {
+		if topics[i] == COMMIT {
+			hasCommit = true
+		} else if primaryTopic == nil {
+			t := topics[i]
+			primaryTopic = &t
+		}
+	}
+	if hasCommit {
+		for _, r := range bc.sortedPQCommitRounds() {
+			byRound := bc.pqCommits[r]
+			if len(byRound) >= quorum {
+				entries := make([]*pqVoteEntry, 0, len(byRound))
+				for _, e := range byRound {
+					entries = append(entries, e)
+				}
+				return sortPQVoteEntries(entries), r
+			}
+		}
+	}
+	if primaryTopic == nil {
+		return nil, 0
+	}
+	byCand := map[string]*pqVoteEntry{}
+	for candHex, m := range bc.pqEndorsers {
+		if e, ok := m[*primaryTopic]; ok && e.round == currentRound {
+			byCand[candHex] = e
+		}
+	}
+	if hasCommit {
+		for candHex, e := range bc.pqCommits[currentRound] {
+			if _, exists := byCand[candHex]; !exists {
+				byCand[candHex] = e
+			}
+		}
+	}
+	entries := make([]*pqVoteEntry, 0, len(byCand))
+	for _, e := range byCand {
+		entries = append(entries, e)
+	}
+	return sortPQVoteEntries(entries), currentRound
 }
 
 func (bc *blockEndorsementCollection) Endorsements(
@@ -413,19 +609,22 @@ func loadEndorsementManager(eManagerDB db.KVStore, deserializer *block.Deseriali
 			cachedMintedBlk: nil,
 		}, nil
 	}
-	bytes, err := eManagerDB.Get(_eManagerNS, _statusKey)
+	raw, err := eManagerDB.Get(_eManagerNS, _statusKey)
 	switch errors.Cause(err) {
 	case nil:
 		// Get from DB
 		manager := &endorsementManager{eManagerDB: eManagerDB}
 		managerProto := &endorsementpb.EndorsementManager{}
-		if err = proto.Unmarshal(bytes, managerProto); err != nil {
+		if err = proto.Unmarshal(raw, managerProto); err != nil {
 			return nil, err
 		}
 		if err = manager.fromProto(managerProto, deserializer); err != nil {
 			return nil, err
 		}
 		manager.eManagerDB = eManagerDB
+		if err = manager.loadQConFromDB(); err != nil {
+			return nil, err
+		}
 		return manager, nil
 	case db.ErrNotExist:
 		// If DB doesn't have any information
@@ -438,6 +637,116 @@ func loadEndorsementManager(eManagerDB db.KVStore, deserializer *block.Deseriali
 	default:
 		return nil, err
 	}
+}
+
+type persistedPQVote struct {
+	Topic     ConsensusVoteTopic `json:"t"`
+	Round     uint32             `json:"r"`
+	PQ        []byte             `json:"pq"`
+	Classical []byte             `json:"cl,omitempty"`
+}
+
+type persistedQConStatus struct {
+	Collections map[string][]persistedPQVote `json:"cols"`
+}
+
+func (m *endorsementManager) putQConToDB() error {
+	if m.eManagerDB == nil {
+		return nil
+	}
+	status := persistedQConStatus{Collections: map[string][]persistedPQVote{}}
+	for blkHex, col := range m.collections {
+		var list []persistedPQVote
+		for _, byTopic := range col.pqEndorsers {
+			for topic, entry := range byTopic {
+				pqRaw, err := entry.en.MarshalBinary()
+				if err != nil {
+					return err
+				}
+				var clRaw []byte
+				if entry.classical != nil {
+					clRaw, err = proto.Marshal(entry.classical.Proto())
+					if err != nil {
+						return err
+					}
+				}
+				list = append(list, persistedPQVote{Topic: topic, Round: entry.round, PQ: pqRaw, Classical: clRaw})
+			}
+		}
+		for round, byCand := range col.pqCommits {
+			for _, entry := range byCand {
+				pqRaw, err := entry.en.MarshalBinary()
+				if err != nil {
+					return err
+				}
+				var clRaw []byte
+				if entry.classical != nil {
+					clRaw, err = proto.Marshal(entry.classical.Proto())
+					if err != nil {
+						return err
+					}
+				}
+				list = append(list, persistedPQVote{Topic: COMMIT, Round: round, PQ: pqRaw, Classical: clRaw})
+			}
+		}
+		if len(list) > 0 {
+			status.Collections[blkHex] = list
+		}
+	}
+	if len(status.Collections) == 0 {
+		_ = m.eManagerDB.Delete(_eManagerNS, _qconStatusKey)
+		return nil
+	}
+	buf, err := json.Marshal(status)
+	if err != nil {
+		return err
+	}
+	return m.eManagerDB.Put(_eManagerNS, _qconStatusKey, buf)
+}
+
+func (m *endorsementManager) loadQConFromDB() error {
+	if m.eManagerDB == nil {
+		return nil
+	}
+	buf, err := m.eManagerDB.Get(_eManagerNS, _qconStatusKey)
+	if errors.Cause(err) == db.ErrNotExist {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var status persistedQConStatus
+	if err := json.Unmarshal(buf, &status); err != nil {
+		return err
+	}
+	for blkHex, list := range status.Collections {
+		col, ok := m.collections[blkHex]
+		if !ok {
+			col = newBlockEndorsementCollection(nil)
+			m.collections[blkHex] = col
+		}
+		for _, item := range list {
+			var pqEn qcon.EndorsementV2
+			if err := pqEn.UnmarshalBinary(item.PQ); err != nil {
+				return err
+			}
+			var cl *endorsement.Endorsement
+			if len(item.Classical) > 0 {
+				pb := &iotextypes.Endorsement{}
+				if err := proto.Unmarshal(item.Classical, pb); err != nil {
+					return err
+				}
+				cl = &endorsement.Endorsement{}
+				if err := cl.LoadProto(pb); err != nil {
+					return err
+				}
+			}
+			if err := col.AddPQVoteEndorsement(item.Topic, item.Round, cl, pqEn); err != nil && !errors.Is(err, ErrExpiredEndorsement) {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (m *endorsementManager) PutEndorsementManagerToDB() error {
@@ -453,7 +762,7 @@ func (m *endorsementManager) PutEndorsementManagerToDB() error {
 	if err != nil {
 		return err
 	}
-	return nil
+	return m.putQConToDB()
 }
 
 func (m *endorsementManager) SetIsMarjorityFunc(isMajorityFunc EndorsedByMajorityFunc) {
@@ -554,6 +863,39 @@ func (m *endorsementManager) AddVoteEndorsement(
 		afterVote = m.isMajorityFunc(vote.BlockHash(), []ConsensusVoteTopic{vote.Topic()})
 		if !beforeVote && afterVote {
 			//put into DB only it changes the status of consensus
+			return m.PutEndorsementManagerToDB()
+		}
+	}
+	return nil
+}
+
+func (m *endorsementManager) AddQConVoteEndorsement(
+	vote *ConsensusVote,
+	en *endorsement.Endorsement,
+	pqEn qcon.EndorsementV2,
+) error {
+	var beforeVote, afterVote bool
+	if m.isMajorityFunc != nil {
+		beforeVote = m.isMajorityFunc(vote.BlockHash(), []ConsensusVoteTopic{vote.Topic()})
+	}
+	encoded := encodeToString(vote.BlockHash())
+	c, exists := m.collections[encoded]
+	if !exists {
+		c = newBlockEndorsementCollection(nil)
+	}
+	if en != nil {
+		if err := c.AddEndorsement(vote.Topic(), en); err != nil {
+			return err
+		}
+	}
+	if err := c.AddPQVoteEndorsement(vote.Topic(), vote.Round(), en, pqEn); err != nil {
+		return err
+	}
+	m.collections[encoded] = c
+
+	if m.eManagerDB != nil && m.isMajorityFunc != nil {
+		afterVote = m.isMajorityFunc(vote.BlockHash(), []ConsensusVoteTopic{vote.Topic()})
+		if !beforeVote && afterVote {
 			return m.PutEndorsementManagerToDB()
 		}
 	}

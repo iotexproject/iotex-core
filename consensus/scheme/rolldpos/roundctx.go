@@ -7,7 +7,9 @@ package rolldpos
 
 import (
 	"bytes"
+	"encoding/hex"
 	"slices"
+	"sort"
 	"time"
 
 	"github.com/pkg/errors"
@@ -18,6 +20,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/endorsement"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
+	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/qcon"
 )
 
 // ErrInsufficientEndorsements represents the error that not enough endorsements
@@ -47,12 +50,18 @@ type roundCtx struct {
 	roundStartTime     time.Time
 	nextRoundStartTime time.Time
 
-	blockInLock []byte
-	proofOfLock []*endorsement.Endorsement
-	status      status
+	blockInLock   []byte
+	proofOfLock   []*endorsement.Endorsement
+	pqProofOfLock []qcon.EndorsementV2
+	status        status
 	// lockRound is the round of the polka that produced blockInLock; only
 	// meaningful while status == _locked
 	lockRound uint32
+	// polRound stores the round of proofOfLock / pqProofOfLock (including unlock polkas).
+	polRound uint32
+	// qconMode / qconPure track whether IIP-66 Stage B / Stage C wire is active at this height.
+	qconMode bool
+	qconPure bool
 	// enforceLock binds this node's endorsements to its round lock
 	enforceLock bool
 	// refusedProposal tells whether a proposal conflicting with the lock was
@@ -168,6 +177,60 @@ func (ctx *roundCtx) ReadyToCommit(addrs []string) []*EndorsedConsensusMessage {
 	return msgs
 }
 
+// ReadyToCommitQCon returns this node's retained IIP-66 COMMIT endorsements for the locked block,
+// preserving the original vote round and omitting classical signatures in Stage C.
+func (ctx *roundCtx) ReadyToCommitQCon(candIDs [][20]byte, pure bool) []*EndorsedConsensusMessage {
+	if len(ctx.blockInLock) == 0 || len(candIDs) == 0 {
+		return nil
+	}
+	c := ctx.eManager.CollectionByBlockHash(ctx.blockInLock)
+	if c == nil {
+		return nil
+	}
+	blk := c.Block()
+	if blk == nil {
+		return nil
+	}
+	blkHash := blk.HashBlock()
+	candSet := make(map[string]struct{}, len(candIDs))
+	for _, id := range candIDs {
+		candSet[hex.EncodeToString(id[:])] = struct{}{}
+	}
+	var msgs []*EndorsedConsensusMessage
+	for _, r := range c.sortedPQCommitRounds() {
+		byRound := c.pqCommits[r]
+		candHexes := make([]string, 0, len(byRound))
+		for candHex := range byRound {
+			if _, ok := candSet[candHex]; ok {
+				candHexes = append(candHexes, candHex)
+			}
+		}
+		sort.Strings(candHexes)
+		for _, candHex := range candHexes {
+			entry := byRound[candHex]
+			if entry == nil {
+				continue
+			}
+			var clEn *endorsement.Endorsement
+			if !pure {
+				if entry.classical == nil {
+					continue
+				}
+				clEn = entry.classical
+			}
+			pqCopy := entry.en
+			msgs = append(msgs, NewEndorsedConsensusMessageWithQCon(
+				blk.Height(),
+				entry.round,
+				NewConsensusVoteWithRound(blkHash[:], COMMIT, entry.round),
+				clEn,
+				&pqCopy,
+			))
+		}
+	}
+	return msgs
+}
+
 func (ctx *roundCtx) HashOfBlockInLock() []byte {
 	return ctx.blockInLock
 }
@@ -176,44 +239,71 @@ func (ctx *roundCtx) LockRound() uint32 {
 	return ctx.lockRound
 }
 
+func (ctx *roundCtx) PolRound() uint32 {
+	return ctx.polRound
+}
+
+func (ctx *roundCtx) PQProofOfLock() []qcon.EndorsementV2 {
+	if len(ctx.pqProofOfLock) == 0 {
+		return nil
+	}
+	out := make([]qcon.EndorsementV2, len(ctx.pqProofOfLock))
+	copy(out, ctx.pqProofOfLock)
+	return out
+}
+
 // lockOn locks this node on blkHash as of the given round, backed by pol.
 // It is the single entry point for (re)locking. The lock is persisted before
 // it takes effect, so a node never acts on a lock it could forget.
 func (ctx *roundCtx) lockOn(blkHash []byte, round uint32, pol []*endorsement.Endorsement) error {
-	if err := ctx.persistLock(_locked, blkHash, round, pol); err != nil {
+	return ctx.lockOnQCon(blkHash, round, round, pol, nil)
+}
+
+func (ctx *roundCtx) lockOnQCon(blkHash []byte, lockRound, polRound uint32, pol []*endorsement.Endorsement, pqPol []qcon.EndorsementV2) error {
+	if err := ctx.persistLock(_locked, blkHash, lockRound, polRound, pol, pqPol); err != nil {
 		return errors.Wrap(err, "failed to persist round lock")
 	}
 	ctx.status = _locked
 	ctx.blockInLock = blkHash
-	ctx.lockRound = round
+	ctx.lockRound = lockRound
+	ctx.polRound = polRound
 	ctx.proofOfLock = pol
+	ctx.pqProofOfLock = append([]qcon.EndorsementV2(nil), pqPol...)
 	return nil
 }
 
 // unlock records a polka on the empty block (proof of unlock)
 func (ctx *roundCtx) unlock(pol []*endorsement.Endorsement) error {
-	if ctx.status != _unlocked {
-		if err := ctx.persistLock(_unlocked, nil, 0, pol); err != nil {
+	return ctx.unlockQCon(pol, nil, ctx.roundNum)
+}
+
+func (ctx *roundCtx) unlockQCon(pol []*endorsement.Endorsement, pqPol []qcon.EndorsementV2, round uint32) error {
+	if ctx.status != _unlocked || (ctx.qconMode && ctx.polRound != round) {
+		if err := ctx.persistLock(_unlocked, nil, 0, round, pol, pqPol); err != nil {
 			return errors.Wrap(err, "failed to persist round unlock")
 		}
 	}
 	ctx.status = _unlocked
 	ctx.blockInLock = nil
 	ctx.lockRound = 0
+	ctx.polRound = round
 	ctx.proofOfLock = pol
+	ctx.pqProofOfLock = append([]qcon.EndorsementV2(nil), pqPol...)
 	return nil
 }
 
-func (ctx *roundCtx) persistLock(st status, blkHash []byte, round uint32, pol []*endorsement.Endorsement) error {
+func (ctx *roundCtx) persistLock(st status, blkHash []byte, round, polRound uint32, pol []*endorsement.Endorsement, pqPol []qcon.EndorsementV2) error {
 	if !ctx.enforceLock || ctx.eManager == nil {
 		return nil
 	}
 	return ctx.eManager.SetLock(&lockState{
-		height:      ctx.height,
-		round:       round,
-		status:      st,
-		blkHash:     blkHash,
-		proofOfLock: pol,
+		height:        ctx.height,
+		round:         round,
+		polRound:      polRound,
+		status:        st,
+		blkHash:       blkHash,
+		proofOfLock:   pol,
+		pqProofOfLock: append([]qcon.EndorsementV2(nil), pqPol...),
 	})
 }
 
@@ -260,6 +350,9 @@ func (ctx *roundCtx) checkSigning(topic ConsensusVoteTopic, blkHash []byte) (sig
 // is a quorum that other nodes will accept when this node re-proposes it. A
 // lock taken on 2/3 LOCK (NewPreCommitEndorsement) may hold a weaker proof.
 func (ctx *roundCtx) hasValidProofOfLock() bool {
+	if ctx.qconMode {
+		return 3*len(ctx.pqProofOfLock) > 2*int(ctx.numOfDelegates)
+	}
 	return ctx.isMajority(ctx.proofOfLock)
 }
 
@@ -288,7 +381,9 @@ func (ctx *roundCtx) restoreLock(ls *lockState) bool {
 	ctx.status = ls.status
 	ctx.blockInLock = ls.blkHash
 	ctx.lockRound = ls.round
+	ctx.polRound = ls.polRound
 	ctx.proofOfLock = ls.proofOfLock
+	ctx.pqProofOfLock = append([]qcon.EndorsementV2(nil), ls.pqProofOfLock...)
 	return true
 }
 
@@ -397,6 +492,97 @@ func (ctx *roundCtx) AddVoteEndorsement(
 	return ctx.lockOn(blockHash, ctx.roundNum, endorsements)
 }
 
+func (ctx *roundCtx) AddVoteEndorsementQCon(
+	vote *ConsensusVote,
+	en *endorsement.Endorsement,
+	pqEn *qcon.EndorsementV2,
+	pure bool,
+) error {
+	if pqEn == nil {
+		return errors.New("missing IIP-66 PQ endorsement")
+	}
+	if pure && en != nil {
+		return errors.New("Stage C rejects classical vote endorsement")
+	}
+	if !pure {
+		if en == nil || !endorsement.VerifyEndorsement(vote, en) {
+			return errors.New("invalid classical endorsement for Stage B vote")
+		}
+		if addr := en.Endorser().Address(); addr == nil || !ctx.IsDelegate(addr.String()) {
+			return errors.New("invalid endorser")
+		}
+	}
+	blockHash := vote.BlockHash()
+	if len(blockHash) != 0 && ctx.block(blockHash) == nil {
+		return errors.New("the corresponding block not received")
+	}
+	if err := ctx.eManager.AddQConVoteEndorsement(vote, en, *pqEn); err != nil {
+		return err
+	}
+	if vote.Topic() == LOCK {
+		return nil
+	}
+	if len(blockHash) != 0 && ctx.status == _locked {
+		if !ctx.enforceLock {
+			return nil
+		}
+		sameBlock := bytes.Equal(blockHash, ctx.blockInLock)
+		if ctx.lockRound == ctx.roundNum && !(sameBlock && !ctx.hasValidProofOfLock()) {
+			if !sameBlock {
+				if entries, _ := ctx.pqEndorsements(blockHash, []ConsensusVoteTopic{PROPOSAL, COMMIT}); ctx.isPQMajority(entries) {
+					ctx.Log(log.Logger("consensus")).Warn(
+						"conflicting polka in the round of the lock",
+						log.Hex("lock", ctx.blockInLock),
+						log.Hex("block", blockHash),
+					)
+				}
+			}
+			return nil
+		}
+	}
+	entries, polRound := ctx.pqEndorsements(blockHash, []ConsensusVoteTopic{PROPOSAL, COMMIT})
+	if !ctx.isPQMajority(entries) {
+		return nil
+	}
+	pqPol := make([]qcon.EndorsementV2, len(entries))
+	var clPol []*endorsement.Endorsement
+	if !pure {
+		clPol = make([]*endorsement.Endorsement, 0, len(entries))
+	}
+	for i, e := range entries {
+		pqPol[i] = e.en
+		if !pure && e.classical != nil {
+			clPol = append(clPol, e.classical)
+		}
+	}
+	if len(blockHash) == 0 {
+		return ctx.unlockQCon(clPol, pqPol, polRound)
+	}
+	lockRound := polRound
+	if lockRound < ctx.roundNum {
+		// An all-COMMIT quorum from an earlier round anchors lockRound at the current round
+		// while preserving polRound so proof-of-lock verification keeps the signature round.
+		lockRound = ctx.roundNum
+	}
+	return ctx.lockOnQCon(blockHash, lockRound, polRound, clPol, pqPol)
+}
+
+func (ctx *roundCtx) pqQuorumThreshold() int {
+	return (2*int(ctx.numOfDelegates))/3 + 1
+}
+
+func (ctx *roundCtx) pqEndorsements(blkHash []byte, topics []ConsensusVoteTopic) ([]*pqVoteEntry, uint32) {
+	c := ctx.eManager.CollectionByBlockHash(blkHash)
+	if c == nil {
+		return nil, 0
+	}
+	return c.PQEndorsementsForRound(topics, ctx.roundNum, ctx.pqQuorumThreshold())
+}
+
+func (ctx *roundCtx) isPQMajority(entries []*pqVoteEntry) bool {
+	return 3*len(entries) > 2*int(ctx.numOfDelegates)
+}
+
 func (ctx *roundCtx) SetMintedBlock(blk *block.Block) error {
 	return ctx.eManager.SetMintedBlock(blk)
 }
@@ -416,6 +602,14 @@ func (ctx *roundCtx) endorsements(blkHash []byte, topics []ConsensusVoteTopic) [
 }
 
 func (ctx *roundCtx) endorsedByMajority(blockHash []byte, topics []ConsensusVoteTopic) bool {
+	if ctx.qconMode {
+		entries, _ := ctx.pqEndorsements(blockHash, topics)
+		return ctx.isPQMajority(entries)
+	}
+	return ctx.isMajority(ctx.endorsements(blockHash, topics))
+}
+
+func (ctx *roundCtx) classicalEndorsedByMajority(blockHash []byte, topics []ConsensusVoteTopic) bool {
 	return ctx.isMajority(ctx.endorsements(blockHash, topics))
 }
 

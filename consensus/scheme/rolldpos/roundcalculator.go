@@ -6,6 +6,7 @@
 package rolldpos
 
 import (
+	"math"
 	"slices"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rolldpos"
 	"github.com/iotexproject/iotex-core/v2/endorsement"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
+	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/qcon"
 )
 
 var errInvalidCurrentTime = errors.New("invalid current time")
@@ -31,6 +33,17 @@ type roundCalculator struct {
 	proposersByEpochFunc NodesSelectionByEpochFunc
 	beringHeight         uint64
 	enforceRoundLock     bool
+	qconEnabled          bool
+	qconDualHeight       uint64
+	qconPureHeight       uint64
+}
+
+func (c *roundCalculator) isQConActive(height uint64) bool {
+	return c != nil && c.qconEnabled && c.qconDualHeight != math.MaxUint64 && height >= c.qconDualHeight
+}
+
+func (c *roundCalculator) isQConPure(height uint64) bool {
+	return c.isQConActive(height) && c.qconPureHeight != math.MaxUint64 && height >= c.qconPureHeight
 }
 
 // UpdateRound updates previous roundCtx
@@ -71,7 +84,9 @@ func (c *roundCalculator) UpdateRound(round *roundCtx, height uint64, blockInter
 	var status status
 	var blockInLock []byte
 	var proofOfLock []*endorsement.Endorsement
+	var pqProofOfLock []qcon.EndorsementV2
 	var lockRound uint32
+	var polRound uint32
 	var persisted *lockState
 	if height == round.Height() {
 		err = round.eManager.Cleanup(roundStartTime)
@@ -81,7 +96,9 @@ func (c *roundCalculator) UpdateRound(round *roundCtx, height uint64, blockInter
 		status = round.status
 		blockInLock = round.blockInLock
 		proofOfLock = round.proofOfLock
+		pqProofOfLock = round.pqProofOfLock
 		lockRound = round.lockRound
+		polRound = round.polRound
 	} else {
 		if c.enforceRoundLock && round.Height() == 0 {
 			// first round after Start: a lock persisted for this height must
@@ -121,9 +138,14 @@ func (c *roundCalculator) UpdateRound(round *roundCtx, height uint64, blockInter
 		status:             status,
 		blockInLock:        blockInLock,
 		proofOfLock:        proofOfLock,
+		pqProofOfLock:      pqProofOfLock,
 		lockRound:          lockRound,
+		polRound:           polRound,
+		qconMode:           c.isQConActive(height),
+		qconPure:           c.isQConPure(height),
 		enforceLock:        c.enforceRoundLock,
 	}
+	round.eManager.SetIsMarjorityFunc(newRound.EndorsedByMajority)
 	if height == round.Height() && roundNum == round.roundNum {
 		// the same round rebuilt: its proposal bounds still hold
 		newRound.refusedProposal = round.refusedProposal
@@ -316,6 +338,8 @@ func (c *roundCalculator) newRound(
 		roundStartTime:     roundStartTime,
 		nextRoundStartTime: roundStartTime.Add(blockInterval),
 		status:             _open,
+		qconMode:           c.isQConActive(height),
+		qconPure:           c.isQConPure(height),
 		enforceLock:        c.enforceRoundLock,
 	}
 	eManager.SetIsMarjorityFunc(round.EndorsedByMajority)
@@ -352,5 +376,8 @@ func (c *roundCalculator) Fork(fork ForkChain) *roundCalculator {
 		proposersByEpochFunc: c.proposersByEpochFunc,
 		beringHeight:         c.beringHeight,
 		enforceRoundLock:     c.enforceRoundLock,
+		qconEnabled:          c.qconEnabled,
+		qconDualHeight:       c.qconDualHeight,
+		qconPureHeight:       c.qconPureHeight,
 	}
 }

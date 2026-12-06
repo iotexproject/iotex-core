@@ -8,6 +8,7 @@ package rolldpos
 import (
 	"bytes"
 	"context"
+	"math"
 	"sync"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	fsm "github.com/iotexproject/go-fsm"
 	"github.com/iotexproject/go-pkgs/crypto"
 	"github.com/iotexproject/go-pkgs/hash"
+	"github.com/iotexproject/iotex-address/address"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
@@ -22,6 +24,7 @@ import (
 	"slices"
 
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rolldpos"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/staking/candguard"
 	"github.com/iotexproject/iotex-core/v2/blockchain"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/consensus/consensusfsm"
@@ -29,6 +32,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/db"
 	"github.com/iotexproject/iotex-core/v2/endorsement"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
+	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/qcon"
 )
 
 var (
@@ -85,6 +89,9 @@ type (
 		Clock() clock.Clock
 		CheckBlockProposer(uint64, *blockProposal, *endorsement.Endorsement) error
 		CheckVoteEndorser(uint64, *ConsensusVote, *endorsement.Endorsement) error
+		CheckBlockProposerMsg(*EndorsedConsensusMessage) error
+		CheckVoteEndorserMsg(*EndorsedConsensusMessage) error
+		VerifyQConBlock(*block.Block) error
 		UpdateProducerKeys([]crypto.PrivateKey)
 	}
 
@@ -94,13 +101,16 @@ type (
 	rollDPoSCtx struct {
 		consensusfsm.ConsensusConfig
 
-		chain             ChainManager
-		blockDeserializer *block.Deserializer
-		broadcastHandler  scheme.Broadcast
-		roundCalc         *roundCalculator
-		eManagerDB        db.KVStore
-		qconConfig        *QConConfig
-		toleratedOvertime time.Duration
+		chain              ChainManager
+		blockDeserializer  *block.Deserializer
+		broadcastHandler   scheme.Broadcast
+		roundCalc          *roundCalculator
+		eManagerDB         db.KVStore
+		qconConfig         *QConConfig
+		canonicalQConState *qconCanonicalState
+		qconCursors        map[[20]byte]candguard.ConsensusCursor
+		qconCursorMu       sync.Mutex
+		toleratedOvertime  time.Duration
 
 		encodedAddrs   []string
 		priKeys        []crypto.PrivateKey
@@ -226,6 +236,8 @@ func NewRollDPoSCtx(
 		timeBasedRotation:    timeBasedRotation,
 		beringHeight:         beringHeight,
 		enforceRoundLock:     true,
+		qconDualHeight:       math.MaxUint64,
+		qconPureHeight:       math.MaxUint64,
 	}
 	encodedAddrs := make([]string, 0, len(priKeys))
 	for _, pk := range priKeys {
@@ -318,25 +330,80 @@ func (ctx *rollDPoSCtx) CheckVoteEndorser(
 	vote *ConsensusVote,
 	en *endorsement.Endorsement,
 ) error {
+	if !ctx.qconActive(height) {
+		_ = en.Endorser()
+	}
+	return ctx.CheckVoteEndorserMsg(NewEndorsedConsensusMessage(height, vote, en))
+}
+
+// CheckVoteEndorserMsg checks classical and/or IIP-66 PQ vote endorsements according to hardfork stage.
+func (ctx *rollDPoSCtx) CheckVoteEndorserMsg(ecm *EndorsedConsensusMessage) error {
 	ctx.mutex.RLock()
 	defer ctx.mutex.RUnlock()
-	if ctx.qconActive(height) {
-		return ErrQConWireUnavailable
+	if ecm == nil {
+		return errors.New("nil consensus message")
 	}
-	endorserAddr := en.Endorser().Address()
-	if endorserAddr == nil {
-		return errors.New("failed to get address")
+	height := ecm.Height()
+	vote, ok := ecm.Document().(*ConsensusVote)
+	if !ok {
+		return errors.New("invalid consensus vote")
 	}
-	fork, err := ctx.chain.Fork(ctx.round.prevHash)
-	if err != nil {
-		return errors.Wrapf(err, "failed to get fork at block %d, hash %x", height, ctx.round.prevHash[:])
-	}
-	roundCalc := ctx.roundCalc.Fork(fork)
-	if !roundCalc.IsDelegate(endorserAddr.String(), height) {
-		return errors.Errorf("%s is not delegate of the corresponding round", endorserAddr)
+	en := ecm.Endorsement()
+	pqEn := ecm.PQEndorsement()
+	if !ctx.qconActive(height) {
+		if pqEn != nil || ecm.EpochCheckpoint() != nil || ecm.Round() != 0 || vote.Round() != 0 {
+			return errors.New("unexpected IIP-66 fields before QConDual hardfork")
+		}
+		if en == nil {
+			return errors.New("missing classical endorsement")
+		}
+		endorserAddr := en.Endorser().Address()
+		if endorserAddr == nil {
+			return errors.New("failed to get address")
+		}
+		fork, err := ctx.chain.Fork(ctx.round.prevHash)
+		if err != nil {
+			return errors.Wrapf(err, "failed to get fork at block %d, hash %x", height, ctx.round.prevHash[:])
+		}
+		roundCalc := ctx.roundCalc.Fork(fork)
+		if !roundCalc.IsDelegate(endorserAddr.String(), height) {
+			return errors.Errorf("%s is not delegate of the corresponding round", endorserAddr)
+		}
+		return nil
 	}
 
-	return nil
+	if vote == nil || pqEn == nil || ecm.Round() != vote.Round() {
+		return errors.New("invalid or missing IIP-66 vote endorsement")
+	}
+	kind, err := qconTopicToMsgKind(vote.Topic())
+	if err != nil {
+		return err
+	}
+	docHash, err := qcon.NormalizeVoteDocumentHash(kind, vote.BlockHash())
+	if err != nil {
+		return err
+	}
+	qVote := qcon.Vote{
+		Height:       height,
+		Round:        ecm.Round(),
+		Kind:         kind,
+		DocumentHash: docHash,
+		Endorsement:  *pqEn,
+	}
+	if ctx.qconPure(height) {
+		if en != nil {
+			return errors.New("Stage C rejects classical vote endorsement")
+		}
+		return ctx.VerifyQConVote(qVote, nil, nil, nil)
+	}
+	if en == nil || en.Timestamp().UnixNano() < 0 || uint64(en.Timestamp().UnixNano()) != pqEn.TimestampNano {
+		return errors.New("Stage B vote requires matching classical and PQ endorsements")
+	}
+	digest, err := endorsementDigest(vote, en.Timestamp())
+	if err != nil {
+		return err
+	}
+	return ctx.VerifyQConVote(qVote, en.Endorser(), digest, en.Signature())
 }
 
 // CheckBlockProposer checks the block proposal
@@ -345,10 +412,30 @@ func (ctx *rollDPoSCtx) CheckBlockProposer(
 	proposal *blockProposal,
 	en *endorsement.Endorsement,
 ) error {
+	if !ctx.qconActive(height) {
+		if height != proposal.block.Height() {
+			return errors.Errorf(
+				"block height %d different from expected %d",
+				proposal.block.Height(),
+				height,
+			)
+		}
+		_ = en.Endorser()
+	}
+	return ctx.CheckBlockProposerMsg(NewEndorsedConsensusMessage(height, proposal, en))
+}
+
+// CheckBlockProposerMsg checks classical and/or IIP-66 PQ block proposals according to hardfork stage.
+func (ctx *rollDPoSCtx) CheckBlockProposerMsg(ecm *EndorsedConsensusMessage) error {
 	ctx.mutex.RLock()
 	defer ctx.mutex.RUnlock()
-	if ctx.qconActive(height) {
-		return ErrQConWireUnavailable
+	if ecm == nil {
+		return errors.New("nil consensus message")
+	}
+	height := ecm.Height()
+	proposal, ok := ecm.Document().(*blockProposal)
+	if !ok || proposal == nil || proposal.block == nil {
+		return errors.New("invalid block proposal")
 	}
 	if height != proposal.block.Height() {
 		return errors.Errorf(
@@ -356,6 +443,92 @@ func (ctx *rollDPoSCtx) CheckBlockProposer(
 			proposal.block.Height(),
 			height,
 		)
+	}
+	en := ecm.Endorsement()
+	pqEn := ecm.PQEndorsement()
+	if !ctx.qconActive(height) {
+		if pqEn != nil || ecm.EpochCheckpoint() != nil || ecm.Round() != 0 || proposal.round != 0 || len(proposal.pqProofOfLock) > 0 || proposal.hasPol {
+			return errors.New("unexpected IIP-66 proposal fields before QConDual hardfork")
+		}
+		if en == nil {
+			return errors.New("missing classical proposal endorsement")
+		}
+		endorserAddr := en.Endorser().Address()
+		if endorserAddr == nil {
+			return errors.New("failed to get address")
+		}
+		prevHash := proposal.block.PrevHash()
+		fork, err := ctx.chain.Fork(prevHash)
+		if err != nil {
+			return errors.Wrapf(err, "failed to get fork at block %d, hash %x", proposal.block.Height(), prevHash[:])
+		}
+		roundCalc := ctx.roundCalc.Fork(fork)
+		if proposer := roundCalc.Proposer(height, ctx.BlockInterval(height), en.Timestamp()); proposer != endorserAddr.String() {
+			return errors.Errorf(
+				"%s is not proposer of the corresponding round, %s expected",
+				endorserAddr.String(),
+				proposer,
+			)
+		}
+		proposerAddr := proposal.ProposerAddress()
+		if roundCalc.Proposer(height, ctx.BlockInterval(height), proposal.block.Timestamp()) != proposerAddr {
+			return errors.Errorf("%s is not proposer of the corresponding round", proposerAddr)
+		}
+		if !proposal.block.VerifySignature() {
+			return errors.Errorf("invalid block signature")
+		}
+		if proposerAddr != endorserAddr.String() {
+			round, err := roundCalc.NewRound(height, ctx.BlockInterval(height), en.Timestamp(), nil)
+			if err != nil {
+				return err
+			}
+			if err := round.AddBlock(proposal.block); err != nil {
+				return err
+			}
+			blkHash := proposal.block.HashBlock()
+			for _, e := range proposal.proofOfLock {
+				if err := round.AddVoteEndorsement(
+					NewConsensusVote(blkHash[:], PROPOSAL),
+					e,
+				); err == nil {
+					continue
+				}
+				if err := round.AddVoteEndorsement(
+					NewConsensusVote(blkHash[:], COMMIT),
+					e,
+				); err != nil {
+					return err
+				}
+			}
+			if !round.EndorsedByMajority(blkHash[:], []ConsensusVoteTopic{PROPOSAL, COMMIT}) {
+				return errors.Wrap(ErrInsufficientEndorsements, "failed to verify proof of lock")
+			}
+		}
+		return nil
+	}
+
+	if pqEn == nil || ecm.Round() != proposal.round {
+		return errors.New("invalid or missing IIP-66 proposal endorsement")
+	}
+	committee, err := ctx.qconConfig.CommitteeProvider(height)
+	if err != nil {
+		return err
+	}
+	if err := ctx.verifyQConBlockHeader(committee, proposal.block); err != nil {
+		return errors.Wrap(err, "failed to verify IIP-66 block header")
+	}
+	polMode, _, err := ctx.verifyQConProposalProof(committee, proposal, *pqEn)
+	if err != nil {
+		return errors.Wrap(err, "failed to verify IIP-66 proposal")
+	}
+	if ctx.qconPure(height) {
+		if en != nil || len(proposal.proofOfLock) > 0 {
+			return errors.New("Stage C rejects classical proposal endorsement or proof of lock")
+		}
+		return nil
+	}
+	if en == nil || en.Timestamp().UnixNano() < 0 || uint64(en.Timestamp().UnixNano()) != pqEn.TimestampNano {
+		return errors.New("Stage B proposal requires matching classical and PQ endorsements")
 	}
 	endorserAddr := en.Endorser().Address()
 	if endorserAddr == nil {
@@ -378,34 +551,11 @@ func (ctx *rollDPoSCtx) CheckBlockProposer(
 	if roundCalc.Proposer(height, ctx.BlockInterval(height), proposal.block.Timestamp()) != proposerAddr {
 		return errors.Errorf("%s is not proposer of the corresponding round", proposerAddr)
 	}
-	if !proposal.block.VerifySignature() {
-		return errors.Errorf("invalid block signature")
-	}
-	if proposerAddr != endorserAddr.String() {
-		round, err := roundCalc.NewRound(height, ctx.BlockInterval(height), en.Timestamp(), nil)
-		if err != nil {
-			return err
-		}
-		if err := round.AddBlock(proposal.block); err != nil {
-			return err
-		}
-		blkHash := proposal.block.HashBlock()
-		for _, e := range proposal.proofOfLock {
-			if err := round.AddVoteEndorsement(
-				NewConsensusVote(blkHash[:], PROPOSAL),
-				e,
-			); err == nil {
-				continue
+	if proposerAddr != endorserAddr.String() || proposal.hasPol {
+		if proposal.hasPol {
+			if err := ctx.verifyStageBPolPairing(committee, roundCalc, proposal, polMode); err != nil {
+				return errors.Wrap(err, "failed to verify Stage B dual-leg proof of lock")
 			}
-			if err := round.AddVoteEndorsement(
-				NewConsensusVote(blkHash[:], COMMIT),
-				e,
-			); err != nil {
-				return err
-			}
-		}
-		if !round.EndorsedByMajority(blkHash[:], []ConsensusVoteTopic{PROPOSAL, COMMIT}) {
-			return errors.Wrap(ErrInsufficientEndorsements, "failed to verify proof of lock")
 		}
 	}
 	return nil
@@ -448,7 +598,17 @@ func (ctx *rollDPoSCtx) Logger() *zap.Logger {
 func (ctx *rollDPoSCtx) Prepare() error {
 	ctx.mutex.Lock()
 	defer ctx.mutex.Unlock()
-	height := ctx.chain.TipHeight() + 1
+	tipHeight := ctx.chain.TipHeight()
+	if ctx.qconConfig != nil {
+		for _, s := range ctx.qconConfig.LocalSigners {
+			if s != nil && s.PreSignGuard != nil && !s.PreSignGuard.Synchronized() {
+				if _, err := s.PreSignGuard.IsSynchronized(s.CandidateID, tipHeight); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	height := tipHeight + 1
 	newRound, err := ctx.roundCalc.UpdateRound(ctx.round, height, ctx.BlockInterval(height), ctx.clock.Now(), ctx.toleratedOvertime)
 	if err != nil {
 		return err
@@ -490,6 +650,68 @@ func (ctx *rollDPoSCtx) HasDelegate() bool {
 func (ctx *rollDPoSCtx) Proposal() (interface{}, error) {
 	ctx.mutex.RLock()
 	defer ctx.mutex.RUnlock()
+	height := ctx.round.Height()
+	if ctx.qconActive(height) {
+		committee, err := ctx.qconConfig.CommitteeProvider(height)
+		if err != nil {
+			return nil, err
+		}
+		if ctx.round.StartTime().UnixNano() < 0 {
+			return nil, errors.New("negative round start time")
+		}
+		_, proposerCandID, err := committee.RoundInfo(height, uint64(ctx.round.StartTime().UnixNano()))
+		if err != nil {
+			return nil, err
+		}
+		if ctx.localQConSignerByCandidateID(proposerCandID) == nil {
+			return nil, nil
+		}
+		m := committee.Member(proposerCandID)
+		if m == nil {
+			return nil, qcon.ErrInvalid
+		}
+		opAddr, err := address.FromBytes(m.OperatorAddr[:])
+		if err != nil {
+			return nil, err
+		}
+		var privateKey crypto.PrivateKey
+		for i, addr := range ctx.encodedAddrs {
+			if addr == opAddr.String() {
+				privateKey = ctx.priKeys[i]
+				break
+			}
+		}
+		if !ctx.qconPure(height) && privateKey == nil {
+			return nil, nil
+		}
+		if ctx.abstaining() {
+			ctx.logger().Info("skip proposing: votes signed at this height before the start are unknown")
+			return nil, nil
+		}
+		if ctx.round.IsLocked() {
+			if ctx.round.enforceLock && !ctx.round.hasValidProofOfLock() {
+				ctx.logger().Info("skip proposing: proof of lock is not a quorum yet",
+					log.Hex("lock", ctx.round.HashOfBlockInLock()))
+				return nil, nil
+			}
+			var clPol []*endorsement.Endorsement
+			if !ctx.qconPure(height) {
+				clPol = ctx.round.ProofOfLock()
+			}
+			return ctx.endorseBlockProposal(newBlockProposalWithQCon(
+				ctx.round.Block(ctx.round.HashOfBlockInLock()),
+				clPol,
+				ctx.round.PQProofOfLock(),
+				ctx.round.Number(),
+				ctx.round.PolRound(),
+				true,
+			), privateKey)
+		}
+		if privateKey == nil {
+			return nil, errors.New("minting requires local operator private key")
+		}
+		return ctx.mintNewBlock(privateKey)
+	}
 	if len(ctx.priKeys) == 0 {
 		return nil, nil
 	}
@@ -584,12 +806,87 @@ func (ctx *rollDPoSCtx) WaitUntilRoundStart() time.Duration {
 func (ctx *rollDPoSCtx) PreCommitEndorsement() interface{} {
 	ctx.mutex.RLock()
 	defer ctx.mutex.RUnlock()
+	height := ctx.round.Height()
+	if ctx.qconActive(height) {
+		endorsements := ctx.round.ReadyToCommitQCon(ctx.localQConCommitCandidates(height), ctx.qconPure(height))
+		if len(endorsements) == 0 {
+			return nil
+		}
+		return endorsements
+	}
 	endorsements := ctx.round.ReadyToCommit(ctx.encodedAddrs)
 	if len(endorsements) == 0 {
 		// DON'T CHANGE, this is on purpose, because endorsement as nil won't result in a nil "interface {}"
 		return nil
 	}
 	return endorsements
+}
+
+func (ctx *rollDPoSCtx) localQConCommitCandidates(height uint64) [][20]byte {
+	if ctx.qconConfig == nil {
+		return nil
+	}
+	pure := ctx.qconPure(height)
+	addrSet := make(map[string]struct{}, len(ctx.encodedAddrs))
+	for _, addr := range ctx.encodedAddrs {
+		addrSet[addr] = struct{}{}
+	}
+	var committee *qcon.CommitteeSnapshot
+	if ctx.qconConfig.CommitteeProvider != nil {
+		committee, _ = ctx.qconConfig.CommitteeProvider(height)
+	}
+	seen := make(map[[20]byte]struct{}, len(ctx.qconConfig.LocalSigners))
+	out := make([][20]byte, 0, len(ctx.qconConfig.LocalSigners))
+	for _, s := range ctx.qconConfig.LocalSigners {
+		if s == nil {
+			continue
+		}
+		if _, dup := seen[s.CandidateID]; dup {
+			continue
+		}
+		if !pure {
+			if committee == nil {
+				continue
+			}
+			m := committee.Member(s.CandidateID)
+			if m == nil {
+				continue
+			}
+			opAddr, err := address.FromBytes(m.OperatorAddr[:])
+			if err != nil {
+				continue
+			}
+			if _, ok := addrSet[opAddr.String()]; !ok {
+				continue
+			}
+		} else if committee != nil {
+			m := committee.Member(s.CandidateID)
+			if m == nil {
+				continue
+			}
+			opAddr, err := address.FromBytes(m.OperatorAddr[:])
+			if err != nil || !ctx.round.IsDelegate(opAddr.String()) {
+				continue
+			}
+		}
+		seen[s.CandidateID] = struct{}{}
+		out = append(out, s.CandidateID)
+	}
+	if len(out) == 0 && len(ctx.qconConfig.LocalSigners) == 0 && committee != nil && len(addrSet) > 0 {
+		for _, m := range committee.Members {
+			opAddr, err := address.FromBytes(m.OperatorAddr[:])
+			if err != nil {
+				continue
+			}
+			if _, ok := addrSet[opAddr.String()]; ok {
+				if _, dup := seen[m.CandidateID]; !dup {
+					seen[m.CandidateID] = struct{}{}
+					out = append(out, m.CandidateID)
+				}
+			}
+		}
+	}
+	return out
 }
 
 func (ctx *rollDPoSCtx) NewProposalEndorsement(msg interface{}) (interface{}, error) {
@@ -629,7 +926,7 @@ func (ctx *rollDPoSCtx) NewProposalEndorsement(msg interface{}) (interface{}, er
 			return nil, err
 		}
 		// The round lock is checked next: it is cheap and has no side effect.
-		lockMove, moveRound, lockErr := ctx.checkRoundLock(proposal, blockHash)
+		lockMove, moveRound, polRound, lockErr := ctx.checkRoundLock(proposal, blockHash)
 		if lockErr != nil {
 			ctx.loggerWithStats().Warn("refuse to endorse a proposal conflicting with the round lock", zap.Error(lockErr), log.Hex("block", blockHash))
 			// Keep the first refused block of the round, so that a later
@@ -658,11 +955,19 @@ func (ctx *rollDPoSCtx) NewProposalEndorsement(msg interface{}) (interface{}, er
 		switch lockMove {
 		case _relock:
 			// the block is registered (and persisted) before the lock moves to it
-			if err := ctx.round.lockOn(blockHash, moveRound, proposal.proofOfLock); err != nil {
+			if ctx.qconActive(ctx.round.Height()) {
+				if err := ctx.round.lockOnQCon(blockHash, moveRound, polRound, proposal.proofOfLock, proposal.pqProofOfLock); err != nil {
+					return nil, err
+				}
+			} else if err := ctx.round.lockOn(blockHash, moveRound, proposal.proofOfLock); err != nil {
 				return nil, err
 			}
 		case _unlockByProof:
-			if err := ctx.round.unlock(proposal.proofOfLock); err != nil {
+			if ctx.qconActive(ctx.round.Height()) {
+				if err := ctx.round.unlockQCon(proposal.proofOfLock, proposal.pqProofOfLock, moveRound); err != nil {
+					return nil, err
+				}
+			} else if err := ctx.round.unlock(proposal.proofOfLock); err != nil {
 				return nil, err
 			}
 		}
@@ -744,7 +1049,27 @@ func (ctx *rollDPoSCtx) NewPreCommitEndorsement(
 			// 2/3 LOCK of the current round implies a polka of the current
 			// round; lock before signing COMMIT so that every COMMIT signer
 			// is locked on what it signed
-			if err := ctx.round.lockOn(
+			if ctx.qconActive(ctx.round.Height()) {
+				entries, polRound := ctx.round.pqEndorsements(blkHash, []ConsensusVoteTopic{PROPOSAL, COMMIT})
+				if len(entries) == 0 {
+					polRound = ctx.round.Number()
+				}
+				pqPol := make([]qcon.EndorsementV2, len(entries))
+				var clPol []*endorsement.Endorsement
+				pure := ctx.qconPure(ctx.round.Height())
+				if !pure {
+					clPol = make([]*endorsement.Endorsement, 0, len(entries))
+				}
+				for i, e := range entries {
+					pqPol[i] = e.en
+					if !pure && e.classical != nil {
+						clPol = append(clPol, e.classical)
+					}
+				}
+				if err := ctx.round.lockOnQCon(blkHash, ctx.round.Number(), polRound, clPol, pqPol); err != nil {
+					return nil, err
+				}
+			} else if err := ctx.round.lockOn(
 				blkHash,
 				ctx.round.Number(),
 				ctx.round.Endorsements(blkHash, []ConsensusVoteTopic{PROPOSAL, COMMIT}),
@@ -785,11 +1110,41 @@ func (ctx *rollDPoSCtx) Commit(msg interface{}) (bool, error) {
 	if ctx.round.Height()%100 == 0 {
 		ctx.logger().Info("consensus reached", zap.Uint64("blockHeight", ctx.round.Height()))
 	}
-	if err := pendingBlock.Finalize(
+	commitTS := ctx.round.StartTime().Add(
+		ctx.AcceptBlockTTL(ctx.round.height) + ctx.AcceptProposalEndorsementTTL(ctx.round.height) + ctx.AcceptLockEndorsementTTL(ctx.round.height),
+	)
+	if ctx.qconActive(ctx.round.Height()) {
+		entries, _ := ctx.round.pqEndorsements(blkHash, []ConsensusVoteTopic{COMMIT})
+		pqEns := make([]qcon.EndorsementV2, len(entries))
+		var clEns []*endorsement.Endorsement
+		pure := ctx.qconPure(ctx.round.Height())
+		if !pure {
+			clEns = make([]*endorsement.Endorsement, 0, len(entries))
+		}
+		for i, e := range entries {
+			pqEns[i] = e.en
+			if !pure && e.classical != nil {
+				clEns = append(clEns, e.classical)
+			}
+		}
+		var cp *qcon.EpochFinalityCheckpoint
+		if ctx.qconConfig.EpochCheckpointProvider != nil {
+			committee, cerr := ctx.qconConfig.CommitteeProvider(ctx.round.Height())
+			if cerr == nil && ctx.round.Height() == committee.EndHeight {
+				if provided, perr := ctx.qconConfig.EpochCheckpointProvider(ctx.round.Height(), pendingBlock.HashBlock(), committee); perr == nil {
+					cp = provided
+				}
+			}
+		}
+		if err := pendingBlock.FinalizeQCon(clEns, pqEns, cp, commitTS); err != nil {
+			return false, errors.Wrap(err, "failed to add IIP-66 endorsements to block")
+		}
+		if err := ctx.VerifyQConBlock(pendingBlock); err != nil {
+			return false, errors.Wrap(err, "failed to verify finalized IIP-66 block before commit")
+		}
+	} else if err := pendingBlock.Finalize(
 		ctx.round.Endorsements(blkHash, []ConsensusVoteTopic{COMMIT}),
-		ctx.round.StartTime().Add(
-			ctx.AcceptBlockTTL(ctx.round.height)+ctx.AcceptProposalEndorsementTTL(ctx.round.height)+ctx.AcceptLockEndorsementTTL(ctx.round.height),
-		),
+		commitTS,
 	); err != nil {
 		return false, errors.Wrap(err, "failed to add endorsements to block")
 	}
@@ -924,8 +1279,84 @@ func (ctx *rollDPoSCtx) UpdateProducerKeys(priKeys []crypto.PrivateKey) {
 ///////////////////////////////////////////
 
 func (ctx *rollDPoSCtx) mintNewBlock(privateKey crypto.PrivateKey) (*EndorsedConsensusMessage, error) {
-	if ctx.qconActive(ctx.round.Height()) {
-		return nil, ErrQConWireUnavailable
+	height := ctx.round.Height()
+	if ctx.qconActive(height) {
+		finalizeHeader := func(blk *block.Block) error {
+			if blk.Header.HasPQSignature() {
+				return nil
+			}
+			committee, err := ctx.qconConfig.CommitteeProvider(height)
+			if err != nil {
+				return err
+			}
+			if ctx.round.StartTime().UnixNano() < 0 {
+				return errors.New("negative round start time")
+			}
+			tsNano := uint64(ctx.round.StartTime().UnixNano())
+			roundNum, proposerCandID, err := committee.RoundInfo(height, tsNano)
+			if err != nil {
+				return err
+			}
+			m := committee.Member(proposerCandID)
+			if m == nil {
+				return qcon.ErrInvalid
+			}
+			opAddr, err := address.FromBytes(m.OperatorAddr[:])
+			if err != nil {
+				return err
+			}
+			coreHash := blk.Header.HashHeaderCore()
+			hdrEn, _, err := ctx.signQConLocked(proposerCandID, height, roundNum, qcon.MsgKindHeaderMint, tsNano, coreHash)
+			if err != nil {
+				return err
+			}
+			blk.Header.SetPQSignature(proposerCandID, hdrEn.HeaderSigV2)
+			blk.Header.SetProducerAddress(opAddr)
+			if ctx.qconPure(height) {
+				blk.Header.ClearClassicalSignature()
+			}
+			return nil
+		}
+		blk := ctx.round.CachedMintedBlock()
+		if blk == nil {
+			var err error
+			if fm, ok := ctx.chain.(interface {
+				MintNewBlockFinalized(time.Time, crypto.PrivateKey, hash.Hash256, func(*block.Block) error) (*block.Block, error)
+			}); ok {
+				blk, err = fm.MintNewBlockFinalized(ctx.round.StartTime(), privateKey, ctx.round.PrevHash(), finalizeHeader)
+			} else {
+				blk, err = ctx.chain.MintNewBlock(ctx.round.StartTime(), privateKey, ctx.round.PrevHash())
+				if err == nil {
+					err = finalizeHeader(blk)
+				}
+			}
+			if err != nil {
+				return nil, err
+			}
+		} else if err := finalizeHeader(blk); err != nil {
+			return nil, err
+		}
+		if err := ctx.round.SetMintedBlock(blk); err != nil {
+			return nil, err
+		}
+		if err := ctx.round.AddBlock(blk); err != nil {
+			return nil, err
+		}
+		var clPou []*endorsement.Endorsement
+		var pqPou []qcon.EndorsementV2
+		var polRound uint32
+		hasPol := false
+		if ctx.round.IsUnlocked() {
+			pqPou = ctx.round.PQProofOfLock()
+			if len(pqPou) > 0 {
+				hasPol = true
+				polRound = ctx.round.PolRound()
+				if !ctx.qconPure(height) {
+					clPou = ctx.round.ProofOfLock()
+				}
+			}
+		}
+		return ctx.endorseBlockProposal(newBlockProposalWithQCon(blk, clPou, pqPou, ctx.round.Number(), polRound, hasPol), privateKey)
 	}
 	var err error
 	blk := ctx.round.CachedMintedBlock()
@@ -952,12 +1383,87 @@ func (ctx *rollDPoSCtx) hasDelegate() bool {
 		ctx.logger().Info("current node is in standby mode")
 		return false
 	}
-	return slices.ContainsFunc(ctx.encodedAddrs, ctx.round.IsDelegate)
+	if slices.ContainsFunc(ctx.encodedAddrs, ctx.round.IsDelegate) {
+		return true
+	}
+	if ctx.qconActive(ctx.round.Height()) && len(ctx.qconConfig.LocalSigners) > 0 {
+		if committee, err := ctx.qconConfig.CommitteeProvider(ctx.round.Height()); err == nil {
+			for _, s := range ctx.qconConfig.LocalSigners {
+				if s == nil {
+					continue
+				}
+				if m := committee.Member(s.CandidateID); m != nil {
+					if opAddr, err := address.FromBytes(m.OperatorAddr[:]); err == nil && ctx.round.IsDelegate(opAddr.String()) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (ctx *rollDPoSCtx) endorseBlockProposal(proposal *blockProposal, privateKey crypto.PrivateKey) (*EndorsedConsensusMessage, error) {
-	if ctx.qconActive(ctx.round.Height()) {
-		return nil, ErrQConWireUnavailable
+	height := ctx.round.Height()
+	if ctx.qconActive(height) {
+		roundNum := ctx.round.Number()
+		ts := ctx.round.StartTime()
+		if ts.UnixNano() < 0 {
+			return nil, errors.New("negative round start time")
+		}
+		tsNano := uint64(ts.UnixNano())
+		committee, err := ctx.qconConfig.CommitteeProvider(height)
+		if err != nil {
+			return nil, err
+		}
+		_, proposerCandID, err := committee.RoundInfo(height, tsNano)
+		if err != nil {
+			return nil, err
+		}
+		polMode := qcon.PolModeNone
+		var polDigest [32]byte
+		if proposal.hasPol {
+			if ctx.round.IsLocked() {
+				polMode = qcon.PolModeLockQuorum
+			} else {
+				polMode = qcon.PolModeUnlockQuorum
+			}
+			tuples := make([]qcon.PolTuple, len(proposal.pqProofOfLock))
+			for i, en := range proposal.pqProofOfLock {
+				tuples[i] = qcon.PolTuple{
+					CandidateID: en.CandidateID,
+					CertID:      en.CertID,
+					LeafIndex:   en.LeafIndex,
+				}
+			}
+			polDigest, err = qcon.ComputePolDigest(polMode, tuples)
+			if err != nil {
+				return nil, err
+			}
+		}
+		blkHash := proposal.block.HashBlock()
+		propDoc, err := qcon.RoundProposalDocHash(blkHash, polMode, polDigest)
+		if err != nil {
+			return nil, err
+		}
+		pqEn, _, err := ctx.signQConLocked(proposerCandID, height, roundNum, qcon.MsgKindRoundProposal, tsNano, propDoc)
+		if err != nil {
+			return nil, err
+		}
+		if ctx.qconPure(height) {
+			return NewEndorsedConsensusMessageWithQCon(height, roundNum, proposal, nil, &pqEn), nil
+		}
+		if privateKey == nil {
+			return nil, errors.New("Stage B proposal requires classical private key")
+		}
+		ens, err := endorsement.Endorse(proposal, ts, privateKey)
+		if err != nil {
+			return nil, err
+		}
+		if len(ens) != 1 {
+			return nil, errors.New("invalid number of endorsements")
+		}
+		return NewEndorsedConsensusMessageWithQCon(height, roundNum, proposal, ens[0], &pqEn), nil
 	}
 	ens, err := endorsement.Endorse(proposal, ctx.round.StartTime(), privateKey)
 	if err != nil {
@@ -998,15 +1504,25 @@ func (ctx *rollDPoSCtx) newConsensusEvent(
 	events := make([]*consensusfsm.ConsensusEvent, 0, len(msgs))
 	for _, msg := range msgs {
 		height := msg.Height()
-		roundNum, _, err := ctx.roundCalc.RoundInfo(height, ctx.BlockInterval(height), msg.Endorsement().Timestamp())
+		ts := msg.Timestamp()
+		roundNum, _, err := ctx.roundCalc.RoundInfo(height, ctx.BlockInterval(height), ts)
 		if err != nil {
 			ctx.logger().Error(
 				"failed to calculate round for generating consensus event",
 				zap.String("eventType", string(eventType)),
 				zap.Uint64("height", msg.Height()),
-				zap.String("timestamp", msg.Endorsement().Timestamp().String()),
+				zap.String("timestamp", ts.String()),
 				zap.Any("msg", msg),
 				zap.Error(err),
+			)
+			return nil
+		}
+		if ctx.qconActive(height) && roundNum != msg.Round() {
+			ctx.logger().Error(
+				"IIP-66 consensus message round mismatch",
+				zap.Uint64("height", height),
+				zap.Uint32("expectedRound", roundNum),
+				zap.Uint32("msgRound", msg.Round()),
 			)
 			return nil
 		}
@@ -1075,40 +1591,234 @@ const (
 // block (the lock moves to it) or a proof of unlock, i.e. a polka on the
 // empty block (the lock is released). The caller applies the move as of
 // moveRound.
-func (ctx *rollDPoSCtx) checkRoundLock(proposal *blockProposal, blkHash []byte) (move lockMove, moveRound uint32, err error) {
+func (ctx *rollDPoSCtx) checkRoundLock(proposal *blockProposal, blkHash []byte) (move lockMove, moveRound, polRound uint32, err error) {
 	round := ctx.round
 	if !round.enforceLock || !round.IsLocked() || bytes.Equal(blkHash, round.HashOfBlockInLock()) {
-		return _keepLock, 0, nil
+		return _keepLock, 0, 0, nil
 	}
 	inWindow := func(r uint32) bool { return r > round.LockRound() && r < round.Number() }
+	if ctx.qconActive(proposal.block.Height()) {
+		return ctx.checkQConRoundLock(proposal, blkHash, inWindow)
+	}
 	polRound, decided, polErr := ctx.verifyProofOfLock(proposal.block, proposal.proofOfLock)
 	if polErr == nil {
 		if decided {
 			// 2/3 COMMIT on the proposed block: it is final
-			return _relock, round.Number(), nil
+			return _relock, round.Number(), polRound, nil
 		}
 		if !inWindow(polRound) {
-			return _keepLock, 0, errors.Errorf(
+			return _keepLock, 0, 0, errors.Errorf(
 				"locked on %x since round %d, proof of lock for %x is from round %d",
 				round.HashOfBlockInLock(), round.LockRound(), blkHash, polRound,
 			)
 		}
-		return _relock, polRound, nil
+		return _relock, polRound, polRound, nil
 	}
 	pouRound, pouErr := ctx.verifyProofOfUnlock(proposal.block.Height(), proposal.proofOfLock)
 	if pouErr == nil {
 		if !inWindow(pouRound) {
-			return _keepLock, 0, errors.Errorf(
+			return _keepLock, 0, 0, errors.Errorf(
 				"locked on %x since round %d, proof of unlock (nil polka) is from round %d",
 				round.HashOfBlockInLock(), round.LockRound(), pouRound,
 			)
 		}
-		return _unlockByProof, pouRound, nil
+		return _unlockByProof, pouRound, pouRound, nil
 	}
-	return _keepLock, 0, errors.Errorf(
+	return _keepLock, 0, 0, errors.Errorf(
 		"locked on %x since round %d, no valid proof for %x: not a proof of lock (%v), not a proof of unlock (%v)",
 		round.HashOfBlockInLock(), round.LockRound(), blkHash, polErr, pouErr,
 	)
+}
+
+func (ctx *rollDPoSCtx) checkQConRoundLock(proposal *blockProposal, blkHash []byte, inWindow func(uint32) bool) (lockMove, uint32, uint32, error) {
+	round := ctx.round
+	height := proposal.block.Height()
+	if !proposal.hasPol || len(proposal.pqProofOfLock) < 17 {
+		return _keepLock, 0, 0, errors.Errorf(
+			"locked on %x since round %d, missing IIP-66 proof of lock/unlock for %x",
+			round.HashOfBlockInLock(), round.LockRound(), blkHash,
+		)
+	}
+	committee, err := ctx.qconConfig.CommitteeProvider(height)
+	if err != nil {
+		return _keepLock, 0, 0, err
+	}
+	if !ctx.qconPure(height) {
+		if len(proposal.proofOfLock) != len(proposal.pqProofOfLock) {
+			return _keepLock, 0, 0, errors.New("Stage B proof count mismatch")
+		}
+	} else if len(proposal.proofOfLock) > 0 {
+		return _keepLock, 0, 0, errors.New("Stage C rejects classical proof of lock")
+	}
+
+	bHash := proposal.block.HashBlock()
+	polVotes := make([]qcon.Vote, len(proposal.pqProofOfLock))
+	allCommit := true
+	for i, en := range proposal.pqProofOfLock {
+		if qcon.VerifyVoteStageC(ctx.qconConfig.QConDomain, committee, height, proposal.polRound, qcon.MsgKindCommitVote, en.TimestampNano, bHash, en) == nil {
+			polVotes[i] = qcon.Vote{Height: height, Round: proposal.polRound, Kind: qcon.MsgKindCommitVote, DocumentHash: bHash, Endorsement: en}
+		} else {
+			allCommit = false
+			polVotes[i] = qcon.Vote{Height: height, Round: proposal.polRound, Kind: qcon.MsgKindProposalVote, DocumentHash: bHash, Endorsement: en}
+		}
+	}
+	// Check LockQuorum (all PROPOSAL or COMMIT on blkHash, or all COMMIT).
+	isLock := true
+	for _, v := range polVotes {
+		if qcon.VerifyVoteStageC(ctx.qconConfig.QConDomain, committee, height, proposal.polRound, v.Kind, v.Endorsement.TimestampNano, bHash, v.Endorsement) != nil {
+			isLock = false
+			break
+		}
+	}
+	if isLock {
+		// Verify unique candidate IDs (>= quorum threshold).
+		seen := make(map[[20]byte]bool, len(polVotes))
+		for _, v := range polVotes {
+			if seen[v.Endorsement.CandidateID] {
+				return _keepLock, 0, 0, errors.New("duplicate signer in proof of lock")
+			}
+			seen[v.Endorsement.CandidateID] = true
+		}
+		if len(seen) < round.pqQuorumThreshold() {
+			return _keepLock, 0, 0, errors.Wrap(ErrInsufficientEndorsements, "proof of lock")
+		}
+		if !ctx.qconPure(height) {
+			if err := ctx.verifyStageBPolPairing(committee, ctx.roundCalc, proposal, qcon.PolModeLockQuorum); err != nil {
+				return _keepLock, 0, 0, err
+			}
+		}
+		if allCommit {
+			return _relock, round.Number(), proposal.polRound, nil
+		}
+		if !inWindow(proposal.polRound) {
+			return _keepLock, 0, 0, errors.Errorf(
+				"locked on %x since round %d, proof of lock for %x is from round %d",
+				round.HashOfBlockInLock(), round.LockRound(), blkHash, proposal.polRound,
+			)
+		}
+		return _relock, proposal.polRound, proposal.polRound, nil
+	}
+
+	// Otherwise check UnlockQuorum (nil PROPOSAL votes at polRound).
+	pouVotes := make([]qcon.Vote, len(proposal.pqProofOfLock))
+	for i, en := range proposal.pqProofOfLock {
+		pouVotes[i] = qcon.Vote{
+			Height:       height,
+			Round:        proposal.polRound,
+			Kind:         qcon.MsgKindProposalVote,
+			DocumentHash: qcon.NilDocumentHash,
+			Endorsement:  en,
+		}
+	}
+	if err := qcon.VerifyQuorumStageC(ctx.qconConfig.QConDomain, committee, height, proposal.polRound, qcon.MsgKindProposalVote, qcon.NilDocumentHash, pouVotes, 0); err == nil {
+		if !ctx.qconPure(height) {
+			if err := ctx.verifyStageBPolPairing(committee, ctx.roundCalc, proposal, qcon.PolModeUnlockQuorum); err != nil {
+				return _keepLock, 0, 0, err
+			}
+		}
+		if !inWindow(proposal.polRound) {
+			return _keepLock, 0, 0, errors.Errorf(
+				"locked on %x since round %d, proof of unlock (nil polka) is from round %d",
+				round.HashOfBlockInLock(), round.LockRound(), proposal.polRound,
+			)
+		}
+		return _unlockByProof, proposal.polRound, proposal.polRound, nil
+	}
+	return _keepLock, 0, 0, errors.Errorf(
+		"locked on %x since round %d, invalid IIP-66 proof of lock/unlock for %x",
+		round.HashOfBlockInLock(), round.LockRound(), blkHash,
+	)
+}
+
+func (ctx *rollDPoSCtx) verifyStageBPolPairing(
+	committee *qcon.CommitteeSnapshot,
+	rc *roundCalculator,
+	proposal *blockProposal,
+	polMode qcon.PolMode,
+) error {
+	if proposal == nil || proposal.block == nil || len(proposal.proofOfLock) == 0 || len(proposal.proofOfLock) != len(proposal.pqProofOfLock) {
+		return errors.Wrap(ErrInsufficientEndorsements, "Stage B proof of lock count mismatch")
+	}
+	height := proposal.block.Height()
+	interval := ctx.BlockInterval(height)
+	tmp, err := rc.NewRound(height, interval, ctx.round.StartTime(), nil)
+	if err != nil {
+		return err
+	}
+	if err := tmp.AddBlock(proposal.block); err != nil {
+		return err
+	}
+
+	bHash := proposal.block.HashBlock()
+	type pairedPQ struct {
+		en    qcon.EndorsementV2
+		topic ConsensusVoteTopic
+		doc   []byte
+	}
+	pqByCand := make(map[[20]byte]pairedPQ, len(proposal.pqProofOfLock))
+	for _, pqEn := range proposal.pqProofOfLock {
+		if _, dup := pqByCand[pqEn.CandidateID]; dup {
+			return errors.New("duplicate PQ endorsement in Stage B proof of lock")
+		}
+		switch polMode {
+		case qcon.PolModeUnlockQuorum:
+			if err := qcon.VerifyVoteStageC(ctx.qconConfig.QConDomain, committee, height, proposal.polRound, qcon.MsgKindProposalVote, pqEn.TimestampNano, qcon.NilDocumentHash, pqEn); err != nil {
+				return err
+			}
+			pqByCand[pqEn.CandidateID] = pairedPQ{en: pqEn, topic: PROPOSAL, doc: nil}
+		case qcon.PolModeLockQuorum:
+			if qcon.VerifyVoteStageC(ctx.qconConfig.QConDomain, committee, height, proposal.polRound, qcon.MsgKindCommitVote, pqEn.TimestampNano, bHash, pqEn) == nil {
+				pqByCand[pqEn.CandidateID] = pairedPQ{en: pqEn, topic: COMMIT, doc: bHash[:]}
+			} else if err := qcon.VerifyVoteStageC(ctx.qconConfig.QConDomain, committee, height, proposal.polRound, qcon.MsgKindProposalVote, pqEn.TimestampNano, bHash, pqEn); err == nil {
+				pqByCand[pqEn.CandidateID] = pairedPQ{en: pqEn, topic: PROPOSAL, doc: bHash[:]}
+			} else {
+				return err
+			}
+		default:
+			return qcon.ErrInvalid
+		}
+	}
+
+	seenCl := make(map[[20]byte]bool, len(proposal.proofOfLock))
+	for _, clEn := range proposal.proofOfLock {
+		if clEn == nil || clEn.Endorser() == nil || clEn.Endorser().Address() == nil || clEn.Timestamp().UnixNano() < 0 {
+			return errors.New("invalid classical endorsement in Stage B proof of lock")
+		}
+		var op [20]byte
+		copy(op[:], clEn.Endorser().Address().Bytes())
+		m := committee.MemberByOperator(op)
+		if m == nil {
+			return qcon.ErrInvalid
+		}
+		if seenCl[m.CandidateID] {
+			return errors.New("duplicate classical endorsement in Stage B proof of lock")
+		}
+		seenCl[m.CandidateID] = true
+		pqLeg, ok := pqByCand[m.CandidateID]
+		if !ok {
+			return errors.New("Stage B proof of lock candidate mismatch between classical and PQ legs")
+		}
+		if uint64(clEn.Timestamp().UnixNano()) != pqLeg.en.TimestampNano {
+			return errors.New("Stage B proof of lock timestamp mismatch between classical and PQ legs")
+		}
+		r, _, err := rc.RoundInfo(height, interval, clEn.Timestamp())
+		if err != nil || r != proposal.polRound {
+			return errors.New("Stage B proof of lock round mismatch")
+		}
+		if err := tmp.AddVoteEndorsement(NewConsensusVoteWithRound(pqLeg.doc, pqLeg.topic, proposal.polRound), clEn); err != nil {
+			return errors.Wrap(err, "Stage B classical proof of lock mismatch with PQ vote leg")
+		}
+	}
+	if polMode == qcon.PolModeUnlockQuorum {
+		if !tmp.classicalEndorsedByMajority(nil, []ConsensusVoteTopic{PROPOSAL}) {
+			return errors.Wrap(ErrInsufficientEndorsements, "Stage B classical proof of unlock")
+		}
+		return nil
+	}
+	if !tmp.classicalEndorsedByMajority(bHash[:], []ConsensusVoteTopic{PROPOSAL, COMMIT}) {
+		return errors.Wrap(ErrInsufficientEndorsements, "Stage B classical proof of lock")
+	}
+	return nil
 }
 
 // verifyProofOfUnlock checks that pol is a polka on the empty block: 2/3
@@ -1138,7 +1848,7 @@ func (ctx *rollDPoSCtx) verifyProofOfUnlock(height uint64, pol []*endorsement.En
 		}
 		polRound = r
 	}
-	if !tmp.EndorsedByMajority(nil, []ConsensusVoteTopic{PROPOSAL}) {
+	if !tmp.classicalEndorsedByMajority(nil, []ConsensusVoteTopic{PROPOSAL}) {
 		return 0, errors.Wrap(ErrInsufficientEndorsements, "proof of unlock")
 	}
 	return polRound, nil
@@ -1194,9 +1904,6 @@ func (ctx *rollDPoSCtx) verifyVote(
 	msg interface{},
 	topics []ConsensusVoteTopic,
 ) ([]byte, error) {
-	if ctx.qconActive(ctx.round.Height()) {
-		return nil, ErrQConWireUnavailable
-	}
 	consensusMsg, ok := msg.(*EndorsedConsensusMessage)
 	if !ok {
 		return nil, errors.New("invalid msg")
@@ -1206,6 +1913,25 @@ func (ctx *rollDPoSCtx) verifyVote(
 		return nil, errors.New("invalid msg")
 	}
 	blkHash := vote.BlockHash()
+	if ctx.qconActive(ctx.round.Height()) {
+		pqEn := consensusMsg.PQEndorsement()
+		if pqEn == nil {
+			return blkHash, errors.New("missing IIP-66 PQ vote endorsement")
+		}
+		if err := ctx.round.AddVoteEndorsementQCon(vote, consensusMsg.Endorsement(), pqEn, ctx.qconPure(ctx.round.Height())); err != nil {
+			return blkHash, err
+		}
+		ctx.loggerWithStats().Debug(
+			"verified IIP-66 consensus vote",
+			log.Hex("block", blkHash),
+			zap.Uint8("topic", uint8(vote.Topic())),
+			zap.Uint32("round", vote.Round()),
+		)
+		if !ctx.round.EndorsedByMajority(blkHash, topics) {
+			return blkHash, ErrInsufficientEndorsements
+		}
+		return blkHash, nil
+	}
 	endorsement := consensusMsg.Endorsement()
 	if err := ctx.round.AddVoteEndorsement(vote, endorsement); err != nil {
 		return blkHash, err
@@ -1227,17 +1953,76 @@ func (ctx *rollDPoSCtx) newEndorsement(
 	topic ConsensusVoteTopic,
 	timestamp time.Time,
 ) ([]*EndorsedConsensusMessage, error) {
-	if ctx.qconActive(ctx.round.Height()) {
-		return nil, ErrQConWireUnavailable
-	}
+	height := ctx.round.Height()
 	if ctx.abstaining() {
 		return nil, errors.Errorf(
 			"not signing at height %d: votes signed there before this start are unknown",
-			ctx.round.Height(),
+			height,
 		)
 	}
 	if err := ctx.round.recordSigning(topic, blkHash); err != nil {
 		return nil, err
+	}
+	if ctx.qconActive(height) {
+		if timestamp.UnixNano() < 0 {
+			return nil, errors.New("negative vote timestamp")
+		}
+		tsNano := uint64(timestamp.UnixNano())
+		roundNum := ctx.round.Number()
+		kind, err := qconTopicToMsgKind(topic)
+		if err != nil {
+			return nil, err
+		}
+		docHash, err := qcon.NormalizeVoteDocumentHash(kind, blkHash)
+		if err != nil {
+			return nil, err
+		}
+		committee, err := ctx.qconConfig.CommitteeProvider(height)
+		if err != nil {
+			return nil, err
+		}
+		vote := NewConsensusVoteWithRound(blkHash, topic, roundNum)
+		pure := ctx.qconPure(height)
+
+		keyByAddr := make(map[string]crypto.PrivateKey, len(ctx.priKeys))
+		for i, addr := range ctx.encodedAddrs {
+			keyByAddr[addr] = ctx.priKeys[i]
+		}
+		msgs := make([]*EndorsedConsensusMessage, 0, len(ctx.qconConfig.LocalSigners))
+		for _, s := range ctx.qconConfig.LocalSigners {
+			if s == nil {
+				continue
+			}
+			m := committee.Member(s.CandidateID)
+			if m == nil {
+				continue
+			}
+			opAddr, err := address.FromBytes(m.OperatorAddr[:])
+			if err != nil {
+				return nil, err
+			}
+			if !ctx.round.IsDelegate(opAddr.String()) {
+				continue
+			}
+			var clEn *endorsement.Endorsement
+			if !pure {
+				privKey := keyByAddr[opAddr.String()]
+				if privKey == nil {
+					continue
+				}
+				ens, err := endorsement.Endorse(vote, timestamp, privKey)
+				if err != nil {
+					return nil, err
+				}
+				clEn = ens[0]
+			}
+			pqEn, _, err := ctx.signQConLocked(s.CandidateID, height, roundNum, kind, tsNano, docHash)
+			if err != nil {
+				return nil, err
+			}
+			msgs = append(msgs, NewEndorsedConsensusMessageWithQCon(height, roundNum, vote, clEn, &pqEn))
+		}
+		return msgs, nil
 	}
 	vote := NewConsensusVote(
 		blkHash,
@@ -1256,7 +2041,7 @@ func (ctx *rollDPoSCtx) newEndorsement(
 	}
 	msgs := make([]*EndorsedConsensusMessage, 0, len(ens))
 	for _, en := range ens {
-		msgs = append(msgs, NewEndorsedConsensusMessage(ctx.round.Height(), vote, en))
+		msgs = append(msgs, NewEndorsedConsensusMessage(height, vote, en))
 	}
 
 	return msgs, nil

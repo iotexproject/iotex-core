@@ -130,12 +130,43 @@ func (g *PreSignGuard) write(j signingJournal) error {
 	}
 	return e
 }
+
+type JournalState struct {
+	MaxHeight  uint64
+	Sequence   uint64
+	Generation uint64
+	CertID     [32]byte
+	NextLeaf   uint32
+}
+
+func (g *PreSignGuard) State(id [20]byte) (JournalState, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if id != g.candidateID {
+		return JournalState{}, ErrInvalid
+	}
+	j, e := g.read(id)
+	return JournalState{
+		MaxHeight:  j.MaxHeight,
+		Sequence:   j.Sequence,
+		Generation: j.Generation,
+		CertID:     j.CertID,
+		NextLeaf:   j.NextLeaf,
+	}, e
+}
+
 func (g *PreSignGuard) Watermark(id [20]byte) (uint64, uint64, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	j, e := g.read(id)
 	return j.MaxHeight, j.Sequence, e
 }
+func (g *PreSignGuard) Synchronized() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.synchronized
+}
+
 func (g *PreSignGuard) IsSynchronized(id [20]byte, tipHeight uint64) (bool, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
