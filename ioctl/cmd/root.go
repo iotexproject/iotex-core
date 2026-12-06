@@ -16,6 +16,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/action"
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/alias"
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/bc"
+	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/bunkernet"
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/contract"
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/did"
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/hdwallet"
@@ -77,6 +78,7 @@ func NewIoctl() *cobra.Command {
 	rootCmd.AddCommand(action.Xrc20Cmd)
 	rootCmd.AddCommand(action.Stake2Cmd)
 	rootCmd.AddCommand(bc.BCCmd)
+	rootCmd.AddCommand(bunkernet.BunkerNetCmd)
 	rootCmd.AddCommand(node.NodeCmd)
 	rootCmd.AddCommand(version.VersionCmd)
 	rootCmd.AddCommand(update.UpdateCmd)
