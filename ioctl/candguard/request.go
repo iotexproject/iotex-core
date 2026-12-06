@@ -503,17 +503,56 @@ func (r *Request) BuildEnvelope(nonce, gasLimit uint64, gasPrice *big.Int) (acti
 	}
 }
 
-// Summary returns a concise operator summary of the request.
+func opLabel(op candguard.Op) string {
+	switch op {
+	case candguard.OpUpdateProfile:
+		return "OpUpdateProfile"
+	case candguard.OpTransferOwnership:
+		return "OpTransferOwnership"
+	case candguard.OpActivateSelfStake:
+		return "OpActivateSelfStake"
+	case candguard.OpDeactivate:
+		return "OpDeactivate"
+	case candguard.OpSetVoterRewardOptIn:
+		return "OpSetVoterRewardOptIn"
+	case candguard.OpSetConsensusSubRoot:
+		return "OpSetConsensusSubRoot"
+	case candguard.OpPublishSubtreeCert:
+		return "OpPublishSubtreeCert"
+	case candguard.OpRotateRoot:
+		return "OpRotateRoot"
+	case candguard.OpSetRewardRouting:
+		return "OpSetRewardRouting"
+	default:
+		return fmt.Sprintf("UnknownOp(%d)", op)
+	}
+}
+
+func formatAddrOrHex(raw []byte) string {
+	if len(raw) == 0 {
+		return "<empty>"
+	}
+	if a, err := address.FromBytes(raw); err == nil {
+		return fmt.Sprintf("%s (0x%x)", a.String(), raw)
+	}
+	return fmt.Sprintf("0x%x", raw)
+}
+
+// Summary returns a complete operator summary of the request and every signed
+// parameter inside its payload for offline air-gapped inspection.
 func (r *Request) Summary() string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "candidateGuard %s (chain %d, candidate %s, owner %s, readHeight %d)\n",
-		r.Kind, r.ChainID, r.CandidateID, r.Owner, r.ReadHeight)
+	fmt.Fprintf(&b, "candidateGuard %s (chain %d, genesis %s, candidate %s, owner %s, readHeight %d)\n",
+		r.Kind, r.ChainID, r.GenesisHash, r.CandidateID, r.Owner, r.ReadHeight)
 	switch r.Kind {
 	case KindBind:
 		if r.bindObj != nil {
+			fmt.Fprintf(&b, "  payloadCand:  %s\n", formatAddrOrHex(r.bindObj.CandidateID[:]))
+			fmt.Fprintf(&b, "  rootAlgID:    %d\n", r.bindObj.RootAlgID)
 			fmt.Fprintf(&b, "  rootPK:       %x\n", r.bindObj.RootPubKey)
 			fmt.Fprintf(&b, "  acceptSig:    %d bytes\n", len(r.bindObj.AcceptSig))
-			if len(r.bindObj.ConsensusSubRootPK) > 0 {
+			if len(r.bindObj.ConsensusSubRootPK) > 0 || r.bindObj.SubRootAlgID != 0 {
+				fmt.Fprintf(&b, "  subRootAlgID: %d\n", r.bindObj.SubRootAlgID)
 				fmt.Fprintf(&b, "  subRootPK:    %x\n", r.bindObj.ConsensusSubRootPK)
 				fmt.Fprintf(&b, "  subAcceptSig: %d bytes\n", len(r.bindObj.SubRootAcceptSig))
 			}
@@ -521,10 +560,62 @@ func (r *Request) Summary() string {
 		}
 	case KindOp:
 		if r.opObj != nil {
-			fmt.Fprintf(&b, "  op:           %d\n", r.opObj.Op)
-			fmt.Fprintf(&b, "  gen/nonce:    %d/%d\n", r.opObj.Generation, r.opObj.Nonce)
-			fmt.Fprintf(&b, "  anchor/deadl: %d..%d\n", r.opObj.AnchorHeight, r.opObj.Deadline)
-			fmt.Fprintf(&b, "  callSig:      %d bytes\n", len(r.opObj.Sig))
+			m := r.opObj
+			fmt.Fprintf(&b, "  payloadCand:  %s\n", formatAddrOrHex(m.CandidateID[:]))
+			fmt.Fprintf(&b, "  op:           %s (%d)\n", opLabel(m.Op), m.Op)
+			fmt.Fprintf(&b, "  gen/nonce:    %d/%d\n", m.Generation, m.Nonce)
+			fmt.Fprintf(&b, "  anchor:       height=%d hash=%x\n", m.AnchorHeight, m.AnchorHash)
+			fmt.Fprintf(&b, "  deadline:     %d\n", m.Deadline)
+			if len(m.Sponsor) > 0 {
+				fmt.Fprintf(&b, "  sponsor:      %s\n", formatAddrOrHex(m.Sponsor))
+			}
+			if m.Name != "" {
+				fmt.Fprintf(&b, "  name:         %q\n", m.Name)
+			}
+			if len(m.OperatorAddress) > 0 {
+				fmt.Fprintf(&b, "  operator:     %s\n", formatAddrOrHex(m.OperatorAddress))
+			}
+			if len(m.RewardAddress) > 0 {
+				fmt.Fprintf(&b, "  reward:       %s\n", formatAddrOrHex(m.RewardAddress))
+			}
+			if len(m.BLSPubKey) > 0 || len(m.BLSPop) > 0 {
+				fmt.Fprintf(&b, "  blsPubKey:    %x\n", m.BLSPubKey)
+				fmt.Fprintf(&b, "  blsPop:       %d bytes\n", len(m.BLSPop))
+			}
+			if len(m.NewOwner) > 0 {
+				fmt.Fprintf(&b, "  newOwner:     %s\n", formatAddrOrHex(m.NewOwner))
+			}
+			if m.NewRootGuard != nil {
+				fmt.Fprintf(&b, "  newRootAlgID: %d\n", m.NewRootGuard.RootAlgID)
+				fmt.Fprintf(&b, "  newRootPK:    %x\n", m.NewRootGuard.RootPubKey)
+				fmt.Fprintf(&b, "  newAcceptSig: %d bytes\n", len(m.NewRootGuard.AcceptSig))
+			}
+			if m.Op == candguard.OpActivateSelfStake || m.SelfStakeBucketIndex != 0 {
+				fmt.Fprintf(&b, "  selfStakeIdx: %d\n", m.SelfStakeBucketIndex)
+			}
+			if m.Op == candguard.OpDeactivate || m.DeactivateOp != 0 {
+				fmt.Fprintf(&b, "  deactivateOp: %d\n", m.DeactivateOp)
+			}
+			if m.Op == candguard.OpSetConsensusSubRoot || len(m.ConsensusSubRootPK) > 0 || m.SubRootAlgID != 0 || m.MinSubtreeSeqFloor != 0 {
+				fmt.Fprintf(&b, "  subRootAlgID: %d\n", m.SubRootAlgID)
+				fmt.Fprintf(&b, "  subRootPK:    %x\n", m.ConsensusSubRootPK)
+				fmt.Fprintf(&b, "  minSeqFloor:  %d\n", m.MinSubtreeSeqFloor)
+				fmt.Fprintf(&b, "  subAcceptSig: %d bytes\n", len(m.SubRootAcceptSig))
+			}
+			if len(m.SubtreeCert) > 0 {
+				if parsed, err := candguard.ParseCertificate(m.SubtreeCert); err == nil {
+					fmt.Fprintf(&b, "  subtreeCert:  id=%x role=%d gen=%d seq=%d epochs=%d..%d xmssPK=%x\n",
+						parsed.ID, parsed.Role, parsed.Generation, parsed.Sequence, parsed.StartEpoch, parsed.EndEpoch, parsed.PublicKey)
+				} else {
+					fmt.Fprintf(&b, "  subtreeCert:  %d bytes (unparsed: %v)\n", len(m.SubtreeCert), err)
+				}
+			}
+			if m.RewardRouting != nil {
+				fmt.Fprintf(&b, "  routingAddr:  %s\n", formatAddrOrHex(m.RewardRouting.RewardAddress))
+				fmt.Fprintf(&b, "  commissions:  blockBps=%d epochBps=%d\n", m.RewardRouting.BlockCommissionBps, m.RewardRouting.EpochCommissionBps)
+				fmt.Fprintf(&b, "  autoDeposit:  %v (bucket=%d)\n", m.RewardRouting.AutoDeposit, m.RewardRouting.AutoDepositBucketIndex)
+			}
+			fmt.Fprintf(&b, "  callSig:      %d bytes\n", len(m.Sig))
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")
@@ -626,14 +717,24 @@ func decodeOptHex(s string) ([]byte, error) {
 }
 
 func (r *Request) hydrateFromWire() error {
+	topCID, _, err := ParseCandidateID(r.CandidateID)
+	if err != nil {
+		return fmt.Errorf("invalid request candidateId %q: %w", r.CandidateID, err)
+	}
+	if _, _, err := ParseCandidateID(r.Owner); err != nil {
+		return fmt.Errorf("invalid request owner %q: %w", r.Owner, err)
+	}
 	switch r.Kind {
 	case KindBind:
-		if r.Bind == nil {
-			return errors.New("missing bind object")
+		if r.Bind == nil || r.Op != nil {
+			return errors.New("bind request requires bind payload without op")
 		}
 		cid, _, err := ParseCandidateID(r.Bind.CandidateID)
 		if err != nil {
 			return err
+		}
+		if cid != topCID {
+			return fmt.Errorf("candidateId mismatch: metadata %s != payload %x", r.CandidateID, cid)
 		}
 		b := &candguard.BindCandidateGuard{
 			CandidateID:         cid,
@@ -656,12 +757,15 @@ func (r *Request) hydrateFromWire() error {
 		r.bindObj = b
 		return nil
 	case KindOp:
-		if r.Op == nil || r.CurGuard == nil {
-			return errors.New("missing op or curGuard object")
+		if r.Op == nil || r.Bind != nil || r.CurGuard == nil {
+			return errors.New("op request requires op and curGuard without bind")
 		}
 		cid, _, err := ParseCandidateID(r.Op.CandidateID)
 		if err != nil {
 			return err
+		}
+		if cid != topCID {
+			return fmt.Errorf("candidateId mismatch: metadata %s != payload %x", r.CandidateID, cid)
 		}
 		ah, err := ParseHash32(r.Op.AnchorHash)
 		if err != nil {

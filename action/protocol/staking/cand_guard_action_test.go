@@ -729,3 +729,34 @@ func TestSubmitEpochCheckpointAction(t *testing.T) {
 	r.NoError(err)
 	r.Equal(uint64(iotextypes.ReceiptStatus_ErrGuardSignature), rec4.Status)
 }
+
+func TestEpochCommitteeSnapshotWithoutNativeStakingCandidate(t *testing.T) {
+	r := require.New(t)
+	ctrl := gomock.NewController(t)
+	sm, p, _, _ := initTestStateWithHeight(t, ctrl, nil, nil, 2)
+	testdb.AllowRevert(sm.(*mock_chainmanager.MockStateManager))
+
+	var delegates state.CandidateList
+	for i := 0; i < 24; i++ {
+		op := identityset.Address(i).String()
+		delegates = append(delegates, &state.Candidate{
+			Address:       op,
+			Votes:         big.NewInt(100),
+			RewardAddress: op,
+		})
+	}
+	reg := protocol.NewRegistry()
+	r.NoError(rolldpos.NewProtocol(36, 24, 3).Register(reg))
+	r.NoError((&testPollProtocol{delegates: delegates}).Register(reg))
+
+	ctx := qconStageContext(t, 2, 1, 50, 100, identityset.Address(0), reg)
+	r.NoError(p.CreatePreStates(ctx, sm))
+
+	rec, err := ReadEpochCommittee(sm, 1)
+	r.NoError(err)
+	r.Len(rec.Members, 24)
+	r.False(rec.Members[0].HasGuard)
+	r.Equal(rawAddress(identityset.Address(0)), rec.Members[0].CandidateID)
+	_, err = rec.toCommitteeSnapshot()
+	r.ErrorIs(err, candguard.ErrCandidateNotGuarded)
+}

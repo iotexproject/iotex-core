@@ -435,27 +435,51 @@ func (p *Protocol) ensureEpochCommitteeFrozen(ctx context.Context, csm Candidate
 	}
 	for _, cand := range cands {
 		var sc *Candidate
+		var idAddr, opAddr address.Address
 		if cand.Identity != "" {
-			idAddr, err := address.FromString(cand.Identity)
+			var err error
+			idAddr, err = address.FromString(cand.Identity)
 			if err != nil {
 				return err
 			}
 			sc = csm.GetByIdentifier(idAddr)
 		}
-		if sc == nil && cand.Address != "" {
-			opAddr, err := address.FromString(cand.Address)
+		if cand.Address != "" {
+			var err error
+			opAddr, err = address.FromString(cand.Address)
 			if err != nil {
 				return err
 			}
-			if sc = csm.GetByIdentifier(opAddr); sc == nil {
-				sc = csm.GetByOperator(opAddr)
+			if sc == nil {
+				if sc = csm.GetByIdentifier(opAddr); sc == nil {
+					sc = csm.GetByOperator(opAddr)
+				}
 			}
 		}
+		var member EpochCommitteeMember
 		if sc == nil {
-			return errCandNotExist
+			// Chains using non-native poll modes (e.g. lifeLongDelegatesProtocol) may
+			// have delegates in poll state with no native staking Candidate record.
+			if idAddr != nil {
+				member.CandidateID = rawAddress(idAddr)
+			} else {
+				member.CandidateID = rawAddress(opAddr)
+			}
+			member.OperatorAddr = rawAddress(opAddr)
+			if cand.RewardAddress != "" {
+				rewAddr, err := address.FromString(cand.RewardAddress)
+				if err != nil {
+					return err
+				}
+				member.RewardAddr = rawAddress(rewAddr)
+			} else {
+				member.RewardAddr = member.OperatorAddr
+			}
+			rec.Members = append(rec.Members, member)
+			continue
 		}
 		cid := candidateID(sc)
-		member := EpochCommitteeMember{
+		member = EpochCommitteeMember{
 			CandidateID:          cid,
 			OperatorAddr:         rawAddress(sc.Operator),
 			RewardAddr:           rawAddress(sc.Reward),

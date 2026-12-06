@@ -7,6 +7,7 @@ package candguard
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -234,4 +235,28 @@ func TestRequestLifecycleAndOfflineRoundTrip(t *testing.T) {
 	rotElp, err := rotReq.BuildEnvelope(2, rotGas, big.NewInt(1))
 	r.NoError(err)
 	r.IsType(&action.GuardedCandidateOp{}, rotElp.Action())
+
+	// 4. Inspect summary exposes payload candidate ID and operation-specific parameters,
+	// and ReadRequestFile rejects inconsistent duplicated candidateId metadata.
+	rotSummary := rotReq.Summary()
+	r.Contains(rotSummary, "OpRotateRoot")
+	r.Contains(rotSummary, hex.EncodeToString(root2SK.PublicKey().Bytes()))
+
+	pubSummary := readPub.Summary()
+	r.Contains(pubSummary, "OpPublishSubtreeCert")
+	r.Contains(pubSummary, "seq=1")
+	r.Contains(pubSummary, "epochs=1..4")
+
+	badReqPath := filepath.Join(t.TempDir(), "mismatch-req.json")
+	r.NoError(WriteRequestFile(badReqPath, rotReq))
+	rawJSON, err := os.ReadFile(badReqPath)
+	r.NoError(err)
+	var doc map[string]any
+	r.NoError(json.Unmarshal(rawJSON, &doc))
+	doc["candidateId"] = identityset.Address(9).String()
+	tamperedJSON, err := json.MarshalIndent(doc, "", "  ")
+	r.NoError(err)
+	r.NoError(os.WriteFile(badReqPath, tamperedJSON, 0o600))
+	_, err = ReadRequestFile(badReqPath)
+	r.ErrorContains(err, "candidateId mismatch")
 }
