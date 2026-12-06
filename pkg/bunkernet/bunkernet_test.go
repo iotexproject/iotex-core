@@ -1704,3 +1704,306 @@ func TestRound2HardeningFixes(t *testing.T) {
 		require.Equal(t, Tier3Quarantined, gotAfter.Tier)
 	})
 }
+
+func abiWordU64(n uint64) []byte {
+	w := make([]byte, 32)
+	binary.BigEndian.PutUint64(w[24:], n)
+	return w
+}
+
+func buildAliasedBytesSliceTail(count int, blob []byte) []byte {
+	padded := ((len(blob) + 31) / 32) * 32
+	tail := make([]byte, 0, 32+count*32+32+padded)
+	tail = append(tail, abiWordU64(uint64(count))...)
+	aliasOff := abiWordU64(uint64(count) * 32)
+	for i := 0; i < count; i++ {
+		tail = append(tail, aliasOff...)
+	}
+	tail = append(tail, abiWordU64(uint64(len(blob)))...)
+	tail = append(tail, blob...)
+	tail = append(tail, make([]byte, padded-len(blob))...)
+	return tail
+}
+
+func TestCanonicalABIRejectsAliasedExpansionBombs(t *testing.T) {
+	blob := bytes.Repeat([]byte{0xab}, 64<<10)
+
+	// 1. Aliased quarantineScheme bombs (2,000 aliased 64 KiB offsets AND 24 aliased offsets).
+	buildQuarantineBomb := func(count int) []byte {
+		payload := make([]byte, 0, 4+7*32+32+count*32+32+len(blob))
+		payload = append(payload, RegistryABI.Methods["quarantineScheme"].ID...)
+		payload = append(payload, abiWordU64(0x120)...) // a0: schemeId
+		payload = append(payload, abiWordU64(1)...)     // a1: epoch
+		payload = append(payload, make([]byte, 32)...)  // a2: setHash
+		payload = append(payload, abiWordU64(0)...)     // a3: nonce
+		payload = append(payload, abiWordU64(100)...)   // a4: deadline
+		payload = append(payload, make([]byte, 32)...)  // a5: reportHash
+		payload = append(payload, abiWordU64(7*32)...)  // a6: bytes[] offset
+		payload = append(payload, buildAliasedBytesSliceTail(count, blob)...)
+		return payload
+	}
+
+	// 2. Aliased enactGovernedSchemeByQuorum bombs (14 args; dynamic a3=code, a9=uri, a13=bytes[]).
+	buildEnactBomb := func(count int, code []byte) []byte {
+		paddedCode := ((len(code) + 31) / 32) * 32
+		uri := []byte("sha256:bomb")
+		paddedURI := 32
+		headSize := 14 * 32
+		codeOff := headSize
+		uriOff := codeOff + 32 + paddedCode
+		sigsOff := uriOff + 32 + paddedURI
+
+		payload := make([]byte, 0, 4+sigsOff+32+count*32+32+len(blob))
+		payload = append(payload, RegistryABI.Methods["enactGovernedSchemeByQuorum"].ID...)
+		payload = append(payload, abiWordU64(0x120)...)             // a0: schemeId
+		payload = append(payload, abiWordU64(uint64(Signature))...) // a1: kind
+		payload = append(payload, abiWordU64(uint64(Tier2Anchor))...)
+		payload = append(payload, abiWordU64(uint64(codeOff))...)
+		payload = append(payload, abiWordU64(48)...)
+		payload = append(payload, abiWordU64(48)...)
+		payload = append(payload, abiWordU64(96)...)
+		payload = append(payload, abiWordU64(5_000_000)...)
+		payload = append(payload, abiWordU64(10)...)
+		payload = append(payload, abiWordU64(uint64(uriOff))...)
+		payload = append(payload, abiWordU64(1)...)
+		payload = append(payload, make([]byte, 32)...)
+		payload = append(payload, abiWordU64(100)...)
+		payload = append(payload, abiWordU64(uint64(sigsOff))...)
+
+		payload = append(payload, abiWordU64(uint64(len(code)))...)
+		payload = append(payload, code...)
+		payload = append(payload, make([]byte, paddedCode-len(code))...)
+
+		payload = append(payload, abiWordU64(uint64(len(uri)))...)
+		payload = append(payload, uri...)
+		payload = append(payload, make([]byte, paddedURI-len(uri))...)
+
+		payload = append(payload, buildAliasedBytesSliceTail(count, blob)...)
+		return payload
+	}
+
+	m := newMemory()
+	code := module(t, "toy_lattice")
+	bombs := []struct {
+		name  string
+		input []byte
+	}{
+		{"quarantine_2000_aliases", buildQuarantineBomb(2000)},
+		{"quarantine_24_aliases", buildQuarantineBomb(ActiveDelegateCount)},
+		{"enactQuorum_2000_aliases", buildEnactBomb(2000, code)},
+		{"enactQuorum_24_aliases", buildEnactBomb(ActiveDelegateCount, code)},
+	}
+
+	for _, tc := range bombs {
+		t.Run(tc.name, func(t *testing.T) {
+			minGas := basePrecompileGas(true, len(tc.input))
+
+			// Zero forwarded gas: rejects BEFORE decoding and returns > 0.
+			regZero := &CipherRegistry{
+				Backend:     m,
+				Context:     CallContext{To: AddrCipherRegistry, Caller: attacker, HasGasLimit: true, GasLimit: 0},
+				IsBunkerNet: true,
+			}
+			require.Equal(t, minGas, regZero.RequiredGas(tc.input))
+			_, err := regZero.Run(tc.input)
+			require.ErrorIs(t, err, rv64im.ErrOutOfGas)
+
+			// High forwarded gas (50M): validator rejects in decodeCall BEFORE Unpack/Pack.
+			regHigh := &CipherRegistry{
+				Backend:     m,
+				Context:     CallContext{To: AddrCipherRegistry, Caller: attacker, HasGasLimit: true, GasLimit: 50_000_000},
+				IsBunkerNet: true,
+			}
+			require.Equal(t, minGas, regHigh.RequiredGas(tc.input))
+			_, err = regHigh.Run(tc.input)
+			require.ErrorIs(t, err, ErrInvalidInput)
+
+			// Zero heap allocations during validation, decoding rejection, and RequiredGas/Run.
+			method, err := RegistryABI.MethodById(tc.input[:4])
+			require.NoError(t, err)
+			require.Zero(t, testing.AllocsPerRun(50, func() {
+				if vErr := validateCanonicalABI(method.Inputs, tc.input[4:]); vErr == nil {
+					t.Fatal("expected canonical validation failure")
+				}
+			}))
+			require.Zero(t, testing.AllocsPerRun(20, func() {
+				if _, _, dErr := decodeCall(&RegistryABI, tc.input); dErr == nil {
+					t.Fatal("expected decodeCall failure")
+				}
+			}))
+			require.Zero(t, testing.AllocsPerRun(20, func() {
+				_ = regZero.RequiredGas(tc.input)
+				_, _ = regZero.Run(tc.input)
+				_ = regHigh.RequiredGas(tc.input)
+				_, _ = regHigh.Run(tc.input)
+			}))
+		})
+	}
+
+	// 3. Nested unpack(vetoArgs, ...) also rejects aliased inner bytes[] with 0 allocations.
+	vetoInner := make([]byte, 0, 6*32+32+2000*32+32+len(blob))
+	vetoInner = append(vetoInner, abiWordU64(1)...)
+	vetoInner = append(vetoInner, abiWordU64(1)...)
+	vetoInner = append(vetoInner, make([]byte, 32)...)
+	vetoInner = append(vetoInner, abiWordU64(100)...)
+	vetoInner = append(vetoInner, make([]byte, 32)...)
+	vetoInner = append(vetoInner, abiWordU64(6*32)...)
+	vetoInner = append(vetoInner, buildAliasedBytesSliceTail(2000, blob)...)
+	vetoOuter, err := PackRegistryCall("vetoPromotion", uint16(0x120), vetoInner)
+	require.NoError(t, err)
+	require.Zero(t, testing.AllocsPerRun(20, func() {
+		if _, uErr := unpack(vetoArgs, vetoInner); uErr == nil {
+			t.Fatal("expected nested unpack failure")
+		}
+	}))
+	regVeto := &CipherRegistry{
+		Backend:     m,
+		Context:     CallContext{To: AddrCipherRegistry, Caller: attacker, HasGasLimit: true, GasLimit: 50_000_000},
+		IsBunkerNet: true,
+	}
+	require.GreaterOrEqual(t, regVeto.RequiredGas(vetoOuter), basePrecompileGas(false, len(vetoOuter)))
+	_, err = regVeto.Run(vetoOuter)
+	require.ErrorIs(t, err, ErrInvalidInput)
+
+	// 4. SandboxABI execute with aliased code/frame pointers rejects with 0 allocations.
+	sbBomb := make([]byte, 0, 4+3*32+32+len(blob))
+	sbBomb = append(sbBomb, SandboxABI.Methods["execute"].ID...)
+	sbBomb = append(sbBomb, abiWordU64(3*32)...)
+	sbBomb = append(sbBomb, abiWordU64(3*32)...)
+	sbBomb = append(sbBomb, abiWordU64(1_000_000)...)
+	sbBomb = append(sbBomb, abiWordU64(uint64(len(blob)))...)
+	sbBomb = append(sbBomb, blob...)
+	sbMinGas := basePrecompileGas(true, len(sbBomb))
+	sbAdmGas := sandboxAdmissionGas(len(sbBomb))
+	sbZero := &SandboxPrecompile{MaxVerifyGas: 25_000_000, HasGasLimit: true, GasLimit: 0}
+	sbHigh := &SandboxPrecompile{MaxVerifyGas: 25_000_000, HasGasLimit: true, GasLimit: 50_000_000}
+	require.Equal(t, sbAdmGas, sbZero.RequiredGas(sbBomb))
+	_, err = sbZero.Run(sbBomb)
+	require.ErrorIs(t, err, rv64im.ErrOutOfGas)
+	require.Equal(t, sbMinGas, sbHigh.RequiredGas(sbBomb))
+	_, err = sbHigh.Run(sbBomb)
+	require.ErrorIs(t, err, ErrInvalidInput)
+	require.Zero(t, testing.AllocsPerRun(20, func() {
+		_ = sbZero.RequiredGas(sbBomb)
+		_, _ = sbZero.Run(sbBomb)
+		_ = sbHigh.RequiredGas(sbBomb)
+		_, _ = sbHigh.Run(sbBomb)
+	}))
+
+	// 4b. BountyVaultRegistry also rejects aliased dynamic args with 0 allocations.
+	// createSignatureVault(uint16,uint64,bytes,bytes32,string,uint64,bytes,bytes): head = 8*32.
+	paddedBlob := ((len(blob) + 31) / 32) * 32
+	vaultBomb := make([]byte, 0, 4+8*32+32+paddedBlob)
+	vaultBomb = append(vaultBomb, VaultABI.Methods["createSignatureVault"].ID...)
+	vaultBomb = append(vaultBomb, abiWordU64(uint64(SchemeSLHDSA192s))...)
+	vaultBomb = append(vaultBomb, abiWordU64(100)...)
+	vaultBomb = append(vaultBomb, abiWordU64(8*32)...) // a2 bytes -> shared tail
+	vaultBomb = append(vaultBomb, make([]byte, 32)...)
+	vaultBomb = append(vaultBomb, abiWordU64(8*32)...) // a4 string -> same offset (aliased)
+	vaultBomb = append(vaultBomb, abiWordU64(10)...)
+	vaultBomb = append(vaultBomb, abiWordU64(8*32)...) // a6 bytes -> same offset (aliased)
+	vaultBomb = append(vaultBomb, abiWordU64(8*32)...) // a7 bytes -> same offset (aliased)
+	vaultBomb = append(vaultBomb, abiWordU64(uint64(len(blob)))...)
+	vaultBomb = append(vaultBomb, blob...)
+	vaultMinGas := basePrecompileGas(true, len(vaultBomb))
+	vZero := &BountyVaultRegistry{Backend: m, Context: CallContext{To: AddrBountyVault, Caller: attacker, HasGasLimit: true, GasLimit: 0}, IsBunkerNet: true}
+	vHigh := &BountyVaultRegistry{Backend: m, Context: CallContext{To: AddrBountyVault, Caller: attacker, HasGasLimit: true, GasLimit: 50_000_000}, IsBunkerNet: true}
+	require.Equal(t, vaultMinGas, vZero.RequiredGas(vaultBomb))
+	_, err = vZero.Run(vaultBomb)
+	require.ErrorIs(t, err, rv64im.ErrOutOfGas)
+	require.Equal(t, vaultMinGas, vHigh.RequiredGas(vaultBomb))
+	_, err = vHigh.Run(vaultBomb)
+	require.ErrorIs(t, err, ErrInvalidInput)
+	require.Zero(t, testing.AllocsPerRun(20, func() {
+		_ = vZero.RequiredGas(vaultBomb)
+		_, _ = vZero.Run(vaultBomb)
+		_ = vHigh.RequiredGas(vaultBomb)
+		_, _ = vHigh.Run(vaultBomb)
+	}))
+
+	// 5. Oversized (> maxABIPayloadBytes + 4) inputs reject BEFORE decodeCall across all 3 precompiles.
+	oversize := make([]byte, maxABIPayloadBytes+4+32)
+	copy(oversize[:4], RegistryABI.Methods["quarantineScheme"].ID)
+	oversizeGas := basePrecompileGas(true, len(oversize))
+
+	regOverZero := &CipherRegistry{Backend: m, Context: CallContext{To: AddrCipherRegistry, HasGasLimit: true, GasLimit: 0}}
+	regOverHigh := &CipherRegistry{Backend: m, Context: CallContext{To: AddrCipherRegistry, HasGasLimit: true, GasLimit: 50_000_000}}
+	require.Equal(t, oversizeGas, regOverZero.RequiredGas(oversize))
+	_, err = regOverZero.Run(oversize)
+	require.ErrorIs(t, err, rv64im.ErrOutOfGas)
+	require.Equal(t, oversizeGas, regOverHigh.RequiredGas(oversize))
+	_, err = regOverHigh.Run(oversize)
+	require.ErrorIs(t, err, ErrInvalidInput)
+
+	vaultOverZero := &BountyVaultRegistry{Backend: m, Context: CallContext{To: AddrBountyVault, HasGasLimit: true, GasLimit: 0}}
+	vaultOverHigh := &BountyVaultRegistry{Backend: m, Context: CallContext{To: AddrBountyVault, HasGasLimit: true, GasLimit: 50_000_000}}
+	require.Equal(t, oversizeGas, vaultOverZero.RequiredGas(oversize))
+	_, err = vaultOverZero.Run(oversize)
+	require.ErrorIs(t, err, rv64im.ErrOutOfGas)
+	require.Equal(t, oversizeGas, vaultOverHigh.RequiredGas(oversize))
+	_, err = vaultOverHigh.Run(oversize)
+	require.ErrorIs(t, err, ErrInvalidInput)
+
+	sbOverZero := &SandboxPrecompile{MaxVerifyGas: 25_000_000, HasGasLimit: true, GasLimit: 0}
+	sbOverHigh := &SandboxPrecompile{MaxVerifyGas: 25_000_000, HasGasLimit: true, GasLimit: 50_000_000}
+	require.Equal(t, oversizeGas, sbOverZero.RequiredGas(oversize))
+	_, err = sbOverZero.Run(oversize)
+	require.ErrorIs(t, err, rv64im.ErrOutOfGas)
+	require.Equal(t, oversizeGas, sbOverHigh.RequiredGas(oversize))
+	_, err = sbOverHigh.Run(oversize)
+	require.ErrorIs(t, err, ErrInvalidInput)
+
+	// 6. Non-canonical scalar high-bit padding, tail non-zero padding, and trailing bytes reject cleanly.
+	validCall, err := PackRegistryCall("getScheme", uint16(SchemeSLHDSA192s))
+	require.NoError(t, err)
+	dirtyScalar := bytes.Clone(validCall)
+	dirtyScalar[4] = 0x01 // non-zero high byte on uint16
+	_, _, err = decodeCall(&RegistryABI, dirtyScalar)
+	require.ErrorIs(t, err, ErrInvalidInput)
+
+	validColl, err := PackCollisionProof([]byte{1}, []byte{2})
+	require.NoError(t, err)
+	dirtyTail := bytes.Clone(validColl)
+	dirtyTail[len(dirtyTail)-1] = 0xff
+	_, err = unpack(collisionArgs, dirtyTail)
+	require.ErrorIs(t, err, ErrInvalidInput)
+
+	trailingBytes := append(bytes.Clone(validColl), make([]byte, 32)...)
+	_, err = unpack(collisionArgs, trailingBytes)
+	require.ErrorIs(t, err, ErrInvalidInput)
+
+	// 7. Maximum legitimate enactGovernedSchemeByQuorum (128 KiB code + 24 x 16,225 B SLH-DSA sigs) fits cleanly within maxABIPayloadBytes and validates with 0 allocs.
+	maxCode := bytes.Repeat([]byte{0x13, 0x00, 0x00, 0x00}, rv64im.MaxModuleBytes/4)
+	slhSigs := make([][]byte, ActiveDelegateCount)
+	for i := range slhSigs {
+		sig := make([]byte, 16225)
+		sig[0] = byte(i)
+		sig[1] = 0x5a
+		slhSigs[i] = sig
+	}
+	maxValidGov, err := PackRegistryCall("enactGovernedSchemeByQuorum",
+		uint16(0x130), uint8(Signature), uint8(Tier2Anchor), maxCode,
+		uint32(48), uint32(48), uint32(16224), uint64(5_000_000), uint64(10),
+		"sha256:max-slh-quorum", uint64(1), [32]byte{1}, uint64(100), slhSigs)
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(maxValidGov)-4, maxABIPayloadBytes)
+	enactMethod := RegistryABI.Methods["enactGovernedSchemeByQuorum"]
+	require.Zero(t, testing.AllocsPerRun(10, func() {
+		if vErr := validateCanonicalABI(enactMethod.Inputs, maxValidGov[4:]); vErr != nil {
+			t.Fatal(vErr)
+		}
+	}))
+	_, _, err = decodeCall(&RegistryABI, maxValidGov)
+	require.NoError(t, err)
+
+	// 8. Sandbox gas quote monotonicity: forwarding exact RequiredGas succeeds for large 128 KiB modules.
+	validLargeIn, err := PackSandboxCall("execute", maxCode, make([]byte, 4096), uint64(5_000_000))
+	require.NoError(t, err)
+	sbEstimator := &SandboxPrecompile{MaxVerifyGas: 25_000_000, HasGasLimit: true, GasLimit: 25_000_000}
+	quotedGas := sbEstimator.RequiredGas(validLargeIn)
+	require.Less(t, quotedGas, basePrecompileGas(true, len(validLargeIn)))
+	sbExact := &SandboxPrecompile{MaxVerifyGas: 25_000_000, HasGasLimit: true, GasLimit: quotedGas}
+	require.Equal(t, quotedGas, sbExact.RequiredGas(validLargeIn))
+	_, err = sbExact.Run(validLargeIn)
+	require.NoError(t, err)
+}

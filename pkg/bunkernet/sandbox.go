@@ -67,6 +67,12 @@ func sandboxAdmissionGas(inputLen int) uint64 {
 }
 
 func (p *SandboxPrecompile) precheckSandbox(input []byte) (code, frame []byte, gas, floor uint64, valid bool) {
+	if len(input) < 0 || uint64(len(input)) > (^uint64(0)-5000)/16 {
+		return nil, nil, 0, ^uint64(0), false
+	}
+	if len(input) > maxABIPayloadBytes+4 {
+		return nil, nil, 0, basePrecompileGas(true, len(input)), false
+	}
 	admission := sandboxAdmissionGas(len(input))
 	floor = admission
 	if p.HasGasLimit && p.GasLimit < admission {
@@ -75,6 +81,9 @@ func (p *SandboxPrecompile) precheckSandbox(input []byte) (code, frame []byte, g
 	var e error
 	code, frame, gas, e = parseSandboxInput(input)
 	if e != nil || len(code) == 0 || len(code) > rv64im.MaxModuleBytes || len(code)%4 != 0 || len(frame) > rv64im.MaxSandboxInputBytes {
+		if len(input) >= 4 && bytes.Equal(input[:4], SandboxABI.Methods["execute"].ID) {
+			floor = max(floor, basePrecompileGas(true, len(input)))
+		}
 		return nil, nil, 0, floor, false
 	}
 	setup := rv64im.SetupGas(len(code), len(frame))

@@ -7,8 +7,11 @@ package bunkernet
 
 import (
 	"bytes"
-	"github.com/ethereum/go-ethereum/accounts/abi"
+	"encoding/binary"
 	"strings"
+
+	"github.com/ethereum/go-ethereum/accounts/abi"
+	"github.com/iotexproject/iotex-core/v2/pkg/rv64im"
 )
 
 func mustABI(s string) abi.ABI {
@@ -35,12 +38,423 @@ func PackSandboxCall(method string, args ...any) ([]byte, error) {
 	return SandboxABI.Pack(method, args...)
 }
 
+const (
+	// maxABIPayloadBytes caps ABI inputs above the largest legitimate payload
+	// (128 KiB RV64IM module + 24 * 16,224 B SLH-DSA quorum signatures + metadata).
+	maxABIPayloadBytes = 640 << 10
+	maxABINestingDepth = 8
+)
+
+func abiWordUint64(word []byte) (uint64, bool) {
+	if len(word) != 32 {
+		return 0, false
+	}
+	for i := 0; i < 24; i++ {
+		if word[i] != 0 {
+			return 0, false
+		}
+	}
+	return binary.BigEndian.Uint64(word[24:]), true
+}
+
+func abiPadded32(n uint64, avail int) (int, bool) {
+	if avail < 0 || n > uint64(avail) {
+		return 0, false
+	}
+	rem := n % 32
+	if rem == 0 {
+		return int(n), true
+	}
+	pad := 32 - rem
+	if n > uint64(avail)-pad {
+		return 0, false
+	}
+	return int(n + pad), true
+}
+
+func abiAllByte(b []byte, want byte) bool {
+	for _, v := range b {
+		if v != want {
+			return false
+		}
+	}
+	return true
+}
+
+func abiIsDynamic(t abi.Type, depth int) bool {
+	if depth > maxABINestingDepth {
+		return true
+	}
+	switch t.T {
+	case abi.StringTy, abi.BytesTy, abi.SliceTy:
+		return true
+	case abi.ArrayTy:
+		return t.Elem != nil && abiIsDynamic(*t.Elem, depth+1)
+	case abi.TupleTy:
+		for _, elem := range t.TupleElems {
+			if elem != nil && abiIsDynamic(*elem, depth+1) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func abiHeadSize(t abi.Type, depth int) (int, bool) {
+	if depth > maxABINestingDepth {
+		return 0, false
+	}
+	if abiIsDynamic(t, depth) {
+		return 32, true
+	}
+	switch t.T {
+	case abi.IntTy, abi.UintTy, abi.BoolTy, abi.AddressTy, abi.FixedBytesTy, abi.HashTy, abi.FunctionTy:
+		return 32, true
+	case abi.ArrayTy:
+		if t.Elem == nil || t.Size < 0 {
+			return 0, false
+		}
+		if t.Size == 0 {
+			return 0, true
+		}
+		esz, ok := abiHeadSize(*t.Elem, depth+1)
+		if !ok || esz > maxABIPayloadBytes/t.Size {
+			return 0, false
+		}
+		return t.Size * esz, true
+	case abi.TupleTy:
+		total := 0
+		for _, elem := range t.TupleElems {
+			if elem == nil {
+				return 0, false
+			}
+			esz, ok := abiHeadSize(*elem, depth+1)
+			if !ok || esz > maxABIPayloadBytes-total {
+				return 0, false
+			}
+			total += esz
+		}
+		return total, true
+	default:
+		return 0, false
+	}
+}
+
+func abiValidateStatic(t abi.Type, word []byte, depth int) error {
+	if depth > maxABINestingDepth {
+		return ErrInvalidInput
+	}
+	switch t.T {
+	case abi.UintTy:
+		if len(word) != 32 || t.Size < 8 || t.Size > 256 || t.Size%8 != 0 {
+			return ErrInvalidInput
+		}
+		if !abiAllByte(word[:32-t.Size/8], 0) {
+			return ErrInvalidInput
+		}
+		return nil
+	case abi.IntTy:
+		if len(word) != 32 || t.Size < 8 || t.Size > 256 || t.Size%8 != 0 {
+			return ErrInvalidInput
+		}
+		padBytes := 32 - t.Size/8
+		if padBytes > 0 {
+			signByte := byte(0)
+			if word[padBytes]&0x80 != 0 {
+				signByte = 0xff
+			}
+			if !abiAllByte(word[:padBytes], signByte) {
+				return ErrInvalidInput
+			}
+		}
+		return nil
+	case abi.BoolTy:
+		if len(word) != 32 || !abiAllByte(word[:31], 0) || (word[31] != 0 && word[31] != 1) {
+			return ErrInvalidInput
+		}
+		return nil
+	case abi.AddressTy:
+		if len(word) != 32 || !abiAllByte(word[:12], 0) {
+			return ErrInvalidInput
+		}
+		return nil
+	case abi.FixedBytesTy:
+		if len(word) != 32 || t.Size < 1 || t.Size > 32 || !abiAllByte(word[t.Size:], 0) {
+			return ErrInvalidInput
+		}
+		return nil
+	case abi.HashTy:
+		if len(word) != 32 {
+			return ErrInvalidInput
+		}
+		return nil
+	case abi.FunctionTy:
+		if len(word) != 32 || !abiAllByte(word[24:], 0) {
+			return ErrInvalidInput
+		}
+		return nil
+	case abi.ArrayTy:
+		if t.Elem == nil || t.Size < 0 {
+			return ErrInvalidInput
+		}
+		if t.Size == 0 {
+			if len(word) != 0 {
+				return ErrInvalidInput
+			}
+			return nil
+		}
+		esz, ok := abiHeadSize(*t.Elem, depth+1)
+		if !ok || esz > maxABIPayloadBytes/t.Size || len(word) != t.Size*esz {
+			return ErrInvalidInput
+		}
+		for i := 0; i < t.Size; i++ {
+			if err := abiValidateStatic(*t.Elem, word[i*esz:(i+1)*esz], depth+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	case abi.TupleTy:
+		pos := 0
+		for _, elem := range t.TupleElems {
+			if elem == nil {
+				return ErrInvalidInput
+			}
+			esz, ok := abiHeadSize(*elem, depth+1)
+			if !ok || esz > len(word)-pos {
+				return ErrInvalidInput
+			}
+			if err := abiValidateStatic(*elem, word[pos:pos+esz], depth+1); err != nil {
+				return err
+			}
+			pos += esz
+		}
+		if pos != len(word) {
+			return ErrInvalidInput
+		}
+		return nil
+	default:
+		return ErrInvalidInput
+	}
+}
+
+func abiValidateDynamicTail(t abi.Type, tail []byte, depth int) (int, error) {
+	if depth > maxABINestingDepth {
+		return 0, ErrInvalidInput
+	}
+	switch t.T {
+	case abi.BytesTy, abi.StringTy:
+		if len(tail) < 32 {
+			return 0, ErrInvalidInput
+		}
+		n, ok := abiWordUint64(tail[:32])
+		if !ok {
+			return 0, ErrInvalidInput
+		}
+		padded, ok := abiPadded32(n, len(tail)-32)
+		if !ok {
+			return 0, ErrInvalidInput
+		}
+		if !abiAllByte(tail[32+int(n):32+padded], 0) {
+			return 0, ErrInvalidInput
+		}
+		return 32 + padded, nil
+	case abi.SliceTy:
+		if t.Elem == nil || len(tail) < 32 {
+			return 0, ErrInvalidInput
+		}
+		cnt, ok := abiWordUint64(tail[:32])
+		if !ok || cnt > ActiveDelegateCount {
+			return 0, ErrInvalidInput
+		}
+		n := int(cnt)
+		body := tail[32:]
+		if abiIsDynamic(*t.Elem, 0) {
+			elemHeads := 32 * n
+			if len(body) < elemHeads {
+				return 0, ErrInvalidInput
+			}
+			headPos := 0
+			innerCursor := elemHeads
+			for i := 0; i < n; i++ {
+				if err := abiStepField(*t.Elem, body, &headPos, &innerCursor, depth+1); err != nil {
+					return 0, err
+				}
+			}
+			return 32 + innerCursor, nil
+		}
+		esz, ok := abiHeadSize(*t.Elem, depth+1)
+		if !ok || esz*n > len(body) {
+			return 0, ErrInvalidInput
+		}
+		for i := 0; i < n; i++ {
+			if err := abiValidateStatic(*t.Elem, body[i*esz:(i+1)*esz], depth+1); err != nil {
+				return 0, err
+			}
+		}
+		return 32 + n*esz, nil
+	case abi.ArrayTy:
+		if t.Elem == nil || t.Size < 0 || t.Size > ActiveDelegateCount {
+			return 0, ErrInvalidInput
+		}
+		elemHeads := 32 * t.Size
+		if len(tail) < elemHeads {
+			return 0, ErrInvalidInput
+		}
+		headPos := 0
+		innerCursor := elemHeads
+		for i := 0; i < t.Size; i++ {
+			if err := abiStepField(*t.Elem, tail, &headPos, &innerCursor, depth+1); err != nil {
+				return 0, err
+			}
+		}
+		return innerCursor, nil
+	case abi.TupleTy:
+		headSize := 0
+		for _, elem := range t.TupleElems {
+			if elem == nil {
+				return 0, ErrInvalidInput
+			}
+			esz, ok := abiHeadSize(*elem, depth+1)
+			if !ok || esz > len(tail)-headSize {
+				return 0, ErrInvalidInput
+			}
+			headSize += esz
+		}
+		headPos := 0
+		innerCursor := headSize
+		for _, elem := range t.TupleElems {
+			if err := abiStepField(*elem, tail, &headPos, &innerCursor, depth+1); err != nil {
+				return 0, err
+			}
+		}
+		return innerCursor, nil
+	default:
+		return 0, ErrInvalidInput
+	}
+}
+
+func abiStepField(t abi.Type, frame []byte, headPos, cursor *int, depth int) error {
+	if abiIsDynamic(t, 0) {
+		if *headPos+32 > len(frame) {
+			return ErrInvalidInput
+		}
+		off, ok := abiWordUint64(frame[*headPos : *headPos+32])
+		if !ok || off != uint64(*cursor) || *cursor > len(frame) {
+			return ErrInvalidInput
+		}
+		consumed, err := abiValidateDynamicTail(t, frame[*cursor:], depth)
+		if err != nil {
+			return err
+		}
+		*cursor += consumed
+		*headPos += 32
+		return nil
+	}
+	sz, ok := abiHeadSize(t, depth)
+	if !ok || sz > len(frame)-*headPos {
+		return ErrInvalidInput
+	}
+	if err := abiValidateStatic(t, frame[*headPos:*headPos+sz], depth); err != nil {
+		return err
+	}
+	*headPos += sz
+	return nil
+}
+
+// validateCanonicalABI verifies canonical ABI encoding, monotonic non-overlapping offsets,
+// zero-padded tails/scalars, and bounded dynamic slices with zero heap allocations.
+func validateCanonicalABI(args abi.Arguments, raw []byte) error {
+	if len(raw) > maxABIPayloadBytes || len(raw)%32 != 0 {
+		return ErrInvalidInput
+	}
+	headSize := 0
+	for _, arg := range args {
+		if arg.Indexed {
+			return ErrInvalidInput
+		}
+		sz, ok := abiHeadSize(arg.Type, 0)
+		if !ok || sz > len(raw)-headSize {
+			return ErrInvalidInput
+		}
+		headSize += sz
+	}
+	headPos := 0
+	cursor := headSize
+	for _, arg := range args {
+		if err := abiStepField(arg.Type, raw, &headPos, &cursor, 0); err != nil {
+			return err
+		}
+	}
+	if cursor != len(raw) {
+		return ErrInvalidInput
+	}
+	return nil
+}
+
+func checkPrecompileInputGas(hasLimit bool, gasLimit uint64, inputLen int) (uint64, error) {
+	if inputLen < 0 || uint64(inputLen) > (^uint64(0)-5000)/16 {
+		return ^uint64(0), ErrInvalidInput
+	}
+	minAdmission := basePrecompileGas(true, inputLen)
+	if hasLimit && gasLimit < minAdmission {
+		return minAdmission, rv64im.ErrOutOfGas
+	}
+	if inputLen > maxABIPayloadBytes+4 {
+		return minAdmission, ErrInvalidInput
+	}
+	return minAdmission, nil
+}
+
+var (
+	registryMethods = indexABIMethods(&RegistryABI)
+	vaultMethods    = indexABIMethods(&VaultABI)
+	sandboxMethods  = indexABIMethods(&SandboxABI)
+)
+
+func indexABIMethods(a *abi.ABI) map[[4]byte]*abi.Method {
+	idx := make(map[[4]byte]*abi.Method, len(a.Methods))
+	for _, m := range a.Methods {
+		mCopy := m
+		var id [4]byte
+		copy(id[:], m.ID)
+		idx[id] = &mCopy
+	}
+	return idx
+}
+
+func lookupMethod(a *abi.ABI, sigdata []byte) (*abi.Method, bool) {
+	if len(sigdata) < 4 {
+		return nil, false
+	}
+	var id [4]byte
+	copy(id[:], sigdata[:4])
+	switch a {
+	case &RegistryABI:
+		m, ok := registryMethods[id]
+		return m, ok
+	case &VaultABI:
+		m, ok := vaultMethods[id]
+		return m, ok
+	case &SandboxABI:
+		m, ok := sandboxMethods[id]
+		return m, ok
+	default:
+		m, err := a.MethodById(sigdata[:4])
+		return m, err == nil
+	}
+}
+
 func decodeCall(a *abi.ABI, input []byte) (*abi.Method, []any, error) {
-	if len(input) < 4 {
+	if len(input) < 4 || len(input) > maxABIPayloadBytes+4 {
 		return nil, nil, ErrInvalidInput
 	}
-	m, e := a.MethodById(input[:4])
-	if e != nil {
+	m, ok := lookupMethod(a, input[:4])
+	if !ok {
+		return nil, nil, ErrInvalidInput
+	}
+	if e := validateCanonicalABI(m.Inputs, input[4:]); e != nil {
 		return nil, nil, ErrInvalidInput
 	}
 	v, e := m.Inputs.Unpack(input[4:])
@@ -65,6 +479,9 @@ func arguments(types ...string) abi.Arguments {
 	return a
 }
 func unpack(a abi.Arguments, b []byte) ([]any, error) {
+	if e := validateCanonicalABI(a, b); e != nil {
+		return nil, ErrInvalidInput
+	}
 	v, e := a.Unpack(b)
 	if e != nil {
 		return nil, ErrInvalidInput

@@ -174,9 +174,16 @@ func (p *CipherRegistry) guard() *SandboxCallGuard {
 }
 
 func (p *CipherRegistry) RequiredGas(input []byte) uint64 {
+	minAdmission, admErr := checkPrecompileInputGas(p.Context.HasGasLimit, p.Context.GasLimit, len(input))
+	if admErr != nil {
+		return minAdmission
+	}
+	if len(input) < 4 {
+		return rv64im.GasBase
+	}
 	m, a, e := decodeCall(&RegistryABI, input)
 	if e != nil {
-		return rv64im.GasBase
+		return minAdmission
 	}
 	gas := basePrecompileGas(m.StateMutability == "view", len(input))
 	if p.Backend != nil {
@@ -361,6 +368,9 @@ func quorumGasEstimate(ds [24]DelegateKeyInfo, snapshotOK bool, sigs [][]byte) (
 }
 
 func (p *CipherRegistry) Run(input []byte) ([]byte, error) {
+	if _, admErr := checkPrecompileInputGas(p.Context.HasGasLimit, p.Context.GasLimit, len(input)); admErr != nil {
+		return nil, admErr
+	}
 	m, a, e := decodeCall(&RegistryABI, input)
 	if e != nil {
 		return nil, e
