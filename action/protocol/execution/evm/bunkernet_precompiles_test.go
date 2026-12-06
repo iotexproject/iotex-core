@@ -8,6 +8,7 @@ package evm
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/sha256"
 	"encoding/binary"
 	"math/big"
@@ -1156,6 +1157,87 @@ func TestEVMZeroGasLoopRevertPreservationAndGovernance(t *testing.T) {
 	require.Equal(t, origEp, erigonEp)
 	require.Equal(t, origSet, erigonSet)
 	require.Equal(t, slhKey.PublicKey().Bytes(), erigonDS[0].AuthPubKey)
+
+	// Finding #6 + #7 (EVM integration): Unprotected ECDSA committee (65B zero AuthPubKey placeholder)
+	// can both enact governed anchor schemes via enactGovernedSchemeByQuorum and quarantine schemes via
+	// ExecuteContract without constructing synthetic SystemAddress calls.
+	smProd, err := initMockStateManager(ctrl)
+	require.NoError(t, err)
+	smProd.EXPECT().Height().Return(height, nil).AnyTimes()
+	fundEVMAddress(t, smProd, caller, unit.ConvertIotxToRau(100_000))
+	ecdsaKeys := make([]*ecdsa.PrivateKey, 24)
+	ecdsaCands := make(state.CandidateList, 24)
+	for i := 0; i < 24; i++ {
+		k, kErr := crypto.ToECDSA(common.LeftPadBytes([]byte{byte(i + 30)}, 32))
+		require.NoError(t, kErr)
+		ecdsaKeys[i] = k
+		opIo := evmAddrToIoTeX(t, crypto.PubkeyToAddress(k.PublicKey))
+		ecdsaCands[i] = &state.Candidate{Address: opIo.String(), Identity: opIo.String(), Votes: big.NewInt(100)}
+	}
+	prodReg := protocol.NewRegistry()
+	require.NoError(t, prodReg.Register("rolldpos", testRolldposProto{}))
+	require.NoError(t, prodReg.Register("poll", testPollProto{cands: ecdsaCands}))
+	require.NoError(t, prodReg.Register("staking", testStakingProto{guards: map[[20]byte][]byte{}}))
+	prodCtx := protocol.WithFeatureWithHeightCtx(protocol.WithRegistry(makeBunkerNetCtx(g, height, evmAddrToIoTeX(t, caller), nil), prodReg))
+	snapProd := defaultDelegateSnapshotFunc(prodCtx, smProd)
+	require.NotNil(t, snapProd)
+	prodEp, prodSet, prodDS, prodOK := snapProd()
+	require.True(t, prodOK)
+	require.Equal(t, uint16(0), prodDS[0].AuthAlgID)
+	require.Len(t, prodDS[0].AuthPubKey, 65)
+
+	govRec := bunkernet.SchemeRecord{
+		SchemeId:         0x111,
+		Kind:             bunkernet.Signature,
+		Tier:             bunkernet.Tier2Anchor,
+		CodeHash:         crypto.Keccak256Hash(latticeCode),
+		PubKeyMinBytes:   48,
+		PubKeyMaxBytes:   48,
+		SigMaxBytes:      96,
+		MaxVerifyGas:     5_000_000,
+		TierUpdatedBlock: height,
+		MetadataURI:      "sha256:prod-gov",
+	}
+	govDeadline := height + 10
+	govDig := bunkernet.GovernedEnactDigest(uint64(genesis.BunkerNetEVMChainID), govRec, height, prodEp, prodSet, govDeadline)
+	signQuorumECDSA := func(dig [32]byte) [][]byte {
+		sigs := make([][]byte, 17)
+		ethH := crypto.Keccak256([]byte("\x19Ethereum Signed Message:\n32"), dig[:])
+		for i := 0; i < 17; i++ {
+			s, sErr := crypto.Sign(ethH, ecdsaKeys[i])
+			require.NoError(t, sErr)
+			s[64] += 27
+			sigs[i] = append([]byte{byte(i)}, s...)
+		}
+		return sigs
+	}
+	govCall, err := bunkernet.PackRegistryCall("enactGovernedSchemeByQuorum",
+		govRec.SchemeId, uint8(govRec.Kind), uint8(govRec.Tier), latticeCode,
+		govRec.PubKeyMinBytes, govRec.PubKeyMaxBytes, govRec.SigMaxBytes, govRec.MaxVerifyGas,
+		govRec.TierUpdatedBlock, govRec.MetadataURI, prodEp, prodSet, govDeadline, signQuorumECDSA(govDig))
+	require.NoError(t, err)
+	govElp := (&action.EnvelopeBuilder{}).SetNonce(1).SetGasPrice(big.NewInt(1)).SetGasLimit(5_000_000).
+		SetAction(action.NewExecution(evmAddrToIoTeX(t, bunkernet.AddrCipherRegistry).String(), big.NewInt(0), govCall)).Build()
+	_, govRcpt, err := ExecuteContract(prodCtx, smProd, govElp)
+	require.NoError(t, err)
+	require.Equal(t, uint64(iotextypes.ReceiptStatus_Success), govRcpt.Status)
+
+	// Replay is rejected with ErrExecutionReverted.
+	govElp2 := (&action.EnvelopeBuilder{}).SetNonce(2).SetGasPrice(big.NewInt(1)).SetGasLimit(5_000_000).
+		SetAction(action.NewExecution(evmAddrToIoTeX(t, bunkernet.AddrCipherRegistry).String(), big.NewInt(0), govCall)).Build()
+	_, govRcpt2, err := ExecuteContract(prodCtx, smProd, govElp2)
+	require.NoError(t, err)
+	require.Equal(t, uint64(iotextypes.ReceiptStatus_ErrExecutionReverted), govRcpt2.Status)
+
+	// Quarantine governed scheme via unguarded ECDSA delegate quorum on EVM.
+	qd := bunkernet.QuarantineDigest(uint64(genesis.BunkerNetEVMChainID), govRec, prodEp, prodSet, 0, govDeadline, [32]byte{0xaa})
+	qCall, err := bunkernet.PackRegistryCall("quarantineScheme", govRec.SchemeId, prodEp, prodSet, uint64(0), govDeadline, [32]byte{0xaa}, signQuorumECDSA(qd))
+	require.NoError(t, err)
+	qElp := (&action.EnvelopeBuilder{}).SetNonce(3).SetGasPrice(big.NewInt(1)).SetGasLimit(5_000_000).
+		SetAction(action.NewExecution(evmAddrToIoTeX(t, bunkernet.AddrCipherRegistry).String(), big.NewInt(0), qCall)).Build()
+	_, qRcpt, err := ExecuteContract(prodCtx, smProd, qElp)
+	require.NoError(t, err)
+	require.Equal(t, uint64(iotextypes.ReceiptStatus_Success), qRcpt.Status)
 	_ = rv64im.GasBase
 }
 

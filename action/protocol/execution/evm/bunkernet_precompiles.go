@@ -436,6 +436,8 @@ func defaultDelegateSnapshotFunc(ctx context.Context, sr protocol.StateReader) D
 					ds[i].AuthAlgID = bunkernet.SchemeSLHDSA192s
 					ds[i].AuthPubKey = bytes.Clone(m.guard.RootPubKey)
 				} else {
+					// Unguarded delegate slot carries a 65-byte zero placeholder; ECDSA quorum
+					// signatures authenticate against OperatorAddr.
 					ds[i].AuthAlgID = 0
 					ds[i].AuthPubKey = make([]byte, 65)
 				}
@@ -487,8 +489,8 @@ func defaultDelegateSnapshotFunc(ctx context.Context, sr protocol.StateReader) D
 				}
 			}
 			if ds[i].AuthPubKey == nil {
-				// Unguarded delegate slot receives zeroed 65-byte placeholder so DelegateSetHash
-				// verifies cleanly while preventing unguarded ECDSA key recovery bypasses.
+				// Unguarded delegate slot receives a 65-byte zero placeholder; ECDSA quorum
+				// signatures authenticate against OperatorAddr.
 				ds[i].AuthAlgID = 0
 				ds[i].AuthPubKey = make([]byte, 65)
 			}
@@ -644,24 +646,7 @@ func defaultGovernanceAuthFunc(backend *evmStateBackend) GovernanceAuthFunc {
 		if c.ReadOnly || c.To != bunkernet.AddrCipherRegistry || c.Caller != params.SystemAddress {
 			return false
 		}
-		if r.CodeHash == ([32]byte{}) || r.SchemeId < 0x100 || r.SchemeId >= 0x8000 {
-			return false
-		}
-		if r.Tier != bunkernet.Tier2Anchor && r.Tier != bunkernet.Tier0Shadow {
-			return false
-		}
-		if r.TierUpdatedBlock < backend.BlockNumber() {
-			return false
-		}
-		if r.Kind == bunkernet.Signature {
-			if r.PubKeyMinBytes < 32 || r.PubKeyMaxBytes < r.PubKeyMinBytes || r.SigMaxBytes < 64 {
-				return false
-			}
-		}
-		if r.Tier == bunkernet.Tier2Anchor && r.MaxVerifyGas > 5000000 {
-			return false
-		}
-		if r.MaxVerifyGas > bunkernet.MaxVerifyGasForChain(backend.ChainID(), true) {
+		if !bunkernet.ValidateGovernedSchemeRecord(backend, r, true) {
 			return false
 		}
 		// Replay guard: reject scheme IDs that are already registered.

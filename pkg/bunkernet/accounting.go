@@ -17,9 +17,24 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 )
 
-type creditEntry struct {
-	Amount *big.Int
+type creditKey struct {
+	Owner  common.Address
 	Unlock uint64
+}
+type exposureCheckpoint struct {
+	Height      uint64
+	Blocks0     uint64
+	Integral0   *big.Int
+	TierSince   uint64
+	BlocksTier  uint64
+	ActiveAmt   *big.Int
+	ActiveCount uint64
+}
+type creditCompact struct {
+	oldCount  uint64
+	newCount  uint64
+	newCursor uint64
+	slots     map[uint64]uint64
 }
 type reservation struct {
 	Creator common.Address
@@ -82,8 +97,10 @@ type epochSnapshotRecord struct {
 type AccountingTotals struct{ D, B, E, U, PBond, C, P, ShieldPool, SwordPool, DefenderYield *big.Int }
 
 const (
-	maxRecordBytes  = 1 << 20
-	creditChunkSize = 256
+	maxRecordBytes       = 1 << 20
+	maxClaimScanBatch    = 1024
+	creditScanGasPerSlot = 2000
+	exposureVaultReadGas = 4000
 )
 
 var (
@@ -110,19 +127,36 @@ func keyCanaryBroken(id uint16, epoch uint64, set [32]byte) common.Hash {
 func keyEpochSnapshot(epoch uint64) common.Hash {
 	return SlotKey([]byte("bn:epochds:"), u64(epoch))
 }
-func keySchemeQVCount(id uint16) common.Hash { return SlotKey([]byte("bn:scheme:qvcount:"), u16(id)) }
-func keySchemeQVIdx(id uint16, i uint64) common.Hash {
-	return SlotKey([]byte("bn:scheme:qv:"), u16(id), u64(i))
+func keySchemeActiveQVCount(id uint16) common.Hash {
+	return SlotKey([]byte("bn:exp:aqvcnt:"), u16(id))
+}
+func keySchemeActiveQV(id uint16) common.Hash {
+	return SlotKey([]byte("bn:exp:aqv:"), u16(id))
+}
+func keyExposureCP(id uint16) common.Hash {
+	return SlotKey([]byte("bn:exp:cp:"), u16(id))
+}
+func keyGovDigest(d [32]byte) common.Hash {
+	return SlotKey([]byte("bn:gov:"), d[:])
 }
 func keyVault(id uint64) common.Hash { return SlotKey([]byte("bn:vault:"), u64(id)) }
+func keyVaultMeta(id uint64) common.Hash {
+	return SlotKey([]byte("bn:vault:meta:"), u64(id))
+}
 func keyResv(creator common.Address, config [32]byte) common.Hash {
 	return SlotKey([]byte("bn:resv:"), creator[:], config[:])
 }
-func keyCreditChunkCount(owner common.Address) common.Hash {
-	return SlotKey([]byte("bn:credit:cnt:"), owner[:])
+func keyCreditAmt(owner common.Address, unlock uint64) common.Hash {
+	return SlotKey([]byte("bn:cramt:"), owner[:], u64(unlock))
 }
-func keyCreditChunk(owner common.Address, idx uint64) common.Hash {
-	return SlotKey([]byte("bn:credit:"), owner[:], u64(idx))
+func keyCreditUnlockCount(owner common.Address) common.Hash {
+	return SlotKey([]byte("bn:crhcnt:"), owner[:])
+}
+func keyCreditUnlockIdx(owner common.Address, idx uint64) common.Hash {
+	return SlotKey([]byte("bn:crhidx:"), owner[:], u64(idx))
+}
+func keyCreditCursor(owner common.Address) common.Hash {
+	return SlotKey([]byte("bn:crhcur:"), owner[:])
 }
 func keyAcctSlot(idx uint64) common.Hash { return SlotKey([]byte("bn:acct:"), u64(idx)) }
 
@@ -226,6 +260,7 @@ type transition struct {
 	dirtyCBroken        map[counterKey]bool
 	epochSnapshots      map[uint64]*epochSnapshotRecord
 	dirtyEpochSnapshots map[uint64]bool
+	dirtyGovDigests     map[[32]byte]bool
 	nextVault           uint64
 	nextVaultInit       bool
 	nextVaultDirty      bool
@@ -236,9 +271,14 @@ type transition struct {
 	dirtyVaults         map[uint64]bool
 	resvs               map[resvKey]*reservation
 	dirtyResvs          map[resvKey]bool
-	credits             map[common.Address][]creditEntry
-	dirtyCredits        map[common.Address]bool
-	schemeQVAdds        map[uint16][]uint64
+	creditAmts          map[creditKey]*big.Int
+	dirtyCreditAmts     map[creditKey]bool
+	creditIdxAdds       map[common.Address][]uint64
+	creditCompacts      map[common.Address]creditCompact
+	activeQVs           map[uint16][]uint64
+	dirtyActiveQVs      map[uint16]bool
+	expCPs              map[uint16]*exposureCheckpoint
+	dirtyExpCPs         map[uint16]bool
 
 	logs     []pendingLog
 	payments []payment
@@ -264,13 +304,19 @@ func newTransition(s StateBackend, c CallContext) (*transition, error) {
 		dirtyCBroken:        make(map[counterKey]bool),
 		epochSnapshots:      make(map[uint64]*epochSnapshotRecord),
 		dirtyEpochSnapshots: make(map[uint64]bool),
+		dirtyGovDigests:     make(map[[32]byte]bool),
 		vaults:              make(map[uint64]*vaultState),
 		dirtyVaults:         make(map[uint64]bool),
 		resvs:               make(map[resvKey]*reservation),
 		dirtyResvs:          make(map[resvKey]bool),
-		credits:             make(map[common.Address][]creditEntry),
-		dirtyCredits:        make(map[common.Address]bool),
-		schemeQVAdds:        make(map[uint16][]uint64),
+		creditAmts:          make(map[creditKey]*big.Int),
+		dirtyCreditAmts:     make(map[creditKey]bool),
+		creditIdxAdds:       make(map[common.Address][]uint64),
+		creditCompacts:      make(map[common.Address]creditCompact),
+		activeQVs:           make(map[uint16][]uint64),
+		dirtyActiveQVs:      make(map[uint16]bool),
+		expCPs:              make(map[uint16]*exposureCheckpoint),
+		dirtyExpCPs:         make(map[uint16]bool),
 	}, nil
 }
 
@@ -457,69 +503,59 @@ func (t *transition) incCanaryBroken(id uint16, epoch uint64, set [32]byte) uint
 	return v
 }
 
-func readCredits(s StateBackend, owner common.Address) ([]creditEntry, error) {
-	count := DecodeUint64(s.GetState(AddrBountyVault, keyCreditChunkCount(owner)))
-	if count == 0 {
-		return nil, nil
+func (t *transition) getCreditAmt(owner common.Address, unlock uint64) *big.Int {
+	ck := creditKey{Owner: owner, Unlock: unlock}
+	if amt, ok := t.creditAmts[ck]; ok {
+		return new(big.Int).Set(amt)
 	}
-	out := make([]creditEntry, 0, min(count, 4096))
-	for i := uint64(0); i < count; i++ {
-		var chunk []creditEntry
-		found, e := loadKey(s, AddrBountyVault, keyCreditChunk(owner, i), maxRecordBytes, &chunk)
-		if e != nil {
-			return nil, e
-		}
-		if found {
-			out = append(out, chunk...)
-		}
-	}
-	return out, nil
+	amt := DecodeUint256(t.s.GetState(AddrBountyVault, keyCreditAmt(owner, unlock)))
+	t.creditAmts[ck] = new(big.Int).Set(amt)
+	return amt
 }
 
-func writeCredits(s StateBackend, owner common.Address, cs []creditEntry) error {
-	oldCount := DecodeUint64(s.GetState(AddrBountyVault, keyCreditChunkCount(owner)))
-	newCount := uint64(0)
-	if len(cs) > 0 {
-		newCount = uint64((len(cs) + creditChunkSize - 1) / creditChunkSize)
+func activeQualifiedVaultCount(s StateBackend, id uint16) uint64 {
+	if s == nil {
+		return 0
 	}
-	for i := uint64(0); i < newCount; i++ {
-		start := int(i) * creditChunkSize
-		end := min(start+creditChunkSize, len(cs))
-		if e := saveKey(s, AddrBountyVault, keyCreditChunk(owner, i), cs[start:end]); e != nil {
-			return e
-		}
-	}
-	for i := newCount; i < oldCount; i++ {
-		WriteBytes(s, AddrBountyVault, keyCreditChunk(owner, i), nil)
-	}
-	s.SetState(AddrBountyVault, keyCreditChunkCount(owner), EncodeUint64(newCount))
-	return nil
+	return DecodeUint64(s.GetState(AddrCipherRegistry, keySchemeActiveQVCount(id)))
 }
 
-func (t *transition) loadCredits(owner common.Address) ([]creditEntry, error) {
-	if cs, ok := t.credits[owner]; ok {
-		return cs, nil
+func (t *transition) loadActiveQV(id uint16) ([]uint64, error) {
+	if ids, ok := t.activeQVs[id]; ok {
+		return ids, nil
 	}
-	cs, e := readCredits(t.s, owner)
+	var ids []uint64
+	found, e := loadKey(t.s, AddrCipherRegistry, keySchemeActiveQV(id), maxRecordBytes, &ids)
 	if e != nil {
 		return nil, e
 	}
-	t.credits[owner] = cs
-	return cs, nil
-}
-
-func (t *transition) qualifiedVaultIDs(id uint16) []uint64 {
-	count := DecodeUint64(t.s.GetState(AddrCipherRegistry, keySchemeQVCount(id)))
-	extra := t.schemeQVAdds[id]
-	ids := make([]uint64, 0, count+uint64(len(extra)))
-	for i := uint64(0); i < count; i++ {
-		ids = append(ids, DecodeUint64(t.s.GetState(AddrCipherRegistry, keySchemeQVIdx(id, i))))
+	if !found {
+		ids = nil
 	}
-	return append(ids, extra...)
+	t.activeQVs[id] = ids
+	return ids, nil
 }
 
-func (t *transition) addQualifiedVault(id uint16, vid uint64) {
-	t.schemeQVAdds[id] = append(t.schemeQVAdds[id], vid)
+func (t *transition) loadExposureCP(id uint16) (*exposureCheckpoint, error) {
+	if cp, ok := t.expCPs[id]; ok {
+		return cp, nil
+	}
+	var cp exposureCheckpoint
+	found, e := loadKey(t.s, AddrCipherRegistry, keyExposureCP(id), maxRecordBytes, &cp)
+	if e != nil {
+		return nil, e
+	}
+	if !found {
+		cp = exposureCheckpoint{}
+	}
+	if cp.Integral0 == nil {
+		cp.Integral0 = zero()
+	}
+	if cp.ActiveAmt == nil {
+		cp.ActiveAmt = zero()
+	}
+	t.expCPs[id] = &cp
+	return &cp, nil
 }
 
 func (t *transition) event(addr common.Address, sig string, topics []common.Hash, args abi.Arguments, v ...any) {
@@ -550,27 +586,26 @@ func (t *transition) award(owner common.Address, amount *big.Int, unlock uint64)
 	if amount == nil || amount.Sign() == 0 {
 		return nil
 	}
-	cs, e := t.loadCredits(owner)
-	if e != nil {
-		return e
-	}
 	if unlock <= t.s.BlockNumber() {
 		unlock = 0
+	}
+	ck := creditKey{Owner: owner, Unlock: unlock}
+	cur := t.getCreditAmt(owner, unlock)
+	next := new(big.Int).Add(cur, amount)
+	if checked(next) != nil {
+		return ErrOverflow
 	}
 	t.markTotalsDirty()
 	if unlock == 0 {
 		t.totals.C.Add(t.totals.C, amount)
 	} else {
 		t.totals.E.Add(t.totals.E, amount)
-	}
-	t.dirtyCredits[owner] = true
-	for i := range cs {
-		if cs[i].Unlock == unlock {
-			cs[i].Amount.Add(cs[i].Amount, amount)
-			return nil
+		if cur.Sign() == 0 {
+			t.creditIdxAdds[owner] = append(t.creditIdxAdds[owner], unlock)
 		}
 	}
-	t.credits[owner] = append(cs, creditEntry{Amount: new(big.Int).Set(amount), Unlock: unlock})
+	t.creditAmts[ck] = next
+	t.dirtyCreditAmts[ck] = true
 	return nil
 }
 
@@ -690,22 +725,35 @@ func (t *transition) commit() error {
 			}
 		}
 	}
+	if len(t.dirtyGovDigests) > 0 {
+		ds := make([][32]byte, 0, len(t.dirtyGovDigests))
+		for d := range t.dirtyGovDigests {
+			ds = append(ds, d)
+		}
+		sort.Slice(ds, func(i, j int) bool { return bytes.Compare(ds[i][:], ds[j][:]) < 0 })
+		for _, d := range ds {
+			t.s.SetState(AddrCipherRegistry, keyGovDigest(d), EncodeUint64(1))
+		}
+	}
 	if t.nextVaultDirty {
 		t.s.SetState(AddrBountyVault, keyVaultNext, EncodeUint64(t.nextVault))
 	}
-	if len(t.schemeQVAdds) > 0 {
-		ids := make([]uint16, 0, len(t.schemeQVAdds))
-		for id := range t.schemeQVAdds {
-			ids = append(ids, id)
-		}
-		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	if len(t.dirtyExpCPs) > 0 {
+		ids := sortedUint16Keys(t.dirtyExpCPs)
 		for _, id := range ids {
-			adds := t.schemeQVAdds[id]
-			cur := DecodeUint64(t.s.GetState(AddrCipherRegistry, keySchemeQVCount(id)))
-			for i, vid := range adds {
-				t.s.SetState(AddrCipherRegistry, keySchemeQVIdx(id, cur+uint64(i)), EncodeUint64(vid))
+			if e := saveKey(t.s, AddrCipherRegistry, keyExposureCP(id), t.expCPs[id]); e != nil {
+				return e
 			}
-			t.s.SetState(AddrCipherRegistry, keySchemeQVCount(id), EncodeUint64(cur+uint64(len(adds))))
+		}
+	}
+	if len(t.dirtyActiveQVs) > 0 {
+		ids := sortedUint16Keys(t.dirtyActiveQVs)
+		for _, id := range ids {
+			list := t.activeQVs[id]
+			if e := saveKey(t.s, AddrCipherRegistry, keySchemeActiveQV(id), list); e != nil {
+				return e
+			}
+			t.s.SetState(AddrCipherRegistry, keySchemeActiveQVCount(id), EncodeUint64(uint64(len(list))))
 		}
 	}
 	if len(t.dirtyResvs) > 0 {
@@ -732,28 +780,79 @@ func (t *transition) commit() error {
 		}
 		sort.Slice(vids, func(i, j int) bool { return vids[i] < vids[j] })
 		for _, id := range vids {
-			if e := saveKey(t.s, AddrBountyVault, keyVault(id), t.vaults[id]); e != nil {
+			v := t.vaults[id]
+			if e := saveKey(t.s, AddrBountyVault, keyVault(id), v); e != nil {
 				return e
+			}
+			if v != nil && v.Qualified {
+				meta := (uint64(1) << 32) | uint64(v.Record.SchemeId)
+				t.s.SetState(AddrBountyVault, keyVaultMeta(id), EncodeUint64(meta))
 			}
 		}
 	}
-	if len(t.dirtyCredits) > 0 {
-		addrs := make([]common.Address, 0, len(t.dirtyCredits))
-		for addr := range t.dirtyCredits {
+	if len(t.dirtyCreditAmts) > 0 {
+		cks := make([]creditKey, 0, len(t.dirtyCreditAmts))
+		for ck := range t.dirtyCreditAmts {
+			cks = append(cks, ck)
+		}
+		sort.Slice(cks, func(i, j int) bool {
+			if cmp := bytes.Compare(cks[i].Owner[:], cks[j].Owner[:]); cmp != 0 {
+				return cmp < 0
+			}
+			return cks[i].Unlock < cks[j].Unlock
+		})
+		for _, ck := range cks {
+			amt := t.creditAmts[ck]
+			if amt == nil {
+				amt = zero()
+			}
+			h, e := EncodeUint256(amt)
+			if e != nil {
+				return e
+			}
+			t.s.SetState(AddrBountyVault, keyCreditAmt(ck.Owner, ck.Unlock), h)
+		}
+	}
+	if len(t.creditCompacts) > 0 {
+		addrs := make([]common.Address, 0, len(t.creditCompacts))
+		for addr := range t.creditCompacts {
 			addrs = append(addrs, addr)
 		}
 		sort.Slice(addrs, func(i, j int) bool { return bytes.Compare(addrs[i][:], addrs[j][:]) < 0 })
 		for _, addr := range addrs {
-			cs := t.credits[addr]
-			filtered := make([]creditEntry, 0, len(cs))
-			for _, c := range cs {
-				if c.Amount != nil && c.Amount.Sign() > 0 {
-					filtered = append(filtered, c)
+			cc := t.creditCompacts[addr]
+			if cc.newCount != cc.oldCount {
+				idxs := make([]uint64, 0, len(cc.slots))
+				for idx := range cc.slots {
+					if idx < cc.newCount {
+						idxs = append(idxs, idx)
+					}
 				}
+				sort.Slice(idxs, func(i, j int) bool { return idxs[i] < idxs[j] })
+				for _, idx := range idxs {
+					t.s.SetState(AddrBountyVault, keyCreditUnlockIdx(addr, idx), EncodeUint64(cc.slots[idx]))
+				}
+				for i := cc.newCount; i < cc.oldCount; i++ {
+					t.s.SetState(AddrBountyVault, keyCreditUnlockIdx(addr, i), common.Hash{})
+				}
+				t.s.SetState(AddrBountyVault, keyCreditUnlockCount(addr), EncodeUint64(cc.newCount))
 			}
-			if e := writeCredits(t.s, addr, filtered); e != nil {
-				return e
+			t.s.SetState(AddrBountyVault, keyCreditCursor(addr), EncodeUint64(cc.newCursor))
+		}
+	}
+	if len(t.creditIdxAdds) > 0 {
+		addrs := make([]common.Address, 0, len(t.creditIdxAdds))
+		for addr := range t.creditIdxAdds {
+			addrs = append(addrs, addr)
+		}
+		sort.Slice(addrs, func(i, j int) bool { return bytes.Compare(addrs[i][:], addrs[j][:]) < 0 })
+		for _, addr := range addrs {
+			adds := t.creditIdxAdds[addr]
+			cur := DecodeUint64(t.s.GetState(AddrBountyVault, keyCreditUnlockCount(addr)))
+			for i, u := range adds {
+				t.s.SetState(AddrBountyVault, keyCreditUnlockIdx(addr, cur+uint64(i)), EncodeUint64(u))
 			}
+			t.s.SetState(AddrBountyVault, keyCreditUnlockCount(addr), EncodeUint64(cur+uint64(len(adds))))
 		}
 	}
 	if t.totalsDirty {
@@ -794,53 +893,121 @@ func sortedCounterKeys(m map[counterKey]bool) []counterKey {
 }
 
 func (t *transition) claim() error {
-	cs, e := t.loadCredits(t.ctx.Caller)
-	if e != nil {
-		return e
-	}
-	n := zero()
+	_, e := t.claimRange(0, maxClaimScanBatch, true)
+	return e
+}
+
+func (t *transition) claimRange(start, maxScan uint64, useCursor bool) (*big.Int, error) {
+	caller := t.ctx.Caller
 	now := t.s.BlockNumber()
-	remaining := make([]creditEntry, 0, len(cs))
-	t.markTotalsDirty()
-	for _, c := range cs {
-		if c.Amount == nil || c.Amount.Sign() == 0 {
-			continue
+	paid := zero()
+
+	amt0 := t.getCreditAmt(caller, 0)
+	if amt0.Sign() > 0 {
+		t.markTotalsDirty()
+		paid.Add(paid, amt0)
+		t.totals.C.Sub(t.totals.C, amt0)
+		ck0 := creditKey{Owner: caller, Unlock: 0}
+		t.creditAmts[ck0] = zero()
+		t.dirtyCreditAmts[ck0] = true
+	}
+
+	oldCount := DecodeUint64(t.s.GetState(AddrBountyVault, keyCreditUnlockCount(caller)))
+	if !useCursor && ((oldCount == 0 && start > 0) || (oldCount > 0 && start >= oldCount)) {
+		return nil, ErrInvalidInput
+	}
+	if oldCount > 0 && maxScan > 0 {
+		if maxScan > maxClaimScanBatch {
+			maxScan = maxClaimScanBatch
 		}
-		if c.Unlock == 0 || c.Unlock <= now {
-			n.Add(n, c.Amount)
-			if c.Unlock == 0 {
-				t.totals.C.Sub(t.totals.C, c.Amount)
-			} else {
-				t.totals.E.Sub(t.totals.E, c.Amount)
+		n := oldCount
+		idx := start
+		if useCursor {
+			idx = DecodeUint64(t.s.GetState(AddrBountyVault, keyCreditCursor(caller))) % n
+		}
+		readCache := make(map[uint64]uint64)
+		dirtySlots := make(map[uint64]uint64)
+		getSlot := func(k uint64) uint64 {
+			if v, ok := readCache[k]; ok {
+				return v
 			}
-		} else {
-			remaining = append(remaining, c)
+			v := DecodeUint64(t.s.GetState(AddrBountyVault, keyCreditUnlockIdx(caller, k)))
+			readCache[k] = v
+			return v
+		}
+		scanned := uint64(0)
+		for scanned < maxScan && n > 0 {
+			if idx >= n {
+				if !useCursor {
+					break
+				}
+				idx = 0
+			}
+			scanned++
+			u := getSlot(idx)
+			if u == 0 || u <= now {
+				if u > 0 {
+					amt := t.getCreditAmt(caller, u)
+					if amt.Sign() > 0 {
+						t.markTotalsDirty()
+						paid.Add(paid, amt)
+						t.totals.E.Sub(t.totals.E, amt)
+					}
+					ck := creditKey{Owner: caller, Unlock: u}
+					t.creditAmts[ck] = zero()
+					t.dirtyCreditAmts[ck] = true
+				}
+				if idx < n-1 {
+					tail := getSlot(n - 1)
+					readCache[idx] = tail
+					dirtySlots[idx] = tail
+				}
+				delete(readCache, n-1)
+				delete(dirtySlots, n-1)
+				n--
+				// Keep idx at the same position to visit the swapped-in tail on the next step.
+				continue
+			}
+			idx++
+		}
+		newCursor := uint64(0)
+		if n > 0 {
+			newCursor = idx % n
+		}
+		t.creditCompacts[caller] = creditCompact{
+			oldCount:  oldCount,
+			newCount:  n,
+			newCursor: newCursor,
+			slots:     dirtySlots,
 		}
 	}
-	if n.Sign() == 0 {
-		return ErrInvalidInput
+	if paid.Sign() == 0 {
+		// When a full cursor page of locked entries was scanned and more pages remain,
+		// succeed with zero payout so commit() persists the advanced cursor for next call.
+		if useCursor && oldCount > maxClaimScanBatch {
+			return zero(), nil
+		}
+		return nil, ErrInvalidInput
 	}
-	t.credits[t.ctx.Caller] = remaining
-	t.dirtyCredits[t.ctx.Caller] = true
-	t.totals.P.Add(t.totals.P, n)
-	t.payments = append(t.payments, payment{AddrBountyVault, t.ctx.Caller, n})
-	return nil
+	t.markTotalsDirty()
+	t.totals.P.Add(t.totals.P, paid)
+	t.payments = append(t.payments, payment{AddrBountyVault, caller, paid})
+	return paid, nil
 }
 
 func PendingCredit(s StateBackend, owner common.Address) (*big.Int, error) {
 	if s == nil {
 		return nil, ErrInvalidInput
 	}
-	cs, e := readCredits(s, owner)
-	if e != nil {
-		return nil, e
-	}
-	n := zero()
 	now := s.BlockNumber()
-	for _, c := range cs {
-		if c.Amount != nil && (c.Unlock == 0 || c.Unlock <= now) {
-			n.Add(n, c.Amount)
+	total := DecodeUint256(s.GetState(AddrBountyVault, keyCreditAmt(owner, 0)))
+	count := DecodeUint64(s.GetState(AddrBountyVault, keyCreditUnlockCount(owner)))
+	for i := uint64(0); i < count; i++ {
+		u := DecodeUint64(s.GetState(AddrBountyVault, keyCreditUnlockIdx(owner, i)))
+		if u > 0 && u <= now {
+			amt := DecodeUint256(s.GetState(AddrBountyVault, keyCreditAmt(owner, u)))
+			total.Add(total, amt)
 		}
 	}
-	return n, nil
+	return total, nil
 }

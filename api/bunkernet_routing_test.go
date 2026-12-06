@@ -7,12 +7,14 @@ package api
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"encoding/hex"
 	"math/big"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-address/address"
@@ -267,6 +269,7 @@ func TestBunkerNetTraceTransactionPreservesBlockSandboxBudget(t *testing.T) {
 		return blkHeight - 1, state.ErrStateNotExist
 	}).AnyTimes()
 	sm.EXPECT().PutState(gomock.Any(), gomock.Any()).Return(uint64(0), nil).AnyTimes()
+	sm.EXPECT().DelState(gomock.Any()).Return(uint64(0), nil).AnyTimes()
 	sm.EXPECT().Snapshot().Return(1).AnyTimes()
 	sm.EXPECT().Revert(gomock.Any()).Return(nil).AnyTimes()
 
@@ -304,4 +307,171 @@ func TestBunkerNetTraceTransactionPreservesBlockSandboxBudget(t *testing.T) {
 	require.NotNil(rcpt)
 	require.Equal(uint64(iotextypes.ReceiptStatus_ErrExecutionReverted), rcpt.Status)
 	require.Contains(rcpt.ExecutionRevertMsg(), "budget exceeded")
+}
+
+type simRolldposProto struct{}
+
+func (simRolldposProto) Handle(context.Context, action.Envelope, protocol.StateManager) (*action.Receipt, error) {
+	return nil, nil
+}
+func (simRolldposProto) Validate(context.Context, action.Envelope, protocol.StateReader) error {
+	return nil
+}
+func (simRolldposProto) CreateGenesisStates(context.Context, protocol.StateManager) error { return nil }
+func (simRolldposProto) CreatePreStates(context.Context, protocol.StateManager) error     { return nil }
+func (simRolldposProto) CreatePostStates(context.Context, protocol.StateManager) error    { return nil }
+func (simRolldposProto) Name() string                                                     { return "rolldpos" }
+func (simRolldposProto) Register(*protocol.Registry) error                                { return nil }
+func (simRolldposProto) ForceRegister(*protocol.Registry) error                           { return nil }
+func (simRolldposProto) ReadState(context.Context, protocol.StateReader, []byte, ...[]byte) ([]byte, uint64, error) {
+	return nil, 0, nil
+}
+func (simRolldposProto) GetEpochNum(h uint64) uint64 { return h/360 + 1 }
+
+type simPollProto struct{ cands state.CandidateList }
+
+func (simPollProto) Handle(context.Context, action.Envelope, protocol.StateManager) (*action.Receipt, error) {
+	return nil, nil
+}
+func (simPollProto) Validate(context.Context, action.Envelope, protocol.StateReader) error {
+	return nil
+}
+func (simPollProto) CreateGenesisStates(context.Context, protocol.StateManager) error { return nil }
+func (simPollProto) CreatePreStates(context.Context, protocol.StateManager) error     { return nil }
+func (simPollProto) CreatePostStates(context.Context, protocol.StateManager) error    { return nil }
+func (simPollProto) Name() string                                                     { return "poll" }
+func (simPollProto) Register(*protocol.Registry) error                                { return nil }
+func (simPollProto) ForceRegister(*protocol.Registry) error                           { return nil }
+func (simPollProto) ReadState(context.Context, protocol.StateReader, []byte, ...[]byte) ([]byte, uint64, error) {
+	return nil, 0, nil
+}
+func (p simPollProto) Delegates(context.Context, protocol.StateReader) (state.CandidateList, error) {
+	return p.cands, nil
+}
+func (p simPollProto) NextDelegates(context.Context, protocol.StateReader) (state.CandidateList, error) {
+	return p.cands, nil
+}
+
+func TestSimulateExecutionAttachesRegistryForDelegateSnapshot(t *testing.T) {
+	require := require.New(t)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	const tipHeight = uint64(4)
+	g := genesis.TestDefault()
+	g.VanuatuBlockHeight = 1
+	g.YapBlockHeight = 1
+	testutil.NormalizeGenesisHeights(&g.Blockchain)
+	g.ToBeEnabledBlockHeight = 2
+	g.BunkerNetBlockHeight = 2
+	tipTime := time.Unix(g.Timestamp, 0).Add(time.Duration(tipHeight) * time.Second)
+
+	keys := make([]*ecdsa.PrivateKey, 24)
+	cands := make(state.CandidateList, 24)
+	var ds [24]bunkernet.DelegateKeyInfo
+	for i := 0; i < 24; i++ {
+		k, err := crypto.ToECDSA(common.LeftPadBytes([]byte{byte(i + 50)}, 32))
+		require.NoError(err)
+		keys[i] = k
+		opEVM := crypto.PubkeyToAddress(k.PublicKey)
+		opIo, err := address.FromBytes(opEVM[:])
+		require.NoError(err)
+		cands[i] = &state.Candidate{Address: opIo.String(), Identity: opIo.String(), Votes: big.NewInt(100)}
+		ds[i] = bunkernet.DelegateKeyInfo{OperatorAddr: opEVM, AuthAlgID: 0, AuthPubKey: make([]byte, 65)}
+	}
+	execHeight := tipHeight + 1
+	epoch := execHeight/360 + 1
+	setHash := bunkernet.DelegateSetHash(epoch, ds)
+
+	// Simulate enactGovernedSchemeByQuorum via coreService.SimulateExecution!
+	code := []byte{0x13, 0x05, 0x10, 0x00, 0x73, 0x00, 0x00, 0x00} // addi a0, zero, 1; ecall
+	rec := bunkernet.SchemeRecord{
+		SchemeId:         0x123,
+		Kind:             bunkernet.Signature,
+		Tier:             bunkernet.Tier2Anchor,
+		CodeHash:         crypto.Keccak256Hash(code),
+		PubKeyMinBytes:   32,
+		PubKeyMaxBytes:   32,
+		SigMaxBytes:      64,
+		MaxVerifyGas:     5_000_000,
+		TierUpdatedBlock: execHeight,
+		MetadataURI:      "sha256:sim",
+	}
+	deadline := execHeight + 10
+	dig := bunkernet.GovernedEnactDigest(uint64(genesis.BunkerNetEVMChainID), rec, execHeight, epoch, setHash, deadline)
+	ethH := crypto.Keccak256([]byte("\x19Ethereum Signed Message:\n32"), dig[:])
+	sigs := make([][]byte, 17)
+	for i := 0; i < 17; i++ {
+		s, err := crypto.Sign(ethH, keys[i])
+		require.NoError(err)
+		s[64] += 27
+		sigs[i] = append([]byte{byte(i)}, s...)
+	}
+	calldata, err := bunkernet.PackRegistryCall("enactGovernedSchemeByQuorum",
+		rec.SchemeId, uint8(rec.Kind), uint8(rec.Tier), code,
+		rec.PubKeyMinBytes, rec.PubKeyMaxBytes, rec.SigMaxBytes, rec.MaxVerifyGas,
+		rec.TierUpdatedBlock, rec.MetadataURI, epoch, setHash, deadline, sigs)
+	require.NoError(err)
+
+	regIo, err := address.FromBytes(bunkernet.AddrCipherRegistry[:])
+	require.NoError(err)
+	callerAddr := identityset.Address(28)
+	elp := (&action.EnvelopeBuilder{}).
+		SetNonce(1).
+		SetGasPrice(big.NewInt(1)).
+		SetGasLimit(5_000_000).
+		SetAction(action.NewExecution(regIo.String(), big.NewInt(0), calldata)).
+		Build()
+
+	senderAcc := state.Account{Balance: unit.ConvertIotxToRau(1000)}
+	senderBytes, err := senderAcc.Serialize()
+	require.NoError(err)
+	senderCfg, err := protocol.CreateStateConfig(protocol.LegacyKeyOption(hash.BytesToHash160(callerAddr.Bytes())))
+	require.NoError(err)
+
+	bc := mock_blockchain.NewMockBlockchain(ctrl)
+	sf := mock_factory.NewMockFactory(ctrl)
+	sm := mock_chainmanager.NewMockStateManager(ctrl)
+	sm.EXPECT().Height().Return(tipHeight, nil).AnyTimes()
+	sm.EXPECT().State(gomock.Any(), gomock.Any()).DoAndReturn(func(s any, opts ...protocol.StateOption) (uint64, error) {
+		cfg, cfgErr := protocol.CreateStateConfig(opts...)
+		if cfgErr == nil && cfg != nil && string(cfg.Key) == string(senderCfg.Key) {
+			if dsObj, ok := s.(state.Deserializer); ok {
+				return tipHeight, dsObj.Deserialize(senderBytes)
+			}
+		}
+		return tipHeight, state.ErrStateNotExist
+	}).AnyTimes()
+	sm.EXPECT().PutState(gomock.Any(), gomock.Any()).Return(uint64(0), nil).AnyTimes()
+	sm.EXPECT().DelState(gomock.Any()).Return(uint64(0), nil).AnyTimes()
+	sm.EXPECT().Snapshot().Return(1).AnyTimes()
+	sm.EXPECT().Revert(gomock.Any()).Return(nil).AnyTimes()
+	ws := &budgetTraceStateManager{MockStateManager: sm}
+
+	bc.EXPECT().Genesis().Return(g).AnyTimes()
+	bc.EXPECT().TipHeight().Return(tipHeight).AnyTimes()
+	bc.EXPECT().Context(gomock.Any()).DoAndReturn(func(ctx context.Context) (context.Context, error) {
+		ctx = genesis.WithGenesisContext(ctx, g)
+		return protocol.WithFeatureWithHeightCtx(protocol.WithBlockchainCtx(ctx, protocol.BlockchainCtx{
+			ChainID:      genesis.BunkerNetNativeChainID,
+			EvmNetworkID: genesis.BunkerNetEVMChainID,
+			Tip:          protocol.TipInfo{Height: tipHeight, Timestamp: tipTime, BaseFee: big.NewInt(0)},
+			GetBlockHash: func(uint64) (hash.Hash256, error) { return hash.ZeroHash256, nil },
+			GetBlockTime: func(uint64) (time.Time, error) { return tipTime, nil },
+		})), nil
+	}).AnyTimes()
+	sf.EXPECT().WorkingSet(gomock.Any()).Return(ws, nil).AnyTimes()
+
+	coreNoReg := &coreService{bc: bc, sf: sf}
+	_, rcptNoReg, err := coreNoReg.SimulateExecution(context.Background(), callerAddr, elp)
+	require.NoError(err)
+	require.Equal(uint64(iotextypes.ReceiptStatus_ErrExecutionReverted), rcptNoReg.Status)
+
+	reg := protocol.NewRegistry()
+	require.NoError(reg.Register("rolldpos", simRolldposProto{}))
+	require.NoError(reg.Register("poll", simPollProto{cands: cands}))
+	coreWithReg := &coreService{bc: bc, sf: sf, registry: reg}
+	_, rcptWithReg, err := coreWithReg.SimulateExecution(context.Background(), callerAddr, elp)
+	require.NoError(err)
+	require.Equal(uint64(iotextypes.ReceiptStatus_Success), rcptWithReg.Status)
 }

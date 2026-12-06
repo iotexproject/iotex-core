@@ -62,11 +62,23 @@ func (p *SandboxPrecompile) guard() *SandboxCallGuard {
 	return &p.localGuard
 }
 
-func (p *SandboxPrecompile) execute(lim *execLimiter, input []byte) (rv64im.Result, error) {
-	code, frame, gas, e := parseSandboxInput(input)
-	if e != nil {
-		return rv64im.Result{}, e
+func sandboxAdmissionGas(inputLen int) uint64 {
+	return uint64(rv64im.GasBase) + uint64(inputLen/32)*6
+}
+
+func (p *SandboxPrecompile) precheckSandbox(input []byte) (code, frame []byte, gas, floor uint64, valid bool) {
+	admission := sandboxAdmissionGas(len(input))
+	floor = admission
+	if p.HasGasLimit && p.GasLimit < admission {
+		return nil, nil, 0, floor, false
 	}
+	var e error
+	code, frame, gas, e = parseSandboxInput(input)
+	if e != nil || len(code) == 0 || len(code) > rv64im.MaxModuleBytes || len(code)%4 != 0 || len(frame) > rv64im.MaxSandboxInputBytes {
+		return nil, nil, 0, floor, false
+	}
+	setup := rv64im.SetupGas(len(code), len(frame))
+	floor = max(admission, setup)
 	cap := p.MaxVerifyGas
 	if cap == 0 {
 		cap = rv64im.MaxVerifyGasMainnet
@@ -74,9 +86,13 @@ func (p *SandboxPrecompile) execute(lim *execLimiter, input []byte) (rv64im.Resu
 	if gas == 0 {
 		gas = cap
 	}
-	if gas > cap {
-		return rv64im.Result{}, ErrInvalidInput
+	if gas > cap || gas < setup {
+		return nil, nil, 0, floor, false
 	}
+	return code, frame, gas, floor, true
+}
+
+func (p *SandboxPrecompile) executeParsed(lim *execLimiter, code, frame []byte, gas uint64) (rv64im.Result, error) {
 	c := p.Cache
 	if c == nil {
 		c = &p.local
@@ -92,31 +108,45 @@ func (p *SandboxPrecompile) execute(lim *execLimiter, input []byte) (rv64im.Resu
 }
 
 func (p *SandboxPrecompile) RequiredGas(input []byte) uint64 {
-	if p.HasGasLimit && p.GasLimit < rv64im.GasBase {
-		return rv64im.GasBase
+	code, frame, gas, floor, ok := p.precheckSandbox(input)
+	if !ok {
+		return floor
+	}
+	if p.HasGasLimit && p.GasLimit < floor {
+		return floor
 	}
 	g := p.guard()
 	lim := g.beginRequiredGas(p.Budget, input, p.HasGasLimit, p.GasLimit, 0)
-	r, e := p.execute(lim, input)
+	r, e := p.executeParsed(lim, code, frame, gas)
 	var outGas uint64
 	switch {
 	case lim.callExhausted:
 		outGas = p.GasLimit + 1
 	case e != nil && r.GasUsed == 0:
-		outGas = rv64im.GasBase
+		outGas = floor
 	default:
-		outGas = r.GasUsed
+		outGas = max(r.GasUsed, floor)
 	}
 	g.endRequiredGas(lim, outGas)
 	return outGas
 }
 
 func (p *SandboxPrecompile) Run(input []byte) ([]byte, error) {
+	code, frame, gas, floor, ok := p.precheckSandbox(input)
+	if !ok {
+		if p.HasGasLimit && p.GasLimit < floor {
+			return nil, rv64im.ErrOutOfGas
+		}
+		return nil, ErrInvalidInput
+	}
+	if p.HasGasLimit && p.GasLimit < floor {
+		return nil, rv64im.ErrOutOfGas
+	}
 	lim, preErr := p.guard().beginRun(p.Budget, input, p.HasGasLimit, p.GasLimit)
 	if preErr != nil {
 		return nil, preErr
 	}
-	r, e := p.execute(lim, input)
+	r, e := p.executeParsed(lim, code, frame, gas)
 	if e != nil {
 		return nil, e
 	}

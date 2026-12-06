@@ -8,6 +8,7 @@ package bunkernet
 import (
 	"encoding/binary"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto"
 	"github.com/iotexproject/iotex-core/v2/pkg/rv64im"
@@ -73,25 +74,46 @@ func verifySignature(r SchemeRecord, code, pk, msg, sig []byte, chain uint64, is
 	return verifySignatureMetered(nil, r, code, pk, msg, sig, chain, isBunkerNet, cache)
 }
 
+func slhTranscriptKey(sigMax uint32, pk, msg, sig []byte) common.Hash {
+	return SlotKey([]byte("slh:"), u32(sigMax), u32(uint32(len(pk))), pk, u32(uint32(len(msg))), msg, u32(uint32(len(sig))), sig)
+}
+
 func verifySignatureMetered(lim *execLimiter, r SchemeRecord, code, pk, msg, sig []byte, chain uint64, isBunkerNet bool, cache *SandboxCache) rv64im.Result {
 	if r.Kind != Signature || len(pk) < int(r.PubKeyMinBytes) || len(pk) > int(r.PubKeyMaxBytes) || len(sig) == 0 || len(sig) > int(r.SigMaxBytes) || len(msg) == 0 {
 		return rv64im.Result{Trap: ErrInvalidInput}
 	}
 	if r.SchemeId == SchemeSLHDSA192s {
+		var tKey common.Hash
+		if lim != nil && (lim.recording || lim.replaying) {
+			tKey = slhTranscriptKey(r.SigMaxBytes, pk, msg, sig)
+			if res, ok := lim.replay(transcriptSLHDSA, tKey); ok {
+				return res
+			}
+		}
 		if !lim.canAffordFixed(NativeGasSLHDSA192s) {
-			return rv64im.Result{GasUsed: NativeGasSLHDSA192s, Trap: rv64im.ErrOutOfGas}
+			res := rv64im.Result{GasUsed: NativeGasSLHDSA192s, Trap: rv64im.ErrOutOfGas}
+			lim.record(transcriptSLHDSA, tKey, res)
+			return res
 		}
 		if len(sig) != int(r.SigMaxBytes) {
-			return rv64im.Result{GasUsed: NativeGasSLHDSA192s, Trap: ErrInvalidInput}
+			res := rv64im.Result{GasUsed: NativeGasSLHDSA192s, Trap: ErrInvalidInput}
+			lim.record(transcriptSLHDSA, tKey, res)
+			return res
 		}
 		if err := lim.consumeFixed(NativeGasSLHDSA192s); err != nil {
-			return rv64im.Result{GasUsed: NativeGasSLHDSA192s, Trap: err}
+			res := rv64im.Result{GasUsed: NativeGasSLHDSA192s, Trap: err}
+			lim.record(transcriptSLHDSA, tKey, res)
+			return res
 		}
 		p, e := pqcrypto.ParsePublicKey(pqcrypto.AlgSLHDSA192s, pk)
 		if e != nil {
-			return rv64im.Result{GasUsed: NativeGasSLHDSA192s, Trap: e}
+			res := rv64im.Result{GasUsed: NativeGasSLHDSA192s, Trap: e}
+			lim.record(transcriptSLHDSA, tKey, res)
+			return res
 		}
-		return rv64im.Result{Success: true, Valid: p.Verify(nil, msg, sig), GasUsed: NativeGasSLHDSA192s}
+		res := rv64im.Result{Success: true, Valid: p.Verify(nil, msg, sig), GasUsed: NativeGasSLHDSA192s}
+		lim.record(transcriptSLHDSA, tKey, res)
+		return res
 	}
 	if r.SchemeId < 0x100 {
 		return rv64im.Result{Trap: ErrInvalidInput}
