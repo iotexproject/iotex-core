@@ -20,6 +20,48 @@ import (
 	"github.com/iotexproject/iotex-core/v2/testutil"
 )
 
+type mockNoShortcutContext struct {
+	*MockContext
+}
+
+func (m *mockNoShortcutContext) AllowPreCommitShortcut(uint64) bool {
+	return false
+}
+
+func TestConsensusFSMQConSkipsPreCommitShortcut(t *testing.T) {
+	require := require.New(t)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockClock := clock.NewMock()
+	baseCtx := NewMockContext(ctrl)
+	baseCtx.EXPECT().EventChanSize().Return(uint(10)).AnyTimes()
+	baseCtx.EXPECT().AcceptBlockTTL(gomock.Any()).Return(500 * time.Millisecond).AnyTimes()
+	baseCtx.EXPECT().AcceptProposalEndorsementTTL(gomock.Any()).Return(200 * time.Millisecond).AnyTimes()
+	baseCtx.EXPECT().AcceptLockEndorsementTTL(gomock.Any()).Return(150 * time.Millisecond).AnyTimes()
+	baseCtx.EXPECT().CommitTTL(gomock.Any()).Return(150 * time.Millisecond).AnyTimes()
+	baseCtx.EXPECT().Active().Return(true).AnyTimes()
+	baseCtx.EXPECT().HasDelegate().Return(true).AnyTimes()
+	baseCtx.EXPECT().Logger().Return(log.L()).AnyTimes()
+	baseCtx.EXPECT().NewConsensusEvent(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(et fsm.EventType, data interface{}) []*ConsensusEvent {
+			return []*ConsensusEvent{{eventType: et, data: data}}
+		}).AnyTimes()
+
+	ctx := &mockNoShortcutContext{MockContext: baseCtx}
+	cfsm, err := NewConsensusFSM(ctx, mockClock)
+	require.NoError(err)
+
+	ctx.EXPECT().Prepare().Return(nil).Times(1)
+	ctx.EXPECT().Proposal().Return(nil, nil).Times(1)
+	ctx.EXPECT().WaitUntilRoundStart().Return(time.Duration(0)).Times(1)
+	ctx.EXPECT().Height().Return(uint64(10)).Times(1)
+
+	state, err := cfsm.prepare(&ConsensusEvent{eventType: ePrepare})
+	require.NoError(err)
+	require.Equal(sAcceptBlockProposal, state)
+}
+
 func TestBackdoorEvt(t *testing.T) {
 	t.Parallel()
 	require := require.New(t)

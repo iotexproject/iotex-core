@@ -1773,6 +1773,16 @@ func (p *Protocol) slashDelegate(
 			}
 			break
 		}
+		if protocol.MustGetFeatureCtx(ctx).EnableQConStageA {
+			candidateAddr, err = address.FromString(candidate.Address)
+			if err != nil {
+				return nil, err
+			}
+			if err := stakingProtocol.SlashCandidateByOperator(ctx, sm, candidateAddr, amount); err != nil {
+				return nil, errors.Wrapf(err, "failed to slash candidate %s", candidate.Address)
+			}
+			break
+		}
 		fallthrough
 	case protocol.MustGetFeatureCtx(ctx).CandidateSlashByOwner:
 		candidateAddr, err = address.FromString(candidate.Address)
@@ -1830,7 +1840,7 @@ func (p *Protocol) slashUqd(
 	usingOperator := protocol.MustGetFeatureWithHeightCtx(ctx).CandidateWithoutIdentity(blockHeight)
 	for _, candidate := range candidates {
 		id := candidate.Identity
-		if usingOperator {
+		if usingOperator || (fCtx.EnableQConStageA && id == "") {
 			id = candidate.Address
 		}
 		if missed, ok := uqdMap[id]; ok {

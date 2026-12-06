@@ -740,3 +740,57 @@ func TestProtocol_CalculateReward(t *testing.T) {
 		}, nil, false, 0)
 	}
 }
+
+func TestSlashUqdEmptyIdentityFallsBackToAddress(t *testing.T) {
+	req := require.New(t)
+	testProtocol(t, func(t *testing.T, ctx context.Context, sm protocol.StateManager, p *Protocol) {
+		registry := protocol.MustGetRegistry(ctx)
+		sp := &staking.Protocol{}
+		req.NoError(sp.Register(registry))
+		patches := gomonkey.NewPatches()
+		defer patches.Reset()
+
+		var slashedByID, slashedByOp []string
+		patches.ApplyMethodFunc(sp, "SlashCandidateByID", func(_ context.Context, _ protocol.StateManager, id address.Address, amount *big.Int) error {
+			slashedByID = append(slashedByID, id.String()+":"+amount.String())
+			return nil
+		})
+		patches.ApplyMethodFunc(sp, "SlashCandidateByOperator", func(_ context.Context, _ protocol.StateManager, op address.Address, amount *big.Int) error {
+			slashedByOp = append(slashedByOp, op.String()+":"+amount.String())
+			return nil
+		})
+
+		g := genesis.MustExtractGenesisContext(ctx)
+		g.YapBlockHeight = 1
+		g.YapBetaBlockHeight = 1
+		g.QConStageABlockHeight = 49
+		blkCtx := protocol.MustGetBlockCtx(ctx)
+		blkCtx.BlockHeight = 48
+		ctxPre := protocol.WithFeatureWithHeightCtx(protocol.WithFeatureCtx(genesis.WithGenesisContext(protocol.WithBlockCtx(ctx, blkCtx), g)))
+
+		cands := []*state.Candidate{
+			{Address: identityset.Address(27).String(), RewardAddress: identityset.Address(27).String()},
+			{Address: identityset.Address(29).String(), RewardAddress: identityset.Address(29).String()},
+		}
+		uqdMap := map[string]uint64{
+			identityset.Address(29).String(): 2,
+		}
+		// Pre-QConStageA retains legacy empty-identity matching (does not match operator address).
+		totalSlashPre, logsPre, err := p.slashUqd(ctxPre, sm, blkCtx.BlockHeight, protocol.MustGetActionCtx(ctx).ActionHash, cands, big.NewInt(10), uqdMap)
+		req.NoError(err)
+		req.Equal(big.NewInt(0), totalSlashPre)
+		req.Empty(logsPre)
+		req.Empty(slashedByID)
+		req.Empty(slashedByOp)
+
+		// Post-QConStageA falls back to operator address and dispatches via SlashCandidateByOperator.
+		g.QConStageABlockHeight = 48
+		ctxPost := protocol.WithFeatureWithHeightCtx(protocol.WithFeatureCtx(genesis.WithGenesisContext(protocol.WithBlockCtx(ctx, blkCtx), g)))
+		totalSlash, logs, err := p.slashUqd(ctxPost, sm, blkCtx.BlockHeight, protocol.MustGetActionCtx(ctx).ActionHash, cands, big.NewInt(10), uqdMap)
+		req.NoError(err)
+		req.Equal(big.NewInt(20), totalSlash)
+		req.Len(logs, 1)
+		req.Empty(slashedByID)
+		req.Equal([]string{identityset.Address(29).String() + ":20"}, slashedByOp)
+	}, nil, false, 0)
+}

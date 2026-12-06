@@ -274,7 +274,8 @@ func (sh *Slasher) GetCandidates(ctx context.Context, sr protocol.StateReader, r
 		return nil, uint64(0), errors.Wrapf(err, "failed to get probation list at height %d", targetEpochStartHeight)
 	}
 	// recalculate the voting power for probationlist delegates
-	filteredCandidate, err := filterCandidates(candidates, unqualifiedList, targetEpochStartHeight, featureWithHeightCtx.CandidateWithoutIdentity(targetEpochStartHeight))
+	fallbackEmptyIdentity := featureWithHeightCtx.EnableQConStageA != nil && featureWithHeightCtx.EnableQConStageA(targetEpochStartHeight)
+	filteredCandidate, err := filterCandidates(candidates, unqualifiedList, targetEpochStartHeight, featureWithHeightCtx.CandidateWithoutIdentity(targetEpochStartHeight), fallbackEmptyIdentity)
 	if err != nil {
 		return nil, uint64(0), err
 	}
@@ -334,7 +335,8 @@ func (sh *Slasher) GetCandidatesFromIndexer(ctx context.Context, epochStartHeigh
 		return nil, err
 	}
 	// recalculate the voting power for probationlist delegates
-	return filterCandidates(candidates, probationList, epochStartHeight, featureWithHeightCtx.CandidateWithoutIdentity(epochStartHeight))
+	fallbackEmptyIdentity := featureWithHeightCtx.EnableQConStageA != nil && featureWithHeightCtx.EnableQConStageA(epochStartHeight)
+	return filterCandidates(candidates, probationList, epochStartHeight, featureWithHeightCtx.CandidateWithoutIdentity(epochStartHeight), fallbackEmptyIdentity)
 }
 
 // GetBPFromIndexer returns BP list from indexer
@@ -522,12 +524,16 @@ func (sh *Slasher) calculateUnproductiveDelegates(ctx context.Context, sr protoc
 	} else {
 		produce[blkCtx.Producer.String()] = 1
 	}
+	fHeightCtx := protocol.MustGetFeatureWithHeightCtx(ctx)
+	fallbackEmptyIdentity := fHeightCtx.EnableQConStageA != nil && fHeightCtx.EnableQConStageA(blkCtx.BlockHeight)
 	producerToOwner := make(map[string]string)
 	for _, abp := range delegates {
 		if _, ok := produce[abp.Address]; !ok {
 			produce[abp.Address] = 0
 		}
-		producerToOwner[abp.Address] = abp.Identity
+		if !fallbackEmptyIdentity || abp.Identity != "" {
+			producerToOwner[abp.Address] = abp.Identity
+		}
 	}
 	unqualified := make(map[string]uint64, 0)
 	expectedNumBlks := numBlks / uint64(len(produce))
@@ -536,12 +542,12 @@ func (sh *Slasher) calculateUnproductiveDelegates(ctx context.Context, sr protoc
 			unqualified[addr] = expectedNumBlks - actualNumBlks
 		}
 	}
-	if protocol.MustGetFeatureWithHeightCtx(ctx).CandidateWithoutIdentity(blkCtx.BlockHeight) {
+	if fHeightCtx.CandidateWithoutIdentity(blkCtx.BlockHeight) {
 		return unqualified, nil
 	}
 	retval := make(map[string]uint64, len(unqualified))
 	for addr, count := range unqualified {
-		if owner, ok := producerToOwner[addr]; ok {
+		if owner, ok := producerToOwner[addr]; ok && (!fallbackEmptyIdentity || owner != "") {
 			retval[owner] = count
 		} else {
 			retval[addr] = count
@@ -610,6 +616,7 @@ func filterCandidates(
 	unqualifiedList *vote.ProbationList,
 	epochStartHeight uint64,
 	usingOperatorAddr bool,
+	fallbackEmptyIdentity bool,
 ) (state.CandidateList, error) {
 	if unqualifiedList == nil || unqualifiedList.ProbationInfo == nil {
 		return candidates, nil
@@ -620,7 +627,7 @@ func filterCandidates(
 	for _, cand := range candidates {
 		filterCand := cand.Clone()
 		id := cand.Address
-		if !usingOperatorAddr {
+		if !usingOperatorAddr && (!fallbackEmptyIdentity || cand.Identity != "") {
 			id = cand.Identity
 		}
 		if _, ok := unqualifiedList.ProbationInfo[id]; ok {

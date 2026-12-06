@@ -313,7 +313,7 @@ func (csm *candSM) updateBucket(index uint64, bucket *VoteBucket, auth bucketAut
 		return err
 	}
 
-	_, err = csm.PutState(bucket, nativeBucketStateOpts(index)...)
+	_, err = csm.StateManager.PutState(bucket, nativeBucketStateOpts(index)...)
 	return err
 }
 
@@ -353,7 +353,7 @@ func (csm *candSM) putBucket(bucket *VoteBucket) (uint64, error) {
 }
 
 func (csm *candSM) delBucket(index uint64) error {
-	if err := csm.checkCandidateBucketWrite(index, nil, nil); err != nil {
+	if err := csm.checkCandidateBucketWrite(index, nil, nil, legacyAuth); err != nil {
 		return err
 	}
 	// IIP-59: a withdrawn bucket still counted towards the era being drained,

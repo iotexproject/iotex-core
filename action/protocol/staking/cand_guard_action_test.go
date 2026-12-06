@@ -760,3 +760,69 @@ func TestEpochCommitteeSnapshotWithoutNativeStakingCandidate(t *testing.T) {
 	_, err = rec.toCommitteeSnapshot()
 	r.ErrorIs(err, candguard.ErrCandidateNotGuarded)
 }
+
+func TestSlashGuardedCandidateAndProtectedBucket(t *testing.T) {
+	r := require.New(t)
+	ctrl := gomock.NewController(t)
+	owner := identityset.Address(1)
+	sm, p, _, _ := initTestStateWithHeight(
+		t, ctrl,
+		[]*bucketConfig{
+			{owner, owner, "2000000000000000000000000", 30, true, true, nil, 0},
+		},
+		[]*candidateConfig{
+			{owner, owner, owner, "cand0"},
+		},
+		10,
+	)
+	testdb.AllowRevert(sm.(*mock_chainmanager.MockStateManager))
+
+	reg := protocol.NewRegistry()
+	r.NoError(rolldpos.NewProtocol(36, 24, 3).Register(reg))
+	ctx := qconStageContext(t, 10, 10, 20, 30, owner, reg)
+
+	root := testGuardKey(t, 31)
+	sub := testGuardKey(t, 32)
+	id := rawAddress(owner)
+	bind := &candguard.BindCandidateGuard{
+		CandidateID:        id,
+		RootAlgID:          pqcrypto.AlgSLHDSA192s,
+		RootPubKey:         root.PublicKey().Bytes(),
+		SubRootAlgID:       pqcrypto.AlgSLHDSA192s,
+		ConsensusSubRootPK: sub.PublicKey().Bytes(),
+	}
+	var err error
+	bind.AcceptSig, err = root.Sign([]byte(candguard.AcceptContext), candguard.EncodeAccept(qconDomain(ctx), id, 1, id, bind.RootAlgID, bind.RootPubKey, [64]byte{}))
+	r.NoError(err)
+	bind.SubRootAcceptSig, err = sub.Sign([]byte(candguard.SubRootAcceptContext), candguard.EncodeSubRootAccept(qconDomain(ctx), id, 1, bind.SubRootAlgID, bind.ConsensusSubRootPK, [64]byte{}))
+	r.NoError(err)
+
+	bindAct := action.NewBindCandidateGuard(bind)
+	bindGas, err := bindAct.IntrinsicGas()
+	r.NoError(err)
+	bindElp := (&action.EnvelopeBuilder{}).SetNonce(1).SetGasLimit(bindGas).SetGasPrice(big.NewInt(0)).SetAction(bindAct).Build()
+	r.NoError(p.Validate(ctx, bindElp, sm))
+	rec, err := p.Handle(ctx, bindElp, sm)
+	r.NoError(err)
+	r.Equal(uint64(iotextypes.ReceiptStatus_Success), rec.Status)
+
+	// User-level PutState reduction of the protected self-stake bucket remains blocked.
+	csm, err := NewCandidateStateManagerWithContext(ctx, sm)
+	r.NoError(err)
+	bkt, err := csm.NativeBucket(0)
+	r.NoError(err)
+	tampered := *bkt
+	tampered.StakedAmount = new(big.Int).Sub(bkt.StakedAmount, big.NewInt(1))
+	_, err = csm.(*candSM).PutState(&tampered, nativeBucketStateOpts(0)...)
+	r.ErrorIs(err, candguard.ErrCandidateGuarded)
+
+	// Protocol-initiated unproductive delegate slashing must succeed on a guarded candidate.
+	slashAmt, ok := new(big.Int).SetString("16000000000000000000", 10)
+	r.True(ok)
+	r.NoError(p.SlashCandidateByID(ctx, sm, owner, slashAmt))
+	afterBkt, err := csm.NativeBucket(0)
+	r.NoError(err)
+	r.Equal(0, new(big.Int).Sub(bkt.StakedAmount, slashAmt).Cmp(afterBkt.StakedAmount))
+	afterCand := csm.GetByIdentifier(owner)
+	r.Equal(afterBkt.StakedAmount.String(), afterCand.SelfStake.String())
+}
