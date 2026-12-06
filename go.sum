@@ -614,8 +614,8 @@ github.com/iotexproject/go-ethereum v1.7.4-0.20260114032628-a8ad6229e289 h1:ELZ6
 github.com/iotexproject/go-ethereum v1.7.4-0.20260114032628-a8ad6229e289/go.mod h1:jwOeu6lAFPwW5ewmovizj6w5Zn+VKbySwTSkj5eoEGU=
 github.com/iotexproject/go-fsm v1.0.0 h1:Zrg9JnNDUZg4Anpj6oa0Tk4+sXbHTpJzI0v5/Cj5N6A=
 github.com/iotexproject/go-fsm v1.0.0/go.mod h1:t3aYXtCCcQxyS7oduQZyuUpPnVI4ddFTwbAagHN7fT0=
-github.com/iotexproject/go-p2p v0.3.7 h1:NtGvLb9MsLYdl+VhUkkXoulVMEU1iSAyYIP6F9FSaI0=
-github.com/iotexproject/go-p2p v0.3.7/go.mod h1:zVhUDhhz9huiuhvR2ws7+wb3knRRdDQlQYtF99Xx++A=
+github.com/iotexproject/go-p2p v0.3.8-0.20261206052720-d8232ecbb801 h1:r+N5097XKprLLimmOekUiqAWmxaP4kfJFdJb2m21QBw=
+github.com/iotexproject/go-p2p v0.3.8-0.20261206052720-d8232ecbb801/go.mod h1:xA0YXUD7LHI3llWd4RE2bLjVYNeqMx/uDWHqeY588zI=
 github.com/iotexproject/go-pkgs v0.1.16 h1:ehZkP1eoOJtCHL0qCOEPQwSzZS9PHUGR5tiGdCSLbtI=
 github.com/iotexproject/go-pkgs v0.1.16/go.mod h1:UFzcLDeXZFxZqQrHXKe5P5wXMgT/lCD7NbUTBkU855Y=
 github.com/iotexproject/iotex-address v0.2.9-0.20251203033311-6e8aa4fd43ef h1:mQStcicCjjrh24CTIBzNg4LzqxUFdJpAWhXiw4r9SsM=

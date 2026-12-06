@@ -32,6 +32,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/pkg/lifecycle"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
+	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/signer"
 	"github.com/iotexproject/iotex-core/v2/pkg/routine"
 	"github.com/iotexproject/iotex-core/v2/pkg/tracer"
 	"github.com/iotexproject/iotex-core/v2/server/itx/nodestats"
@@ -124,6 +125,9 @@ type (
 		MaxMessageSize    int                 `yaml:"maxMessageSize"`
 		RpcMsgCacheSize   int                 `yaml:"rpcMsgCacheSize"`
 		RpcDedupCacheSize int                 `yaml:"rpcDedupCacheSize"`
+		EnablePQTLS       bool                `yaml:"enablePQTLS"`
+		StrictPQTLS       bool                `yaml:"strictPQTLS"`
+		PQIdentityKeyFile string              `yaml:"pqIdentityKeyFile"`
 	}
 
 	// Agent is the agent to help the blockchain node connect into the P2P networks and send/receive messages
@@ -142,6 +146,8 @@ type (
 		ConnectedPeers() ([]peer.AddrInfo, error)
 		// BlockPeer blocks the peer in p2p layer
 		BlockPeer(string)
+		// PeerPQIdentity returns the verified post-quantum security state of a connected peer.
+		PeerPQIdentity(peerID peer.ID) (p2p.PQPeerInfo, bool)
 	}
 
 	dummyAgent struct{}
@@ -163,6 +169,7 @@ type (
 		unifiedTopic               atomic.Bool
 		isUnifiedTopic             func(height uint64) bool
 		enableBundleTopic          bool
+		pqIdentityKey              *signer.PrivateKey
 	}
 
 	cacheValue struct {
@@ -184,6 +191,14 @@ var WithUnifiedTopicHelper = func(isUnifiedTopic func(height uint64) bool) Optio
 var WithBundleEnabledOption = func() Option {
 	return func(a *agent) {
 		a.enableBundleTopic = true
+	}
+}
+
+// WithPQIdentityKey configures a post-quantum SLH-DSA-SHA2-192s identity key
+// for RFC 9266 TLS-Exporter peer authentication.
+func WithPQIdentityKey(sk *signer.PrivateKey) Option {
+	return func(a *agent) {
+		a.pqIdentityKey = sk
 	}
 }
 
@@ -240,6 +255,10 @@ func (*dummyAgent) ConnectedPeers() ([]peer.AddrInfo, error) {
 
 func (*dummyAgent) BlockPeer(string) {
 	return
+}
+
+func (*dummyAgent) PeerPQIdentity(peer.ID) (p2p.PQPeerInfo, bool) {
+	return p2p.PQPeerInfo{}, false
 }
 
 func (*dummyAgent) BuildReport() string {
@@ -317,6 +336,27 @@ func (p *agent) Start(ctx context.Context) error {
 	}
 	if p.cfg.RelayType != "" {
 		opts = append(opts, p2p.WithRelay(p.cfg.RelayType))
+	}
+	if p.cfg.EnablePQTLS {
+		opts = append(opts, p2p.WithPQTLS())
+	}
+	if p.cfg.StrictPQTLS {
+		opts = append(opts, p2p.WithStrictPQTLS())
+	}
+	if p.pqIdentityKey != nil || p.cfg.PQIdentityKeyFile != "" {
+		sk := p.pqIdentityKey
+		if sk == nil {
+			var keyErr error
+			sk, keyErr = loadOrGeneratePQIdentityKey(p.cfg.PQIdentityKeyFile)
+			if keyErr != nil {
+				return errors.Wrap(keyErr, "error when loading PQ identity key")
+			}
+		}
+		pqIDCfg, pqErr := newPQPeerIdentityConfig(sk)
+		if pqErr != nil {
+			return errors.Wrap(pqErr, "error when configuring PQ peer identity")
+		}
+		opts = append(opts, p2p.WithPQPeerIdentity(pqIDCfg))
 	}
 	host, err := p2p.NewHost(ctx, opts...)
 	if err != nil {
@@ -701,6 +741,13 @@ func (p *agent) BlockPeer(pidStr string) {
 		return
 	}
 	p.host.BlockPeer(pid)
+}
+
+func (p *agent) PeerPQIdentity(peerID peer.ID) (p2p.PQPeerInfo, bool) {
+	if p == nil || p.host == nil {
+		return p2p.PQPeerInfo{}, false
+	}
+	return p.host.PeerPQIdentity(peerID)
 }
 
 // BuildReport builds a report of p2p agent
