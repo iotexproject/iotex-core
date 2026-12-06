@@ -156,8 +156,15 @@ func CipherPublicKey(cipherName string, seed []byte) ([]byte, error) {
 }
 
 // CipherSign signs a 32-byte digest using any supported BunkerNet cipher from seed,
-// returning both the public key and signature bytes.
+// enforcing durable atomic one-time key-use guards for OTS ciphers (abc, lamport_ots_256),
+// and returning both the public key and signature bytes.
 func CipherSign(cipherName string, seed []byte, digest [32]byte) (pubKey, sig []byte, err error) {
+	return CipherSignWithStateDir(cipherName, seed, digest, "")
+}
+
+// CipherSignWithStateDir signs a 32-byte digest using any supported BunkerNet cipher
+// while storing durable OTS burn records in otsStateDir (or GetOTSStateDir() if empty).
+func CipherSignWithStateDir(cipherName string, seed []byte, digest [32]byte, otsStateDir string) (pubKey, sig []byte, err error) {
 	norm, err := NormalizeCipherName(cipherName)
 	if err != nil {
 		return nil, nil, err
@@ -167,7 +174,11 @@ func CipherSign(cipherName string, seed []byte, digest [32]byte) (pubKey, sig []
 	}
 	switch norm {
 	case CipherABC:
-		return account.ABCPublicKey(seed), account.ABCSign(seed, digest), nil
+		pk := account.ABCPublicKey(seed)
+		if err := reserveOTSUse(otsStateDir, CipherABC, pk, digest); err != nil {
+			return nil, nil, err
+		}
+		return pk, account.ABCSign(seed, digest), nil
 	case CipherSLHDSA192s:
 		expected := signer.SeedSize(pqcrypto.AlgSLHDSA192s)
 		if len(seed) != expected {
@@ -184,8 +195,21 @@ func CipherSign(cipherName string, seed []byte, digest [32]byte) (pubKey, sig []
 		return k.PublicKey().Bytes(), s, nil
 	case CipherXMSS10192:
 		return nil, nil, fmt.Errorf("xmss_10_192 is a stateful hash-based signature scheme that requires persistent leaf-index tracking; use an external stateful XMSS signer with `ioctl bunkernet account digest` and `--sig`")
-	case CipherMLDSA44, CipherLamportOTS256:
-		desc, err := arsenal.GetCipher(arsenal.CipherID(norm))
+	case CipherLamportOTS256:
+		desc, err := arsenal.GetCipher(arsenal.CipherLamportOTS256)
+		if err != nil {
+			return nil, nil, err
+		}
+		pk, err := desc.PublicKey(seed)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := reserveOTSUse(otsStateDir, CipherLamportOTS256, pk, digest); err != nil {
+			return nil, nil, err
+		}
+		return desc.Sign(seed, digest)
+	case CipherMLDSA44:
+		desc, err := arsenal.GetCipher(arsenal.CipherMLDSA44)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -615,6 +639,7 @@ func resolveActiveSig(
 	cipher string,
 	seed []byte,
 	digest [32]byte,
+	otsStateDir string,
 	client Client,
 ) ([]byte, string, error) {
 	if len(explicitSig) > 0 {
@@ -643,7 +668,7 @@ func resolveActiveSig(
 			return nil, "", err
 		}
 	}
-	_, sig, err := CipherSign(resolved, seed, digest)
+	_, sig, err := CipherSignWithStateDir(resolved, seed, digest, otsStateDir)
 	if err != nil {
 		return nil, "", err
 	}
@@ -652,18 +677,19 @@ func resolveActiveSig(
 
 // ExecAccountParams configures PluggableCipherAccount.executeWithCipher.
 type ExecAccountParams struct {
-	Account  common.Address
-	To       common.Address
-	ValueRau *big.Int
-	Data     []byte
-	Nonce    uint64
-	HasNonce bool
-	Deadline uint64
-	Sig      []byte
-	Cipher   string
-	Seed     []byte
-	ChainID  uint64
-	Offline  bool
+	Account     common.Address
+	To          common.Address
+	ValueRau    *big.Int
+	Data        []byte
+	Nonce       uint64
+	HasNonce    bool
+	Deadline    uint64
+	Sig         []byte
+	Cipher      string
+	Seed        []byte
+	OTSStateDir string
+	ChainID     uint64
+	Offline     bool
 }
 
 // ExecAccountResult summarizes an executeWithCipher invocation.
@@ -699,7 +725,7 @@ func ExecAccount(p ExecAccountParams, client Client) (*ExecAccountResult, error)
 	if err != nil {
 		return nil, err
 	}
-	sig, usedCipher, err := resolveActiveSig(p.Account, p.Sig, p.Cipher, p.Seed, dig, client)
+	sig, usedCipher, err := resolveActiveSig(p.Account, p.Sig, p.Cipher, p.Seed, dig, p.OTSStateDir, client)
 	if err != nil {
 		return nil, err
 	}
@@ -759,16 +785,17 @@ func (r *ExecAccountResult) String() string {
 
 // ExecBatchAccountParams configures PluggableCipherAccount.executeBatchWithCipher.
 type ExecBatchAccountParams struct {
-	Account  common.Address
-	Calls    []account.Call
-	Nonce    uint64
-	HasNonce bool
-	Deadline uint64
-	Sig      []byte
-	Cipher   string
-	Seed     []byte
-	ChainID  uint64
-	Offline  bool
+	Account     common.Address
+	Calls       []account.Call
+	Nonce       uint64
+	HasNonce    bool
+	Deadline    uint64
+	Sig         []byte
+	Cipher      string
+	Seed        []byte
+	OTSStateDir string
+	ChainID     uint64
+	Offline     bool
 }
 
 // ExecBatchAccountResult summarizes an executeBatchWithCipher invocation.
@@ -800,7 +827,7 @@ func ExecBatchAccount(p ExecBatchAccountParams, client Client) (*ExecBatchAccoun
 	if err != nil {
 		return nil, err
 	}
-	sig, usedCipher, err := resolveActiveSig(p.Account, p.Sig, p.Cipher, p.Seed, dig, client)
+	sig, usedCipher, err := resolveActiveSig(p.Account, p.Sig, p.Cipher, p.Seed, dig, p.OTSStateDir, client)
 	if err != nil {
 		return nil, err
 	}
@@ -855,19 +882,20 @@ func (r *ExecBatchAccountResult) String() string {
 
 // DeployContractAccountParams configures PluggableCipherAccount.deployContractWithCipher / deployCreate2WithCipher.
 type DeployContractAccountParams struct {
-	Account    common.Address
-	ValueRau   *big.Int
-	InitCode   []byte
-	Salt       [32]byte
-	UseCreate2 bool
-	Nonce      uint64
-	HasNonce   bool
-	Deadline   uint64
-	Sig        []byte
-	Cipher     string
-	Seed       []byte
-	ChainID    uint64
-	Offline    bool
+	Account     common.Address
+	ValueRau    *big.Int
+	InitCode    []byte
+	Salt        [32]byte
+	UseCreate2  bool
+	Nonce       uint64
+	HasNonce    bool
+	Deadline    uint64
+	Sig         []byte
+	Cipher      string
+	Seed        []byte
+	OTSStateDir string
+	ChainID     uint64
+	Offline     bool
 }
 
 // DeployContractAccountResult summarizes deploying a contract directly from a PluggableCipherAccount.
@@ -905,7 +933,7 @@ func DeployContractAccount(p DeployContractAccountParams, client Client) (*Deplo
 	if err != nil {
 		return nil, err
 	}
-	sig, usedCipher, err := resolveActiveSig(p.Account, p.Sig, p.Cipher, p.Seed, dig, client)
+	sig, usedCipher, err := resolveActiveSig(p.Account, p.Sig, p.Cipher, p.Seed, dig, p.OTSStateDir, client)
 	if err != nil {
 		return nil, err
 	}
@@ -998,6 +1026,7 @@ type RotateAccountParams struct {
 	RecoverySig    []byte
 	RecoveryCipher string
 	RecoverySeed   []byte
+	OTSStateDir    string
 	ChainID        uint64
 	Offline        bool
 }
@@ -1021,6 +1050,7 @@ func resolveRecoverySig(
 	cipher string,
 	seed []byte,
 	digest [32]byte,
+	otsStateDir string,
 	client Client,
 ) ([]byte, []byte, error) {
 	if len(explicitPK) > 0 && len(explicitSig) > 0 {
@@ -1050,7 +1080,7 @@ func resolveRecoverySig(
 			return nil, nil, err
 		}
 	}
-	return CipherSign(resolved, seed, digest)
+	return CipherSignWithStateDir(resolved, seed, digest, otsStateDir)
 }
 
 // RotateAccount submits or encodes rotateCipher on a PluggableCipherAccount.
@@ -1067,7 +1097,7 @@ func RotateAccount(p RotateAccountParams, client Client) (*RotateAccountResult, 
 	}
 	dig := account.RotateDigest(chainID, p.Account, nonce, p.NewSchemeID, p.NewPubKey, p.Deadline)
 
-	recPK, recSig, err := resolveRecoverySig(p.Account, p.RecoveryPubKey, p.RecoverySig, p.RecoveryCipher, p.RecoverySeed, dig, client)
+	recPK, recSig, err := resolveRecoverySig(p.Account, p.RecoveryPubKey, p.RecoverySig, p.RecoveryCipher, p.RecoverySeed, dig, p.OTSStateDir, client)
 	if err != nil {
 		return nil, err
 	}
@@ -1130,6 +1160,7 @@ type RotateRecoveryParams struct {
 	Sig                   []byte
 	Cipher                string
 	Seed                  []byte
+	OTSStateDir           string
 	ChainID               uint64
 	Offline               bool
 }
@@ -1172,7 +1203,7 @@ func RotateRecoveryAccount(p RotateRecoveryParams, client Client) (*RotateRecove
 	if p.ReplaceWithActive {
 		method = "replaceQuarantinedRecoveryWithActive"
 		dig = account.ReplaceRecoveryDigest(chainID, p.Account, nonce, p.NewRecoverySchemeID, p.NewRecoveryPubKeyHash, p.Deadline)
-		sig, _, err := resolveActiveSig(p.Account, p.Sig, p.Cipher, p.Seed, dig, client)
+		sig, _, err := resolveActiveSig(p.Account, p.Sig, p.Cipher, p.Seed, dig, p.OTSStateDir, client)
 		if err != nil {
 			return nil, err
 		}
@@ -1183,7 +1214,7 @@ func RotateRecoveryAccount(p RotateRecoveryParams, client Client) (*RotateRecove
 	} else {
 		method = "rotateRecovery"
 		dig = account.RotateRecoveryDigest(chainID, p.Account, nonce, p.NewRecoverySchemeID, p.NewRecoveryPubKeyHash, p.Deadline)
-		recPK, recSig, err := resolveRecoverySig(p.Account, p.CurrentRecoveryPubKey, p.Sig, p.Cipher, p.Seed, dig, client)
+		recPK, recSig, err := resolveRecoverySig(p.Account, p.CurrentRecoveryPubKey, p.Sig, p.Cipher, p.Seed, dig, p.OTSStateDir, client)
 		if err != nil {
 			return nil, err
 		}

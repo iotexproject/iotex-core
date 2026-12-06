@@ -99,8 +99,7 @@ func newPublishCipherCmd() *cobra.Command {
 				closeClient = func() {}
 			)
 			if !isOffline {
-				waitFlag, _ := cmd.Flags().GetBool("wait")
-				client, closeClient, err = openClient(waitFlag)
+				client, closeClient, err = openWriteClient(cmd)
 				if err != nil {
 					return output.PrintError(err)
 				}

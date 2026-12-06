@@ -482,14 +482,14 @@ contract PluggableCipherAccount {
             return 1;
         }
         bytes32 digest = getUserOpDigest(userOpHash);
-        if (!_verifyPQActive(digest, userOp.signature)) {
-            return 1;
-        }
+        validationData = _verifyPQActive(digest, userOp.signature) ? 0 : 1;
         if (missingAccountFunds > 0) {
+            // ERC-4337 v0.7: always attempt prefund payment before returning validationData
+            // so dummy-signature gas estimation / simulation succeeds past AA21 checks.
             (bool ok, ) = payable(msg.sender).call{value: missingAccountFunds}("");
             (ok);
         }
-        return 0;
+        return validationData;
     }
 
     /// @notice EntryPoint-authorized single call execution for ERC-4337 user operations.

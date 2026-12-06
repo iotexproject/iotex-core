@@ -54,8 +54,7 @@ func newCreateVaultCmd() *cobra.Command {
 				closeClient = func() {}
 			)
 			if !isOffline {
-				waitFlag, _ := cmd.Flags().GetBool("wait")
-				client, closeClient, err = openClient(waitFlag)
+				client, closeClient, err = openWriteClient(cmd)
 				if err != nil {
 					return output.PrintError(err)
 				}
@@ -168,8 +167,7 @@ func newPoolCmd(side, short string) *cobra.Command {
 				closeClient = func() {}
 			)
 			if !isOffline {
-				waitFlag, _ := cmd.Flags().GetBool("wait")
-				client, closeClient, err = openClient(waitFlag)
+				client, closeClient, err = openWriteClient(cmd)
 				if err != nil {
 					return output.PrintError(err)
 				}
@@ -237,8 +235,7 @@ func newCommitBreakCmd() *cobra.Command {
 				closeClient = func() {}
 			)
 			if !isOffline {
-				waitFlag, _ := cmd.Flags().GetBool("wait")
-				client, closeClient, err = openClient(waitFlag)
+				client, closeClient, err = openWriteClient(cmd)
 				if err != nil {
 					return output.PrintError(err)
 				}
@@ -364,8 +361,7 @@ func newRevealBreakCmd() *cobra.Command {
 				closeClient = func() {}
 			)
 			if !isOffline {
-				waitFlag, _ := cmd.Flags().GetBool("wait")
-				client, closeClient, err = openClient(waitFlag)
+				client, closeClient, err = openWriteClient(cmd)
 				if err != nil {
 					return output.PrintError(err)
 				}
@@ -428,8 +424,7 @@ func newSubmitBreakCmd() *cobra.Command {
 				closeClient = func() {}
 			)
 			if !isOffline {
-				waitFlag, _ := cmd.Flags().GetBool("wait")
-				client, closeClient, err = openClient(waitFlag)
+				client, closeClient, err = openWriteClient(cmd)
 				if err != nil {
 					return output.PrintError(err)
 				}
@@ -475,8 +470,7 @@ func newReleaseAwardCmd() *cobra.Command {
 				err         error
 			)
 			if !isOffline {
-				waitFlag, _ := cmd.Flags().GetBool("wait")
-				client, closeClient, err = openClient(waitFlag)
+				client, closeClient, err = openWriteClient(cmd)
 				if err != nil {
 					return output.PrintError(err)
 				}
@@ -514,8 +508,7 @@ func newClaimCreditCmd() *cobra.Command {
 				err         error
 			)
 			if !isOffline {
-				waitFlag, _ := cmd.Flags().GetBool("wait")
-				client, closeClient, err = openClient(waitFlag)
+				client, closeClient, err = openWriteClient(cmd)
 				if err != nil {
 					return output.PrintError(err)
 				}

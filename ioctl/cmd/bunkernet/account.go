@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"math/big"
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -22,6 +21,7 @@ import (
 
 	bncli "github.com/iotexproject/iotex-core/v2/ioctl/bunkernet"
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/action"
+	"github.com/iotexproject/iotex-core/v2/ioctl/config"
 	"github.com/iotexproject/iotex-core/v2/ioctl/output"
 	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet/account"
 )
@@ -70,8 +70,7 @@ func newAccountDeployFactoryCmd() *cobra.Command {
 				err         error
 			)
 			if !isOffline {
-				waitFlag, _ := cmd.Flags().GetBool("wait")
-				client, closeClient, err = openClient(waitFlag)
+				client, closeClient, err = openWriteClient(cmd)
 				if err != nil {
 					return output.PrintError(err)
 				}
@@ -217,8 +216,7 @@ func newAccountCreateCmd() *cobra.Command {
 				closeClient = func() {}
 			)
 			if !isOffline {
-				waitFlag, _ := cmd.Flags().GetBool("wait")
-				client, closeClient, err = openClient(waitFlag)
+				client, closeClient, err = openWriteClient(cmd)
 				if err != nil {
 					return output.PrintError(err)
 				}
@@ -489,8 +487,7 @@ func newAccountExecCmd() *cobra.Command {
 				closeClient = func() {}
 			)
 			if !isOffline {
-				waitFlag, _ := cmd.Flags().GetBool("wait")
-				client, closeClient, err = openClient(waitFlag)
+				client, closeClient, err = openWriteClient(cmd)
 				if err != nil {
 					return output.PrintError(err)
 				}
@@ -498,18 +495,19 @@ func newAccountExecCmd() *cobra.Command {
 			}
 
 			res, err := bncli.ExecAccount(bncli.ExecAccountParams{
-				Account:  acct,
-				To:       to,
-				ValueRau: valRau,
-				Data:     data,
-				Nonce:    nonceVal,
-				HasNonce: cmd.Flags().Changed("account-nonce"),
-				Deadline: deadline,
-				Sig:      sig,
-				Cipher:   cipherName,
-				Seed:     seed,
-				ChainID:  chainID,
-				Offline:  isOffline,
+				Account:     acct,
+				To:          to,
+				ValueRau:    valRau,
+				Data:        data,
+				Nonce:       nonceVal,
+				HasNonce:    cmd.Flags().Changed("account-nonce"),
+				Deadline:    deadline,
+				Sig:         sig,
+				Cipher:      cipherName,
+				Seed:        seed,
+				OTSStateDir: walletOTSDir(),
+				ChainID:     chainID,
+				Offline:     isOffline,
 			}, client)
 			if err != nil {
 				return output.PrintError(output.NewError(output.ValidationError, err.Error(), nil))
@@ -580,8 +578,7 @@ func newAccountBatchCmd() *cobra.Command {
 				closeClient = func() {}
 			)
 			if !isOffline {
-				waitFlag, _ := cmd.Flags().GetBool("wait")
-				client, closeClient, err = openClient(waitFlag)
+				client, closeClient, err = openWriteClient(cmd)
 				if err != nil {
 					return output.PrintError(err)
 				}
@@ -589,16 +586,17 @@ func newAccountBatchCmd() *cobra.Command {
 			}
 
 			res, err := bncli.ExecBatchAccount(bncli.ExecBatchAccountParams{
-				Account:  acct,
-				Calls:    calls,
-				Nonce:    nonceVal,
-				HasNonce: cmd.Flags().Changed("account-nonce"),
-				Deadline: deadline,
-				Sig:      sig,
-				Cipher:   cipherName,
-				Seed:     seed,
-				ChainID:  chainID,
-				Offline:  isOffline,
+				Account:     acct,
+				Calls:       calls,
+				Nonce:       nonceVal,
+				HasNonce:    cmd.Flags().Changed("account-nonce"),
+				Deadline:    deadline,
+				Sig:         sig,
+				Cipher:      cipherName,
+				Seed:        seed,
+				OTSStateDir: walletOTSDir(),
+				ChainID:     chainID,
+				Offline:     isOffline,
 			}, client)
 			if err != nil {
 				return output.PrintError(output.NewError(output.ValidationError, err.Error(), nil))
@@ -678,8 +676,7 @@ func newAccountDeployCmd() *cobra.Command {
 				closeClient = func() {}
 			)
 			if !isOffline {
-				waitFlag, _ := cmd.Flags().GetBool("wait")
-				client, closeClient, err = openClient(waitFlag)
+				client, closeClient, err = openWriteClient(cmd)
 				if err != nil {
 					return output.PrintError(err)
 				}
@@ -687,19 +684,20 @@ func newAccountDeployCmd() *cobra.Command {
 			}
 
 			res, err := bncli.DeployContractAccount(bncli.DeployContractAccountParams{
-				Account:    acct,
-				ValueRau:   valRau,
-				InitCode:   initCode,
-				Salt:       salt,
-				UseCreate2: !useCreate,
-				Nonce:      nonceVal,
-				HasNonce:   cmd.Flags().Changed("account-nonce"),
-				Deadline:   deadline,
-				Sig:        sig,
-				Cipher:     cipherName,
-				Seed:       seed,
-				ChainID:    chainID,
-				Offline:    isOffline,
+				Account:     acct,
+				ValueRau:    valRau,
+				InitCode:    initCode,
+				Salt:        salt,
+				UseCreate2:  !useCreate,
+				Nonce:       nonceVal,
+				HasNonce:    cmd.Flags().Changed("account-nonce"),
+				Deadline:    deadline,
+				Sig:         sig,
+				Cipher:      cipherName,
+				Seed:        seed,
+				OTSStateDir: walletOTSDir(),
+				ChainID:     chainID,
+				Offline:     isOffline,
 			}, client)
 			if err != nil {
 				return output.PrintError(output.NewError(output.ValidationError, err.Error(), nil))
@@ -782,8 +780,7 @@ func newAccountRotateCmd() *cobra.Command {
 				closeClient = func() {}
 			)
 			if !isOffline {
-				waitFlag, _ := cmd.Flags().GetBool("wait")
-				client, closeClient, err = openClient(waitFlag)
+				client, closeClient, err = openWriteClient(cmd)
 				if err != nil {
 					return output.PrintError(err)
 				}
@@ -806,6 +803,7 @@ func newAccountRotateCmd() *cobra.Command {
 				RecoverySig:    sig,
 				RecoveryCipher: recCipher,
 				RecoverySeed:   recSeed,
+				OTSStateDir:    walletOTSDir(),
 				ChainID:        chainID,
 				Offline:        isOffline,
 			}, client)
@@ -888,8 +886,7 @@ func newAccountRotateRecoveryCmd() *cobra.Command {
 				closeClient = func() {}
 			)
 			if !isOffline {
-				waitFlag, _ := cmd.Flags().GetBool("wait")
-				client, closeClient, err = openClient(waitFlag)
+				client, closeClient, err = openWriteClient(cmd)
 				if err != nil {
 					return output.PrintError(err)
 				}
@@ -908,6 +905,7 @@ func newAccountRotateRecoveryCmd() *cobra.Command {
 				Sig:                   sig,
 				Cipher:                cipherName,
 				Seed:                  seed,
+				OTSStateDir:           walletOTSDir(),
 				ChainID:               chainID,
 				Offline:               isOffline,
 			}, client)
@@ -937,6 +935,13 @@ func newAccountRotateRecoveryCmd() *cobra.Command {
 	return cmd
 }
 
+func walletOTSDir() string {
+	if w := strings.TrimSpace(config.ReadConfig.Wallet); w != "" {
+		return filepath.Join(w, "bunkernet-ots")
+	}
+	return ""
+}
+
 func readSecretFile(path string, stdin io.Reader) ([]byte, error) {
 	trimmedPath := strings.TrimSpace(path)
 	if trimmedPath == "" {
@@ -954,12 +959,15 @@ func readSecretFile(path string, stdin io.Reader) ([]byte, error) {
 		}
 	} else {
 		clean := filepath.Clean(trimmedPath)
-		info, err := os.Lstat(clean)
+		f, err := openSecretFileNoFollow(clean)
 		if err != nil {
-			return nil, fmt.Errorf("stat secret file %s: %w", clean, err)
+			return nil, err
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("refusing symlink secret file %s", clean)
+		defer f.Close()
+
+		info, err := f.Stat()
+		if err != nil {
+			return nil, fmt.Errorf("fstat secret file %s: %w", clean, err)
 		}
 		if !info.Mode().IsRegular() {
 			return nil, fmt.Errorf("secret path %s must be a regular file", clean)
@@ -970,7 +978,7 @@ func readSecretFile(path string, stdin io.Reader) ([]byte, error) {
 		if info.Size() > maxSecretFileBytes {
 			return nil, fmt.Errorf("secret file %s exceeds %d bytes", clean, maxSecretFileBytes)
 		}
-		raw, err = os.ReadFile(clean)
+		raw, err = io.ReadAll(io.LimitReader(f, maxSecretFileBytes+1))
 		if err != nil {
 			return nil, fmt.Errorf("read secret file %s: %w", clean, err)
 		}

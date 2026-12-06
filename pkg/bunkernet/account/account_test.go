@@ -599,18 +599,20 @@ func TestArtifactsAndDigestParity(t *testing.T) {
 	require.Zero(t, valData.Uint64())
 	require.Empty(t, violations, "validateUserOp violated ERC-7562 bundler opcode rules: %v", violations)
 
-	// Also trace invalid signature validateUserOp returning validationData == 1.
+	// Also trace invalid/dummy signature validateUserOp with prefund > 0: returns 1 AND transfers missingAccountFunds.
 	badValCall, err := PackValidateUserOp(PackedUserOperation{
 		Sender:    uopAcct,
 		Nonce:     big.NewInt(0),
 		Signature: []byte{0x01},
-	}, userOpHash, big.NewInt(0))
+	}, userOpHash, big.NewInt(1e15))
 	require.NoError(t, err)
 	prevOpByDepth = make(map[int]vm.OpCode)
+	epBalBefore := sdb.GetBalance(epAddr).ToBig()
 	badValOut, _, err := tracedEVM.Call(epAddr, uopAcct, badValCall, 1_000_000, new(uint256.Int))
 	require.NoError(t, err)
 	badValData, err := UnpackUint256Output("validateUserOp", badValOut)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), badValData.Uint64())
+	require.Equal(t, big.NewInt(1e15), new(big.Int).Sub(sdb.GetBalance(epAddr).ToBig(), epBalBefore))
 	require.Empty(t, violations, "invalid-sig validateUserOp violated ERC-7562 bundler opcode rules: %v", violations)
 }

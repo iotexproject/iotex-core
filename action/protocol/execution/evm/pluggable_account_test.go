@@ -540,14 +540,16 @@ func TestPluggableCipherAccountEndToEnd(t *testing.T) {
 	require.Equal(t, uint64(0), new(big.Int).SetBytes(out).Uint64())
 	require.Equal(t, big.NewInt(1e15), new(big.Int).Sub(readBalance(t, sm, account.CanonicalEntryPointV07), epBalBefore))
 
-	// Invalid UserOp sig returns validationData == 1 (does not revert, pays 0 prefund).
+	// Invalid/dummy UserOp sig returns validationData == 1 and STILL pays missingAccountFunds per ERC-4337 v0.7!
 	badOp := testOp
 	badOp.Signature = []byte{0x01}
 	badUopCall, err := account.PackValidateUserOp(badOp, uopHash, big.NewInt(1e15))
 	require.NoError(t, err)
+	epBalBefore = readBalance(t, sm, account.CanonicalEntryPointV07)
 	out, receipt = execPrecompileTx(t, sm, g, height, account.CanonicalEntryPointV07, acctAddr, nil, badUopCall, snapshotFn)
 	require.Equal(t, uint64(iotextypes.ReceiptStatus_Success), receipt.Status)
 	require.Equal(t, uint64(1), new(big.Int).SetBytes(out).Uint64())
+	require.Equal(t, big.NewInt(1e15), new(big.Int).Sub(readBalance(t, sm, account.CanonicalEntryPointV07), epBalBefore))
 
 	// 7b. Full MockEntryPointV07 bundler handleOps execution against a PluggableCipherAccount bound to MockEntryPointV07.
 	epAddr := deployEVMContract(t, sm, g, height, supplier, common.FromHex(mockEntryPointV07BinHex), snapshotFn)
@@ -598,7 +600,7 @@ func TestPluggableCipherAccountEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	epOp.Signature = epOpSig
 
-	// Bad signature in handleOps must revert with AA24.
+	// Bad/dummy signatures in handleOps must pass AA21 prefund check and revert specifically with AA24.
 	badEpOp := epOp
 	badEpOp.Signature = bytes.Clone(epOpSig)
 	badEpOp.Signature[0] ^= 1
@@ -606,6 +608,15 @@ func TestPluggableCipherAccountEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	_, receipt = execPrecompileTx(t, sm, g, height, relayer, epAddr, nil, badHandleCall, snapshotFn)
 	require.Equal(t, uint64(iotextypes.ReceiptStatus_ErrExecutionReverted), receipt.Status)
+	require.Contains(t, receipt.ExecutionRevertMsg(), "AA24")
+
+	dummyEpOp := epOp
+	dummyEpOp.Signature = []byte{0x01}
+	dummyHandleCall, err := epABI.Pack("handleOps", []account.PackedUserOperation{dummyEpOp}, beneficiary)
+	require.NoError(t, err)
+	_, receipt = execPrecompileTx(t, sm, g, height, relayer, epAddr, nil, dummyHandleCall, snapshotFn)
+	require.Equal(t, uint64(iotextypes.ReceiptStatus_ErrExecutionReverted), receipt.Status)
+	require.Contains(t, receipt.ExecutionRevertMsg(), "AA24")
 
 	// Valid bundler handleOps succeeds, updates Bob ERC-20 balance, and pays beneficiary prefund!
 	handleCall, err := epABI.Pack("handleOps", []account.PackedUserOperation{epOp}, beneficiary)

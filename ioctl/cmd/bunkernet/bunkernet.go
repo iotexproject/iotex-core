@@ -40,6 +40,21 @@ func openClient(waitForReceipt bool) (bncli.Client, func(), error) {
 	return client, cleanup, nil
 }
 
+func openWriteClient(cmd *cobra.Command) (bncli.Client, func(), error) {
+	waitFlag := false
+	if cmd != nil {
+		waitFlag, _ = cmd.Flags().GetBool("wait")
+	}
+	client, cleanup, err := openClient(waitFlag)
+	if err != nil {
+		return nil, func() {}, err
+	}
+	if rc, ok := client.(*rpcClient); ok {
+		rc.applyWriteFlags(cmd)
+	}
+	return client, cleanup, nil
+}
+
 // NewBunkerNetCmd constructs a fresh `ioctl bunkernet` command tree.
 func NewBunkerNetCmd() *cobra.Command {
 	cmd := &cobra.Command{

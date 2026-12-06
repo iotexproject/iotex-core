@@ -7,9 +7,12 @@ package bunkernet
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -191,6 +194,10 @@ func (b *evmAccountBackend) CallerAddress() (common.Address, error) {
 
 func TestAccountLifecycleClientHelpers(t *testing.T) {
 	r := require.New(t)
+	origOTSDir := GetOTSStateDir()
+	SetOTSStateDir(filepath.Join(t.TempDir(), "bunkernet-ots"))
+	defer SetOTSStateDir(origOTSDir)
+
 	abcCode, err := os.ReadFile(filepath.Join("..", "..", "pkg", "bunkernet", "account", "testdata", "abc.bin"))
 	r.NoError(err)
 
@@ -300,6 +307,16 @@ func TestAccountLifecycleClientHelpers(t *testing.T) {
 	r.Equal(CipherABC, execRes.Cipher)
 	r.Equal(digRes.Digest, execRes.Digest)
 	r.Equal(uint256.MustFromBig(fiveIOTX), client.db.GetBalance(recipient))
+
+	// A second distinct ExecAccount under the same WOTS-w16 key MUST fail closed (OTS guard).
+	_, err = ExecAccount(ExecAccountParams{
+		Account:  acctAddr,
+		To:       recipient,
+		ValueRau: fiveIOTX,
+		Seed:     abcSeed,
+	}, client)
+	r.ErrorContains(err, "one-time signature")
+	r.ErrorContains(err, "ml_dsa_44")
 
 	// 6. Rotate account to ML-DSA-44 using SLH-DSA recovery seed, then run batch + deploy using auto-detected ML-DSA-44!
 	mlSeed := []byte("user-ml-dsa-44-wallet-seed-01")
@@ -428,4 +445,119 @@ func (c *logsOnlyTxClient) SendExecution(to common.Address, amountRau *big.Int, 
 		res.ReturnData = nil
 	}
 	return res, err
+}
+
+func TestOTSOneTimeKeyGuard(t *testing.T) {
+	r := require.New(t)
+	stateDir := filepath.Join(t.TempDir(), "bunkernet-ots")
+
+	d1 := crypto.Keccak256Hash([]byte("ots-digest-1"))
+	d2 := crypto.Keccak256Hash([]byte("ots-digest-2"))
+
+	// 1. WOTS-w16 (abc): first digest succeeds, exact same digest retries idempotently,
+	//    distinct second digest is rejected fail-closed.
+	abcSeed := []byte("ots-guard-abc-seed-1")
+	pk1, sig1, err := CipherSignWithStateDir(CipherABC, abcSeed, d1, stateDir)
+	r.NoError(err)
+	r.Len(pk1, account.ABCPubKeySize)
+	r.Len(sig1, account.ABCSigSize)
+
+	pk1Retry, sig1Retry, err := CipherSignWithStateDir(CipherABC, abcSeed, d1, stateDir)
+	r.NoError(err)
+	r.Equal(pk1, pk1Retry)
+	r.Equal(sig1, sig1Retry)
+
+	_, _, err = CipherSignWithStateDir(CipherABC, abcSeed, d2, stateDir)
+	r.ErrorContains(err, "one-time signature")
+	r.ErrorContains(err, "rotate")
+
+	// 2. Lamport-HORS (lamport_ots_256): same OTS single-digest invariant.
+	lamSeed := []byte("ots-guard-lamport-seed-1")
+	lpk1, lsig1, err := CipherSignWithStateDir(CipherLamportOTS256, lamSeed, d1, stateDir)
+	r.NoError(err)
+	r.NotEmpty(lpk1)
+	r.NotEmpty(lsig1)
+
+	_, lsig1Retry, err := CipherSignWithStateDir(CipherLamportOTS256, lamSeed, d1, stateDir)
+	r.NoError(err)
+	r.Equal(lsig1, lsig1Retry)
+
+	_, _, err = CipherSignWithStateDir(CipherLamportOTS256, lamSeed, d2, stateDir)
+	r.ErrorContains(err, "one-time signature")
+
+	// 3. Many-time ciphers (ML-DSA-44 and SLH-DSA-192s) sign multiple distinct digests freely.
+	mlSeed := []byte("many-time-mldsa-seed")
+	_, _, err = CipherSignWithStateDir(CipherMLDSA44, mlSeed, d1, stateDir)
+	r.NoError(err)
+	_, _, err = CipherSignWithStateDir(CipherMLDSA44, mlSeed, d2, stateDir)
+	r.NoError(err)
+
+	slhSeed := bytes.Repeat([]byte{0x22}, signer.SeedSize(pqcrypto.AlgSLHDSA192s))
+	_, _, err = CipherSignWithStateDir(CipherSLHDSA192s, slhSeed, d1, stateDir)
+	r.NoError(err)
+	_, _, err = CipherSignWithStateDir(CipherSLHDSA192s, slhSeed, d2, stateDir)
+	r.NoError(err)
+
+	// 4. Concurrent race check: multiple goroutines competing on a fresh OTS key with d1 vs d2.
+	raceSeed := []byte("ots-concurrent-race-seed")
+	var (
+		wg      sync.WaitGroup
+		mu      sync.Mutex
+		okDig   []byte
+		okCount int
+		errCnt  int
+	)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		dig := d1
+		if i%2 == 1 {
+			dig = d2
+		}
+		go func(target [32]byte) {
+			defer wg.Done()
+			_, _, signErr := CipherSignWithStateDir(CipherABC, raceSeed, target, stateDir)
+			mu.Lock()
+			defer mu.Unlock()
+			if signErr == nil {
+				okCount++
+				if okDig == nil {
+					okDig = target[:]
+				} else {
+					r.Equal(okDig, target[:], "concurrent OTS calls must never sign two distinct digests")
+				}
+			} else {
+				errCnt++
+			}
+		}(dig)
+	}
+	wg.Wait()
+	r.Greater(okCount, 0)
+	r.Equal(4, okCount)
+	r.Equal(4, errCnt)
+
+	// 5. Corrupted or symlink burn record fails closed.
+	corruptSeed := []byte("ots-corrupt-seed")
+	corruptPK := ABCPublicKey(corruptSeed)
+	_, _, err = CipherSignWithStateDir(CipherABC, corruptSeed, d1, stateDir)
+	r.NoError(err)
+	corruptRec := filepath.Join(stateDir, fmt.Sprintf("ots-abc-%x.burned", sha256.Sum256(corruptPK)))
+	r.NoError(os.WriteFile(corruptRec, []byte("corrupted"), 0o600))
+	_, _, err = CipherSignWithStateDir(CipherABC, corruptSeed, d1, stateDir)
+	r.ErrorContains(err, "corrupted")
+
+	symSeed := []byte("ots-symlink-seed")
+	symPK := ABCPublicKey(symSeed)
+	symTarget := filepath.Join(t.TempDir(), "target.txt")
+	r.NoError(os.WriteFile(symTarget, []byte(fmt.Sprintf("v1\ncipher=abc\ndigest=0x%x\n", d1)), 0o600))
+	symRec := filepath.Join(stateDir, fmt.Sprintf("ots-abc-%x.burned", sha256.Sum256(symPK)))
+	r.NoError(os.Symlink(symTarget, symRec))
+	_, _, err = CipherSignWithStateDir(CipherABC, symSeed, d1, stateDir)
+	r.ErrorContains(err, "symlink")
+
+	// 6. Permissive OTS state directory (!0700) fails closed.
+	badStateDir := filepath.Join(t.TempDir(), "bad-ots")
+	r.NoError(os.MkdirAll(badStateDir, 0o755))
+	r.NoError(os.Chmod(badStateDir, 0o755))
+	_, _, err = CipherSignWithStateDir(CipherABC, symSeed, d1, badStateDir)
+	r.ErrorContains(err, "insecure permissions")
 }

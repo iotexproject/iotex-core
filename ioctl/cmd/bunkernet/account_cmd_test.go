@@ -7,6 +7,7 @@ package bunkernet
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"math/big"
@@ -15,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/state"
@@ -24,9 +26,15 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
+	iotexcrypto "github.com/iotexproject/go-pkgs/crypto"
+	"github.com/iotexproject/iotex-address/address"
+	"github.com/iotexproject/iotex-proto/golang/iotexapi"
+	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 
 	bncli "github.com/iotexproject/iotex-core/v2/ioctl/bunkernet"
+	"github.com/iotexproject/iotex-core/v2/ioctl/config"
 	"github.com/iotexproject/iotex-core/v2/ioctl/output"
 	bn "github.com/iotexproject/iotex-core/v2/pkg/bunkernet"
 	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet/account"
@@ -201,9 +209,13 @@ func TestBunkerNetAccountCLI(t *testing.T) {
 	r := require.New(t)
 	origFactory := clientFactory
 	origFmt := output.Format
+	origWallet := config.ReadConfig.Wallet
+	tmpDir := t.TempDir()
+	config.ReadConfig.Wallet = tmpDir
 	defer func() {
 		clientFactory = origFactory
 		output.Format = origFmt
+		config.ReadConfig.Wallet = origWallet
 	}()
 
 	caller := common.HexToAddress("0x1111111111111111111111111111111111111111")
@@ -213,7 +225,6 @@ func TestBunkerNetAccountCLI(t *testing.T) {
 		return client, nil
 	}
 
-	tmpDir := t.TempDir()
 	abcPath := filepath.Clean("../../../pkg/bunkernet/account/testdata/abc.bin")
 	_, err := os.Stat(abcPath)
 	r.NoError(err)
@@ -324,7 +335,7 @@ func TestBunkerNetAccountCLI(t *testing.T) {
 	_, err = runBunkerNetCLI(t, "account", "rotate", "--account", caller.Hex(), "--new-scheme-id", "0x0012", "--new-pubkey", slhPKHex, "--recovery-slh-seed", "0x11")
 	r.Error(err)
 
-	// World/group-readable 0644 seed file must be rejected.
+	// World/group-readable 0644 seed file, symlinks, and oversized seed files must be rejected.
 	_, err = runBunkerNetCLI(t,
 		"account", "address",
 		"--factory", depEnv.Message.FactoryEVM,
@@ -333,6 +344,27 @@ func TestBunkerNetAccountCLI(t *testing.T) {
 	)
 	r.Error(err)
 	r.Contains(err.Error(), "insecure permissions")
+
+	symSeedFile := filepath.Join(tmpDir, "sym.seed")
+	r.NoError(os.Symlink(abcSeedFile, symSeedFile))
+	_, err = runBunkerNetCLI(t,
+		"account", "address",
+		"--factory", depEnv.Message.FactoryEVM,
+		"--scheme-id", "32768",
+		"--seed-file", symSeedFile,
+	)
+	r.Error(err)
+	r.Contains(err.Error(), "symlink")
+
+	bigSeedFile := writeTempSecretFile(t, tmpDir, "big.seed", bytes.Repeat([]byte{'a'}, maxSecretFileBytes+1), 0o600)
+	_, err = runBunkerNetCLI(t,
+		"account", "address",
+		"--factory", depEnv.Message.FactoryEVM,
+		"--scheme-id", "32768",
+		"--seed-file", bigSeedFile,
+	)
+	r.Error(err)
+	r.Contains(err.Error(), "exceeds")
 
 	// Non-contract factory address must fail online account address verification.
 	_, err = runBunkerNetCLI(t,
@@ -428,6 +460,31 @@ func TestBunkerNetAccountCLI(t *testing.T) {
 	r.Equal(bncli.CipherABC, execEnv.Message.Cipher)
 	r.NotEmpty(execEnv.Message.TxHash)
 	r.Equal(uint256.MustFromBig(new(big.Int).Mul(big.NewInt(4), big.NewInt(1e18))), client.db.GetBalance(recipient))
+
+	// Exact same digest retry (broadcast retry) succeeds idempotently under WOTS OTS guard,
+	// whereas a second distinct transaction under the same WOTS key fails closed!
+	_, err = runBunkerNetCLI(t,
+		"account", "exec",
+		"--account", createEnv.Message.AccountEVM,
+		"--to", recipient.Hex(),
+		"--amount", "4",
+		"--account-nonce", "0",
+		"--cipher", "abc",
+		"--seed-file", abcSeedFile,
+		"--offline",
+	)
+	r.NoError(err)
+
+	output.Format = ""
+	_, err = runBunkerNetCLI(t,
+		"account", "exec",
+		"--account", createEnv.Message.AccountEVM,
+		"--to", recipient.Hex(),
+		"--amount", "1",
+		"--seed-file", abcSeedFile,
+	)
+	r.ErrorContains(err, "one-time signature")
+	output.Format = "json"
 
 	// 7. `account rotate` to ML-DSA-44 using --recovery-seed-file, then `account batch` + `account deploy` using auto-detected ml_dsa_44!
 	out, err = runBunkerNetCLI(t,
@@ -548,4 +605,106 @@ func TestRPCClientCloseAndTimeout(t *testing.T) {
 	defer cancel()
 	_, ok := ctx.Deadline()
 	r.True(ok, "rpcContext must enforce a non-zero deadline")
+}
+
+type fakeBunkerAPIClient struct {
+	iotexapi.APIServiceClient
+	seenAccountAddr    string
+	seenEstimateCaller string
+	seenSentAction     *iotextypes.Action
+	hangSendAction     bool
+}
+
+func (f *fakeBunkerAPIClient) GetChainMeta(ctx context.Context, _ *iotexapi.GetChainMetaRequest, _ ...grpc.CallOption) (*iotexapi.GetChainMetaResponse, error) {
+	return &iotexapi.GetChainMetaResponse{
+		ChainMeta: &iotextypes.ChainMeta{
+			ChainID: 3,
+			Height:  100,
+		},
+	}, nil
+}
+
+func (f *fakeBunkerAPIClient) GetAccount(ctx context.Context, req *iotexapi.GetAccountRequest, _ ...grpc.CallOption) (*iotexapi.GetAccountResponse, error) {
+	f.seenAccountAddr = req.GetAddress()
+	return &iotexapi.GetAccountResponse{
+		AccountMeta: &iotextypes.AccountMeta{
+			Address:      req.GetAddress(),
+			Balance:      "100000000000000000000",
+			PendingNonce: 7,
+		},
+	}, nil
+}
+
+func (f *fakeBunkerAPIClient) EstimateActionGasConsumption(ctx context.Context, req *iotexapi.EstimateActionGasConsumptionRequest, _ ...grpc.CallOption) (*iotexapi.EstimateActionGasConsumptionResponse, error) {
+	f.seenEstimateCaller = req.GetCallerAddress()
+	if strings.HasPrefix(req.GetCallerAddress(), "hdw::") {
+		return nil, fmt.Errorf("invalid caller address %q", req.GetCallerAddress())
+	}
+	return &iotexapi.EstimateActionGasConsumptionResponse{Gas: 250000}, nil
+}
+
+func (f *fakeBunkerAPIClient) SendAction(ctx context.Context, req *iotexapi.SendActionRequest, _ ...grpc.CallOption) (*iotexapi.SendActionResponse, error) {
+	if f.hangSendAction {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	f.seenSentAction = req.GetAction()
+	return &iotexapi.SendActionResponse{ActionHash: "0123456789abcdef"}, nil
+}
+
+func TestRPCClientBoundedBroadcastAndHDWalletEstimation(t *testing.T) {
+	r := require.New(t)
+
+	prvKey, err := iotexcrypto.GenerateKey()
+	r.NoError(err)
+	privBytes := prvKey.Bytes()
+	hdwIoAddr := prvKey.PublicKey().Address().String()
+	prvKey.Zero()
+
+	mockAPI := &fakeBunkerAPIClient{}
+	cmd := newAccountExecCmd()
+	defer func() {
+		_ = cmd.Flags().Set("gas-limit", "20000000")
+		_ = cmd.Flags().Set("signer", "")
+		_ = cmd.Flags().Set("assume-yes", "false")
+	}()
+	r.NoError(cmd.Flags().Set("gas-limit", "0"))
+	r.NoError(cmd.Flags().Set("signer", "hdw::44'/304'/0'/0/0"))
+	r.NoError(cmd.Flags().Set("assume-yes", "true"))
+
+	var seenKeyTargets []string
+	rc := &rpcClient{
+		api:        mockAPI,
+		rpcTimeout: 100 * time.Millisecond,
+		keyLoader: func(signerStr, _ string) (iotexcrypto.PrivateKey, error) {
+			seenKeyTargets = append(seenKeyTargets, signerStr)
+			return iotexcrypto.BytesToPrivateKey(privBytes)
+		},
+	}
+	rc.applyWriteFlags(cmd)
+
+	target := common.HexToAddress("0xabcdefabcdefabcdefabcdefabcdefabcdefabcd")
+	res, err := rc.SendExecution(target, big.NewInt(0), []byte{0xde, 0xad, 0xbe, 0xef})
+	r.NoError(err)
+	r.NotNil(res)
+	r.Equal("0123456789abcdef", res.TxHash)
+	r.Equal([]string{"hdw::44'/304'/0'/0/0"}, seenKeyTargets)
+	r.Equal(hdwIoAddr, mockAPI.seenAccountAddr, "GetAccount must use resolved io1 address, not hdw::...")
+	r.Equal(hdwIoAddr, mockAPI.seenEstimateCaller, "EstimateActionGasConsumption must use resolved io1 CallerAddress, not hdw::...")
+	r.NotNil(mockAPI.seenSentAction)
+	r.Equal(uint64(250000), mockAPI.seenSentAction.GetCore().GetGasLimit())
+	r.Equal(uint64(7), mockAPI.seenSentAction.GetCore().GetNonce())
+	r.NotEmpty(mockAPI.seenSentAction.GetSignature())
+	expTo, err := address.FromBytes(target.Bytes())
+	r.NoError(err)
+	r.Equal(expTo.String(), mockAPI.seenSentAction.GetCore().GetExecution().GetContract())
+
+	// Hung SendAction must fail promptly on bounded rpcTimeout rather than blocking forever.
+	mockAPI.hangSendAction = true
+	rc.cachedSigner = nil
+	start := time.Now()
+	_, err = rc.SendExecution(target, big.NewInt(0), []byte{0xaa})
+	r.Error(err)
+	r.Less(time.Since(start), 2*time.Second)
+	r.Contains(err.Error(), "deadline exceeded")
 }
