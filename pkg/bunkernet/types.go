@@ -13,6 +13,7 @@ import (
 	"errors"
 	"math/big"
 	"sync"
+	"sync/atomic"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -49,27 +50,28 @@ func IsPrecompileAddress(addr common.Address) bool {
 }
 
 const (
-	BunkerNetEVMChainID       = uint64(4691)
-	BunkerNetNativeChainID    = uint32(3)
-	MainnetEVMChainID         = uint64(4689)
-	SchemeSLHDSA192s          = uint16(0x0012)
-	NativeGasSLHDSA192s       = uint64(255000)
-	AnchorDelayBlocks         = 24
-	MinRevealBlocks           = 24
-	MaxRevealBlocks           = 1440
-	MaxActiveCommitsPerVault  = 16
-	MaxBackersPerVault        = 256
-	MaxTranchesPerVault       = 256
-	MinLockBlocks             = 1036800
-	BlocksPerDay              = 34560
-	GraduationMinBlocks       = 6220800
-	OptimisticPromotionWindow = 403200
-	CanaryQuarantineThreshold = 8
-	CanaryReadinessThreshold  = 17
-	CircuitBreakerQuorum      = 17
-	ActiveDelegateCount       = 24
-	MinBountyDaysCombiner     = 180000000
-	MinBountyDaysActive       = 540000000
+	BunkerNetEVMChainID               = uint64(4691)
+	BunkerNetNativeChainID            = uint32(3)
+	MainnetEVMChainID                 = uint64(4689)
+	SchemeSLHDSA192s                  = uint16(0x0012)
+	NativeGasSLHDSA192s               = uint64(255000)
+	AnchorDelayBlocks                 = 24
+	MinRevealBlocks                   = 24
+	MaxRevealBlocks                   = 1440
+	MaxActiveCommitsPerVault          = 16
+	MaxBackersPerVault                = 256
+	MaxTranchesPerVault               = 256
+	MaxActiveQualifiedVaultsPerScheme = 128
+	MinLockBlocks                     = 1036800
+	BlocksPerDay                      = 34560
+	GraduationMinBlocks               = 6220800
+	OptimisticPromotionWindow         = 403200
+	CanaryQuarantineThreshold         = 8
+	CanaryReadinessThreshold          = 17
+	CircuitBreakerQuorum              = 17
+	ActiveDelegateCount               = 24
+	MinBountyDaysCombiner             = 180000000
+	MinBountyDaysActive               = 540000000
 )
 
 type SchemeKind uint8
@@ -364,24 +366,44 @@ func (b *SandboxBudget) Refund(unused uint64) {
 	b.used -= unused
 }
 
+type transcriptKind uint8
+
+const (
+	transcriptRV64IM transcriptKind = iota + 1
+	transcriptSLHDSA
+)
+
+type transcriptEntry struct {
+	kind transcriptKind
+	key  common.Hash
+	res  rv64im.Result
+}
+
 // SandboxCallGuard coordinates RequiredGas and Run for a single precompile call
-// so SandboxBudget is debited once per logical call while replaying cached results.
+// so SandboxBudget is debited once per logical call while replaying transcripts.
 type SandboxCallGuard struct {
-	mu        sync.Mutex
-	inputHash common.Hash
-	hasLimit  bool
-	gasLimit  uint64
-	metered   bool
-	budgetErr error
+	mu         sync.Mutex
+	inputHash  common.Hash
+	hasLimit   bool
+	gasLimit   uint64
+	metered    bool
+	budgetErr  error
+	transcript []transcriptEntry
+	replayHits atomic.Uint64
 }
 
 type execLimiter struct {
+	guard         *SandboxCallGuard
 	budget        *SandboxBudget
 	hasLimit      bool
 	remainingCall uint64
 	callLimit     uint64
 	callExhausted bool
 	budgetErr     error
+	recording     bool
+	replaying     bool
+	replayIdx     int
+	transcript    []transcriptEntry
 }
 
 func newExecLimiter(budget *SandboxBudget, hasLimit bool, gasLimit uint64, baseCost uint64) *execLimiter {
@@ -395,6 +417,41 @@ func newExecLimiter(budget *SandboxBudget, hasLimit bool, gasLimit uint64, baseC
 		remainingCall: rem,
 		callLimit:     gasLimit,
 	}
+}
+
+func (l *execLimiter) record(kind transcriptKind, key common.Hash, res rv64im.Result) {
+	if l == nil || !l.recording {
+		return
+	}
+	l.transcript = append(l.transcript, transcriptEntry{kind: kind, key: key, res: res})
+}
+
+func (l *execLimiter) replay(kind transcriptKind, key common.Hash) (rv64im.Result, bool) {
+	if l == nil || !l.replaying || l.replayIdx >= len(l.transcript) {
+		return rv64im.Result{}, false
+	}
+	e := l.transcript[l.replayIdx]
+	if e.kind != kind || e.key != key {
+		return rv64im.Result{}, false
+	}
+	l.replayIdx++
+	if l.guard != nil {
+		l.guard.replayHits.Add(1)
+	}
+	if l.hasLimit {
+		if e.res.GasUsed > l.remainingCall {
+			l.remainingCall = 0
+		} else {
+			l.remainingCall -= e.res.GasUsed
+		}
+	}
+	if e.res.Trap == ErrOutOfBudget {
+		l.budgetErr = ErrOutOfBudget
+	}
+	if e.res.Trap == rv64im.ErrOutOfGas {
+		l.callExhausted = true
+	}
+	return e.res, true
 }
 
 func (l *execLimiter) canAffordFixed(cost uint64) bool {
@@ -433,9 +490,13 @@ func (g *SandboxCallGuard) beginRequiredGas(budget *SandboxBudget, input []byte,
 		g.gasLimit = gasLimit
 		g.metered = false
 		g.budgetErr = nil
+		g.transcript = nil
 		g.mu.Unlock()
 	}
-	return newExecLimiter(budget, hasLimit, gasLimit, baseCost)
+	lim := newExecLimiter(budget, hasLimit, gasLimit, baseCost)
+	lim.guard = g
+	lim.recording = true
+	return lim
 }
 
 func (g *SandboxCallGuard) endRequiredGas(lim *execLimiter, returnedGas uint64) {
@@ -447,6 +508,7 @@ func (g *SandboxCallGuard) endRequiredGas(lim *execLimiter, returnedGas uint64) 
 	if !lim.callExhausted && (!lim.hasLimit || returnedGas <= lim.callLimit) {
 		g.metered = true
 		g.budgetErr = lim.budgetErr
+		g.transcript = lim.transcript
 	}
 }
 
@@ -460,12 +522,19 @@ func (g *SandboxCallGuard) beginRun(budget *SandboxBudget, input []byte, hasLimi
 	if g.metered && g.inputHash == h && g.hasLimit == hasLimit && g.gasLimit == gasLimit {
 		g.metered = false
 		err := g.budgetErr
+		transcript := g.transcript
 		g.budgetErr = nil
-		// Budget was already metered during RequiredGas for this exact call.
-		return newExecLimiter(nil, hasLimit, gasLimit, 0), err
+		g.transcript = nil
+		// Budget was already metered and results recorded during RequiredGas.
+		lim := newExecLimiter(nil, hasLimit, gasLimit, 0)
+		lim.guard = g
+		lim.replaying = true
+		lim.transcript = transcript
+		return lim, err
 	}
 	g.metered = false
 	g.budgetErr = nil
+	g.transcript = nil
 	return newExecLimiter(budget, hasLimit, gasLimit, 0), nil
 }
 
@@ -474,14 +543,22 @@ func runSandboxMetered(lim *execLimiter, code, frame []byte, naturalCap uint64, 
 		return rv64im.Result{GasUsed: rv64im.GasBase, Trap: ErrInvalidInput}
 	}
 	setupGas := rv64im.SetupGas(len(code), len(frame))
-	minNeeded := naturalCap
 	floorGas := max(setupGas, uint64(rv64im.GasBase))
-	if minNeeded > floorGas {
-		minNeeded = floorGas
+	if naturalCap < setupGas {
+		return rv64im.Result{GasUsed: floorGas, Trap: ErrInvalidInput}
 	}
-	if lim != nil && lim.hasLimit && lim.remainingCall < minNeeded {
+	var tKey common.Hash
+	if lim != nil && (lim.recording || lim.replaying) {
+		tKey = SlotKey([]byte("rv64:"), u32(uint32(len(code))), code, u32(uint32(len(frame))), frame, u64(naturalCap))
+		if res, ok := lim.replay(transcriptRV64IM, tKey); ok {
+			return res
+		}
+	}
+	if lim != nil && lim.hasLimit && lim.remainingCall < floorGas {
 		lim.callExhausted = true
-		return rv64im.Result{GasUsed: minNeeded, Trap: rv64im.ErrOutOfGas}
+		res := rv64im.Result{GasUsed: floorGas, Trap: rv64im.ErrOutOfGas}
+		lim.record(transcriptRV64IM, tKey, res)
+		return res
 	}
 	if err := rv64im.ValidateCode(code); err != nil {
 		return rv64im.Result{GasUsed: rv64im.GasBase, Trap: err}
@@ -495,9 +572,11 @@ func runSandboxMetered(lim *execLimiter, code, frame []byte, naturalCap uint64, 
 	budgetCapped := false
 	if lim != nil && lim.budget != nil {
 		rem := lim.budget.Remaining()
-		if rem < minNeeded || rem == 0 {
+		if rem < floorGas || rem == 0 {
 			lim.budgetErr = ErrOutOfBudget
-			return rv64im.Result{GasUsed: minNeeded, Trap: ErrOutOfBudget}
+			res := rv64im.Result{GasUsed: floorGas, Trap: ErrOutOfBudget}
+			lim.record(transcriptRV64IM, tKey, res)
+			return res
 		}
 		if rem < execCap {
 			execCap = rem
@@ -505,7 +584,9 @@ func runSandboxMetered(lim *execLimiter, code, frame []byte, naturalCap uint64, 
 		}
 		if !lim.budget.TryReserve(execCap) {
 			lim.budgetErr = ErrOutOfBudget
-			return rv64im.Result{GasUsed: minNeeded, Trap: ErrOutOfBudget}
+			res := rv64im.Result{GasUsed: floorGas, Trap: ErrOutOfBudget}
+			lim.record(transcriptRV64IM, tKey, res)
+			return res
 		}
 	}
 	res := cache.Execute(code, frame, execCap)
@@ -528,11 +609,13 @@ func runSandboxMetered(lim *execLimiter, code, frame []byte, naturalCap uint64, 
 				lim.budgetErr = ErrOutOfBudget
 			}
 			res.Trap = ErrOutOfBudget
+			lim.record(transcriptRV64IM, tKey, res)
 			return res
 		}
 		if callCapped && lim != nil {
 			lim.callExhausted = true
 		}
 	}
+	lim.record(transcriptRV64IM, tKey, res)
 	return res
 }

@@ -58,6 +58,30 @@ func (p *BountyVaultRegistry) RequiredGas(input []byte) uint64 {
 		return rv64im.GasBase
 	}
 	gas := basePrecompileGas(m.StateMutability == "view", len(input))
+	if p.Backend != nil {
+		switch m.Name {
+		case "schemeSurvivedBountyBlocks", "advanceExposure", "createSignatureVault", "createHashVault":
+			gas += activeQualifiedVaultCount(p.Backend, a[0].(uint16)) * exposureVaultReadGas
+		case "topUpBounty", "withdrawExpiredVault", "submitAttackTicket", "revealBreak":
+			meta := DecodeUint64(p.Backend.GetState(AddrBountyVault, keyVaultMeta(a[0].(uint64))))
+			if meta&(1<<32) != 0 {
+				gas += activeQualifiedVaultCount(p.Backend, uint16(meta&0xffff)) * exposureVaultReadGas
+			}
+		case "pendingCredit":
+			cnt := DecodeUint64(p.Backend.GetState(AddrBountyVault, keyCreditUnlockCount(a[0].(common.Address))))
+			gas += cnt * creditScanGasPerSlot
+		case "claimCredit":
+			cnt := DecodeUint64(p.Backend.GetState(AddrBountyVault, keyCreditUnlockCount(p.Context.Caller)))
+			gas += min(cnt, uint64(maxClaimScanBatch)) * creditScanGasPerSlot
+		case "claimCreditRange":
+			cnt := DecodeUint64(p.Backend.GetState(AddrBountyVault, keyCreditUnlockCount(p.Context.Caller)))
+			start := a[0].(uint64)
+			if start < cnt {
+				avail := min(cnt-start, min(a[1].(uint64), uint64(maxClaimScanBatch)))
+				gas += avail * creditScanGasPerSlot
+			}
+		}
+	}
 	if p.Context.HasGasLimit && p.Context.GasLimit < gas {
 		return gas
 	}
@@ -142,6 +166,9 @@ func (p *BountyVaultRegistry) RequiredGas(input []byte) uint64 {
 			}
 		}
 	case "submitAttackTicket", "revealBreak":
+		if m.Name == "submitAttackTicket" && value(p.Context).Cmp(MinAttackTicketFee) < 0 {
+			break
+		}
 		vid := a[0].(uint64)
 		tr, err := newTransition(p.Backend, p.Context)
 		if err != nil {
@@ -256,6 +283,14 @@ func (p *BountyVaultRegistry) Run(input []byte) ([]byte, error) {
 		out = []any{id}
 	case "claimCredit":
 		e = t.claim()
+	case "claimCreditRange":
+		paid, err := t.claimRange(a[0].(uint64), a[1].(uint64), false)
+		e = err
+		out = []any{paid}
+	case "advanceExposure":
+		h, err := t.advanceExposure(a[0].(uint16), ^uint64(0), a[1].(uint64))
+		e = err
+		out = []any{h}
 	case "pendingCredit":
 		n, err := PendingCredit(p.Backend, a[0].(common.Address))
 		e = err
@@ -283,6 +318,11 @@ func (p *BountyVaultRegistry) Run(input []byte) ([]byte, error) {
 				t.markTotalsDirty()
 				t.totals.B.Add(t.totals.B, val)
 				if v.Record.LockUntilBlock-p.Backend.BlockNumber() >= MinLockBlocks {
+					if v.Qualified && p.Backend.BlockNumber() > 0 {
+						if _, err := t.advanceExposure(v.Record.SchemeId, p.Backend.BlockNumber()-1, 0); err != nil {
+							return nil, err
+						}
+					}
 					if !addTranche(&v.Tranches, val, p.Backend.BlockNumber()) {
 						return nil, ErrInvalidInput
 					}
@@ -398,6 +438,11 @@ func (p *BountyVaultRegistry) Run(input []byte) ([]byte, error) {
 				return nil, ErrInvalidInput
 			}
 			v.Record.Status = Withdrawn
+			if v.Qualified && p.Backend.BlockNumber() > 0 {
+				if _, e = t.advanceExposure(v.Record.SchemeId, p.Backend.BlockNumber()-1, 0); e != nil {
+					return nil, e
+				}
+			}
 			withdrawnAmount := new(big.Int).Set(v.Record.BountyBalance)
 			t.markTotalsDirty()
 			t.totals.B.Sub(t.totals.B, withdrawnAmount)
@@ -614,7 +659,9 @@ func (t *transition) createVault(id uint16, mode ChallengeMode, lock, anchor uin
 	t.vaults[vid] = &v
 	t.dirtyVaults[vid] = true
 	if v.Qualified {
-		t.addQualifiedVault(id, vid)
+		if e = t.addActiveQV(id, vid); e != nil {
+			return 0, e
+		}
 	}
 	t.event(AddrBountyVault, "VaultCreated(uint64,uint16,uint8,address,uint256,uint64)", []common.Hash{EncodeUint64(v.Record.VaultId), EncodeUint64(uint64(id)), EncodeAddress(t.ctx.Caller)}, arguments("uint8", "uint256", "uint64"), uint8(mode), value(t.ctx), lock)
 	return v.Record.VaultId, nil
@@ -810,6 +857,11 @@ func (t *transition) proofWithGas(v *vaultState, proof []byte) (bool, uint64, er
 }
 
 func (t *transition) breakVault(v *vaultState, winning uint64) error {
+	if v.Qualified && t.s.BlockNumber() > 0 {
+		if _, e := t.advanceExposure(v.Record.SchemeId, t.s.BlockNumber()-1, 0); e != nil {
+			return e
+		}
+	}
 	var winningCommitBlock uint64
 	if winning != 0 {
 		if c, _ := findCommit(&v.Slots, winning); c != nil {

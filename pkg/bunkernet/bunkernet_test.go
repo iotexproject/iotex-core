@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"math/big"
 	"os"
+	"sort"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -222,11 +223,19 @@ func TestSandboxRealModules(t *testing.T) {
 	_, e := p.Run([]byte{1})
 	require.Error(t, e)
 	code := module(t, "canary_hash")
+	pLow := &SandboxPrecompile{}
 	input, _ := PackSandboxCall("execute", code, []byte{}, uint64(10))
-	out, e := p.Run(input)
+	_, e = pLow.Run(input)
+	require.ErrorIs(t, e, ErrInvalidInput)
+	require.False(t, pLow.local.entries[0].set, "undersized gas ceiling must reject before entering SandboxCache")
+	setupFloor := rv64im.SetupGas(len(code), 0)
+	require.GreaterOrEqual(t, pLow.RequiredGas(input), setupFloor)
+
+	subIn, _ := PackSandboxCall("execute", code, []byte{}, setupFloor+10)
+	out, e := p.Run(subIn)
 	require.NoError(t, e)
 	require.Equal(t, byte(0), out[31])
-	require.EqualValues(t, 10, p.RequiredGas(input))
+	require.EqualValues(t, setupFloor+10, p.RequiredGas(subIn))
 }
 func TestPQVerifierNativeAndRegistered(t *testing.T) {
 	m := newMemory()
@@ -1317,4 +1326,381 @@ func TestBrokenCanaryExcludedFromReadinessAndEpochSnapshotFrozen(t *testing.T) {
 	m.Height = baseH + 600
 	mustCall(t, m, AddrBountyVault, bigOwner, nil, "claimCredit")
 	assertMoney(t, rau(600), m.GetBalance(bigOwner))
+}
+
+func bruteForceExposure(s StateBackend, vids []uint64, id uint16, since uint64) (uint64, *big.Int, error) {
+	t, err := newTransition(s, CallContext{To: AddrBountyVault, ReadOnly: true})
+	if err != nil {
+		return 0, nil, err
+	}
+	var events []exposureEvent
+	for _, vid := range vids {
+		v, err := t.loadVault(vid)
+		if err != nil || v == nil || v.Record.SchemeId != id || !v.Qualified {
+			continue
+		}
+		end := t.end(v)
+		for _, tr := range v.Tranches {
+			start := max(since, tr.Start)
+			if end <= start || v.Record.LockUntilBlock < tr.Start || v.Record.LockUntilBlock-tr.Start < MinLockBlocks {
+				continue
+			}
+			events = append(events, exposureEvent{start, new(big.Int).Set(tr.Amount), 1}, exposureEvent{end, new(big.Int).Neg(tr.Amount), -1})
+		}
+	}
+	sort.SliceStable(events, func(i, j int) bool { return events[i].Height < events[j].Height })
+	amount, integral := zero(), zero()
+	var blocks, last uint64
+	count := 0
+	for _, ev := range events {
+		span := ev.Height - last
+		if count > 0 {
+			blocks, err = addHeight(blocks, span)
+			if err != nil {
+				return 0, nil, err
+			}
+			c := new(big.Int).Set(amount)
+			if c.Cmp(ExposureCapRau) > 0 {
+				c.Set(ExposureCapRau)
+			}
+			integral.Add(integral, new(big.Int).Mul(c, new(big.Int).SetUint64(span)))
+		}
+		amount.Add(amount, ev.Delta)
+		count += ev.Count
+		last = ev.Height
+	}
+	return blocks, integral, nil
+}
+
+func TestRound2HardeningFixes(t *testing.T) {
+	t.Run("1_sandbox_admission_floor_before_hashing_and_caching", func(t *testing.T) {
+		largeCode := bytes.Repeat([]byte{0x6f, 0x00, 0x00, 0x00}, rv64im.MaxModuleBytes/4)
+		frame := bytes.Repeat([]byte{0x11}, 512)
+		in1, err := PackSandboxCall("execute", largeCode, frame, uint64(1))
+		require.NoError(t, err)
+
+		budget := NewSandboxBudget(rv64im.MaxSandboxGasPerBlockBunkerNet)
+		cache := &SandboxCache{}
+		sb := &SandboxPrecompile{MaxVerifyGas: 25_000_000, Cache: cache, Budget: budget}
+
+		minSetup := rv64im.SetupGas(len(largeCode), len(frame))
+		reqGas := sb.RequiredGas(in1)
+		require.GreaterOrEqual(t, reqGas, minSetup)
+		_, runErr := sb.Run(in1)
+		require.ErrorIs(t, runErr, ErrInvalidInput)
+		require.Zero(t, budget.Used())
+		require.False(t, cache.entries[0].set, "1-gas module must not enter SandboxCache")
+
+		// Oversized input with EVM GasLimit below admission floor rejects BEFORE decoding/caching.
+		validCeilingIn, err := PackSandboxCall("execute", largeCode, frame, uint64(5_000_000))
+		require.NoError(t, err)
+		sbLowLimit := &SandboxPrecompile{
+			MaxVerifyGas: 25_000_000,
+			Cache:        cache,
+			Budget:       budget,
+			HasGasLimit:  true,
+			GasLimit:     2_500,
+		}
+		reqLow := sbLowLimit.RequiredGas(validCeilingIn)
+		require.Greater(t, reqLow, uint64(2_500))
+		_, runErr = sbLowLimit.Run(validCeilingIn)
+		require.ErrorIs(t, runErr, rv64im.ErrOutOfGas)
+		require.Zero(t, budget.Used())
+		require.False(t, cache.entries[0].set)
+	})
+
+	t.Run("2_checkpointed_exposure_prunes_settled_and_meters_queries", func(t *testing.T) {
+		m := newMemory()
+		id := register(t, m, "canary_hash", Hash)
+		var allVIDs []uint64
+
+		// Create and withdraw 140 sequential/overlapping qualified vaults (> MaxActiveQualifiedVaultsPerScheme=128)
+		// to verify settled vaults prune cleanly into checkpoint and active count stays bounded.
+		for i := 0; i < 140; i++ {
+			lock := m.Height + MinLockBlocks + 100
+			vid := hashVault(t, m, id, HashCollision, rau(1_000_000), lock)
+			allVIDs = append(allVIDs, vid)
+			if i%3 == 0 {
+				m.advance(500)
+				mustCall(t, m, AddrBountyVault, creator, rau(1_000_000), "topUpBounty", vid)
+			}
+			m.Height = lock + 1
+			m.Finalized = m.Height
+			mustCall(t, m, AddrBountyVault, creator, nil, "withdrawExpiredVault", vid)
+			// Batch advance past lock to retire the withdrawn vault immediately.
+			m.advance(2)
+			mustCall(t, m, AddrBountyVault, creator, nil, "advanceExposure", id, uint64(16))
+		}
+		require.Zero(t, activeQualifiedVaultCount(m, id), "all retired vaults must prune from activeQV")
+
+		// Add 2 overlapping active vaults and top up one, plus promote Tier0 -> Tier1 and verify TierSince tracking.
+		lockA := m.Height + GraduationMinBlocks + 2*OptimisticPromotionWindow + 1000
+		vidA := hashVault(t, m, id, HashCollision, rau(2_000_000), lockA)
+		allVIDs = append(allVIDs, vidA)
+		m.advance(200_000)
+		lockB := m.Height + GraduationMinBlocks + 2*OptimisticPromotionWindow + 2000
+		vidB := hashVault(t, m, id, HashCollision, rau(2_000_000), lockB)
+		allVIDs = append(allVIDs, vidB)
+		m.advance(100_000)
+		mustCall(t, m, AddrBountyVault, creator, rau(500_000), "topUpBounty", vidA)
+		m.advance(GraduationMinBlocks)
+
+		trCheck, err := newTransition(m, CallContext{To: AddrBountyVault, ReadOnly: true})
+		require.NoError(t, err)
+		gotB0, gotI0, err := trCheck.exposure(id, 0)
+		require.NoError(t, err)
+		wantB0, wantI0, err := bruteForceExposure(m, allVIDs, id, 0)
+		require.NoError(t, err)
+		require.Equal(t, wantB0, gotB0)
+		assertMoney(t, wantI0, gotI0)
+
+		// Promote Tier0 -> Tier1 and check exposure(id, TierUpdatedBlock) after advancing further.
+		mustCall(t, m, AddrCipherRegistry, creator, PromotionBond, "proposePromotion", id, uint8(Tier1Combiner), [32]byte{2})
+		m.advance(OptimisticPromotionWindow)
+		mustCall(t, m, AddrCipherRegistry, attacker, nil, "finalizePromotion", id)
+		sRec, err := GetScheme(m, id)
+		require.NoError(t, err)
+		m.advance(500_000)
+
+		trTier, err := newTransition(m, CallContext{To: AddrBountyVault, ReadOnly: true})
+		require.NoError(t, err)
+		gotTierB, _, err := trTier.exposure(id, sRec.TierUpdatedBlock)
+		require.NoError(t, err)
+		wantTierB, _, err := bruteForceExposure(m, allVIDs, id, sRec.TierUpdatedBlock)
+		require.NoError(t, err)
+		require.Equal(t, wantTierB, gotTierB)
+
+		// Metered view and mutation gas scale with active vaults BEFORE loading records.
+		survCall, err := PackVaultCall("schemeSurvivedBountyBlocks", id)
+		require.NoError(t, err)
+		lowGasVault := &BountyVaultRegistry{Backend: m, Context: CallContext{To: AddrBountyVault, ReadOnly: true, HasGasLimit: true, GasLimit: 5_576}}
+		require.Greater(t, lowGasVault.RequiredGas(survCall), uint64(5_576))
+
+		// Create 8 more active qualified vaults (10 active total) and verify mutating scan paths
+		// (topUpBounty, withdrawExpiredVault, submitAttackTicket, revealBreak) meter >= 10 * exposureVaultReadGas.
+		for j := 0; j < 8; j++ {
+			l := m.Height + GraduationMinBlocks + 2*OptimisticPromotionWindow + 5000 + uint64(j)
+			conf := ChallengeConfigHash(id, creator, l, HashCollision, nil, []byte{byte(j + 1)})
+			b := mustCall(t, m, AddrBountyVault, creator, nil, "reserveChallenge", conf)
+			anc := new(big.Int).SetBytes(b).Uint64()
+			m.advance(25)
+			mustCall(t, m, AddrBountyVault, creator, rau(10_000), "createHashVault", id, uint8(HashCollision), l, anc, []byte{byte(j + 1)}, artifactURI)
+		}
+		for _, mc := range []struct {
+			name string
+			args []any
+		}{
+			{"topUpBounty", []any{vidA}},
+			{"withdrawExpiredVault", []any{vidA}},
+			{"submitAttackTicket", []any{vidA, []byte("bad")}},
+			{"revealBreak", []any{vidA, uint64(1), [32]byte{}, []byte("bad")}},
+		} {
+			cbScan := &countingBackend{StateBackend: m}
+			in, mErr := PackVaultCall(mc.name, mc.args...)
+			require.NoError(t, mErr)
+			vLow := &BountyVaultRegistry{Backend: cbScan, Context: CallContext{To: AddrBountyVault, Caller: creator, Value: MinAttackTicketFee, HasGasLimit: true, GasLimit: 35_000}}
+			require.Greater(t, vLow.RequiredGas(in), uint64(35_000), mc.name)
+			require.LessOrEqual(t, cbScan.reads, uint64(2), "%s must reject underfunded gas before reading vaults", mc.name)
+		}
+	})
+
+	t.Run("3_consolidated_keyed_credits_and_paginated_claims", func(t *testing.T) {
+		m := newMemory()
+		owner := common.HexToAddress("0xfeed01")
+		m.Balances[AddrBountyVault] = rau(10_000)
+
+		tr, err := newTransition(m, CallContext{Caller: owner, To: AddrBountyVault})
+		require.NoError(t, err)
+		tr.markTotalsDirty()
+		tr.totals.D = rau(1_699)
+		// 500 awards at the SAME future unlockBlock must consolidate into 1 index entry!
+		sameUnlock := m.Height + 5000
+		for i := 0; i < 500; i++ {
+			require.NoError(t, tr.award(owner, rau(1), sameUnlock))
+		}
+		// Add 1,099 more distinct unlock heights: [1..1024] locked at +10000, [1025..1099] unlock soon at +50.
+		for i := uint64(0); i < 1024; i++ {
+			require.NoError(t, tr.award(owner, rau(1), m.Height+10000+i))
+		}
+		for i := uint64(0); i < 175; i++ {
+			require.NoError(t, tr.award(owner, rau(1), m.Height+50+i))
+		}
+		require.NoError(t, tr.commit())
+		// Total distinct future heights = 1 + 1024 + 175 = 1200 (NOT 1700!).
+		require.Equal(t, uint64(1200), DecodeUint64(m.GetState(AddrBountyVault, keyCreditUnlockCount(owner))))
+
+		// O(1) subsequent award at existing unlock reads only 1-2 slots regardless of 1200 stored entries.
+		cb := &countingBackend{StateBackend: m}
+		trOne, err := newTransition(cb, CallContext{Caller: owner, To: AddrBountyVault})
+		require.NoError(t, err)
+		trOne.markTotalsDirty()
+		trOne.totals.D.Add(trOne.totals.D, rau(10))
+		require.NoError(t, trOne.award(owner, rau(10), sameUnlock))
+		require.NoError(t, trOne.commit())
+		require.Less(t, cb.reads, uint64(15))
+
+		// pendingCredit RequiredGas scales linearly with 1200 entries and fails OOG at 5,576 gas BEFORE scanning.
+		cbPending := &countingBackend{StateBackend: m}
+		pendIn, err := PackVaultCall("pendingCredit", owner)
+		require.NoError(t, err)
+		pendLow := &BountyVaultRegistry{Backend: cbPending, Context: CallContext{To: AddrBountyVault, ReadOnly: true, HasGasLimit: true, GasLimit: 5_576}}
+		require.Greater(t, pendLow.RequiredGas(pendIn), uint64(2_400_000))
+		require.LessOrEqual(t, cbPending.reads, uint64(2), "undersized pendingCredit must not scan entries")
+
+		// Mature [1025..1199] while [0..1024] remain locked.
+		m.advance(500)
+
+		// Wrapped start index (start >= cnt) must fail cleanly without wrapping around to scan entries.
+		wrapIn, err := PackVaultCall("claimCreditRange", uint64(1200), uint64(100))
+		require.NoError(t, err)
+		_, wrapErr := call(m, AddrBountyVault, owner, nil, "claimCreditRange", uint64(1200), uint64(100))
+		require.ErrorIs(t, wrapErr, ErrInvalidInput)
+		_ = wrapIn
+
+		// Ordinary cursor-based claimCredit() persists cursor past a locked 1,024-entry page so page 2 claims cleanly!
+		mustCall(t, m, AddrBountyVault, owner, nil, "claimCredit")
+		assertMoney(t, zero(), m.GetBalance(owner))
+		require.Equal(t, uint64(1024), DecodeUint64(m.GetState(AddrBountyVault, keyCreditCursor(owner))))
+		mustCall(t, m, AddrBountyVault, owner, nil, "claimCredit")
+		assertMoney(t, rau(175), m.GetBalance(owner))
+
+		// Advance past all remaining lock heights (>11123) and test bounded explicit claimCreditRange(1, 500).
+		m.advance(12000)
+		rngOut := mustCall(t, m, AddrBountyVault, owner, nil, "claimCreditRange", uint64(1), uint64(500))
+		assertMoney(t, rau(500), new(big.Int).SetBytes(rngOut))
+		assertMoney(t, rau(675), m.GetBalance(owner))
+	})
+
+	t.Run("4_invocation_transcript_replay_budget_clamped_and_slhdsa", func(t *testing.T) {
+		m := newMemory()
+		d := sha256.Sum256([]byte("transcript-msg"))
+		sk, pk := wotsKeygen(d)
+		sig := wotsSign(sk, d)
+		id := register(t, m, "wots_sha256", Signature)
+		pqIn, err := PackPQInput(id, pk[:], d[:], sig)
+		require.NoError(t, err)
+
+		// Budget-clamped execution: budget remaining = singleGas+50,000 < naturalCap 5,000,000.
+		singleGas := (&PQVerifier{Backend: m, IsBunkerNet: true}).RequiredGas(pqIn)
+		budgetLimit := singleGas + 50_000
+		require.Less(t, budgetLimit, uint64(5_000_000))
+		cache := &SandboxCache{}
+		budget := NewSandboxBudget(budgetLimit)
+		p := &PQVerifier{Backend: m, IsBunkerNet: true, Cache: cache, Budget: budget, HasGasLimit: true, GasLimit: 4_500_000}
+		reqGas := p.RequiredGas(pqIn)
+		require.Equal(t, singleGas, reqGas)
+		require.Less(t, reqGas, budgetLimit)
+		usedAfterReq := budget.Used()
+		require.Equal(t, reqGas, usedAfterReq)
+
+		// Corrupt cache under naturalCap=5,000,000; true transcript replay ignores cache and never re-executes!
+		code, err := loadModuleCode(m, id)
+		require.NoError(t, err)
+		frame, err := rv64im.EncodeInputFrame(rv64im.SelectorVerify, pk[:], d[:], sig)
+		require.NoError(t, err)
+		*cache = SandboxCache{}
+		cache.entries[0] = sandboxEntry{
+			key:      SlotKey(code, frame, u64(5_000_000)),
+			result:   rv64im.Result{Success: true, Valid: false, GasUsed: 4_999_999},
+			codeLen:  len(code),
+			frameLen: len(frame),
+			set:      true,
+		}
+		out, err := p.Run(pqIn)
+		require.NoError(t, err)
+		require.Equal(t, byte(1), out[31])
+		require.Equal(t, usedAfterReq, budget.Used())
+		require.Equal(t, uint64(1), p.localGuard.replayHits.Load())
+
+		// Native SLH-DSA transcript replay avoids second SLH-DSA verify and debits budget once.
+		slhKey, err := signer.NewKeyFromSeeds(pqcrypto.AlgSLHDSA192s, bytes.Repeat([]byte{0x41}, 72))
+		require.NoError(t, err)
+		slhSig, err := slhKey.SignDeterministic(nil, []byte("native-transcript"))
+		require.NoError(t, err)
+		nativeIn, err := PackPQInput(SchemeSLHDSA192s, slhKey.PublicKey().Bytes(), []byte("native-transcript"), slhSig)
+		require.NoError(t, err)
+
+		slhBudget := NewSandboxBudget(500_000)
+		pSLH := &PQVerifier{Backend: m, IsBunkerNet: true, Budget: slhBudget, HasGasLimit: true, GasLimit: 1_000_000}
+		require.Equal(t, NativeGasSLHDSA192s, pSLH.RequiredGas(nativeIn))
+		require.Equal(t, NativeGasSLHDSA192s, slhBudget.Used())
+		out, err = pSLH.Run(nativeIn)
+		require.NoError(t, err)
+		require.Equal(t, byte(1), out[31])
+		require.Equal(t, NativeGasSLHDSA192s, slhBudget.Used())
+		require.Equal(t, uint64(1), pSLH.localGuard.replayHits.Load())
+	})
+
+	t.Run("6_and_7_ecdsa_zero_placeholder_quorum_and_governed_enactment", func(t *testing.T) {
+		m := newMemory()
+		keys := make([]*ecdsa.PrivateKey, 24)
+		for i := range keys {
+			k, err := crypto.ToECDSA(common.LeftPadBytes([]byte{byte(i + 10)}, 32))
+			require.NoError(t, err)
+			keys[i] = k
+			// Unguarded ECDSA slots store 65 zero bytes in AuthPubKey, just like production snapshots.
+			m.Delegates[i] = DelegateKeyInfo{
+				OperatorAddr: crypto.PubkeyToAddress(k.PublicKey),
+				AuthAlgID:    0,
+				AuthPubKey:   make([]byte, 65),
+			}
+		}
+		m.Epoch = 3
+		m.Set = DelegateSetHash(m.Epoch, m.Delegates)
+		m.SnapshotOK = true
+
+		code := module(t, "toy_lattice")
+		rec := SchemeRecord{
+			SchemeId:         0x120,
+			Kind:             Signature,
+			Tier:             Tier2Anchor,
+			CodeHash:         crypto.Keccak256Hash(code),
+			PubKeyMinBytes:   48,
+			PubKeyMaxBytes:   48,
+			SigMaxBytes:      96,
+			MaxVerifyGas:     5_000_000,
+			TierUpdatedBlock: m.Height + 5,
+			MetadataURI:      "sha256:gov-quorum",
+		}
+		deadline := m.Height + 10
+		d := GovernedEnactDigest(m.Chain, rec, rec.TierUpdatedBlock, m.Epoch, m.Set, deadline)
+		sigs := quorum(t, keys, d)
+
+		// Wrong signer (operator mismatch) fails quorum even when 65B zero placeholder is present.
+		badSigs := append([][]byte(nil), sigs...)
+		badSig, err := crypto.Sign(crypto.Keccak256([]byte("\x19Ethereum Signed Message:\n32"), d[:]), keys[20])
+		require.NoError(t, err)
+		badSig[64] += 27
+		badSigs[0] = append([]byte{0}, badSig...)
+		_, err = call(m, AddrCipherRegistry, attacker, nil, "enactGovernedSchemeByQuorum",
+			rec.SchemeId, uint8(rec.Kind), uint8(rec.Tier), code, rec.PubKeyMinBytes, rec.PubKeyMaxBytes, rec.SigMaxBytes,
+			rec.MaxVerifyGas, rec.TierUpdatedBlock, rec.MetadataURI, m.Epoch, m.Set, deadline, badSigs)
+		require.ErrorIs(t, err, ErrUnauthorized)
+
+		// Valid 17/24 ECDSA zero-placeholder quorum enacts 0x120 cleanly.
+		mustCall(t, m, AddrCipherRegistry, attacker, nil, "enactGovernedSchemeByQuorum",
+			rec.SchemeId, uint8(rec.Kind), uint8(rec.Tier), code, rec.PubKeyMinBytes, rec.PubKeyMaxBytes, rec.SigMaxBytes,
+			rec.MaxVerifyGas, rec.TierUpdatedBlock, rec.MetadataURI, m.Epoch, m.Set, deadline, sigs)
+		got, err := GetScheme(m, 0x120)
+		require.NoError(t, err)
+		require.Equal(t, Tier0Shadow, got.Tier)
+		m.advance(5)
+		got, err = GetScheme(m, 0x120)
+		require.NoError(t, err)
+		require.Equal(t, Tier2Anchor, got.Tier)
+
+		// Replay fails cleanly.
+		_, err = call(m, AddrCipherRegistry, attacker, nil, "enactGovernedSchemeByQuorum",
+			rec.SchemeId, uint8(rec.Kind), uint8(rec.Tier), code, rec.PubKeyMinBytes, rec.PubKeyMaxBytes, rec.SigMaxBytes,
+			rec.MaxVerifyGas, rec.TierUpdatedBlock, rec.MetadataURI, m.Epoch, m.Set, deadline, sigs)
+		require.ErrorIs(t, err, ErrUnauthorized)
+
+		// ECDSA zero-placeholder quorum also authenticates quarantineScheme cleanly.
+		qd := QuarantineDigest(m.Chain, got, m.Epoch, m.Set, 0, m.Height+10, [32]byte{9})
+		mustCall(t, m, AddrCipherRegistry, attacker, nil, "quarantineScheme",
+			got.SchemeId, m.Epoch, m.Set, uint64(0), m.Height+10, [32]byte{9}, quorum(t, keys, qd))
+		gotAfter, err := GetScheme(m, 0x120)
+		require.NoError(t, err)
+		require.Equal(t, Tier3Quarantined, gotAfter.Tier)
+	})
 }

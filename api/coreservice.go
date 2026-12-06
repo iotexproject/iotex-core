@@ -2581,6 +2581,9 @@ func (core *coreService) simulateExecution(
 		GetBlockTime:   bcCtx.GetBlockTime,
 		DepositGasFunc: rewarding.DepositGas,
 	})
+	if core.registry != nil {
+		ctx = protocol.WithRegistry(ctx, core.registry)
+	}
 	return evm.SimulateExecution(ctx, ws, addr, elp, opts...)
 }
 

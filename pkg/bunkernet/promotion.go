@@ -83,53 +83,264 @@ func addTranche(tranches *[]tranche, amount *big.Int, start uint64) bool {
 	return true
 }
 
-// exposure scans deterministic interval endpoints across the scheme's indexed
-// qualified vaults, avoiding unscoped full-ledger iteration.
-func (t *transition) exposure(id uint16, since uint64) (uint64, *big.Int, error) {
-	events := []exposureEvent{}
-	for _, vid := range t.qualifiedVaultIDs(id) {
-		v, err := t.loadVault(vid)
-		if err != nil {
-			return 0, nil, err
+// exposureStep advances exposure state (blocks0, integral0, and optional since blocks)
+// across a sorted slice of endpoint events in (last, limit].
+func exposureStep(
+	events []exposureEvent,
+	last uint64,
+	amount *big.Int,
+	count int,
+	blocks0 uint64,
+	integral0 *big.Int,
+	since uint64,
+	blocksSince uint64,
+	limit uint64,
+	hasLimit bool,
+) (uint64, *big.Int, uint64, uint64, *big.Int, int, error) {
+	advanceSpan := func(from, to uint64) error {
+		if to <= from || count <= 0 {
+			return nil
 		}
-		if v == nil || v.Record.SchemeId != id || !v.Qualified {
-			continue
+		span := to - from
+		var e error
+		blocks0, e = addHeight(blocks0, span)
+		if e != nil {
+			return e
 		}
-		end := t.end(v)
-		for _, tr := range v.Tranches {
-			start := max(since, tr.Start)
-			if end <= start || v.Record.LockUntilBlock < tr.Start || v.Record.LockUntilBlock-tr.Start < MinLockBlocks {
-				continue
-			}
-			events = append(events, exposureEvent{start, new(big.Int).Set(tr.Amount), 1}, exposureEvent{end, new(big.Int).Neg(tr.Amount), -1})
+		capAmt := new(big.Int).Set(amount)
+		if capAmt.Cmp(ExposureCapRau) > 0 {
+			capAmt.Set(ExposureCapRau)
 		}
-	}
-	sort.SliceStable(events, func(i, j int) bool { return events[i].Height < events[j].Height })
-	amount, integral := zero(), zero()
-	var blocks, last uint64
-	count := 0
-	for _, ev := range events {
-		span := ev.Height - last
-		if count > 0 {
-			var e error
-			blocks, e = addHeight(blocks, span)
+		integral0.Add(integral0, new(big.Int).Mul(capAmt, new(big.Int).SetUint64(span)))
+		if checked(integral0) != nil {
+			return ErrOverflow
+		}
+		if since > 0 && to > since {
+			sFrom := max(from, since)
+			blocksSince, e = addHeight(blocksSince, to-sFrom)
 			if e != nil {
-				return 0, nil, e
+				return e
 			}
-			cap := new(big.Int).Set(amount)
-			if cap.Cmp(ExposureCapRau) > 0 {
-				cap.Set(ExposureCapRau)
-			}
-			integral.Add(integral, new(big.Int).Mul(cap, new(big.Int).SetUint64(span)))
-			if checked(integral) != nil {
-				return 0, nil, ErrOverflow
-			}
+		}
+		return nil
+	}
+
+	sort.SliceStable(events, func(i, j int) bool { return events[i].Height < events[j].Height })
+	for _, ev := range events {
+		if hasLimit && ev.Height > limit {
+			break
+		}
+		if err := advanceSpan(last, ev.Height); err != nil {
+			return 0, nil, 0, 0, nil, 0, err
 		}
 		amount.Add(amount, ev.Delta)
 		count += ev.Count
 		last = ev.Height
 	}
-	return blocks, integral, nil
+	if hasLimit && limit > last {
+		if err := advanceSpan(last, limit); err != nil {
+			return 0, nil, 0, 0, nil, 0, err
+		}
+		last = limit
+	}
+	return blocks0, integral0, blocksSince, last, amount, count, nil
+}
+
+func (t *transition) canRetireVault(v *vaultState, s *schemeMeta, end, targetH uint64) bool {
+	if end > targetH {
+		return false
+	}
+	for _, tr := range v.Tranches {
+		if v.Record.LockUntilBlock >= tr.Start && v.Record.LockUntilBlock-tr.Start >= MinLockBlocks && tr.Start > targetH {
+			return false
+		}
+	}
+	if v.Record.Status != Active || t.s.BlockNumber() > targetH && v.Record.LockUntilBlock <= targetH {
+		return true
+	}
+	return s != nil && (s.Broken || s.Record.Tier == Tier3Quarantined)
+}
+
+type activeVaultInfo struct {
+	vid uint64
+	v   *vaultState
+	end uint64
+}
+
+func (t *transition) collectExposureEvents(id uint16, aqv []uint64, cpHeight, maxH uint64, hasMaxH bool) ([]activeVaultInfo, []exposureEvent, error) {
+	snaps := make([]activeVaultInfo, 0, len(aqv))
+	events := make([]exposureEvent, 0, len(aqv)*2)
+	for _, vid := range aqv {
+		v, err := t.loadVault(vid)
+		if err != nil {
+			return nil, nil, err
+		}
+		if v == nil || v.Record.SchemeId != id || !v.Qualified {
+			continue
+		}
+		end := t.end(v)
+		snaps = append(snaps, activeVaultInfo{vid: vid, v: v, end: end})
+		preAmt := zero()
+		preCount := 0
+		for _, tr := range v.Tranches {
+			if v.Record.LockUntilBlock < tr.Start || v.Record.LockUntilBlock-tr.Start < MinLockBlocks {
+				continue
+			}
+			if tr.Start <= cpHeight {
+				if end > tr.Start {
+					preAmt.Add(preAmt, tr.Amount)
+					preCount++
+				}
+			} else if (!hasMaxH || tr.Start <= maxH) && end > tr.Start {
+				events = append(events, exposureEvent{tr.Start, new(big.Int).Set(tr.Amount), 1})
+				if !hasMaxH || end <= maxH {
+					events = append(events, exposureEvent{end, new(big.Int).Neg(tr.Amount), -1})
+				}
+			}
+		}
+		if preCount > 0 && end > cpHeight && (!hasMaxH || end <= maxH) {
+			events = append(events, exposureEvent{end, new(big.Int).Neg(preAmt), -preCount})
+		}
+	}
+	return snaps, events, nil
+}
+
+// advanceExposure folds settled history up to min(limitH, BlockNumber()-1) into
+// the per-scheme exposure checkpoint and prunes settled vaults from activeQV.
+func (t *transition) advanceExposure(id uint16, limitH uint64, maxEvents uint64) (uint64, error) {
+	now := t.s.BlockNumber()
+	if now == 0 {
+		return 0, nil
+	}
+	safeH := now - 1
+	targetH := min(limitH, safeH)
+	cp, err := t.loadExposureCP(id)
+	if err != nil {
+		return 0, err
+	}
+	if targetH <= cp.Height {
+		return cp.Height, nil
+	}
+	aqv, err := t.loadActiveQV(id)
+	if err != nil {
+		return 0, err
+	}
+	s, err := t.findScheme(id)
+	if err != nil {
+		return 0, err
+	}
+
+	snaps, events, err := t.collectExposureEvents(id, aqv, cp.Height, targetH, true)
+	if err != nil {
+		return 0, err
+	}
+
+	sort.SliceStable(events, func(i, j int) bool { return events[i].Height < events[j].Height })
+	if maxEvents > 0 && uint64(len(events)) > maxEvents {
+		cutoff := events[maxEvents-1].Height
+		if cutoff < targetH {
+			targetH = cutoff
+		}
+	}
+
+	b0, int0, bTier, lastH, amt, cnt, err := exposureStep(
+		events,
+		cp.Height,
+		new(big.Int).Set(cp.ActiveAmt),
+		int(cp.ActiveCount),
+		cp.Blocks0,
+		new(big.Int).Set(cp.Integral0),
+		cp.TierSince,
+		cp.BlocksTier,
+		targetH,
+		true,
+	)
+	if err != nil {
+		return 0, err
+	}
+	cp.Height = lastH
+	cp.Blocks0 = b0
+	cp.Integral0 = int0
+	cp.BlocksTier = bTier
+	cp.ActiveAmt = amt
+	cp.ActiveCount = uint64(cnt)
+	t.dirtyExpCPs[id] = true
+
+	kept := make([]uint64, 0, len(snaps))
+	for _, sn := range snaps {
+		if !t.canRetireVault(sn.v, s, sn.end, targetH) {
+			kept = append(kept, sn.vid)
+		}
+	}
+	if len(kept) != len(aqv) {
+		t.activeQVs[id] = kept
+		t.dirtyActiveQVs[id] = true
+	}
+	return targetH, nil
+}
+
+func (t *transition) addActiveQV(id uint16, vid uint64) error {
+	if t.s.BlockNumber() > 0 {
+		if _, err := t.advanceExposure(id, t.s.BlockNumber()-1, 0); err != nil {
+			return err
+		}
+	}
+	aqv, err := t.loadActiveQV(id)
+	if err != nil {
+		return err
+	}
+	if len(aqv) >= MaxActiveQualifiedVaultsPerScheme {
+		return ErrInvalidInput
+	}
+	for _, existing := range aqv {
+		if existing == vid {
+			return nil
+		}
+	}
+	t.activeQVs[id] = append(aqv, vid)
+	t.dirtyActiveQVs[id] = true
+	return nil
+}
+
+// exposure combines the checkpointed prefix [0, cp.Height] with the live tail
+// (cp.Height, BlockNumber()] over the bounded active qualified vault set.
+func (t *transition) exposure(id uint16, since uint64) (uint64, *big.Int, error) {
+	cp, err := t.loadExposureCP(id)
+	if err != nil {
+		return 0, nil, err
+	}
+	aqv, err := t.loadActiveQV(id)
+	if err != nil {
+		return 0, nil, err
+	}
+	_, events, err := t.collectExposureEvents(id, aqv, cp.Height, 0, false)
+	if err != nil {
+		return 0, nil, err
+	}
+
+	bTier := uint64(0)
+	if since > 0 && since == cp.TierSince {
+		bTier = cp.BlocksTier
+	}
+	b0, int0, bSince, _, _, _, err := exposureStep(
+		events,
+		cp.Height,
+		new(big.Int).Set(cp.ActiveAmt),
+		int(cp.ActiveCount),
+		cp.Blocks0,
+		new(big.Int).Set(cp.Integral0),
+		since,
+		bTier,
+		0,
+		false,
+	)
+	if err != nil {
+		return 0, nil, err
+	}
+	if since > 0 {
+		return bSince, int0, nil
+	}
+	return b0, int0, nil
 }
 
 // RecordVaultExposure records a funded, eligible top-up tranche inside the
@@ -172,7 +383,11 @@ func (t *transition) intactCanaries(id uint16, epoch uint64, set [32]byte) uint6
 
 func (t *transition) ready(s *schemeMeta) bool {
 	if s.Record.Kind == Hash {
-		for _, vid := range t.qualifiedVaultIDs(s.Record.SchemeId) {
+		aqv, err := t.loadActiveQV(s.Record.SchemeId)
+		if err != nil {
+			return false
+		}
+		for _, vid := range aqv {
 			v, err := t.loadVault(vid)
 			if err != nil || v == nil {
 				continue
@@ -194,6 +409,11 @@ func (t *transition) ready(s *schemeMeta) bool {
 func (t *transition) qualifies(s *schemeMeta, target SchemeTier) bool {
 	if s.Broken || s.Record.MaxVerifyGas > 5000000 || !((s.Record.Tier == Tier0Shadow && target == Tier1Combiner) || (s.Record.Tier == Tier1Combiner && target == Tier2Active)) || !t.ready(s) {
 		return false
+	}
+	if t.s.BlockNumber() > 0 {
+		if _, err := t.advanceExposure(s.Record.SchemeId, t.s.BlockNumber()-1, 0); err != nil {
+			return false
+		}
 	}
 	n, integral, e := t.exposure(s.Record.SchemeId, 0)
 	if e != nil || n < GraduationMinBlocks {
@@ -297,6 +517,20 @@ func (t *transition) finalize(id uint16, expire bool) error {
 				return ErrInvalidInput
 			}
 			old := s.Record.Tier
+			if old == Tier0Shadow && p.Target == Tier1Combiner {
+				if t.s.BlockNumber() > 0 {
+					if _, err := t.advanceExposure(id, t.s.BlockNumber()-1, 0); err != nil {
+						return err
+					}
+				}
+				cp, err := t.loadExposureCP(id)
+				if err != nil {
+					return err
+				}
+				cp.TierSince = t.s.BlockNumber()
+				cp.BlocksTier = 0
+				t.dirtyExpCPs[id] = true
+			}
 			s.Record.Tier = p.Target
 			s.Record.TierUpdatedBlock = t.s.BlockNumber()
 			t.event(AddrCipherRegistry, "SchemeTierChanged(uint16,uint8,uint8,uint64)", []common.Hash{EncodeUint64(uint64(id))}, arguments("uint8", "uint8", "uint64"), uint8(old), uint8(p.Target), t.s.BlockNumber())
