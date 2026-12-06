@@ -661,6 +661,12 @@ func TestSubmitEpochCheckpointAction(t *testing.T) {
 	r.Len(rec.Logs(), 1)
 
 	// ReadState("EpochCheckpoint") via decimal string and 8-byte big-endian uint64.
+	gotEpoch10M, err := parseEpochArg([]byte("10000000"))
+	r.NoError(err)
+	r.Equal(uint64(10_000_000), gotEpoch10M)
+	gotEpoch10MBE, err := parseEpochArg(binary.BigEndian.AppendUint64(nil, 10_000_000))
+	r.NoError(err)
+	r.Equal(uint64(10_000_000), gotEpoch10MBE)
 	var epochBE [8]byte
 	binary.BigEndian.PutUint64(epochBE[:], 1)
 	for _, arg := range [][]byte{[]byte("1"), epochBE[:]} {

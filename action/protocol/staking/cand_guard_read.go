@@ -129,17 +129,30 @@ func resolveCandidateIDArg(sr protocol.StateReader, arg []byte) ([20]byte, error
 }
 
 func parseEpochArg(arg []byte) (uint64, error) {
-	if len(arg) == 8 {
-		return binary.BigEndian.Uint64(arg), nil
-	}
 	if len(arg) == 0 {
 		return 0, candguard.ErrGuardScope
 	}
-	epoch, err := strconv.ParseUint(strings.TrimSpace(string(arg)), 10, 64)
-	if err != nil {
-		return 0, errors.Wrap(candguard.ErrGuardScope, err.Error())
+	trimmed := strings.TrimSpace(string(arg))
+	if trimmed != "" {
+		allDigits := true
+		for i := 0; i < len(trimmed); i++ {
+			if trimmed[i] < '0' || trimmed[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			epoch, err := strconv.ParseUint(trimmed, 10, 64)
+			if err != nil {
+				return 0, errors.Wrap(candguard.ErrGuardScope, err.Error())
+			}
+			return epoch, nil
+		}
 	}
-	return epoch, nil
+	if len(arg) == 8 {
+		return binary.BigEndian.Uint64(arg), nil
+	}
+	return 0, candguard.ErrGuardScope
 }
 
 // ReadCandidateSubtreeCerts reads all StoredSubtreeCert records for candidate id

@@ -7,6 +7,7 @@ package bc
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"strconv"
@@ -27,6 +28,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/ioctl/util"
 	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto"
 	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/qcon"
+	"github.com/iotexproject/iotex-core/v2/state"
 )
 
 const xmssH16TotalLeaves = uint64(1 << 16)
@@ -80,6 +82,18 @@ func init() {
 	_bcEpochCheckpointCmd.Flags().Uint64Var(&_bcEpochCheckpointHeight, "height", 0, "block height to query at (default: tip)")
 }
 
+func interpretReadStateError(err error) (bool, error) {
+	if sta, ok := status.FromError(err); ok {
+		// coreService.ReadState maps all core.readState errors to codes.NotFound;
+		// only treat explicit ErrStateNotExist as absent record.
+		if sta.Code() == codes.NotFound && strings.Contains(sta.Message(), state.ErrStateNotExist.Error()) {
+			return false, nil
+		}
+		return false, output.NewError(output.APIError, sta.Message(), nil)
+	}
+	return false, output.NewError(output.NetworkError, "failed to invoke ReadState api", err)
+}
+
 // ReadRawStakingState invokes ReadState on the staking protocol with raw method/arg bytes.
 // Missing state returns (nil, 0, false, nil).
 func ReadRawStakingState(method string, arg []byte, height uint64) ([]byte, uint64, bool, error) {
@@ -102,13 +116,8 @@ func ReadRawStakingState(method string, arg []byte, height uint64) ([]byte, uint
 	}
 	resp, err := iotexapi.NewAPIServiceClient(conn).ReadState(ctx, req)
 	if err != nil {
-		if sta, ok := status.FromError(err); ok {
-			if sta.Code() == codes.NotFound {
-				return nil, 0, false, nil
-			}
-			return nil, 0, false, output.NewError(output.APIError, sta.Message(), nil)
-		}
-		return nil, 0, false, output.NewError(output.NetworkError, "failed to invoke ReadState api", err)
+		found, interpreted := interpretReadStateError(err)
+		return nil, 0, found, interpreted
 	}
 	return resp.GetData(), resp.GetBlockIdentifier().GetHeight(), true, nil
 }
@@ -197,7 +206,7 @@ func GetConsensusCursor(arg string, height uint64) (*staking.ConsensusCursorReco
 
 // GetEpochCheckpoint reads StoredEpochCheckpoint for epoch at height (0=tip).
 func GetEpochCheckpoint(epoch, height uint64) (*qcon.EpochFinalityCheckpoint, uint64, bool, error) {
-	data, h, found, err := ReadRawStakingState(staking.ReadMethodEpochCheckpoint, []byte(strconv.FormatUint(epoch, 10)), height)
+	data, h, found, err := ReadRawStakingState(staking.ReadMethodEpochCheckpoint, binary.BigEndian.AppendUint64(nil, epoch), height)
 	if err != nil || !found {
 		return nil, h, found, err
 	}

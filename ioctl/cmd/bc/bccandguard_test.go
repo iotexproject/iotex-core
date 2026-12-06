@@ -9,16 +9,21 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
+	pkgerrors "github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/iotexproject/iotex-core/v2/action/protocol/staking"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/staking/candguard"
 	"github.com/iotexproject/iotex-core/v2/ioctl/output"
 	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto"
 	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/qcon"
+	"github.com/iotexproject/iotex-core/v2/state"
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
 )
 
@@ -121,4 +126,27 @@ func TestCandGuardAndEpochCheckpointViews(t *testing.T) {
 	output.Format = "json"
 	var cpParsed map[string]any
 	r.NoError(json.Unmarshal([]byte(cpView.String()), &cpParsed))
+}
+
+func TestInterpretReadStateError(t *testing.T) {
+	r := require.New(t)
+
+	notExist := status.Error(codes.NotFound, pkgerrors.Wrap(state.ErrStateNotExist, "key missing").Error())
+	found, err := interpretReadStateError(notExist)
+	r.False(found)
+	r.NoError(err)
+
+	unsupported := status.Error(codes.NotFound, "corresponding method isn't found")
+	found, err = interpretReadStateError(unsupported)
+	r.False(found)
+	r.ErrorContains(err, "corresponding method isn't found")
+
+	badHeight := status.Error(codes.NotFound, "failed to read state at height 999999")
+	found, err = interpretReadStateError(badHeight)
+	r.False(found)
+	r.ErrorContains(err, "failed to read state at height 999999")
+
+	found, err = interpretReadStateError(errors.New("dial tcp timeout"))
+	r.False(found)
+	r.ErrorContains(err, "dial tcp timeout")
 }
