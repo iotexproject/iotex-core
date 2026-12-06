@@ -180,6 +180,7 @@ func TestHashCollisionFullLifecycle(t *testing.T) {
 	backend.Caller = challenger
 	_, err = BackPool(created.VaultID, "sword", bn.ClaimBond, false, backend)
 	r.NoError(err)
+	backend.AdvanceBlocks(1)
 
 	// 4. Submit invalid attack ticket (40/40/20 fee split)
 	ticketRes, err := SubmitBreak(created.VaultID, bn.MinAttackTicketFee, []byte("bad-proof"), false, backend)

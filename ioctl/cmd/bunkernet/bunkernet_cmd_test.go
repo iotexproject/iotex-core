@@ -185,6 +185,7 @@ func TestBunkerNetCLIEndToEndWithMockBackend(t *testing.T) {
 	backend.Caller = challenger
 	_, err = runBunkerNetCLI(t, "back-sword", "--vault-id", "1", "--amount", "75")
 	r.NoError(err)
+	backend.AdvanceBlocks(1)
 
 	// 5a. Mismatched online --challenger override must be rejected.
 	output.Format = ""
