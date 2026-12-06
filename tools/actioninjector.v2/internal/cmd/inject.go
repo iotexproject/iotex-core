@@ -37,6 +37,7 @@ import (
 	yaml "gopkg.in/yaml.v2"
 
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
+	pqairunner "github.com/iotexproject/iotex-core/v2/tools/pqai-loadtest/runner"
 )
 
 // KeyPairs indicate the keypair of accounts getting transfers from Creator in genesis block
@@ -340,10 +341,17 @@ var injectCmd = &cobra.Command{
 	Use:   "inject",
 	Short: "inject actions [options : -m] (default:random)",
 	Long:  `inject actions [options : -m] (default:random).`,
-	Run: func(cmd *cobra.Command, args []string) {
-		fmt.Println(inject(args))
+	RunE: func(cmd *cobra.Command, args []string) error {
+		pqaiGasPriceChanged = cmd.Flags().Changed("transfer-gas-price")
+		out, err := inject(args)
+		if out != "" {
+			fmt.Println(out)
+		}
+		return err
 	},
 }
+
+var pqaiGasPriceChanged bool
 
 var rawInjectCfg = struct {
 	configPath       string
@@ -369,6 +377,12 @@ var rawInjectCfg = struct {
 
 	randAccounts    int
 	loadTokenAmount string
+
+	endpoints     string
+	inprocCluster int
+	blockInterval time.Duration
+	evmNetworkID  uint32
+	jsonOutput    bool
 }{}
 
 var injectCfg = struct {
@@ -396,14 +410,68 @@ var injectCfg = struct {
 	loadTokenAmount *big.Int
 }{}
 
-func inject(_ []string) string {
+func inject(_ []string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(rawInjectCfg.actionType)) {
+	case pqairunner.ModeCandGuard, pqairunner.ModeBucketGuard, pqairunner.ModeBunkerNet,
+		pqairunner.ModeKZGAdversarial, pqairunner.ModeTPSFlood, pqairunner.ModePQAIAll:
+		var endpoints []string
+		src := rawInjectCfg.endpoints
+		if src == "" {
+			src = rawInjectCfg.serverAddr
+		}
+		for _, ep := range strings.Split(src, ",") {
+			ep = strings.TrimSpace(ep)
+			if ep != "" {
+				endpoints = append(endpoints, ep)
+			}
+		}
+		loadAmt, ok := new(big.Int).SetString(rawInjectCfg.loadTokenAmount, 10)
+		if !ok {
+			return "", fmt.Errorf("failed to load token amount")
+		}
+		keyPath := rawInjectCfg.configPath
+		if rawInjectCfg.inprocCluster > 0 {
+			keyPath = ""
+		}
+		var pqaiGasPrice *big.Int
+		if pqaiGasPriceChanged {
+			pqaiGasPrice = big.NewInt(rawInjectCfg.transferGasPrice)
+		}
+		cfg := pqairunner.Config{
+			Endpoints:       endpoints,
+			InprocCluster:   rawInjectCfg.inprocCluster,
+			BlockInterval:   rawInjectCfg.blockInterval,
+			Mode:            rawInjectCfg.actionType,
+			APS:             rawInjectCfg.aps,
+			Workers:         int(rawInjectCfg.workers),
+			Duration:        rawInjectCfg.duration,
+			Accounts:        rawInjectCfg.randAccounts,
+			Insecure:        rawInjectCfg.insecure,
+			CheckReceipt:    rawInjectCfg.checkReceipt,
+			KeyPairsPath:    keyPath,
+			LoadTokenAmount: loadAmt,
+			GasPrice:        pqaiGasPrice,
+			EVMNetworkID:    rawInjectCfg.evmNetworkID,
+			JSONOutput:      rawInjectCfg.jsonOutput,
+		}
+		report, err := pqairunner.Run(context.Background(), cfg)
+		if err != nil {
+			return "", fmt.Errorf("pqai workload error: %w", err)
+		}
+		out := pqairunner.FormatReport(report, cfg.JSONOutput)
+		if report.HasFailures() {
+			return out, fmt.Errorf("pqai loadtest detected failures: %s", report.FailureSummary())
+		}
+		return out, nil
+	}
+
 	transferAmount := big.NewInt(rawInjectCfg.transferAmount)
 	transferGasPrice := big.NewInt(rawInjectCfg.transferGasPrice)
 	executionGasPrice := big.NewInt(rawInjectCfg.executionGasPrice)
 	executionAmount := big.NewInt(rawInjectCfg.executionAmount)
 	loadTokenAmount, ok := new(big.Int).SetString(rawInjectCfg.loadTokenAmount, 10)
 	if !ok {
-		return fmt.Sprint("failed to load token amount")
+		return "failed to load token amount", nil
 	}
 
 	injectCfg.configPath = rawInjectCfg.configPath
@@ -431,7 +499,7 @@ func inject(_ []string) string {
 
 	p, err := newInjectionProcessor()
 	if err != nil {
-		return fmt.Sprintf("failed to create injector processor: %v.", err)
+		return fmt.Sprintf("failed to create injector processor: %v.", err), nil
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), injectCfg.duration)
@@ -439,7 +507,7 @@ func inject(_ []string) string {
 	go p.injectProcess(ctx)
 	go p.syncNoncesProcess(ctx)
 	<-ctx.Done()
-	return ""
+	return "", nil
 }
 
 func init() {
@@ -454,7 +522,12 @@ func init() {
 	flag.Int64Var(&rawInjectCfg.executionAmount, "execution-amount", 0, "execution amount")
 	flag.Uint64Var(&rawInjectCfg.executionGasLimit, "execution-gas-limit", 100000, "execution gas limit")
 	flag.Int64Var(&rawInjectCfg.executionGasPrice, "execution-gas-price", 1000000000000, "execution gas price")
-	flag.StringVar(&rawInjectCfg.actionType, "action-type", "transfer", "action type to inject")
+	flag.StringVar(&rawInjectCfg.actionType, "action-type", "transfer", "action type to inject (transfer|execution|mixed|candguard|bucketguard|bunkernet|kzg-adversarial|tps-flood|pqai-all)")
+	flag.StringVar(&rawInjectCfg.endpoints, "endpoints", "", "comma-separated gRPC endpoints for PQAI modes")
+	flag.IntVar(&rawInjectCfg.inprocCluster, "inproc-cluster", 0, "spin up N real in-process itx.Server nodes with strict PQ-TLS and PQAI forks")
+	flag.DurationVar(&rawInjectCfg.blockInterval, "block-interval", 500*time.Millisecond, "block interval for --inproc-cluster")
+	flag.Uint32Var(&rawInjectCfg.evmNetworkID, "evm-network-id", 0, "optional EVM network ID override")
+	flag.BoolVar(&rawInjectCfg.jsonOutput, "json", false, "emit PQAI telemetry report as JSON")
 	flag.Uint64Var(&rawInjectCfg.retryNum, "retry-num", 5, "maximum number of rpc retries")
 	flag.DurationVar(&rawInjectCfg.retryInterval, "retry-interval", 1*time.Second, "sleep interval between two consecutive rpc retries")
 	flag.DurationVar(&rawInjectCfg.duration, "duration", 60*time.Hour, "duration when the injection will run")
