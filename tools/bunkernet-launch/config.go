@@ -160,8 +160,8 @@ func GenerateNetwork(opts NetworkOptions) (*Manifest, []config.Config, error) {
 		valKeys[i] = sk
 	}
 
-	// Generate funded devnet accounts for Arena seeding and smoke tests.
-	accountNames := []string{"supplier", "shield", "sword", "attacker"}
+	// Generate funded devnet accounts for Arena seeding, relayer, and smoke tests.
+	accountNames := []string{"supplier", "shield", "sword", "attacker", "relayer"}
 	accounts := make([]AccountInfo, 0, len(accountNames))
 	for _, name := range accountNames {
 		sk, err := crypto.GenerateKey()
@@ -264,6 +264,7 @@ func GenerateNetwork(opts NetworkOptions) (*Manifest, []config.Config, error) {
 		if err := config.ValidateForkHeights(validated); err != nil {
 			return nil, nil, errors.Wrapf(err, "validate validator-%d fork heights", i)
 		}
+		validated.Chain.MintTimeout = scaledMintTimeout(validated.Consensus.RollDPoS.FSM.AcceptBlockTTL)
 		configs[i] = validated
 
 		opAddr := valKeys[i].PublicKey().Address()
@@ -405,6 +406,7 @@ func LoadNetwork(outDir string) (*Manifest, []config.Config, error) {
 		if err := config.ValidateForkHeights(validated); err != nil {
 			return nil, nil, errors.Wrapf(err, "validate validator-%d fork heights", i)
 		}
+		validated.Chain.MintTimeout = scaledMintTimeout(validated.Consensus.RollDPoS.FSM.AcceptBlockTTL)
 		cfgs[i] = validated
 	}
 	return &manifest, cfgs, nil
@@ -564,16 +566,28 @@ func buildValidatorConfig(
 	return cfg
 }
 
+func scaledMintTimeout(acceptBlockTTL time.Duration) time.Duration {
+	t := acceptBlockTTL * 55 / 100
+	if t < 200*time.Millisecond {
+		t = 200 * time.Millisecond
+	}
+	if t > 2*time.Second {
+		t = 2 * time.Second
+	}
+	return t
+}
+
 func scaleFSMTimings(cfg *config.Config, interval time.Duration) {
-	acceptBlock := interval * 32 / 100
-	acceptProposal := interval * 32 / 100
-	acceptLock := interval * 18 / 100
+	acceptBlock := interval * 40 / 100
+	acceptProposal := interval * 28 / 100
+	acceptLock := interval * 16 / 100
 	commit := interval - acceptBlock - acceptProposal - acceptLock
 	unmatched := max(200*time.Millisecond, interval*60/100)
 	unmatchedTick := max(25*time.Millisecond, min(100*time.Millisecond, interval/10))
 	overtime := max(150*time.Millisecond, interval/2)
 	delay := max(200*time.Millisecond, interval)
 
+	cfg.Chain.MintTimeout = scaledMintTimeout(acceptBlock)
 	cfg.Consensus.RollDPoS.ToleratedOvertime = overtime
 	cfg.Consensus.RollDPoS.Delay = delay
 	cfg.Consensus.RollDPoS.FSM = consensusfsm.ConsensusTiming{

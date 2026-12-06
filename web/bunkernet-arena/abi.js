@@ -24,9 +24,15 @@ export const CONSTANTS = {
   GRADUATION_MIN_BLOCKS: 6220800n,
   MAX_VERIFY_GAS_MAINNET: 5000000n,
   MAX_VERIFY_GAS_BUNKERNET: 25000000n,
+  MAX_ACTION_GAS: 80000000n,
+  DEFAULT_VAULT_CREATE_GAS: 45000000n,
   SELECTOR_VERIFY: 1n,
   SELECTOR_HASH: 2n,
+  ABC_TEMPLATE_CODE_HASH: "0x770472593f96d842a9ae65ab5d181d2a2c00e040d7594dba510ba196e85f3475",
+  WOTS_SHA256_CODE_HASH: "0x3870b762769f6cecfc492abc7cce691a7bc8d44f5a47aaa299101d2c7fb9ed56",
 };
+
+export const ZERO_BYTES32 = "0x" + "00".repeat(32);
 
 export const TIER_LABELS = {
   0: "UNREGISTERED",
@@ -314,8 +320,11 @@ export function selector(signature) {
 
 function isDynamicType(type) {
   if (typeof type === "object" && type !== null) {
+    if (type.type === "tuple[]") {
+      return true;
+    }
     if (type.type === "tuple") {
-      return type.components.some((c) => isDynamicType(c.type));
+      return type.components.some((c) => isDynamicType(c.type || c));
     }
     return isDynamicType(type.type);
   }
@@ -341,7 +350,37 @@ function encodeUintWord(val) {
   return word;
 }
 
+export function u256be(val) {
+  return encodeUintWord(val);
+}
+
 function encodeArg(type, val) {
+  if (typeof type === "object" && type !== null) {
+    if (type.type === "tuple") {
+      const comps = type.components;
+      const vals = Array.isArray(val) ? val : comps.map((c) => val[c.name]);
+      const encoded = abiEncode(
+        comps.map((c) => c),
+        vals,
+      );
+      return { dynamic: isDynamicType(type), data: encoded };
+    }
+    if (type.type === "tuple[]") {
+      const arr = Array.isArray(val) ? val : [];
+      const elemType = { type: "tuple", components: type.components };
+      const encodedBody = abiEncode(new Array(arr.length).fill(elemType), arr);
+      return {
+        dynamic: true,
+        data: concatBytes(encodeUintWord(arr.length), encodedBody),
+      };
+    }
+    if (type.type && !type.name) {
+      return encodeArg(type.type, val);
+    }
+    if (type.type) {
+      return encodeArg(type.type, val);
+    }
+  }
   if (type === "bool") {
     return { dynamic: false, data: encodeUintWord(val ? 1n : 0n) };
   }
@@ -368,7 +407,7 @@ function encodeArg(type, val) {
     const raw = textEncoder.encode(String(val ?? ""));
     return { dynamic: true, data: concatBytes(encodeUintWord(raw.length), pad32(raw)) };
   }
-  throw new Error(`Unsupported encode type: ${type}`);
+  throw new Error(`Unsupported encode type: ${JSON.stringify(type)}`);
 }
 
 export function abiEncode(types, values) {
@@ -507,6 +546,10 @@ export const SELECTORS = {
   submitAttackTicket: selector("submitAttackTicket(uint64,bytes)"),
   commitBreak: selector("commitBreak(uint64,bytes32)"),
   revealBreak: selector("revealBreak(uint64,uint64,bytes32,bytes)"),
+  slashExpiredCommit: selector("slashExpiredCommit(uint64,uint64)"),
+  pruneExpiredCommits: selector("pruneExpiredCommits(uint64)"),
+  releaseAward: selector("releaseAward(uint64)"),
+  withdrawExpiredVault: selector("withdrawExpiredVault(uint64)"),
   getVault: selector("getVault(uint64)"),
   survivedBountyBlocks: selector("survivedBountyBlocks(uint64)"),
   schemeSurvivedBountyBlocks: selector("schemeSurvivedBountyBlocks(uint16)"),
@@ -516,6 +559,20 @@ export const SELECTORS = {
 
   // 0x67000C Sandbox
   execute: selector("execute(bytes,bytes,uint64)"),
+
+  // CipherAccountFactory & PluggableCipherAccount (0x64000B)
+  computeAddress: selector("computeAddress(uint16,bytes,uint16,bytes32,bytes32)"),
+  createAccount: selector("createAccount(uint16,bytes,uint16,bytes32,bytes32)"),
+  accountImplementation: selector("accountImplementation()"),
+  implementation: selector("implementation()"),
+  accountExecute: selector("execute(address,uint256,bytes)"),
+  executeWithCipher: selector("executeWithCipher(address,uint256,bytes,uint64,bytes)"),
+  executeBatchWithCipher: selector("executeBatchWithCipher((address,uint256,bytes)[],uint64,bytes)"),
+  getIntentDigest: selector("getIntentDigest(address,uint256,bytes,uint64,uint64)"),
+  getBatchDigest: selector("getBatchDigest((address,uint256,bytes)[],uint64,uint64)"),
+  accountNonce: selector("nonce()"),
+  activeSchemeId: selector("activeSchemeId()"),
+  activePubKey: selector("activePubKey()"),
 };
 
 export const Registry = {
@@ -554,6 +611,7 @@ export const Vault = {
       [schemeId, mode, lockUntilBlock, anchorBlock, seed, uri],
     ),
 
+  encodeTopUpBounty: (vaultId) => encodeCall("topUpBounty(uint64)", ["uint64"], [vaultId]),
   encodeBackShield: (vaultId) => encodeCall("backShield(uint64)", ["uint64"], [vaultId]),
   encodeBackSword: (vaultId) => encodeCall("backSword(uint64)", ["uint64"], [vaultId]),
   encodeSubmitAttackTicket: (vaultId, proof) =>
@@ -566,6 +624,16 @@ export const Vault = {
       ["uint64", "uint64", "bytes32", "bytes"],
       [vaultId, commitId, saltHex, proof],
     ),
+  encodePruneExpiredCommits: (vaultId) =>
+    encodeCall("pruneExpiredCommits(uint64)", ["uint64"], [vaultId]),
+  encodeReleaseAward: (vaultId) =>
+    encodeCall("releaseAward(uint64)", ["uint64"], [vaultId]),
+  encodeWithdrawExpiredVault: (vaultId) =>
+    encodeCall("withdrawExpiredVault(uint64)", ["uint64"], [vaultId]),
+  encodePendingCredit: (userAddr) =>
+    encodeCall("pendingCredit(address)", ["address"], [userAddr]),
+  decodePendingCredit: (hex) => abiDecode(["uint256"], hex)[0],
+  encodeClaimCredit: () => encodeCall("claimCredit()", [], []),
 
   encodeGetVault: (vaultId) => encodeCall("getVault(uint64)", ["uint64"], [vaultId]),
   decodeGetVault: (hex) => abiDecode([VAULT_TUPLE], hex)[0],
@@ -606,6 +674,73 @@ export const Sandbox = {
     );
     return { success, valid, gasUsed, output };
   },
+};
+
+const CALL_ARRAY_TYPE = {
+  type: "tuple[]",
+  components: [
+    { name: "to", type: "address" },
+    { name: "value", type: "uint256" },
+    { name: "data", type: "bytes" },
+  ],
+};
+
+export const Factory = {
+  encodeAccountImplementation: () => encodeCall("accountImplementation()", [], []),
+  encodeImplementation: () => encodeCall("implementation()", [], []),
+  decodeAddress: (hex) => abiDecode(["address"], hex)[0],
+
+  encodeComputeAddress: (schemeId, pubKey, recoverySchemeId = 0, recoveryPubKeyHash = ZERO_BYTES32, userSalt = ZERO_BYTES32) =>
+    encodeCall(
+      "computeAddress(uint16,bytes,uint16,bytes32,bytes32)",
+      ["uint16", "bytes", "uint16", "bytes32", "bytes32"],
+      [schemeId, pubKey, recoverySchemeId, recoveryPubKeyHash, userSalt],
+    ),
+  decodeComputeAddress: (hex) => abiDecode(["address"], hex)[0],
+
+  encodeCreateAccount: (schemeId, pubKey, recoverySchemeId = 0, recoveryPubKeyHash = ZERO_BYTES32, userSalt = ZERO_BYTES32) =>
+    encodeCall(
+      "createAccount(uint16,bytes,uint16,bytes32,bytes32)",
+      ["uint16", "bytes", "uint16", "bytes32", "bytes32"],
+      [schemeId, pubKey, recoverySchemeId, recoveryPubKeyHash, userSalt],
+    ),
+  decodeCreateAccount: (hex) => abiDecode(["address"], hex)[0],
+};
+
+export const Account = {
+  encodeNonce: () => encodeCall("nonce()", [], []),
+  decodeNonce: (hex) => abiDecode(["uint64"], hex)[0],
+
+  encodeInitialized: () => encodeCall("initialized()", [], []),
+  decodeInitialized: (hex) => abiDecode(["bool"], hex)[0],
+
+  encodeActiveSchemeId: () => encodeCall("activeSchemeId()", [], []),
+  decodeActiveSchemeId: (hex) => abiDecode(["uint16"], hex)[0],
+
+  encodeActivePubKey: () => encodeCall("activePubKey()", [], []),
+  decodeActivePubKey: (hex) => abiDecode(["bytes"], hex)[0],
+
+  encodeGetIntentDigest: (toAddr, valueRau, data, nonce, deadline) =>
+    encodeCall(
+      "getIntentDigest(address,uint256,bytes,uint64,uint64)",
+      ["address", "uint256", "bytes", "uint64", "uint64"],
+      [toAddr, valueRau, data, nonce, deadline],
+    ),
+  decodeBytes32: (hex) => abiDecode(["bytes32"], hex)[0],
+
+  encodeExecuteWithCipher: (toAddr, valueRau, data, deadline, sig) =>
+    encodeCall(
+      "executeWithCipher(address,uint256,bytes,uint64,bytes)",
+      ["address", "uint256", "bytes", "uint64", "bytes"],
+      [toAddr, valueRau, data, deadline, sig],
+    ),
+
+  encodeExecuteBatchWithCipher: (calls, deadline, sig) =>
+    encodeCall(
+      "executeBatchWithCipher((address,uint256,bytes)[],uint64,bytes)",
+      [CALL_ARRAY_TYPE, "uint64", "bytes"],
+      [calls, deadline, sig],
+    ),
 };
 
 // --- Cryptographic Transcripts & RV64IM Framing ---
@@ -685,4 +820,228 @@ export function commitHash(chainId, vaultId, schemeId, mode, callerAddr, saltHex
 
 export function packCollisionProof(aBytes, bBytes) {
   return bytesToHex(abiEncode(["bytes", "bytes"], [aBytes, bBytes]), true);
+}
+
+// --- PluggableCipherAccount Digests, CREATE2 & Browser WOTS-SHA256 Signer ---
+
+export function accountIntentDigest(chainId, accountAddr, toAddr, valueRau, dataBytes = new Uint8Array(0), nonce = 0n, deadline = 0n) {
+  const acct = hexToBytes(accountAddr);
+  const to = hexToBytes(toAddr);
+  if (acct.length !== 20 || to.length !== 20) {
+    throw new Error("Invalid account or target address");
+  }
+  const data = typeof dataBytes === "string" ? hexToBytes(dataBytes) : dataBytes;
+  return bytesToHex(
+    sha256(
+      concatBytes(
+        textEncoder.encode("IOTEX_BUNKERNET_ACCOUNT_V1"),
+        u64be(chainId),
+        acct,
+        u64be(nonce),
+        to,
+        u256be(valueRau || 0n),
+        keccak256(data),
+        u64be(deadline || 0n),
+      ),
+    ),
+    true,
+  );
+}
+
+export function accountBatchDigest(chainId, accountAddr, calls, nonce = 0n, deadline = 0n) {
+  const acct = hexToBytes(accountAddr);
+  if (acct.length !== 20) throw new Error("Invalid account address");
+  const itemHashes = calls.map((c) => {
+    const to = hexToBytes(c.to);
+    if (to.length !== 20) throw new Error(`Invalid call target: ${c.to}`);
+    const data = typeof c.data === "string" ? hexToBytes(c.data) : (c.data || new Uint8Array(0));
+    return keccak256(concatBytes(to, u256be(c.value || 0n), keccak256(data)));
+  });
+  const callsHash = keccak256(concatBytes(...itemHashes));
+  return bytesToHex(
+    sha256(
+      concatBytes(
+        textEncoder.encode("IOTEX_BUNKERNET_BATCH_V1"),
+        u64be(chainId),
+        acct,
+        u64be(nonce),
+        u32be(calls.length),
+        callsHash,
+        u64be(deadline || 0n),
+      ),
+    ),
+    true,
+  );
+}
+
+export function eip1167InitCode(implAddr) {
+  const impl = hexToBytes(implAddr);
+  if (impl.length !== 20) throw new Error("Invalid implementation address");
+  return concatBytes(
+    hexToBytes("0x3d602d80600a3d3981f3363d3d373d3d3d363d73"),
+    impl,
+    hexToBytes("0x5af43d82803e903d91602b57fd5bf3"),
+  );
+}
+
+export function createAddressNonce1(deployerAddr) {
+  const deployer = hexToBytes(deployerAddr);
+  if (deployer.length !== 20) throw new Error("Invalid deployer address");
+  // RLP([20-byte address, 1]) = 0xd6, 0x94, addr[20], 0x01
+  const rlp = concatBytes(new Uint8Array([0xd6, 0x94]), deployer, new Uint8Array([0x01]));
+  return bytesToHex(keccak256(rlp).slice(12), true);
+}
+
+export function computeCreate2AddressWithImpl(
+  factoryAddr,
+  accountImplAddr,
+  schemeId,
+  pubKeyBytes,
+  recoverySchemeId = 0,
+  recoveryPubKeyHash = ZERO_BYTES32,
+  userSalt = ZERO_BYTES32,
+) {
+  const factory = hexToBytes(factoryAddr);
+  if (factory.length !== 20) throw new Error("Invalid factory address");
+  const pk = typeof pubKeyBytes === "string" ? hexToBytes(pubKeyBytes) : pubKeyBytes;
+  const packedSalt = abiEncode(
+    ["uint16", "bytes32", "uint16", "bytes32", "bytes32"],
+    [schemeId, keccak256(pk), recoverySchemeId, recoveryPubKeyHash, userSalt],
+  );
+  const salt = keccak256(packedSalt);
+  const initCodeHash = keccak256(eip1167InitCode(accountImplAddr));
+  const raw = keccak256(concatBytes(new Uint8Array([0xff]), factory, salt, initCodeHash));
+  return bytesToHex(raw.slice(12), true);
+}
+
+export function computeCreate2Address(
+  factoryAddr,
+  schemeId,
+  pubKeyBytes,
+  recoverySchemeId = 0,
+  recoveryPubKeyHash = ZERO_BYTES32,
+  userSalt = ZERO_BYTES32,
+) {
+  const accountImpl = createAddressNonce1(factoryAddr);
+  return computeCreate2AddressWithImpl(
+    factoryAddr,
+    accountImpl,
+    schemeId,
+    pubKeyBytes,
+    recoverySchemeId,
+    recoveryPubKeyHash,
+    userSalt,
+  );
+}
+
+export async function sha256WebCrypto(input) {
+  const msg = typeof input === "string" ? textEncoder.encode(input) : input;
+  if (typeof globalThis !== "undefined" && globalThis.crypto && globalThis.crypto.subtle) {
+    const digestBuf = await globalThis.crypto.subtle.digest("SHA-256", msg);
+    return new Uint8Array(digestBuf);
+  }
+  return sha256(msg);
+}
+
+export function detectWotsVariant(scheme) {
+  if (!scheme) return null;
+  const codeHash = String(scheme.codeHash || "").toLowerCase();
+  const uri = String(scheme.metadataURI || "").toLowerCase();
+  if (codeHash === CONSTANTS.ABC_TEMPLATE_CODE_HASH.toLowerCase() || uri.includes("name=abc_wots")) {
+    return "abc";
+  }
+  if (codeHash === CONSTANTS.WOTS_SHA256_CODE_HASH.toLowerCase() || uri.includes("name=wots_sha256")) {
+    return "wots_sha256";
+  }
+  return null;
+}
+
+function wotsDigits(digestBytes) {
+  if (digestBytes.length !== 32) {
+    throw new Error(`Expected 32-byte digest, got ${digestBytes.length}`);
+  }
+  const d = new Uint8Array(67);
+  let csum = 0;
+  for (let i = 0; i < 32; i++) {
+    const hi = (digestBytes[i] >> 4) & 0x0f;
+    const lo = digestBytes[i] & 0x0f;
+    d[2 * i] = hi;
+    d[2 * i + 1] = lo;
+    csum += (15 - hi) + (15 - lo);
+  }
+  d[64] = (csum >> 8) & 0x0f;
+  d[65] = (csum >> 4) & 0x0f;
+  d[66] = csum & 0x0f;
+  return d;
+}
+
+const ABC_MASTER_PREFIX = textEncoder.encode("ABC-MASTER-v1");
+const ABC_SK_PREFIX = textEncoder.encode("ABC-WOTS-SK-v1");
+const ABC_CH_PREFIX = textEncoder.encode("ABC-WOTS-CH-v1");
+const ABC_PK_PREFIX = textEncoder.encode("ABC-WOTS-PK-v1");
+
+const WOTS_MASTER_PREFIX = textEncoder.encode("WOTS-MASTER-v1");
+const WOTS_SK_PREFIX = textEncoder.encode("WOTS-SK");
+const WOTS_CH_PREFIX = textEncoder.encode("WOTS");
+const WOTS_PK_PREFIX = textEncoder.encode("IoTeX-WOTS-PK-v1");
+
+async function wotsChainAsync(variant, seed, chainIdx, startStep, endStep) {
+  let cur = seed;
+  const prefix = variant === "abc" ? ABC_CH_PREFIX : WOTS_CH_PREFIX;
+  for (let step = startStep; step < endStep; step++) {
+    cur = await sha256WebCrypto(
+      concatBytes(prefix, new Uint8Array([chainIdx & 0xff, step & 0xff]), cur),
+    );
+  }
+  return cur;
+}
+
+async function wotsDeriveSecretChains(variant, secretInput) {
+  const secretBytes = typeof secretInput === "string" ? hexToBytes(secretInput) : secretInput;
+  if (!secretBytes || secretBytes.length === 0) {
+    throw new Error("WOTS secret seed cannot be empty");
+  }
+  let master;
+  if (variant === "abc") {
+    master = await sha256WebCrypto(concatBytes(ABC_MASTER_PREFIX, secretBytes));
+  } else {
+    master = secretBytes.length === 32
+      ? secretBytes
+      : await sha256WebCrypto(concatBytes(WOTS_MASTER_PREFIX, secretBytes));
+  }
+  const skPrefix = variant === "abc" ? ABC_SK_PREFIX : WOTS_SK_PREFIX;
+  const sk = new Array(67);
+  for (let i = 0; i < 67; i++) {
+    sk[i] = await sha256WebCrypto(concatBytes(skPrefix, new Uint8Array([i & 0xff]), master));
+  }
+  return sk;
+}
+
+export async function wotsKeypairFromSecret(secretInput, variant = "wots_sha256") {
+  const sk = await wotsDeriveSecretChains(variant, secretInput);
+  const pkPrefix = variant === "abc" ? ABC_PK_PREFIX : WOTS_PK_PREFIX;
+  const tips = new Array(67);
+  for (let i = 0; i < 67; i++) {
+    tips[i] = await wotsChainAsync(variant, sk[i], i, 0, 15);
+  }
+  const publicKeyBytes = await sha256WebCrypto(concatBytes(pkPrefix, ...tips));
+  return {
+    publicKeyBytes,
+    publicKeyHex: bytesToHex(publicKeyBytes, true),
+  };
+}
+
+export async function wotsSignDigest(secretInput, digestInput, variant = "wots_sha256") {
+  const digest = typeof digestInput === "string" ? hexToBytes(digestInput) : digestInput;
+  const digits = wotsDigits(digest);
+  const sk = await wotsDeriveSecretChains(variant, secretInput);
+  const sigParts = new Array(67);
+  for (let i = 0; i < 67; i++) {
+    sigParts[i] = await wotsChainAsync(variant, sk[i], i, 0, digits[i]);
+  }
+  const sigBytes = concatBytes(...sigParts);
+  return {
+    sigBytes,
+    sigHex: bytesToHex(sigBytes, true),
+  };
 }

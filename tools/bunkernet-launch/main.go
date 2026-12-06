@@ -92,12 +92,14 @@ func runGenerateConfigs(args []string) error {
 func runUp(args []string) error {
 	fs := flag.NewFlagSet("up", flag.ContinueOnError)
 	var (
-		opts           NetworkOptions
-		serveArena     string
-		arenaDir       string
-		testdataDir    string
-		seedDemoVaults bool
-		smokeTest      bool
+		opts             NetworkOptions
+		serveArena       string
+		arenaDir         string
+		testdataDir      string
+		allowRemoteArena bool
+		allowCORSOrigin  string
+		seedDemoVaults   bool
+		smokeTest        bool
 	)
 	fs.StringVar(&opts.OutDir, "data-dir", "", "Optional directory for node state/configs (temp dir if empty)")
 	fs.IntVar(&opts.Validators, "validators", 4, "Number of validators")
@@ -108,10 +110,12 @@ func runUp(args []string) error {
 	fs.DurationVar(&opts.BlockInterval, "block-interval", defaultBlockInterval, "Target block interval (e.g. 2.5s)")
 	fs.Uint64Var(&opts.QConDualHeight, "qcon-dual-height", defaultQConDualHeight, "IIP-66 QConDual activation height")
 	fs.Uint64Var(&opts.QConPureHeight, "qcon-pure-height", defaultQConPureHeight, "IIP-66 QConPure activation height")
-	fs.StringVar(&serveArena, "serve-arena", "", "Address to serve Cryptographic Arena UI + /rpc proxy (e.g. :8088)")
+	fs.StringVar(&serveArena, "serve-arena", "", "Address to serve Cryptographic Arena UI + /rpc proxy (e.g. 127.0.0.1:8088)")
 	fs.StringVar(&arenaDir, "arena-dir", "", "Path to web/bunkernet-arena static directory")
+	fs.BoolVar(&allowRemoteArena, "allow-remote-arena", false, "Allow binding Arena HTTP server to non-loopback addresses")
+	fs.StringVar(&allowCORSOrigin, "allow-cors-origin", "", "Comma-separated explicit CORS origin(s) permitted alongside same-origin/localhost")
 	fs.StringVar(&testdataDir, "testdata-dir", "", "Path to pkg/rv64im/testdata directory")
-	fs.BoolVar(&seedDemoVaults, "seed-demo-vaults", false, "Seed CipherRegistry (0x670001) and BountyVaults (0x670002)")
+	fs.BoolVar(&seedDemoVaults, "seed-demo-vaults", false, "Seed CipherRegistry (0x670001), BountyVaults (0x670002), and CipherAccountFactory")
 	fs.BoolVar(&smokeTest, "smoke-test", false, "Run end-to-end Web3 verification and exit 0 on pass")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -120,7 +124,16 @@ func runUp(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	cluster, err := StartCluster(ctx, opts, serveArena, arenaDir)
+	var corsList []string
+	if allowCORSOrigin != "" {
+		corsList = []string{allowCORSOrigin}
+	}
+	cluster, err := StartClusterWithOptions(ctx, opts, ArenaOptions{
+		ServeAddr:        serveArena,
+		ArenaDir:         arenaDir,
+		AllowRemote:      allowRemoteArena,
+		AllowCORSOrigins: corsList,
+	})
 	if err != nil {
 		return err
 	}
@@ -151,13 +164,13 @@ func runUp(args []string) error {
 	}
 
 	if seedDemoVaults {
-		fmt.Println("Seeding CipherRegistry (0x670001) and demo BountyVaults (0x670002)...")
+		fmt.Println("Seeding CipherRegistry (0x670001), BountyVaults (0x670002), and CipherAccountFactory...")
 		seedRes, err := SeedDemoVaults(ctx, cluster.RPC, cluster.Manifest, modules)
 		if err != nil {
 			return err
 		}
 		cluster.SetSeedResult(seedRes)
-		fmt.Printf("Seeded %d schemes and %d vaults.\n", len(seedRes.Schemes), len(seedRes.Vaults))
+		fmt.Printf("Seeded %d schemes, %d vaults, factory=%s.\n", len(seedRes.Schemes), len(seedRes.Vaults), seedRes.CipherAccountFactory)
 	}
 
 	if smokeTest {
@@ -165,7 +178,7 @@ func runUp(args []string) error {
 		if err := RunSmokeTest(ctx, cluster.RPC, cluster.Manifest, modules); err != nil {
 			return err
 		}
-		fmt.Println("SMOKE TEST PASSED: ChainID=4691, 0x67000C sandbox, 0x670001 registry, 0x670002 vault, 20% burn to 0x...dEaD, and TIER_3_QUARANTINED verified!")
+		fmt.Println("SMOKE TEST PASSED: ChainID=4691, 0x67000C sandbox, 0x670001 registry, 0x670002 vault, 20% burn, TIER_3_QUARANTINED, BN254/BLS12-381/KZG sunset, and PluggableCipherAccount E2E verified!")
 		return nil
 	}
 

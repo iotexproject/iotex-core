@@ -19,11 +19,19 @@ import (
 	"strings"
 	"time"
 
+	bls12381 "github.com/consensys/gnark-crypto/ecc/bls12-381"
+	"github.com/consensys/gnark-crypto/ecc/bls12-381/fp"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/crypto/bn256"
+	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+	"github.com/holiman/uint256"
+	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/pkg/errors"
 
 	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet"
+	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet/account"
 	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet/arsenal"
 	"github.com/iotexproject/iotex-core/v2/pkg/rv64im"
 	"github.com/iotexproject/iotex-core/v2/pkg/unit"
@@ -61,10 +69,25 @@ type SeededVault struct {
 	SeedHex   string `json:"seedHex,omitempty"`
 }
 
-// SeedResult summarizes all seeded schemes and vaults.
+// SeededSmartAccount summarizes a deployed demo PluggableCipherAccount (public fields only).
+type SeededSmartAccount struct {
+	FactoryAddress     string `json:"factoryAddress"`
+	AccountAddress     string `json:"accountAddress"`
+	SchemeID           uint16 `json:"schemeId"`
+	SchemeName         string `json:"schemeName"`
+	PubKeyHex          string `json:"pubKeyHex"`
+	SaltHex            string `json:"saltHex,omitempty"`
+	RecoverySchemeID   uint16 `json:"recoverySchemeId,omitempty"`
+	RecoveryPubKeyHash string `json:"recoveryPubKeyHash,omitempty"`
+	CreateTxHash       string `json:"createTxHash,omitempty"`
+}
+
+// SeedResult summarizes all seeded schemes, vaults, and smart account infrastructure.
 type SeedResult struct {
-	Schemes []SeededScheme `json:"schemes"`
-	Vaults  []SeededVault  `json:"vaults"`
+	Schemes              []SeededScheme      `json:"schemes"`
+	Vaults               []SeededVault       `json:"vaults"`
+	CipherAccountFactory string              `json:"cipherAccountFactory,omitempty"`
+	DemoSmartAccount     *SeededSmartAccount `json:"demoSmartAccount,omitempty"`
 }
 
 // ResolveTestdataDir locates pkg/rv64im/testdata relative to cwd or executable.
@@ -302,6 +325,49 @@ func SeedDemoVaults(ctx context.Context, rpc *RPCClient, manifest *Manifest, mod
 		})
 	}
 
+	// Ensure canonical WOTS-w16 template (abc.bin) is also available in 0x670001 if not present in testdata.
+	hasABCTemplate := false
+	for _, ch := range codeHashByName {
+		if ch == account.ABCTemplateCodeHash {
+			hasABCTemplate = true
+			break
+		}
+	}
+	if !hasABCTemplate {
+		abcCode := account.ABCTemplateBytecode()
+		abcSum := sha256.Sum256(abcCode)
+		abcMeta := fmt.Sprintf("sha256:%x name=abc_wots", abcSum)
+		abcCall, err := bunkernet.PackRegistryCall(
+			"registerArenaScheme",
+			uint8(bunkernet.Signature),
+			abcCode,
+			uint32(account.ABCPubKeySize),
+			uint32(account.ABCPubKeySize),
+			uint32(account.ABCSigSize),
+			uint64(rv64im.MaxVerifyGasMainnet),
+			abcMeta,
+		)
+		if err != nil {
+			return nil, errors.Wrap(err, "pack registerArenaScheme for abc_wots")
+		}
+		abcRcpt, err := rpc.SendAndWait(ctx, supplier.PrivKeyHex, bunkernet.AddrCipherRegistry, nil, abcCall, 20_000_000, txTimeout*2)
+		if err != nil {
+			return nil, errors.Wrap(err, "register abc_wots")
+		}
+		abcID, err := parseSchemeRegisteredID(abcRcpt)
+		if err != nil {
+			return nil, errors.Wrap(err, "parse schemeId for abc_wots")
+		}
+		schemeByName["abc_wots"] = abcID
+		codeHashByName["abc_wots"] = account.ABCTemplateCodeHash
+		res.Schemes = append(res.Schemes, SeededScheme{
+			Name:     "abc_wots",
+			SchemeID: abcID,
+			Kind:     uint8(bunkernet.Signature),
+			CodeHash: account.ABCTemplateCodeHash.Hex(),
+		})
+	}
+
 	tip, err := rpc.BlockNumber(ctx)
 	if err != nil {
 		return nil, err
@@ -437,86 +503,181 @@ func SeedDemoVaults(ctx context.Context, rpc *RPCClient, manifest *Manifest, mod
 	}
 
 	type pendingPoolStake struct {
-		label  string
-		txHash common.Hash
+		label     string
+		shieldAmt int64
+		swordAmt  int64
+		vaultID   uint64
 	}
 	var poolStakes []pendingPoolStake
 
-	bountyStake := new(big.Int).Set(bunkernet.MinBountyStake)
-	for _, pv := range pending {
-		var createData []byte
-		if pv.mode == bunkernet.SigEUFCMA {
-			anchorHash, err := rpc.BlockHash(ctx, pv.anchor)
-			if err != nil {
-				return nil, err
-			}
-			da, db := bunkernet.SelfTestDigests(rpc.ChainIDN, pv.schemeID, anchorHash, pv.pk)
-			var sigA, sigB []byte
-			if pv.arsenalDesc != nil {
-				var pk2 []byte
-				pk2, sigA, sigB, err = pv.arsenalDesc.SignSelfTests(pv.seed, da, db)
-				if err != nil {
-					return nil, errors.Wrapf(err, "sign self-tests for %s", pv.name)
-				}
-				if !bytes.Equal(pk2, pv.pk) {
-					return nil, errors.Errorf("derived pubkey mismatch for %s", pv.name)
-				}
-			} else if pv.name == "wots_sha256" {
-				sigA = wotsSign(pv.wotsSK, da)
-				sigB = wotsSign(pv.wotsSK, db)
-			} else {
-				_, sigA = toyKeygenAndSign(pv.seed, da)
-				_, sigB = toyKeygenAndSign(pv.seed, db)
-			}
-			createData, err = bunkernet.PackVaultCall("createSignatureVault", pv.schemeID, lockUntil, pv.pk, [32]byte{}, pv.uri, pv.anchor, sigA, sigB)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			createData, err = bunkernet.PackVaultCall("createHashVault", pv.schemeID, uint8(pv.mode), lockUntil, pv.anchor, pv.seed, pv.uri)
-			if err != nil {
-				return nil, err
-			}
-		}
-		rcpt, err := rpc.SendAndWait(ctx, supplier.PrivKeyHex, bunkernet.AddrBountyVault, bountyStake, createData, 45_000_000, txTimeout)
-		if err != nil {
-			return nil, errors.Wrapf(err, "createVault for %s", pv.name)
-		}
-		vaultID, err := parseVaultCreatedID(rcpt)
-		if err != nil {
-			return nil, errors.Wrapf(err, "parse vaultId for %s", pv.name)
-		}
-
-		// Queue Shield and Sword pool stakes per vault; confirm batch once all vaults exist.
-		if pv.shieldAmt > 0 {
-			shieldData, _ := bunkernet.PackVaultCall("backShield", vaultID)
-			h, err := rpc.SendTx(ctx, shieldBacker.PrivKeyHex, bunkernet.AddrBountyVault, unit.ConvertIotxToRau(pv.shieldAmt), shieldData, 2_000_000)
-			if err != nil {
-				return nil, errors.Wrapf(err, "submit backShield vault %d", vaultID)
-			}
-			poolStakes = append(poolStakes, pendingPoolStake{label: fmt.Sprintf("backShield vault %d", vaultID), txHash: h})
-		}
-		if pv.swordAmt > 0 {
-			swordData, _ := bunkernet.PackVaultCall("backSword", vaultID)
-			h, err := rpc.SendTx(ctx, swordBacker.PrivKeyHex, bunkernet.AddrBountyVault, unit.ConvertIotxToRau(pv.swordAmt), swordData, 2_000_000)
-			if err != nil {
-				return nil, errors.Wrapf(err, "submit backSword vault %d", vaultID)
-			}
-			poolStakes = append(poolStakes, pendingPoolStake{label: fmt.Sprintf("backSword vault %d", vaultID), txHash: h})
-		}
-
-		res.Vaults = append(res.Vaults, SeededVault{
-			Name:      pv.name,
-			VaultID:   vaultID,
-			SchemeID:  pv.schemeID,
-			Mode:      uint8(pv.mode),
-			PubKeyHex: hex.EncodeToString(pv.pk),
-			SeedHex:   hex.EncodeToString(pv.seed),
-		})
+	const vaultBatchSize = 3
+	type submittedVault struct {
+		pv     pendingVault
+		txHash common.Hash
 	}
+	bountyStake := new(big.Int).Set(bunkernet.MinBountyStake)
+	for start := 0; start < len(pending); start += vaultBatchSize {
+		end := start + vaultBatchSize
+		if end > len(pending) {
+			end = len(pending)
+		}
+		batch := make([]submittedVault, 0, end-start)
+		for _, pv := range pending[start:end] {
+			var createData []byte
+			if pv.mode == bunkernet.SigEUFCMA {
+				anchorHash, err := rpc.BlockHash(ctx, pv.anchor)
+				if err != nil {
+					return nil, err
+				}
+				da, db := bunkernet.SelfTestDigests(rpc.ChainIDN, pv.schemeID, anchorHash, pv.pk)
+				var sigA, sigB []byte
+				if pv.arsenalDesc != nil {
+					var pk2 []byte
+					pk2, sigA, sigB, err = pv.arsenalDesc.SignSelfTests(pv.seed, da, db)
+					if err != nil {
+						return nil, errors.Wrapf(err, "sign self-tests for %s", pv.name)
+					}
+					if !bytes.Equal(pk2, pv.pk) {
+						return nil, errors.Errorf("derived pubkey mismatch for %s", pv.name)
+					}
+				} else if pv.name == "wots_sha256" {
+					sigA = wotsSign(pv.wotsSK, da)
+					sigB = wotsSign(pv.wotsSK, db)
+				} else {
+					_, sigA = toyKeygenAndSign(pv.seed, da)
+					_, sigB = toyKeygenAndSign(pv.seed, db)
+				}
+				createData, err = bunkernet.PackVaultCall("createSignatureVault", pv.schemeID, lockUntil, pv.pk, [32]byte{}, pv.uri, pv.anchor, sigA, sigB)
+				if err != nil {
+					return nil, err
+				}
+			} else {
+				var perr error
+				createData, perr = bunkernet.PackVaultCall("createHashVault", pv.schemeID, uint8(pv.mode), lockUntil, pv.anchor, pv.seed, pv.uri)
+				if perr != nil {
+					return nil, perr
+				}
+			}
+			txHash, err := rpc.SendTx(ctx, supplier.PrivKeyHex, bunkernet.AddrBountyVault, bountyStake, createData, 45_000_000)
+			if err != nil {
+				return nil, errors.Wrapf(err, "submit createVault for %s", pv.name)
+			}
+			batch = append(batch, submittedVault{pv: pv, txHash: txHash})
+		}
+		for _, sv := range batch {
+			rcpt, err := rpc.WaitReceipt(ctx, sv.txHash, txTimeout*3)
+			if err != nil {
+				return nil, errors.Wrapf(err, "createVault for %s", sv.pv.name)
+			}
+			vaultID, err := parseVaultCreatedID(rcpt)
+			if err != nil {
+				return nil, errors.Wrapf(err, "parse vaultId for %s", sv.pv.name)
+			}
+
+			if sv.pv.shieldAmt > 0 || sv.pv.swordAmt > 0 {
+				poolStakes = append(poolStakes, pendingPoolStake{
+					label:     sv.pv.name,
+					shieldAmt: sv.pv.shieldAmt,
+					swordAmt:  sv.pv.swordAmt,
+					vaultID:   vaultID,
+				})
+			}
+
+			res.Vaults = append(res.Vaults, SeededVault{
+				Name:      sv.pv.name,
+				VaultID:   vaultID,
+				SchemeID:  sv.pv.schemeID,
+				Mode:      uint8(sv.pv.mode),
+				PubKeyHex: hex.EncodeToString(sv.pv.pk),
+				SeedHex:   hex.EncodeToString(sv.pv.seed),
+			})
+		}
+	}
+	// Submit Shield and Sword pool stakes after all vaults exist so they never compete with createVault in Mint.
+	type submittedPoolStake struct {
+		label  string
+		txHash common.Hash
+	}
+	var poolTxHashes []submittedPoolStake
 	for _, ps := range poolStakes {
-		if _, err := rpc.WaitReceipt(ctx, ps.txHash, txTimeout*2); err != nil {
-			return nil, errors.Wrap(err, ps.label)
+		if ps.shieldAmt > 0 {
+			shieldData, _ := bunkernet.PackVaultCall("backShield", ps.vaultID)
+			h, err := rpc.SendTx(ctx, shieldBacker.PrivKeyHex, bunkernet.AddrBountyVault, unit.ConvertIotxToRau(ps.shieldAmt), shieldData, 2_000_000)
+			if err != nil {
+				return nil, errors.Wrapf(err, "submit backShield vault %d (%s)", ps.vaultID, ps.label)
+			}
+			poolTxHashes = append(poolTxHashes, submittedPoolStake{label: fmt.Sprintf("backShield vault %d", ps.vaultID), txHash: h})
+		}
+		if ps.swordAmt > 0 {
+			swordData, _ := bunkernet.PackVaultCall("backSword", ps.vaultID)
+			h, err := rpc.SendTx(ctx, swordBacker.PrivKeyHex, bunkernet.AddrBountyVault, unit.ConvertIotxToRau(ps.swordAmt), swordData, 2_000_000)
+			if err != nil {
+				return nil, errors.Wrapf(err, "submit backSword vault %d (%s)", ps.vaultID, ps.label)
+			}
+			poolTxHashes = append(poolTxHashes, submittedPoolStake{label: fmt.Sprintf("backSword vault %d", ps.vaultID), txHash: h})
+		}
+	}
+	for _, pt := range poolTxHashes {
+		if _, err := rpc.WaitReceipt(ctx, pt.txHash, txTimeout*2); err != nil {
+			return nil, errors.Wrap(err, pt.label)
+		}
+	}
+
+	// Deploy CipherAccountFactory and seed a funded PluggableCipherAccount demo.
+	factoryAddr, err := deployAndVerifyCipherFactory(ctx, rpc, supplier.PrivKeyHex, txTimeout*2)
+	if err != nil {
+		return nil, errors.Wrap(err, "deploy CipherAccountFactory")
+	}
+	res.CipherAccountFactory = factoryAddr.Hex()
+
+	demoSchemeName := "ml_dsa_44"
+	demoSchemeID, ok := schemeByName[demoSchemeName]
+	var demoPubKey []byte
+	if ok {
+		desc, derr := arsenal.GetCipher(arsenal.CipherMLDSA44)
+		if derr != nil {
+			return nil, errors.Wrap(derr, "load ml_dsa_44 descriptor")
+		}
+		demoPubKey, err = desc.PublicKey([]byte("BunkerNet-Demo-SmartAccount-Seed-v1"))
+		if err != nil {
+			return nil, errors.Wrap(err, "derive ml_dsa_44 demo account pubkey")
+		}
+	} else if abcID, okABC := schemeByName["abc_wots"]; okABC {
+		demoSchemeName = "abc_wots"
+		demoSchemeID = abcID
+		demoPubKey = account.ABCPublicKey([]byte("BunkerNet-Demo-SmartAccount-ABC-v1"))
+	}
+	if demoSchemeID != 0 && len(demoPubKey) > 0 {
+		demoSalt := crypto.Keccak256Hash([]byte("bunkernet-demo-smart-account-v1"))
+		createData, err := account.PackFactoryCreateAccount(demoSchemeID, demoPubKey, 0, [32]byte{}, demoSalt)
+		if err != nil {
+			return nil, errors.Wrap(err, "pack demo createAccount")
+		}
+		expectedAcct, err := account.ComputeCreate2Address(factoryAddr, demoSchemeID, demoPubKey, 0, [32]byte{}, demoSalt)
+		if err != nil {
+			return nil, errors.Wrap(err, "compute demo smart account CREATE2 address")
+		}
+		createRcpt, err := rpc.SendAndWait(ctx, supplier.PrivKeyHex, factoryAddr, unit.ConvertIotxToRau(50), createData, 5_000_000, txTimeout*2)
+		if err != nil {
+			return nil, errors.Wrap(err, "create demo PluggableCipherAccount")
+		}
+		code, err := rpc.CodeAt(ctx, expectedAcct)
+		if err != nil {
+			return nil, errors.Wrap(err, "fetch demo PluggableCipherAccount code")
+		}
+		if len(code) != 45 {
+			return nil, errors.Errorf("expected 45-byte EIP-1167 proxy for demo smart account, got %d bytes", len(code))
+		}
+		res.DemoSmartAccount = &SeededSmartAccount{
+			FactoryAddress:     factoryAddr.Hex(),
+			AccountAddress:     expectedAcct.Hex(),
+			SchemeID:           demoSchemeID,
+			SchemeName:         demoSchemeName,
+			PubKeyHex:          hex.EncodeToString(demoPubKey),
+			SaltHex:            demoSalt.Hex(),
+			RecoverySchemeID:   0,
+			RecoveryPubKeyHash: common.Hash{}.Hex(),
+			CreateTxHash:       createRcpt.TransactionHash,
 		}
 	}
 	return res, nil
@@ -757,6 +918,815 @@ func RunSmokeTest(ctx context.Context, rpc *RPCClient, manifest *Manifest, modul
 	if totalD.Cmp(sumLiab) != 0 {
 		return errors.Errorf("accounting conservation failure: D=%s sum=%s", totalD, sumLiab)
 	}
+
+	// 10. Verify BN254 (0x06, 0x08), KZG (0x0a), and BLS12-381 (0x0b) cryptographic sunset
+	// using valid cryptographic inputs via an inline EVM STATICCALL probe contract,
+	// while confirming SHA-256 (0x02) remains enabled.
+	if err := verifySunsetPrecompilesLive(ctx, rpc, supplier.PrivKeyHex, txTimeout); err != nil {
+		return errors.Wrap(err, "cryptographic sunset verification")
+	}
+
+	// 11. Deploy CipherAccountFactory and verify end-to-end PluggableCipherAccount
+	// lifecycle (abc_wots IOTX transfer + ml_dsa_44 contract call & multi-tx nonce)
+	// via relayer submission on live BunkerNet (4691).
+	if err := verifyPluggableCipherAccountsLive(ctx, rpc, supplier.PrivKeyHex, attacker.PrivKeyHex, modules, txTimeout); err != nil {
+		return errors.Wrap(err, "pluggable cipher account E2E verification")
+	}
+	return nil
+}
+
+func deployAndVerifyCipherFactory(ctx context.Context, rpc *RPCClient, deployerKeyHex string, timeout time.Duration) (common.Address, error) {
+	factoryAddr, _, err := rpc.DeployContract(ctx, deployerKeyHex, nil, account.FactoryBytecode, 15_000_000, timeout)
+	if err != nil {
+		return common.Address{}, err
+	}
+	acctImplCall, err := account.PackFactoryAccountImplementation()
+	if err != nil {
+		return common.Address{}, err
+	}
+	acctImplRaw, err := rpc.Call(ctx, common.Address{}, factoryAddr, acctImplCall, 1_000_000)
+	if err != nil {
+		return common.Address{}, errors.Wrap(err, "query accountImplementation")
+	}
+	acctImpl, err := account.UnpackFactoryAddress("accountImplementation", acctImplRaw)
+	if err != nil {
+		return common.Address{}, err
+	}
+	if want := crypto.CreateAddress(factoryAddr, 1); acctImpl != want {
+		return common.Address{}, errors.Errorf("accountImplementation mismatch: got %s want %s", acctImpl.Hex(), want.Hex())
+	}
+	implCall, err := account.PackFactoryImplementation()
+	if err != nil {
+		return common.Address{}, err
+	}
+	implRaw, err := rpc.Call(ctx, common.Address{}, factoryAddr, implCall, 1_000_000)
+	if err != nil {
+		return common.Address{}, errors.Wrap(err, "query implementation")
+	}
+	implAddr, err := account.UnpackFactoryAddress("implementation", implRaw)
+	if err != nil {
+		return common.Address{}, err
+	}
+	if want := crypto.CreateAddress(factoryAddr, 2); implAddr != want {
+		return common.Address{}, errors.Errorf("implementation mismatch: got %s want %s", implAddr.Hex(), want.Hex())
+	}
+	return factoryAddr, nil
+}
+
+type sunsetEVMBuilder struct {
+	code   []byte
+	labels map[string]int
+	fixups []struct {
+		pos   int
+		label string
+	}
+}
+
+func newSunsetEVMBuilder() *sunsetEVMBuilder {
+	return &sunsetEVMBuilder{labels: make(map[string]int)}
+}
+
+func (b *sunsetEVMBuilder) emit(ops ...byte) {
+	b.code = append(b.code, ops...)
+}
+
+func (b *sunsetEVMBuilder) mark(label string) {
+	b.labels[label] = len(b.code)
+	b.emit(0x5b) // JUMPDEST
+}
+
+func (b *sunsetEVMBuilder) pushLabel(label string) {
+	b.emit(0x61) // PUSH2
+	b.fixups = append(b.fixups, struct {
+		pos   int
+		label string
+	}{pos: len(b.code), label: label})
+	b.emit(0x00, 0x00)
+}
+
+func (b *sunsetEVMBuilder) buildRuntime() []byte {
+	out := append([]byte(nil), b.code...)
+	for _, f := range b.fixups {
+		off, ok := b.labels[f.label]
+		if !ok {
+			panic("unknown evm label: " + f.label)
+		}
+		out[f.pos] = byte(off >> 8)
+		out[f.pos+1] = byte(off)
+	}
+	return out
+}
+
+const (
+	sunsetProbeModeStaticCall   byte = 0x00
+	sunsetProbeModeNestedCall   byte = 0x01
+	sunsetProbeModeCallAndLog   byte = 0x02
+	sunsetProbeModeCallOrRevert byte = 0x03
+)
+
+// BuildSunsetProbeInitCode builds an EVM probe contract accepting
+// calldata = mode(1 byte) || target(20 bytes) || innerCalldata.
+// Modes:
+//   - 0x00: direct STATICCALL(200_000, target, inner) returning (ok, gasUsed, retSize, retWord0)
+//   - 0x01: nested STATICCALL(400_000, address(this), 0x00 || target || inner) returning 128 bytes
+//   - 0x02: CALL(200_000, target, 0, inner), emits LOG1(mem[0:128], topic=target), returns 128 bytes
+//   - 0x03: CALL(200_000, target, 0, inner), REVERT(mem[0:128]) if ok==0, else returns 128 bytes
+func BuildSunsetProbeInitCode() []byte {
+	b := newSunsetEVMBuilder()
+
+	// Guard: if CALLDATASIZE < 21 => REVERT(0, 0)
+	b.emit(0x60, 0x15, 0x36, 0x10) // PUSH1 21, CALLDATASIZE, LT
+	b.pushLabel("revert_empty")
+	b.emit(0x57) // JUMPI
+
+	// Load mode = calldata[0] -> [mode]
+	b.emit(0x5f, 0x35, 0x60, 0xf8, 0x1c) // PUSH0, CALLDATALOAD, PUSH1 248, SHR
+
+	// If mode == 1 -> jump to nested contract-to-contract call
+	b.emit(0x80, 0x60, sunsetProbeModeNestedCall, 0x14) // DUP1, PUSH1 1, EQ
+	b.pushLabel("nested")
+	b.emit(0x57) // JUMPI
+
+	// Extract target (calldata[1..21]) and copy inner input to mem[0..]
+	// Stack: [innerLen, target, mode]
+	b.emit(0x60, 0x01, 0x35, 0x60, 0x60, 0x1c) // PUSH1 1, CALLDATALOAD, PUSH1 96, SHR
+	b.emit(0x60, 0x15, 0x36, 0x03)             // PUSH1 21, CALLDATASIZE, SUB
+	b.emit(0x80, 0x60, 0x15, 0x5f, 0x37)       // DUP1, PUSH1 21, PUSH0, CALLDATACOPY
+	b.emit(0x82, 0x15)                         // DUP3 (mode), ISZERO
+	b.pushLabel("do_static")
+	b.emit(0x57) // JUMPI
+
+	// CALL(gas=200_000, addr=target, val=0, argsOff=0, argsLen=innerLen, retOff=0, retLen=0)
+	b.emit(0x5a, 0x5f, 0x5f, 0x83, 0x5f, 0x5f, 0x87) // GAS, PUSH0, PUSH0, DUP4, PUSH0, PUSH0, DUP8
+	b.emit(0x62, 0x03, 0x0d, 0x40, 0xf1)             // PUSH3 200000, CALL
+	b.pushLabel("after_call")
+	b.emit(0x56) // JUMP
+
+	// STATICCALL(gas=200_000, addr=target, argsOff=0, argsLen=innerLen, retOff=0, retLen=0)
+	b.mark("do_static")
+	b.emit(0x5a, 0x5f, 0x5f, 0x83, 0x5f, 0x86) // GAS, PUSH0, PUSH0, DUP4, PUSH0, DUP7
+	b.emit(0x62, 0x03, 0x0d, 0x40, 0xfa)       // PUSH3 200000, STATICCALL
+
+	// Record (ok, gasUsed, retSize, retWord0) in mem[0:128]
+	b.mark("after_call")
+	b.emit(0x5a, 0x90, 0x91, 0x03)       // GAS, SWAP1, SWAP2, SUB -> [gasUsed, ok, innerLen, target, mode]
+	b.emit(0x60, 0x20, 0x52)             // PUSH1 32, MSTORE
+	b.emit(0x80, 0x5f, 0x52)             // DUP1, PUSH0, MSTORE (ok)
+	b.emit(0x3d, 0x80, 0x60, 0x40, 0x52) // RETURNDATASIZE, DUP1, PUSH1 64, MSTORE
+	b.emit(0x5f, 0x60, 0x60, 0x52)       // PUSH0, PUSH1 96, MSTORE
+	b.emit(0x80, 0x60, 0x20, 0x11)       // DUP1, PUSH1 32, GT (32 > rds)
+	b.pushLabel("copy_ret")
+	b.emit(0x57)             // JUMPI
+	b.emit(0x50, 0x60, 0x20) // POP, PUSH1 32
+	b.mark("copy_ret")
+	b.emit(0x5f, 0x60, 0x60, 0x3e) // PUSH0, PUSH1 96, RETURNDATACOPY
+
+	// Mode 2: emit LOG1(0, 128, target) and return 128 bytes
+	b.emit(0x83, 0x60, sunsetProbeModeCallAndLog, 0x14, 0x15) // DUP4, PUSH1 2, EQ, ISZERO
+	b.pushLabel("check_mode3")
+	b.emit(0x57)                         // JUMPI
+	b.emit(0x82, 0x60, 0x80, 0x5f, 0xa1) // DUP3 (target), PUSH1 128, PUSH0, LOG1
+	b.pushLabel("ret_mem")
+	b.emit(0x56) // JUMP
+
+	// Mode 3: if ok == 0 => REVERT(0, 128)
+	b.mark("check_mode3")
+	b.emit(0x83, 0x60, sunsetProbeModeCallOrRevert, 0x14, 0x15) // DUP4, PUSH1 3, EQ, ISZERO
+	b.pushLabel("ret_mem")
+	b.emit(0x57)       // JUMPI
+	b.emit(0x80, 0x15) // DUP1 (ok), ISZERO
+	b.pushLabel("revert_mem")
+	b.emit(0x57) // JUMPI
+
+	b.mark("ret_mem")
+	b.emit(0x60, 0x80, 0x5f, 0xf3) // PUSH1 128, PUSH0, RETURN
+
+	b.mark("revert_mem")
+	b.emit(0x60, 0x80, 0x5f, 0xfd) // PUSH1 128, PUSH0, REVERT
+
+	// Nested contract-to-contract call: STATICCALL(400_000, address(this), 0x00 || calldata[1:])
+	b.mark("nested")
+	b.emit(0x50)                         // POP (mode)
+	b.emit(0x5f, 0x5f, 0x52)             // PUSH0, PUSH0, MSTORE (mem[0] = 0x00)
+	b.emit(0x60, 0x01, 0x36, 0x03)       // PUSH1 1, CALLDATASIZE, SUB
+	b.emit(0x60, 0x01, 0x60, 0x01, 0x37) // PUSH1 1, PUSH1 1, CALLDATACOPY
+	b.emit(0x5f, 0x5f, 0x36, 0x5f, 0x30) // PUSH0, PUSH0, CALLDATASIZE, PUSH0, ADDRESS
+	b.emit(0x62, 0x06, 0x1a, 0x80, 0xfa) // PUSH3 400000, STATICCALL
+	b.emit(0x15)                         // ISZERO
+	b.pushLabel("revert_empty")
+	b.emit(0x57)                         // JUMPI
+	b.emit(0x3d, 0x80, 0x5f, 0x5f, 0x3e) // RETURNDATASIZE, DUP1, PUSH0, PUSH0, RETURNDATACOPY
+	b.emit(0x5f, 0xf3)                   // PUSH0, RETURN
+
+	b.mark("revert_empty")
+	b.emit(0x5f, 0x5f, 0xfd) // PUSH0, PUSH0, REVERT
+
+	rt := b.buildRuntime()
+	init := []byte{
+		0x61, byte(len(rt) >> 8), byte(len(rt)),
+		0x80,
+		0x60, 0x0a,
+		0x5f,
+		0x39,
+		0x5f,
+		0xf3,
+	}
+	return append(init, rt...)
+}
+
+func buildSunsetProbeCalldata(mode byte, vec sunsetProbeVector) []byte {
+	out := make([]byte, 0, 1+20+len(vec.input))
+	out = append(out, mode)
+	out = append(out, vec.addr.Bytes()...)
+	out = append(out, vec.input...)
+	return out
+}
+
+type sunsetProbeResult struct {
+	ok       bool
+	gasUsed  uint64
+	retSize  uint64
+	retWord0 [32]byte
+}
+
+func decodeSunsetProbeOutput(raw []byte) (sunsetProbeResult, error) {
+	if len(raw) != 128 {
+		return sunsetProbeResult{}, errors.Errorf("probe output length %d, expected 128", len(raw))
+	}
+	var word0 [32]byte
+	copy(word0[:], raw[96:128])
+	return sunsetProbeResult{
+		ok:       new(big.Int).SetBytes(raw[0:32]).Sign() != 0,
+		gasUsed:  new(big.Int).SetBytes(raw[32:64]).Uint64(),
+		retSize:  new(big.Int).SetBytes(raw[64:96]).Uint64(),
+		retWord0: word0,
+	}, nil
+}
+
+func assertSunsetProbeResult(label string, vec sunsetProbeVector, res sunsetProbeResult) error {
+	if res.ok != vec.wantStatus {
+		return errors.Errorf("%s: ok=%v, expected ok=%v (gasUsed=%d retSize=%d)", label, res.ok, vec.wantStatus, res.gasUsed, res.retSize)
+	}
+	if vec.wantStatus {
+		want := sha256.Sum256(vec.input)
+		if res.retSize != 32 || res.retWord0 != want {
+			return errors.Errorf("%s: unexpected control output retSize=%d word0=%x want=%x", label, res.retSize, res.retWord0, want)
+		}
+		if res.gasUsed >= 10_000 {
+			return errors.Errorf("%s: control SHA-256 consumed suspicious gas=%d", label, res.gasUsed)
+		}
+		return nil
+	}
+	if res.retSize != 0 {
+		return errors.Errorf("%s: disabled precompile unexpectedly returned %d bytes", label, res.retSize)
+	}
+	if res.gasUsed < 199_000 {
+		return errors.Errorf("%s: disabled precompile burned gas=%d (<199000), expected disabled precompile error consuming forwarded 200k gas", label, res.gasUsed)
+	}
+	return nil
+}
+
+// BuildStateTargetInitCode builds a minimal payable EVM state target contract:
+// - calldata >= 32 bytes: stores calldata[0..32] into storage slot 0
+// - calldata < 32 bytes: returns storage slot 0 (32 bytes)
+func BuildStateTargetInitCode() []byte {
+	rt := []byte{
+		0x60, 0x20, // PUSH1 32
+		0x36,       // CALLDATASIZE
+		0x10,       // LT (1 if cs < 32)
+		0x60, 0x0c, // PUSH1 12 (read JUMPDEST)
+		0x57,       // JUMPI
+		0x5f,       // PUSH0
+		0x35,       // CALLDATALOAD
+		0x5f,       // PUSH0
+		0x55,       // SSTORE
+		0x00,       // STOP
+		0x5b,       // JUMPDEST (offset 12)
+		0x5f,       // PUSH0
+		0x54,       // SLOAD
+		0x5f,       // PUSH0
+		0x52,       // MSTORE
+		0x60, 0x20, // PUSH1 32
+		0x5f, // PUSH0
+		0xf3, // RETURN
+	}
+	init := []byte{
+		0x60, byte(len(rt)),
+		0x80,
+		0x60, 0x0a,
+		0x5f,
+		0x39,
+		0x60, byte(len(rt)),
+		0x5f,
+		0xf3,
+	}
+	init[4] = byte(len(init))
+	return append(init, rt...)
+}
+
+type sunsetProbeVector struct {
+	name       string
+	addr       common.Address
+	input      []byte
+	wantStatus bool
+}
+
+func buildSunsetProbeVectors() ([]sunsetProbeVector, error) {
+	// 1. Control: 0x02 SHA-256 must succeed.
+	shaIn := []byte("BunkerNet-Sunset-Probe-SHA256-Control")
+
+	// 2. 0x06 BN254 Add: G1=(1,2) + G1=(1,2) (128 bytes).
+	bnAddIn := make([]byte, 128)
+	bnAddIn[31] = 1
+	bnAddIn[63] = 2
+	bnAddIn[95] = 1
+	bnAddIn[127] = 2
+
+	// 3. 0x07 BN254 ScalarMul: G1=(1,2) * 2 (96 bytes).
+	bnMulIn := make([]byte, 96)
+	bnMulIn[31] = 1
+	bnMulIn[63] = 2
+	bnMulIn[95] = 2
+
+	// 4. 0x08 BN254 Pairing: e(G1, G2) * e(-G1, G2) == 1 (384 bytes).
+	g1 := new(bn256.G1).ScalarBaseMult(big.NewInt(1))
+	negG1 := new(bn256.G1).Neg(g1)
+	g2 := new(bn256.G2).ScalarBaseMult(big.NewInt(1))
+	bnPairIn := make([]byte, 0, 384)
+	bnPairIn = append(bnPairIn, g1.Marshal()...)
+	bnPairIn = append(bnPairIn, g2.Marshal()...)
+	bnPairIn = append(bnPairIn, negG1.Marshal()...)
+	bnPairIn = append(bnPairIn, g2.Marshal()...)
+
+	// 5. 0x0a KZG Point Evaluation: valid zero-polynomial proof at point 0 (192 bytes).
+	blob := new(kzg4844.Blob)
+	commitment, err := kzg4844.BlobToCommitment(blob)
+	if err != nil {
+		return nil, errors.Wrap(err, "kzg BlobToCommitment")
+	}
+	var point kzg4844.Point
+	proof, claim, err := kzg4844.ComputeProof(blob, point)
+	if err != nil {
+		return nil, errors.Wrap(err, "kzg ComputeProof")
+	}
+	versionedHash := kzg4844.CalcBlobHashV1(sha256.New(), &commitment)
+	kzgIn := make([]byte, 0, 192)
+	kzgIn = append(kzgIn, versionedHash[:]...)
+	kzgIn = append(kzgIn, point[:]...)
+	kzgIn = append(kzgIn, claim[:]...)
+	kzgIn = append(kzgIn, commitment[:]...)
+	kzgIn = append(kzgIn, proof[:]...)
+
+	// 6. 0x0b BLS12-381 G1Add: G1 + G1 (256 bytes per EIP-2537).
+	_, _, blsG1, _ := bls12381.Generators()
+	encG1 := make([]byte, 128)
+	fp.BigEndian.PutElement((*[fp.Bytes]byte)(encG1[16:64]), blsG1.X)
+	fp.BigEndian.PutElement((*[fp.Bytes]byte)(encG1[80:128]), blsG1.Y)
+	blsAddIn := append(append([]byte(nil), encG1...), encG1...)
+
+	return []sunsetProbeVector{
+		{name: "sha256_0x02", addr: common.BytesToAddress([]byte{0x02}), input: shaIn, wantStatus: true},
+		{name: "bn254_add_0x06", addr: common.BytesToAddress([]byte{0x06}), input: bnAddIn, wantStatus: false},
+		{name: "bn254_mul_0x07", addr: common.BytesToAddress([]byte{0x07}), input: bnMulIn, wantStatus: false},
+		{name: "bn254_pairing_0x08", addr: common.BytesToAddress([]byte{0x08}), input: bnPairIn, wantStatus: false},
+		{name: "kzg_eval_0x0a", addr: common.BytesToAddress([]byte{0x0a}), input: kzgIn, wantStatus: false},
+		{name: "bls12381_g1add_0x0b", addr: common.BytesToAddress([]byte{0x0b}), input: blsAddIn, wantStatus: false},
+	}, nil
+}
+
+func verifySunsetPrecompilesLive(ctx context.Context, rpc *RPCClient, senderKeyHex string, timeout time.Duration) error {
+	probeAddr, _, err := rpc.DeployContract(ctx, senderKeyHex, nil, BuildSunsetProbeInitCode(), 1_000_000, timeout)
+	if err != nil {
+		return errors.Wrap(err, "deploy sunset probe contract")
+	}
+	vectors, err := buildSunsetProbeVectors()
+	if err != nil {
+		return err
+	}
+
+	for _, vec := range vectors {
+		// 1. Direct Web3 eth_call to precompile address.
+		directOut, directErr := rpc.Call(ctx, common.Address{}, vec.addr, vec.input, 500_000)
+		if vec.wantStatus {
+			if directErr != nil {
+				return errors.Wrapf(directErr, "direct eth_call control %s", vec.name)
+			}
+			wantSHA := sha256.Sum256(vec.input)
+			if !bytes.Equal(directOut, wantSHA[:]) {
+				return errors.Errorf("direct eth_call %s returned %x, want %x", vec.name, directOut, wantSHA)
+			}
+		} else if directErr == nil && len(directOut) > 0 {
+			return errors.Errorf("direct eth_call %s unexpectedly returned %d bytes", vec.name, len(directOut))
+		}
+
+		// 2. Contract-to-precompile STATICCALL (mode 0x00) checking status, return len, and 200k burned gas.
+		directProbeRaw, err := rpc.Call(ctx, common.Address{}, probeAddr, buildSunsetProbeCalldata(sunsetProbeModeStaticCall, vec), 1_000_000)
+		if err != nil {
+			return errors.Wrapf(err, "probe STATICCALL %s", vec.name)
+		}
+		directProbeRes, err := decodeSunsetProbeOutput(directProbeRaw)
+		if err != nil {
+			return errors.Wrapf(err, "decode probe STATICCALL %s", vec.name)
+		}
+		if err := assertSunsetProbeResult("probe STATICCALL "+vec.name, vec, directProbeRes); err != nil {
+			return err
+		}
+
+		// 3. Nested contract-to-contract-to-precompile STATICCALL (mode 0x01).
+		nestedProbeRaw, err := rpc.Call(ctx, common.Address{}, probeAddr, buildSunsetProbeCalldata(sunsetProbeModeNestedCall, vec), 1_000_000)
+		if err != nil {
+			return errors.Wrapf(err, "nested probe STATICCALL %s", vec.name)
+		}
+		nestedProbeRes, err := decodeSunsetProbeOutput(nestedProbeRaw)
+		if err != nil {
+			return errors.Wrapf(err, "decode nested probe STATICCALL %s", vec.name)
+		}
+		if err := assertSunsetProbeResult("nested probe STATICCALL "+vec.name, vec, nestedProbeRes); err != nil {
+			return err
+		}
+	}
+
+	// 4. Batched live on-chain CALL + LOG1 transactions for every vector (verifies state-changing tx path).
+	type submittedProbeTx struct {
+		vec    sunsetProbeVector
+		txHash common.Hash
+	}
+	probeTxs := make([]submittedProbeTx, 0, len(vectors))
+	for _, vec := range vectors {
+		h, err := rpc.SendTx(ctx, senderKeyHex, probeAddr, nil, buildSunsetProbeCalldata(sunsetProbeModeCallAndLog, vec), 450_000)
+		if err != nil {
+			return errors.Wrapf(err, "submit on-chain probe tx %s", vec.name)
+		}
+		probeTxs = append(probeTxs, submittedProbeTx{vec: vec, txHash: h})
+	}
+	for _, pt := range probeTxs {
+		rcpt, err := rpc.WaitReceipt(ctx, pt.txHash, timeout*2)
+		if err != nil {
+			return errors.Wrapf(err, "on-chain probe tx %s", pt.vec.name)
+		}
+		wantTopic := common.BytesToHash(pt.vec.addr.Bytes())
+		matched := false
+		for _, lg := range rcpt.Logs {
+			if len(lg.Topics) == 1 && strings.EqualFold(lg.Topics[0], wantTopic.Hex()) {
+				logData, derr := hex.DecodeString(strings.TrimPrefix(strings.TrimPrefix(lg.Data, "0x"), "0X"))
+				if derr != nil {
+					return errors.Wrapf(derr, "decode probe log data %s", pt.vec.name)
+				}
+				loggedRes, derr := decodeSunsetProbeOutput(logData)
+				if derr != nil {
+					return errors.Wrapf(derr, "parse probe log payload %s", pt.vec.name)
+				}
+				if err := assertSunsetProbeResult("on-chain probe tx "+pt.vec.name, pt.vec, loggedRes); err != nil {
+					return err
+				}
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return errors.Errorf("on-chain probe tx %s missing LOG1 verification event", pt.vec.name)
+		}
+	}
+
+	// 5. On-chain assert-revert tx calling 0x0a KZG via probeAddr (mode 0x03): must mine as ErrExecutionReverted.
+	var kzgVec sunsetProbeVector
+	for _, v := range vectors {
+		if v.addr == common.BytesToAddress([]byte{0x0a}) {
+			kzgVec = v
+			break
+		}
+	}
+	revertTxHash, err := rpc.SendTx(ctx, senderKeyHex, probeAddr, nil, buildSunsetProbeCalldata(sunsetProbeModeCallOrRevert, kzgVec), 450_000)
+	if err != nil {
+		return errors.Wrap(err, "submit on-chain 0x0a assert-revert probe")
+	}
+	revertRcpt, rerr := rpc.WaitReceipt(ctx, revertTxHash, timeout*2)
+	if revertRcpt == nil || revertRcpt.BlockNumber == "" {
+		return errors.Wrap(rerr, "wait for 0x0a assert-revert receipt")
+	}
+	revertStatus, serr := parseHexUint64(revertRcpt.Status)
+	if serr != nil || revertStatus != uint64(iotextypes.ReceiptStatus_ErrExecutionReverted) {
+		return errors.Errorf("expected ErrExecutionReverted (%d) for 0x0a revert probe, got status %q", iotextypes.ReceiptStatus_ErrExecutionReverted, revertRcpt.Status)
+	}
+
+	// 6. EIP-4844 type-3 BlobTx ingress must be explicitly rejected as disabled on BunkerNet.
+	priv, err := crypto.HexToECDSA(strings.TrimPrefix(strings.TrimSpace(senderKeyHex), "0x"))
+	if err != nil {
+		return errors.Wrap(err, "parse sender key for BlobTx check")
+	}
+	senderAddr := crypto.PubkeyToAddress(priv.PublicKey)
+	nonce, err := rpc.PendingNonce(ctx, senderAddr)
+	if err != nil {
+		return errors.Wrap(err, "pending nonce for BlobTx check")
+	}
+	gp, err := rpc.GasPrice(ctx)
+	if err != nil {
+		return errors.Wrap(err, "gasPrice for BlobTx check")
+	}
+	var blob kzg4844.Blob
+	blob[0] = 0x42
+	blobCommit, err := kzg4844.BlobToCommitment(&blob)
+	if err != nil {
+		return errors.Wrap(err, "kzg BlobToCommitment for BlobTx")
+	}
+	blobProof, err := kzg4844.ComputeBlobProof(&blob, blobCommit)
+	if err != nil {
+		return errors.Wrap(err, "kzg ComputeBlobProof for BlobTx")
+	}
+	sidecar := &types.BlobTxSidecar{
+		Blobs:       []kzg4844.Blob{blob},
+		Commitments: []kzg4844.Commitment{blobCommit},
+		Proofs:      []kzg4844.Proof{blobProof},
+	}
+	rawBlobTx := types.NewTx(&types.BlobTx{
+		ChainID:    uint256.MustFromBig(new(big.Int).SetUint64(rpc.ChainIDN)),
+		Nonce:      nonce,
+		Value:      new(uint256.Int),
+		Gas:        50_000,
+		GasTipCap:  uint256.MustFromBig(gp),
+		GasFeeCap:  uint256.MustFromBig(new(big.Int).Mul(gp, big.NewInt(2))),
+		To:         senderAddr,
+		BlobFeeCap: uint256.MustFromBig(gp),
+		BlobHashes: sidecar.BlobHashes(),
+		Sidecar:    sidecar,
+	})
+	signedBlobTx, err := types.SignTx(rawBlobTx, types.LatestSignerForChainID(new(big.Int).SetUint64(rpc.ChainIDN)), priv)
+	if err != nil {
+		return errors.Wrap(err, "sign BlobTx")
+	}
+	if _, berr := rpc.SendSignedTxRaw(ctx, signedBlobTx); berr == nil {
+		return errors.New("EIP-4844 BlobTx unexpectedly accepted over live Web3 RPC")
+	} else if !strings.Contains(strings.ToLower(berr.Error()), "blob transaction is disabled") {
+		return errors.Errorf("BlobTx failed with unexpected reason (expected 'blob transaction is disabled'): %v", berr)
+	}
+	return nil
+}
+
+func verifyPluggableCipherAccountsLive(
+	ctx context.Context,
+	rpc *RPCClient,
+	sponsorKeyHex string,
+	relayerKeyHex string,
+	modules []ModuleSpec,
+	timeout time.Duration,
+) error {
+	// 1. Resolve or register WOTS-w16 ABC verifier template on 0x670001.
+	abcSchemeID, foundABC := findSchemeByCodeHash(ctx, rpc, bunkernet.Signature, account.ABCTemplateCodeHash)
+	if !foundABC {
+		abcCode := account.ABCTemplateBytecode()
+		abcSum := sha256.Sum256(abcCode)
+		regABCCall, err := bunkernet.PackRegistryCall(
+			"registerArenaScheme",
+			uint8(bunkernet.Signature),
+			abcCode,
+			uint32(account.ABCPubKeySize),
+			uint32(account.ABCPubKeySize),
+			uint32(account.ABCSigSize),
+			uint64(rv64im.MaxVerifyGasMainnet),
+			fmt.Sprintf("sha256:%x name=abc_wots", abcSum),
+		)
+		if err != nil {
+			return err
+		}
+		regRcpt, err := rpc.SendAndWait(ctx, sponsorKeyHex, bunkernet.AddrCipherRegistry, nil, regABCCall, 20_000_000, timeout*2)
+		if err != nil {
+			return errors.Wrap(err, "register abc_wots for smart account test")
+		}
+		abcSchemeID, err = parseSchemeRegisteredID(regRcpt)
+		if err != nil {
+			return errors.Wrap(err, "parse abc_wots schemeId")
+		}
+	}
+
+	// 2. Deploy CipherAccountFactory.
+	factoryAddr, err := deployAndVerifyCipherFactory(ctx, rpc, sponsorKeyHex, timeout*2)
+	if err != nil {
+		return errors.Wrap(err, "deploy CipherAccountFactory")
+	}
+
+	// 3. Create, fund, and drive an abc_wots PluggableCipherAccount via relayer (executeWithCipher IOTX transfer).
+	abcSecret := []byte("BunkerNet-SmokeTest-ABC-SmartAccount-Secret-v1")
+	abcPK := account.ABCPublicKey(abcSecret)
+	abcSalt := crypto.Keccak256Hash([]byte("bunkernet-smoketest-abc-v1"))
+
+	compCall, err := account.PackFactoryComputeAddress(abcSchemeID, abcPK, 0, [32]byte{}, abcSalt)
+	if err != nil {
+		return err
+	}
+	compRaw, err := rpc.Call(ctx, common.Address{}, factoryAddr, compCall, 500_000)
+	if err != nil {
+		return errors.Wrap(err, "computeAddress eth_call")
+	}
+	onChainPredicted, err := account.UnpackFactoryAddress("computeAddress", compRaw)
+	if err != nil {
+		return err
+	}
+	localPredicted, err := account.ComputeCreate2Address(factoryAddr, abcSchemeID, abcPK, 0, [32]byte{}, abcSalt)
+	if err != nil {
+		return err
+	}
+	if onChainPredicted != localPredicted {
+		return errors.Errorf("CREATE2 mismatch: onchain=%s local=%s", onChainPredicted.Hex(), localPredicted.Hex())
+	}
+
+	createABCCall, err := account.PackFactoryCreateAccount(abcSchemeID, abcPK, 0, [32]byte{}, abcSalt)
+	if err != nil {
+		return err
+	}
+	abcFunding := unit.ConvertIotxToRau(25)
+	if _, err := rpc.SendAndWait(ctx, sponsorKeyHex, factoryAddr, abcFunding, createABCCall, 5_000_000, timeout*2); err != nil {
+		return errors.Wrap(err, "createAccount abc_wots")
+	}
+	abcCodeDeployed, err := rpc.CodeAt(ctx, onChainPredicted)
+	if err != nil {
+		return err
+	}
+	if len(abcCodeDeployed) != 45 {
+		return errors.Errorf("expected 45-byte EIP-1167 proxy, got %d", len(abcCodeDeployed))
+	}
+
+	recipient := common.HexToAddress("0x000000000000000000000000000000000000bEEF")
+	recBalBefore, err := rpc.Balance(ctx, recipient)
+	if err != nil {
+		return err
+	}
+	transferAmt := unit.ConvertIotxToRau(5)
+	intentDigest, err := account.IntentDigest(rpc.ChainIDN, onChainPredicted, recipient, transferAmt, nil, 0, 0)
+	if err != nil {
+		return err
+	}
+	onChainDigestCall, err := account.PackGetIntentDigest(recipient, transferAmt, nil, 0, 0)
+	if err != nil {
+		return err
+	}
+	onChainDigestRaw, err := rpc.Call(ctx, common.Address{}, onChainPredicted, onChainDigestCall, 500_000)
+	if err != nil {
+		return errors.Wrap(err, "getIntentDigest")
+	}
+	onChainDigest, err := account.UnpackBytes32Output("getIntentDigest", onChainDigestRaw)
+	if err != nil {
+		return err
+	}
+	if onChainDigest != intentDigest {
+		return errors.Errorf("intentDigest mismatch: got %x want %x", onChainDigest, intentDigest)
+	}
+
+	abcSig := account.ABCSign(abcSecret, intentDigest)
+	execABCCall, err := account.PackExecuteWithCipher(recipient, transferAmt, nil, 0, abcSig)
+	if err != nil {
+		return err
+	}
+	// Submit via separate relayer key (relayer has no ownership authority over smart account).
+	if _, err := rpc.SendAndWait(ctx, relayerKeyHex, onChainPredicted, nil, execABCCall, 10_000_000, timeout*2); err != nil {
+		return errors.Wrap(err, "executeWithCipher abc_wots via relayer")
+	}
+	recBalAfter, err := rpc.Balance(ctx, recipient)
+	if err != nil {
+		return err
+	}
+	if delta := new(big.Int).Sub(recBalAfter, recBalBefore); delta.Cmp(transferAmt) != 0 {
+		return errors.Errorf("abc_wots smart account transfer delta=%s, want %s", delta, transferAmt)
+	}
+	acctBalAfter, err := rpc.Balance(ctx, onChainPredicted)
+	if err != nil {
+		return err
+	}
+	if wantBal := new(big.Int).Sub(abcFunding, transferAmt); acctBalAfter.Cmp(wantBal) != 0 {
+		return errors.Errorf("abc_wots smart account remaining balance=%s, want %s", acctBalAfter, wantBal)
+	}
+	nonceCall, err := account.PackAccountView("nonce")
+	if err != nil {
+		return err
+	}
+	nonceRaw, err := rpc.Call(ctx, common.Address{}, onChainPredicted, nonceCall, 200_000)
+	if err != nil {
+		return err
+	}
+	nonceVal, err := account.UnpackUint64Output("nonce", nonceRaw)
+	if err != nil {
+		return err
+	}
+	if nonceVal != 1 {
+		return errors.Errorf("abc_wots smart account nonce=%d, want 1", nonceVal)
+	}
+
+	// 4. Resolve or register ml_dsa_44 (if present), create a many-time PluggableCipherAccount,
+	// call a live EVM contract (mutating state & balance), and run a second tx (nonce 1 -> 2).
+	if mldsaMod, ok := findModule(modules, string(arsenal.CipherMLDSA44)); ok {
+		mldsaDesc, err := arsenal.GetCipher(arsenal.CipherMLDSA44)
+		if err != nil {
+			return err
+		}
+		mlSchemeID, foundML := findSchemeByCodeHash(ctx, rpc, mldsaMod.Kind, mldsaMod.CodeHash)
+		if !foundML {
+			regMLCall, err := bunkernet.PackRegistryCall(
+				"registerArenaScheme",
+				uint8(mldsaMod.Kind),
+				mldsaMod.Code,
+				mldsaMod.PubKeyMinBytes,
+				mldsaMod.PubKeyMaxBytes,
+				mldsaMod.SigMaxBytes,
+				mldsaMod.MaxVerifyGas,
+				mldsaMod.MetadataURI,
+			)
+			if err != nil {
+				return err
+			}
+			regMLRcpt, err := rpc.SendAndWait(ctx, sponsorKeyHex, bunkernet.AddrCipherRegistry, nil, regMLCall, 20_000_000, timeout*2)
+			if err != nil {
+				return errors.Wrap(err, "register ml_dsa_44 for smart account test")
+			}
+			mlSchemeID, err = parseSchemeRegisteredID(regMLRcpt)
+			if err != nil {
+				return err
+			}
+		}
+
+		targetAddr, _, err := rpc.DeployContract(ctx, sponsorKeyHex, nil, BuildStateTargetInitCode(), 1_000_000, timeout)
+		if err != nil {
+			return errors.Wrap(err, "deploy StateTarget contract")
+		}
+
+		mlSeed := []byte("BunkerNet-SmokeTest-MLDSA44-SmartAccount-v1")
+		mlPK, err := mldsaDesc.PublicKey(mlSeed)
+		if err != nil {
+			return err
+		}
+		mlSalt := crypto.Keccak256Hash([]byte("bunkernet-smoketest-mldsa-v1"))
+		mlAcct, err := account.ComputeCreate2Address(factoryAddr, mlSchemeID, mlPK, 0, [32]byte{}, mlSalt)
+		if err != nil {
+			return err
+		}
+		createMLCall, err := account.PackFactoryCreateAccount(mlSchemeID, mlPK, 0, [32]byte{}, mlSalt)
+		if err != nil {
+			return err
+		}
+		if _, err := rpc.SendAndWait(ctx, sponsorKeyHex, factoryAddr, unit.ConvertIotxToRau(15), createMLCall, 5_000_000, timeout*2); err != nil {
+			return errors.Wrap(err, "createAccount ml_dsa_44")
+		}
+
+		// Tx #1 (nonce 0): call StateTarget with 3 IOTX + 32-byte sentinel.
+		sentinel := crypto.Keccak256Hash([]byte("BunkerNet-PQ-SmartAccount-ContractCall-v1"))
+		callVal := unit.ConvertIotxToRau(3)
+		d0, err := account.IntentDigest(rpc.ChainIDN, mlAcct, targetAddr, callVal, sentinel[:], 0, 0)
+		if err != nil {
+			return err
+		}
+		_, sig0, err := mldsaDesc.Sign(mlSeed, d0)
+		if err != nil {
+			return err
+		}
+		exec0, err := account.PackExecuteWithCipher(targetAddr, callVal, sentinel[:], 0, sig0)
+		if err != nil {
+			return err
+		}
+		if _, err := rpc.SendAndWait(ctx, relayerKeyHex, mlAcct, nil, exec0, 15_000_000, timeout*2); err != nil {
+			return errors.Wrap(err, "executeWithCipher ml_dsa_44 contract call")
+		}
+		targetBal, err := rpc.Balance(ctx, targetAddr)
+		if err != nil {
+			return err
+		}
+		if targetBal.Cmp(callVal) != 0 {
+			return errors.Errorf("StateTarget balance=%s, want %s", targetBal, callVal)
+		}
+		storedOut, err := rpc.Call(ctx, common.Address{}, targetAddr, nil, 200_000)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(storedOut, sentinel[:]) {
+			return errors.Errorf("StateTarget slot0=%x, want %x", storedOut, sentinel[:])
+		}
+
+		// Tx #2 (nonce 1): second transfer from same ml_dsa_44 account proving multi-tx nonce advancement.
+		amt1 := unit.ConvertIotxToRau(2)
+		d1, err := account.IntentDigest(rpc.ChainIDN, mlAcct, recipient, amt1, nil, 1, 0)
+		if err != nil {
+			return err
+		}
+		_, sig1, err := mldsaDesc.Sign(mlSeed, d1)
+		if err != nil {
+			return err
+		}
+		exec1, err := account.PackExecuteWithCipher(recipient, amt1, nil, 0, sig1)
+		if err != nil {
+			return err
+		}
+		if _, err := rpc.SendAndWait(ctx, relayerKeyHex, mlAcct, nil, exec1, 15_000_000, timeout*2); err != nil {
+			return errors.Wrap(err, "executeWithCipher ml_dsa_44 second tx")
+		}
+		mlNonceRaw, err := rpc.Call(ctx, common.Address{}, mlAcct, nonceCall, 200_000)
+		if err != nil {
+			return err
+		}
+		mlNonce, err := account.UnpackUint64Output("nonce", mlNonceRaw)
+		if err != nil {
+			return err
+		}
+		if mlNonce != 2 {
+			return errors.Errorf("ml_dsa_44 smart account nonce=%d, want 2", mlNonce)
+		}
+	}
 	return nil
 }
 
@@ -804,6 +1774,19 @@ func fetchScheme(ctx context.Context, rpc *RPCClient, id uint16) (*schemeView, e
 	})
 	rec := schemeView(v)
 	return &rec, nil
+}
+
+func findSchemeByCodeHash(ctx context.Context, rpc *RPCClient, kind bunkernet.SchemeKind, codeHash common.Hash) (uint16, bool) {
+	for id := uint32(0x8000); id <= 0xffff; id++ {
+		rec, err := fetchScheme(ctx, rpc, uint16(id))
+		if err != nil {
+			return 0, false
+		}
+		if rec.Kind == uint8(kind) && rec.CodeHash == codeHash && rec.Tier != uint8(bunkernet.Tier3Quarantined) {
+			return rec.SchemeId, true
+		}
+	}
+	return 0, false
 }
 
 func parseSchemeRegisteredID(rcpt *TxReceipt) (uint16, error) {
