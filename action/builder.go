@@ -15,6 +15,8 @@ import (
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/pkg/errors"
 
+	"github.com/iotexproject/iotex-core/v2/action/protocol/staking/candguard"
+	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/qcon"
 	"github.com/iotexproject/iotex-core/v2/pkg/version"
 )
 
@@ -169,6 +171,45 @@ func (b *EnvelopeBuilder) SetAuthList(auths []types.SetCodeAuthorization) *Envel
 // Build builds a new action.
 func (b *EnvelopeBuilder) Build() Envelope {
 	return b.build()
+}
+
+// BuildBindCandidateGuard sets a BindCandidateGuard payload and builds the Envelope.
+func (b *EnvelopeBuilder) BuildBindCandidateGuard(m *candguard.BindCandidateGuard) (Envelope, error) {
+	if m == nil {
+		return nil, ErrNilAction
+	}
+	act := NewBindCandidateGuard(m)
+	if err := act.SanityCheck(); err != nil {
+		return nil, err
+	}
+	b.elp.payload = act
+	return b.build(), nil
+}
+
+// BuildGuardedCandidateOp sets a GuardedCandidateOp payload and builds the Envelope.
+func (b *EnvelopeBuilder) BuildGuardedCandidateOp(m *candguard.GuardedCandidateOp) (Envelope, error) {
+	if m == nil {
+		return nil, ErrNilAction
+	}
+	act := NewGuardedCandidateOp(m)
+	if err := act.SanityCheck(); err != nil {
+		return nil, err
+	}
+	b.elp.payload = act
+	return b.build(), nil
+}
+
+// BuildSubmitEpochCheckpoint sets a SubmitEpochCheckpoint payload and builds the Envelope.
+func (b *EnvelopeBuilder) BuildSubmitEpochCheckpoint(cp *qcon.EpochFinalityCheckpoint) (Envelope, error) {
+	if cp == nil {
+		return nil, ErrNilAction
+	}
+	act := NewSubmitEpochCheckpoint(cp)
+	if err := act.SanityCheck(); err != nil {
+		return nil, err
+	}
+	b.elp.payload = act
+	return b.build(), nil
 }
 
 func (b *EnvelopeBuilder) build() Envelope {

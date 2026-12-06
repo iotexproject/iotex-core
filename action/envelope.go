@@ -499,6 +499,24 @@ func (elp *envelope) loadProtoActionPayload(pbAct *iotextypes.ActionCore) error 
 			return err
 		}
 		elp.payload = act
+	case pbAct.GetBindCandidateGuard() != nil:
+		act := &BindCandidateGuard{}
+		if err := act.LoadProto(pbAct.GetBindCandidateGuard()); err != nil {
+			return err
+		}
+		elp.payload = act
+	case pbAct.GetGuardedCandidateOp() != nil:
+		act := &GuardedCandidateOp{}
+		if err := act.LoadProto(pbAct.GetGuardedCandidateOp()); err != nil {
+			return err
+		}
+		elp.payload = act
+	case pbAct.GetSubmitEpochCheckpoint() != nil:
+		act := &SubmitEpochCheckpoint{}
+		if err := act.LoadProto(pbAct.GetSubmitEpochCheckpoint()); err != nil {
+			return err
+		}
+		elp.payload = act
 	default:
 		return errors.Errorf("no applicable action to handle proto type %T", pbAct.Action)
 	}

@@ -103,16 +103,15 @@ func (csm *candSM) upsertCandidateAuthorized(d *Candidate, grant *candguard.Gran
 	if err := csm.checkSelfStakeWrite(d); err != nil {
 		return err
 	}
-	next := csm.candCenter.Clone()
-	if err := next.Upsert(d); err != nil {
+	trial := csm.candCenter.Clone()
+	if err := trial.Upsert(d); err != nil {
 		return err
 	}
-	// Write before publishing to the local view; callers snapshot both for multi-write operations.
+	// Write before publishing to the shared view; callers snapshot both for multi-write operations.
 	if _, err := csm.StateManager.PutState(d, protocol.NamespaceOption(_candidateNameSpace), protocol.KeyOption(d.GetIdentifier().Bytes())); err != nil {
 		return err
 	}
-	csm.candCenter = next
-	return nil
+	return csm.candCenter.Upsert(d)
 }
 func rejectCandidateGuard(ctx context.Context, csm CandidateStateManager, c *Candidate) error {
 	if !protocol.MustGetFeatureCtx(ctx).EnableQConStageA || c == nil {

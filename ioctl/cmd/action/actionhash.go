@@ -272,6 +272,13 @@ func printActionProto(act *iotextypes.Action) (string, error) {
 			">\n"
 	case core.GetGuardedBucketOp() != nil:
 		result += printGuardedBucketOp(core.GetGuardedBucketOp())
+	case core.GetBindCandidateGuard() != nil:
+		result += printBindCandidateGuard(core.GetBindCandidateGuard())
+	case core.GetGuardedCandidateOp() != nil:
+		result += printGuardedCandidateOp(core.GetGuardedCandidateOp())
+	case core.GetSubmitEpochCheckpoint() != nil:
+		cp := core.GetSubmitEpochCheckpoint().GetCheckpoint()
+		result += fmt.Sprintf("submitEpochCheckpoint: <\n  checkpoint: %s\n>\n", sigDigest(cp))
 	default:
 		bs, _ := protoV1.Marshal(core)
 		result += string(bs)
@@ -335,6 +342,53 @@ func printGuardedBucketOp(m *iotextypes.GuardedBucketOp) string {
 		result += "  clearGuard: true\n"
 	}
 	return result + fmt.Sprintf("  sig: %s\n", sigDigest(m.GetSig())) + ">\n"
+}
+
+func printBindCandidateGuard(b *iotextypes.BindCandidateGuard) string {
+	cid := fmt.Sprintf("%x", b.GetCandidateID())
+	if a, err := address.FromBytes(b.GetCandidateID()); err == nil {
+		cid = a.String()
+	}
+	res := "bindCandidateGuard: <\n" +
+		fmt.Sprintf("  candidateID: %s\n", cid) +
+		fmt.Sprintf("  rootAlgID: %d (%s)\n", b.GetRootAlgID(), pqcrypto.AlgID(b.GetRootAlgID())) +
+		fmt.Sprintf("  rootPubKey: %x\n", b.GetRootPubKey()) +
+		fmt.Sprintf("  acceptSig: %s\n", sigDigest(b.GetAcceptSig())) +
+		fmt.Sprintf("  rewardRoutingLocked: %v\n", b.GetRewardRoutingLocked())
+	if len(b.GetConsensusSubRootPK()) > 0 {
+		res += fmt.Sprintf("  subRootAlgID: %d (%s)\n", b.GetSubRootAlgID(), pqcrypto.AlgID(b.GetSubRootAlgID())) +
+			fmt.Sprintf("  consensusSubRootPK: %x\n", b.GetConsensusSubRootPK()) +
+			fmt.Sprintf("  subRootAcceptSig: %s\n", sigDigest(b.GetSubRootAcceptSig()))
+	}
+	return res + ">\n"
+}
+
+func printGuardedCandidateOp(m *iotextypes.GuardedCandidateOp) string {
+	addr := func(b []byte) string {
+		if a, err := address.FromBytes(b); err == nil {
+			return a.String()
+		}
+		return fmt.Sprintf("%x", b)
+	}
+	res := "guardedCandidateOp: <\n" +
+		fmt.Sprintf("  candidateID: %s\n", addr(m.GetCandidateID())) +
+		fmt.Sprintf("  op: %d\n", m.GetOp()) +
+		fmt.Sprintf("  generation: %d\n", m.GetGeneration()) +
+		fmt.Sprintf("  nonce: %d\n", m.GetNonce()) +
+		fmt.Sprintf("  deadline: %d\n", m.GetDeadline()) +
+		fmt.Sprintf("  anchorHeight: %d\n", m.GetAnchorHeight()) +
+		fmt.Sprintf("  anchorHash: %x\n", m.GetAnchorHash())
+	if len(m.GetSponsor()) > 0 {
+		res += fmt.Sprintf("  sponsor: %s\n", addr(m.GetSponsor()))
+	}
+	if len(m.GetSubtreeCert()) > 0 {
+		res += fmt.Sprintf("  subtreeCert: %s\n", sigDigest(m.GetSubtreeCert()))
+	}
+	if ng := m.GetNewRootGuard(); ng != nil {
+		res += fmt.Sprintf("  newRootGuard: <%s %x, acceptSig %s>\n",
+			pqcrypto.AlgID(ng.GetRootAlgID()), ng.GetRootPubKey(), sigDigest(ng.GetAcceptSig()))
+	}
+	return res + fmt.Sprintf("  sig: %s\n", sigDigest(m.GetSig())) + ">\n"
 }
 
 func printReceiptProto(receipt *iotextypes.Receipt) string {

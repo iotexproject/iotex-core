@@ -87,6 +87,7 @@ const (
 	_subtreeCert     byte = 15
 	_consensusCursor byte = 16
 	_epochCheckpoint byte = 17
+	_epochCommittee  byte = 18
 )
 
 // Errors
@@ -702,6 +703,12 @@ func (p *Protocol) CreatePreStates(ctx context.Context, sm protocol.StateManager
 		}
 	}
 
+	if featureCtx.EnableQConStageA {
+		if err := p.ensureEpochCommitteeFrozenInPreStates(ctx, sm); err != nil {
+			return err
+		}
+	}
+
 	if p.candBucketsIndexer == nil {
 		return nil
 	}
@@ -952,6 +959,34 @@ func (p *Protocol) handle(ctx context.Context, elp action.Envelope, csm Candidat
 			return nil, err
 		}
 		rLog, tLogs, err = p.handleGuardedBucketOp(ctx, act, csm)
+	case *action.BindCandidateGuard:
+		if !protocol.MustGetFeatureCtx(ctx).EnableQConStageA {
+			return nil, errors.Wrap(action.ErrInvalidAct, "candidate guard is disabled")
+		}
+		if err := checkGuardEnvelope(elp); err != nil {
+			return nil, err
+		}
+		if err = p.ensureEpochCommitteeFrozenForHandle(ctx, csm); err == nil {
+			logs, err = p.ApplyBindCandidateGuard(ctx, csm, act.Guard())
+		}
+	case *action.GuardedCandidateOp:
+		if !protocol.MustGetFeatureCtx(ctx).EnableQConStageA {
+			return nil, errors.Wrap(action.ErrInvalidAct, "candidate guard is disabled")
+		}
+		if err := checkGuardEnvelope(elp); err != nil {
+			return nil, err
+		}
+		if err = p.ensureEpochCommitteeFrozenForHandle(ctx, csm); err == nil {
+			logs, err = p.ApplyGuardedCandidateOp(ctx, csm, act.Guard())
+		}
+	case *action.SubmitEpochCheckpoint:
+		if !protocol.MustGetFeatureCtx(ctx).EnableQConStageA {
+			return nil, errors.Wrap(action.ErrInvalidAct, "epoch checkpoint is disabled")
+		}
+		if err := checkGuardEnvelope(elp); err != nil {
+			return nil, err
+		}
+		logs, err = p.handleSubmitEpochCheckpoint(ctx, act, csm)
 	default:
 		return nil, nil
 	}
@@ -1117,6 +1152,12 @@ func (p *Protocol) Validate(ctx context.Context, elp action.Envelope, sr protoco
 		return p.validateBindBucketGuard(ctx, elp)
 	case *action.GuardedBucketOp:
 		return p.validateGuardedBucketOp(ctx, elp, act)
+	case *action.BindCandidateGuard:
+		return p.validateBindCandidateGuard(ctx, elp)
+	case *action.GuardedCandidateOp:
+		return p.validateGuardedCandidateOp(ctx, elp, act)
+	case *action.SubmitEpochCheckpoint:
+		return p.validateSubmitEpochCheckpoint(ctx, elp)
 	}
 	return nil
 }
@@ -1191,6 +1232,10 @@ func (p *Protocol) ActiveCandidates(ctx context.Context, sr protocol.StateReader
 func (p *Protocol) ReadState(ctx context.Context, sr protocol.StateReader, method []byte, args ...[]byte) ([]byte, uint64, error) {
 	if string(method) == "vaultBucket" || string(method) == "stakingGuardV2" {
 		return p.readVaultState(ctx, sr, string(method), args...)
+	}
+	switch string(method) {
+	case ReadMethodCandidateGuard, ReadMethodCandidateSubtreeCerts, ReadMethodConsensusCursor, ReadMethodEpochCheckpoint:
+		return p.readCandidateGuardState(ctx, sr, string(method), args...)
 	}
 	m := iotexapi.ReadStakingDataMethod{}
 	if err := proto.Unmarshal(method, &m); err != nil {
