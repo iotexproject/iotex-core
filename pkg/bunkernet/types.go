@@ -36,6 +36,17 @@ var (
 	ErrOverflow        = errors.New("bunkernet: arithmetic overflow")
 )
 
+// IsPrecompileAddress reports whether addr is one of the BunkerNet / IIP-64
+// EVM precompile singletons.
+func IsPrecompileAddress(addr common.Address) bool {
+	switch addr {
+	case AddrCipherRegistry, AddrBountyVault, AddrSandbox, AddrPQVerifier:
+		return true
+	default:
+		return false
+	}
+}
+
 const (
 	BunkerNetEVMChainID       = uint64(4691)
 	BunkerNetNativeChainID    = uint32(3)

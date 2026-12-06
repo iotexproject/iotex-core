@@ -607,7 +607,11 @@ func (svr *web3Handler) estimateGas(ctx context.Context, in *gjson.Result) (inte
 	if err != nil {
 		return nil, err
 	}
-	elp, err := svr.ethTxToEnvelope(tx)
+	height, _, err := svr.blockNumberOrHashToHeight(callMsg.BlockNumberOrHash)
+	if err != nil {
+		return nil, err
+	}
+	elp, err := svr.ethTxToEnvelopeAt(tx, &height)
 	if err != nil {
 		return nil, err
 	}
@@ -617,10 +621,6 @@ func (svr *web3Handler) estimateGas(ctx context.Context, in *gjson.Result) (inte
 		retval       []byte
 		from         = callMsg.From
 	)
-	height, _, err := svr.blockNumberOrHashToHeight(callMsg.BlockNumberOrHash)
-	if err != nil {
-		return nil, err
-	}
 
 	switch act := elp.Action().(type) {
 	case *action.VaultAction, *action.BindBucketGuard, *action.GuardedBucketOp:

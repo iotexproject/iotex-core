@@ -64,6 +64,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/blocksync"
 	"github.com/iotexproject/iotex-core/v2/db"
 	"github.com/iotexproject/iotex-core/v2/gasstation"
+	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 	"github.com/iotexproject/iotex-core/v2/pkg/tracer"
 	"github.com/iotexproject/iotex-core/v2/pkg/unit"
@@ -1666,11 +1667,28 @@ func (core *coreService) checkContract(ctx context.Context, to *common.Address) 
 	if ioAddr == address.RewardingProtocol {
 		return false, false, true, nil
 	}
+	if core.isBunkerNetActive(ctx) && bunkernet.IsPrecompileAddress(*to) {
+		return true, false, false, nil
+	}
 	sender, err := accountutil.AccountState(ctx, core.sf, addr)
 	if err != nil {
 		return false, false, false, errors.Wrapf(err, "failed to get account of %s", to.Hex())
 	}
 	return sender.IsContract(), false, false, nil
+}
+
+func (core *coreService) isBunkerNetActive(ctx context.Context) bool {
+	if fCtx, ok := protocol.GetFeatureCtx(ctx); ok {
+		return fCtx.EnableBunkerNet
+	}
+	if core.bc == nil {
+		return false
+	}
+	g := core.bc.Genesis()
+	if blkCtx, ok := protocol.GetBlockCtx(ctx); ok {
+		return g.IsBunkerNet(blkCtx.BlockHeight)
+	}
+	return g.IsBunkerNet(core.bc.TipHeight() + 1)
 }
 
 func (core *coreService) reverseActionsInBlock(blk *block.Block, reverseStart, count uint64) []*iotexapi.ActionInfo {
