@@ -50,7 +50,7 @@ func VerifyEIP4844Header(parent *TipInfo, header blockHeader) error {
 // CalcExcessBlobGasForHeight returns the canonical excess blob gas for the
 // child height, resetting the parent's accumulated blob gas at the sunset fork.
 func CalcExcessBlobGasForHeight(g genesis.Blockchain, height, parentExcessBlobGas, parentBlobGasUsed uint64) uint64 {
-	if g.IsToBeEnabled(height) {
+	if g.IsToBeEnabled(height) || g.IsQConStageA(height) {
 		return 0
 	}
 	return CalcExcessBlobGas(parentExcessBlobGas, parentBlobGasUsed)

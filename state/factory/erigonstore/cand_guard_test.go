@@ -48,6 +48,7 @@ func TestCandidateGuardErigon(t *testing.T) {
 		{append([]byte{15}, make([]byte, 52)...), &staking.StoredSubtreeCert{StoredSubtreeCert: candguard.StoredSubtreeCert{Certificate: []byte{1, 2, 3}}}, func() any { return new(staking.StoredSubtreeCert) }},
 		{append([]byte{16}, make([]byte, 20)...), &staking.ConsensusCursorRecord{ConsensusCursor: candguard.ConsensusCursor{HighestSubtreeSeq: 1, CertID: [32]byte{1}, HasFinalizedLeaf: true}}, func() any { return new(staking.ConsensusCursorRecord) }},
 		{append([]byte{17}, make([]byte, 8)...), &staking.StoredEpochCheckpoint{StoredEpochCheckpoint: candguard.StoredEpochCheckpoint{Checkpoint: []byte{4, 5, 6}}}, func() any { return new(staking.StoredEpochCheckpoint) }},
+		{append([]byte{18}, make([]byte, 8)...), &staking.EpochCommitteeRecord{Epoch: 1, StartHeight: 1, EndHeight: 360, Members: []staking.EpochCommitteeMember{{CandidateID: [20]byte{9}, OperatorAddr: [20]byte{8}, RewardAddr: [20]byte{7}}}}, func() any { return new(staking.EpochCommitteeRecord) }},
 	}
 	for _, e := range entries {
 		index, ok := GetObjectStorageRegistry().matchContractIndex(state.StakingNamespace, e.value)

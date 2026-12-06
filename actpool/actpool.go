@@ -496,7 +496,8 @@ func (ap *actPool) validate(ctx context.Context, selp *action.SealedEnvelope) er
 		_actpoolMtc.WithLabelValues("blacklisted").Inc()
 		return errors.Wrap(action.ErrAddress, "action source address is blacklisted")
 	}
-	disableBlobAndKZG := ap.g.IsToBeEnabled(ap.getBlockHeight(ctx))
+	bh := ap.getBlockHeight(ctx)
+	disableBlobAndKZG := ap.g.IsToBeEnabled(bh) || ap.g.IsQConStageA(bh)
 	if fCtx, ok := protocol.GetFeatureCtx(ctx); ok {
 		disableBlobAndKZG = fCtx.DisableBlobAndKZG
 	}

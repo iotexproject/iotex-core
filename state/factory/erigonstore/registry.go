@@ -116,6 +116,7 @@ func init() {
 	assertions.MustNoError(storageRegistry.RegisterObjectStorage(state.StakingNamespace, &staking.StoredSubtreeCert{}, BucketPoolContractIndex))
 	assertions.MustNoError(storageRegistry.RegisterObjectStorage(state.StakingNamespace, &staking.ConsensusCursorRecord{}, BucketPoolContractIndex))
 	assertions.MustNoError(storageRegistry.RegisterObjectStorage(state.StakingNamespace, &staking.StoredEpochCheckpoint{}, BucketPoolContractIndex))
+	assertions.MustNoError(storageRegistry.RegisterObjectStorage(state.StakingNamespace, &staking.EpochCommitteeRecord{}, BucketPoolContractIndex))
 }
 
 // GetObjectStorageRegistry returns the global object storage registry

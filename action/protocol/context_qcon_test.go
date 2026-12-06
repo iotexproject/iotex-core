@@ -14,6 +14,7 @@ import (
 
 func TestQConFeatureGates(t *testing.T) {
 	g := genesis.Default
+	g.VanuatuBlockHeight = 1
 	g.QConStageABlockHeight = 10
 	g.QConDualBlockHeight = 20
 	g.QConPureBlockHeight = 30
@@ -27,7 +28,11 @@ func TestQConFeatureGates(t *testing.T) {
 		require.Equal(t, tc.a, f.EnableQConStageA)
 		require.Equal(t, tc.b, f.EnableQConDual)
 		require.Equal(t, tc.c, f.EnableQConPure)
+		require.Equal(t, tc.a, f.DisableBlobAndKZG)
+		require.Equal(t, !tc.a, f.EnableBlobTransaction)
 	}
+	require.NotZero(t, CalcExcessBlobGasForHeight(g.Blockchain, 9, 1_000_000, 393_216))
+	require.Zero(t, CalcExcessBlobGasForHeight(g.Blockchain, 10, 1_000_000, 393_216))
 	g.QConStageABlockHeight = 30
 	g.QConDualBlockHeight = 20
 	g.QConPureBlockHeight = 10

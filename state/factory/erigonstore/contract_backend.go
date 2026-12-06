@@ -74,7 +74,7 @@ func NewContractBackend(intraBlockState *erigonstate.IntraBlockState, org erigon
 // bytecode are not blocked here. This is safe today because this backend only
 // targets fixed IoTeX system contracts, and none of them call 0x0a.
 func (backend *contractBackend) checkKZGSunset(callMsg *ethereum.CallMsg) error {
-	if callMsg.To != nil && *callMsg.To == kzgPrecompileAddr && backend.g.IsToBeEnabled(backend.height) {
+	if callMsg.To != nil && *callMsg.To == kzgPrecompileAddr && (backend.g.IsToBeEnabled(backend.height) || backend.g.IsQConStageA(backend.height)) {
 		return errors.Wrapf(iotexevm.ErrKZGPrecompileDisabled, "system contract call to %x", callMsg.To.Bytes())
 	}
 	return nil
