@@ -52,6 +52,10 @@ func TestProtocol(t *testing.T) {
 	r.Equal(byte(15), _subtreeCert)
 	r.Equal(byte(16), _consensusCursor)
 	r.Equal(byte(17), _epochCheckpoint)
+	r.Equal(byte(18), _epochCommittee)
+	r.Equal(byte(19), _usedXMSSKey)
+	r.Equal(byte(20), _protectedBucket)
+	r.Equal(byte(21), _protectedBucketMeta)
 
 	ctrl := gomock.NewController(t)
 	sm := testdb.NewMockStateManager(ctrl)

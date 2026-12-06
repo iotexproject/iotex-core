@@ -48,7 +48,7 @@ func TestAcceptAndCall(t *testing.T) {
 	op.Name = "validator"
 	_, err = VerifyOp(QConDomain(2, [32]byte{1}), owner, cur, op)
 	require.ErrorIs(t, err, ErrGuardSignature)
-	for _, tag := range []Op{OpTransferOwnership, OpActivateSelfStake, OpDeactivate, OpSetVoterRewardOptIn, OpSetConsensusSubRoot, OpPublishSubtreeCert, OpRotateRoot, OpSetRewardRouting} {
+	for _, tag := range []Op{OpTransferOwnership, OpActivateSelfStake, OpDeactivate, OpSetVoterRewardOptIn, OpSetConsensusSubRoot, OpPublishSubtreeCert, OpRotateRoot, OpSetRewardRouting, OpReleaseSelfStake} {
 		o := *op
 		o.Op = tag
 		require.ErrorIs(t, o.Validate(), ErrGuardScope)

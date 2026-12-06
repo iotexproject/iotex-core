@@ -124,13 +124,15 @@ func deleteBucketGuardWithBucket(ctx context.Context, sm protocol.StateManager, 
 // unproductive-delegate slashing (decreasing only StakedAmount). A guard grant
 // authorizes the changes of the one verified operation it was issued for.
 type bucketAuth struct {
-	grant         *bucketguard.Grant
-	protocolSlash bool
+	grant               *bucketguard.Grant
+	protocolSlash       bool
+	protocolCandRelease bool
 }
 
 var (
-	legacyAuth = bucketAuth{}
-	slashAuth  = bucketAuth{protocolSlash: true}
+	legacyAuth      = bucketAuth{}
+	slashAuth       = bucketAuth{protocolSlash: true}
+	candReleaseAuth = bucketAuth{protocolCandRelease: true}
 )
 
 func guardAuth(g *bucketguard.Grant) bucketAuth { return bucketAuth{grant: g} }

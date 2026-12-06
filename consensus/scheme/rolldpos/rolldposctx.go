@@ -276,7 +276,7 @@ func (ctx *rollDPoSCtx) Start(c context.Context) (err error) {
 			return errors.Wrap(err, "Error when creating the endorsement manager")
 		}
 	}
-	if err := ctx.startQCon(); err != nil {
+	if err := ctx.startQConWithLockState(eManager != nil && eManager.lockUnreadable); err != nil {
 		return err
 	}
 	if ctx.roundCalc.enforceRoundLock && ctx.eManagerDB == nil && len(ctx.priKeys) > 0 {
@@ -1165,6 +1165,7 @@ func (ctx *rollDPoSCtx) Commit(msg interface{}) (bool, error) {
 		switch {
 		case errors.Is(err, blockchain.ErrInvalidTipHeight):
 			// the height is already committed, e.g. by block sync, so the round is done
+			ctx.refreshQConSynchronizedLocked()
 			return true, nil
 		case errors.Is(err, blockchain.ErrPaused):
 			ctx.logger().Info("chain is paused, block will not be committed")
@@ -1174,6 +1175,7 @@ func (ctx *rollDPoSCtx) Commit(msg interface{}) (bool, error) {
 			return false, errors.Wrap(err, "error when committing a block")
 		}
 	}
+	ctx.refreshQConSynchronizedLocked()
 	// Broadcast the committed block to the network
 	if blkProto := pendingBlock.ConvertToBlockPb(); blkProto != nil {
 		if err := ctx.broadcastHandler(blkProto); err != nil {

@@ -112,6 +112,22 @@ func (ctx *rollDPoSCtx) qconPure(height uint64) bool {
 	return ctx.qconActive(height) && ctx.qconConfig.QConPureHeight != math.MaxUint64 && height >= ctx.qconConfig.QConPureHeight
 }
 func (ctx *rollDPoSCtx) startQCon() error {
+	lockUnreadable := false
+	if ctx.eManagerDB != nil {
+		switch buf, err := ctx.eManagerDB.Get(_eManagerNS, _lockStateKey); errors.Cause(err) {
+		case nil:
+			if _, derr := deserializeLockState(buf); derr != nil {
+				lockUnreadable = true
+			}
+		case db.ErrNotExist:
+		default:
+			lockUnreadable = true
+		}
+	}
+	return ctx.startQConWithLockState(lockUnreadable)
+}
+
+func (ctx *rollDPoSCtx) startQConWithLockState(lockUnreadable bool) error {
 	if ctx.qconConfig == nil {
 		return nil
 	}
@@ -137,11 +153,26 @@ func (ctx *rollDPoSCtx) startQCon() error {
 			return errors.New("IIP-66 signing requires consensus DB")
 		}
 		s.PreSignGuard = qcon.NewPreSignGuard(qcon.NewKVStorePreSignStore(ctx.eManagerDB, "qcon-presign-v1"), s.CandidateID)
-		if _, e := s.PreSignGuard.IsSynchronized(s.CandidateID, tip); e != nil {
+		synced, e := s.PreSignGuard.IsSynchronized(s.CandidateID, tip)
+		if e != nil {
 			return e
 		}
 		if e := ctx.authenticateLocalSignerStartup(s, tip); e != nil {
 			return e
+		}
+		if !synced {
+			js, e := s.PreSignGuard.State(s.CandidateID)
+			if e != nil {
+				return e
+			}
+			if js.Sequence > 0 && tip+1 == js.MaxHeight {
+				if lockUnreadable {
+					return errors.New("unreadable consensus lock precludes pending-height recovery")
+				}
+				if _, e := s.PreSignGuard.RecoverPendingHeight(s.CandidateID, tip); e != nil {
+					return e
+				}
+			}
 		}
 	}
 	if ctx.qconConfig.CommitteeProvider != nil && ctx.qconActive(tip+1) {
@@ -230,6 +261,18 @@ func (ctx *rollDPoSCtx) authenticateLocalSignerStartup(s *QConLocalSigner, tip u
 	return nil
 }
 
+func (ctx *rollDPoSCtx) refreshQConSynchronizedLocked() {
+	if ctx.qconConfig == nil || ctx.chain == nil {
+		return
+	}
+	tipHeight := ctx.chain.TipHeight()
+	for _, s := range ctx.qconConfig.LocalSigners {
+		if s != nil && s.PreSignGuard != nil && !s.PreSignGuard.Synchronized() {
+			_, _ = s.PreSignGuard.IsSynchronized(s.CandidateID, tipHeight)
+		}
+	}
+}
+
 func (ctx *rollDPoSCtx) verifySignerAgainstChainHistory(s *QConLocalSigner, js qcon.JournalState, tip uint64) error {
 	blkReader, ok := ctx.chain.(interface {
 		BlockHeaderByHeight(uint64) (*block.Header, error)
@@ -310,9 +353,14 @@ func (ctx *rollDPoSCtx) signQConLocked(id [20]byte, height uint64, round uint32,
 		if s.ResumeHeight == 0 || height < s.ResumeHeight || s.PreSignGuard == nil {
 			return out, false, qcon.ErrWatermark
 		}
-		if ctx.chain != nil && !s.PreSignGuard.Synchronized() {
-			if _, e := s.PreSignGuard.IsSynchronized(s.CandidateID, ctx.chain.TipHeight()); e != nil {
-				return out, false, e
+		if ctx.chain != nil {
+			if !s.PreSignGuard.Synchronized() {
+				if _, e := s.PreSignGuard.IsSynchronized(s.CandidateID, ctx.chain.TipHeight()); e != nil {
+					return out, false, e
+				}
+			}
+			if !s.PreSignGuard.ReadyToSign() {
+				return out, false, qcon.ErrWatermark
 			}
 		}
 		committee, e := ctx.qconConfig.CommitteeProvider(height)
@@ -323,7 +371,7 @@ func (ctx *rollDPoSCtx) signQConLocked(id [20]byte, height uint64, round uint32,
 			return out, false, e
 		}
 		m := committee.Member(id)
-		if m == nil {
+		if m == nil || !m.HasValidConsensusKey() {
 			return out, false, qcon.ErrInvalid
 		}
 		cert := s.Certificate

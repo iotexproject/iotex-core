@@ -24,6 +24,8 @@ var (
 	CandidateNamespace = "candidates"
 	// ProbationNamespace is a namespace to store probationlist
 	ProbationNamespace = "kickout"
+	// QConReadyNamespace is a namespace to store frozen QCon-ready candidate lists per epoch start height.
+	QConReadyNamespace = "qconready"
 	// ErrIndexerNotExist is an error that shows not exist in candidate indexer DB
 	ErrIndexerNotExist = errors.New("not exist in DB")
 )
@@ -123,4 +125,33 @@ func (cd *CandidateIndexer) ProbationList(height uint64) (*vote.ProbationList, e
 		return nil, err
 	}
 	return bl, nil
+}
+
+// PutQConReadyList puts frozen QCon-ready candidate list into indexer for epoch start height.
+func (cd *CandidateIndexer) PutQConReadyList(height uint64, candidates *state.CandidateList) error {
+	cd.mutex.Lock()
+	defer cd.mutex.Unlock()
+	candidatesByte, err := candidates.Serialize()
+	if err != nil {
+		return err
+	}
+	return cd.kvStore.Put(QConReadyNamespace, byteutil.Uint64ToBytes(height), candidatesByte)
+}
+
+// QConReadyList gets frozen QCon-ready candidate list from indexer for epoch start height.
+func (cd *CandidateIndexer) QConReadyList(height uint64) (state.CandidateList, error) {
+	cd.mutex.RLock()
+	defer cd.mutex.RUnlock()
+	candidates := &state.CandidateList{}
+	bytes, err := cd.kvStore.Get(QConReadyNamespace, byteutil.Uint64ToBytes(height))
+	if err != nil {
+		if errors.Cause(err) == db.ErrNotExist || errors.Is(err, db.ErrBucketNotExist) {
+			return nil, ErrIndexerNotExist
+		}
+		return nil, err
+	}
+	if err := candidates.Deserialize(bytes); err != nil {
+		return nil, err
+	}
+	return *candidates, nil
 }

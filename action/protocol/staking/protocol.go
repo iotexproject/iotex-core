@@ -83,11 +83,14 @@ const (
 	_vaultMeta      byte = 12
 	_stakingGuardV2 byte = 13
 	// IIP-66 staking namespace allocation.
-	_candGuard       byte = 14
-	_subtreeCert     byte = 15
-	_consensusCursor byte = 16
-	_epochCheckpoint byte = 17
-	_epochCommittee  byte = 18
+	_candGuard           byte = 14
+	_subtreeCert         byte = 15
+	_consensusCursor     byte = 16
+	_epochCheckpoint     byte = 17
+	_epochCommittee      byte = 18
+	_usedXMSSKey         byte = 19
+	_protectedBucket     byte = 20
+	_protectedBucketMeta byte = 21
 )
 
 // Errors
@@ -704,6 +707,9 @@ func (p *Protocol) CreatePreStates(ctx context.Context, sm protocol.StateManager
 	}
 
 	if featureCtx.EnableQConStageA {
+		if err := p.ensureProtectedBucketIndex(ctx, sm); err != nil {
+			return err
+		}
 		if err := p.ensureEpochCommitteeFrozenInPreStates(ctx, sm); err != nil {
 			return err
 		}
@@ -977,7 +983,7 @@ func (p *Protocol) handle(ctx context.Context, elp action.Envelope, csm Candidat
 			return nil, err
 		}
 		if err = p.ensureEpochCommitteeFrozenForHandle(ctx, csm); err == nil {
-			logs, err = p.ApplyGuardedCandidateOp(ctx, csm, act.Guard())
+			logs, tLogs, err = p.applyGuardedCandidateOpWithLogs(ctx, csm, act.Guard())
 		}
 	case *action.SubmitEpochCheckpoint:
 		if !protocol.MustGetFeatureCtx(ctx).EnableQConStageA {

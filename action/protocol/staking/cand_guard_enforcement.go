@@ -126,7 +126,48 @@ func rejectCandidateGuard(ctx context.Context, csm CandidateStateManager, c *Can
 	}
 	return candguard.ErrCandidateGuarded
 }
+func (p *Protocol) ensureProtectedBucketIndex(ctx context.Context, sm protocol.StateManager) error {
+	meta, err := ReadProtectedBucketMeta(sm)
+	if err == nil && meta != nil && meta.Version >= 1 {
+		return nil
+	}
+	if err != nil && errors.Cause(err) != state.ErrStateNotExist {
+		return err
+	}
+	entries, err := ListCandidateGuards(sm)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		for _, idx := range entry.Record.ProtectedSelfStakeBuckets {
+			if err := PutProtectedBucket(sm, idx, &ProtectedBucketRecord{CandidateID: entry.CandidateID}); err != nil {
+				return err
+			}
+		}
+	}
+	return PutProtectedBucketMeta(sm, &ProtectedBucketMetaRecord{Version: 1})
+}
+
 func protectedCandidateBucket(sr protocol.StateReader, index uint64) (*CandidateGuardEntry, error) {
+	if rec, err := ReadProtectedBucket(sr, index); err == nil && rec != nil {
+		g, gerr := ReadCandidateGuard(sr, rec.CandidateID)
+		if gerr == nil && g != nil {
+			for _, i := range g.ProtectedSelfStakeBuckets {
+				if i == index {
+					return &CandidateGuardEntry{CandidateID: rec.CandidateID, Record: *g}, nil
+				}
+			}
+		} else if errors.Cause(gerr) != state.ErrStateNotExist {
+			return nil, gerr
+		}
+	} else if err != nil && errors.Cause(err) != state.ErrStateNotExist {
+		return nil, err
+	}
+	if meta, err := ReadProtectedBucketMeta(sr); err == nil && meta != nil && meta.Version >= 1 {
+		return nil, nil
+	} else if err != nil && errors.Cause(err) != state.ErrStateNotExist {
+		return nil, err
+	}
 	entries, err := ListCandidateGuards(sr)
 	if err != nil {
 		return nil, err
@@ -141,7 +182,7 @@ func protectedCandidateBucket(sr protocol.StateReader, index uint64) (*Candidate
 	return nil, nil
 }
 func (csm *candSM) checkCandidateBucketWrite(index uint64, prior, next *VoteBucket, auth bucketAuth) error {
-	if !csm.candidateGuardEnforced {
+	if !csm.candidateGuardEnforced || auth.protocolCandRelease {
 		return nil
 	}
 	e, err := protectedCandidateBucket(csm.StateManager, index)

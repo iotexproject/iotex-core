@@ -60,8 +60,9 @@ func (c *roundCalculator) UpdateRound(round *roundCtx, height uint64, blockInter
 			return round, nil
 		}
 	default:
-		if height >= round.NextEpochStartHeight() {
-			// update the epoch
+		if height >= round.NextEpochStartHeight() || (!round.qconMode && c.isQConActive(height)) {
+			// Update the epoch or refresh membership once when crossing a mid-epoch QConDual
+			// boundary so continuous nodes match restarted nodes and the frozen QCon snapshot.
 			epochNum = c.rp.GetEpochNum(height)
 			epochStartHeight = c.rp.GetEpochHeight(epochNum)
 			var err error

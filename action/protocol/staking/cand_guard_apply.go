@@ -12,20 +12,33 @@ import (
 	"encoding/binary"
 	"math/big"
 	"sort"
+	"time"
 
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-address/address"
+	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/pkg/errors"
 
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
+	accountutil "github.com/iotexproject/iotex-core/v2/action/protocol/account/util"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rolldpos"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/staking/bucketguard"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/staking/candguard"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/state"
 )
+
+const maxActiveSubtreeCertsPerCandidate = 16
+
+type releaseSelfStakePlan struct {
+	index       uint64
+	migrateBG   *bucketguard.Guard
+	change      bucketChange
+	withdrawLog *action.TransactionLog
+}
 
 func qconDomain(ctx context.Context) [32]byte {
 	g := genesis.MustExtractGenesisContext(ctx)
@@ -113,19 +126,25 @@ func (p *Protocol) ApplyBindCandidateGuard(ctx context.Context, csm CandidateSta
 
 // ApplyGuardedCandidateOp verifies a scoped root authorization and applies one
 // candidate operation. It never changes the action caller to impersonate an owner.
-func (p *Protocol) ApplyGuardedCandidateOp(ctx context.Context, csm CandidateStateManager, m *candguard.GuardedCandidateOp) (logs []*action.Log, result error) {
+func (p *Protocol) ApplyGuardedCandidateOp(ctx context.Context, csm CandidateStateManager, m *candguard.GuardedCandidateOp) ([]*action.Log, error) {
+	logs, _, err := p.applyGuardedCandidateOpWithLogs(ctx, csm, m)
+	return logs, err
+}
+
+func (p *Protocol) applyGuardedCandidateOpWithLogs(ctx context.Context, csm CandidateStateManager, m *candguard.GuardedCandidateOp) (logs []*action.Log, tLogs []*action.TransactionLog, result error) {
 	if !protocol.MustGetFeatureCtx(ctx).EnableQConStageA {
-		return nil, candguard.ErrGuardScope
+		return nil, nil, candguard.ErrGuardScope
 	}
 	concrete, ok := csm.(*candSM)
 	if !ok || !concrete.candidateGuardEnforced {
-		return nil, candguard.ErrGuardScope
+		return nil, nil, candguard.ErrGuardScope
 	}
 	snapshot := csm.SM().Snapshot()
 	center := concrete.candCenter.Clone()
 	defer func() {
 		if result != nil {
 			logs = nil
+			tLogs = nil
 			concrete.candCenter = center
 			if err := csm.SM().Revert(snapshot); err != nil {
 				result = errors.Wrap(err, "candidate guard revert")
@@ -133,73 +152,89 @@ func (p *Protocol) ApplyGuardedCandidateOp(ctx context.Context, csm CandidateSta
 		}
 	}()
 	if err := m.Validate(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	id, err := address.FromBytes(m.CandidateID[:])
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	c := csm.GetByIdentifier(id)
 	if c == nil {
-		return nil, errCandNotExist
+		return nil, nil, errCandNotExist
 	}
 	cur, err := ReadCandidateGuard(csm.SR(), m.CandidateID)
 	if errors.Cause(err) == state.ErrStateNotExist {
-		return nil, candguard.ErrCandidateNotGuarded
+		return nil, nil, candguard.ErrCandidateNotGuarded
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	height := protocol.MustGetBlockCtx(ctx).BlockHeight
 	if err = candguard.CheckOp(&cur.Guard, m, height, rawAddress(protocol.MustGetActionCtx(ctx).Caller), anchorBlockHash(ctx)); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// A serialization roundtrip creates a deep copy, including locked routing.
 	encoded, err := cur.Serialize()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	next := new(CandidateGuardRecord)
 	if err = next.Deserialize(encoded); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	oldOwner := c.Owner
-	if err = p.prepareCandidateGuardEffect(ctx, csm, c, next, m); err != nil {
-		return nil, err
+	releasePlan, err := p.prepareCandidateGuardEffect(ctx, csm, c, next, m)
+	if err != nil {
+		return nil, nil, err
 	}
 	if err = uniqueCandidateKeys(csm.SR(), m.CandidateID, next.RootPubKey, next.ConsensusSubRootPK); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	trial := concrete.candCenter.Clone()
 	if err = trial.Upsert(c); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	grant, err := candguard.VerifyOp(qconDomain(ctx), rawAddress(oldOwner), &cur.Guard, m)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if m.Op == candguard.OpPublishSubtreeCert {
 		if err = p.publishCandidateCertificate(ctx, csm, m, cur); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	if err = concrete.upsertCandidateAuthorized(c, grant, candProtocolAuth{}); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	next.Nonce++
 	if err = PutCandidateGuard(csm.SM(), m.CandidateID, next); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return p.candidateGuardEvent(ctx, m.CandidateID, m.Op, cur.Generation, cur.Nonce, next, oldOwner, c.Owner), nil
+	if releasePlan != nil {
+		if releasePlan.migrateBG != nil {
+			if err = putBucketGuard(csm.SM(), releasePlan.index, releasePlan.migrateBG); err != nil {
+				return nil, nil, err
+			}
+		}
+		if releasePlan.change != nil {
+			if err = releasePlan.change.apply(ctx, csm, candReleaseAuth); err != nil {
+				return nil, nil, err
+			}
+		}
+		if releasePlan.withdrawLog != nil {
+			tLogs = append(tLogs, releasePlan.withdrawLog)
+		}
+	}
+	return p.candidateGuardEvent(ctx, m.CandidateID, m.Op, cur.Generation, cur.Nonce, next, oldOwner, c.Owner), tLogs, nil
 }
 
-func (p *Protocol) prepareCandidateGuardEffect(ctx context.Context, csm CandidateStateManager, c *Candidate, g *CandidateGuardRecord, m *candguard.GuardedCandidateOp) error {
+func (p *Protocol) prepareCandidateGuardEffect(ctx context.Context, csm CandidateStateManager, c *Candidate, g *CandidateGuardRecord, m *candguard.GuardedCandidateOp) (*releaseSelfStakePlan, error) {
 	height := protocol.MustGetBlockCtx(ctx).BlockHeight
 	switch m.Op {
 	case candguard.OpUpdateProfile:
 		if m.Name != "" {
 			if !action.IsValidCandidateName(m.Name) {
-				return candguard.ErrGuardScope
+				return nil, candguard.ErrGuardScope
 			}
 			c.Name = m.Name
 		}
@@ -215,26 +250,26 @@ func (p *Protocol) prepareCandidateGuardEffect(ctx context.Context, csm Candidat
 		}
 		if len(m.BLSPubKey) > 0 {
 			if protocol.MustGetFeatureCtx(ctx).EnableQConPure {
-				return candguard.ErrGuardScope
+				return nil, candguard.ErrGuardScope
 			}
 			if err := VerifyBLSPop(m.BLSPubKey, m.BLSPop, c.GetIdentifier()); err != nil {
-				return err
+				return nil, err
 			}
 			if csm.HasBLSPubKeyOtherThan(m.BLSPubKey, c.GetIdentifier()) {
-				return candguard.ErrGuardScope
+				return nil, candguard.ErrGuardScope
 			}
 			c.BLSPubKey = bytes.Clone(m.BLSPubKey)
 		}
 	case candguard.OpTransferOwnership:
 		owner, _ := address.FromBytes(m.NewOwner)
 		if err := checkGuardedNewOwner(csm.SR(), c.Owner, owner, true); err != nil {
-			return err
+			return nil, err
 		}
 		if csm.GetByOwner(owner) != nil {
-			return candguard.ErrGuardScope
+			return nil, candguard.ErrGuardScope
 		}
 		if other := csm.GetByIdentifier(owner); other != nil && !address.Equal(other.GetIdentifier(), c.GetIdentifier()) {
-			return candguard.ErrGuardScope
+			return nil, candguard.ErrGuardScope
 		}
 		c.Owner = owner
 		if c.isSelfStakeBucketSettled() {
@@ -243,18 +278,18 @@ func (p *Protocol) prepareCandidateGuardEffect(ctx context.Context, csm Candidat
 				c.SelfStakeBucketIdx = candidateNoSelfStakeBucketIndex
 				c.SelfStake = new(big.Int)
 			} else if err != nil {
-				return err
+				return nil, err
 			} else {
 				status, err := NewEndorsementStateReader(csm.SR()).Status(protocol.MustGetFeatureCtx(ctx), b.Index, height)
 				if err != nil {
-					return err
+					return nil, err
 				}
 				if status == EndorseExpired {
 					if b.isUnstaked() {
 						c.SelfStakeBucketIdx = candidateNoSelfStakeBucketIndex
 						c.SelfStake = new(big.Int)
 					} else if err = p.clearCandidateSelfStake(b, c); err != nil {
-						return err
+						return nil, err
 					}
 				}
 			}
@@ -262,39 +297,39 @@ func (p *Protocol) prepareCandidateGuardEffect(ctx context.Context, csm Candidat
 	case candguard.OpActivateSelfStake:
 		b, err := csm.NativeBucket(m.SelfStakeBucketIndex)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		bg, err := getBucketGuard(csm.SR(), b.Index)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if bg.IsGuarded() {
-			return candguard.ErrGuardScope
+			return nil, candguard.ErrGuardScope
 		}
 		entry, err := protectedCandidateBucket(csm.SR(), b.Index)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if entry != nil && entry.CandidateID != m.CandidateID {
-			return candguard.ErrGuardScope
+			return nil, candguard.ErrGuardScope
 		}
 		if err = p.validateBucketSelfStake(ctx, csm, NewEndorsementStateManager(csm.SM()), b, c); err != nil {
-			return err
+			return nil, err
 		}
 		if c.SelfStake.Sign() > 0 {
 			old, err := csm.NativeBucket(c.SelfStakeBucketIdx)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if err = p.clearCandidateSelfStake(old, c); err != nil {
-				return err
+				return nil, err
 			}
 		}
 		if err = c.SubVote(p.calculateVoteWeight(b, false)); err != nil {
-			return err
+			return nil, err
 		}
 		if err = c.AddVote(p.calculateVoteWeight(b, true)); err != nil {
-			return err
+			return nil, err
 		}
 		c.SelfStakeBucketIdx = b.Index
 		c.SelfStake = new(big.Int).Set(b.StakedAmount)
@@ -310,39 +345,42 @@ func (p *Protocol) prepareCandidateGuardEffect(ctx context.Context, csm Candidat
 		}
 	case candguard.OpDeactivate:
 		if !c.isSelfStakeBucketSettled() {
-			return ErrInvalidSelfStkIndex
+			return nil, ErrInvalidSelfStkIndex
 		}
 		if m.DeactivateOp == 0 {
 			if c.DeactivatedAt != 0 {
-				return ErrExitAlreadyRequested
+				return nil, ErrExitAlreadyRequested
 			}
 			c.DeactivatedAt = candidateExitRequested
 		} else {
 			switch {
 			case c.DeactivatedAt == 0:
-				return ErrExitNotRequested
+				return nil, ErrExitNotRequested
 			case c.DeactivatedAt == candidateExitRequested:
-				return ErrExitNotScheduled
+				return nil, ErrExitNotScheduled
 			case c.DeactivatedAt > height:
-				return ErrExitNotReady
+				return nil, ErrExitNotReady
 			}
 			b, err := csm.NativeBucket(c.SelfStakeBucketIdx)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if err = p.clearCandidateSelfStake(b, c); err != nil {
-				return err
+				return nil, err
 			}
 			c.DeactivatedAt = 0
 		}
 	case candguard.OpSetVoterRewardOptIn:
 		if c.VoterRewardOnchainOptIn {
-			return candguard.ErrGuardScope
+			return nil, candguard.ErrGuardScope
 		}
 		c.VoterRewardOnchainOptIn = true
 	case candguard.OpSetConsensusSubRoot:
+		if len(g.ConsensusSubRootPK) > 0 && len(m.ConsensusSubRootPK) == 0 {
+			return nil, candguard.ErrGuardScope
+		}
 		if m.MinSubtreeSeqFloor < g.MinSubtreeSeqFloor {
-			return candguard.ErrGuardMismatch
+			return nil, candguard.ErrGuardMismatch
 		}
 		g.SubRootAlgID = m.SubRootAlgID
 		g.ConsensusSubRootPK = bytes.Clone(m.ConsensusSubRootPK)
@@ -355,10 +393,10 @@ func (p *Protocol) prepareCandidateGuardEffect(ctx context.Context, csm Candidat
 		if m.RewardRouting.AutoDeposit {
 			b, err := csm.NativeBucket(m.RewardRouting.AutoDepositBucketIndex)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if !bytes.Equal(b.Owner.Bytes(), m.RewardRouting.RewardAddress) || !b.AutoStake || b.isUnstaked() {
-				return candguard.ErrGuardScope
+				return nil, candguard.ErrGuardScope
 			}
 		}
 		r := *m.RewardRouting
@@ -367,18 +405,109 @@ func (p *Protocol) prepareCandidateGuardEffect(ctx context.Context, csm Candidat
 		g.RewardRoutingLocked = true
 		c.Reward, _ = address.FromBytes(r.RewardAddress)
 		c.RewardAddressUpdated = true
+	case candguard.OpReleaseSelfStake:
+		found := false
+		filtered := make([]uint64, 0, len(g.ProtectedSelfStakeBuckets))
+		for _, idx := range g.ProtectedSelfStakeBuckets {
+			if idx == m.SelfStakeBucketIndex {
+				found = true
+				continue
+			}
+			filtered = append(filtered, idx)
+		}
+		if !found {
+			return nil, candguard.ErrGuardScope
+		}
+		if c.isSelfStakeBucketSettled() && c.SelfStakeBucketIdx == m.SelfStakeBucketIndex {
+			return nil, candguard.ErrGuardScope
+		}
+		b, err := fetchNativeBucket(csm, m.SelfStakeBucketIndex, candguard.ErrGuardScope)
+		if err != nil {
+			return nil, err
+		}
+		bg, err := getBucketGuard(csm.SR(), m.SelfStakeBucketIndex)
+		if err != nil {
+			return nil, err
+		}
+		if bg.IsGuarded() {
+			return nil, candguard.ErrGuardScope
+		}
+		plan := &releaseSelfStakePlan{index: m.SelfStakeBucketIndex}
+		switch m.DeactivateOp {
+		case 0:
+			if !protocol.MustGetFeatureCtx(ctx).EnableBucketGuard {
+				return nil, candguard.ErrGuardScope
+			}
+			gen := uint64(1)
+			nonce := uint64(0)
+			if bg != nil && bg.Generation > 0 {
+				gen = bg.Generation + 1
+				nonce = bg.Nonce
+			}
+			g.ProtectedSelfStakeBuckets = filtered
+			plan.migrateBG = &bucketguard.Guard{
+				AlgID:       g.RootAlgID,
+				PublicKey:   bytes.Clone(g.RootPubKey),
+				Generation:  gen,
+				Nonce:       nonce,
+				BoundHeight: height,
+			}
+		case 1:
+			if !b.AutoStake || b.isUnstaked() {
+				return nil, candguard.ErrGuardScope
+			}
+			change, err := p.checkRestake(ctx, csm, m.SelfStakeBucketIndex, b, uint32(b.StakedDuration/(24*time.Hour)), false)
+			if err != nil {
+				return nil, err
+			}
+			plan.change = change
+		case 2:
+			change, err := p.checkUnstake(ctx, csm, m.SelfStakeBucketIndex, b)
+			if err != nil {
+				return nil, err
+			}
+			plan.change = change
+		case 3:
+			opts := []state.AccountCreationOption{}
+			if protocol.MustGetFeatureCtx(ctx).CreateLegacyNonceAccount {
+				opts = append(opts, state.LegacyNonceAccountTypeOption())
+			}
+			acct, err := accountutil.LoadAccount(csm.SM(), b.Owner, opts...)
+			if err != nil {
+				return nil, errors.Wrapf(err, "failed to load account %s", b.Owner.String())
+			}
+			change, err := p.checkWithdraw(ctx, csm, m.SelfStakeBucketIndex, b, b.Owner, acct)
+			if err != nil {
+				return nil, err
+			}
+			g.ProtectedSelfStakeBuckets = filtered
+			plan.change = change
+			plan.withdrawLog = &action.TransactionLog{
+				Type:      iotextypes.TransactionLogType_WITHDRAW_BUCKET,
+				Sender:    address.StakingBucketPoolAddr,
+				Recipient: b.Owner.String(),
+				Amount:    new(big.Int).Set(b.StakedAmount),
+			}
+		default:
+			return nil, candguard.ErrGuardScope
+		}
+		if m.NewRootGuard != nil {
+			g.RootAlgID = m.NewRootGuard.RootAlgID
+			g.RootPubKey = bytes.Clone(m.NewRootGuard.RootPubKey)
+			g.Generation++
+			g.BoundHeight = height
+		}
+		return plan, nil
 	default:
-		return candguard.ErrGuardScope
+		return nil, candguard.ErrGuardScope
 	}
 	if m.NewRootGuard != nil {
 		g.RootAlgID = m.NewRootGuard.RootAlgID
 		g.RootPubKey = bytes.Clone(m.NewRootGuard.RootPubKey)
 		g.Generation++
-		g.SubRootAlgID = 0
-		g.ConsensusSubRootPK = nil
 		g.BoundHeight = height
 	}
-	return nil
+	return nil, nil
 }
 
 func (p *Protocol) publishCandidateCertificate(ctx context.Context, csm CandidateStateManager, m *candguard.GuardedCandidateOp, g *CandidateGuardRecord) error {
@@ -386,7 +515,8 @@ func (p *Protocol) publishCandidateCertificate(ctx context.Context, csm Candidat
 	if rp == nil {
 		return errors.New("missing epoch protocol")
 	}
-	cert, err := candguard.VerifyCertificate(qconDomain(ctx), &g.Guard, m.CandidateID, rp.GetEpochNum(protocol.MustGetBlockCtx(ctx).BlockHeight), m.SubtreeCert)
+	curEpoch := rp.GetEpochNum(protocol.MustGetBlockCtx(ctx).BlockHeight)
+	cert, err := candguard.VerifyCertificate(qconDomain(ctx), &g.Guard, m.CandidateID, curEpoch, m.SubtreeCert)
 	if err != nil {
 		return err
 	}
@@ -398,6 +528,15 @@ func (p *Protocol) publishCandidateCertificate(ctx context.Context, csm Candidat
 		return candguard.ErrGuardMismatch
 	}
 	if errors.Cause(err) != state.ErrStateNotExist {
+		return err
+	}
+	pkHash := sha256.Sum256(cert.PublicKey)
+	used, err := ReadUsedXMSSKey(csm.SR(), m.CandidateID, pkHash)
+	if err == nil {
+		if used.CertID != cert.ID {
+			return candguard.ErrDuplicateCandidatePQKey
+		}
+	} else if errors.Cause(err) != state.ErrStateNotExist {
 		return err
 	}
 	cursor, err := ReadConsensusCursor(csm.SR(), m.CandidateID)
@@ -414,20 +553,42 @@ func (p *Protocol) publishCandidateCertificate(ctx context.Context, csm Candidat
 	if err != nil && errors.Cause(err) != state.ErrStateNotExist {
 		return err
 	}
+	var pruneKeys [][]byte
+	activeCount := 0
 	if err == nil {
 		for i := 0; i < it.Size(); i++ {
 			var r StoredSubtreeCert
-			if _, err = it.Next(&r); err != nil {
+			k, err := it.Next(&r)
+			if err != nil {
 				return err
 			}
 			other, err := candguard.ParseCertificate(r.Certificate)
 			if err != nil {
 				return err
 			}
+			if other.ID != cert.ID && (other.Generation < g.Generation || other.Sequence < g.MinSubtreeSeqFloor || other.EndEpoch < curEpoch) {
+				pruneKeys = append(pruneKeys, bytes.Clone(k))
+				continue
+			}
 			if other.Sequence == cert.Sequence && other.ID != cert.ID {
 				return candguard.ErrGuardMismatch
 			}
+			if other.ID != cert.ID && bytes.Equal(other.PublicKey, cert.PublicKey) {
+				return candguard.ErrDuplicateCandidatePQKey
+			}
+			activeCount++
 		}
+	}
+	for _, k := range pruneKeys {
+		if _, err := csm.SM().DelState(append(candGuardOptions(k), protocol.ObjectOption(&StoredSubtreeCert{}))...); err != nil && errors.Cause(err) != state.ErrStateNotExist {
+			return err
+		}
+	}
+	if activeCount >= maxActiveSubtreeCertsPerCandidate {
+		return candguard.ErrGuardScope
+	}
+	if err := PutUsedXMSSKey(csm.SM(), m.CandidateID, pkHash, &UsedXMSSKeyRecord{CertID: cert.ID, Sequence: cert.Sequence}); err != nil {
+		return err
 	}
 	return PutSubtreeCert(csm.SM(), m.CandidateID, cert.ID, &StoredSubtreeCert{StoredSubtreeCert: candguard.StoredSubtreeCert{Certificate: bytes.Clone(m.SubtreeCert)}})
 }

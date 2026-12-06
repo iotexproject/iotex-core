@@ -5,7 +5,10 @@ package qcon
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"sync"
+	"sync/atomic"
 
 	"github.com/iotexproject/go-pkgs/crypto"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/staking/candguard"
@@ -13,12 +16,91 @@ import (
 	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/xmss"
 )
 
+const (
+	verifiedCertCacheCap = 2048
+	validVoteCacheCap    = 4096
+)
+
+type verifiedCertCacheKey struct {
+	domain   [32]byte
+	signerPK [48]byte
+	certID   [32]byte
+}
+
+type boundedCache[K comparable, V any] struct {
+	mu    sync.RWMutex
+	items map[K]V
+	ring  []K
+	pos   int
+	cap   int
+}
+
+func newBoundedCache[K comparable, V any](capacity int) *boundedCache[K, V] {
+	return &boundedCache[K, V]{
+		items: make(map[K]V, capacity),
+		ring:  make([]K, capacity),
+		cap:   capacity,
+	}
+}
+
+func (bc *boundedCache[K, V]) get(k K) (V, bool) {
+	bc.mu.RLock()
+	v, ok := bc.items[k]
+	bc.mu.RUnlock()
+	return v, ok
+}
+
+func (bc *boundedCache[K, V]) put(k K, v V) {
+	bc.mu.Lock()
+	defer bc.mu.Unlock()
+	if _, exists := bc.items[k]; exists {
+		bc.items[k] = v
+		return
+	}
+	if len(bc.items) >= bc.cap {
+		evict := bc.ring[bc.pos]
+		delete(bc.items, evict)
+	}
+	bc.ring[bc.pos] = k
+	bc.pos = (bc.pos + 1) % bc.cap
+	bc.items[k] = v
+}
+
+var (
+	globalVerifiedCertCache = newBoundedCache[verifiedCertCacheKey, *xmss.PublicKey](verifiedCertCacheCap)
+	globalValidVoteCache    = newBoundedCache[[32]byte, struct{}](validVoteCacheCap)
+	certSLHVerifyCount      atomic.Uint64
+	voteXMSSVerifyCount     atomic.Uint64
+)
+
+func lookupVerifiedSubtreeCert(domain [32]byte, signerPK [48]byte, certID [32]byte) (*xmss.PublicKey, bool) {
+	return globalVerifiedCertCache.get(verifiedCertCacheKey{
+		domain:   domain,
+		signerPK: signerPK,
+		certID:   certID,
+	})
+}
+
+func storeVerifiedSubtreeCert(domain [32]byte, signerPK [48]byte, certID [32]byte, pk *xmss.PublicKey) {
+	globalVerifiedCertCache.put(verifiedCertCacheKey{
+		domain:   domain,
+		signerPK: signerPK,
+		certID:   certID,
+	}, pk)
+}
+
 type CommitteeMember struct {
 	CandidateID, OperatorAddr, RewardAddr [20]byte
 	RewardAddressUpdated                  bool
 	ECDSAPubKey                           crypto.PublicKey
 	Guard                                 *candguard.Guard
 	SubtreeCerts                          []*SubtreeCert
+}
+
+// HasValidConsensusKey reports whether the member has an active SLH-DSA consensus subroot key.
+func (m *CommitteeMember) HasValidConsensusKey() bool {
+	return m != nil && m.Guard != nil && m.Guard.Generation > 0 &&
+		m.Guard.SubRootAlgID == pqcrypto.AlgSLHDSA192s && len(m.Guard.ConsensusSubRootPK) == 48
 }
 
 // CommitteeSnapshot is frozen for its epoch. The provider must supply the
@@ -56,80 +138,216 @@ func (c *CommitteeSnapshot) Validate() error {
 	if c == nil || len(c.Members) != 24 || c.StartHeight > c.EndHeight {
 		return ErrInvalid
 	}
-	ids := make(map[[20]byte]bool)
-	ops := make(map[[20]byte]bool)
-	keys := make(map[string]bool)
+	ids := make(map[[20]byte]bool, 24)
+	ops := make(map[[20]byte]bool, 24)
+	keys := make(map[string]bool, 24)
+	ready := 0
 	for _, m := range c.Members {
-		if ids[m.CandidateID] || ops[m.OperatorAddr] || m.Guard == nil || m.Guard.Generation == 0 || m.Guard.SubRootAlgID != pqcrypto.AlgSLHDSA192s || len(m.Guard.ConsensusSubRootPK) != 48 || keys[string(m.Guard.ConsensusSubRootPK)] {
+		if ids[m.CandidateID] || ops[m.OperatorAddr] {
 			return ErrInvalid
 		}
 		ids[m.CandidateID] = true
 		ops[m.OperatorAddr] = true
+		if m.Guard == nil {
+			continue
+		}
+		if m.Guard.Generation == 0 {
+			return ErrInvalid
+		}
+		if len(m.Guard.ConsensusSubRootPK) == 0 {
+			if m.Guard.SubRootAlgID != 0 {
+				return ErrInvalid
+			}
+			continue
+		}
+		if m.Guard.SubRootAlgID != pqcrypto.AlgSLHDSA192s || len(m.Guard.ConsensusSubRootPK) != 48 || keys[string(m.Guard.ConsensusSubRootPK)] {
+			return ErrInvalid
+		}
 		keys[string(m.Guard.ConsensusSubRootPK)] = true
+		ready++
+	}
+	if ready < 17 {
+		return ErrInvalid
 	}
 	return nil
 }
-func (c *CommitteeSnapshot) item(domain [32]byte, height uint64, round uint32, kind MsgKind, ts uint64, doc [32]byte, en EndorsementV2) (xmss.VerifyItem, error) {
+
+// PreVerify pre-validates eligible SubtreeCerts across the snapshot so their
+// SLH-DSA signatures are verified once and cached for subsequent votes.
+func (c *CommitteeSnapshot) PreVerify(domain [32]byte) error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	for i := range c.Members {
+		m := &c.Members[i]
+		if !m.HasValidConsensusKey() {
+			continue
+		}
+		for _, cert := range m.SubtreeCerts {
+			if cert == nil || cert.CandidateID != m.CandidateID ||
+				cert.Generation != m.Guard.Generation ||
+				cert.SubtreeSeq < m.Guard.MinSubtreeSeqFloor ||
+				c.Epoch < cert.StartEpoch || c.Epoch > cert.EndEpoch {
+				continue
+			}
+			if (cert.SignerRole == SignerRoleRoot && m.Guard.RootAlgID != pqcrypto.AlgSLHDSA192s) ||
+				(cert.SignerRole == SignerRoleSubroot && m.Guard.SubRootAlgID != pqcrypto.AlgSLHDSA192s) {
+				continue
+			}
+			_, _ = verifyAndParseSubtreeCert(domain, cert, m.Guard.RootPubKey, m.Guard.ConsensusSubRootPK, m.Guard.Generation, m.Guard.MinSubtreeSeqFloor, c.Epoch)
+		}
+	}
+	return nil
+}
+
+func voteVerifyCacheKey(domain [32]byte, epoch uint64, m *CommitteeMember, height uint64, round uint32, kind MsgKind, ts uint64, doc [32]byte, enBytes []byte) [32]byte {
+	h := sha256.New()
+	_, _ = h.Write(domain[:])
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], epoch)
+	_, _ = h.Write(buf[:])
+	_, _ = h.Write(m.CandidateID[:])
+	binary.BigEndian.PutUint64(buf[:], m.Guard.Generation)
+	_, _ = h.Write(buf[:])
+	binary.BigEndian.PutUint64(buf[:], m.Guard.MinSubtreeSeqFloor)
+	_, _ = h.Write(buf[:])
+	binary.BigEndian.PutUint32(buf[:4], uint32(m.Guard.RootAlgID))
+	_, _ = h.Write(buf[:4])
+	binary.BigEndian.PutUint32(buf[:4], uint32(len(m.Guard.RootPubKey)))
+	_, _ = h.Write(buf[:4])
+	_, _ = h.Write(m.Guard.RootPubKey)
+	binary.BigEndian.PutUint32(buf[:4], uint32(m.Guard.SubRootAlgID))
+	_, _ = h.Write(buf[:4])
+	binary.BigEndian.PutUint32(buf[:4], uint32(len(m.Guard.ConsensusSubRootPK)))
+	_, _ = h.Write(buf[:4])
+	_, _ = h.Write(m.Guard.ConsensusSubRootPK)
+	binary.BigEndian.PutUint64(buf[:], height)
+	_, _ = h.Write(buf[:])
+	binary.BigEndian.PutUint32(buf[:4], round)
+	_, _ = h.Write(buf[:4])
+	_, _ = h.Write([]byte{byte(kind)})
+	binary.BigEndian.PutUint64(buf[:], ts)
+	_, _ = h.Write(buf[:])
+	_, _ = h.Write(doc[:])
+	_, _ = h.Write(enBytes)
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+func (c *CommitteeSnapshot) itemWithCache(domain [32]byte, height uint64, round uint32, kind MsgKind, ts uint64, doc [32]byte, en EndorsementV2) (xmss.VerifyItem, [32]byte, bool, error) {
 	var item xmss.VerifyItem
+	var voteKey [32]byte
 	if e := VerifyHeightWindow(height, c.StartHeight, c.EndHeight); e != nil {
-		return item, e
+		return item, voteKey, false, e
 	}
 	if c.RoundInfo == nil {
-		return item, ErrInvalid
+		return item, voteKey, false, ErrInvalid
 	}
 	r, proposer, e := c.RoundInfo(height, ts)
 	if e != nil || r != round || ((kind == MsgKindHeaderMint || kind == MsgKindRoundProposal) && proposer != en.CandidateID) {
-		return item, ErrInvalid
+		return item, voteKey, false, ErrInvalid
 	}
-	if _, e := en.MarshalBinary(); e != nil {
-		return item, e
+	enBytes, e := en.MarshalBinary()
+	if e != nil {
+		return item, voteKey, false, e
 	}
 	if en.TimestampNano != ts {
-		return item, ErrInvalid
+		return item, voteKey, false, ErrInvalid
 	}
 	m := c.Member(en.CandidateID)
-	if m == nil {
-		return item, ErrInvalid
+	if !m.HasValidConsensusKey() {
+		return item, voteKey, false, ErrInvalid
 	}
 	var cert *SubtreeCert
 	for _, v := range m.SubtreeCerts {
-		if v != nil && v.CertID() == en.CertID {
+		if v == nil || v.CandidateID != m.CandidateID || v.SubtreeSeq != en.SubtreeSeq ||
+			v.Generation != m.Guard.Generation || v.SubtreeSeq < m.Guard.MinSubtreeSeqFloor ||
+			c.Epoch < v.StartEpoch || c.Epoch > v.EndEpoch {
+			continue
+		}
+		if v.CertID() == en.CertID {
 			if cert != nil {
-				return item, ErrInvalid
+				return item, voteKey, false, ErrInvalid
 			}
 			cert = v
 		}
 	}
-	if cert == nil || cert.CandidateID != m.CandidateID || cert.SubtreeSeq != en.SubtreeSeq {
-		return item, ErrInvalid
+	if cert == nil {
+		return item, voteKey, false, ErrInvalid
 	}
 	if (cert.SignerRole == SignerRoleRoot && m.Guard.RootAlgID != pqcrypto.AlgSLHDSA192s) || (cert.SignerRole == SignerRoleSubroot && m.Guard.SubRootAlgID != pqcrypto.AlgSLHDSA192s) {
-		return item, ErrInvalid
+		return item, voteKey, false, ErrInvalid
 	}
-	if e := VerifySubtreeCert(domain, cert, m.Guard.RootPubKey, m.Guard.ConsensusSubRootPK, m.Guard.Generation, m.Guard.MinSubtreeSeqFloor, c.Epoch); e != nil {
-		return item, e
+	voteKey = voteVerifyCacheKey(domain, c.Epoch, m, height, round, kind, ts, doc, enBytes)
+	if _, ok := globalValidVoteCache.get(voteKey); ok {
+		if _, ok2 := verifyCertRoleCachedOrVerify(domain, cert, m, c.Epoch); ok2 == nil {
+			return item, voteKey, true, nil
+		}
+	}
+	pk, e := verifyCertRoleCachedOrVerify(domain, cert, m, c.Epoch)
+	if e != nil {
+		return item, voteKey, false, e
 	}
 	msg, e := VoteMsgTranscript(domain, en.CertID, height, round, kind, ts, doc)
 	if e != nil {
-		return item, e
+		return item, voteKey, false, e
 	}
-	pk, e := xmss.ParsePublicKey(cert.XMSSPubKey[:])
-	if e != nil {
-		return item, e
-	}
-	return xmss.VerifyItem{PK: pk, Msg: msg, Sig: en.XMSSSignature[:]}, nil
+	return xmss.VerifyItem{PK: pk, Msg: msg, Sig: en.XMSSSignature[:]}, voteKey, false, nil
 }
+
+func verifyCertRoleCachedOrVerify(domain [32]byte, cert *SubtreeCert, m *CommitteeMember, epoch uint64) (*xmss.PublicKey, error) {
+	return verifyAndParseSubtreeCert(domain, cert, m.Guard.RootPubKey, m.Guard.ConsensusSubRootPK, m.Guard.Generation, m.Guard.MinSubtreeSeqFloor, epoch)
+}
+
+func (c *CommitteeSnapshot) item(domain [32]byte, height uint64, round uint32, kind MsgKind, ts uint64, doc [32]byte, en EndorsementV2) (xmss.VerifyItem, error) {
+	item, _, hit, err := c.itemWithCache(domain, height, round, kind, ts, doc, en)
+	if err != nil {
+		return item, err
+	}
+	if hit {
+		pk, e := xmss.ParsePublicKey(c.lookupCertXMSSPubKey(en.CandidateID, en.CertID))
+		if e != nil {
+			return item, e
+		}
+		msg, e := VoteMsgTranscript(domain, en.CertID, height, round, kind, ts, doc)
+		if e != nil {
+			return item, e
+		}
+		return xmss.VerifyItem{PK: pk, Msg: msg, Sig: en.XMSSSignature[:]}, nil
+	}
+	return item, nil
+}
+
+func (c *CommitteeSnapshot) lookupCertXMSSPubKey(candID [20]byte, certID [32]byte) []byte {
+	m := c.Member(candID)
+	if m == nil {
+		return nil
+	}
+	for _, v := range m.SubtreeCerts {
+		if v != nil && v.CertID() == certID {
+			return v.XMSSPubKey[:]
+		}
+	}
+	return nil
+}
+
 func VerifyVoteStageC(domain [32]byte, c *CommitteeSnapshot, height uint64, round uint32, kind MsgKind, ts uint64, doc [32]byte, en EndorsementV2) error {
 	if e := c.Validate(); e != nil {
 		return e
 	}
-	v, e := c.item(domain, height, round, kind, ts, doc, en)
+	v, voteKey, hit, e := c.itemWithCache(domain, height, round, kind, ts, doc, en)
 	if e != nil {
 		return e
 	}
+	if hit {
+		return nil
+	}
+	voteXMSSVerifyCount.Add(1)
 	if !xmss.Verify(v.PK, v.Msg, v.Sig) {
 		return ErrInvalid
 	}
+	globalValidVoteCache.put(voteKey, struct{}{})
 	return nil
 }
 func classicalMember(c *CommitteeSnapshot, id [20]byte, pk crypto.PublicKey, digest, sig []byte) bool {
@@ -195,21 +413,32 @@ func verifyVotes(domain [32]byte, c *CommitteeSnapshot, votes []Vote, workers in
 	if len(votes) < 17 || len(votes) > 24 {
 		return ErrInvalid
 	}
-	seen := make(map[[20]byte]bool)
-	items := make([]xmss.VerifyItem, len(votes))
-	for i, v := range votes {
+	seen := make(map[[20]byte]bool, len(votes))
+	items := make([]xmss.VerifyItem, 0, len(votes))
+	uncachedKeys := make([][32]byte, 0, len(votes))
+	for _, v := range votes {
 		if seen[v.Endorsement.CandidateID] {
 			return ErrInvalid
 		}
 		seen[v.Endorsement.CandidateID] = true
-		item, e := c.item(domain, v.Height, v.Round, v.Kind, v.Endorsement.TimestampNano, v.DocumentHash, v.Endorsement)
+		item, voteKey, hit, e := c.itemWithCache(domain, v.Height, v.Round, v.Kind, v.Endorsement.TimestampNano, v.DocumentHash, v.Endorsement)
 		if e != nil {
 			return e
 		}
-		items[i] = item
+		if hit {
+			continue
+		}
+		items = append(items, item)
+		uncachedKeys = append(uncachedKeys, voteKey)
 	}
-	if !xmss.VerifyBatchAll(items, workers) {
-		return ErrInvalid
+	if len(items) > 0 {
+		voteXMSSVerifyCount.Add(uint64(len(items)))
+		if !xmss.VerifyBatchAll(items, workers) {
+			return ErrInvalid
+		}
+		for _, vk := range uncachedKeys {
+			globalValidVoteCache.put(vk, struct{}{})
+		}
 	}
 	return nil
 }

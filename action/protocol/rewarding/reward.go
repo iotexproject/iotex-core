@@ -22,6 +22,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	accountutil "github.com/iotexproject/iotex-core/v2/action/protocol/account/util"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/poll"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/rewarding/autodeposit"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rewarding/rewardingpb"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rolldpos"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/staking"
@@ -198,17 +199,19 @@ func (p *Protocol) suspendV1BlockRewardHistory(
 // blockProducerPayout says where this block's producer reward goes. A nil addr
 // means the producer has no reward address and the grant is skipped entirely.
 type blockProducerPayout struct {
-	addr          address.Address
-	candAddr      address.Address // candidate identity; post-fork only
-	onchainPool   bool
-	commissionBPs uint64
+	addr                 address.Address
+	candAddr             address.Address // candidate identity; post-fork only
+	onchainPool          bool
+	commissionBPs        uint64
+	autoDeposit          bool
+	autoDepositBucketIdx uint64
 }
 
 // resolveBlockProducerPayout looks up the block producer among the poll
 // candidates and decides where its block reward is paid. Pre-fork that is the
 // candidate's declared RewardAddress; post-fork it comes from the frozen
 // routing, along with the commission rate that splits the reward between the
-// producer and its voters.
+// producer and its voters. Locked CandidateGuard routing overrides both.
 func (p *Protocol) resolveBlockProducerPayout(
 	ctx context.Context,
 	sm protocol.StateManager,
@@ -235,7 +238,8 @@ func (p *Protocol) resolveBlockProducerPayout(
 		}
 	}
 
-	if !protocol.MustGetFeatureCtx(ctx).NoVoterRewardDistribution {
+	featureCtx := protocol.MustGetFeatureCtx(ctx)
+	if !featureCtx.NoVoterRewardDistribution {
 		if producerCandidate == nil {
 			return none, errors.Errorf("rewarding: producer candidate %s not found", producerAddrStr)
 		}
@@ -244,15 +248,34 @@ func (p *Protocol) resolveBlockProducerPayout(
 		if err != nil {
 			return none, errors.Wrapf(err, "rewarding: invalid producer candidate identity %q", producerIdentity)
 		}
-		routing, err := resolveDelegateRewardRouting(sm, candAddr)
+		routing, err := resolveDelegateRewardRoutingWithCtx(ctx, sm, candAddr)
 		if err != nil {
 			return none, errors.Wrapf(err, "rewarding: resolve reward routing for producer %s", producerIdentity)
 		}
 		payout.candAddr = candAddr
 		payout.addr = routing.PayoutAddress()
 		payout.onchainPool = routing.onchainRewardEnabled
+		payout.autoDeposit = routing.autoDeposit
+		payout.autoDepositBucketIdx = routing.autoDepositBucketIdx
 		if payout.onchainPool {
 			payout.commissionBPs = routing.blockCommissionBPs
+		}
+	} else if featureCtx.EnableQConStageA && producerCandidate != nil {
+		if producerIdentity := candidateIdentifier(producerCandidate); producerIdentity != "" {
+			candAddr, err := address.FromString(producerIdentity)
+			if err != nil {
+				return none, errors.Wrapf(err, "rewarding: invalid producer candidate identity %q", producerIdentity)
+			}
+			lockedAddr, autoDep, autoBucketIdx, err := resolveLockedCandidateRouting(ctx, sm, candAddr)
+			if err != nil {
+				return none, err
+			}
+			if lockedAddr != nil {
+				payout.candAddr = candAddr
+				payout.addr = lockedAddr
+				payout.autoDeposit = autoDep
+				payout.autoDepositBucketIdx = autoBucketIdx
+			}
 		}
 	}
 
@@ -270,6 +293,66 @@ func (p *Protocol) resolveBlockProducerPayout(
 	return payout, nil
 }
 
+func (p *Protocol) tryAutoDepositDelegateReward(
+	ctx context.Context,
+	sm protocol.StateManager,
+	rewardAddr address.Address,
+	bucketIdx uint64,
+	amount *big.Int,
+) (bool, *action.TransactionLog, error) {
+	if amount == nil || amount.Sign() <= 0 || rewardAddr == nil {
+		return false, nil, nil
+	}
+	reg, ok := protocol.GetRegistry(ctx)
+	if !ok {
+		return false, nil, errors.New("rewarding: registry missing from context")
+	}
+	stakingProto := staking.FindProtocol(reg)
+	if stakingProto == nil {
+		return false, nil, errors.New("rewarding: staking protocol not registered")
+	}
+	csr, err := staking.ConstructBaseView(sm)
+	if err != nil {
+		return false, nil, errors.Wrap(err, "rewarding: construct base view for delegate auto-deposit")
+	}
+	bucket, bErr := csr.NativeBucket(bucketIdx)
+	if bErr != nil {
+		if bucketReadErrorIsChainDetermined(bErr) {
+			log.L().Warn("delegate auto-deposit bucket unavailable; falling back to reward address payout",
+				zap.String("rewardAddr", rewardAddr.String()),
+				zap.Uint64("bucket", bucketIdx),
+				zap.Error(bErr))
+			return false, nil, nil
+		}
+		return false, nil, errors.Wrapf(bErr, "rewarding: read delegate auto-deposit bucket %d", bucketIdx)
+	}
+	if !autodeposit.IsBucketEligibleForCompound(bucket, rewardAddr) {
+		return false, nil, nil
+	}
+	sid := sm.Snapshot()
+	err = stakingProto.AddDepositForCompound(ctx, sm, rewardAddr, bucketIdx, amount, staking.FrozenSelfStake{})
+	switch {
+	case err == nil:
+		if uErr := p.updateTotalBalance(ctx, sm, amount); uErr != nil {
+			return false, nil, errors.Wrap(uErr, "rewarding: debit delegate auto-deposit outflow")
+		}
+		tLog, sErr := p.settleCompoundOutflow(amount)
+		if sErr != nil {
+			return false, nil, sErr
+		}
+		return true, tLog, nil
+	case errors.Is(err, staking.ErrCompoundSkippedPendingUnbind):
+		return false, nil, nil
+	case compoundErrorIsChainDetermined(err):
+		if rErr := sm.Revert(sid); rErr != nil {
+			return false, nil, errors.Wrapf(rErr, "rewarding: revert failed delegate auto-deposit for bucket %d", bucketIdx)
+		}
+		return false, nil, nil
+	default:
+		return false, nil, errors.Wrapf(err, "rewarding: delegate auto-deposit failed for %s bucket %d", rewardAddr.String(), bucketIdx)
+	}
+}
+
 // creditBlockProducer pays out the block reward and returns the amount to name
 // in the BLOCK_REWARD log. Pre-fork the producer takes the whole thing as a
 // claimable balance. Post-fork the reward splits by the frozen commission rate:
@@ -285,6 +368,16 @@ func (p *Protocol) creditBlockProducer(
 ) (*big.Int, []*action.TransactionLog, error) {
 	transactionLogs := make([]*action.TransactionLog, 0, 2)
 	if !payout.onchainPool {
+		if payout.autoDeposit && totalReward.Sign() > 0 {
+			compounded, tLog, err := p.tryAutoDepositDelegateReward(ctx, sm, payout.addr, payout.autoDepositBucketIdx, totalReward)
+			if err != nil {
+				return nil, nil, err
+			}
+			if compounded {
+				transactionLogs = append(transactionLogs, tLog)
+				return blockReward, transactionLogs, nil
+			}
+		}
 		if err := p.grantToAccount(ctx, sm, payout.addr, totalReward); err != nil {
 			return nil, nil, err
 		}
@@ -292,11 +385,25 @@ func (p *Protocol) creditBlockProducer(
 	}
 	commission, voterShare := splitCommission(blockReward, payout.commissionBPs)
 	if commission.Sign() > 0 {
-		tLog, err := p.creditRewardDirect(ctx, sm, payout.addr, commission)
-		if err != nil {
-			return nil, nil, err
+		compounded := false
+		if payout.autoDeposit {
+			var tLog *action.TransactionLog
+			var err error
+			compounded, tLog, err = p.tryAutoDepositDelegateReward(ctx, sm, payout.addr, payout.autoDepositBucketIdx, commission)
+			if err != nil {
+				return nil, nil, err
+			}
+			if compounded {
+				transactionLogs = append(transactionLogs, tLog)
+			}
 		}
-		transactionLogs = append(transactionLogs, tLog)
+		if !compounded {
+			tLog, err := p.creditRewardDirect(ctx, sm, payout.addr, commission)
+			if err != nil {
+				return nil, nil, err
+			}
+			transactionLogs = append(transactionLogs, tLog)
+		}
 	}
 	if voterShare.Sign() > 0 {
 		if err := p.creditPendingBlockRewardPool(ctx, sm, payout.candAddr.Bytes(), voterShare); err != nil {
@@ -304,11 +411,25 @@ func (p *Protocol) creditBlockProducer(
 		}
 	}
 	if effectiveTip.Sign() > 0 {
-		tLog, err := p.creditRewardDirect(ctx, sm, payout.addr, effectiveTip)
-		if err != nil {
-			return nil, nil, err
+		compounded := false
+		if payout.autoDeposit {
+			var tLog *action.TransactionLog
+			var err error
+			compounded, tLog, err = p.tryAutoDepositDelegateReward(ctx, sm, payout.addr, payout.autoDepositBucketIdx, effectiveTip)
+			if err != nil {
+				return nil, nil, err
+			}
+			if compounded {
+				transactionLogs = append(transactionLogs, tLog)
+			}
 		}
-		transactionLogs = append(transactionLogs, tLog)
+		if !compounded {
+			tLog, err := p.creditRewardDirect(ctx, sm, payout.addr, effectiveTip)
+			if err != nil {
+				return nil, nil, err
+			}
+			transactionLogs = append(transactionLogs, tLog)
+		}
 	}
 	return commission, transactionLogs, nil
 }
@@ -425,19 +546,36 @@ func (p *Protocol) payDelegateShare(
 	rewardAddr address.Address,
 	amount *big.Int,
 	onchainReward bool,
+	autoDeposit bool,
+	autoDepositBucketIdx uint64,
 	rewardType rewardingpb.RewardLog_RewardType,
 	out *epochGrantResult,
 ) error {
-	if onchainReward {
-		tLog, err := p.creditRewardDirect(ctx, sm, rewardAddr, amount)
+	compounded := false
+	if autoDeposit {
+		var tLog *action.TransactionLog
+		var err error
+		compounded, tLog, err = p.tryAutoDepositDelegateReward(ctx, sm, rewardAddr, autoDepositBucketIdx, amount)
 		if err != nil {
-			return errors.Wrapf(err, "rewarding: credit %s to owner %s failed",
+			return errors.Wrapf(err, "rewarding: auto-deposit %s to bucket %d failed",
+				rewardType.String(), autoDepositBucketIdx)
+		}
+		if compounded {
+			out.transactionLogs = append(out.transactionLogs, tLog)
+		}
+	}
+	if !compounded {
+		if onchainReward {
+			tLog, err := p.creditRewardDirect(ctx, sm, rewardAddr, amount)
+			if err != nil {
+				return errors.Wrapf(err, "rewarding: credit %s to owner %s failed",
+					rewardType.String(), rewardAddr.String())
+			}
+			out.transactionLogs = append(out.transactionLogs, tLog)
+		} else if err := p.grantToAccount(ctx, sm, rewardAddr, amount); err != nil {
+			return errors.Wrapf(err, "rewarding: credit legacy %s to %s failed",
 				rewardType.String(), rewardAddr.String())
 		}
-		out.transactionLogs = append(out.transactionLogs, tLog)
-	} else if err := p.grantToAccount(ctx, sm, rewardAddr, amount); err != nil {
-		return errors.Wrapf(err, "rewarding: credit legacy %s to %s failed",
-			rewardType.String(), rewardAddr.String())
 	}
 	if err := p.appendRewardLog(ctx, out, rewardType, rewardAddr.String(), amount); err != nil {
 		return err
@@ -520,23 +658,46 @@ func (p *Protocol) distributeEpochCommissions(
 	in epochCommissionInputs,
 	out *epochGrantResult,
 ) error {
-	postFork := !protocol.MustGetFeatureCtx(ctx).NoVoterRewardDistribution
+	featureCtx := protocol.MustGetFeatureCtx(ctx)
+	postFork := !featureCtx.NoVoterRewardDistribution
 	for i, cand := range in.rewardedCandidates {
 		if cand == nil {
 			continue
 		}
 		rewardAddr := in.addrs[i]
-		var routing *delegateRewardRouting
+		var (
+			routing              *delegateRewardRouting
+			autoDeposit          bool
+			autoDepositBucketIdx uint64
+		)
 		if postFork {
 			candAddr, err := address.FromString(candidateIdentifier(cand))
 			if err != nil {
 				return err
 			}
-			routing, err = resolveDelegateRewardRouting(sm, candAddr)
+			routing, err = resolveDelegateRewardRoutingWithCtx(ctx, sm, candAddr)
 			if err != nil {
 				return err
 			}
 			rewardAddr = routing.PayoutAddress()
+			autoDeposit = routing.autoDeposit
+			autoDepositBucketIdx = routing.autoDepositBucketIdx
+		} else if featureCtx.EnableQConStageA {
+			if idStr := candidateIdentifier(cand); idStr != "" {
+				candAddr, err := address.FromString(idStr)
+				if err != nil {
+					return err
+				}
+				lockedAddr, autoDep, bucketIdx, err := resolveLockedCandidateRouting(ctx, sm, candAddr)
+				if err != nil {
+					return err
+				}
+				if lockedAddr != nil {
+					rewardAddr = lockedAddr
+					autoDeposit = autoDep
+					autoDepositBucketIdx = bucketIdx
+				}
+			}
 		}
 		if rewardAddr == nil {
 			continue
@@ -552,6 +713,7 @@ func (p *Protocol) distributeEpochCommissions(
 		if commission.Sign() > 0 {
 			if err := p.payDelegateShare(
 				ctx, sm, rewardAddr, commission, routing != nil && routing.onchainRewardEnabled,
+				autoDeposit, autoDepositBucketIdx,
 				rewardingpb.RewardLog_EPOCH_REWARD, out,
 			); err != nil {
 				return err
@@ -687,7 +849,8 @@ func (p *Protocol) distributeFoundationBonus(
 		!(epochNum >= p.cfg.FoundationBonusP2StartEpoch && epochNum <= p.cfg.FoundationBonusP2EndEpoch) {
 		return nil
 	}
-	postFork := !protocol.MustGetFeatureCtx(ctx).NoVoterRewardDistribution
+	featureCtx := protocol.MustGetFeatureCtx(ctx)
+	postFork := !featureCtx.NoVoterRewardDistribution
 	for i, count := 0, uint64(0); i < len(candidates) && count < a.numDelegatesForFoundationBonus; i++ {
 		if _, ok := exemptAddrs[candidates[i].Address]; ok {
 			continue
@@ -698,32 +861,56 @@ func (p *Protocol) distributeFoundationBonus(
 		}
 		count++
 		var (
-			rewardAddr    address.Address
-			onchainReward bool
+			rewardAddr           address.Address
+			onchainReward        bool
+			autoDeposit          bool
+			autoDepositBucketIdx uint64
 		)
 		if postFork {
 			candAddr, err := address.FromString(candidateIdentifier(candidates[i]))
 			if err != nil {
 				return err
 			}
-			routing, err := resolveDelegateRewardRouting(sm, candAddr)
+			routing, err := resolveDelegateRewardRoutingWithCtx(ctx, sm, candAddr)
 			if err != nil {
 				return err
 			}
 			rewardAddr = routing.PayoutAddress()
 			onchainReward = routing.onchainRewardEnabled
+			autoDeposit = routing.autoDeposit
+			autoDepositBucketIdx = routing.autoDepositBucketIdx
 		} else {
-			if candidates[i].RewardAddress == "" {
+			if candidates[i].RewardAddress != "" {
+				var err error
+				if rewardAddr, err = address.FromString(candidates[i].RewardAddress); err != nil {
+					return err
+				}
+			}
+			if featureCtx.EnableQConStageA {
+				if idStr := candidateIdentifier(candidates[i]); idStr != "" {
+					candAddr, err := address.FromString(idStr)
+					if err != nil {
+						return err
+					}
+					lockedAddr, autoDep, bucketIdx, err := resolveLockedCandidateRouting(ctx, sm, candAddr)
+					if err != nil {
+						return err
+					}
+					if lockedAddr != nil {
+						rewardAddr = lockedAddr
+						autoDeposit = autoDep
+						autoDepositBucketIdx = bucketIdx
+					}
+				}
+			}
+			if rewardAddr == nil {
 				log.S().Warnf("Candidate %s doesn't have a reward address", candidates[i].Address)
 				continue
-			}
-			var err error
-			if rewardAddr, err = address.FromString(candidates[i].RewardAddress); err != nil {
-				return err
 			}
 		}
 		if err := p.payDelegateShare(
 			ctx, sm, rewardAddr, a.foundationBonus, onchainReward,
+			autoDeposit, autoDepositBucketIdx,
 			rewardingpb.RewardLog_FOUNDATION_BONUS, out,
 		); err != nil {
 			return err
