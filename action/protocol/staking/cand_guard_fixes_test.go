@@ -1760,6 +1760,7 @@ func TestCandidateTransferOwnershipFrozenBonusAndSelfStakeRelease(t *testing.T) 
 	r.NoError(err)
 	r.Equal(withBonus, freezeBefore.VoteFor(targetID))
 	r.True(freezeBefore.HasFrozenSelfStakeBonus(targetID, 2))
+	r.True(freezeBefore.IsPreFreezeProtectedBucket(2))
 
 	// 1) Pre-freeze PQ candidate executes OpTransferOwnership(newOwner):
 	//    clears candidate-protected owner-funded self-stake (bucket 2 has no BucketGuard),
@@ -1803,6 +1804,11 @@ func TestCandidateTransferOwnershipFrozenBonusAndSelfStakeRelease(t *testing.T) 
 	r.NoError(err)
 	r.Equal(uint64(iotextypes.ReceiptStatus_Success), rec.Status)
 
+	freezeAfterMigration, err := ReadEmergencyElectionFreeze(sm)
+	r.NoError(err)
+	r.True(freezeAfterMigration.IsPreFreezeBucket(2))
+	r.Equal(baseVotes, freezeAfterMigration.VoteFor(targetID))
+
 	signBucket2 := func(h uint64, op *bucketguard.GuardedBucketOp) *bucketguard.GuardedBucketOp {
 		bg, gerr := ReadBucketGuard(sm, 2)
 		r.NoError(gerr)
@@ -1821,6 +1827,14 @@ func TestCandidateTransferOwnershipFrozenBonusAndSelfStakeRelease(t *testing.T) 
 	})))
 	r.NoError(err)
 	r.Equal(uint64(iotextypes.ReceiptStatus_Success), rec.Status)
+
+	freezeAfterRestake, err := ReadEmergencyElectionFreeze(sm)
+	r.NoError(err)
+	csmAfterRestake, err := NewCandidateStateManagerWithContext(ctxAt(23, timeBlock, oldOwner), sm)
+	r.NoError(err)
+	restakedBucket, err := csmAfterRestake.NativeBucket(2)
+	r.NoError(err)
+	r.Equal(p.calculateVoteWeight(restakedBucket, false), freezeAfterRestake.VoteFor(targetID))
 
 	unstakeTS := timeBlock.Add(92 * 24 * time.Hour)
 	rec, err = execAction(ctxAt(24, unstakeTS, oldOwner), oldOwner, action.NewGuardedBucketOp(signBucket2(24, &bucketguard.GuardedBucketOp{
@@ -1855,4 +1869,257 @@ func mustNewEndorse(t *testing.T, bucket uint64, op action.CandidateEndorsementO
 	act, err := action.NewCandidateEndorsement(bucket, op)
 	require.NoError(t, err)
 	return act
+}
+
+func TestEmergencyFreezePostTriggerCandidateProtection(t *testing.T) {
+	r := require.New(t)
+	ctrl := gomock.NewController(t)
+
+	const numDelegates = 24
+	var bucketCfgs []*bucketConfig
+	var candCfgs []*candidateConfig
+	var delegates state.CandidateList
+	for i := 0; i < numDelegates; i++ {
+		owner := identityset.Address(i)
+		bucketCfgs = append(bucketCfgs, &bucketConfig{
+			Candidate:       owner,
+			Owner:           owner,
+			StakedAmountStr: "1200000000000000000000000",
+			StakedDuration:  91,
+			AutoStake:       true,
+			SelfStake:       true,
+		})
+		candCfgs = append(candCfgs, &candidateConfig{
+			Owner:    owner,
+			Operator: owner,
+			Reward:   owner,
+			Name:     fmt.Sprintf("del%02d", i),
+		})
+		delegates = append(delegates, &state.Candidate{
+			Address:       owner.String(),
+			Identity:      owner.String(),
+			RewardAddress: owner.String(),
+		})
+	}
+	// Bucket 24 exists before freeze but is classical and votes for del01.
+	bucketCfgs = append(bucketCfgs, &bucketConfig{
+		Candidate: identityset.Address(1), Owner: identityset.Address(2),
+		StakedAmountStr: "1200000000000000000000000",
+		StakedDuration:  91, AutoStake: true,
+	})
+	sm, p, _, _ := initTestStateWithHeight(t, ctrl, bucketCfgs, candCfgs, 10)
+	testdb.AllowRevert(sm.(*mock_chainmanager.MockStateManager))
+
+	reg := protocol.NewRegistry()
+	r.NoError(rolldpos.NewProtocol(36, 24, 3).Register(reg))
+	pollProto := &testPollProtocol{delegates: delegates}
+	r.NoError(pollProto.Register(reg))
+
+	ctxAt := func(h uint64, ts time.Time, caller address.Address) context.Context {
+		c := protocol.WithFeatureWithHeightCtx(qconStageContext(t, h, 10, 15, 1000, caller, reg))
+		return protocol.WithBlockCtx(c, protocol.BlockCtx{BlockHeight: h, BlockTimeStamp: ts})
+	}
+	nonces := map[string]uint64{}
+	execAction := func(ctx context.Context, caller address.Address, act interface {
+		action.Action
+		IntrinsicGas() (uint64, error)
+		FillAction(*iotextypes.ActionCore)
+	}) (*action.Receipt, error) {
+		gas, err := act.IntrinsicGas()
+		r.NoError(err)
+		n := nonces[caller.String()]
+		runCtx := protocol.WithActionCtx(ctx, protocol.ActionCtx{Caller: caller, Nonce: n, IntrinsicGas: gas, GasPrice: big.NewInt(0)})
+		elp := (&action.EnvelopeBuilder{}).SetNonce(n).SetGasLimit(gas).SetGasPrice(big.NewInt(0)).SetAction(act).Build()
+		if err := p.Validate(runCtx, elp, sm); err != nil {
+			return nil, err
+		}
+		nonces[caller.String()] = n + 1
+		return p.Handle(runCtx, elp, sm)
+	}
+
+	// Seed bucket pool so final OpWithdraw can credit oldOwner.
+	ctx10Seed := ctxAt(10, timeBlock, identityset.Address(0))
+	csmSeed, err := NewCandidateStateManagerWithContext(ctx10Seed, sm)
+	r.NoError(err)
+	poolAmt, ok := new(big.Int).SetString("30000000000000000000000000", 10)
+	r.True(ok)
+	r.NoError(csmSeed.DebitBucketPool(poolAmt, true))
+	r.NoError(csmSeed.Commit(ctx10Seed))
+
+	roots := make(map[int]*signer.PrivateKey)
+	subs := make(map[int]*signer.PrivateKey)
+	for i := 0; i < 17; i++ {
+		owner := identityset.Address(i)
+		id := rawAddress(owner)
+		root := testGuardKey(t, byte(10+i))
+		sub := testGuardKey(t, byte(50+i))
+		roots[i], subs[i] = root, sub
+		c := ctxAt(10, timeBlock, owner)
+		bind := &candguard.BindCandidateGuard{
+			CandidateID: id, RootAlgID: pqcrypto.AlgSLHDSA192s, RootPubKey: root.PublicKey().Bytes(),
+			SubRootAlgID: pqcrypto.AlgSLHDSA192s, ConsensusSubRootPK: sub.PublicKey().Bytes(),
+		}
+		bind.AcceptSig, err = root.Sign([]byte(candguard.AcceptContext), candguard.EncodeAccept(qconDomain(c), id, 1, id, bind.RootAlgID, bind.RootPubKey, [64]byte{}))
+		r.NoError(err)
+		bind.SubRootAcceptSig, err = sub.Sign([]byte(candguard.SubRootAcceptContext), candguard.EncodeSubRootAccept(qconDomain(c), id, 1, bind.SubRootAlgID, bind.ConsensusSubRootPK, [64]byte{}))
+		r.NoError(err)
+		csm, cerr := NewCandidateStateManagerWithContext(c, sm)
+		r.NoError(cerr)
+		_, err = p.ApplyBindCandidateGuard(c, csm, bind)
+		r.NoError(err)
+	}
+
+	oldOwner := identityset.Address(2)
+	targetID := rawAddress(oldOwner) // bucket 2 is del02's owner-funded self-stake bucket
+
+	// Freeze at height 20 via 17 PQ SubRoot signers.
+	triggerH := uint64(20)
+	triggerCtx := ctxAt(triggerH, timeBlock, oldOwner)
+	csmTrig, err := NewCandidateStateManagerWithContext(triggerCtx, sm)
+	r.NoError(err)
+	r.NoError(p.ensureEpochCommitteeFrozenForHandle(triggerCtx, csmTrig))
+	commRec, err := ReadEpochCommittee(sm, 1)
+	r.NoError(err)
+	memberIDs := make([][20]byte, len(commRec.Members))
+	for i := range commRec.Members {
+		memberIDs[i] = commRec.Members[i].CandidateID
+	}
+	bcCtx := protocol.MustGetBlockchainCtx(triggerCtx)
+	setHash := candguard.EpochCommitteeSetHash(bcCtx.ChainID, 1, memberIDs)
+	transcript := candguard.EncodeEmergencyElectionFreezeTranscript(bcCtx.ChainID, 1, setHash, 1, 1)
+	signers := make([]candguard.EmergencyFreezeSigner, 0, 17)
+	for i := 0; i < 17; i++ {
+		sig, serr := subs[i].Sign([]byte(candguard.EmergencyElectionFreezeContext), transcript)
+		r.NoError(serr)
+		signers = append(signers, candguard.EmergencyFreezeSigner{
+			CandidateID: rawAddress(identityset.Address(i)),
+			Role:        candguard.EmergencyFreezeRoleSubRoot,
+			Signature:   sig,
+		})
+	}
+	sort.Slice(signers, func(i, j int) bool { return bytes.Compare(signers[i].CandidateID[:], signers[j].CandidateID[:]) < 0 })
+	freezeRaw, err := (&candguard.EmergencyElectionFreezePayload{
+		CommitteeEpoch: 1, SetHash: setHash, TriggerEpoch: 1, Nonce: 1, Signers: signers,
+	}).MarshalBinary()
+	r.NoError(err)
+	rec, err := execAction(triggerCtx, oldOwner, action.NewGuardedCandidateOp(&candguard.GuardedCandidateOp{
+		Op: candguard.OpEmergencyElectionFreeze, FreezePayload: freezeRaw,
+	}))
+	r.NoError(err)
+	r.Equal(uint64(iotextypes.ReceiptStatus_Success), rec.Status)
+
+	frozen, err := ReadEmergencyElectionFreeze(sm)
+	r.NoError(err)
+	r.Equal([]uint64{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}, frozen.PreFreezeProtectedBuckets)
+	r.False(frozen.IsPreFreezeProtectedBucket(24))
+	originalVotes := frozen.FrozenWeights
+
+	// Move the classical bucket after the trigger; its weight stays at del01.
+	rec, err = execAction(ctxAt(21, timeBlock, oldOwner), oldOwner, action.NewChangeCandidate("del02", 24, nil))
+	r.NoError(err)
+	r.Equal(uint64(iotextypes.ReceiptStatus_Success), rec.Status)
+	ah5, _ := testBlockHash(5)
+	candidateOp := func(h uint64, op *candguard.GuardedCandidateOp) {
+		g, err := ReadCandidateGuard(sm, targetID)
+		r.NoError(err)
+		op.CandidateID, op.Generation, op.Nonce = targetID, g.Generation, g.Nonce
+		op.AnchorHeight, op.AnchorHash, op.Deadline = 5, ah5, 200
+		call, err := candguard.EncodeCall(qconDomain(ctxAt(h, timeBlock, oldOwner)), targetID, op)
+		r.NoError(err)
+		op.Sig, err = roots[2].Sign([]byte(candguard.CallContext), call)
+		r.NoError(err)
+		rec, err := execAction(ctxAt(h, timeBlock, oldOwner), oldOwner, action.NewGuardedCandidateOp(op))
+		r.NoError(err)
+		r.Equal(uint64(iotextypes.ReceiptStatus_Success), rec.Status)
+	}
+	candidateOp(22, &candguard.GuardedCandidateOp{Op: candguard.OpActivateSelfStake, SelfStakeBucketIndex: 24})
+	afterActivation, err := ReadEmergencyElectionFreeze(sm)
+	r.NoError(err)
+	r.False(afterActivation.HasFrozenSelfStakeBonus(targetID, 24))
+	// Switching away from the original self-stake removes only its tracked bonus.
+	expected := frozen.VoteFor(targetID)
+	expected.Sub(expected, frozen.FrozenSelfStakeBonus(targetID))
+	r.Equal(expected, afterActivation.VoteFor(targetID))
+
+	candidateOp(23, &candguard.GuardedCandidateOp{Op: candguard.OpDeactivate, DeactivateOp: 0})
+	// Simulate the exit queue scheduling the requested deactivation.
+	ctx := ctxAt(24, timeBlock, oldOwner)
+	csm, err := NewCandidateStateManagerWithContext(ctx, sm)
+	r.NoError(err)
+	cand := csm.GetByIdentifier(oldOwner)
+	cand.DeactivatedAt = 24
+	r.NoError(upsertCandidateSchedule(csm, cand))
+	r.NoError(csm.Commit(ctx))
+	candidateOp(24, &candguard.GuardedCandidateOp{Op: candguard.OpDeactivate, DeactivateOp: 1})
+	baseline, err := ReadEmergencyElectionFreeze(sm)
+	r.NoError(err)
+	r.Equal(afterActivation.FrozenWeights, baseline.FrozenWeights)
+	for _, w := range originalVotes {
+		if w.CandidateID != targetID {
+			r.Equal(w.Votes, baseline.VoteFor(w.CandidateID))
+		}
+	}
+
+	// Direct release restake/unstake must also ignore a post-trigger protected bucket.
+	// Exercise their accounting hooks without changing the live bucket used below.
+	csm, err = NewCandidateStateManagerWithContext(ctx, sm)
+	r.NoError(err)
+	b, err := csm.NativeBucket(24)
+	r.NoError(err)
+	restaked := copyBucket(b)
+	restaked.AutoStake = false
+	for _, change := range []bucketChange{
+		&restakeChange{bucket: restaked},
+		&unstakeChange{},
+	} {
+		r.NoError(p.updateEmergencyFreezeForCandidateOp(csm,
+			&candguard.GuardedCandidateOp{Op: candguard.OpReleaseSelfStake, CandidateID: targetID},
+			nil, candidateNoSelfStakeBucketIndex,
+			&releaseSelfStakePlan{index: 24, preBucket: b, change: change}))
+		current, err := ReadEmergencyElectionFreeze(sm)
+		r.NoError(err)
+		r.Equal(baseline, current)
+	}
+
+	candidateOp(25, &candguard.GuardedCandidateOp{Op: candguard.OpReleaseSelfStake, SelfStakeBucketIndex: 24})
+	afterRelease, err := ReadEmergencyElectionFreeze(sm)
+	r.NoError(err)
+	r.False(afterRelease.IsPreFreezeBucket(24))
+	r.Equal(baseline, afterRelease)
+
+	bucketOp := func(h uint64, ts time.Time, op *bucketguard.GuardedBucketOp) {
+		bg, err := ReadBucketGuard(sm, 24)
+		r.NoError(err)
+		op.BucketIndex, op.Generation, op.Nonce = 24, bg.Generation, bg.Nonce
+		op.AnchorHeight, op.AnchorHash, op.Deadline = 5, ah5[:], 200
+		op.Sig, err = roots[2].Sign([]byte(bucketguard.CallContext), bucketguard.EncodeCall(guardDomain(ctxAt(h, ts, oldOwner)), oldOwner, op))
+		r.NoError(err)
+		rec, err := execAction(ctxAt(h, ts, oldOwner), oldOwner, action.NewGuardedBucketOp(op))
+		r.NoError(err)
+		r.Equal(uint64(iotextypes.ReceiptStatus_Success), rec.Status)
+		current, err := ReadEmergencyElectionFreeze(sm)
+		r.NoError(err)
+		r.Equal(baseline, current, "post-trigger protection must not change any frozen weight or bonus")
+	}
+	bucketOp(26, timeBlock, &bucketguard.GuardedBucketOp{Op: bucketguard.OpRestake, Duration: 100, AutoStake: true})
+	bucketOp(27, timeBlock, &bucketguard.GuardedBucketOp{Op: bucketguard.OpChangeCandidate, CandidateName: "del03", ExpectedCandidateID: identityset.Address(3).Bytes()})
+	bucketOp(28, timeBlock, &bucketguard.GuardedBucketOp{Op: bucketguard.OpRestake, Duration: 100, AutoStake: false})
+	bucketOp(29, timeBlock.Add(101*24*time.Hour), &bucketguard.GuardedBucketOp{Op: bucketguard.OpUnstake})
+}
+
+func TestEmergencyFreezeProtectedBucketsEncoding(t *testing.T) {
+	r := require.New(t)
+	for _, indices := range [][]uint64{nil, {0, 2, 100}} {
+		snapshot := EmergencyElectionFreezeState{PreFreezeProtectedBuckets: indices}
+		raw, err := snapshot.Serialize()
+		r.NoError(err)
+		var decoded EmergencyElectionFreezeState
+		r.NoError(decoded.Deserialize(raw))
+		r.Equal(snapshot, decoded)
+	}
+	for _, indices := range [][]uint64{{2, 1}, {1, 1}} {
+		snapshot := EmergencyElectionFreezeState{PreFreezeProtectedBuckets: indices}
+		_, err := snapshot.Serialize()
+		r.Error(err)
+	}
 }

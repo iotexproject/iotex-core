@@ -530,6 +530,8 @@ type EmergencyElectionFreezeState struct {
 	PreFreezeCandidates    [][20]byte
 	PreFreezeBuckets       []uint64
 	FrozenSelfStakeBonuses []FrozenCandidateBonus
+	// PreFreezeProtectedBuckets is the immutable candidate-protection set at the trigger.
+	PreFreezeProtectedBuckets []uint64
 }
 
 func marshalFrozenWeight(w *FrozenCandidateWeight) ([]byte, error) {
@@ -789,6 +791,17 @@ func (s *EmergencyElectionFreezeState) Serialize() ([]byte, error) {
 		b = protowire.AppendTag(b, 9, protowire.BytesType)
 		b = protowire.AppendBytes(b, raw)
 	}
+	if len(s.PreFreezeProtectedBuckets) > 0 {
+		bkts := make([]byte, 0, len(s.PreFreezeProtectedBuckets)*8)
+		for i, idx := range s.PreFreezeProtectedBuckets {
+			if i > 0 && s.PreFreezeProtectedBuckets[i-1] >= idx {
+				return nil, candguard.ErrGuardScope
+			}
+			bkts = binary.BigEndian.AppendUint64(bkts, idx)
+		}
+		b = protowire.AppendTag(b, 10, protowire.BytesType)
+		b = protowire.AppendBytes(b, bkts)
+	}
 	return b, nil
 }
 
@@ -799,7 +812,7 @@ func (s *EmergencyElectionFreezeState) Deserialize(b []byte) error {
 	var last protowire.Number
 	for len(b) > 0 {
 		num, typ, n := protowire.ConsumeTag(b)
-		if n < 0 || num > 9 || (num < last) || (num == last && num != 5 && num != 6 && num != 9) {
+		if n < 0 || num > 10 || (num < last) || (num == last && num != 5 && num != 6 && num != 9) {
 			return candguard.ErrGuardScope
 		}
 		last = num
@@ -827,7 +840,7 @@ func (s *EmergencyElectionFreezeState) Deserialize(b []byte) error {
 			case 4:
 				out.SnapshotBucketCount = v
 			}
-		case 5, 6, 7, 8, 9:
+		case 5, 6, 7, 8, 9, 10:
 			if typ != protowire.BytesType {
 				return candguard.ErrGuardScope
 			}
@@ -864,6 +877,14 @@ func (s *EmergencyElectionFreezeState) Deserialize(b []byte) error {
 				out.PreFreezeBuckets = make([]uint64, len(v)/8)
 				for i := range out.PreFreezeBuckets {
 					out.PreFreezeBuckets[i] = binary.BigEndian.Uint64(v[i*8 : (i+1)*8])
+				}
+			case 10:
+				if len(v) == 0 || len(v)%8 != 0 {
+					return candguard.ErrGuardScope
+				}
+				out.PreFreezeProtectedBuckets = make([]uint64, len(v)/8)
+				for i := range out.PreFreezeProtectedBuckets {
+					out.PreFreezeProtectedBuckets[i] = binary.BigEndian.Uint64(v[i*8 : (i+1)*8])
 				}
 			case 9:
 				fb, err := unmarshalFrozenBonus(v)
@@ -944,6 +965,16 @@ func (s *EmergencyElectionFreezeState) IsPreFreezeBucket(index uint64) bool {
 		return false
 	}
 	_, ok := searchUint64(s.PreFreezeBuckets, index)
+	return ok
+}
+
+// IsPreFreezeProtectedBucket reports candidate protection at the freeze trigger.
+// Bucket age alone does not establish protection.
+func (s *EmergencyElectionFreezeState) IsPreFreezeProtectedBucket(index uint64) bool {
+	if s == nil {
+		return false
+	}
+	_, ok := searchUint64(s.PreFreezeProtectedBuckets, index)
 	return ok
 }
 

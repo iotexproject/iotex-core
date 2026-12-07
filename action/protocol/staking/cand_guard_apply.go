@@ -331,6 +331,9 @@ func (p *Protocol) updateEmergencyFreezeForCandidateOp(
 	}
 	switch m.Op {
 	case candguard.OpTransferOwnership:
+		// Remove only a bonus already accounted for in the frozen snapshot.
+		// A bucket activated after the trigger cannot acquire one without
+		// membership in the trigger-time protection set below.
 		if preTransferClearedSelfStake != candidateNoSelfStakeBucketIndex &&
 			freeze.HasFrozenSelfStakeBonus(m.CandidateID, preTransferClearedSelfStake) {
 			_, oldBonus := freeze.TakeSelfStakeBonus(m.CandidateID)
@@ -338,6 +341,8 @@ func (p *Protocol) updateEmergencyFreezeForCandidateOp(
 			return PutEmergencyElectionFreeze(csm.SM(), freeze)
 		}
 	case candguard.OpActivateSelfStake:
+		// Replacing self-stake must remove its tracked bonus even when the
+		// replacement is ineligible to contribute a new frozen bonus.
 		_, oldBonus := freeze.TakeSelfStakeBonus(m.CandidateID)
 		if oldBonus.Sign() > 0 {
 			freeze.SubVote(m.CandidateID, oldBonus)
@@ -347,7 +352,7 @@ func (p *Protocol) updateEmergencyFreezeForCandidateOp(
 			if err != nil {
 				return err
 			}
-			if newB.Index < freeze.SnapshotBucketCount {
+			if freeze.IsPreFreezeProtectedBucket(newB.Index) {
 				newBonus := new(big.Int).Sub(p.eligibleBucketVoteWeight(newB, true, freeze), p.eligibleBucketVoteWeight(newB, false, freeze))
 				if newBonus.Sign() > 0 {
 					freeze.AddVote(m.CandidateID, newBonus)
@@ -365,11 +370,14 @@ func (p *Protocol) updateEmergencyFreezeForCandidateOp(
 			}
 		}
 	case candguard.OpReleaseSelfStake:
-		if releasePlan != nil && releasePlan.migrateBG != nil && releasePlan.index < freeze.SnapshotBucketCount {
+		if releasePlan == nil || !freeze.IsPreFreezeProtectedBucket(releasePlan.index) {
+			return nil
+		}
+		if releasePlan.migrateBG != nil && releasePlan.index < freeze.SnapshotBucketCount {
 			freeze.AddPreFreezeBucket(releasePlan.index)
 			return PutEmergencyElectionFreeze(csm.SM(), freeze)
 		}
-		if releasePlan != nil && releasePlan.preBucket != nil && releasePlan.preBucket.Index < freeze.SnapshotBucketCount {
+		if releasePlan.preBucket != nil && releasePlan.preBucket.Index < freeze.SnapshotBucketCount {
 			switch ch := releasePlan.change.(type) {
 			case *restakeChange:
 				oldW := p.eligibleBucketVoteWeight(releasePlan.preBucket, false, freeze)
@@ -570,14 +578,28 @@ func (p *Protocol) ApplyEmergencyElectionFreeze(
 		return nil, err
 	}
 	preFreezeCandidates := make([][20]byte, 0, len(candGuardEntries))
+	var preFreezeProtectedBuckets []uint64
 	for _, entry := range candGuardEntries {
 		if entry.Record.IsGuarded() && entry.Record.BoundHeight < blkHeight {
 			preFreezeCandidates = append(preFreezeCandidates, entry.CandidateID)
+			preFreezeProtectedBuckets = append(preFreezeProtectedBuckets, entry.Record.ProtectedSelfStakeBuckets...)
 		}
 	}
 	sort.Slice(preFreezeCandidates, func(i, j int) bool {
 		return bytes.Compare(preFreezeCandidates[i][:], preFreezeCandidates[j][:]) < 0
 	})
+
+	sort.Slice(preFreezeProtectedBuckets, func(i, j int) bool {
+		return preFreezeProtectedBuckets[i] < preFreezeProtectedBuckets[j]
+	})
+	// Compact the sorted slice without map iteration.
+	unique := preFreezeProtectedBuckets[:0]
+	for _, idx := range preFreezeProtectedBuckets {
+		if len(unique) == 0 || unique[len(unique)-1] != idx {
+			unique = append(unique, idx)
+		}
+	}
+	preFreezeProtectedBuckets = unique
 
 	snapBuckets := tc.Count()
 	bgPrefix := []byte{_bucketGuard}
@@ -610,14 +632,15 @@ func (p *Protocol) ApplyEmergencyElectionFreeze(
 	}
 
 	freeze := &EmergencyElectionFreezeState{
-		Active:                 true,
-		TriggerHeight:          blkHeight,
-		SnapshotEpoch:          curEpoch,
-		SnapshotBucketCount:    snapBuckets,
-		FrozenWeights:          frozenWeights,
-		PreFreezeCandidates:    preFreezeCandidates,
-		PreFreezeBuckets:       preFreezeBuckets,
-		FrozenSelfStakeBonuses: frozenBonuses,
+		Active:                    true,
+		TriggerHeight:             blkHeight,
+		SnapshotEpoch:             curEpoch,
+		SnapshotBucketCount:       snapBuckets,
+		FrozenWeights:             frozenWeights,
+		PreFreezeCandidates:       preFreezeCandidates,
+		PreFreezeBuckets:          preFreezeBuckets,
+		FrozenSelfStakeBonuses:    frozenBonuses,
+		PreFreezeProtectedBuckets: preFreezeProtectedBuckets,
 	}
 	if err := PutEmergencyElectionFreeze(csm.SM(), freeze); err != nil {
 		return nil, err
