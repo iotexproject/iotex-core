@@ -54,6 +54,7 @@ const (
 	BunkerNetNativeChainID            = uint32(3)
 	MainnetEVMChainID                 = uint64(4689)
 	SchemeSLHDSA192s                  = uint16(0x0012)
+	SchemeXMSS16192                   = uint16(0x0030)
 	NativeGasSLHDSA192s               = uint64(255000)
 	AnchorDelayBlocks                 = 24
 	MinRevealBlocks                   = 24
@@ -72,6 +73,12 @@ const (
 	ActiveDelegateCount               = 24
 	MinBountyDaysCombiner             = 180000000
 	MinBountyDaysActive               = 540000000
+)
+
+const (
+	AnchorRoleConsensusVote        uint8 = 1 << 0
+	AnchorRoleSubRootAndCheckpoint uint8 = 1 << 1
+	AnchorRoleColdRoot             uint8 = 1 << 2
 )
 
 type SchemeKind uint8

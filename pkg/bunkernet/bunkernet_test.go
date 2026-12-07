@@ -2386,3 +2386,316 @@ func TestCreatorSignedVaultSelfBreakCannotBlockPromotionOrGovernedActivation(t *
 		require.NoError(t, VerifyConservation(m))
 	})
 }
+
+func installNativeAnchorForTest(t *testing.T, m *memoryState, id uint16, uri string) {
+	t.Helper()
+	tr, err := newTransition(m, CallContext{To: AddrCipherRegistry})
+	require.NoError(t, err)
+	rec := SchemeRecord{
+		SchemeId:         id,
+		Kind:             Signature,
+		Tier:             Tier2Anchor,
+		CodeHash:         crypto.Keccak256Hash([]byte("native-anchor"), u16(id)),
+		PubKeyMinBytes:   48,
+		PubKeyMaxBytes:   48,
+		SigMaxBytes:      2500,
+		MaxVerifyGas:     NativeGasSLHDSA192s,
+		RegisteredBlock:  m.Height,
+		TierUpdatedBlock: m.Height,
+		MetadataURI:      uri,
+	}
+	tr.schemes[id] = &schemeMeta{Record: rec}
+	tr.markSchemeDirty(id)
+	tr.addAnchorID(id)
+	require.NoError(t, tr.commit())
+}
+
+func TestPerRoleAnchorQuarantineFloor(t *testing.T) {
+	require.Equal(t, AnchorRoleSubRootAndCheckpoint|AnchorRoleColdRoot, anchorRolesForScheme(SchemeRecord{SchemeId: SchemeSLHDSA192s, Kind: Signature}))
+	require.Equal(t, AnchorRoleConsensusVote, anchorRolesForScheme(SchemeRecord{SchemeId: SchemeXMSS16192, Kind: Signature}))
+	require.Equal(t, AnchorRoleConsensusVote, anchorRolesForScheme(SchemeRecord{SchemeId: 0x0032, Kind: Signature}))
+	require.Equal(t, AnchorRoleSubRootAndCheckpoint|AnchorRoleColdRoot, anchorRolesForScheme(SchemeRecord{SchemeId: 0x0100, Kind: Signature, MetadataURI: "sha256:gov"}))
+	require.Equal(t, AnchorRoleSubRootAndCheckpoint, anchorRolesForScheme(SchemeRecord{SchemeId: 0x0101, Kind: Signature, MetadataURI: "sha256:sr;role=subroot"}))
+	require.Equal(t, AnchorRoleColdRoot, anchorRolesForScheme(SchemeRecord{SchemeId: 0x0102, Kind: Signature, MetadataURI: "sha256:cr?role=cold_root"}))
+	require.Equal(t, AnchorRoleConsensusVote, anchorRolesForScheme(SchemeRecord{SchemeId: 0x0103, Kind: Signature, MetadataURI: "sha256:cv role=consensus_vote"}))
+	require.Equal(t, uint8(0), anchorRolesForScheme(SchemeRecord{SchemeId: 0x0104, Kind: Hash, MetadataURI: "role=consensus_vote"}))
+
+	t.Run("consensus_vote_only_anchor_blocks_0x0012_quarantine_until_0x0100_and_0x0030_requires_0x0032", func(t *testing.T) {
+		m := newMemory()
+		keys := installDelegates(t, m)
+		installNativeAnchorForTest(t, m, SchemeXMSS16192, "sha256:xmss-consensus-vote")
+
+		// 1. Having ConsensusVote-only anchor (0x0030) must NOT allow quarantining 0x0012 (SubRootAndCheckpoint | ColdRoot).
+		slhRec, err := GetScheme(m, SchemeSLHDSA192s)
+		require.NoError(t, err)
+		dSLH := QuarantineDigest(m.Chain, slhRec, m.Epoch, m.Set, 0, m.Height+10, [32]byte{1})
+		_, err = call(m, AddrCipherRegistry, attacker, nil, "quarantineScheme", SchemeSLHDSA192s, m.Epoch, m.Set, uint64(0), m.Height+10, [32]byte{1}, quorum(t, keys, dSLH))
+		require.ErrorIs(t, err, ErrInvalidInput)
+		gotSLH, err := GetScheme(m, SchemeSLHDSA192s)
+		require.NoError(t, err)
+		require.Equal(t, Tier2Anchor, gotSLH.Tier)
+
+		// Automatic break on 0x0012 while only 0x0030 survives must emit CriticalAnchorBreakAlert without halting/quarantining.
+		mAuto := m.clone()
+		require.NoError(t, MarkSchemeBrokenAndQuarantine(mAuto, SchemeSLHDSA192s, attacker))
+		gotAutoSLH, err := GetScheme(mAuto, SchemeSLHDSA192s)
+		require.NoError(t, err)
+		require.Equal(t, Tier2Anchor, gotAutoSLH.Tier)
+		require.True(t, SchemeBroken(mAuto, SchemeSLHDSA192s))
+		require.Equal(t, crypto.Keccak256Hash([]byte("CriticalAnchorBreakAlert(uint16)")), mAuto.Logs[len(mAuto.Logs)-1].Topics[0])
+
+		// 2. Installing a SubRootAndCheckpoint|ColdRoot replacement anchor (0x0100) permits quarantining 0x0012.
+		code := module(t, "toy_lattice")
+		enact0100, err := PackRegistryCall("enactGovernedScheme", uint16(0x0100), uint8(Signature), uint8(Tier2Anchor), code, uint32(48), uint32(48), uint32(96), uint64(5_000_000), m.Height, "sha256:rep-subroot-cold")
+		require.NoError(t, err)
+		govReg := &CipherRegistry{
+			Backend: m,
+			Context: CallContext{To: AddrCipherRegistry, Caller: creator},
+			AuthorizeGovernance: func(c CallContext, r SchemeRecord) bool {
+				return c.Caller == creator && r.CodeHash == crypto.Keccak256Hash(code)
+			},
+		}
+		_, err = govReg.Run(enact0100)
+		require.NoError(t, err)
+
+		mustCall(t, m, AddrCipherRegistry, attacker, nil, "quarantineScheme", SchemeSLHDSA192s, m.Epoch, m.Set, uint64(0), m.Height+10, [32]byte{1}, quorum(t, keys, dSLH))
+		gotSLH, err = GetScheme(m, SchemeSLHDSA192s)
+		require.NoError(t, err)
+		require.Equal(t, Tier3Quarantined, gotSLH.Tier)
+
+		// 3. With 0x0100 surviving (and 0x0012 quarantined), quarantining 0x0030 MUST STILL FAIL until a ConsensusVote replacement (0x0032) is active!
+		xmssRec, err := GetScheme(m, SchemeXMSS16192)
+		require.NoError(t, err)
+		dXMSS := QuarantineDigest(m.Chain, xmssRec, m.Epoch, m.Set, 0, m.Height+10, [32]byte{2})
+		_, err = call(m, AddrCipherRegistry, attacker, nil, "quarantineScheme", SchemeXMSS16192, m.Epoch, m.Set, uint64(0), m.Height+10, [32]byte{2}, quorum(t, keys, dXMSS))
+		require.ErrorIs(t, err, ErrInvalidInput)
+		gotXMSS, err := GetScheme(m, SchemeXMSS16192)
+		require.NoError(t, err)
+		require.Equal(t, Tier2Anchor, gotXMSS.Tier)
+
+		// Automatic break on 0x0030 while only 0x0100 survives emits CriticalAnchorBreakAlert and preserves Tier2Anchor.
+		mAutoXMSS := m.clone()
+		require.NoError(t, MarkSchemeBrokenAndQuarantine(mAutoXMSS, SchemeXMSS16192, attacker))
+		gotAutoXMSS, err := GetScheme(mAutoXMSS, SchemeXMSS16192)
+		require.NoError(t, err)
+		require.Equal(t, Tier2Anchor, gotAutoXMSS.Tier)
+		require.Equal(t, crypto.Keccak256Hash([]byte("CriticalAnchorBreakAlert(uint16)")), mAutoXMSS.Logs[len(mAutoXMSS.Logs)-1].Topics[0])
+
+		// 4. Installing replacement ConsensusVote anchor 0x0032 allows quarantining 0x0030 cleanly.
+		installNativeAnchorForTest(t, m, 0x0032, "sha256:xmss-replacement")
+		mustCall(t, m, AddrCipherRegistry, attacker, nil, "quarantineScheme", SchemeXMSS16192, m.Epoch, m.Set, uint64(0), m.Height+10, [32]byte{2}, quorum(t, keys, dXMSS))
+		gotXMSS, err = GetScheme(m, SchemeXMSS16192)
+		require.NoError(t, err)
+		require.Equal(t, Tier3Quarantined, gotXMSS.Tier)
+	})
+
+	t.Run("split_role_governed_metadata_and_effective_block_and_hash_non_coverage", func(t *testing.T) {
+		m := newMemory()
+		keys := installDelegates(t, m)
+		installNativeAnchorForTest(t, m, SchemeXMSS16192, "")
+
+		code := module(t, "toy_lattice")
+		hashCode := module(t, "canary_hash")
+		govReg := &CipherRegistry{
+			Backend: m,
+			Context: CallContext{To: AddrCipherRegistry, Caller: creator},
+			AuthorizeGovernance: func(c CallContext, r SchemeRecord) bool {
+				return c.Caller == creator
+			},
+		}
+
+		// Hash Tier2Anchor (even with role=consensus_vote tag) never covers Signature anchor roles, and quarantines cleanly.
+		enactHash, err := PackRegistryCall("enactGovernedScheme", uint16(0x0104), uint8(Hash), uint8(Tier2Anchor), hashCode, uint32(0), uint32(0), uint32(0), uint64(5_000_000), m.Height, "sha256:h?role=consensus_vote")
+		require.NoError(t, err)
+		_, err = govReg.Run(enactHash)
+		require.NoError(t, err)
+
+		deadline := m.Height + 100
+		xmssRec, err := GetScheme(m, SchemeXMSS16192)
+		require.NoError(t, err)
+		dXMSS := QuarantineDigest(m.Chain, xmssRec, m.Epoch, m.Set, 0, deadline, [32]byte{3})
+		_, err = call(m, AddrCipherRegistry, attacker, nil, "quarantineScheme", SchemeXMSS16192, m.Epoch, m.Set, uint64(0), deadline, [32]byte{3}, quorum(t, keys, dXMSS))
+		require.ErrorIs(t, err, ErrInvalidInput)
+		require.NoError(t, MarkSchemeBrokenAndQuarantine(m, 0x0104, attacker))
+		gotHash, err := GetScheme(m, 0x0104)
+		require.NoError(t, err)
+		require.Equal(t, Tier3Quarantined, gotHash.Tier)
+
+		// Enact subroot-only anchor 0x0101 -> still insufficient to quarantine 0x0012 (ColdRoot uncovered).
+		enactSR, err := PackRegistryCall("enactGovernedScheme", uint16(0x0101), uint8(Signature), uint8(Tier2Anchor), code, uint32(48), uint32(48), uint32(96), uint64(5_000_000), m.Height, "sha256:sr;role=subroot")
+		require.NoError(t, err)
+		_, err = govReg.Run(enactSR)
+		require.NoError(t, err)
+
+		slhRec, err := GetScheme(m, SchemeSLHDSA192s)
+		require.NoError(t, err)
+		dSLH := QuarantineDigest(m.Chain, slhRec, m.Epoch, m.Set, 0, deadline, [32]byte{4})
+		_, err = call(m, AddrCipherRegistry, attacker, nil, "quarantineScheme", SchemeSLHDSA192s, m.Epoch, m.Set, uint64(0), deadline, [32]byte{4}, quorum(t, keys, dSLH))
+		require.ErrorIs(t, err, ErrInvalidInput)
+
+		// Add cold_root-only anchor 0x0102 -> union covers all bits of 0x0012 -> quarantine succeeds.
+		enactCR, err := PackRegistryCall("enactGovernedScheme", uint16(0x0102), uint8(Signature), uint8(Tier2Anchor), code, uint32(48), uint32(48), uint32(96), uint64(5_000_000), m.Height, "sha256:cr?role=cold_root")
+		require.NoError(t, err)
+		_, err = govReg.Run(enactCR)
+		require.NoError(t, err)
+		mustCall(t, m, AddrCipherRegistry, attacker, nil, "quarantineScheme", SchemeSLHDSA192s, m.Epoch, m.Set, uint64(0), deadline, [32]byte{4}, quorum(t, keys, dSLH))
+		gotSLH, err := GetScheme(m, SchemeSLHDSA192s)
+		require.NoError(t, err)
+		require.Equal(t, Tier3Quarantined, gotSLH.Tier)
+
+		// Governed ConsensusVote anchor 0x0103 scheduled at future EffectiveBlock cannot cover 0x0030 until EffectiveBlock.
+		eff := m.Height + 10
+		enactCV, err := PackRegistryCall("enactGovernedScheme", uint16(0x0103), uint8(Signature), uint8(Tier2Anchor), code, uint32(48), uint32(48), uint32(96), uint64(5_000_000), eff, "sha256:cv role=consensus_vote")
+		require.NoError(t, err)
+		_, err = govReg.Run(enactCV)
+		require.NoError(t, err)
+		_, err = call(m, AddrCipherRegistry, attacker, nil, "quarantineScheme", SchemeXMSS16192, m.Epoch, m.Set, uint64(0), deadline, [32]byte{3}, quorum(t, keys, dXMSS))
+		require.ErrorIs(t, err, ErrInvalidInput)
+
+		m.advance(10)
+		mustCall(t, m, AddrCipherRegistry, attacker, nil, "quarantineScheme", SchemeXMSS16192, m.Epoch, m.Set, uint64(0), deadline, [32]byte{3}, quorum(t, keys, dXMSS))
+		gotXMSS, err := GetScheme(m, SchemeXMSS16192)
+		require.NoError(t, err)
+		require.Equal(t, Tier3Quarantined, gotXMSS.Tier)
+	})
+}
+
+func installDegradedDelegates(t *testing.T, m *memoryState, count int) []*ecdsa.PrivateKey {
+	t.Helper()
+	m.Delegates = [24]DelegateKeyInfo{}
+	keys := make([]*ecdsa.PrivateKey, count)
+	for i := 0; i < count; i++ {
+		key, err := crypto.ToECDSA(common.LeftPadBytes([]byte{byte(i + 40)}, 32))
+		require.NoError(t, err)
+		keys[i] = key
+		m.Delegates[i] = DelegateKeyInfo{
+			OperatorAddr: crypto.PubkeyToAddress(key.PublicKey),
+			AuthAlgID:    0,
+			AuthPubKey:   make([]byte, 65),
+		}
+	}
+	m.Epoch = 9
+	m.Set = DelegateSetHash(m.Epoch, m.Delegates)
+	m.SnapshotOK = true
+	return keys
+}
+
+func TestDegradedCommitteeSnapshot(t *testing.T) {
+	t.Run("validateDelegateSnapshot_boundaries", func(t *testing.T) {
+		for _, count := range []int{24, 19, 17, 16} {
+			m := newMemory()
+			installDegradedDelegates(t, m, count)
+			ok := validateDelegateSnapshot(m.Epoch, m.Set, m.Delegates)
+			if count >= CircuitBreakerQuorum {
+				require.True(t, ok, "count=%d must validate", count)
+			} else {
+				require.False(t, ok, "count=%d (< 17) must fail closed", count)
+			}
+		}
+
+		// Empty slot carrying non-zero AuthAlgID or non-empty AuthPubKey must fail validation.
+		mBadAlg := newMemory()
+		installDegradedDelegates(t, mBadAlg, 19)
+		mBadAlg.Delegates[20].AuthAlgID = SchemeSLHDSA192s
+		mBadAlg.Set = DelegateSetHash(mBadAlg.Epoch, mBadAlg.Delegates)
+		require.False(t, validateDelegateSnapshot(mBadAlg.Epoch, mBadAlg.Set, mBadAlg.Delegates))
+
+		mBadKey := newMemory()
+		installDegradedDelegates(t, mBadKey, 19)
+		mBadKey.Delegates[20].AuthPubKey = make([]byte, 65)
+		mBadKey.Set = DelegateSetHash(mBadKey.Epoch, mBadKey.Delegates)
+		require.False(t, validateDelegateSnapshot(mBadKey.Epoch, mBadKey.Set, mBadKey.Delegates))
+
+		// Duplicate non-zero OperatorAddr must fail validation.
+		mDup := newMemory()
+		installDegradedDelegates(t, mDup, 19)
+		mDup.Delegates[18].OperatorAddr = mDup.Delegates[0].OperatorAddr
+		mDup.Set = DelegateSetHash(mDup.Epoch, mDup.Delegates)
+		require.False(t, validateDelegateSnapshot(mDup.Epoch, mDup.Set, mDup.Delegates))
+	})
+
+	t.Run("degraded_19_of_24_executes_quarantine_and_veto_and_rejects_empty_slots", func(t *testing.T) {
+		m, id, _ := promotedCandidate(t)
+		keys := installDegradedDelegates(t, m, 19)
+
+		// Verify vetoPromotion rejects signatures referencing empty slots (>= 19) and accepts 17 active signers.
+		s, err := loadScheme(m, id)
+		require.NoError(t, err)
+		p := s.Promotion
+		deadline := m.Height + 10
+		report := [32]byte{0x51}
+		vd := digest([]byte("IoTeX-IIP67-PromotionVeto-v4"), u64(m.Chain), AddrCipherRegistry[:], u16(id), s.Record.CodeHash[:], u64(m.Epoch), m.Set[:], u64(p.Nonce), []byte{byte(p.Target)}, p.Build[:], u64(p.End), u64(deadline), report[:])
+		validVetoSigs := quorum(t, keys, vd)
+
+		// Replace 17th signature with a forged signature claiming empty slot 19 -> MUST fail.
+		emptySlotKey, err := crypto.ToECDSA(common.LeftPadBytes([]byte{0xee}, 32))
+		require.NoError(t, err)
+		emptyVetoSig, err := crypto.Sign(crypto.Keccak256([]byte("\x19Ethereum Signed Message:\n32"), vd[:]), emptySlotKey)
+		require.NoError(t, err)
+		emptyVetoSig[64] += 27
+
+		badVetoSigs := append([][]byte(nil), validVetoSigs...)
+		badVetoSigs[16] = append([]byte{19}, emptyVetoSig...)
+		badVetoPayload, err := PackPromotionVeto(m.Epoch, m.Set, deadline, report, badVetoSigs)
+		require.NoError(t, err)
+		_, err = call(m, AddrCipherRegistry, attacker, nil, "vetoPromotion", id, badVetoPayload)
+		require.ErrorIs(t, err, ErrUnauthorized)
+
+		// Appending an 18th signature on empty slot 23 must also fail.
+		extraBadVeto := append(append([][]byte(nil), validVetoSigs...), append([]byte{23}, emptyVetoSig...))
+		extraBadVetoPayload, err := PackPromotionVeto(m.Epoch, m.Set, deadline, report, extraBadVeto)
+		require.NoError(t, err)
+		_, err = call(m, AddrCipherRegistry, attacker, nil, "vetoPromotion", id, extraBadVetoPayload)
+		require.ErrorIs(t, err, ErrUnauthorized)
+
+		// Valid 17-signer vetoPromotion succeeds on 19-of-24 committee and burns PromotionBond.
+		goodVetoPayload, err := PackPromotionVeto(m.Epoch, m.Set, deadline, report, validVetoSigs)
+		require.NoError(t, err)
+		mustCall(t, m, AddrCipherRegistry, attacker, nil, "vetoPromotion", id, goodVetoPayload)
+		assertMoney(t, PromotionBond, m.GetBalance(AddrBurnSink))
+
+		// Verify quarantineScheme rejects empty-slot signature (>= 19) and accepts 17 active signers.
+		rec, err := GetScheme(m, id)
+		require.NoError(t, err)
+		qd := QuarantineDigest(m.Chain, rec, m.Epoch, m.Set, 0, deadline, [32]byte{0x61})
+		validQSigs := quorum(t, keys, qd)
+
+		emptyQSig, err := crypto.Sign(crypto.Keccak256([]byte("\x19Ethereum Signed Message:\n32"), qd[:]), emptySlotKey)
+		require.NoError(t, err)
+		emptyQSig[64] += 27
+		badQSigs := append([][]byte(nil), validQSigs...)
+		badQSigs[16] = append([]byte{19}, emptyQSig...)
+		_, err = call(m, AddrCipherRegistry, attacker, nil, "quarantineScheme", id, m.Epoch, m.Set, uint64(0), deadline, [32]byte{0x61}, badQSigs)
+		require.ErrorIs(t, err, ErrUnauthorized)
+
+		mustCall(t, m, AddrCipherRegistry, attacker, nil, "quarantineScheme", id, m.Epoch, m.Set, uint64(0), deadline, [32]byte{0x61}, validQSigs)
+		afterQ, err := GetScheme(m, id)
+		require.NoError(t, err)
+		require.Equal(t, Tier3Quarantined, afterQ.Tier)
+	})
+
+	t.Run("under_quorum_16_of_24_fails_closed", func(t *testing.T) {
+		m, id, _ := promotedCandidate(t)
+		keys := installDegradedDelegates(t, m, 16)
+		fullKeys := make([]*ecdsa.PrivateKey, 17)
+		copy(fullKeys, keys)
+		extraKey, err := crypto.ToECDSA(common.LeftPadBytes([]byte{0xef}, 32))
+		require.NoError(t, err)
+		fullKeys[16] = extraKey
+
+		s, err := loadScheme(m, id)
+		require.NoError(t, err)
+		p := s.Promotion
+		deadline := m.Height + 10
+		report := [32]byte{0x52}
+		vd := digest([]byte("IoTeX-IIP67-PromotionVeto-v4"), u64(m.Chain), AddrCipherRegistry[:], u16(id), s.Record.CodeHash[:], u64(m.Epoch), m.Set[:], u64(p.Nonce), []byte{byte(p.Target)}, p.Build[:], u64(p.End), u64(deadline), report[:])
+		vetoPayload, err := PackPromotionVeto(m.Epoch, m.Set, deadline, report, quorum(t, fullKeys, vd))
+		require.NoError(t, err)
+		_, err = call(m, AddrCipherRegistry, attacker, nil, "vetoPromotion", id, vetoPayload)
+		require.ErrorIs(t, err, ErrUnauthorized)
+
+		qd := QuarantineDigest(m.Chain, s.Record, m.Epoch, m.Set, 0, deadline, [32]byte{0x62})
+		_, err = call(m, AddrCipherRegistry, attacker, nil, "quarantineScheme", id, m.Epoch, m.Set, uint64(0), deadline, [32]byte{0x62}, quorum(t, fullKeys, qd))
+		require.ErrorIs(t, err, ErrUnauthorized)
+	})
+}

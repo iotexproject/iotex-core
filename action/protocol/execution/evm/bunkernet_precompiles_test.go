@@ -1458,7 +1458,7 @@ func TestFrozenEpochCommitteeSnapshotWithField5AndFailClosed(t *testing.T) {
 		{"non_canonical_zero_field5", explicitZeroField5},
 		{"unknown_field6", invalidField6},
 		{"epoch_mismatch", buildProductionEpochCommitteeBytes(t, epoch+1, 1, 360, snapshotHeight, members)},
-		{"too_few_members", buildProductionEpochCommitteeBytes(t, epoch, 1, 360, snapshotHeight, members[:23])},
+		{"too_few_members", buildProductionEpochCommitteeBytes(t, epoch, 1, 360, snapshotHeight, members[:16])},
 	}
 
 	for _, tc := range badPayloads {
@@ -1568,4 +1568,336 @@ func TestEVMPQVerifierMalformedRepeatedStaticCalls(t *testing.T) {
 	delta1M8 := new(big.Int).SetBytes(out1M8[:32]).Uint64() - new(big.Int).SetBytes(out1M8[32:64]).Uint64()
 	perCall1M := (delta1M8 - delta1M1) / 7
 	require.GreaterOrEqual(t, perCall1M, uint64(50_000), "undersized oversized STATICCALL must consume all forwarded gas via OOG")
+}
+
+func TestEVMDegradedCommitteeSnapshotQuarantineAndVeto(t *testing.T) {
+	const forkHeight = uint64(5)
+	g := bunkerNetTestGenesis(forkHeight)
+
+	slhKey, err := signer.NewKeyFromSeeds(pqcrypto.AlgSLHDSA192s, bytes.Repeat([]byte{0x77}, signer.SeedSize(pqcrypto.AlgSLHDSA192s)))
+	require.NoError(t, err)
+
+	makeDelegates := func(t *testing.T, count int) ([]*ecdsa.PrivateKey, state.CandidateList, []epochCommitteeMemberSnapshot, map[[20]byte][]byte) {
+		t.Helper()
+		keys := make([]*ecdsa.PrivateKey, count)
+		cands := make(state.CandidateList, count)
+		members := make([]epochCommitteeMemberSnapshot, count)
+		guards := make(map[[20]byte][]byte)
+		for i := 0; i < count; i++ {
+			k, kErr := crypto.ToECDSA(common.LeftPadBytes([]byte{byte(i + 80)}, 32))
+			require.NoError(t, kErr)
+			keys[i] = k
+			op := crypto.PubkeyToAddress(k.PublicKey)
+			opIo := evmAddrToIoTeX(t, op)
+			cands[i] = &state.Candidate{Address: opIo.String(), Identity: opIo.String(), Votes: big.NewInt(100)}
+			var addr20 [20]byte
+			copy(addr20[:], op[:])
+			members[i] = epochCommitteeMemberSnapshot{
+				candidateID:  addr20,
+				operatorAddr: addr20,
+				rewardAddr:   addr20,
+			}
+			if i == 0 {
+				guard := candguard.Guard{
+					RootAlgID:  pqcrypto.AlgSLHDSA192s,
+					RootPubKey: slhKey.PublicKey().Bytes(),
+					Generation: 1,
+				}
+				gb, serErr := guard.Serialize()
+				require.NoError(t, serErr)
+				guards[addr20] = gb
+				members[i].hasGuard = true
+				members[i].guard = guard
+			}
+		}
+		return keys, cands, members, guards
+	}
+
+	buildMixedQuorum := func(t *testing.T, keys []*ecdsa.PrivateKey, dig [32]byte, overrideIdx int, overrideSlot byte) [][]byte {
+		t.Helper()
+		sigs := make([][]byte, bunkernet.CircuitBreakerQuorum)
+		s0, sErr := slhKey.Sign([]byte("IoTeX-PQ-Quarantine-v1"), dig[:])
+		require.NoError(t, sErr)
+		sigs[0] = append([]byte{0}, s0...)
+		ethH := crypto.Keccak256([]byte("\x19Ethereum Signed Message:\n32"), dig[:])
+		for i := 1; i < bunkernet.CircuitBreakerQuorum; i++ {
+			sig, ecErr := crypto.Sign(ethH, keys[i])
+			require.NoError(t, ecErr)
+			sig[64] += 27
+			slot := byte(i)
+			if i == overrideIdx {
+				slot = overrideSlot
+			}
+			sigs[i] = append([]byte{slot}, sig...)
+		}
+		return sigs
+	}
+
+	canaryCode := loadRustRV64IMFixture(t, "canary_hash")
+
+	// (a) Test BOTH frozen EpochCommitteeRecord and live poll fallback with degraded 19-of-24 committees
+	// (both 19-element short lists and 24-slot arrays with 5 empty/nil slots).
+	for _, tc := range []struct {
+		name     string
+		frozen   bool
+		padded24 bool
+	}{
+		{"poll_fallback_19_of_24", false, false},
+		{"poll_fallback_24_with_5_nil_slots", false, true},
+		{"frozen_committee_19_of_24", true, false},
+		{"frozen_committee_24_with_5_zero_slots", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			sm, smErr := initMockStateManager(ctrl)
+			require.NoError(t, smErr)
+
+			height := forkHeight + 5
+			sm.EXPECT().Height().Return(height, nil).AnyTimes()
+
+			creator := common.HexToAddress("0x1111111111111111111111111111111111111111")
+			attacker := common.HexToAddress("0x4444444444444444444444444444444444444444")
+			fundEVMAddress(t, sm, creator, new(big.Int).Add(bunkernet.ExposureCapRau, unit.ConvertIotxToRau(100_000)))
+			fundEVMAddress(t, sm, attacker, unit.ConvertIotxToRau(50_000))
+
+			keys, cands, members, guards := makeDelegates(t, 19)
+			if tc.padded24 {
+				paddedCands := make(state.CandidateList, bunkernet.ActiveDelegateCount)
+				copy(paddedCands, cands)
+				cands = paddedCands
+
+				paddedMembers := make([]epochCommitteeMemberSnapshot, bunkernet.ActiveDelegateCount)
+				copy(paddedMembers, members)
+				members = paddedMembers
+			}
+			reg := protocol.NewRegistry()
+			require.NoError(t, reg.Register("rolldpos", testRolldposProto{}))
+			require.NoError(t, reg.Register("poll", testPollProto{cands: cands}))
+			require.NoError(t, reg.Register("staking", testStakingProto{guards: guards}))
+
+			// Register canary_hash, qualify a HashCollision vault, mature GraduationMinBlocks, and proposePromotion.
+			baseCtx := func(caller common.Address, h uint64) context.Context {
+				return protocol.WithFeatureWithHeightCtx(protocol.WithRegistry(makeBunkerNetCtx(g, h, evmAddrToIoTeX(t, caller), nil), reg))
+			}
+			execWithReg := func(caller common.Address, h uint64, to common.Address, val *big.Int, data []byte) ([]byte, *action.Receipt) {
+				callerIo := evmAddrToIoTeX(t, caller)
+				acc, accErr := accountutil.LoadAccount(sm, callerIo)
+				nonce := uint64(1)
+				if accErr == nil {
+					nonce = acc.PendingNonceConsideringFreshAccount()
+				}
+				if val == nil {
+					val = big.NewInt(0)
+				}
+				elp := (&action.EnvelopeBuilder{}).SetNonce(nonce).SetGasPrice(big.NewInt(1)).SetGasLimit(25_000_000).
+					SetAction(action.NewExecution(evmAddrToIoTeX(t, to).String(), val, data)).Build()
+				out, rcpt, exErr := ExecuteContract(baseCtx(caller, h), sm, elp)
+				require.NoError(t, exErr)
+				return out, rcpt
+			}
+
+			regHashCall, pErr := bunkernet.PackRegistryCall("registerArenaScheme", uint8(bunkernet.Hash), canaryCode, uint32(0), uint32(0), uint32(0), uint64(5_000_000), "sha256:degraded")
+			require.NoError(t, pErr)
+			out, rcpt := execWithReg(creator, height, bunkernet.AddrCipherRegistry, nil, regHashCall)
+			require.Equal(t, uint64(iotextypes.ReceiptStatus_Success), rcpt.Status)
+			hashID := uint16(new(big.Int).SetBytes(out).Uint64())
+
+			lockUntil := height + 25 + bunkernet.GraduationMinBlocks + 2*bunkernet.OptimisticPromotionWindow + 1000
+			seed := []byte("IoTeX-Canary-Input-Block-0000001")
+			cfgHash := bunkernet.ChallengeConfigHash(hashID, creator, lockUntil, bunkernet.HashCollision, nil, seed)
+			resvCall, pErr := bunkernet.PackVaultCall("reserveChallenge", cfgHash)
+			require.NoError(t, pErr)
+			out, rcpt = execWithReg(creator, height, bunkernet.AddrBountyVault, nil, resvCall)
+			require.Equal(t, uint64(iotextypes.ReceiptStatus_Success), rcpt.Status)
+			anchorBlock := new(big.Int).SetBytes(out).Uint64()
+
+			height += 25
+			createCall, pErr := bunkernet.PackVaultCall("createHashVault", hashID, uint8(bunkernet.HashCollision), lockUntil, anchorBlock, seed, "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+			require.NoError(t, pErr)
+			_, rcpt = execWithReg(creator, height, bunkernet.AddrBountyVault, bunkernet.ExposureCapRau, createCall)
+			require.Equal(t, uint64(iotextypes.ReceiptStatus_Success), rcpt.Status)
+
+			height += bunkernet.GraduationMinBlocks
+			propCall, pErr := bunkernet.PackRegistryCall("proposePromotion", hashID, uint8(bunkernet.Tier1Combiner), [32]byte{0x44})
+			require.NoError(t, pErr)
+			_, rcpt = execWithReg(creator, height, bunkernet.AddrCipherRegistry, bunkernet.PromotionBond, propCall)
+			require.Equal(t, uint64(iotextypes.ReceiptStatus_Success), rcpt.Status)
+
+			epoch := height/360 + 1
+			if tc.frozen {
+				ecKey := binary.BigEndian.AppendUint64([]byte{stakingEpochCommitteePrefix}, epoch)
+				ecRaw := buildProductionEpochCommitteeBytes(t, epoch, (epoch-1)*360+1, epoch*360, height-1, members)
+				_, putErr := sm.PutState(rawCommitteeStateBlob(ecRaw), protocol.NamespaceOption(state.StakingNamespace), protocol.KeyOption(ecKey))
+				require.NoError(t, putErr)
+			}
+
+			snapFn := defaultDelegateSnapshotFunc(baseCtx(attacker, height), sm)
+			require.NotNil(t, snapFn)
+			gotEp, gotSet, gotDS, gotOK := snapFn()
+			require.True(t, gotOK, "degraded 19-of-24 committee must succeed")
+			require.Equal(t, epoch, gotEp)
+			for i := 19; i < bunkernet.ActiveDelegateCount; i++ {
+				require.Equal(t, common.Address{}, gotDS[i].OperatorAddr)
+				require.Zero(t, gotDS[i].AuthAlgID)
+				require.Empty(t, gotDS[i].AuthPubKey)
+			}
+
+			getSchemeCall, pErr := bunkernet.PackRegistryCall("getScheme", hashID)
+			require.NoError(t, pErr)
+			schemeOut, rcpt := execWithReg(attacker, height, bunkernet.AddrCipherRegistry, nil, getSchemeCall)
+			require.Equal(t, uint64(iotextypes.ReceiptStatus_Success), rcpt.Status)
+			schemeVals, pErr := bunkernet.RegistryABI.Methods["getScheme"].Outputs.Unpack(schemeOut)
+			require.NoError(t, pErr)
+			codeHash := schemeVals[0].(struct {
+				SchemeId         uint16         `json:"schemeId"`
+				Kind             uint8          `json:"kind"`
+				Tier             uint8          `json:"tier"`
+				CodeHash         [32]byte       `json:"codeHash"`
+				PubKeyMinBytes   uint32         `json:"pubKeyMinBytes"`
+				PubKeyMaxBytes   uint32         `json:"pubKeyMaxBytes"`
+				SigMaxBytes      uint32         `json:"sigMaxBytes"`
+				MaxVerifyGas     uint64         `json:"maxVerifyGas"`
+				Registrant       common.Address `json:"registrant"`
+				RegisteredBlock  uint64         `json:"registeredBlock"`
+				TierUpdatedBlock uint64         `json:"tierUpdatedBlock"`
+				MetadataURI      string         `json:"metadataURI"`
+			}).CodeHash
+
+			// Reject vetoPromotion referencing empty slot 19; accept 17 active signers.
+			deadline := height + 10
+			report := [32]byte{0x71}
+			promoEnd := height + bunkernet.OptimisticPromotionWindow
+			var vetoBuf bytes.Buffer
+			vetoBuf.WriteString("IoTeX-IIP67-PromotionVeto-v4")
+			vetoBuf.Write(binary.BigEndian.AppendUint64(nil, uint64(genesis.BunkerNetEVMChainID)))
+			vetoBuf.Write(bunkernet.AddrCipherRegistry[:])
+			vetoBuf.Write(binary.BigEndian.AppendUint16(nil, hashID))
+			vetoBuf.Write(codeHash[:])
+			vetoBuf.Write(binary.BigEndian.AppendUint64(nil, gotEp))
+			vetoBuf.Write(gotSet[:])
+			vetoBuf.Write(binary.BigEndian.AppendUint64(nil, 1))
+			vetoBuf.WriteByte(uint8(bunkernet.Tier1Combiner))
+			buildHash := [32]byte{0x44}
+			vetoBuf.Write(buildHash[:])
+			vetoBuf.Write(binary.BigEndian.AppendUint64(nil, promoEnd))
+			vetoBuf.Write(binary.BigEndian.AppendUint64(nil, deadline))
+			vetoBuf.Write(report[:])
+			vDig := sha256.Sum256(vetoBuf.Bytes())
+
+			badVetoBody, pErr := bunkernet.PackPromotionVeto(gotEp, gotSet, deadline, report, buildMixedQuorum(t, keys, vDig, 16, 19))
+			require.NoError(t, pErr)
+			badVetoCall, pErr := bunkernet.PackRegistryCall("vetoPromotion", hashID, badVetoBody)
+			require.NoError(t, pErr)
+			_, rcpt = execWithReg(attacker, height, bunkernet.AddrCipherRegistry, nil, badVetoCall)
+			require.Equal(t, uint64(iotextypes.ReceiptStatus_ErrExecutionReverted), rcpt.Status)
+
+			goodVetoBody, pErr := bunkernet.PackPromotionVeto(gotEp, gotSet, deadline, report, buildMixedQuorum(t, keys, vDig, -1, 0))
+			require.NoError(t, pErr)
+			goodVetoCall, pErr := bunkernet.PackRegistryCall("vetoPromotion", hashID, goodVetoBody)
+			require.NoError(t, pErr)
+			_, rcpt = execWithReg(attacker, height, bunkernet.AddrCipherRegistry, nil, goodVetoCall)
+			require.Equal(t, uint64(iotextypes.ReceiptStatus_Success), rcpt.Status)
+			require.Equal(t, 0, bunkernet.PromotionBond.Cmp(readBalance(t, sm, bunkernet.AddrBurnSink)))
+
+			// Reject quarantineScheme referencing empty slot 23; accept 17 active signers.
+			qRec := bunkernet.SchemeRecord{SchemeId: hashID, CodeHash: codeHash}
+			qDig := bunkernet.QuarantineDigest(uint64(genesis.BunkerNetEVMChainID), qRec, gotEp, gotSet, 0, deadline, [32]byte{0x81})
+
+			badQCall, pErr := bunkernet.PackRegistryCall("quarantineScheme", hashID, gotEp, gotSet, uint64(0), deadline, [32]byte{0x81}, buildMixedQuorum(t, keys, qDig, 16, 23))
+			require.NoError(t, pErr)
+			_, rcpt = execWithReg(attacker, height, bunkernet.AddrCipherRegistry, nil, badQCall)
+			require.Equal(t, uint64(iotextypes.ReceiptStatus_ErrExecutionReverted), rcpt.Status)
+
+			goodQCall, pErr := bunkernet.PackRegistryCall("quarantineScheme", hashID, gotEp, gotSet, uint64(0), deadline, [32]byte{0x81}, buildMixedQuorum(t, keys, qDig, -1, 0))
+			require.NoError(t, pErr)
+			_, rcpt = execWithReg(attacker, height, bunkernet.AddrCipherRegistry, nil, goodQCall)
+			require.Equal(t, uint64(iotextypes.ReceiptStatus_Success), rcpt.Status)
+
+			afterOut, rcpt := execWithReg(attacker, height, bunkernet.AddrCipherRegistry, nil, getSchemeCall)
+			require.Equal(t, uint64(iotextypes.ReceiptStatus_Success), rcpt.Status)
+			afterVals, pErr := bunkernet.RegistryABI.Methods["getScheme"].Outputs.Unpack(afterOut)
+			require.NoError(t, pErr)
+			afterTier := afterVals[0].(struct {
+				SchemeId         uint16         `json:"schemeId"`
+				Kind             uint8          `json:"kind"`
+				Tier             uint8          `json:"tier"`
+				CodeHash         [32]byte       `json:"codeHash"`
+				PubKeyMinBytes   uint32         `json:"pubKeyMinBytes"`
+				PubKeyMaxBytes   uint32         `json:"pubKeyMaxBytes"`
+				SigMaxBytes      uint32         `json:"sigMaxBytes"`
+				MaxVerifyGas     uint64         `json:"maxVerifyGas"`
+				Registrant       common.Address `json:"registrant"`
+				RegisteredBlock  uint64         `json:"registeredBlock"`
+				TierUpdatedBlock uint64         `json:"tierUpdatedBlock"`
+				MetadataURI      string         `json:"metadataURI"`
+			}).Tier
+			require.Equal(t, uint8(bunkernet.Tier3Quarantined), afterTier)
+		})
+	}
+
+	// (b) 16-of-24 committees (< CircuitBreakerQuorum) MUST fail closed across both paths (short slice AND 24-slot with 8 empty slots).
+	for _, tc := range []struct {
+		name     string
+		frozen   bool
+		padded24 bool
+	}{
+		{"poll_16_of_24", false, false},
+		{"poll_24_with_8_nil_slots", false, true},
+		{"frozen_16_of_24", true, false},
+		{"frozen_24_with_8_zero_slots", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			sm, smErr := initMockStateManager(ctrl)
+			require.NoError(t, smErr)
+
+			height := forkHeight + 5
+			epoch := height/360 + 1
+			sm.EXPECT().Height().Return(height, nil).AnyTimes()
+			attacker := common.HexToAddress("0x4444444444444444444444444444444444444444")
+			fundEVMAddress(t, sm, attacker, unit.ConvertIotxToRau(10_000))
+
+			keys, cands, members, guards := makeDelegates(t, 16)
+			if tc.padded24 {
+				paddedCands := make(state.CandidateList, bunkernet.ActiveDelegateCount)
+				copy(paddedCands, cands)
+				cands = paddedCands
+
+				paddedMembers := make([]epochCommitteeMemberSnapshot, bunkernet.ActiveDelegateCount)
+				copy(paddedMembers, members)
+				members = paddedMembers
+			}
+			if tc.frozen {
+				ecKey := binary.BigEndian.AppendUint64([]byte{stakingEpochCommitteePrefix}, epoch)
+				ecRaw := buildProductionEpochCommitteeBytes(t, epoch, 1, 360, height-1, members)
+				_, putErr := sm.PutState(rawCommitteeStateBlob(ecRaw), protocol.NamespaceOption(state.StakingNamespace), protocol.KeyOption(ecKey))
+				require.NoError(t, putErr)
+			}
+
+			reg := protocol.NewRegistry()
+			require.NoError(t, reg.Register("rolldpos", testRolldposProto{}))
+			require.NoError(t, reg.Register("poll", testPollProto{cands: cands}))
+			require.NoError(t, reg.Register("staking", testStakingProto{guards: guards}))
+			ctx := protocol.WithFeatureWithHeightCtx(protocol.WithRegistry(makeBunkerNetCtx(g, height, evmAddrToIoTeX(t, attacker), nil), reg))
+
+			snapFn := defaultDelegateSnapshotFunc(ctx, sm)
+			require.NotNil(t, snapFn)
+			_, _, _, ok := snapFn()
+			require.False(t, ok, "committee with < 17 valid delegates must fail closed")
+
+			// Full ExecuteContract quarantine call also fails closed (reverts).
+			var synthDS [24]bunkernet.DelegateKeyInfo
+			for i := 0; i < 16; i++ {
+				synthDS[i] = bunkernet.DelegateKeyInfo{OperatorAddr: crypto.PubkeyToAddress(keys[i].PublicKey), AuthAlgID: 0, AuthPubKey: make([]byte, 65)}
+			}
+			synthSet := bunkernet.DelegateSetHash(epoch, synthDS)
+			qCall, pErr := bunkernet.PackRegistryCall("quarantineScheme", bunkernet.SchemeSLHDSA192s, epoch, synthSet, uint64(0), height+10, [32]byte{1}, make([][]byte, 17))
+			require.NoError(t, pErr)
+			qElp := (&action.EnvelopeBuilder{}).SetNonce(1).SetGasPrice(big.NewInt(1)).SetGasLimit(25_000_000).
+				SetAction(action.NewExecution(evmAddrToIoTeX(t, bunkernet.AddrCipherRegistry).String(), big.NewInt(0), qCall)).Build()
+			_, qRcpt, execErr := ExecuteContract(ctx, sm, qElp)
+			require.NoError(t, execErr)
+			require.Equal(t, uint64(iotextypes.ReceiptStatus_ErrExecutionReverted), qRcpt.Status)
+		})
+	}
 }
