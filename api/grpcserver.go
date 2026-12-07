@@ -95,12 +95,10 @@ func NewGRPCServer(core CoreService, bds *blockDAOService, grpcPort int, limit i
 	gSvr := grpc.NewServer(
 		grpc.StreamInterceptor(grpc_middleware.ChainStreamServer(
 			grpc_prometheus.StreamServerInterceptor,
-			otelgrpc.StreamServerInterceptor(),
 			grpc_recovery.StreamServerInterceptor(RecoveryInterceptor()),
 		)),
 		grpc.UnaryInterceptor(grpc_middleware.ChainUnaryServer(
 			grpc_prometheus.UnaryServerInterceptor,
-			otelgrpc.UnaryServerInterceptor(),
 			grpc.UnaryServerInterceptor(func(
 				ctx context.Context,
 				req any,
@@ -117,6 +115,7 @@ func NewGRPCServer(core CoreService, bds *blockDAOService, grpcPort int, limit i
 			}),
 			grpc_recovery.UnaryServerInterceptor(RecoveryInterceptor()),
 		)),
+		grpc.StatsHandler(otelgrpc.NewServerHandler()),
 		grpc.KeepaliveEnforcementPolicy(kaep),
 		grpc.KeepaliveParams(kasp),
 	)

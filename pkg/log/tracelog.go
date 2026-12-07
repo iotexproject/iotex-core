@@ -25,7 +25,10 @@ type TraceConfig struct {
 	Caller           bool   `json:"caller" yaml:"caller"`
 	CallerDepth      int    `json:"callerDepth" yaml:"callerDepth"`
 	StackTrace       bool   `json:"stackTrace" yaml:"stackTrace"`
-	WithTraceID      bool   `json:"withTraceID" yaml:"withTraceID"`
+	// Deprecated: WithTraceID is a no-op. otelzap v0.4.0 removed
+	// WithTraceIDField; records emitted through the OTel logs bridge carry
+	// the trace context natively. Kept so existing configs still parse.
+	WithTraceID bool `json:"withTraceID" yaml:"withTraceID"`
 }
 
 func initTraceLogger(logger *zap.Logger, cfg *TraceConfig) error {
@@ -64,9 +67,6 @@ func parseTraceConfig(cfg *TraceConfig) ([]otelzap.Option, error) {
 	}
 	if cfg.StackTrace {
 		opts = append(opts, otelzap.WithStackTrace(true))
-	}
-	if cfg.WithTraceID {
-		opts = append(opts, otelzap.WithTraceIDField(true))
 	}
 	return opts, nil
 }
