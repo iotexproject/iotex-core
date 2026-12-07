@@ -25,7 +25,7 @@ func TestDomainsAndTranscripts(t *testing.T) {
 	for _, k := range []MsgKind{0, 1, 2, 0x10, 0x11, 3, 255} {
 		for _, raw := range [][]byte{nil, make([]byte, 32), {1}, bytes.Repeat([]byte{1}, 32)} {
 			h, e := NormalizeVoteDocumentHash(k, raw)
-			valid := ((k == 0 || k == 1) && (len(raw) == 0 || len(raw) == 32)) || ((k == 2 || k == 0x10 || k == 0x11) && len(raw) == 32 && raw[0] != 0)
+			valid := (k == 0 && (len(raw) == 0 || len(raw) == 32)) || ((k == 1 || k == 2 || k == 0x10 || k == 0x11) && len(raw) == 32 && raw[0] != 0)
 			if valid {
 				require.NoError(t, e)
 				b, e := VoteMsgTranscript([32]byte{1}, [32]byte{2}, 0x0102030405060708, 0x09101112, k, 42, h)

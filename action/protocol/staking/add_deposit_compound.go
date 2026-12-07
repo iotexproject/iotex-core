@@ -164,7 +164,7 @@ func (p *Protocol) AddDepositForCompound(
 	if err := csm.DebitBucketPool(amount, false); err != nil {
 		return errors.Wrap(err, "staking: debit bucket pool for compound")
 	}
-	return nil
+	return p.recordExcludedDepositIfFrozen(ctx, csm.SM(), bucketID, amount)
 }
 
 // PendingGuardUnbind reports whether Class B recovery freezes compounding.

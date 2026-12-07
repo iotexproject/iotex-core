@@ -31,12 +31,22 @@ const (
 	ReadMethodConsensusCursor = "ConsensusCursor"
 	// ReadMethodEpochCheckpoint queries StoredEpochCheckpoint for an epoch.
 	ReadMethodEpochCheckpoint = "EpochCheckpoint"
+	// ReadMethodEmergencyElectionFreeze queries EmergencyElectionFreezeState.
+	ReadMethodEmergencyElectionFreeze = "EmergencyElectionFreeze"
 )
 
 func (p *Protocol) readCandidateGuardState(ctx context.Context, sr protocol.StateReader, method string, args ...[]byte) ([]byte, uint64, error) {
 	height, err := sr.Height()
 	if err != nil {
 		return nil, 0, err
+	}
+	if method == ReadMethodEmergencyElectionFreeze {
+		rec, err := ReadEmergencyElectionFreeze(sr)
+		if err != nil {
+			return nil, height, err
+		}
+		data, err := rec.Serialize()
+		return data, height, err
 	}
 	if len(args) != 1 {
 		return nil, height, errors.Errorf("invalid number of arguments %d", len(args))

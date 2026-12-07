@@ -36,6 +36,7 @@ type roundCalculator struct {
 	qconEnabled          bool
 	qconDualHeight       uint64
 	qconPureHeight       uint64
+	stageOffsetFn        func(height uint64, topic ConsensusVoteTopic) (time.Duration, bool)
 }
 
 func (c *roundCalculator) isQConActive(height uint64) bool {
@@ -135,6 +136,8 @@ func (c *roundCalculator) UpdateRound(round *roundCtx, height uint64, blockInter
 		proposer:           proposer,
 		roundStartTime:     roundStartTime,
 		nextRoundStartTime: roundStartTime.Add(blockInterval),
+		blockInterval:      blockInterval,
+		stageOffsetFn:      c.stageOffsetFn,
 		eManager:           round.eManager,
 		status:             status,
 		blockInLock:        blockInLock,
@@ -338,6 +341,8 @@ func (c *roundCalculator) newRound(
 		eManager:           eManager,
 		roundStartTime:     roundStartTime,
 		nextRoundStartTime: roundStartTime.Add(blockInterval),
+		blockInterval:      blockInterval,
+		stageOffsetFn:      c.stageOffsetFn,
 		status:             _open,
 		qconMode:           c.isQConActive(height),
 		qconPure:           c.isQConPure(height),
@@ -380,5 +385,6 @@ func (c *roundCalculator) Fork(fork ForkChain) *roundCalculator {
 		qconEnabled:          c.qconEnabled,
 		qconDualHeight:       c.qconDualHeight,
 		qconPureHeight:       c.qconPureHeight,
+		stageOffsetFn:        c.stageOffsetFn,
 	}
 }

@@ -596,6 +596,42 @@ func (g *PreSignGuard) NextSafeSubtreeSeq(id [20]byte, onChainCursorSeq, registe
 	return v + 1, nil
 }
 
+// NextSafeSubtreeSeqForGeneration computes the next safe sequence within a specific generation,
+// scoping local and on-chain baselines to that generation and capping sequence jumps to MaxSubtreeSeqJump.
+func (g *PreSignGuard) NextSafeSubtreeSeqForGeneration(id [20]byte, generation, onChainCursorGen, onChainCursorSeq, registeredMaxSeq, minFloor uint64) (uint64, error) {
+	if generation == 0 || minFloor > MaxSubtreeSeqJump {
+		return 0, ErrSequence
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	m, _, e := g.readMeta(id)
+	if e != nil {
+		return 0, e
+	}
+	if m.Generation > generation {
+		return 0, ErrSequence
+	}
+	var baseline uint64
+	if m.Generation == generation || (m.Generation == 0 && generation == 1 && m.Sequence > 0) {
+		baseline = max(baseline, m.Sequence)
+	}
+	if onChainCursorGen == generation || (onChainCursorGen == 0 && generation == 1 && onChainCursorSeq > 0) {
+		baseline = max(baseline, onChainCursorSeq)
+	}
+	v := max(baseline, registeredMaxSeq)
+	if minFloor > 0 {
+		v = max(v, minFloor-1)
+	}
+	if v == math.MaxUint64 {
+		return 0, ErrSequence
+	}
+	next := v + 1
+	if next > baseline && next-baseline > MaxSubtreeSeqJump {
+		return 0, ErrSequence
+	}
+	return next, nil
+}
+
 func (g *PreSignGuard) PreSignReserveAndSign(signer *xmss.RAMTreeSigner, certID [32]byte, generation, subtreeSeq, height uint64, round uint32, kind MsgKind, timestampNano uint64, docHash [32]byte, domain [32]byte) (sig []byte, leafIdx uint32, retransmit bool, err error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -634,17 +670,26 @@ func (g *PreSignGuard) PreSignReserveAndSign(signer *xmss.RAMTreeSigner, certID 
 		return nil, 0, false, ErrWatermark
 	}
 
-	if subtreeSeq < meta.Sequence || generation < meta.Generation {
+	if meta.Generation > 0 && generation < meta.Generation {
 		return nil, 0, false, ErrSequence
 	}
 	pk := signer.PublicKeyBytes()
 	if len(pk) != 52 {
 		return nil, 0, false, ErrInvalid
 	}
-	if subtreeSeq == meta.Sequence {
-		if certID != meta.CertID || generation != meta.Generation || !bytes.Equal(pk, meta.PublicKey[:]) {
+	if generation == meta.Generation || (meta.Generation == 0 && generation == 1 && meta.Sequence > 0) {
+		if subtreeSeq < meta.Sequence {
 			return nil, 0, false, ErrSequence
 		}
+		if subtreeSeq == meta.Sequence {
+			if certID != meta.CertID || !bytes.Equal(pk, meta.PublicKey[:]) {
+				return nil, 0, false, ErrSequence
+			}
+		} else if meta.Sequence > 0 && subtreeSeq-meta.Sequence > MaxSubtreeSeqJump {
+			return nil, 0, false, ErrSequence
+		}
+	} else if subtreeSeq > MaxSubtreeSeqJump {
+		return nil, 0, false, ErrSequence
 	}
 
 	leafCursor, _, err := g.readLeafCursor(g.candidateID, meta, pk, legacy)

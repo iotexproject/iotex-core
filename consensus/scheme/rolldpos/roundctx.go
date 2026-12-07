@@ -8,6 +8,7 @@ package rolldpos
 import (
 	"bytes"
 	"encoding/hex"
+	"math"
 	"slices"
 	"sort"
 	"time"
@@ -49,6 +50,8 @@ type roundCtx struct {
 	proposer           string
 	roundStartTime     time.Time
 	nextRoundStartTime time.Time
+	blockInterval      time.Duration
+	stageOffsetFn      func(height uint64, topic ConsensusVoteTopic) (time.Duration, bool)
 
 	blockInLock   []byte
 	proofOfLock   []*endorsement.Endorsement
@@ -500,6 +503,24 @@ func (ctx *roundCtx) AddVoteEndorsementQCon(
 ) error {
 	if pqEn == nil {
 		return errors.New("missing IIP-66 PQ endorsement")
+	}
+	if ctx.blockInterval > 0 && ctx.stageOffsetFn != nil {
+		offset, ok := ctx.stageOffsetFn(ctx.height, vote.Topic())
+		if !ok {
+			return qcon.ErrInvalid
+		}
+		roundDelta := int64(vote.Round()) - int64(ctx.roundNum)
+		maxDelta := math.MaxInt64 / int64(ctx.blockInterval)
+		if roundDelta > maxDelta || roundDelta < -maxDelta {
+			return qcon.ErrInvalid
+		}
+		expectedTS := ctx.roundStartTime.Add(time.Duration(roundDelta) * ctx.blockInterval).Add(offset).UnixNano()
+		if expectedTS < 0 || pqEn.TimestampNano != uint64(expectedTS) {
+			return qcon.ErrInvalid
+		}
+		if !pure && (en == nil || en.Timestamp().UnixNano() != expectedTS) {
+			return errors.New("Stage B vote timestamp mismatch")
+		}
 	}
 	if pure && en != nil {
 		return errors.New("Stage C rejects classical vote endorsement")

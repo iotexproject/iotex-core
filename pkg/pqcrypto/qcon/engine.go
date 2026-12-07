@@ -103,6 +103,9 @@ func (e *ConsensusEngine) AddVote(v Vote) (ConsensusDecision, error) {
 	if v.DocumentHash != [32]byte{} && v.DocumentHash != e.proposed {
 		return out, ErrInvalid
 	}
+	if v.Kind == MsgKindLockVote && v.DocumentHash == [32]byte{} {
+		return out, ErrInvalid
+	}
 	if err := VerifyVoteStageC(e.domain, e.committee, v.Height, v.Round, v.Kind, v.Endorsement.TimestampNano, v.DocumentHash, v.Endorsement); err != nil {
 		return out, err
 	}

@@ -173,7 +173,7 @@ func (ns *nativeStakingV2) filterAndSortCandidatesByVoteScore(list state.Candida
 	return res
 }
 
-func isCandidateQConReady(sr protocol.StateReader, cand *state.Candidate) (bool, error) {
+func isCandidateQConReady(ctx context.Context, sr protocol.StateReader, cand *state.Candidate, checkHeight uint64) (bool, error) {
 	if sr == nil || cand == nil {
 		return false, nil
 	}
@@ -197,8 +197,19 @@ func isCandidateQConReady(sr protocol.StateReader, cand *state.Candidate) (bool,
 		}
 		return false, err
 	}
-	return rec != nil && rec.IsGuarded() && rec.Generation > 0 &&
-		rec.SubRootAlgID == pqcrypto.AlgSLHDSA192s && len(rec.ConsensusSubRootPK) == pqcrypto.AlgSLHDSA192s.PublicKeySize(), nil
+	ready := rec != nil && rec.IsGuarded() && rec.Generation > 0 &&
+		rec.SubRootAlgID == pqcrypto.AlgSLHDSA192s && len(rec.ConsensusSubRootPK) == pqcrypto.AlgSLHDSA192s.PublicKeySize()
+	if !ready {
+		return false, nil
+	}
+	freeze, frozen, err := staking.ActiveEmergencyFreeze(ctx, sr, checkHeight)
+	if err != nil {
+		return false, err
+	}
+	if frozen && freeze != nil && !freeze.IsPreFreezeCandidate(cid) {
+		return false, nil
+	}
+	return true, nil
 }
 
 func candidateReadinessKey(cand *state.Candidate) string {
@@ -240,13 +251,13 @@ func candidateReadyMap(readyList state.CandidateList) map[string]bool {
 	return m
 }
 
-func buildQConReadyList(sr protocol.StateReader, candidates state.CandidateList) (state.CandidateList, error) {
+func buildQConReadyList(ctx context.Context, sr protocol.StateReader, candidates state.CandidateList, checkHeight uint64) (state.CandidateList, error) {
 	if sr == nil || len(candidates) == 0 {
 		return nil, nil
 	}
 	ready := make(state.CandidateList, 0, len(candidates))
 	for _, c := range candidates {
-		ok, err := isCandidateQConReady(sr, c)
+		ok, err := isCandidateQConReady(ctx, sr, c, checkHeight)
 		if err != nil {
 			return nil, err
 		}
@@ -286,10 +297,14 @@ func prioritizeQConReadyCandidatesWithMap(sorted state.CandidateList, readySet m
 }
 
 func prioritizeQConReadyCandidates(ctx context.Context, sr protocol.StateReader, sorted state.CandidateList, targetEpochEnd uint64) (state.CandidateList, error) {
+	return prioritizeQConReadyCandidatesAtHeight(ctx, sr, sorted, targetEpochEnd, 0)
+}
+
+func prioritizeQConReadyCandidatesAtHeight(ctx context.Context, sr protocol.StateReader, sorted state.CandidateList, targetEpochEnd, checkHeight uint64) (state.CandidateList, error) {
 	if sr == nil || len(sorted) == 0 || !isQConDualPollActive(ctx, sr, targetEpochEnd) {
 		return sorted, nil
 	}
-	readyList, err := buildQConReadyList(sr, sorted)
+	readyList, err := buildQConReadyList(ctx, sr, sorted, checkHeight)
 	if err != nil {
 		return nil, err
 	}
@@ -309,5 +324,5 @@ func filterQConReadyCandidates(ctx context.Context, sr protocol.StateReader, sor
 		return sorted, nil
 	}
 	nextEpochEnd := rp.GetEpochLastBlockHeight(rp.GetEpochNum(height) + 1)
-	return prioritizeQConReadyCandidates(ctx, sr, sorted, nextEpochEnd)
+	return prioritizeQConReadyCandidatesAtHeight(ctx, sr, sorted, nextEpochEnd, height)
 }

@@ -232,6 +232,7 @@ func NewGuardedCandidateOp(m *candguard.GuardedCandidateOp) *GuardedCandidateOp 
 	cp.ConsensusSubRootPK = bytes.Clone(m.ConsensusSubRootPK)
 	cp.SubRootAcceptSig = bytes.Clone(m.SubRootAcceptSig)
 	cp.SubtreeCert = bytes.Clone(m.SubtreeCert)
+	cp.FreezePayload = bytes.Clone(m.FreezePayload)
 	cp.Sig = bytes.Clone(m.Sig)
 	cp.Sponsor = bytes.Clone(m.Sponsor)
 	cp.BLSPop = bytes.Clone(m.BLSPop)
@@ -301,7 +302,11 @@ func (a *GuardedCandidateOp) canonicalSize() int {
 	b = appendCandBytes(b, 15, m.ConsensusSubRootPK)
 	b = appendCandBytes(b, 16, m.SubRootAcceptSig)
 	b = appendCandVarint(b, 17, m.MinSubtreeSeqFloor)
-	b = appendCandBytes(b, 18, m.SubtreeCert)
+	certOrFreeze := m.SubtreeCert
+	if m.Op == candguard.OpEmergencyElectionFreeze {
+		certOrFreeze = m.FreezePayload
+	}
+	b = appendCandBytes(b, 18, certOrFreeze)
 	if m.RewardRouting != nil {
 		b = protowire.AppendTag(b, 19, protowire.BytesType)
 		b = protowire.AppendBytes(b, canonicalRewardRoutingBytes(m.RewardRouting))
@@ -325,6 +330,22 @@ func (a *GuardedCandidateOp) Size() uint32 {
 
 // IntrinsicGas returns the deterministic gas for GuardedCandidateOp.
 func (a *GuardedCandidateOp) IntrinsicGas() (uint64, error) {
+	if a.act.Op == candguard.OpEmergencyElectionFreeze {
+		var p candguard.EmergencyElectionFreezePayload
+		if err := p.UnmarshalBinary(a.act.FreezePayload); err != nil {
+			return safeGuardGas(CandidateGuardBaseGas, EpochCheckpointByteGas, uint64(a.canonicalSize()), candguard.MinEmergencyFreezeQuorum, CandidateGuardVerifyGas)
+		}
+		pqVerifies := uint64(0)
+		for _, s := range p.Signers {
+			if s.Role != candguard.EmergencyFreezeRoleECDSA {
+				pqVerifies++
+			}
+		}
+		if pqVerifies == 0 {
+			pqVerifies = 1
+		}
+		return safeGuardGas(CandidateGuardBaseGas, EpochCheckpointByteGas, uint64(a.canonicalSize()), pqVerifies, CandidateGuardVerifyGas)
+	}
 	verifies := uint64(1) // CALL signature
 	if a.act.NewRootGuard != nil {
 		verifies++
@@ -349,8 +370,12 @@ func (a *GuardedCandidateOp) SanityCheck() error {
 			return errors.Wrap(ErrInvalidAct, err.Error())
 		}
 	}
-	if sz := a.canonicalSize(); sz > maxGuardedCandidateOpSize {
-		return errors.Wrapf(ErrInvalidAct, "canonical size %d exceeds %d", sz, maxGuardedCandidateOpSize)
+	limit := maxGuardedCandidateOpSize
+	if a.act.Op == candguard.OpEmergencyElectionFreeze {
+		limit = maxEpochCheckpointBytes
+	}
+	if sz := a.canonicalSize(); sz > limit {
+		return errors.Wrapf(ErrInvalidAct, "canonical size %d exceeds %d", sz, limit)
 	}
 	return nil
 }
@@ -380,12 +405,17 @@ func (a *GuardedCandidateOp) Proto() *iotextypes.GuardedCandidateOp {
 		ConsensusSubRootPK:   bytes.Clone(m.ConsensusSubRootPK),
 		SubRootAcceptSig:     bytes.Clone(m.SubRootAcceptSig),
 		MinSubtreeSeqFloor:   m.MinSubtreeSeqFloor,
-		SubtreeCert:          bytes.Clone(m.SubtreeCert),
-		Sig:                  bytes.Clone(m.Sig),
-		Sponsor:              bytes.Clone(m.Sponsor),
-		AnchorHeight:         m.AnchorHeight,
-		AnchorHash:           bytes.Clone(m.AnchorHash[:]),
-		BlsPop:               bytes.Clone(m.BLSPop),
+		SubtreeCert: func() []byte {
+			if m.Op == candguard.OpEmergencyElectionFreeze {
+				return bytes.Clone(m.FreezePayload)
+			}
+			return bytes.Clone(m.SubtreeCert)
+		}(),
+		Sig:          bytes.Clone(m.Sig),
+		Sponsor:      bytes.Clone(m.Sponsor),
+		AnchorHeight: m.AnchorHeight,
+		AnchorHash:   bytes.Clone(m.AnchorHash[:]),
+		BlsPop:       bytes.Clone(m.BLSPop),
 	}
 	if m.NewRootGuard != nil {
 		pb.NewRootGuard = &iotextypes.NewRootGuard{
@@ -442,12 +472,23 @@ func (a *GuardedCandidateOp) LoadProto(pb *iotextypes.GuardedCandidateOp) error 
 		ConsensusSubRootPK:   bytes.Clone(pb.GetConsensusSubRootPK()),
 		SubRootAcceptSig:     bytes.Clone(pb.GetSubRootAcceptSig()),
 		MinSubtreeSeqFloor:   pb.GetMinSubtreeSeqFloor(),
-		SubtreeCert:          bytes.Clone(pb.GetSubtreeCert()),
-		Sig:                  bytes.Clone(pb.GetSig()),
-		Sponsor:              bytes.Clone(pb.GetSponsor()),
-		AnchorHeight:         pb.GetAnchorHeight(),
-		AnchorHash:           ah,
-		BLSPop:               bytes.Clone(pb.GetBlsPop()),
+		SubtreeCert: func() []byte {
+			if candguard.Op(pb.GetOp()) == candguard.OpEmergencyElectionFreeze {
+				return nil
+			}
+			return bytes.Clone(pb.GetSubtreeCert())
+		}(),
+		FreezePayload: func() []byte {
+			if candguard.Op(pb.GetOp()) == candguard.OpEmergencyElectionFreeze {
+				return bytes.Clone(pb.GetSubtreeCert())
+			}
+			return nil
+		}(),
+		Sig:          bytes.Clone(pb.GetSig()),
+		Sponsor:      bytes.Clone(pb.GetSponsor()),
+		AnchorHeight: pb.GetAnchorHeight(),
+		AnchorHash:   ah,
+		BLSPop:       bytes.Clone(pb.GetBlsPop()),
 	}
 	if ng := pb.GetNewRootGuard(); ng != nil {
 		a.act.NewRootGuard = &candguard.NewRootGuard{

@@ -45,6 +45,9 @@ const (
 	OpChangeCandidate Op = 4
 	OpRestake         Op = 5
 	OpRotate          Op = 6
+	OpIntentToRevoke  Op = 7
+	OpRevoke          Op = 8
+	OpEndorse         Op = 9
 )
 
 // String returns the IIP operation name.
@@ -62,6 +65,12 @@ func (o Op) String() string {
 		return "RESTAKE"
 	case OpRotate:
 		return "ROTATE"
+	case OpIntentToRevoke:
+		return "INTENT_TO_REVOKE"
+	case OpRevoke:
+		return "REVOKE"
+	case OpEndorse:
+		return "ENDORSE"
 	default:
 		return fmt.Sprintf("OP_%d", uint32(o))
 	}

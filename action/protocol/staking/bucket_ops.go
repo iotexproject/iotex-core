@@ -200,6 +200,9 @@ func (c *withdrawChange) apply(ctx context.Context, csm CandidateStateManager, a
 	if err := deleteBucketGuardWithBucket(ctx, csm.SM(), c.index); err != nil {
 		return err
 	}
+	if err := clearFreezeBucketEntries(ctx, csm.SM(), c.index, true, true); err != nil {
+		return err
+	}
 	if err := csm.CreditBucketPool(c.bucket.StakedAmount, true); err != nil {
 		return errors.Wrap(err, "failed to update staking bucket pool after its check")
 	}

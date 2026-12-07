@@ -7,11 +7,15 @@ package staking
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
+	"math/big"
+	"sort"
 
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/staking/candguard"
+	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/state"
 	"github.com/iotexproject/iotex-core/v2/systemcontracts"
 	"github.com/pkg/errors"
@@ -490,4 +494,798 @@ func uniqueCandidateKeys(sr protocol.StateReader, id [20]byte, root, sub []byte)
 		}
 	}
 	return nil
+}
+
+// FrozenCandidateWeight stores one candidate's frozen election weight.
+type FrozenCandidateWeight struct {
+	CandidateID [20]byte
+	Votes       *big.Int
+}
+
+// ExcludedBucketDeposit tracks post-freeze classical deposits into a bucket so
+// moving a pre-trigger PQ bucket cannot smuggle post-freeze ECDSA stake.
+type ExcludedBucketDeposit struct {
+	BucketIndex uint64
+	Amount      *big.Int
+}
+
+// FrozenCandidateBonus tracks the active self-stake bonus currently included in
+// FrozenWeights for a candidate so revocations or self-stake changes remove the
+// exact bonus and never double-count across revoke/reactivate transitions.
+type FrozenCandidateBonus struct {
+	CandidateID [20]byte
+	BucketIndex uint64
+	Bonus       *big.Int
+}
+
+// EmergencyElectionFreezeState stores the on-chain emergency election freeze
+// snapshot in deterministic canonical order without map iteration.
+type EmergencyElectionFreezeState struct {
+	Active                 bool
+	TriggerHeight          uint64
+	SnapshotEpoch          uint64
+	SnapshotBucketCount    uint64
+	FrozenWeights          []FrozenCandidateWeight
+	ExcludedDeposits       []ExcludedBucketDeposit
+	PreFreezeCandidates    [][20]byte
+	PreFreezeBuckets       []uint64
+	FrozenSelfStakeBonuses []FrozenCandidateBonus
+}
+
+func marshalFrozenWeight(w *FrozenCandidateWeight) ([]byte, error) {
+	if w.Votes == nil || w.Votes.Sign() < 0 {
+		return nil, candguard.ErrGuardScope
+	}
+	var b []byte
+	b = protowire.AppendTag(b, 1, protowire.BytesType)
+	b = protowire.AppendBytes(b, w.CandidateID[:])
+	b = protowire.AppendTag(b, 2, protowire.BytesType)
+	b = protowire.AppendBytes(b, []byte(w.Votes.String()))
+	return b, nil
+}
+
+func unmarshalFrozenWeight(b []byte) (FrozenCandidateWeight, error) {
+	var out FrozenCandidateWeight
+	var votesBytes []byte
+	var last protowire.Number
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 || num <= last || num > 2 || typ != protowire.BytesType {
+			return out, candguard.ErrGuardScope
+		}
+		last = num
+		b = b[n:]
+		v, vn := protowire.ConsumeBytes(b)
+		if vn < 0 {
+			return out, protowire.ParseError(vn)
+		}
+		b = b[vn:]
+		switch num {
+		case 1:
+			if len(v) != 20 {
+				return out, candguard.ErrGuardScope
+			}
+			copy(out.CandidateID[:], v)
+		case 2:
+			votesBytes = v
+		}
+	}
+	if len(votesBytes) == 0 {
+		return out, candguard.ErrGuardScope
+	}
+	v, ok := new(big.Int).SetString(string(votesBytes), 10)
+	if !ok || v.Sign() < 0 || v.String() != string(votesBytes) {
+		return out, candguard.ErrGuardScope
+	}
+	out.Votes = v
+	return out, nil
+}
+
+func marshalFrozenBonus(fb *FrozenCandidateBonus) ([]byte, error) {
+	if fb.Bonus == nil || fb.Bonus.Sign() <= 0 {
+		return nil, candguard.ErrGuardScope
+	}
+	var b []byte
+	b = protowire.AppendTag(b, 1, protowire.BytesType)
+	b = protowire.AppendBytes(b, fb.CandidateID[:])
+	if fb.BucketIndex != 0 {
+		b = protowire.AppendTag(b, 2, protowire.VarintType)
+		b = protowire.AppendVarint(b, fb.BucketIndex)
+	}
+	b = protowire.AppendTag(b, 3, protowire.BytesType)
+	b = protowire.AppendBytes(b, []byte(fb.Bonus.String()))
+	return b, nil
+}
+
+func unmarshalFrozenBonus(b []byte) (FrozenCandidateBonus, error) {
+	var out FrozenCandidateBonus
+	var bonusBytes []byte
+	var last protowire.Number
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 || num <= last || num > 3 {
+			return out, candguard.ErrGuardScope
+		}
+		last = num
+		b = b[n:]
+		switch num {
+		case 1:
+			if typ != protowire.BytesType {
+				return out, candguard.ErrGuardScope
+			}
+			v, vn := protowire.ConsumeBytes(b)
+			if vn < 0 {
+				return out, protowire.ParseError(vn)
+			}
+			if len(v) != 20 {
+				return out, candguard.ErrGuardScope
+			}
+			copy(out.CandidateID[:], v)
+			b = b[vn:]
+		case 2:
+			if typ != protowire.VarintType {
+				return out, candguard.ErrGuardScope
+			}
+			v, vn := protowire.ConsumeVarint(b)
+			if vn < 0 {
+				return out, protowire.ParseError(vn)
+			}
+			out.BucketIndex = v
+			b = b[vn:]
+		case 3:
+			if typ != protowire.BytesType {
+				return out, candguard.ErrGuardScope
+			}
+			v, vn := protowire.ConsumeBytes(b)
+			if vn < 0 {
+				return out, protowire.ParseError(vn)
+			}
+			bonusBytes = v
+			b = b[vn:]
+		}
+	}
+	if len(bonusBytes) == 0 {
+		return out, candguard.ErrGuardScope
+	}
+	v, ok := new(big.Int).SetString(string(bonusBytes), 10)
+	if !ok || v.Sign() <= 0 || v.String() != string(bonusBytes) {
+		return out, candguard.ErrGuardScope
+	}
+	out.Bonus = v
+	return out, nil
+}
+
+func marshalExcludedDeposit(d *ExcludedBucketDeposit) ([]byte, error) {
+	if d.Amount == nil || d.Amount.Sign() <= 0 {
+		return nil, candguard.ErrGuardScope
+	}
+	var b []byte
+	b = protowire.AppendTag(b, 1, protowire.VarintType)
+	b = protowire.AppendVarint(b, d.BucketIndex)
+	b = protowire.AppendTag(b, 2, protowire.BytesType)
+	b = protowire.AppendBytes(b, []byte(d.Amount.String()))
+	return b, nil
+}
+
+func unmarshalExcludedDeposit(b []byte) (ExcludedBucketDeposit, error) {
+	var out ExcludedBucketDeposit
+	var amtBytes []byte
+	var last protowire.Number
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 || num <= last || num > 2 {
+			return out, candguard.ErrGuardScope
+		}
+		last = num
+		b = b[n:]
+		switch num {
+		case 1:
+			if typ != protowire.VarintType {
+				return out, candguard.ErrGuardScope
+			}
+			v, vn := protowire.ConsumeVarint(b)
+			if vn < 0 {
+				return out, protowire.ParseError(vn)
+			}
+			out.BucketIndex = v
+			b = b[vn:]
+		case 2:
+			if typ != protowire.BytesType {
+				return out, candguard.ErrGuardScope
+			}
+			v, vn := protowire.ConsumeBytes(b)
+			if vn < 0 {
+				return out, protowire.ParseError(vn)
+			}
+			amtBytes = v
+			b = b[vn:]
+		}
+	}
+	if len(amtBytes) == 0 {
+		return out, candguard.ErrGuardScope
+	}
+	amt, ok := new(big.Int).SetString(string(amtBytes), 10)
+	if !ok || amt.Sign() <= 0 || amt.String() != string(amtBytes) {
+		return out, candguard.ErrGuardScope
+	}
+	out.Amount = amt
+	return out, nil
+}
+
+// Serialize encodes EmergencyElectionFreezeState canonically.
+func (s *EmergencyElectionFreezeState) Serialize() ([]byte, error) {
+	var b []byte
+	if s.Active {
+		if s.TriggerHeight == 0 || s.SnapshotEpoch == 0 {
+			return nil, candguard.ErrGuardScope
+		}
+		b = protowire.AppendTag(b, 1, protowire.VarintType)
+		b = protowire.AppendVarint(b, 1)
+	}
+	if s.TriggerHeight != 0 {
+		b = protowire.AppendTag(b, 2, protowire.VarintType)
+		b = protowire.AppendVarint(b, s.TriggerHeight)
+	}
+	if s.SnapshotEpoch != 0 {
+		b = protowire.AppendTag(b, 3, protowire.VarintType)
+		b = protowire.AppendVarint(b, s.SnapshotEpoch)
+	}
+	if s.SnapshotBucketCount != 0 {
+		b = protowire.AppendTag(b, 4, protowire.VarintType)
+		b = protowire.AppendVarint(b, s.SnapshotBucketCount)
+	}
+	for i := range s.FrozenWeights {
+		if i > 0 && bytes.Compare(s.FrozenWeights[i-1].CandidateID[:], s.FrozenWeights[i].CandidateID[:]) >= 0 {
+			return nil, candguard.ErrGuardScope
+		}
+		raw, err := marshalFrozenWeight(&s.FrozenWeights[i])
+		if err != nil {
+			return nil, err
+		}
+		b = protowire.AppendTag(b, 5, protowire.BytesType)
+		b = protowire.AppendBytes(b, raw)
+	}
+	for i := range s.ExcludedDeposits {
+		if i > 0 && s.ExcludedDeposits[i-1].BucketIndex >= s.ExcludedDeposits[i].BucketIndex {
+			return nil, candguard.ErrGuardScope
+		}
+		raw, err := marshalExcludedDeposit(&s.ExcludedDeposits[i])
+		if err != nil {
+			return nil, err
+		}
+		b = protowire.AppendTag(b, 6, protowire.BytesType)
+		b = protowire.AppendBytes(b, raw)
+	}
+	if len(s.PreFreezeCandidates) > 0 {
+		cands := make([]byte, 0, len(s.PreFreezeCandidates)*20)
+		for i := range s.PreFreezeCandidates {
+			if i > 0 && bytes.Compare(s.PreFreezeCandidates[i-1][:], s.PreFreezeCandidates[i][:]) >= 0 {
+				return nil, candguard.ErrGuardScope
+			}
+			cands = append(cands, s.PreFreezeCandidates[i][:]...)
+		}
+		b = protowire.AppendTag(b, 7, protowire.BytesType)
+		b = protowire.AppendBytes(b, cands)
+	}
+	if len(s.PreFreezeBuckets) > 0 {
+		bkts := make([]byte, 0, len(s.PreFreezeBuckets)*8)
+		for i, idx := range s.PreFreezeBuckets {
+			if i > 0 && s.PreFreezeBuckets[i-1] >= idx {
+				return nil, candguard.ErrGuardScope
+			}
+			bkts = binary.BigEndian.AppendUint64(bkts, idx)
+		}
+		b = protowire.AppendTag(b, 8, protowire.BytesType)
+		b = protowire.AppendBytes(b, bkts)
+	}
+	for i := range s.FrozenSelfStakeBonuses {
+		if i > 0 && bytes.Compare(s.FrozenSelfStakeBonuses[i-1].CandidateID[:], s.FrozenSelfStakeBonuses[i].CandidateID[:]) >= 0 {
+			return nil, candguard.ErrGuardScope
+		}
+		raw, err := marshalFrozenBonus(&s.FrozenSelfStakeBonuses[i])
+		if err != nil {
+			return nil, err
+		}
+		b = protowire.AppendTag(b, 9, protowire.BytesType)
+		b = protowire.AppendBytes(b, raw)
+	}
+	return b, nil
+}
+
+// Deserialize decodes EmergencyElectionFreezeState and enforces canonical encoding.
+func (s *EmergencyElectionFreezeState) Deserialize(b []byte) error {
+	orig := b
+	var out EmergencyElectionFreezeState
+	var last protowire.Number
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 || num > 9 || (num < last) || (num == last && num != 5 && num != 6 && num != 9) {
+			return candguard.ErrGuardScope
+		}
+		last = num
+		b = b[n:]
+		switch num {
+		case 1, 2, 3, 4:
+			if typ != protowire.VarintType {
+				return candguard.ErrGuardScope
+			}
+			v, vn := protowire.ConsumeVarint(b)
+			if vn < 0 {
+				return protowire.ParseError(vn)
+			}
+			b = b[vn:]
+			switch num {
+			case 1:
+				if v != 1 {
+					return candguard.ErrGuardScope
+				}
+				out.Active = true
+			case 2:
+				out.TriggerHeight = v
+			case 3:
+				out.SnapshotEpoch = v
+			case 4:
+				out.SnapshotBucketCount = v
+			}
+		case 5, 6, 7, 8, 9:
+			if typ != protowire.BytesType {
+				return candguard.ErrGuardScope
+			}
+			v, vn := protowire.ConsumeBytes(b)
+			if vn < 0 {
+				return protowire.ParseError(vn)
+			}
+			b = b[vn:]
+			switch num {
+			case 5:
+				fw, err := unmarshalFrozenWeight(v)
+				if err != nil {
+					return err
+				}
+				out.FrozenWeights = append(out.FrozenWeights, fw)
+			case 6:
+				ed, err := unmarshalExcludedDeposit(v)
+				if err != nil {
+					return err
+				}
+				out.ExcludedDeposits = append(out.ExcludedDeposits, ed)
+			case 7:
+				if len(v) == 0 || len(v)%20 != 0 {
+					return candguard.ErrGuardScope
+				}
+				out.PreFreezeCandidates = make([][20]byte, len(v)/20)
+				for i := range out.PreFreezeCandidates {
+					copy(out.PreFreezeCandidates[i][:], v[i*20:(i+1)*20])
+				}
+			case 8:
+				if len(v) == 0 || len(v)%8 != 0 {
+					return candguard.ErrGuardScope
+				}
+				out.PreFreezeBuckets = make([]uint64, len(v)/8)
+				for i := range out.PreFreezeBuckets {
+					out.PreFreezeBuckets[i] = binary.BigEndian.Uint64(v[i*8 : (i+1)*8])
+				}
+			case 9:
+				fb, err := unmarshalFrozenBonus(v)
+				if err != nil {
+					return err
+				}
+				out.FrozenSelfStakeBonuses = append(out.FrozenSelfStakeBonuses, fb)
+			}
+		}
+	}
+	enc, err := out.Serialize()
+	if err != nil || !bytes.Equal(enc, orig) {
+		return candguard.ErrGuardScope
+	}
+	*s = out
+	return nil
+}
+
+// Encode implements systemcontracts.GenericValueContainer.
+func (s *EmergencyElectionFreezeState) Encode() (systemcontracts.GenericValue, error) {
+	b, e := s.Serialize()
+	return systemcontracts.GenericValue{PrimaryData: b}, e
+}
+
+// Decode implements systemcontracts.GenericValueContainer.
+func (s *EmergencyElectionFreezeState) Decode(v systemcontracts.GenericValue) error {
+	return s.Deserialize(v.PrimaryData)
+}
+
+var (
+	_ state.Serializer                      = (*EmergencyElectionFreezeState)(nil)
+	_ state.Deserializer                    = (*EmergencyElectionFreezeState)(nil)
+	_ systemcontracts.GenericValueContainer = (*EmergencyElectionFreezeState)(nil)
+)
+
+func searchCandidateID(list [][20]byte, cid [20]byte) (int, bool) {
+	i := sort.Search(len(list), func(i int) bool {
+		return bytes.Compare(list[i][:], cid[:]) >= 0
+	})
+	return i, i < len(list) && list[i] == cid
+}
+
+func searchUint64(list []uint64, target uint64) (int, bool) {
+	i := sort.Search(len(list), func(i int) bool {
+		return list[i] >= target
+	})
+	return i, i < len(list) && list[i] == target
+}
+
+func (s *EmergencyElectionFreezeState) searchFrozenWeight(cid [20]byte) (int, bool) {
+	i := sort.Search(len(s.FrozenWeights), func(i int) bool {
+		return bytes.Compare(s.FrozenWeights[i].CandidateID[:], cid[:]) >= 0
+	})
+	return i, i < len(s.FrozenWeights) && s.FrozenWeights[i].CandidateID == cid
+}
+
+func (s *EmergencyElectionFreezeState) searchFrozenBonus(cid [20]byte) (int, bool) {
+	i := sort.Search(len(s.FrozenSelfStakeBonuses), func(i int) bool {
+		return bytes.Compare(s.FrozenSelfStakeBonuses[i].CandidateID[:], cid[:]) >= 0
+	})
+	return i, i < len(s.FrozenSelfStakeBonuses) && s.FrozenSelfStakeBonuses[i].CandidateID == cid
+}
+
+// IsPreFreezeCandidate reports whether cid held continuous PQ candidate guard
+// protection prior to TriggerHeight.
+func (s *EmergencyElectionFreezeState) IsPreFreezeCandidate(cid [20]byte) bool {
+	if s == nil {
+		return false
+	}
+	_, ok := searchCandidateID(s.PreFreezeCandidates, cid)
+	return ok
+}
+
+// IsPreFreezeBucket reports whether bucket index has held continuous PQ bucket
+// protection since prior to TriggerHeight.
+func (s *EmergencyElectionFreezeState) IsPreFreezeBucket(index uint64) bool {
+	if s == nil {
+		return false
+	}
+	_, ok := searchUint64(s.PreFreezeBuckets, index)
+	return ok
+}
+
+// AddPreFreezeBucket adds bucket index to PreFreezeBuckets in sorted order.
+func (s *EmergencyElectionFreezeState) AddPreFreezeBucket(index uint64) {
+	if s == nil {
+		return
+	}
+	i, ok := searchUint64(s.PreFreezeBuckets, index)
+	if ok {
+		return
+	}
+	s.PreFreezeBuckets = append(s.PreFreezeBuckets, 0)
+	copy(s.PreFreezeBuckets[i+1:], s.PreFreezeBuckets[i:])
+	s.PreFreezeBuckets[i] = index
+}
+
+// ClearPreFreezeBucket removes bucket index from PreFreezeBuckets once its PQ
+// protection is cleared or the bucket is withdrawn.
+func (s *EmergencyElectionFreezeState) ClearPreFreezeBucket(index uint64) {
+	if s == nil {
+		return
+	}
+	if i, ok := searchUint64(s.PreFreezeBuckets, index); ok {
+		s.PreFreezeBuckets = append(s.PreFreezeBuckets[:i], s.PreFreezeBuckets[i+1:]...)
+	}
+}
+
+// FrozenSelfStakeBonus returns the tracked self-stake bonus baked into cid's
+// frozen weight (0 if none).
+func (s *EmergencyElectionFreezeState) FrozenSelfStakeBonus(cid [20]byte) *big.Int {
+	if s == nil {
+		return big.NewInt(0)
+	}
+	if i, ok := s.searchFrozenBonus(cid); ok {
+		return new(big.Int).Set(s.FrozenSelfStakeBonuses[i].Bonus)
+	}
+	return big.NewInt(0)
+}
+
+// HasFrozenSelfStakeBonus reports whether cid currently carries a tracked
+// frozen self-stake bonus tied to bucketIndex.
+func (s *EmergencyElectionFreezeState) HasFrozenSelfStakeBonus(cid [20]byte, bucketIndex uint64) bool {
+	if s == nil {
+		return false
+	}
+	if i, ok := s.searchFrozenBonus(cid); ok {
+		return s.FrozenSelfStakeBonuses[i].BucketIndex == bucketIndex && s.FrozenSelfStakeBonuses[i].Bonus.Sign() > 0
+	}
+	return false
+}
+
+// TakeSelfStakeBonus removes and returns (bucketIndex, bonus) for cid (0 if absent).
+func (s *EmergencyElectionFreezeState) TakeSelfStakeBonus(cid [20]byte) (uint64, *big.Int) {
+	if s == nil {
+		return 0, big.NewInt(0)
+	}
+	i, ok := s.searchFrozenBonus(cid)
+	if !ok {
+		return 0, big.NewInt(0)
+	}
+	rec := s.FrozenSelfStakeBonuses[i]
+	s.FrozenSelfStakeBonuses = append(s.FrozenSelfStakeBonuses[:i], s.FrozenSelfStakeBonuses[i+1:]...)
+	return rec.BucketIndex, new(big.Int).Set(rec.Bonus)
+}
+
+// SetSelfStakeBonus records or removes the active frozen self-stake bonus for cid.
+func (s *EmergencyElectionFreezeState) SetSelfStakeBonus(cid [20]byte, bucketIndex uint64, bonus *big.Int) {
+	if s == nil {
+		return
+	}
+	if bonus == nil || bonus.Sign() <= 0 {
+		s.TakeSelfStakeBonus(cid)
+		return
+	}
+	i, ok := s.searchFrozenBonus(cid)
+	if ok {
+		s.FrozenSelfStakeBonuses[i].BucketIndex = bucketIndex
+		s.FrozenSelfStakeBonuses[i].Bonus = new(big.Int).Set(bonus)
+		return
+	}
+	entry := FrozenCandidateBonus{CandidateID: cid, BucketIndex: bucketIndex, Bonus: new(big.Int).Set(bonus)}
+	s.FrozenSelfStakeBonuses = append(s.FrozenSelfStakeBonuses, FrozenCandidateBonus{})
+	copy(s.FrozenSelfStakeBonuses[i+1:], s.FrozenSelfStakeBonuses[i:])
+	s.FrozenSelfStakeBonuses[i] = entry
+}
+
+// VoteFor returns a fresh copy of cid's frozen vote weight (0 if absent).
+func (s *EmergencyElectionFreezeState) VoteFor(cid [20]byte) *big.Int {
+	if s == nil {
+		return big.NewInt(0)
+	}
+	if i, ok := s.searchFrozenWeight(cid); ok {
+		return new(big.Int).Set(s.FrozenWeights[i].Votes)
+	}
+	return big.NewInt(0)
+}
+
+// SubVote subtracts delta (clamped at 0) from cid's frozen vote weight.
+func (s *EmergencyElectionFreezeState) SubVote(cid [20]byte, delta *big.Int) {
+	if s == nil || delta == nil || delta.Sign() <= 0 {
+		return
+	}
+	i, ok := s.searchFrozenWeight(cid)
+	if !ok {
+		return
+	}
+	if s.FrozenWeights[i].Votes.Cmp(delta) <= 0 {
+		s.FrozenWeights[i].Votes.SetInt64(0)
+		return
+	}
+	s.FrozenWeights[i].Votes = new(big.Int).Sub(s.FrozenWeights[i].Votes, delta)
+}
+
+// AddVote adds delta to cid's frozen vote weight, inserting in sorted order if new.
+func (s *EmergencyElectionFreezeState) AddVote(cid [20]byte, delta *big.Int) {
+	if s == nil || delta == nil || delta.Sign() <= 0 {
+		return
+	}
+	i, ok := s.searchFrozenWeight(cid)
+	if ok {
+		s.FrozenWeights[i].Votes = new(big.Int).Add(s.FrozenWeights[i].Votes, delta)
+		return
+	}
+	entry := FrozenCandidateWeight{CandidateID: cid, Votes: new(big.Int).Set(delta)}
+	s.FrozenWeights = append(s.FrozenWeights, FrozenCandidateWeight{})
+	copy(s.FrozenWeights[i+1:], s.FrozenWeights[i:])
+	s.FrozenWeights[i] = entry
+}
+
+// ExcludedDeposit returns the cumulative post-freeze ECDSA deposit amount for bucket index.
+func (s *EmergencyElectionFreezeState) ExcludedDeposit(index uint64) *big.Int {
+	if s == nil {
+		return big.NewInt(0)
+	}
+	i := sort.Search(len(s.ExcludedDeposits), func(i int) bool {
+		return s.ExcludedDeposits[i].BucketIndex >= index
+	})
+	if i < len(s.ExcludedDeposits) && s.ExcludedDeposits[i].BucketIndex == index {
+		return new(big.Int).Set(s.ExcludedDeposits[i].Amount)
+	}
+	return big.NewInt(0)
+}
+
+// AddExcludedDeposit adds amount to bucket index's excluded post-freeze deposit total.
+func (s *EmergencyElectionFreezeState) AddExcludedDeposit(index uint64, amount *big.Int) {
+	if s == nil || amount == nil || amount.Sign() <= 0 {
+		return
+	}
+	i := sort.Search(len(s.ExcludedDeposits), func(i int) bool {
+		return s.ExcludedDeposits[i].BucketIndex >= index
+	})
+	if i < len(s.ExcludedDeposits) && s.ExcludedDeposits[i].BucketIndex == index {
+		s.ExcludedDeposits[i].Amount = new(big.Int).Add(s.ExcludedDeposits[i].Amount, amount)
+		return
+	}
+	entry := ExcludedBucketDeposit{BucketIndex: index, Amount: new(big.Int).Set(amount)}
+	s.ExcludedDeposits = append(s.ExcludedDeposits, ExcludedBucketDeposit{})
+	copy(s.ExcludedDeposits[i+1:], s.ExcludedDeposits[i:])
+	s.ExcludedDeposits[i] = entry
+}
+
+// ClearExcludedDeposit deletes bucket index from ExcludedDeposits when withdrawn.
+func (s *EmergencyElectionFreezeState) ClearExcludedDeposit(index uint64) {
+	if s == nil {
+		return
+	}
+	i := sort.Search(len(s.ExcludedDeposits), func(i int) bool {
+		return s.ExcludedDeposits[i].BucketIndex >= index
+	})
+	if i < len(s.ExcludedDeposits) && s.ExcludedDeposits[i].BucketIndex == index {
+		s.ExcludedDeposits = append(s.ExcludedDeposits[:i], s.ExcludedDeposits[i+1:]...)
+	}
+}
+
+func emergencyElectionFreezeKey() []byte {
+	return []byte{_emergencyElectionFreeze}
+}
+
+// ReadEmergencyElectionFreeze reads the emergency election freeze record; absence returns state.ErrStateNotExist.
+func ReadEmergencyElectionFreeze(sr protocol.StateReader) (*EmergencyElectionFreezeState, error) {
+	var out EmergencyElectionFreezeState
+	_, err := sr.State(&out, candGuardOptions(emergencyElectionFreezeKey())...)
+	if err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// PutEmergencyElectionFreeze stores the emergency election freeze state.
+func PutEmergencyElectionFreeze(sm protocol.StateManager, s *EmergencyElectionFreezeState) error {
+	_, err := sm.PutState(s, candGuardOptions(emergencyElectionFreezeKey())...)
+	return err
+}
+
+func effectiveFreezeHeight(ctx context.Context, sr protocol.StateReader, height uint64) uint64 {
+	h := height
+	if blkCtx, ok := protocol.GetBlockCtx(ctx); ok && blkCtx.BlockHeight > h {
+		h = blkCtx.BlockHeight
+	}
+	if sr != nil {
+		if srH, err := sr.Height(); err == nil && srH > h {
+			h = srH
+		}
+	}
+	return h
+}
+
+func freezeFeatureStageAActive(ctx context.Context, effectiveH uint64) bool {
+	if fCtx, ok := protocol.GetFeatureCtx(ctx); ok {
+		return fCtx.EnableQConStageA
+	}
+	if fwCtx, ok := protocol.GetFeatureWithHeightCtx(ctx); ok && fwCtx.EnableQConStageA != nil {
+		return fwCtx.EnableQConStageA(effectiveH)
+	}
+	if g, ok := genesis.ExtractGenesisContext(ctx); ok {
+		return g.IsQConStageA(effectiveH)
+	}
+	return false
+}
+
+// loadActiveEmergencyFreeze returns the active EmergencyElectionFreezeState or nil if not active/absent.
+func loadActiveEmergencyFreeze(sr protocol.StateReader) (*EmergencyElectionFreezeState, error) {
+	if sr == nil {
+		return nil, nil
+	}
+	freeze, err := ReadEmergencyElectionFreeze(sr)
+	if errors.Cause(err) == state.ErrStateNotExist || errors.Is(err, state.ErrStateNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if freeze == nil || !freeze.Active {
+		return nil, nil
+	}
+	return freeze, nil
+}
+
+func frozenElectionStateForRead(ctx context.Context, sr protocol.StateReader, height uint64) (*EmergencyElectionFreezeState, bool, error) {
+	return ActiveEmergencyFreeze(ctx, sr, height)
+}
+
+// ActiveEmergencyFreeze returns the EmergencyElectionFreezeState governing height
+// (and true) when QConStageA is active and an emergency freeze has been triggered at
+// or before the effective evaluation height.
+func ActiveEmergencyFreeze(ctx context.Context, sr protocol.StateReader, height uint64) (*EmergencyElectionFreezeState, bool, error) {
+	if sr == nil {
+		return nil, false, nil
+	}
+	effH := effectiveFreezeHeight(ctx, sr, height)
+	if !freezeFeatureStageAActive(ctx, effH) {
+		return nil, false, nil
+	}
+	freeze, err := loadActiveEmergencyFreeze(sr)
+	if err != nil {
+		return nil, false, err
+	}
+	if freeze == nil || effH < freeze.TriggerHeight {
+		return nil, false, nil
+	}
+	return freeze, true, nil
+}
+
+// IsEmergencyElectionFrozen reports whether an active emergency election freeze governs height.
+func IsEmergencyElectionFrozen(ctx context.Context, sr protocol.StateReader, height uint64) (bool, error) {
+	_, frozen, err := ActiveEmergencyFreeze(ctx, sr, height)
+	return frozen, err
+}
+
+func adjustFrozenCandidateWeight(sm protocol.StateManager, freeze *EmergencyElectionFreezeState, cid [20]byte, oldW, newW *big.Int) error {
+	freeze.SubVote(cid, oldW)
+	freeze.AddVote(cid, newW)
+	return PutEmergencyElectionFreeze(sm, freeze)
+}
+
+func moveFrozenCandidateWeight(sm protocol.StateManager, freeze *EmergencyElectionFreezeState, fromCID, toCID [20]byte, w *big.Int) error {
+	move := w
+	if prev := freeze.VoteFor(fromCID); prev.Cmp(move) < 0 {
+		move = prev
+	}
+	freeze.SubVote(fromCID, move)
+	freeze.AddVote(toCID, move)
+	return PutEmergencyElectionFreeze(sm, freeze)
+}
+
+func clearExcludedDepositIfFrozen(ctx context.Context, sm protocol.StateManager, bucketIndex uint64) error {
+	return clearFreezeBucketEntries(ctx, sm, bucketIndex, true, false)
+}
+
+func clearPreFreezeBucketIfFrozen(ctx context.Context, sm protocol.StateManager, bucketIndex uint64) error {
+	return clearFreezeBucketEntries(ctx, sm, bucketIndex, false, true)
+}
+
+func clearFreezeBucketEntries(ctx context.Context, sm protocol.StateManager, bucketIndex uint64, clearDeposit, clearPreFreeze bool) error {
+	fCtx, ok := protocol.GetFeatureCtx(ctx)
+	if !ok || !fCtx.EnableQConStageA {
+		return nil
+	}
+	freeze, err := loadActiveEmergencyFreeze(sm)
+	if err != nil || freeze == nil {
+		return err
+	}
+	changed := false
+	if clearDeposit && freeze.ExcludedDeposit(bucketIndex).Sign() > 0 {
+		freeze.ClearExcludedDeposit(bucketIndex)
+		changed = true
+	}
+	if clearPreFreeze && freeze.IsPreFreezeBucket(bucketIndex) {
+		freeze.ClearPreFreezeBucket(bucketIndex)
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return PutEmergencyElectionFreeze(sm, freeze)
+}
+
+func (p *Protocol) eligibleBucketVoteWeight(b *VoteBucket, selfStake bool, freeze *EmergencyElectionFreezeState) *big.Int {
+	if b == nil || b.isUnstaked() || b.StakedAmount == nil {
+		return big.NewInt(0)
+	}
+	excluded := freeze.ExcludedDeposit(b.Index)
+	if excluded.Sign() <= 0 {
+		return p.calculateVoteWeight(b, selfStake)
+	}
+	if b.StakedAmount.Cmp(excluded) <= 0 {
+		return big.NewInt(0)
+	}
+	adjusted := copyBucket(b)
+	adjusted.StakedAmount = new(big.Int).Sub(b.StakedAmount, excluded)
+	return p.calculateVoteWeight(adjusted, selfStake)
+}
+
+func (p *Protocol) recordExcludedDepositIfFrozen(ctx context.Context, sm protocol.StateManager, bucketIndex uint64, amount *big.Int) error {
+	if !protocol.MustGetFeatureCtx(ctx).EnableQConStageA || amount == nil || amount.Sign() <= 0 {
+		return nil
+	}
+	freeze, err := loadActiveEmergencyFreeze(sm)
+	if err != nil || freeze == nil {
+		return err
+	}
+	freeze.AddExcludedDeposit(bucketIndex, amount)
+	return PutEmergencyElectionFreeze(sm, freeze)
 }

@@ -13,11 +13,12 @@ import (
 )
 
 const (
-	SubtreeCertSize         = 16334
-	MaxSubtreeEpochs        = 8
-	SignerRoleRoot    uint8 = 1
-	SignerRoleSubroot uint8 = 2
-	subtreeCertHdrLen       = 110
+	SubtreeCertSize          = 16334
+	MaxSubtreeEpochs         = 8
+	MaxSubtreeSeqJump uint64 = 65536
+	SignerRoleRoot    uint8  = 1
+	SignerRoleSubroot uint8  = 2
+	subtreeCertHdrLen        = 110
 )
 
 type SubtreeCert struct {

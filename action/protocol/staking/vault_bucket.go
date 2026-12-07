@@ -391,8 +391,14 @@ func (p *Protocol) checkVaultAction(ctx context.Context, act *action.VaultAction
 		}
 	} else {
 		// The immutable Draft 4 record remains the native write firewall.
-		if err = putBucketGuard(sm, index, &bucketguard.Guard{AlgID: ng.AlgID, PublicKey: ng.PublicKey, Generation: ng.Generation, Nonce: ng.GuardNonce, BoundHeight: ng.BoundHeight}); err != nil {
+		ngV1 := &bucketguard.Guard{AlgID: ng.AlgID, PublicKey: ng.PublicKey, Generation: ng.Generation, Nonce: ng.GuardNonce, BoundHeight: ng.BoundHeight}
+		if err = putBucketGuard(sm, index, ngV1); err != nil {
 			return nil, nil, err
+		}
+		if !ngV1.IsGuarded() {
+			if err = clearPreFreezeBucketIfFrozen(ctx, sm, index); err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 	prefix := byte(_vaultGuard)

@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"path/filepath"
 	"sort"
 	"testing"
@@ -492,4 +493,188 @@ func TestCertAndVoteVerificationCaching(t *testing.T) {
 	tampered := append([]Vote(nil), votes...)
 	tampered[0].Endorsement.XMSSSignature[12] ^= 0x01
 	require.ErrorIs(t, VerifyQuorumStageC(f.domain, f.c, 15, 2, MsgKindCommitVote, doc, tampered, 4), ErrInvalid)
+}
+
+func TestQConRejectNilLockVotes(t *testing.T) {
+	f := newCommittee(t)
+	doc := [32]byte{0x77}
+
+	// Normalization & transcript MUST reject empty/nil document hashes for LOCK votes.
+	_, err := NormalizeVoteDocumentHash(MsgKindLockVote, nil)
+	require.ErrorIs(t, err, ErrInvalid)
+	_, err = NormalizeVoteDocumentHash(MsgKindLockVote, NilDocumentHash[:])
+	require.ErrorIs(t, err, ErrInvalid)
+	_, err = VoteMsgTranscript(f.domain, f.c.Members[0].SubtreeCerts[0].CertID(), 10, 1, MsgKindLockVote, 100, NilDocumentHash)
+	require.ErrorIs(t, err, ErrInvalid)
+
+	// Forging an EndorsementV2 signed over NilDocumentHash and submitting as MsgKindLockVote fails in VerifyVoteStageC, VerifyQuorumStageC, and ConsensusEngine.AddVote.
+	forgedVotes := make([]Vote, 17)
+	for i := range forgedVotes {
+		forgedVotes[i] = f.vote(t, i, 10, 1, MsgKindProposalVote, NilDocumentHash)
+		forgedVotes[i].Kind = MsgKindLockVote
+	}
+	require.ErrorIs(t, VerifyVoteStageC(f.domain, f.c, 10, 1, MsgKindLockVote, forgedVotes[0].Endorsement.TimestampNano, NilDocumentHash, forgedVotes[0].Endorsement), ErrInvalid)
+	require.ErrorIs(t, VerifyQuorumStageC(f.domain, f.c, 10, 1, MsgKindLockVote, NilDocumentHash, forgedVotes, 4), ErrInvalid)
+
+	engine, err := NewConsensusEngine(f.domain, f.c, 10, 4)
+	require.NoError(t, err)
+	propHash, err := RoundProposalDocHash(doc, PolModeNone, [32]byte{})
+	require.NoError(t, err)
+	propVote := f.vote(t, 0, 10, 0, MsgKindRoundProposal, propHash)
+	require.NoError(t, engine.AcceptProposal(Proposal{Height: 10, Round: 0, BlockHash: doc, Endorsement: propVote.Endorsement}))
+
+	_, err = engine.AddVote(Vote{Height: 10, Round: 0, Kind: MsgKindLockVote, DocumentHash: NilDocumentHash, Endorsement: forgedVotes[0].Endorsement})
+	require.ErrorIs(t, err, ErrInvalid)
+}
+
+func TestQConFailFastInlineCertVerificationOrder(t *testing.T) {
+	// Unique domain so globalVerifiedCertCache does not hide SLH-DSA verification calls.
+	f := newCommittee(t)
+	f.domain = [32]byte{0xD3, 0x02}
+	inlineCerts := make([]*SubtreeCert, 24)
+	for i := range f.c.Members {
+		c := SubtreeCert{
+			Version:      1,
+			SignerRole:   SignerRoleSubroot,
+			SubtreeAlgID: uint32(pqcrypto.AlgXMSS16_192),
+			CandidateID:  f.c.Members[i].CandidateID,
+			Generation:   1,
+			SubtreeSeq:   2,
+			StartEpoch:   1,
+			EndEpoch:     8,
+		}
+		copy(c.XMSSPubKey[:], f.tree.PublicKeyBytes())
+		cert, err := IssueSubtreeCert(f.domain, c, f.keys[i])
+		require.NoError(t, err)
+		inlineCerts[i] = cert
+	}
+
+	blkHash := [32]byte{0x91}
+	propHash, err := RoundProposalDocHash(blkHash, PolModeNone, [32]byte{})
+	require.NoError(t, err)
+	msg, err := VoteMsgTranscript(f.domain, inlineCerts[0].CertID(), 10, 0, MsgKindRoundProposal, 0, propHash)
+	require.NoError(t, err)
+	leaf, sig, err := f.tree.SignNext(msg)
+	require.NoError(t, err)
+	en := EndorsementV2{
+		CandidateID: f.c.Members[0].CandidateID,
+		HeaderSigV2: HeaderSigV2{
+			CertID:        inlineCerts[0].CertID(),
+			SubtreeSeq:    2,
+			LeafIndex:     leaf,
+			TimestampNano: 0,
+		},
+	}
+	copy(en.XMSSSignature[:], sig)
+
+	// 1) Forged outer ROUND_PROPOSAL XMSS signature carrying 24 uncached inline certs MUST do <= 1 SLH-DSA verification!
+	forgedEn := en
+	forgedEn.XMSSSignature[10] ^= 0xff
+	beforeForged := certSLHVerifyCount.Load()
+	err = VerifyProposalStageC(f.domain, f.c, Proposal{
+		Height:      10,
+		Round:       0,
+		BlockHash:   blkHash,
+		PolMode:     PolModeNone,
+		InlineCerts: inlineCerts,
+		Endorsement: forgedEn,
+	}, 4)
+	require.ErrorIs(t, err, ErrInvalid)
+	afterForged := certSLHVerifyCount.Load()
+	require.LessOrEqual(t, afterForged-beforeForged, uint64(1), "forged proposal must reject before verifying non-proposer inline certs")
+
+	// 2) Valid proposer cert+XMSS signature with an invalid inline cert at index 1 MUST stop immediately without verifying #2..23!
+	f2 := newCommittee(t)
+	f2.domain = [32]byte{0xD3, 0x03}
+	inline2 := make([]*SubtreeCert, 24)
+	for i := range f2.c.Members {
+		c := SubtreeCert{
+			Version:      1,
+			SignerRole:   SignerRoleSubroot,
+			SubtreeAlgID: uint32(pqcrypto.AlgXMSS16_192),
+			CandidateID:  f2.c.Members[i].CandidateID,
+			Generation:   1,
+			SubtreeSeq:   2,
+			StartEpoch:   1,
+			EndEpoch:     8,
+		}
+		copy(c.XMSSPubKey[:], f2.tree.PublicKeyBytes())
+		cert, err := IssueSubtreeCert(f2.domain, c, f2.keys[i])
+		require.NoError(t, err)
+		inline2[i] = cert
+	}
+	// Corrupt cert #1's SLH-DSA signature (keep CertID recalculated by changing signature byte directly, header untouched).
+	badCert1 := *inline2[1]
+	badCert1.SLHSignature[5] ^= 0x01
+	inline2[1] = &badCert1
+
+	msg2, err := VoteMsgTranscript(f2.domain, inline2[0].CertID(), 10, 0, MsgKindRoundProposal, 0, propHash)
+	require.NoError(t, err)
+	leaf2, sig2, err := f2.tree.SignNext(msg2)
+	require.NoError(t, err)
+	validEn2 := EndorsementV2{
+		CandidateID: f2.c.Members[0].CandidateID,
+		HeaderSigV2: HeaderSigV2{
+			CertID:        inline2[0].CertID(),
+			SubtreeSeq:    2,
+			LeafIndex:     leaf2,
+			TimestampNano: 0,
+		},
+	}
+	copy(validEn2.XMSSSignature[:], sig2)
+
+	beforeFailFast := certSLHVerifyCount.Load()
+	err = VerifyProposalStageC(f2.domain, f2.c, Proposal{
+		Height:      10,
+		Round:       0,
+		BlockHash:   blkHash,
+		PolMode:     PolModeNone,
+		InlineCerts: inline2,
+		Endorsement: validEn2,
+	}, 4)
+	require.ErrorIs(t, err, ErrInvalid)
+	afterFailFast := certSLHVerifyCount.Load()
+	require.Equal(t, uint64(2), afterFailFast-beforeFailFast, "must verify proposer (#0) and fail-fast on first bad inline cert (#1) without verifying #2..23")
+}
+
+func TestPreSignGuardGenerationAndSequenceJumpCap(t *testing.T) {
+	domain := [32]byte{0xD2, 0x01}
+	id := [20]byte{0x44}
+	cert1 := [32]byte{0x45}
+	cert2 := [32]byte{0x46}
+	cert3 := [32]byte{0x47}
+	doc := [32]byte{0x48}
+	tr := tree(t)
+
+	store := NewMemPreSignStore()
+	g := NewPreSignGuard(store, id)
+	ok, err := g.IsSynchronized(id, 10)
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	_, _, _, err = g.PreSignReserveAndSign(tr, cert1, 1, 5, 11, 0, MsgKindProposalVote, 100, doc, domain)
+	require.NoError(t, err)
+
+	// Extreme sequence jump within same generation (MaxUint64 or +65537) MUST fail.
+	_, _, _, err = g.PreSignReserveAndSign(tr, cert2, 1, math.MaxUint64, 12, 0, MsgKindProposalVote, 200, doc, domain)
+	require.ErrorIs(t, err, ErrSequence)
+	_, _, _, err = g.PreSignReserveAndSign(tr, cert2, 1, 5+MaxSubtreeSeqJump+1, 12, 0, MsgKindProposalVote, 200, doc, domain)
+	require.ErrorIs(t, err, ErrSequence)
+
+	// Exact MaxSubtreeSeqJump boundary succeeds.
+	_, _, _, err = g.PreSignReserveAndSign(tr, cert2, 1, 5+MaxSubtreeSeqJump, 12, 0, MsgKindProposalVote, 200, doc, domain)
+	require.NoError(t, err)
+
+	// Bumping generation resets sequence space cleanly back to 1.
+	_, _, _, err = g.PreSignReserveAndSign(tr, cert3, 2, 1, 13, 0, MsgKindProposalVote, 300, doc, domain)
+	require.NoError(t, err)
+
+	// NextSafeSubtreeSeqForGeneration scopes baselines to generation.
+	seqGen2, err := g.NextSafeSubtreeSeqForGeneration(id, 2, 1, 999999, 0, 1)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), seqGen2)
+
+	// Even in new generation, initial seq > MaxSubtreeSeqJump fails.
+	_, err = g.NextSafeSubtreeSeqForGeneration(id, 3, 2, 1, 0, MaxSubtreeSeqJump+1)
+	require.ErrorIs(t, err, ErrSequence)
 }

@@ -40,16 +40,35 @@ func (esm *EndorsementStateManager) enforceBucketGuard(on bool) *EndorsementStat
 	return esm
 }
 
-// Put puts the endorsement of a bucket
+// Put puts the endorsement of a bucket under legacy authority.
 func (esm *EndorsementStateManager) Put(bucketIndex uint64, endorse *Endorsement) error {
-	if err := esm.checkCandidateGuard(bucketIndex); err != nil {
-		return err
+	return esm.PutWithAuth(bucketIndex, endorse, legacyAuth)
+}
+
+// PutWithAuth puts the endorsement of a bucket, permitting a verified
+// GuardedBucketOp grant for OpEndorse or OpIntentToRevoke even when an
+// endorsed third-party bucket is guarded or in ProtectedSelfStakeBuckets.
+func (esm *EndorsementStateManager) PutWithAuth(bucketIndex uint64, endorse *Endorsement, auth bucketAuth) error {
+	var (
+		hasEndorseGrant bool
+		grantOp         bucketguard.Op
+	)
+	g, gerr := getBucketGuard(esm.StateManager, bucketIndex)
+	if gerr != nil {
+		return gerr
 	}
-	if esm.guardEnforced {
-		g, err := getBucketGuard(esm.StateManager, bucketIndex)
-		if err != nil {
+	if auth.grant != nil && auth.grant.Covers(bucketIndex, g) {
+		grantOp = auth.grant.Op()
+		if grantOp == bucketguard.OpEndorse || grantOp == bucketguard.OpIntentToRevoke {
+			hasEndorseGrant = true
+		}
+	}
+	if !hasEndorseGrant || grantOp == bucketguard.OpEndorse {
+		if err := esm.checkCandidateGuard(bucketIndex); err != nil {
 			return err
 		}
+	}
+	if esm.guardEnforced && !hasEndorseGrant {
 		if err := guardReceiptError(bucketguard.RejectIfGuarded(g)); err != nil {
 			return err
 		}
@@ -58,10 +77,28 @@ func (esm *EndorsementStateManager) Put(bucketIndex uint64, endorse *Endorsement
 	return err
 }
 
-// Delete deletes the endorsement of a bucket
+// Delete deletes the endorsement of a bucket under legacy authority.
 func (esm *EndorsementStateManager) Delete(bucketIndex uint64) error {
-	if err := esm.checkCandidateGuard(bucketIndex); err != nil {
-		return err
+	return esm.DeleteWithAuth(bucketIndex, legacyAuth)
+}
+
+// DeleteWithAuth deletes the endorsement of a bucket, permitting a verified
+// GuardedBucketOp grant for OpRevoke after any candidate protection has been checked/cleared.
+func (esm *EndorsementStateManager) DeleteWithAuth(bucketIndex uint64, auth bucketAuth) error {
+	hasRevokeGrant := false
+	if auth.grant != nil {
+		g, err := getBucketGuard(esm.StateManager, bucketIndex)
+		if err != nil {
+			return err
+		}
+		if auth.grant.Covers(bucketIndex, g) && auth.grant.Op() == bucketguard.OpRevoke {
+			hasRevokeGrant = true
+		}
+	}
+	if !hasRevokeGrant {
+		if err := esm.checkCandidateGuard(bucketIndex); err != nil {
+			return err
+		}
 	}
 	_, err := esm.DelState(protocol.NamespaceOption(_stakingNameSpace), protocol.KeyOption(endorsementKey(bucketIndex)), protocol.ObjectOption(&Endorsement{}))
 	return err

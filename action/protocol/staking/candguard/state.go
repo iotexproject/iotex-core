@@ -47,6 +47,7 @@ type Guard struct {
 	BoundHeight               uint64
 	Routing                   *RewardRouting
 	ProtectedSelfStakeBuckets []uint64
+	HighestSubtreeSeq         uint64
 }
 
 func (g *Guard) IsGuarded() bool { return g != nil && len(g.RootPubKey) != 0 }
@@ -63,15 +64,35 @@ type ConsensusCursor struct {
 	CertID                 [32]byte
 	LastFinalizedLeafIndex uint32
 	HasFinalizedLeaf       bool
+	Generation             uint64
 }
 
 // AdvanceCommitCursor accepts only a later tree or a later leaf of the same certificate.
 func (c *ConsensusCursor) AdvanceCommitCursor(seq uint64, id [32]byte, leaf uint32) error {
-	if seq == 0 || id == ([32]byte{}) || leaf > 65535 || seq < c.HighestSubtreeSeq ||
-		(seq == c.HighestSubtreeSeq && (id != c.CertID || (c.HasFinalizedLeaf && leaf <= c.LastFinalizedLeafIndex))) {
+	return c.AdvanceCommitCursorWithGeneration(c.Generation, seq, id, leaf)
+}
+
+// AdvanceCommitCursorWithGeneration accepts only a strictly monotonic (generation, seq, leaf)
+// triple, resetting the subtree sequence space whenever generation increases.
+func (c *ConsensusCursor) AdvanceCommitCursorWithGeneration(gen, seq uint64, id [32]byte, leaf uint32) error {
+	if seq == 0 || id == ([32]byte{}) || leaf > 65535 {
 		return ErrGuardMismatch
 	}
-	c.HighestSubtreeSeq, c.CertID, c.LastFinalizedLeafIndex, c.HasFinalizedLeaf = seq, id, leaf, true
+	curGen := c.Generation
+	if gen > 0 && curGen == 0 && c.HighestSubtreeSeq > 0 {
+		// Treat legacy pre-generation cursor with non-zero seq as generation 1.
+		curGen = 1
+	}
+	if curGen != 0 && gen < curGen {
+		return ErrGuardMismatch
+	}
+	if gen == curGen {
+		if seq < c.HighestSubtreeSeq ||
+			(seq == c.HighestSubtreeSeq && (id != c.CertID || (c.HasFinalizedLeaf && leaf <= c.LastFinalizedLeafIndex))) {
+			return ErrGuardMismatch
+		}
+	}
+	c.Generation, c.HighestSubtreeSeq, c.CertID, c.LastFinalizedLeafIndex, c.HasFinalizedLeaf = gen, seq, id, leaf, true
 	return nil
 }
 
@@ -198,17 +219,17 @@ func (g *Guard) Serialize() ([]byte, error) {
 		}
 		indices = binary.BigEndian.AppendUint64(indices, index)
 	}
-	return encode(uintField(1, uint64(g.RootAlgID)), blobField(2, g.RootPubKey), uintField(3, uint64(g.SubRootAlgID)), blobField(4, g.ConsensusSubRootPK), uintField(5, g.Generation), uintField(6, g.Nonce), uintField(7, g.MinSubtreeSeqFloor), uintField(8, boolean(g.RewardRoutingLocked)), uintField(9, g.BoundHeight), blobField(10, routing), blobField(11, indices)), nil
+	return encode(uintField(1, uint64(g.RootAlgID)), blobField(2, g.RootPubKey), uintField(3, uint64(g.SubRootAlgID)), blobField(4, g.ConsensusSubRootPK), uintField(5, g.Generation), uintField(6, g.Nonce), uintField(7, g.MinSubtreeSeqFloor), uintField(8, boolean(g.RewardRoutingLocked)), uintField(9, g.BoundHeight), blobField(10, routing), blobField(11, indices), uintField(12, g.HighestSubtreeSeq)), nil
 }
 func (g *Guard) Deserialize(b []byte) error {
-	f, e := decode(b, 0, 2, 0, 2, 0, 0, 0, 0, 0, 2, 2)
+	f, e := decode(b, 0, 2, 0, 2, 0, 0, 0, 0, 0, 2, 2, 0)
 	if e != nil {
 		return e
 	}
 	if f[0].v > 0xffffffff || f[2].v > 0xffffffff || f[7].v > 1 || len(f[10].b)%8 != 0 {
 		return ErrGuardScope
 	}
-	out := Guard{RootAlgID: pqcrypto.AlgID(f[0].v), RootPubKey: f[1].b, SubRootAlgID: pqcrypto.AlgID(f[2].v), ConsensusSubRootPK: f[3].b, Generation: f[4].v, Nonce: f[5].v, MinSubtreeSeqFloor: f[6].v, RewardRoutingLocked: f[7].v == 1, BoundHeight: f[8].v}
+	out := Guard{RootAlgID: pqcrypto.AlgID(f[0].v), RootPubKey: f[1].b, SubRootAlgID: pqcrypto.AlgID(f[2].v), ConsensusSubRootPK: f[3].b, Generation: f[4].v, Nonce: f[5].v, MinSubtreeSeqFloor: f[6].v, RewardRoutingLocked: f[7].v == 1, BoundHeight: f[8].v, HighestSubtreeSeq: f[11].v}
 	if len(f[9].b) > 0 {
 		out.Routing = new(RewardRouting)
 		if e = out.Routing.Deserialize(f[9].b); e != nil {
@@ -254,17 +275,17 @@ func (c *ConsensusCursor) Serialize() ([]byte, error) {
 	if c.CertID != ([32]byte{}) {
 		id = c.CertID[:]
 	}
-	return encode(uintField(1, c.HighestSubtreeSeq), blobField(2, id), uintField(3, uint64(c.LastFinalizedLeafIndex)), uintField(4, boolean(c.HasFinalizedLeaf))), nil
+	return encode(uintField(1, c.HighestSubtreeSeq), blobField(2, id), uintField(3, uint64(c.LastFinalizedLeafIndex)), uintField(4, boolean(c.HasFinalizedLeaf)), uintField(5, c.Generation)), nil
 }
 func (c *ConsensusCursor) Deserialize(b []byte) error {
-	f, e := decode(b, 0, 2, 0, 0)
+	f, e := decode(b, 0, 2, 0, 0, 0)
 	if e != nil {
 		return e
 	}
 	if (len(f[1].b) != 0 && len(f[1].b) != 32) || f[2].v > 65535 || f[3].v > 1 {
 		return ErrGuardScope
 	}
-	out := ConsensusCursor{HighestSubtreeSeq: f[0].v, LastFinalizedLeafIndex: uint32(f[2].v), HasFinalizedLeaf: f[3].v == 1}
+	out := ConsensusCursor{HighestSubtreeSeq: f[0].v, LastFinalizedLeafIndex: uint32(f[2].v), HasFinalizedLeaf: f[3].v == 1, Generation: f[4].v}
 	copy(out.CertID[:], f[1].b)
 	enc, e := out.Serialize()
 	if e != nil {

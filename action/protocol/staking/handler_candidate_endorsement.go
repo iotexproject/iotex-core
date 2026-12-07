@@ -9,7 +9,9 @@ import (
 
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/staking/candguard"
 	"github.com/iotexproject/iotex-core/v2/pkg/util/byteutil"
+	"github.com/iotexproject/iotex-core/v2/state"
 )
 
 const (
@@ -75,6 +77,7 @@ func (p *Protocol) handleCandidateEndorsement(ctx context.Context, act *action.C
 		}
 		// clear self-stake if the endorse bucket is in used
 		if cand.SelfStakeBucketIdx == bucket.Index {
+			isThirdParty := !address.Equal(bucket.Owner, cand.Owner)
 			if !featureCtx.NoCandidateExitQueue {
 				if cand.DeactivatedAt == 0 {
 					topics, eventData, err := action.PackCandidateDeactivationRequestedEvent(cand.GetIdentifier())
@@ -83,18 +86,31 @@ func (p *Protocol) handleCandidateEndorsement(ctx context.Context, act *action.C
 					}
 					// overwrite the event
 					log.AddEvent(topics, eventData)
+					if isThirdParty && featureCtx.EnableQConStageA {
+						return log, nil, csmErrorToHandleError(cand.GetIdentifier().String(), requestThirdPartyCandidateDeactivation(csm, cand))
+					}
 					return log, nil, csm.requestDeactivation(cand.Owner)
 				}
-				if err := csm.deactivate(cand, bucket, protocol.MustGetBlockCtx(ctx).BlockHeight, p.calculateVoteWeight); err != nil {
+				if isThirdParty && featureCtx.EnableQConStageA {
+					if err := p.completeThirdPartyEndorsementDeactivationWithHeight(csm, cand, bucket, protocol.MustGetBlockCtx(ctx).BlockHeight, true); err != nil {
+						return log, nil, csmErrorToHandleError(cand.GetIdentifier().String(), err)
+					}
+				} else if err := csm.deactivate(cand, bucket, protocol.MustGetBlockCtx(ctx).BlockHeight, p.calculateVoteWeight); err != nil {
 					return log, nil, csmErrorToHandleError(cand.GetIdentifier().String(), err)
 				}
 			} else {
-				// TODO: Check that the bucket is ready for dequeue
-				if err := p.clearCandidateSelfStake(bucket, cand); err != nil {
-					return log, nil, errors.Wrap(err, "failed to clear candidate self-stake")
-				}
-				if err := csm.Upsert(cand); err != nil {
-					return log, nil, csmErrorToHandleError(actCtx.Caller.String(), err)
+				if isThirdParty && featureCtx.EnableQConStageA {
+					if err := p.completeThirdPartyEndorsementDeactivationWithHeight(csm, cand, bucket, protocol.MustGetBlockCtx(ctx).BlockHeight, false); err != nil {
+						return log, nil, csmErrorToHandleError(cand.GetIdentifier().String(), err)
+					}
+				} else {
+					// TODO: Check that the bucket is ready for dequeue
+					if err := p.clearCandidateSelfStake(bucket, cand); err != nil {
+						return log, nil, errors.Wrap(err, "failed to clear candidate self-stake")
+					}
+					if err := csm.Upsert(cand); err != nil {
+						return log, nil, csmErrorToHandleError(actCtx.Caller.String(), err)
+					}
 				}
 			}
 		}
@@ -184,4 +200,68 @@ func (p *Protocol) clearCandidateSelfStake(bucket *VoteBucket, cand *Candidate) 
 	cand.SelfStakeBucketIdx = candidateNoSelfStakeBucketIndex
 	cand.SelfStake.SetInt64(0)
 	return nil
+}
+
+func requestThirdPartyCandidateDeactivation(csm CandidateStateManager, cand *Candidate) error {
+	if cand == nil {
+		return errors.Wrapf(errCandNotExist, "invalid candidate")
+	}
+	if cand.DeactivatedAt != 0 {
+		return ErrExitAlreadyRequested
+	}
+	cand.DeactivatedAt = candidateExitRequested
+	if concrete, ok := csm.(*candSM); ok && concrete.candidateGuardEnforced {
+		_, err := ReadCandidateGuard(csm.SR(), candidateID(cand))
+		if err == nil {
+			return concrete.upsertCandidateAuthorized(cand, nil, candProtocolAuth{fields: candguard.FieldDeactivatedAt})
+		}
+		if errors.Cause(err) != state.ErrStateNotExist {
+			return err
+		}
+	}
+	return csm.Upsert(cand)
+}
+
+func (p *Protocol) completeThirdPartyEndorsementDeactivation(csm CandidateStateManager, cand *Candidate, bucket *VoteBucket, withExitQueue bool) error {
+	return p.completeThirdPartyEndorsementDeactivationWithHeight(csm, cand, bucket, 0, withExitQueue)
+}
+
+func (p *Protocol) completeThirdPartyEndorsementDeactivationWithHeight(csm CandidateStateManager, cand *Candidate, bucket *VoteBucket, height uint64, withExitQueue bool) error {
+	if cand == nil {
+		return errors.Wrapf(errCandNotExist, "invalid candidate")
+	}
+	if bucket == nil {
+		return errors.Wrapf(ErrNoSelfStakeBucket, "invalid bucket")
+	}
+	if cand.SelfStakeBucketIdx != bucket.Index {
+		return errors.New("self-stake bucket index mismatch")
+	}
+	if withExitQueue {
+		switch {
+		case cand.DeactivatedAt == 0:
+			return ErrExitNotRequested
+		case cand.DeactivatedAt == candidateExitRequested:
+			return ErrExitNotScheduled
+		case height != 0 && cand.DeactivatedAt > height:
+			return ErrExitNotReady
+		}
+	}
+	if err := p.clearCandidateSelfStake(bucket, cand); err != nil {
+		return err
+	}
+	fields := candguard.FieldSelfStakeBucket | candguard.FieldAccounting
+	if withExitQueue {
+		cand.DeactivatedAt = 0
+		fields |= candguard.FieldDeactivatedAt
+	}
+	if concrete, ok := csm.(*candSM); ok && concrete.candidateGuardEnforced {
+		_, err := ReadCandidateGuard(csm.SR(), candidateID(cand))
+		if err == nil {
+			return concrete.upsertCandidateAuthorized(cand, nil, candProtocolAuth{fields: fields})
+		}
+		if errors.Cause(err) != state.ErrStateNotExist {
+			return err
+		}
+	}
+	return csm.Upsert(cand)
 }

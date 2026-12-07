@@ -82,7 +82,7 @@ type fieldSet struct {
 func (m *GuardedBucketOp) validateFields(p Params) error {
 	var want fieldSet
 	switch m.Op {
-	case OpUnstake:
+	case OpUnstake, OpIntentToRevoke, OpRevoke, OpEndorse:
 	case OpWithdraw:
 		want.recipient = true
 	case OpTransfer:

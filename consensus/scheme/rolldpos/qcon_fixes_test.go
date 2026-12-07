@@ -40,6 +40,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/consensus/consensusfsm"
 	"github.com/iotexproject/iotex-core/v2/db"
+	"github.com/iotexproject/iotex-core/v2/endorsement"
 	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto"
 	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/qcon"
 	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/signer"
@@ -831,4 +832,297 @@ func TestRoundCalculatorRefreshesOnMidEpochQConDualTransition(t *testing.T) {
 	r.Equal(uint64(2), round.EpochNum())
 	r.Equal(epoch2, round.Delegates())
 	r.Equal(epoch2[25%24], round.Proposer())
+}
+
+type qconHeaderChainMgr struct {
+	*fixtureChainMgr
+}
+
+func (c *qconHeaderChainMgr) BlockHeaderByHeight(uint64) (*block.Header, error) {
+	return &block.Header{}, nil
+}
+
+func TestQConDeterministicRoundTimestampBinding(t *testing.T) {
+	r := require.New(t)
+	g := genesis.TestDefault()
+	g.Timestamp = rlGenesisTS
+	g.Blockchain.BlockInterval = 20 * time.Second
+	g.TimeBasedRotation = true
+	g.NumDelegates = 24
+	g.NumCandidateDelegates = 24
+	g.NumSubEpochs = 1
+	g.QConStageABlockHeight = 1
+	g.QConDualBlockHeight = 2
+	g.QConPureBlockHeight = 4
+
+	domain := qcon.QConDomain(1, g.Hash())
+	xmssSeed := bytes.Repeat([]byte{0x31}, 3*xmss.N)
+	xmssTree, err := xmss.GenerateTreeParallel(xmssSeed[:xmss.N], xmssSeed[xmss.N:2*xmss.N], xmssSeed[2*xmss.N:], 16, 0)
+	r.NoError(err)
+	defer xmssTree.Close()
+
+	rootSeed := bytes.Repeat([]byte{0x71}, signer.SeedSize(pqcrypto.AlgSLHDSA192s))
+	rootSK, err := signer.NewKeyFromSeeds(pqcrypto.AlgSLHDSA192s, rootSeed)
+	r.NoError(err)
+	subSeed := bytes.Repeat([]byte{0x11}, signer.SeedSize(pqcrypto.AlgSLHDSA192s))
+	subSK, err := signer.NewKeyFromSeeds(pqcrypto.AlgSLHDSA192s, subSeed)
+	r.NoError(err)
+
+	delegates := make([]string, 24)
+	members := make([]qcon.CommitteeMember, 24)
+	var cert0, cert1 *qcon.SubtreeCert
+	var subSK1 *signer.PrivateKey
+	for i := 0; i < 24; i++ {
+		ec := identityset.PrivateKey(i)
+		delegates[i] = ec.PublicKey().Address().String()
+		var op, cid [20]byte
+		copy(op[:], ec.PublicKey().Address().Bytes())
+		cid = op
+		cid[0] ^= 0xff
+
+		rawCert := qcon.SubtreeCert{
+			Version:      1,
+			SignerRole:   qcon.SignerRoleSubroot,
+			SubtreeAlgID: uint32(pqcrypto.AlgXMSS16_192),
+			CandidateID:  cid,
+			Generation:   1,
+			SubtreeSeq:   1,
+			StartEpoch:   1,
+			EndEpoch:     8,
+		}
+		var memberSubSK *signer.PrivateKey
+		if i == 0 {
+			copy(rawCert.XMSSPubKey[:], xmssTree.PublicKeyBytes())
+			memberSubSK = subSK
+		} else if i == 1 {
+			copy(rawCert.XMSSPubKey[:], xmssTree.PublicKeyBytes())
+			mSeed := bytes.Repeat([]byte{byte(i + 100)}, signer.SeedSize(pqcrypto.AlgSLHDSA192s))
+			subSK1, err = signer.NewKeyFromSeeds(pqcrypto.AlgSLHDSA192s, mSeed)
+			r.NoError(err)
+			memberSubSK = subSK1
+		} else {
+			binary.BigEndian.PutUint32(rawCert.XMSSPubKey[:4], xmss.OID_XMSS_SHA2_16_192)
+			rawCert.XMSSPubKey[4] = byte(i + 1)
+			mSeed := bytes.Repeat([]byte{byte(i + 100)}, signer.SeedSize(pqcrypto.AlgSLHDSA192s))
+			memberSubSK, err = signer.NewKeyFromSeeds(pqcrypto.AlgSLHDSA192s, mSeed)
+			r.NoError(err)
+		}
+		cert, err := qcon.IssueSubtreeCert(domain, rawCert, memberSubSK)
+		r.NoError(err)
+		if i == 0 {
+			cert0 = cert
+		} else if i == 1 {
+			cert1 = cert
+		}
+		guard := &candguard.Guard{
+			Generation:         1,
+			RootAlgID:          pqcrypto.AlgSLHDSA192s,
+			RootPubKey:         rootSK.PublicKey().Bytes(),
+			SubRootAlgID:       pqcrypto.AlgSLHDSA192s,
+			ConsensusSubRootPK: memberSubSK.PublicKey().Bytes(),
+			MinSubtreeSeqFloor: 1,
+		}
+		members[i] = qcon.CommitteeMember{
+			CandidateID:  cid,
+			OperatorAddr: op,
+			ECDSAPubKey:  ec.PublicKey(),
+			Guard:        guard,
+			SubtreeCerts: []*qcon.SubtreeCert{cert},
+		}
+	}
+
+	rp := rolldpos.NewProtocol(24, 24, 1)
+	genesisTime := time.Unix(rlGenesisTS, 0).UTC()
+	fork := &fixtureForkChain{tipH: 1, ts: genesisTime}
+	cm := &qconHeaderChainMgr{fixtureChainMgr: &fixtureChainMgr{fixtureForkChain: fork}}
+
+	consensusCfg := DefaultConfig
+	consensusCfg.ConsensusDBPath = t.TempDir() + "/q1_consensus.db"
+	consensusCfg.FSM.AcceptBlockTTL = 8 * time.Second
+	consensusCfg.FSM.AcceptProposalEndorsementTTL = 4 * time.Second
+	consensusCfg.FSM.AcceptLockEndorsementTTL = 4 * time.Second
+	consensusCfg.FSM.CommitTTL = 4 * time.Second
+	fsmCfg := consensusfsm.NewConsensusConfig(consensusCfg.FSM, consensusfsm.DefaultDardanellesUpgradeConfig, consensusfsm.DefaultWakeUpgradeConfig, g, consensusCfg.Delay)
+
+	dbCfg := db.DefaultConfig
+	dbCfg.DbPath = t.TempDir() + "/q1_mgr.db"
+	kv := db.NewBoltDB(dbCfg)
+	r.NoError(kv.Start(context.Background()))
+	defer func() { _ = kv.Stop(context.Background()) }()
+
+	rc := &roundCalculator{
+		chain:             cm,
+		timeBasedRotation: true,
+		rp:                rp,
+		beringHeight:      g.BeringBlockHeight,
+		delegatesByEpochFunc: func(uint64, []byte) ([]string, error) {
+			return append([]string(nil), delegates...), nil
+		},
+		proposersByEpochFunc: func(uint64, []byte) ([]string, error) {
+			return append([]string(nil), delegates...), nil
+		},
+		qconEnabled:    true,
+		qconDualHeight: g.QConDualBlockHeight,
+		qconPureHeight: g.QConPureBlockHeight,
+		stageOffsetFn: func(h uint64, topic ConsensusVoteTopic) (time.Duration, bool) {
+			switch topic {
+			case PROPOSAL:
+				return fsmCfg.AcceptBlockTTL(h), true
+			case LOCK:
+				return fsmCfg.AcceptBlockTTL(h) + fsmCfg.AcceptProposalEndorsementTTL(h), true
+			case COMMIT:
+				return fsmCfg.AcceptBlockTTL(h) + fsmCfg.AcceptProposalEndorsementTTL(h) + fsmCfg.AcceptLockEndorsementTTL(h), true
+			default:
+				return 0, false
+			}
+		},
+	}
+
+	snapFor := func(h uint64) *qcon.CommitteeSnapshot {
+		ep := rp.GetEpochNum(h)
+		return &qcon.CommitteeSnapshot{
+			Epoch:       ep,
+			StartHeight: rp.GetEpochHeight(ep),
+			EndHeight:   rp.GetEpochLastBlockHeight(ep),
+			Members:     members,
+			RoundInfo: func(rh, tsNano uint64) (uint32, [20]byte, error) {
+				ts := time.Unix(0, int64(tsNano)).UTC()
+				rnd, _, err := rc.RoundInfo(rh, fsmCfg.BlockInterval(rh), ts)
+				if err != nil {
+					return 0, [20]byte{}, err
+				}
+				op, err := rc.calculateProposer(rh, rnd, delegates)
+				if err != nil {
+					return 0, [20]byte{}, err
+				}
+				for j, d := range delegates {
+					if d == op {
+						return rnd, members[j].CandidateID, nil
+					}
+				}
+				return 0, [20]byte{}, qcon.ErrInvalid
+			},
+		}
+	}
+
+	preSignGuard := qcon.NewPreSignGuard(qcon.NewKVStorePreSignStore(kv, "qcon-presign-v1"), members[0].CandidateID)
+	ok, err := preSignGuard.IsSynchronized(members[0].CandidateID, 1)
+	r.NoError(err)
+	r.True(ok)
+
+	ctx := &rollDPoSCtx{
+		ConsensusConfig: fsmCfg,
+		roundCalc:       rc,
+		chain:           cm,
+		eManagerDB:      kv,
+	}
+	WithQConConfig(QConConfig{
+		QConStageAHeight: g.QConStageABlockHeight,
+		QConDualHeight:   g.QConDualBlockHeight,
+		QConPureHeight:   g.QConPureBlockHeight,
+		QConDomain:       domain,
+		CommitteeProvider: func(h uint64) (*qcon.CommitteeSnapshot, error) {
+			return snapFor(h), nil
+		},
+		LocalSigners: []*QConLocalSigner{{
+			CandidateID:  members[0].CandidateID,
+			Certificate:  cert0,
+			Signer:       xmssTree,
+			PreSignGuard: preSignGuard,
+			ResumeHeight: 2,
+		}},
+	})(ctx)
+	r.NoError(ctx.qconConfig.validate())
+
+	signVote := func(h uint64, round uint32, topic ConsensusVoteTopic, ts time.Time, ecKey crypto.PrivateKey) *EndorsedConsensusMessage {
+		kind, err := qconTopicToMsgKind(topic)
+		r.NoError(err)
+		vote := NewConsensusVoteWithRound(nil, topic, round)
+		var clEn *endorsement.Endorsement
+		if !ctx.qconPure(h) && ecKey != nil {
+			ens, err := endorsement.Endorse(vote, ts, ecKey)
+			r.NoError(err)
+			clEn = ens[0]
+		}
+		pqEn, _, err := ctx.SignQCon(members[0].CandidateID, h, round, kind, uint64(ts.UnixNano()), qcon.NilDocumentHash)
+		r.NoError(err)
+		return NewEndorsedConsensusMessageWithQCon(h, round, vote, clEn, &pqEn)
+	}
+	// forgeRemoteVote signs directly as remote member 1 (bypassing PreSignGuard dedup)
+	// so verification rejects tampered (round, timestampNano) equivocation attempts.
+	forgeRemoteVote := func(h uint64, round uint32, topic ConsensusVoteTopic, ts time.Time, ecKey crypto.PrivateKey) *EndorsedConsensusMessage {
+		kind, err := qconTopicToMsgKind(topic)
+		r.NoError(err)
+		vote := NewConsensusVoteWithRound(nil, topic, round)
+		var clEn *endorsement.Endorsement
+		if !ctx.qconPure(h) && ecKey != nil {
+			ens, err := endorsement.Endorse(vote, ts, ecKey)
+			r.NoError(err)
+			clEn = ens[0]
+		}
+		tsNano := uint64(ts.UnixNano())
+		msg, err := qcon.VoteMsgTranscript(domain, cert1.CertID(), h, round, kind, tsNano, qcon.NilDocumentHash)
+		r.NoError(err)
+		leaf, sig, err := xmssTree.SignNext(msg)
+		r.NoError(err)
+		pqEn := qcon.EndorsementV2{
+			CandidateID: members[1].CandidateID,
+			HeaderSigV2: qcon.HeaderSigV2{
+				CertID:        cert1.CertID(),
+				SubtreeSeq:    1,
+				LeafIndex:     leaf,
+				TimestampNano: tsNano,
+			},
+		}
+		copy(pqEn.XMSSSignature[:], sig)
+		return NewEndorsedConsensusMessageWithQCon(h, round, vote, clEn, &pqEn)
+	}
+
+	// Height 2 (Stage B), round 0 starts at genesisTime + 20s.
+	roundStart := genesisTime.Add(20 * time.Second)
+	propTS := roundStart.Add(8 * time.Second)
+	lockTS := roundStart.Add(12 * time.Second)
+
+	ec0 := identityset.PrivateKey(0)
+	ec1 := identityset.PrivateKey(1)
+	roundCtx2, err := rc.NewRound(2, 20*time.Second, roundStart, nil)
+	r.NoError(err)
+	ctx.round = roundCtx2
+
+	// Valid deterministic Stage B PROPOSAL vote passes CheckVoteEndorserMsg and AddVoteEndorsementQCon.
+	validStageB := signVote(2, 0, PROPOSAL, propTS, ec0)
+	r.NoError(ctx.CheckVoteEndorserMsg(validStageB))
+	r.NoError(roundCtx2.AddVoteEndorsementQCon(validStageB.Document().(*ConsensusVote), validStageB.Endorsement(), validStageB.PQEndorsement(), false))
+
+	// Shift timestamp by +1ns: passes coarse RoundInfo bucket, but MUST fail deterministic stage-offset check.
+	shifted1ns := forgeRemoteVote(2, 0, PROPOSAL, propTS.Add(time.Nanosecond), ec1)
+	r.Error(ctx.CheckVoteEndorserMsg(shifted1ns))
+	r.Error(roundCtx2.AddVoteEndorsementQCon(shifted1ns.Document().(*ConsensusVote), shifted1ns.Endorsement(), shifted1ns.PQEndorsement(), false))
+
+	// Cross-stage timestamp (LOCK offset on PROPOSAL vote) MUST fail.
+	crossStage := forgeRemoteVote(2, 0, PROPOSAL, lockTS, ec1)
+	r.Error(ctx.CheckVoteEndorserMsg(crossStage))
+	r.Error(roundCtx2.AddVoteEndorsementQCon(crossStage.Document().(*ConsensusVote), crossStage.Endorsement(), crossStage.PQEndorsement(), false))
+
+	// Wrong round (round=1 signed with round=0 timestamp) MUST fail.
+	wrongRound := forgeRemoteVote(2, 1, PROPOSAL, propTS, ec1)
+	r.Error(ctx.CheckVoteEndorserMsg(wrongRound))
+	r.Error(roundCtx2.AddVoteEndorsementQCon(wrongRound.Document().(*ConsensusVote), wrongRound.Endorsement(), wrongRound.PQEndorsement(), false))
+
+	// Huge round delta overflow check in AddVoteEndorsementQCon MUST fail cleanly.
+	overflowVote := NewConsensusVoteWithRound(nil, PROPOSAL, math.MaxUint32)
+	r.Error(roundCtx2.AddVoteEndorsementQCon(overflowVote, validStageB.Endorsement(), validStageB.PQEndorsement(), false))
+
+	// Height 4 (Stage C): valid deterministic timestamp passes; +1ns shift fails.
+	fork.tipH = 3
+	roundCtx4, err := rc.NewRound(4, 20*time.Second, roundStart, nil)
+	r.NoError(err)
+	ctx.round = roundCtx4
+	validStageC := signVote(4, 0, PROPOSAL, propTS, nil)
+	r.NoError(ctx.CheckVoteEndorserMsg(validStageC))
+	r.NoError(roundCtx4.AddVoteEndorsementQCon(validStageC.Document().(*ConsensusVote), nil, validStageC.PQEndorsement(), true))
+
+	shiftedStageC := forgeRemoteVote(4, 0, PROPOSAL, propTS.Add(time.Nanosecond), nil)
+	r.Error(ctx.CheckVoteEndorserMsg(shiftedStageC))
+	r.Error(roundCtx4.AddVoteEndorsementQCon(shiftedStageC.Document().(*ConsensusVote), nil, shiftedStageC.PQEndorsement(), true))
 }

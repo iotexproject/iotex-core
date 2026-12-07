@@ -233,7 +233,8 @@ func (csm *candSM) checkBucketWrite(index uint64, prior, next *VoteBucket, auth 
 }
 
 // checkSelfStakeWrite refuses a candidate write that makes a guarded bucket a
-// self-stake bucket (IIP-65 §3 (b)).
+// self-stake bucket (IIP-65 §3 (b)), except when a third-party endorser
+// explicitly endorsed the candidate post-QConStageA with their own PQ-guarded bucket.
 func (csm *candSM) checkSelfStakeWrite(d *Candidate) error {
 	if !csm.guardEnforced || !d.isSelfStakeBucketSettled() {
 		return nil
@@ -244,6 +245,21 @@ func (csm *candSM) checkSelfStakeWrite(d *Candidate) error {
 	g, err := getBucketGuard(csm.StateManager, d.SelfStakeBucketIdx)
 	if err != nil {
 		return err
+	}
+	if csm.candidateGuardEnforced && g.IsGuarded() {
+		b, berr := csm.NativeBucket(d.SelfStakeBucketIdx)
+		if berr != nil && errors.Cause(berr) != state.ErrStateNotExist {
+			return berr
+		}
+		if b != nil && !address.Equal(b.Owner, d.Owner) && address.Equal(b.Candidate, d.GetIdentifier()) {
+			en, eerr := NewEndorsementStateReader(csm.StateManager).Get(d.SelfStakeBucketIdx)
+			if eerr == nil && en.ExpireHeight == endorsementNotExpireHeight {
+				return nil
+			}
+			if eerr != nil && errors.Cause(eerr) != state.ErrStateNotExist {
+				return eerr
+			}
+		}
 	}
 	return guardReceiptError(bucketguard.RejectIfGuarded(g))
 }
@@ -342,6 +358,10 @@ func (p *Protocol) validateGuardedBucketOp(ctx context.Context, elp action.Envel
 		if !action.IsValidCandidateName(op.CandidateName) {
 			return action.ErrInvalidCanName
 		}
+	case bucketguard.OpIntentToRevoke, bucketguard.OpRevoke, bucketguard.OpEndorse:
+		if !featureCtx.EnableQConStageA {
+			return errors.Wrap(action.ErrInvalidAct, "guarded endorsement op is disabled before QConStageA")
+		}
 	}
 	return nil
 }
@@ -422,6 +442,20 @@ func (p *Protocol) checkBindBucketGuard(ctx context.Context, act *action.BindBuc
 	case state.ErrStateNotExist:
 	default:
 		return log, nil, errors.Wrapf(err, "failed to read endorsement of bucket %d", index)
+	}
+	if protocol.MustGetFeatureCtx(ctx).EnableQConStageA && (scope.SelfStake || scope.Endorsed) {
+		cand := csm.GetByIdentifier(bucket.Candidate)
+		if cand != nil && !address.Equal(bucket.Owner, cand.Owner) {
+			protected, perr := protectedCandidateBucket(csm.SR(), index)
+			if perr != nil {
+				return log, nil, perr
+			}
+			if protected == nil {
+				// A third-party endorser whose bucket is not locked in
+				// ProtectedSelfStakeBuckets may bind their own PQ BucketGuard.
+				scope = bucketguard.BindScope{}
+			}
+		}
 	}
 	cur, err := getBucketGuard(csm.SM(), index)
 	if err != nil {
@@ -506,9 +540,22 @@ func (p *Protocol) checkGuardedBucketOp(ctx context.Context, act *action.Guarded
 	owner := bucket.Owner
 
 	// step 5
+	featureCtx := protocol.MustGetFeatureCtx(ctx)
+	esm := NewEndorsementStateManager(csm.SM()).enforceBucketGuard(featureCtx.EnableBucketGuard).enforceCandidateGuard(featureCtx.EnableQConStageA)
+	type guardedEndorseKind uint8
+	const (
+		endorseNone guardedEndorseKind = iota
+		endorseCreate
+		endorseIntentToRevoke
+		endorseRevokeRequest
+		endorseRevokeComplete
+	)
 	var (
 		change       bucketChange
 		counterparty address.Address
+		endorseKind  guardedEndorseKind
+		endorseCand  *Candidate
+		expireHeight uint64
 	)
 	switch op.Op {
 	case bucketguard.OpUnstake:
@@ -527,6 +574,11 @@ func (p *Protocol) checkGuardedBucketOp(ctx context.Context, act *action.Guarded
 		}
 		change, err = p.checkTransfer(ctx, csm, index, bucket, counterparty)
 	case bucketguard.OpChangeCandidate:
+		if featureCtx.EnableQConStageA && !featureCtx.DisableDelegateEndorsement {
+			if cerr := checkBucketNotEndorsed(featureCtx, csm.SR(), bucket, height); cerr != nil {
+				return log, nil, cerr
+			}
+		}
 		candidate := csm.GetByName(op.CandidateName)
 		if candidate == nil {
 			return log, nil, errCandNotExist
@@ -539,6 +591,98 @@ func (p *Protocol) checkGuardedBucketOp(ctx context.Context, act *action.Guarded
 		change, err = p.checkRestake(ctx, csm, index, bucket, op.Duration, op.AutoStake)
 	case bucketguard.OpRotate:
 		// no bucket change
+	case bucketguard.OpEndorse:
+		if !featureCtx.EnableQConStageA {
+			return log, nil, errors.Wrap(action.ErrInvalidAct, "guarded endorsement op is disabled before QConStageA")
+		}
+		protected, perr := protectedCandidateBucket(csm.SR(), index)
+		if perr != nil {
+			return log, nil, perr
+		}
+		if protected != nil {
+			return log, nil, candguard.ErrCandidateGuarded
+		}
+		endorseCand = csm.GetByIdentifier(bucket.Candidate)
+		if endorseCand == nil {
+			return log, nil, errCandNotExist
+		}
+		if address.Equal(bucket.Owner, endorseCand.Owner) {
+			return log, nil, guardReceiptError(errors.Wrap(bucketguard.ErrGuardScope, "candidate owner cannot endorse own bucket via BucketGuard"))
+		}
+		if rErr := p.validateEndorsement(ctx, csm, esm, bucket.Owner, bucket, endorseCand); rErr != nil {
+			return log, nil, rErr
+		}
+		endorseKind = endorseCreate
+		expireHeight = uint64(endorsementNotExpireHeight)
+	case bucketguard.OpIntentToRevoke:
+		if !featureCtx.EnableQConStageA {
+			return log, nil, errors.Wrap(action.ErrInvalidAct, "guarded endorsement op is disabled before QConStageA")
+		}
+		endorseCand = csm.GetByIdentifier(bucket.Candidate)
+		if endorseCand == nil {
+			return log, nil, errCandNotExist
+		}
+		if address.Equal(bucket.Owner, endorseCand.Owner) {
+			protected, perr := protectedCandidateBucket(csm.SR(), index)
+			if perr != nil {
+				return log, nil, perr
+			}
+			if protected != nil {
+				return log, nil, candguard.ErrCandidateGuarded
+			}
+		}
+		if rErr := p.validateIntentToRevokeEndorsement(ctx, esm, bucket.Owner, bucket); rErr != nil {
+			return log, nil, rErr
+		}
+		expireHeight = height
+		selfStake, serr := isSelfStakeBucket(featureCtx, csm, bucket)
+		if serr != nil {
+			return log, nil, serr
+		}
+		if selfStake {
+			expireHeight += p.config.EndorsementWithdrawWaitingBlocks
+		}
+		endorseKind = endorseIntentToRevoke
+	case bucketguard.OpRevoke:
+		if !featureCtx.EnableQConStageA {
+			return log, nil, errors.Wrap(action.ErrInvalidAct, "guarded endorsement op is disabled before QConStageA")
+		}
+		endorseCand = csm.GetByIdentifier(bucket.Candidate)
+		if endorseCand == nil {
+			return log, nil, errCandNotExist
+		}
+		if address.Equal(bucket.Owner, endorseCand.Owner) {
+			protected, perr := protectedCandidateBucket(csm.SR(), index)
+			if perr != nil {
+				return log, nil, perr
+			}
+			if protected != nil {
+				return log, nil, candguard.ErrCandidateGuarded
+			}
+		}
+		if rErr := p.validateRevokeEndorsement(ctx, esm, bucket.Owner, bucket); rErr != nil {
+			return log, nil, rErr
+		}
+		if endorseCand.SelfStakeBucketIdx == bucket.Index {
+			if !featureCtx.NoCandidateExitQueue {
+				if endorseCand.DeactivatedAt == 0 {
+					endorseKind = endorseRevokeRequest
+					break
+				}
+				switch {
+				case endorseCand.DeactivatedAt == candidateExitRequested:
+					return log, nil, csmErrorToHandleError(endorseCand.GetIdentifier().String(), ErrExitNotScheduled)
+				case endorseCand.DeactivatedAt > height:
+					return log, nil, csmErrorToHandleError(endorseCand.GetIdentifier().String(), ErrExitNotReady)
+				}
+			}
+			// Dry-run vote weight calculation on a cloned candidate before step 6 verifies signatures.
+			candCopy := endorseCand.Clone()
+			if cerr := p.clearCandidateSelfStake(bucket, candCopy); cerr != nil {
+				return log, nil, errors.Wrap(cerr, "failed to clear candidate self-stake")
+			}
+		}
+		endorseKind = endorseRevokeComplete
 	default:
 		err = guardReceiptError(errors.Wrapf(bucketguard.ErrMalformed, "unknown op %d", uint32(op.Op)))
 	}
@@ -572,9 +716,66 @@ func (p *Protocol) checkGuardedBucketOp(ctx context.Context, act *action.Guarded
 
 	// step 7
 	var tLogs []*action.TransactionLog
+	var preOpSelfStake bool
+	if featureCtx.EnableQConStageA && (op.Op == bucketguard.OpRestake || op.Op == bucketguard.OpUnstake) {
+		var serr error
+		if preOpSelfStake, serr = checkSelfStakeBucket(featureCtx, csm, bucket); serr != nil {
+			return log, nil, serr
+		}
+	}
 	if change != nil {
 		if err := change.apply(ctx, csm, guardAuth(grant)); err != nil {
 			return log, nil, err
+		}
+	}
+	if featureCtx.EnableQConStageA {
+		if ferr := p.updateEmergencyFreezeForBucketOp(csm.SM(), bucket, change, preOpSelfStake); ferr != nil {
+			return log, nil, ferr
+		}
+	}
+	switch endorseKind {
+	case endorseCreate, endorseIntentToRevoke:
+		if err := esm.PutWithAuth(bucket.Index, &Endorsement{ExpireHeight: expireHeight}, guardAuth(grant)); err != nil {
+			return log, nil, errors.Wrapf(err, "failed to put endorsement with bucket index %d", bucket.Index)
+		}
+	case endorseRevokeRequest:
+		if err := requestThirdPartyCandidateDeactivation(csm, endorseCand); err != nil {
+			return log, nil, csmErrorToHandleError(endorseCand.GetIdentifier().String(), err)
+		}
+		topics, eventData, err := action.PackCandidateDeactivationRequestedEvent(endorseCand.GetIdentifier())
+		if err != nil {
+			return log, nil, err
+		}
+		log.AddEvent(topics, eventData)
+	case endorseRevokeComplete:
+		if endorseCand.SelfStakeBucketIdx == bucket.Index {
+			if err := p.completeThirdPartyEndorsementDeactivationWithHeight(csm, endorseCand, bucket, height, !featureCtx.NoCandidateExitQueue); err != nil {
+				return log, nil, csmErrorToHandleError(endorseCand.GetIdentifier().String(), err)
+			}
+			if featureCtx.EnableQConStageA {
+				freeze, ferr := loadActiveEmergencyFreeze(csm.SM())
+				if ferr != nil {
+					return log, nil, ferr
+				}
+				if freeze != nil && freeze.IsPreFreezeBucket(bucket.Index) {
+					cid := candidateID(endorseCand)
+					if freeze.HasFrozenSelfStakeBonus(cid, bucket.Index) {
+						_, bonus := freeze.TakeSelfStakeBonus(cid)
+						freeze.SubVote(cid, bonus)
+						if perr := PutEmergencyElectionFreeze(csm.SM(), freeze); perr != nil {
+							return log, nil, perr
+						}
+					}
+				}
+			}
+		}
+		if !address.Equal(bucket.Owner, endorseCand.Owner) {
+			if err := removeProtectedThirdPartyBucket(csm.SM(), candidateID(endorseCand), bucket.Index); err != nil {
+				return log, nil, err
+			}
+		}
+		if err := esm.DeleteWithAuth(bucket.Index, guardAuth(grant)); err != nil {
+			return log, nil, errors.Wrapf(err, "failed to delete endorsement with bucket index %d", bucket.Index)
 		}
 	}
 	if op.Op == bucketguard.OpWithdraw {
@@ -603,8 +804,53 @@ func (p *Protocol) checkGuardedBucketOp(ctx context.Context, act *action.Guarded
 			return log, nil, err
 		}
 	}
+	if featureCtx.EnableQConStageA && (deleted || !next.IsGuarded()) {
+		if err := clearPreFreezeBucketIfFrozen(ctx, csm.SM(), index); err != nil {
+			return log, nil, err
+		}
+	}
 	addBucketGuardEvent(log, index, uint32(op.Op), next, actionCtx.Caller, counterparty)
 	return log, tLogs, nil
+}
+
+func (p *Protocol) updateEmergencyFreezeForBucketOp(
+	sm protocol.StateManager,
+	preBucket *VoteBucket,
+	change bucketChange,
+	preOpSelfStake bool,
+) error {
+	if preBucket == nil || change == nil {
+		return nil
+	}
+	freeze, err := loadActiveEmergencyFreeze(sm)
+	if err != nil || freeze == nil || !freeze.IsPreFreezeBucket(preBucket.Index) || preBucket.Index >= freeze.SnapshotBucketCount {
+		return err
+	}
+	switch ch := change.(type) {
+	case *changeCandidateChange:
+		w := p.eligibleBucketVoteWeight(preBucket, false, freeze)
+		return moveFrozenCandidateWeight(sm, freeze, candidateID(ch.prevCand), candidateID(ch.targetCand), w)
+	case *restakeChange:
+		cid := candidateID(ch.candidate)
+		hasBonus := preOpSelfStake && freeze.HasFrozenSelfStakeBonus(cid, preBucket.Index)
+		oldW := p.eligibleBucketVoteWeight(preBucket, hasBonus, freeze)
+		newW := p.eligibleBucketVoteWeight(ch.bucket, hasBonus, freeze)
+		if hasBonus {
+			newBonus := new(big.Int).Sub(newW, p.eligibleBucketVoteWeight(ch.bucket, false, freeze))
+			freeze.SetSelfStakeBonus(cid, ch.bucket.Index, newBonus)
+		}
+		return adjustFrozenCandidateWeight(sm, freeze, cid, oldW, newW)
+	case *unstakeChange:
+		cid := candidateID(ch.candidate)
+		hasBonus := preOpSelfStake && freeze.HasFrozenSelfStakeBonus(cid, preBucket.Index)
+		oldW := p.eligibleBucketVoteWeight(preBucket, hasBonus, freeze)
+		if hasBonus {
+			freeze.TakeSelfStakeBonus(cid)
+		}
+		return adjustFrozenCandidateWeight(sm, freeze, cid, oldW, big.NewInt(0))
+	default:
+		return nil
+	}
 }
 
 // nativeProtocolAddrs are the addresses of the native protocols, the hash160

@@ -25,9 +25,9 @@ var NilDocumentHash [32]byte
 
 func validDocument(kind MsgKind, h [32]byte) bool {
 	switch kind {
-	case MsgKindProposalVote, MsgKindLockVote:
+	case MsgKindProposalVote:
 		return true
-	case MsgKindCommitVote, MsgKindHeaderMint, MsgKindRoundProposal:
+	case MsgKindLockVote, MsgKindCommitVote, MsgKindHeaderMint, MsgKindRoundProposal:
 		return h != [32]byte{}
 	default:
 		return false
@@ -35,7 +35,7 @@ func validDocument(kind MsgKind, h [32]byte) bool {
 }
 func NormalizeVoteDocumentHash(kind MsgKind, raw []byte) ([32]byte, error) {
 	var h [32]byte
-	if len(raw) != 32 && !(len(raw) == 0 && (kind == MsgKindProposalVote || kind == MsgKindLockVote)) {
+	if len(raw) != 32 && !(len(raw) == 0 && kind == MsgKindProposalVote) {
 		return h, ErrInvalid
 	}
 	copy(h[:], raw)

@@ -187,22 +187,38 @@ func (ctx *rollDPoSCtx) authenticateLocalSignerStartup(s *QConLocalSigner, tip u
 		return err
 	}
 	if js.Sequence > 0 {
-		if s.Certificate.SubtreeSeq < js.Sequence || s.Certificate.Generation < js.Generation {
+		if s.Certificate.Generation < js.Generation {
 			return qcon.ErrSequence
 		}
-		if s.Certificate.SubtreeSeq == js.Sequence && js.CertID != s.Certificate.CertID() {
-			return qcon.ErrSequence
+		if s.Certificate.Generation == js.Generation || (js.Generation == 0 && s.Certificate.Generation == 1) {
+			if s.Certificate.SubtreeSeq < js.Sequence {
+				return qcon.ErrSequence
+			}
+			if s.Certificate.SubtreeSeq == js.Sequence && js.CertID != s.Certificate.CertID() {
+				return qcon.ErrSequence
+			}
 		}
 	}
 	checkCursor := func(cursor candguard.ConsensusCursor) error {
 		if cursor.HighestSubtreeSeq == 0 {
 			return nil
 		}
+		curGen := cursor.Generation
+		if curGen == 0 {
+			curGen = 1
+		}
+		if s.Certificate.Generation < curGen {
+			return qcon.ErrSequence
+		}
+		if s.Certificate.Generation > curGen {
+			return nil
+		}
 		if s.Certificate.SubtreeSeq < cursor.HighestSubtreeSeq {
 			return qcon.ErrSequence
 		}
 		if s.Certificate.SubtreeSeq == cursor.HighestSubtreeSeq && cursor.HasFinalizedLeaf {
-			if js.Sequence < cursor.HighestSubtreeSeq ||
+			jsSameGen := js.Generation == s.Certificate.Generation || (js.Generation == 0 && s.Certificate.Generation == 1)
+			if !jsSameGen || js.Sequence < cursor.HighestSubtreeSeq ||
 				(js.Sequence == cursor.HighestSubtreeSeq && (js.CertID != cursor.CertID || js.NextLeaf <= cursor.LastFinalizedLeafIndex)) {
 				return qcon.ErrWatermark
 			}
@@ -289,12 +305,42 @@ func (ctx *rollDPoSCtx) verifySignerAgainstChainHistory(s *QConLocalSigner, js q
 		startH = js.MaxHeight
 	}
 	certSeq := s.Certificate.SubtreeSeq
-	checkEndorsement := func(seq uint64, leaf uint32) error {
+	certGen := s.Certificate.Generation
+	histGenCache := make(map[uint64]uint64)
+	histMemberGen := func(h uint64) (uint64, bool) {
+		if g, ok := histGenCache[h]; ok {
+			return g, g > 0
+		}
+		if ctx.qconConfig == nil || ctx.qconConfig.CommitteeProvider == nil {
+			return 0, false
+		}
+		c, cerr := ctx.qconConfig.CommitteeProvider(h)
+		if cerr != nil || c == nil {
+			return 0, false
+		}
+		m := c.Member(s.CandidateID)
+		if m == nil || m.Guard == nil || m.Guard.Generation == 0 {
+			return 0, false
+		}
+		histGenCache[h] = m.Guard.Generation
+		return m.Guard.Generation, true
+	}
+	checkEndorsement := func(h uint64, seq uint64, leaf uint32) error {
+		histGen, hasGen := histMemberGen(h)
+		if hasGen {
+			if histGen > certGen {
+				return qcon.ErrSequence
+			}
+			if histGen < certGen {
+				return nil
+			}
+		}
 		if seq > certSeq {
 			return qcon.ErrSequence
 		}
 		if seq == certSeq {
-			if js.Sequence < seq || (js.Sequence == seq && js.NextLeaf <= leaf) {
+			jsSameGen := !hasGen || js.Generation == certGen || (js.Generation == 0 && certGen == 1)
+			if !jsSameGen || js.Sequence < seq || (js.Sequence == seq && js.NextLeaf <= leaf) {
 				return qcon.ErrWatermark
 			}
 		}
@@ -310,7 +356,7 @@ func (ctx *rollDPoSCtx) verifySignerAgainstChainHistory(s *QConLocalSigner, js q
 		}
 		if cid, hasID := hdr.ProducerCandidateID(); hasID && cid == s.CandidateID {
 			if sig := hdr.PQSignature(); sig != nil {
-				if err := checkEndorsement(sig.SubtreeSeq, sig.LeafIndex); err != nil {
+				if err := checkEndorsement(h, sig.SubtreeSeq, sig.LeafIndex); err != nil {
 					return err
 				}
 			}
@@ -324,7 +370,7 @@ func (ctx *rollDPoSCtx) verifySignerAgainstChainHistory(s *QConLocalSigner, js q
 		}
 		for _, en := range ftr.PQEndorsements() {
 			if en.CandidateID == s.CandidateID {
-				if err := checkEndorsement(en.SubtreeSeq, en.LeafIndex); err != nil {
+				if err := checkEndorsement(h, en.SubtreeSeq, en.LeafIndex); err != nil {
 					return err
 				}
 			}
@@ -402,12 +448,58 @@ func (ctx *rollDPoSCtx) signQConLocked(id [20]byte, height uint64, round uint32,
 	return out, false, qcon.ErrInvalid
 }
 
+func (ctx *rollDPoSCtx) qconStageOffset(height uint64, kind qcon.MsgKind) (time.Duration, bool) {
+	switch kind {
+	case qcon.MsgKindHeaderMint, qcon.MsgKindRoundProposal:
+		return 0, true
+	case qcon.MsgKindProposalVote:
+		return ctx.AcceptBlockTTL(height), true
+	case qcon.MsgKindLockVote:
+		return ctx.AcceptBlockTTL(height) + ctx.AcceptProposalEndorsementTTL(height), true
+	case qcon.MsgKindCommitVote:
+		return ctx.AcceptBlockTTL(height) + ctx.AcceptProposalEndorsementTTL(height) + ctx.AcceptLockEndorsementTTL(height), true
+	default:
+		return 0, false
+	}
+}
+
+func (ctx *rollDPoSCtx) verifyQConStageTimestamp(height uint64, round uint32, kind qcon.MsgKind, tsNano uint64) error {
+	if tsNano > math.MaxInt64 {
+		return qcon.ErrInvalid
+	}
+	if ctx == nil || ctx.roundCalc == nil || ctx.roundCalc.chain == nil || ctx.ConsensusConfig == nil {
+		return nil
+	}
+	offset, ok := ctx.qconStageOffset(height, kind)
+	if !ok {
+		return qcon.ErrInvalid
+	}
+	interval := ctx.BlockInterval(height)
+	if interval <= 0 {
+		return qcon.ErrInvalid
+	}
+	ts := time.Unix(0, int64(tsNano)).UTC()
+	guess := ts.Add(-offset)
+	r, roundStart, err := ctx.roundCalc.RoundInfo(height, interval, guess)
+	if err != nil || r != round {
+		return qcon.ErrInvalid
+	}
+	expected := roundStart.Add(offset).UnixNano()
+	if expected < 0 || uint64(expected) != tsNano {
+		return qcon.ErrInvalid
+	}
+	return nil
+}
+
 // VerifyQConVote dispatches strictly by height. Stage C rejects classical data;
 // Stage B requires both signatures. Callers derive the classical digest from the
 // actual vote document and timestamp before calling this primitive.
 func (ctx *rollDPoSCtx) VerifyQConVote(v qcon.Vote, pk crypto.PublicKey, digest, sig []byte) error {
 	if !ctx.qconActive(v.Height) {
 		return qcon.ErrInvalid
+	}
+	if err := ctx.verifyQConStageTimestamp(v.Height, v.Round, v.Kind, v.Endorsement.TimestampNano); err != nil {
+		return err
 	}
 	c, e := ctx.qconConfig.CommitteeProvider(v.Height)
 	if e != nil {
@@ -432,8 +524,12 @@ func (ctx *rollDPoSCtx) VerifyQConVote(v qcon.Vote, pk crypto.PublicKey, digest,
 		if cerr != nil {
 			return cerr
 		}
+		m := c.Member(v.Endorsement.CandidateID)
+		if m == nil || m.Guard == nil {
+			return qcon.ErrInvalid
+		}
 		cur := canonMap[v.Endorsement.CandidateID]
-		if cerr := cur.AdvanceCommitCursor(v.Endorsement.SubtreeSeq, v.Endorsement.CertID, v.Endorsement.LeafIndex); cerr != nil {
+		if cerr := cur.AdvanceCommitCursorWithGeneration(m.Guard.Generation, v.Endorsement.SubtreeSeq, v.Endorsement.CertID, v.Endorsement.LeafIndex); cerr != nil {
 			return cerr
 		}
 	}
@@ -478,6 +574,9 @@ func qconTopicToMsgKind(topic ConsensusVoteTopic) (qcon.MsgKind, error) {
 func (ctx *rollDPoSCtx) verifyQConProposalProof(committee *qcon.CommitteeSnapshot, bp *blockProposal, pqEn qcon.EndorsementV2) (qcon.PolMode, uint32, error) {
 	height := bp.block.Height()
 	blkHash := bp.block.HashBlock()
+	if err := ctx.verifyQConStageTimestamp(height, bp.round, qcon.MsgKindRoundProposal, pqEn.TimestampNano); err != nil {
+		return qcon.PolModeNone, 0, err
+	}
 	if !bp.hasPol {
 		if len(bp.pqProofOfLock) != 0 || len(bp.proofOfLock) != 0 {
 			return qcon.PolModeNone, 0, qcon.ErrInvalid
@@ -510,8 +609,13 @@ func (ctx *rollDPoSCtx) verifyQConProposalProof(committee *qcon.CommitteeSnapsho
 			proof := make([]qcon.Vote, len(bp.pqProofOfLock))
 			for i, en := range bp.pqProofOfLock {
 				kind := qcon.MsgKindProposalVote
-				if bp.polRound >= bp.round || qcon.VerifyVoteStageC(ctx.qconConfig.QConDomain, committee, height, bp.polRound, qcon.MsgKindProposalVote, en.TimestampNano, blkHash, en) != nil {
+				if bp.polRound >= bp.round ||
+					ctx.verifyQConStageTimestamp(height, bp.polRound, qcon.MsgKindProposalVote, en.TimestampNano) != nil ||
+					qcon.VerifyVoteStageC(ctx.qconConfig.QConDomain, committee, height, bp.polRound, qcon.MsgKindProposalVote, en.TimestampNano, blkHash, en) != nil {
 					kind = qcon.MsgKindCommitVote
+				}
+				if err := ctx.verifyQConStageTimestamp(height, bp.polRound, kind, en.TimestampNano); err != nil {
+					return qcon.PolModeLockQuorum, bp.polRound, err
 				}
 				proof[i] = qcon.Vote{
 					Height:       height,
@@ -539,6 +643,9 @@ func (ctx *rollDPoSCtx) verifyQConProposalProof(committee *qcon.CommitteeSnapsho
 	}
 	proof := make([]qcon.Vote, len(bp.pqProofOfLock))
 	for i, en := range bp.pqProofOfLock {
+		if err := ctx.verifyQConStageTimestamp(height, bp.polRound, qcon.MsgKindProposalVote, en.TimestampNano); err != nil {
+			return qcon.PolModeUnlockQuorum, bp.polRound, err
+		}
 		proof[i] = qcon.Vote{
 			Height:       height,
 			Round:        bp.polRound,
@@ -578,6 +685,13 @@ func (ctx *rollDPoSCtx) verifyQConBlockHeader(committee *qcon.CommitteeSnapshot,
 		return qcon.ErrInvalid
 	}
 	tsNano := uint64(blk.Timestamp().UnixNano())
+	round, _, err := committee.RoundInfo(h, tsNano)
+	if err != nil {
+		return err
+	}
+	if err := ctx.verifyQConStageTimestamp(h, round, qcon.MsgKindHeaderMint, tsNano); err != nil {
+		return err
+	}
 	core := blk.Header.HashHeaderCore()
 	if ctx.qconPure(h) {
 		if blk.Header.HasClassicalSignature() || len(blk.Footer.Endorsements()) > 0 {
@@ -611,7 +725,7 @@ func (ctx *rollDPoSCtx) verifyQConBlockHeader(committee *qcon.CommitteeSnapshot,
 			return cerr
 		}
 		cur := canonMap[candID]
-		if cerr := cur.AdvanceCommitCursor(hdrSig.SubtreeSeq, hdrSig.CertID, hdrSig.LeafIndex); cerr != nil {
+		if cerr := cur.AdvanceCommitCursorWithGeneration(m.Guard.Generation, hdrSig.SubtreeSeq, hdrSig.CertID, hdrSig.LeafIndex); cerr != nil {
 			return cerr
 		}
 	}
@@ -707,6 +821,18 @@ func (ctx *rollDPoSCtx) verifyQConBlockFooter(committee *qcon.CommitteeSnapshot,
 	blkHash := blk.HashBlock()
 	pqEns := blk.Footer.PQEndorsements()
 	clEns := blk.Footer.Endorsements()
+	if len(pqEns) == 0 {
+		return qcon.ErrInvalid
+	}
+	footerRound, _, err := committee.RoundInfo(h, pqEns[0].TimestampNano)
+	if err != nil {
+		return err
+	}
+	for _, en := range pqEns {
+		if err := ctx.verifyQConStageTimestamp(h, footerRound, qcon.MsgKindCommitVote, en.TimestampNano); err != nil {
+			return err
+		}
+	}
 	if ctx.qconPure(h) {
 		if len(clEns) > 0 {
 			return qcon.ErrInvalid
@@ -765,8 +891,12 @@ func (ctx *rollDPoSCtx) verifyQConBlockFooter(committee *qcon.CommitteeSnapshot,
 			return err
 		}
 		for _, en := range pqEns {
+			m := committee.Member(en.CandidateID)
+			if m == nil || m.Guard == nil {
+				return qcon.ErrInvalid
+			}
 			cur := canonMap[en.CandidateID]
-			if err := cur.AdvanceCommitCursor(en.SubtreeSeq, en.CertID, en.LeafIndex); err != nil {
+			if err := cur.AdvanceCommitCursorWithGeneration(m.Guard.Generation, en.SubtreeSeq, en.CertID, en.LeafIndex); err != nil {
 				return err
 			}
 		}
@@ -938,7 +1068,24 @@ func (ctx *rollDPoSCtx) readCanonicalQConState() (*qconCanonicalState, bool, err
 	return s, true, nil
 }
 
+func effectiveCursorGen(c candguard.ConsensusCursor) uint64 {
+	if c.Generation > 0 {
+		return c.Generation
+	}
+	if c.HighestSubtreeSeq > 0 {
+		return 1
+	}
+	return 0
+}
+
 func maxConsensusCursor(a, b candguard.ConsensusCursor) candguard.ConsensusCursor {
+	aGen, bGen := effectiveCursorGen(a), effectiveCursorGen(b)
+	if bGen > aGen {
+		return b
+	}
+	if bGen < aGen {
+		return a
+	}
 	if b.HighestSubtreeSeq > a.HighestSubtreeSeq {
 		return b
 	}
@@ -950,28 +1097,33 @@ func maxConsensusCursor(a, b candguard.ConsensusCursor) candguard.ConsensusCurso
 }
 
 func cursorEqual(a, b candguard.ConsensusCursor) bool {
-	return a.HighestSubtreeSeq == b.HighestSubtreeSeq &&
+	return a.Generation == b.Generation &&
+		a.HighestSubtreeSeq == b.HighestSubtreeSeq &&
 		a.CertID == b.CertID &&
 		a.LastFinalizedLeafIndex == b.LastFinalizedLeafIndex &&
 		a.HasFinalizedLeaf == b.HasFinalizedLeaf
 }
 
-func advanceCursorIdempotent(c candguard.ConsensusCursor, seq uint64, certID [32]byte, leaf uint32, idempotent bool) (candguard.ConsensusCursor, error) {
-	if idempotent && c.HighestSubtreeSeq > 0 {
-		if seq < c.HighestSubtreeSeq {
+func advanceCursorIdempotent(c candguard.ConsensusCursor, gen, seq uint64, certID [32]byte, leaf uint32, idempotent bool) (candguard.ConsensusCursor, error) {
+	if idempotent && (c.HighestSubtreeSeq > 0 || c.Generation > 0) {
+		cGen := effectiveCursorGen(c)
+		effectiveGen := gen
+		if effectiveGen == 0 {
+			effectiveGen = cGen
+		}
+		if effectiveGen < cGen {
 			return c, nil
 		}
-		if seq == c.HighestSubtreeSeq && c.CertID == certID && (!c.HasFinalizedLeaf || leaf > c.LastFinalizedLeafIndex) {
-			if err := c.AdvanceCommitCursor(seq, certID, leaf); err != nil {
-				return c, err
+		if effectiveGen == cGen {
+			if seq < c.HighestSubtreeSeq {
+				return c, nil
 			}
-			return c, nil
-		}
-		if seq == c.HighestSubtreeSeq && c.CertID == certID && c.HasFinalizedLeaf && leaf <= c.LastFinalizedLeafIndex {
-			return c, nil
+			if seq == c.HighestSubtreeSeq && c.CertID == certID && c.HasFinalizedLeaf && leaf <= c.LastFinalizedLeafIndex {
+				return c, nil
+			}
 		}
 	}
-	if err := c.AdvanceCommitCursor(seq, certID, leaf); err != nil {
+	if err := c.AdvanceCommitCursorWithGeneration(gen, seq, certID, leaf); err != nil {
 		return c, err
 	}
 	return c, nil
@@ -1063,7 +1215,15 @@ func (ctx *rollDPoSCtx) syncCanonicalCursorsLocked() error {
 			if ctx.qconActive(h) {
 				if sig := hdr.PQSignature(); sig != nil {
 					if cid, hasID := hdr.ProducerCandidateID(); hasID {
-						nextCur, err := advanceCursorIdempotent(state.Cursors[cid], sig.SubtreeSeq, sig.CertID, sig.LeafIndex, true)
+						var gen uint64
+						if ctx.qconConfig.CommitteeProvider != nil {
+							if c, cerr := ctx.qconConfig.CommitteeProvider(h); cerr == nil && c != nil {
+								if m := c.Member(cid); m != nil && m.Guard != nil {
+									gen = m.Guard.Generation
+								}
+							}
+						}
+						nextCur, err := advanceCursorIdempotent(state.Cursors[cid], gen, sig.SubtreeSeq, sig.CertID, sig.LeafIndex, true)
 						if err != nil {
 							return err
 						}
@@ -1184,7 +1344,11 @@ func (ctx *rollDPoSCtx) computeQConCursorTransitionsLocked(committee *qcon.Commi
 		return nil, nil, err
 	}
 	for _, en := range pqEns {
-		nextCur, err := advanceCursorIdempotent(tmp[en.CandidateID], en.SubtreeSeq, en.CertID, en.LeafIndex, idempotent)
+		m := committee.Member(en.CandidateID)
+		if m == nil || m.Guard == nil {
+			return nil, nil, qcon.ErrInvalid
+		}
+		nextCur, err := advanceCursorIdempotent(tmp[en.CandidateID], m.Guard.Generation, en.SubtreeSeq, en.CertID, en.LeafIndex, idempotent)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1193,7 +1357,11 @@ func (ctx *rollDPoSCtx) computeQConCursorTransitionsLocked(committee *qcon.Commi
 	if sig := blk.Header.PQSignature(); sig != nil {
 		if cid, hasID := blk.Header.ProducerCandidateID(); hasID {
 			if cur, exists := tmp[cid]; exists {
-				nextCur, err := advanceCursorIdempotent(cur, sig.SubtreeSeq, sig.CertID, sig.LeafIndex, true)
+				m := committee.Member(cid)
+				if m == nil || m.Guard == nil {
+					return nil, nil, qcon.ErrInvalid
+				}
+				nextCur, err := advanceCursorIdempotent(cur, m.Guard.Generation, sig.SubtreeSeq, sig.CertID, sig.LeafIndex, true)
 				if err != nil {
 					return nil, nil, err
 				}

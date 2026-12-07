@@ -83,14 +83,15 @@ const (
 	_vaultMeta      byte = 12
 	_stakingGuardV2 byte = 13
 	// IIP-66 staking namespace allocation.
-	_candGuard           byte = 14
-	_subtreeCert         byte = 15
-	_consensusCursor     byte = 16
-	_epochCheckpoint     byte = 17
-	_epochCommittee      byte = 18
-	_usedXMSSKey         byte = 19
-	_protectedBucket     byte = 20
-	_protectedBucketMeta byte = 21
+	_candGuard               byte = 14
+	_subtreeCert             byte = 15
+	_consensusCursor         byte = 16
+	_epochCheckpoint         byte = 17
+	_epochCommittee          byte = 18
+	_usedXMSSKey             byte = 19
+	_protectedBucket         byte = 20
+	_protectedBucketMeta     byte = 21
+	_emergencyElectionFreeze byte = 22
 )
 
 // Errors
@@ -565,6 +566,7 @@ func (p *Protocol) slashCandidate(
 	if err != nil {
 		return errors.Wrap(err, "failed to fetch bucket")
 	}
+	prevBucket := copyBucket(bucket)
 	prevWeightedVotes := p.calculateVoteWeight(bucket, true)
 	if bucket.StakedAmount.Cmp(amount) < 0 {
 		return errors.Errorf("amount %s is greater than staked amount %s", amount.String(), bucket.StakedAmount.String())
@@ -585,6 +587,25 @@ func (p *Protocol) slashCandidate(
 	}
 	if err := upsertCandidateAccounting(csm, candidate); err != nil {
 		return errors.Wrap(err, "failed to upsert candidate")
+	}
+	if fCtx, ok := protocol.GetFeatureCtx(ctx); ok && fCtx.EnableQConStageA {
+		freeze, err := loadActiveEmergencyFreeze(csm.SR())
+		if err != nil {
+			return err
+		}
+		if freeze != nil && bucket.Index < freeze.SnapshotBucketCount {
+			cid := candidateID(candidate)
+			hasBonus := freeze.HasFrozenSelfStakeBonus(cid, bucket.Index)
+			prevEligible := p.eligibleBucketVoteWeight(prevBucket, hasBonus, freeze)
+			newEligible := p.eligibleBucketVoteWeight(bucket, hasBonus, freeze)
+			if hasBonus {
+				newBonus := new(big.Int).Sub(newEligible, p.eligibleBucketVoteWeight(bucket, false, freeze))
+				freeze.SetSelfStakeBonus(cid, bucket.Index, newBonus)
+			}
+			if err := adjustFrozenCandidateWeight(csm.SM(), freeze, cid, prevEligible, newEligible); err != nil {
+				return err
+			}
+		}
 	}
 	return csm.CreditBucketPool(amount, false)
 }
@@ -1214,21 +1235,28 @@ func (p *Protocol) ActiveCandidates(ctx context.Context, sr protocol.StateReader
 	list := c.AllCandidates()
 	cand := make(CandidateList, 0, len(list))
 	fCtx := protocol.MustGetFeatureCtx(ctx)
+	freeze, frozen, err := frozenElectionStateForRead(ctx, sr, height)
+	if err != nil {
+		return nil, err
+	}
 	for i := range list {
-		if fCtx.StoreVoteOfNFTBucketIntoView {
+		item := list[i].Clone()
+		if frozen {
+			item.Votes = freeze.VoteFor(candidateID(item))
+		} else if fCtx.StoreVoteOfNFTBucketIntoView {
 			var csVotes *big.Int
-			csVotes, err = p.contractStakingVotesFromView(ctx, list[i].GetIdentifier(), c.BaseView())
+			csVotes, err = p.contractStakingVotesFromView(ctx, item.GetIdentifier(), c.BaseView())
 			if err != nil {
 				return nil, err
 			}
-			list[i].Votes.Add(list[i].Votes, csVotes)
+			item.Votes.Add(item.Votes, csVotes)
 		}
-		active, err := p.isActiveCandidate(ctx, c, list[i])
+		active, err := p.isActiveCandidate(ctx, c, item)
 		if err != nil {
 			return nil, err
 		}
 		if active {
-			cand = append(cand, list[i])
+			cand = append(cand, item)
 		}
 	}
 	return cand.toStateCandidateList(protocol.MustGetFeatureWithHeightCtx(ctx).CandidateWithoutIdentityStorage(height))
@@ -1240,7 +1268,7 @@ func (p *Protocol) ReadState(ctx context.Context, sr protocol.StateReader, metho
 		return p.readVaultState(ctx, sr, string(method), args...)
 	}
 	switch string(method) {
-	case ReadMethodCandidateGuard, ReadMethodCandidateSubtreeCerts, ReadMethodConsensusCursor, ReadMethodEpochCheckpoint:
+	case ReadMethodCandidateGuard, ReadMethodCandidateSubtreeCerts, ReadMethodConsensusCursor, ReadMethodEpochCheckpoint, ReadMethodEmergencyElectionFreeze:
 		return p.readCandidateGuardState(ctx, sr, string(method), args...)
 	}
 	m := iotexapi.ReadStakingDataMethod{}

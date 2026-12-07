@@ -201,12 +201,15 @@ func TestValidate(t *testing.T) {
 	addr := bytes.Repeat([]byte{0x44}, addressLen)
 	zero := make([]byte, addressLen)
 	valid := map[string]*GuardedBucketOp{
-		"unstake":        op(OpUnstake, func(*GuardedBucketOp) {}),
-		"withdraw":       op(OpWithdraw, func(m *GuardedBucketOp) { m.Recipient = addr }),
-		"transfer+clear": op(OpTransfer, func(m *GuardedBucketOp) { m.NewOwner, m.ClearGuard = addr, true }),
-		"transfer+guard": op(OpTransfer, func(m *GuardedBucketOp) { m.NewOwner, m.NewGuard = addr, zeroNewGuard() }),
-		"candidate":      op(OpChangeCandidate, func(m *GuardedBucketOp) { m.CandidateName, m.ExpectedCandidateID = "abc", addr }),
-		"restake":        op(OpRestake, func(m *GuardedBucketOp) { m.Duration, m.AutoStake = 91, true }),
+		"unstake":          op(OpUnstake, func(*GuardedBucketOp) {}),
+		"intent-to-revoke": op(OpIntentToRevoke, func(*GuardedBucketOp) {}),
+		"revoke":           op(OpRevoke, func(*GuardedBucketOp) {}),
+		"endorse":          op(OpEndorse, func(*GuardedBucketOp) {}),
+		"withdraw":         op(OpWithdraw, func(m *GuardedBucketOp) { m.Recipient = addr }),
+		"transfer+clear":   op(OpTransfer, func(m *GuardedBucketOp) { m.NewOwner, m.ClearGuard = addr, true }),
+		"transfer+guard":   op(OpTransfer, func(m *GuardedBucketOp) { m.NewOwner, m.NewGuard = addr, zeroNewGuard() }),
+		"candidate":        op(OpChangeCandidate, func(m *GuardedBucketOp) { m.CandidateName, m.ExpectedCandidateID = "abc", addr }),
+		"restake":          op(OpRestake, func(m *GuardedBucketOp) { m.Duration, m.AutoStake = 91, true }),
 		// Duration 0 is a staking-level question (legacy Restake allows it),
 		// so the guard layer accepts it.
 		"restake-zero": op(OpRestake, func(*GuardedBucketOp) {}),
@@ -227,6 +230,9 @@ func TestValidate(t *testing.T) {
 		"deadline":          op(OpUnstake, func(m *GuardedBucketOp) { m.Deadline = 0 }),
 		"sig":               op(OpUnstake, func(m *GuardedBucketOp) { m.Sig = m.Sig[1:] }),
 		"unknownOp":         op(99, func(*GuardedBucketOp) {}),
+		"endorse+recipient": op(OpEndorse, func(m *GuardedBucketOp) { m.Recipient = addr }),
+		"revoke+candidate":  op(OpRevoke, func(m *GuardedBucketOp) { m.CandidateName, m.ExpectedCandidateID = "abc", addr }),
+		"intent+duration":   op(OpIntentToRevoke, func(m *GuardedBucketOp) { m.Duration = 1 }),
 		"unstake+recipient": op(OpUnstake, func(m *GuardedBucketOp) { m.Recipient = addr }),
 		"unstake+duration":  op(OpUnstake, func(m *GuardedBucketOp) { m.Duration = 1 }),
 		"withdraw-short":    op(OpWithdraw, func(m *GuardedBucketOp) { m.Recipient = addr[1:] }),

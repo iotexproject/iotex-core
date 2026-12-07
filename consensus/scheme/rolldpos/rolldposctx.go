@@ -238,6 +238,18 @@ func NewRollDPoSCtx(
 		enforceRoundLock:     true,
 		qconDualHeight:       math.MaxUint64,
 		qconPureHeight:       math.MaxUint64,
+		stageOffsetFn: func(h uint64, topic ConsensusVoteTopic) (time.Duration, bool) {
+			switch topic {
+			case PROPOSAL:
+				return cfg.AcceptBlockTTL(h), true
+			case LOCK:
+				return cfg.AcceptBlockTTL(h) + cfg.AcceptProposalEndorsementTTL(h), true
+			case COMMIT:
+				return cfg.AcceptBlockTTL(h) + cfg.AcceptProposalEndorsementTTL(h) + cfg.AcceptLockEndorsementTTL(h), true
+			default:
+				return 0, false
+			}
+		},
 	}
 	encodedAddrs := make([]string, 0, len(priKeys))
 	for _, pk := range priKeys {
@@ -1668,7 +1680,8 @@ func (ctx *rollDPoSCtx) checkQConRoundLock(proposal *blockProposal, blkHash []by
 	polVotes := make([]qcon.Vote, len(proposal.pqProofOfLock))
 	allCommit := true
 	for i, en := range proposal.pqProofOfLock {
-		if qcon.VerifyVoteStageC(ctx.qconConfig.QConDomain, committee, height, proposal.polRound, qcon.MsgKindCommitVote, en.TimestampNano, bHash, en) == nil {
+		if ctx.verifyQConStageTimestamp(height, proposal.polRound, qcon.MsgKindCommitVote, en.TimestampNano) == nil &&
+			qcon.VerifyVoteStageC(ctx.qconConfig.QConDomain, committee, height, proposal.polRound, qcon.MsgKindCommitVote, en.TimestampNano, bHash, en) == nil {
 			polVotes[i] = qcon.Vote{Height: height, Round: proposal.polRound, Kind: qcon.MsgKindCommitVote, DocumentHash: bHash, Endorsement: en}
 		} else {
 			allCommit = false
@@ -1678,7 +1691,8 @@ func (ctx *rollDPoSCtx) checkQConRoundLock(proposal *blockProposal, blkHash []by
 	// Check LockQuorum (all PROPOSAL or COMMIT on blkHash, or all COMMIT).
 	isLock := true
 	for _, v := range polVotes {
-		if qcon.VerifyVoteStageC(ctx.qconConfig.QConDomain, committee, height, proposal.polRound, v.Kind, v.Endorsement.TimestampNano, bHash, v.Endorsement) != nil {
+		if ctx.verifyQConStageTimestamp(height, proposal.polRound, v.Kind, v.Endorsement.TimestampNano) != nil ||
+			qcon.VerifyVoteStageC(ctx.qconConfig.QConDomain, committee, height, proposal.polRound, v.Kind, v.Endorsement.TimestampNano, bHash, v.Endorsement) != nil {
 			isLock = false
 			break
 		}
@@ -1714,7 +1728,12 @@ func (ctx *rollDPoSCtx) checkQConRoundLock(proposal *blockProposal, blkHash []by
 
 	// Otherwise check UnlockQuorum (nil PROPOSAL votes at polRound).
 	pouVotes := make([]qcon.Vote, len(proposal.pqProofOfLock))
+	pouTimestampsOK := true
 	for i, en := range proposal.pqProofOfLock {
+		if ctx.verifyQConStageTimestamp(height, proposal.polRound, qcon.MsgKindProposalVote, en.TimestampNano) != nil {
+			pouTimestampsOK = false
+			break
+		}
 		pouVotes[i] = qcon.Vote{
 			Height:       height,
 			Round:        proposal.polRound,
@@ -1723,7 +1742,7 @@ func (ctx *rollDPoSCtx) checkQConRoundLock(proposal *blockProposal, blkHash []by
 			Endorsement:  en,
 		}
 	}
-	if err := qcon.VerifyQuorumStageC(ctx.qconConfig.QConDomain, committee, height, proposal.polRound, qcon.MsgKindProposalVote, qcon.NilDocumentHash, pouVotes, 0); err == nil {
+	if pouTimestampsOK && qcon.VerifyQuorumStageC(ctx.qconConfig.QConDomain, committee, height, proposal.polRound, qcon.MsgKindProposalVote, qcon.NilDocumentHash, pouVotes, 0) == nil {
 		if !ctx.qconPure(height) {
 			if err := ctx.verifyStageBPolPairing(committee, ctx.roundCalc, proposal, qcon.PolModeUnlockQuorum); err != nil {
 				return _keepLock, 0, 0, err
@@ -1781,15 +1800,23 @@ func (ctx *rollDPoSCtx) verifyStageBPolPairing(
 		}
 		switch polMode {
 		case qcon.PolModeUnlockQuorum:
+			if err := ctx.verifyQConStageTimestamp(height, proposal.polRound, qcon.MsgKindProposalVote, pqEn.TimestampNano); err != nil {
+				return err
+			}
 			if err := qcon.VerifyVoteStageC(ctx.qconConfig.QConDomain, committee, height, proposal.polRound, qcon.MsgKindProposalVote, pqEn.TimestampNano, qcon.NilDocumentHash, pqEn); err != nil {
 				return err
 			}
 			pqByCand[pqEn.CandidateID] = pairedPQ{en: pqEn, topic: PROPOSAL, doc: nil}
 		case qcon.PolModeLockQuorum:
-			if qcon.VerifyVoteStageC(ctx.qconConfig.QConDomain, committee, height, proposal.polRound, qcon.MsgKindCommitVote, pqEn.TimestampNano, bHash, pqEn) == nil {
+			if ctx.verifyQConStageTimestamp(height, proposal.polRound, qcon.MsgKindCommitVote, pqEn.TimestampNano) == nil &&
+				qcon.VerifyVoteStageC(ctx.qconConfig.QConDomain, committee, height, proposal.polRound, qcon.MsgKindCommitVote, pqEn.TimestampNano, bHash, pqEn) == nil {
 				pqByCand[pqEn.CandidateID] = pairedPQ{en: pqEn, topic: COMMIT, doc: bHash[:]}
-			} else if err := qcon.VerifyVoteStageC(ctx.qconConfig.QConDomain, committee, height, proposal.polRound, qcon.MsgKindProposalVote, pqEn.TimestampNano, bHash, pqEn); err == nil {
-				pqByCand[pqEn.CandidateID] = pairedPQ{en: pqEn, topic: PROPOSAL, doc: bHash[:]}
+			} else if err := ctx.verifyQConStageTimestamp(height, proposal.polRound, qcon.MsgKindProposalVote, pqEn.TimestampNano); err == nil {
+				if err := qcon.VerifyVoteStageC(ctx.qconConfig.QConDomain, committee, height, proposal.polRound, qcon.MsgKindProposalVote, pqEn.TimestampNano, bHash, pqEn); err == nil {
+					pqByCand[pqEn.CandidateID] = pairedPQ{en: pqEn, topic: PROPOSAL, doc: bHash[:]}
+				} else {
+					return err
+				}
 			} else {
 				return err
 			}
@@ -1937,7 +1964,21 @@ func (ctx *rollDPoSCtx) verifyVote(
 		if pqEn == nil {
 			return blkHash, errors.New("missing IIP-66 PQ vote endorsement")
 		}
-		if err := ctx.round.AddVoteEndorsementQCon(vote, consensusMsg.Endorsement(), pqEn, ctx.qconPure(ctx.round.Height())); err != nil {
+		kind, err := qconTopicToMsgKind(vote.Topic())
+		if err != nil {
+			return blkHash, err
+		}
+		if err := ctx.verifyQConStageTimestamp(ctx.round.Height(), vote.Round(), kind, pqEn.TimestampNano); err != nil {
+			return blkHash, err
+		}
+		pure := ctx.qconPure(ctx.round.Height())
+		if !pure {
+			clEn := consensusMsg.Endorsement()
+			if clEn == nil || clEn.Timestamp().UnixNano() < 0 || uint64(clEn.Timestamp().UnixNano()) != pqEn.TimestampNano {
+				return blkHash, errors.New("Stage B vote requires matching classical and PQ timestamps")
+			}
+		}
+		if err := ctx.round.AddVoteEndorsementQCon(vote, consensusMsg.Endorsement(), pqEn, pure); err != nil {
 			return blkHash, err
 		}
 		ctx.loggerWithStats().Debug(

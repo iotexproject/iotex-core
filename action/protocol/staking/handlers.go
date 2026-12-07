@@ -686,6 +686,9 @@ func (p *Protocol) handleDepositToStake(ctx context.Context, act *action.Deposit
 	if err := accountutil.StoreAccount(csm.SM(), actionCtx.Caller, depositor); err != nil {
 		return log, nil, errors.Wrapf(err, "failed to store account %s", actionCtx.Caller.String())
 	}
+	if err := p.recordExcludedDepositIfFrozen(ctx, csm.SM(), bucket.Index, act.Amount()); err != nil {
+		return log, nil, err
+	}
 	log.AddAddress(actionCtx.Caller)
 
 	return log, []*action.TransactionLog{

@@ -1341,6 +1341,7 @@ func TestQConWireE2E24ValidatorsStagesABC(t *testing.T) {
 	require.NoError(t, err)
 	defer usedReplayTree.Close()
 
+	commitTS9 := h9TS.Add(syncNode.ctx.AcceptBlockTTL(tipH+1) + syncNode.ctx.AcceptProposalEndorsementTTL(tipH+1) + syncNode.ctx.AcceptLockEndorsementTTL(tipH+1))
 	for _, i := range signIdx {
 		leaf := uint32(2600 + i)
 		signerTree := mat.xmssTrees[i]
@@ -1349,7 +1350,7 @@ func TestQConWireE2E24ValidatorsStagesABC(t *testing.T) {
 			leaf = hdr6ForRecovery.PQSignature().LeafIndex
 			signerTree = usedReplayTree
 		}
-		tr, err := qcon.VoteMsgTranscript(mat.domain, mat.certs[i].CertID(), tipH+1, r9, qcon.MsgKindCommitVote, uint64(h9TS.UnixNano()), regressedHash)
+		tr, err := qcon.VoteMsgTranscript(mat.domain, mat.certs[i].CertID(), tipH+1, r9, qcon.MsgKindCommitVote, uint64(commitTS9.UnixNano()), regressedHash)
 		require.NoError(t, err)
 		sigBytes, err := signerTree.SignAt(leaf, tr)
 		require.NoError(t, err)
@@ -1359,13 +1360,13 @@ func TestQConWireE2E24ValidatorsStagesABC(t *testing.T) {
 				CertID:        mat.certs[i].CertID(),
 				SubtreeSeq:    mat.certs[i].SubtreeSeq,
 				LeafIndex:     leaf,
-				TimestampNano: uint64(h9TS.UnixNano()),
+				TimestampNano: uint64(commitTS9.UnixNano()),
 			},
 		}
 		copy(en.XMSSSignature[:], sigBytes)
 		regressedPQs = append(regressedPQs, en)
 	}
-	require.NoError(t, regressedBlk.FinalizeQCon(nil, regressedPQs, nil, h9TS))
+	require.NoError(t, regressedBlk.FinalizeQCon(nil, regressedPQs, nil, commitTS9))
 	// Verify Vote check rejects regressed leaf BEFORE it can enter a quorum.
 	err = syncNode.ctx.VerifyQConVote(qcon.Vote{
 		Height:       tipH + 1,

@@ -27,6 +27,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rolldpos"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/staking"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 	"github.com/iotexproject/iotex-core/v2/pkg/prometheustimer"
@@ -208,6 +209,13 @@ func (sc *stakingCommittee) CalculateCandidatesByHeight(ctx context.Context, sr 
 	rp := rolldpos.MustGetProtocol(protocol.MustGetRegistry(ctx))
 	// convert to epoch start height
 	if !featureCtx.EnableNativeStaking(rp.GetEpochHeight(rp.GetEpochNum(height))) {
+		return filterQConReadyCandidates(ctx, sr, sc.filterCandidates(cand), height, 0)
+	}
+	frozen, ferr := staking.IsEmergencyElectionFrozen(ctx, sr, height)
+	if ferr != nil {
+		return nil, ferr
+	}
+	if frozen {
 		return filterQConReadyCandidates(ctx, sr, sc.filterCandidates(cand), height, 0)
 	}
 	// native staking using contract starts from Cook

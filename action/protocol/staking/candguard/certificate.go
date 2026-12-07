@@ -11,7 +11,10 @@ import (
 	"encoding/binary"
 )
 
-const SubtreeCertSize = 16334
+const (
+	SubtreeCertSize          = 16334
+	MaxSubtreeSeqJump uint64 = 65536
+)
 
 // Certificate is the fixed IIP-66 certificate, independent of protobuf storage.
 type Certificate struct {

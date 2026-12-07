@@ -536,13 +536,117 @@ type Proposal struct {
 	PolMode                    PolMode
 	PolDigest                  [32]byte
 	ProofOfLock, ProofOfUnlock []Vote
+	InlineCerts                []*SubtreeCert
 	Endorsement                EndorsementV2
+}
+
+func (c *CommitteeSnapshot) verifyVoteWithCert(domain [32]byte, m *CommitteeMember, cert *SubtreeCert, height uint64, round uint32, kind MsgKind, ts uint64, doc [32]byte, en EndorsementV2) error {
+	if !m.HasValidConsensusKey() || cert == nil || en.TimestampNano != ts {
+		return ErrInvalid
+	}
+	if cert.CandidateID != m.CandidateID || cert.SubtreeSeq != en.SubtreeSeq ||
+		cert.Generation != m.Guard.Generation || cert.SubtreeSeq < m.Guard.MinSubtreeSeqFloor ||
+		c.Epoch < cert.StartEpoch || c.Epoch > cert.EndEpoch || cert.CertID() != en.CertID {
+		return ErrInvalid
+	}
+	if (cert.SignerRole == SignerRoleRoot && m.Guard.RootAlgID != pqcrypto.AlgSLHDSA192s) ||
+		(cert.SignerRole == SignerRoleSubroot && m.Guard.SubRootAlgID != pqcrypto.AlgSLHDSA192s) {
+		return ErrInvalid
+	}
+	enBytes, e := en.MarshalBinary()
+	if e != nil {
+		return e
+	}
+	voteKey := voteVerifyCacheKey(domain, c.Epoch, m, height, round, kind, ts, doc, enBytes)
+	if _, ok := globalValidVoteCache.get(voteKey); ok {
+		if _, e := verifyCertRoleCachedOrVerify(domain, cert, m, c.Epoch); e == nil {
+			return nil
+		}
+	}
+	pk, e := verifyCertRoleCachedOrVerify(domain, cert, m, c.Epoch)
+	if e != nil {
+		return e
+	}
+	msg, e := VoteMsgTranscript(domain, en.CertID, height, round, kind, ts, doc)
+	if e != nil {
+		return e
+	}
+	voteXMSSVerifyCount.Add(1)
+	if !xmss.Verify(pk, msg, en.XMSSSignature[:]) {
+		return ErrInvalid
+	}
+	globalValidVoteCache.put(voteKey, struct{}{})
+	return nil
+}
+
+func (c *CommitteeSnapshot) verifyAndAttachInlineCerts(domain [32]byte, inline []*SubtreeCert) (*CommitteeSnapshot, error) {
+	if len(inline) == 0 {
+		return c, nil
+	}
+	overlay := *c
+	overlay.Members = make([]CommitteeMember, len(c.Members))
+	copy(overlay.Members, c.Members)
+	idxByCand := make(map[[20]byte]int, len(overlay.Members))
+	copiedCerts := make([]bool, len(overlay.Members))
+	for i := range overlay.Members {
+		idxByCand[overlay.Members[i].CandidateID] = i
+	}
+	seenInline := make(map[[32]byte]struct{}, len(inline))
+	for _, cert := range inline {
+		if cert == nil || !cert.validFields() {
+			return nil, ErrInvalid
+		}
+		cid := cert.CertID()
+		if _, dup := seenInline[cid]; dup {
+			return nil, ErrInvalid
+		}
+		seenInline[cid] = struct{}{}
+		memberIdx, ok := idxByCand[cert.CandidateID]
+		if !ok {
+			return nil, ErrInvalid
+		}
+		m := &overlay.Members[memberIdx]
+		if !m.HasValidConsensusKey() ||
+			cert.Generation != m.Guard.Generation ||
+			cert.SubtreeSeq < m.Guard.MinSubtreeSeqFloor ||
+			c.Epoch < cert.StartEpoch || c.Epoch > cert.EndEpoch {
+			return nil, ErrInvalid
+		}
+		if (cert.SignerRole == SignerRoleRoot && m.Guard.RootAlgID != pqcrypto.AlgSLHDSA192s) ||
+			(cert.SignerRole == SignerRoleSubroot && m.Guard.SubRootAlgID != pqcrypto.AlgSLHDSA192s) {
+			return nil, ErrInvalid
+		}
+		if _, err := verifyCertRoleCachedOrVerify(domain, cert, m, c.Epoch); err != nil {
+			return nil, ErrInvalid
+		}
+		exists := false
+		for _, existing := range m.SubtreeCerts {
+			if existing != nil && existing.CertID() == cid {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			if !copiedCerts[memberIdx] {
+				m.SubtreeCerts = append([]*SubtreeCert(nil), m.SubtreeCerts...)
+				copiedCerts[memberIdx] = true
+			}
+			m.SubtreeCerts = append(m.SubtreeCerts, cert)
+		}
+	}
+	return &overlay, nil
 }
 
 // VerifyProposalStageC verifies transferable evidence. The caller must enforce
 // its local lock: a NONE proposal cannot release it, and an unlock proof must
 // be strictly newer than that lock's round.
 func VerifyProposalStageC(domain [32]byte, c *CommitteeSnapshot, p Proposal, workers int) error {
+	if e := c.Validate(); e != nil {
+		return e
+	}
+	if e := VerifyHeightWindow(p.Height, c.StartHeight, c.EndHeight); e != nil {
+		return e
+	}
 	var proof []Vote
 	switch p.PolMode {
 	case PolModeNone:
@@ -586,9 +690,6 @@ func VerifyProposalStageC(domain [32]byte, c *CommitteeSnapshot, p Proposal, wor
 		if p.PolMode == PolModeLockQuorum && r >= p.Round && !allCommit {
 			return ErrInvalid
 		}
-		if e := verifyVotes(domain, c, proof, workers); e != nil {
-			return e
-		}
 	}
 	tuples := make([]PolTuple, len(proof))
 	for i, v := range proof {
@@ -609,7 +710,49 @@ func VerifyProposalStageC(domain [32]byte, c *CommitteeSnapshot, p Proposal, wor
 	if e != nil || r != p.Round {
 		return ErrInvalid
 	}
-	return VerifyVoteStageC(domain, c, p.Height, p.Round, MsgKindRoundProposal, p.Endorsement.TimestampNano, doc, p.Endorsement)
+	proposer := c.Member(p.Endorsement.CandidateID)
+	if !proposer.HasValidConsensusKey() {
+		return ErrInvalid
+	}
+	var proposerCert *SubtreeCert
+	findMatchingCert := func(certs []*SubtreeCert) (*SubtreeCert, error) {
+		var matched *SubtreeCert
+		for _, v := range certs {
+			if v == nil || v.CandidateID != proposer.CandidateID || v.SubtreeSeq != p.Endorsement.SubtreeSeq ||
+				v.Generation != proposer.Guard.Generation || v.SubtreeSeq < proposer.Guard.MinSubtreeSeqFloor ||
+				c.Epoch < v.StartEpoch || c.Epoch > v.EndEpoch {
+				continue
+			}
+			if v.CertID() == p.Endorsement.CertID {
+				if matched != nil {
+					return nil, ErrInvalid
+				}
+				matched = v
+			}
+		}
+		return matched, nil
+	}
+	if proposerCert, e = findMatchingCert(proposer.SubtreeCerts); e != nil {
+		return e
+	}
+	if proposerCert == nil && len(p.InlineCerts) > 0 {
+		if proposerCert, e = findMatchingCert(p.InlineCerts); e != nil {
+			return e
+		}
+	}
+	// Verify the proposer's certificate and outer ROUND_PROPOSAL signature FIRST
+	// before checking any additional inline certificates or PoL/PoU votes.
+	if e := c.verifyVoteWithCert(domain, proposer, proposerCert, p.Height, p.Round, MsgKindRoundProposal, p.Endorsement.TimestampNano, doc, p.Endorsement); e != nil {
+		return e
+	}
+	overlay, e := c.verifyAndAttachInlineCerts(domain, p.InlineCerts)
+	if e != nil {
+		return e
+	}
+	if p.PolMode != PolModeNone {
+		return verifyVotes(domain, overlay, proof, workers)
+	}
+	return nil
 }
 
 // AdvanceCursorsFromCommits verifies the entire quorum and stages every update
@@ -624,8 +767,12 @@ func AdvanceCursorsFromCommits(domain [32]byte, c *CommitteeSnapshot, height uin
 	next := make([]candguard.ConsensusCursor, len(votes))
 	for i, v := range votes {
 		en := v.Endorsement
+		m := c.Member(en.CandidateID)
+		if m == nil || m.Guard == nil {
+			return ErrInvalid
+		}
 		next[i] = cursors[en.CandidateID]
-		if e := next[i].AdvanceCommitCursor(en.SubtreeSeq, en.CertID, en.LeafIndex); e != nil {
+		if e := next[i].AdvanceCommitCursorWithGeneration(m.Guard.Generation, en.SubtreeSeq, en.CertID, en.LeafIndex); e != nil {
 			return e
 		}
 	}

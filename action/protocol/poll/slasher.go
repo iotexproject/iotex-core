@@ -183,7 +183,7 @@ func (sh *Slasher) freezeQConReadyForEpoch(ctx context.Context, sm protocol.Stat
 		}
 		return err
 	}
-	readyList, err := buildQConReadyList(sm, cands)
+	readyList, err := buildQConReadyList(ctx, sm, cands, epochStartHeight)
 	if err != nil {
 		return err
 	}
@@ -217,7 +217,7 @@ func (sh *Slasher) resolveFrozenOrBoundaryQConReadySet(
 		return candidateReadyMap(readyList), nil
 	}
 	if readFromNext {
-		liveReady, err := buildQConReadyList(sr, cands)
+		liveReady, err := buildQConReadyList(ctx, sr, cands, srHeight)
 		if err != nil {
 			return nil, err
 		}
@@ -236,7 +236,7 @@ func (sh *Slasher) resolveFrozenOrBoundaryQConReadySet(
 			dualBoundary = g.QConDualBlockHeight - 1
 		}
 		if srHeight >= dualBoundary && srHeight <= g.QConDualBlockHeight {
-			liveReady, err := buildQConReadyList(sr, cands)
+			liveReady, err := buildQConReadyList(ctx, sr, cands, srHeight)
 			if err != nil {
 				return nil, err
 			}

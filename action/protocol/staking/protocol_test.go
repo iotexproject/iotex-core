@@ -56,6 +56,7 @@ func TestProtocol(t *testing.T) {
 	r.Equal(byte(19), _usedXMSSKey)
 	r.Equal(byte(20), _protectedBucket)
 	r.Equal(byte(21), _protectedBucketMeta)
+	r.Equal(byte(22), _emergencyElectionFreeze)
 
 	ctrl := gomock.NewController(t)
 	sm := testdb.NewMockStateManager(ctrl)

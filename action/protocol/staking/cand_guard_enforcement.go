@@ -227,6 +227,9 @@ func (csm *candSM) PutState(v interface{}, opts ...protocol.StateOption) (uint64
 			return 0, err
 		}
 	}
+	if cfg.Namespace == _stakingNameSpace && len(cfg.Key) == 1 && cfg.Key[0] == _emergencyElectionFreeze {
+		return 0, candguard.ErrCandidateGuarded
+	}
 	if cfg.Namespace == _stakingNameSpace && len(cfg.Key) == 9 {
 		index := binary.BigEndian.Uint64(cfg.Key[1:])
 		switch cfg.Key[0] {
@@ -270,6 +273,9 @@ func (csm *candSM) DelState(opts ...protocol.StateOption) (uint64, error) {
 		if err := csm.rejectCandidateMutation(csm.GetByIdentifier(id)); err != nil {
 			return 0, err
 		}
+	}
+	if cfg.Namespace == _stakingNameSpace && len(cfg.Key) == 1 && cfg.Key[0] == _emergencyElectionFreeze {
+		return 0, candguard.ErrCandidateGuarded
 	}
 	if cfg.Namespace == _stakingNameSpace && len(cfg.Key) == 9 && (cfg.Key[0] == _bucket || cfg.Key[0] == _endorsement) {
 		entry, err := protectedCandidateBucket(csm.StateManager, binary.BigEndian.Uint64(cfg.Key[1:]))

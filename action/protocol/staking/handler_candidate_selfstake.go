@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 
+	"github.com/iotexproject/iotex-address/address"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/pkg/errors"
 
@@ -31,10 +32,6 @@ func (p *Protocol) handleCandidateActivate(ctx context.Context, act *action.Cand
 	if rErr != nil {
 		return log, nil, rErr
 	}
-	// a guarded bucket must never become a self-stake bucket (IIP §3)
-	if err := p.rejectGuardedBucket(ctx, csm, act.BucketID()); err != nil {
-		return log, nil, err
-	}
 	// caller must be the owner of a candidate
 	cand := csm.GetByOwner(actCtx.Caller)
 	if cand == nil {
@@ -42,6 +39,20 @@ func (p *Protocol) handleCandidateActivate(ctx context.Context, act *action.Cand
 	}
 	if err := rejectCandidateGuard(ctx, csm, cand); err != nil {
 		return log, nil, err
+	}
+	if featureCtx.EnableQConStageA && !address.Equal(bucket.Owner, cand.Owner) {
+		protected, perr := protectedCandidateBucket(csm.SR(), act.BucketID())
+		if perr != nil {
+			return log, nil, perr
+		}
+		if protected != nil {
+			return log, nil, errors.New("bucket is protected by another candidate guard")
+		}
+	} else {
+		// a guarded bucket owned by the candidate must never become a self-stake bucket (IIP §3)
+		if err := p.rejectGuardedBucket(ctx, csm, act.BucketID()); err != nil {
+			return log, nil, err
+		}
 	}
 
 	if err := p.validateBucketSelfStake(ctx, csm, NewEndorsementStateManager(csm.SM()), bucket, cand); err != nil {

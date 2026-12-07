@@ -14,6 +14,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-address/address"
@@ -38,6 +39,45 @@ type releaseSelfStakePlan struct {
 	migrateBG   *bucketguard.Guard
 	change      bucketChange
 	withdrawLog *action.TransactionLog
+	preBucket   *VoteBucket
+}
+
+func addProtectedBucketToRecord(g *CandidateGuardRecord, idx uint64) {
+	for _, i := range g.ProtectedSelfStakeBuckets {
+		if i == idx {
+			return
+		}
+	}
+	g.ProtectedSelfStakeBuckets = append(g.ProtectedSelfStakeBuckets, idx)
+	sort.Slice(g.ProtectedSelfStakeBuckets, func(i, j int) bool { return g.ProtectedSelfStakeBuckets[i] < g.ProtectedSelfStakeBuckets[j] })
+}
+
+func removeProtectedBucketFromRecord(g *CandidateGuardRecord, idx uint64) bool {
+	filtered := make([]uint64, 0, len(g.ProtectedSelfStakeBuckets))
+	removed := false
+	for _, i := range g.ProtectedSelfStakeBuckets {
+		if i == idx {
+			removed = true
+			continue
+		}
+		filtered = append(filtered, i)
+	}
+	g.ProtectedSelfStakeBuckets = filtered
+	return removed
+}
+
+func removeProtectedThirdPartyBucket(sm protocol.StateManager, cid [20]byte, bucketIndex uint64) error {
+	g, err := ReadCandidateGuard(sm, cid)
+	if errors.Cause(err) == state.ErrStateNotExist {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if removeProtectedBucketFromRecord(g, bucketIndex) {
+		return PutCandidateGuard(sm, cid, g)
+	}
+	return nil
 }
 
 func qconDomain(ctx context.Context) [32]byte {
@@ -103,7 +143,23 @@ func (p *Protocol) ApplyBindCandidateGuard(ctx context.Context, csm CandidateSta
 		if entry != nil {
 			return nil, candguard.ErrGuardScope
 		}
-		g.ProtectedSelfStakeBuckets = []uint64{c.SelfStakeBucketIdx}
+		selfStakeBucket, err := csm.NativeBucket(c.SelfStakeBucketIdx)
+		if err != nil {
+			return nil, err
+		}
+		isOwnerSelfStake := address.Equal(selfStakeBucket.Owner, c.Owner)
+		bg, err := getBucketGuard(csm.SR(), c.SelfStakeBucketIdx)
+		if err != nil {
+			return nil, err
+		}
+		if isOwnerSelfStake && bg.IsGuarded() {
+			return nil, candguard.ErrGuardScope
+		}
+		// Only protect a third-party endorsed self-stake bucket if the endorser
+		// has explicitly bound a PQ BucketGuard; otherwise retain normal ECDSA revocation.
+		if isOwnerSelfStake || bg.IsGuarded() {
+			g.ProtectedSelfStakeBuckets = []uint64{c.SelfStakeBucketIdx}
+		}
 	}
 	if m.RewardRoutingLocked {
 		g.Routing, err = p.effectiveCandidateRouting(ctx, csm, c)
@@ -154,6 +210,30 @@ func (p *Protocol) applyGuardedCandidateOpWithLogs(ctx context.Context, csm Cand
 	if err := m.Validate(); err != nil {
 		return nil, nil, err
 	}
+	if m.Op == candguard.OpEmergencyElectionFreeze {
+		height := protocol.MustGetBlockCtx(ctx).BlockHeight
+		if len(m.Sponsor) > 0 && !bytes.Equal(m.Sponsor, protocol.MustGetActionCtx(ctx).Caller.Bytes()) {
+			return nil, nil, candguard.ErrGuardScope
+		}
+		if m.AnchorHeight > 0 {
+			if m.AnchorHeight > height || height > m.Deadline || m.Deadline-m.AnchorHeight > candguard.MaxDeadlineWindow {
+				return nil, nil, candguard.ErrGuardMismatch
+			}
+			h, herr := anchorBlockHash(ctx)(m.AnchorHeight)
+			if herr != nil {
+				return nil, nil, herr
+			}
+			if h != m.AnchorHash {
+				return nil, nil, candguard.ErrGuardMismatch
+			}
+		}
+		var payload candguard.EmergencyElectionFreezePayload
+		if err := payload.UnmarshalBinary(m.FreezePayload); err != nil {
+			return nil, nil, err
+		}
+		logs, err := p.ApplyEmergencyElectionFreeze(ctx, csm, &payload)
+		return logs, nil, err
+	}
 	id, err := address.FromBytes(m.CandidateID[:])
 	if err != nil {
 		return nil, nil, err
@@ -183,9 +263,16 @@ func (p *Protocol) applyGuardedCandidateOpWithLogs(ctx context.Context, csm Cand
 		return nil, nil, err
 	}
 	oldOwner := c.Owner
+	preTransferClearedSelfStake := uint64(candidateNoSelfStakeBucketIndex)
+	if m.Op == candguard.OpTransferOwnership && c.isSelfStakeBucketSettled() {
+		preTransferClearedSelfStake = c.SelfStakeBucketIdx
+	}
 	releasePlan, err := p.prepareCandidateGuardEffect(ctx, csm, c, next, m)
 	if err != nil {
 		return nil, nil, err
+	}
+	if m.Op != candguard.OpTransferOwnership || c.isSelfStakeBucketSettled() {
+		preTransferClearedSelfStake = candidateNoSelfStakeBucketIndex
 	}
 	if err = uniqueCandidateKeys(csm.SR(), m.CandidateID, next.RootPubKey, next.ConsensusSubRootPK); err != nil {
 		return nil, nil, err
@@ -199,7 +286,7 @@ func (p *Protocol) applyGuardedCandidateOpWithLogs(ctx context.Context, csm Cand
 		return nil, nil, err
 	}
 	if m.Op == candguard.OpPublishSubtreeCert {
-		if err = p.publishCandidateCertificate(ctx, csm, m, cur); err != nil {
+		if err = p.publishCandidateCertificate(ctx, csm, m, next); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -208,6 +295,9 @@ func (p *Protocol) applyGuardedCandidateOpWithLogs(ctx context.Context, csm Cand
 	}
 	next.Nonce++
 	if err = PutCandidateGuard(csm.SM(), m.CandidateID, next); err != nil {
+		return nil, nil, err
+	}
+	if err = p.updateEmergencyFreezeForCandidateOp(csm, m, c, preTransferClearedSelfStake, releasePlan); err != nil {
 		return nil, nil, err
 	}
 	if releasePlan != nil {
@@ -226,6 +316,329 @@ func (p *Protocol) applyGuardedCandidateOpWithLogs(ctx context.Context, csm Cand
 		}
 	}
 	return p.candidateGuardEvent(ctx, m.CandidateID, m.Op, cur.Generation, cur.Nonce, next, oldOwner, c.Owner), tLogs, nil
+}
+
+func (p *Protocol) updateEmergencyFreezeForCandidateOp(
+	csm CandidateStateManager,
+	m *candguard.GuardedCandidateOp,
+	updatedCand *Candidate,
+	preTransferClearedSelfStake uint64,
+	releasePlan *releaseSelfStakePlan,
+) error {
+	freeze, err := loadActiveEmergencyFreeze(csm.SM())
+	if err != nil || freeze == nil || !freeze.IsPreFreezeCandidate(m.CandidateID) {
+		return err
+	}
+	switch m.Op {
+	case candguard.OpTransferOwnership:
+		if preTransferClearedSelfStake != candidateNoSelfStakeBucketIndex &&
+			freeze.HasFrozenSelfStakeBonus(m.CandidateID, preTransferClearedSelfStake) {
+			_, oldBonus := freeze.TakeSelfStakeBonus(m.CandidateID)
+			freeze.SubVote(m.CandidateID, oldBonus)
+			return PutEmergencyElectionFreeze(csm.SM(), freeze)
+		}
+	case candguard.OpActivateSelfStake:
+		_, oldBonus := freeze.TakeSelfStakeBonus(m.CandidateID)
+		if oldBonus.Sign() > 0 {
+			freeze.SubVote(m.CandidateID, oldBonus)
+		}
+		if updatedCand != nil && updatedCand.isSelfStakeBucketSettled() {
+			newB, err := csm.NativeBucket(m.SelfStakeBucketIndex)
+			if err != nil {
+				return err
+			}
+			if newB.Index < freeze.SnapshotBucketCount {
+				newBonus := new(big.Int).Sub(p.eligibleBucketVoteWeight(newB, true, freeze), p.eligibleBucketVoteWeight(newB, false, freeze))
+				if newBonus.Sign() > 0 {
+					freeze.AddVote(m.CandidateID, newBonus)
+					freeze.SetSelfStakeBonus(m.CandidateID, newB.Index, newBonus)
+				}
+			}
+		}
+		return PutEmergencyElectionFreeze(csm.SM(), freeze)
+	case candguard.OpDeactivate:
+		if m.DeactivateOp == 1 {
+			_, bonus := freeze.TakeSelfStakeBonus(m.CandidateID)
+			if bonus.Sign() > 0 {
+				freeze.SubVote(m.CandidateID, bonus)
+				return PutEmergencyElectionFreeze(csm.SM(), freeze)
+			}
+		}
+	case candguard.OpReleaseSelfStake:
+		if releasePlan != nil && releasePlan.migrateBG != nil && releasePlan.index < freeze.SnapshotBucketCount {
+			freeze.AddPreFreezeBucket(releasePlan.index)
+			return PutEmergencyElectionFreeze(csm.SM(), freeze)
+		}
+		if releasePlan != nil && releasePlan.preBucket != nil && releasePlan.preBucket.Index < freeze.SnapshotBucketCount {
+			switch ch := releasePlan.change.(type) {
+			case *restakeChange:
+				oldW := p.eligibleBucketVoteWeight(releasePlan.preBucket, false, freeze)
+				newW := p.eligibleBucketVoteWeight(ch.bucket, false, freeze)
+				return adjustFrozenCandidateWeight(csm.SM(), freeze, m.CandidateID, oldW, newW)
+			case *unstakeChange:
+				oldW := p.eligibleBucketVoteWeight(releasePlan.preBucket, false, freeze)
+				return adjustFrozenCandidateWeight(csm.SM(), freeze, m.CandidateID, oldW, big.NewInt(0))
+			}
+		}
+	}
+	return nil
+}
+
+// ApplyEmergencyElectionFreeze verifies a 17/24 epoch committee quorum proof and
+// freezes candidate election weights at the current block height.
+func (p *Protocol) ApplyEmergencyElectionFreeze(
+	ctx context.Context,
+	csm CandidateStateManager,
+	payload *candguard.EmergencyElectionFreezePayload,
+) (logs []*action.Log, result error) {
+	featureCtx := protocol.MustGetFeatureCtx(ctx)
+	if !featureCtx.EnableQConStageA {
+		return nil, candguard.ErrGuardScope
+	}
+	concrete, ok := csm.(*candSM)
+	if !ok || !concrete.candidateGuardEnforced {
+		return nil, candguard.ErrGuardScope
+	}
+	snapshot := csm.SM().Snapshot()
+	center := concrete.candCenter.Clone()
+	defer func() {
+		if result != nil {
+			logs = nil
+			concrete.candCenter = center
+			if rerr := csm.SM().Revert(snapshot); rerr != nil {
+				result = errors.Wrap(rerr, "emergency election freeze revert")
+			}
+		}
+	}()
+	if payload == nil {
+		return nil, candguard.ErrGuardScope
+	}
+	if _, err := payload.MarshalBinary(); err != nil {
+		return nil, err
+	}
+	existing, err := loadActiveEmergencyFreeze(csm.SR())
+	if err != nil {
+		return nil, err
+	}
+	if existing != nil {
+		return nil, candguard.ErrGuardMismatch
+	}
+	if err := p.ensureEpochCommitteeFrozenForHandle(ctx, csm); err != nil {
+		return nil, err
+	}
+	rp := rolldpos.FindProtocol(protocol.MustGetRegistry(ctx))
+	if rp == nil {
+		return nil, errors.New("missing epoch protocol")
+	}
+	blkHeight := protocol.MustGetBlockCtx(ctx).BlockHeight
+	curEpoch := rp.GetEpochNum(blkHeight)
+	if curEpoch == 0 || payload.TriggerEpoch != curEpoch {
+		return nil, candguard.ErrGuardMismatch
+	}
+	var rec *EpochCommitteeRecord
+	switch payload.CommitteeEpoch {
+	case curEpoch:
+		rec, err = ReadEpochCommittee(csm.SR(), curEpoch)
+		if errors.Cause(err) == state.ErrStateNotExist {
+			return nil, candguard.ErrGuardMismatch
+		}
+		if err != nil {
+			return nil, err
+		}
+	case curEpoch - 1:
+		if curEpoch <= 1 {
+			return nil, candguard.ErrGuardScope
+		}
+		if _, cerr := ReadEpochCommittee(csm.SR(), curEpoch); cerr == nil {
+			// Current epoch's committee is already frozen; stale previous-epoch quorum is rejected.
+			return nil, candguard.ErrGuardMismatch
+		} else if errors.Cause(cerr) != state.ErrStateNotExist {
+			return nil, cerr
+		}
+		rec, err = ReadEpochCommittee(csm.SR(), payload.CommitteeEpoch)
+		if errors.Cause(err) == state.ErrStateNotExist {
+			return nil, candguard.ErrGuardMismatch
+		}
+		if err != nil {
+			return nil, err
+		}
+	default:
+		return nil, candguard.ErrGuardScope
+	}
+	if len(rec.Members) < candguard.MinEmergencyFreezeQuorum {
+		return nil, candguard.ErrGuardScope
+	}
+	bcCtx := protocol.MustGetBlockchainCtx(ctx)
+	memberIDs := make([][20]byte, len(rec.Members))
+	memberMap := make(map[[20]byte]*EpochCommitteeMember, len(rec.Members))
+	for i := range rec.Members {
+		m := &rec.Members[i]
+		memberIDs[i] = m.CandidateID
+		memberMap[m.CandidateID] = m
+	}
+	if payload.SetHash != candguard.EpochCommitteeSetHash(bcCtx.ChainID, rec.Epoch, memberIDs) {
+		return nil, candguard.ErrGuardMismatch
+	}
+	transcript := candguard.EncodeEmergencyElectionFreezeTranscript(bcCtx.ChainID, rec.Epoch, payload.SetHash, payload.TriggerEpoch, payload.Nonce)
+	ecdsaDigest := hash.Hash256b(transcript)
+	for _, s := range payload.Signers {
+		member := memberMap[s.CandidateID]
+		if member == nil {
+			return nil, candguard.ErrGuardScope
+		}
+		if member.HasGuard {
+			switch s.Role {
+			case candguard.EmergencyFreezeRoleRoot:
+				if verr := candguard.VerifyEmergencyFreezeMemberSig(member.Guard.RootAlgID, member.Guard.RootPubKey, transcript, s.Signature); verr != nil {
+					return nil, verr
+				}
+			case candguard.EmergencyFreezeRoleSubRoot:
+				if len(member.Guard.ConsensusSubRootPK) == 0 {
+					return nil, candguard.ErrGuardScope
+				}
+				if verr := candguard.VerifyEmergencyFreezeMemberSig(member.Guard.SubRootAlgID, member.Guard.ConsensusSubRootPK, transcript, s.Signature); verr != nil {
+					return nil, verr
+				}
+			default:
+				return nil, candguard.ErrGuardScope
+			}
+			continue
+		}
+		if featureCtx.EnableQConPure || s.Role != candguard.EmergencyFreezeRoleECDSA || len(s.Signature) != 65 {
+			return nil, candguard.ErrGuardScope
+		}
+		pub, rerr := crypto.SigToPub(ecdsaDigest[:], s.Signature)
+		if rerr != nil || pub == nil || crypto.PubkeyToAddress(*pub) != common.Address(member.OperatorAddr) {
+			return nil, candguard.ErrGuardSignature
+		}
+	}
+
+	var tc totalBucketCount
+	if _, err := csm.SR().State(
+		&tc,
+		protocol.NamespaceOption(_stakingNameSpace),
+		protocol.KeyOption(TotalBucketKey),
+	); err != nil && errors.Cause(err) != state.ErrStateNotExist {
+		return nil, errors.Wrap(err, "read total bucket count for emergency freeze")
+	}
+
+	allCands := concrete.candCenter.All()
+	frozenWeights := make([]FrozenCandidateWeight, 0, len(allCands))
+	frozenBonuses := make([]FrozenCandidateBonus, 0, len(allCands))
+	for _, cand := range allCands {
+		cid := candidateID(cand)
+		votes := new(big.Int).Set(cand.Votes)
+		if featureCtx.StoreVoteOfNFTBucketIntoView {
+			csVotes, cerr := p.contractStakingVotesFromView(ctx, cand.GetIdentifier(), concrete.DirtyView())
+			if cerr != nil {
+				return nil, cerr
+			}
+			if csVotes != nil {
+				votes.Add(votes, csVotes)
+			}
+		}
+		frozenWeights = append(frozenWeights, FrozenCandidateWeight{
+			CandidateID: cid,
+			Votes:       votes,
+		})
+		if cand.isSelfStakeBucketSettled() {
+			selfB, berr := csm.NativeBucket(cand.SelfStakeBucketIdx)
+			if berr != nil && errors.Cause(berr) != state.ErrStateNotExist {
+				return nil, berr
+			}
+			if berr == nil && selfB != nil && !selfB.isUnstaked() {
+				bonus := new(big.Int).Sub(p.calculateVoteWeight(selfB, true), p.calculateVoteWeight(selfB, false))
+				if bonus.Sign() > 0 {
+					frozenBonuses = append(frozenBonuses, FrozenCandidateBonus{
+						CandidateID: cid,
+						BucketIndex: cand.SelfStakeBucketIdx,
+						Bonus:       bonus,
+					})
+				}
+			}
+		}
+	}
+	sort.Slice(frozenWeights, func(i, j int) bool {
+		return bytes.Compare(frozenWeights[i].CandidateID[:], frozenWeights[j].CandidateID[:]) < 0
+	})
+	sort.Slice(frozenBonuses, func(i, j int) bool {
+		return bytes.Compare(frozenBonuses[i].CandidateID[:], frozenBonuses[j].CandidateID[:]) < 0
+	})
+
+	candGuardEntries, err := ListCandidateGuards(csm.SR())
+	if err != nil {
+		return nil, err
+	}
+	preFreezeCandidates := make([][20]byte, 0, len(candGuardEntries))
+	for _, entry := range candGuardEntries {
+		if entry.Record.IsGuarded() && entry.Record.BoundHeight < blkHeight {
+			preFreezeCandidates = append(preFreezeCandidates, entry.CandidateID)
+		}
+	}
+	sort.Slice(preFreezeCandidates, func(i, j int) bool {
+		return bytes.Compare(preFreezeCandidates[i][:], preFreezeCandidates[j][:]) < 0
+	})
+
+	snapBuckets := tc.Count()
+	bgPrefix := []byte{_bucketGuard}
+	bgEnd := append([]byte{_bucketGuard}, bytes.Repeat([]byte{255}, 8)...)
+	_, bgIter, bgErr := csm.SR().States(
+		protocol.NamespaceOption(_stakingNameSpace),
+		protocol.RangeOption(bgPrefix, bgEnd),
+		protocol.ObjectOption(&BucketGuardRecord{}),
+	)
+	if bgErr != nil && errors.Cause(bgErr) != state.ErrStateNotExist {
+		return nil, errors.Wrap(bgErr, "scan bucket guards for emergency freeze")
+	}
+	var preFreezeBuckets []uint64
+	if bgErr == nil {
+		preFreezeBuckets = make([]uint64, 0, bgIter.Size())
+		for i := 0; i < bgIter.Size(); i++ {
+			var r BucketGuardRecord
+			k, nerr := bgIter.Next(&r)
+			if nerr != nil {
+				return nil, nerr
+			}
+			if len(k) == 9 && k[0] == _bucketGuard && r.IsGuarded() && r.BoundHeight < blkHeight {
+				idx := binary.BigEndian.Uint64(k[1:])
+				if idx < snapBuckets {
+					preFreezeBuckets = append(preFreezeBuckets, idx)
+				}
+			}
+		}
+		sort.Slice(preFreezeBuckets, func(i, j int) bool { return preFreezeBuckets[i] < preFreezeBuckets[j] })
+	}
+
+	freeze := &EmergencyElectionFreezeState{
+		Active:                 true,
+		TriggerHeight:          blkHeight,
+		SnapshotEpoch:          curEpoch,
+		SnapshotBucketCount:    snapBuckets,
+		FrozenWeights:          frozenWeights,
+		PreFreezeCandidates:    preFreezeCandidates,
+		PreFreezeBuckets:       preFreezeBuckets,
+		FrozenSelfStakeBonuses: frozenBonuses,
+	}
+	if err := PutEmergencyElectionFreeze(csm.SM(), freeze); err != nil {
+		return nil, err
+	}
+	return p.emergencyElectionFreezeEvent(ctx, rec.Epoch, blkHeight, payload.SetHash, uint32(len(payload.Signers))), nil
+}
+
+// EmergencyElectionFreezeActivated(uint64,uint64,bytes32,uint32)
+func (p *Protocol) emergencyElectionFreezeEvent(ctx context.Context, committeeEpoch, triggerHeight uint64, setHash [32]byte, signerCount uint32) []*action.Log {
+	sig := crypto.Keccak256([]byte("EmergencyElectionFreezeActivated(uint64,uint64,bytes32,uint32)"))
+	var epochTopic hash.Hash256
+	binary.BigEndian.PutUint64(epochTopic[24:], committeeEpoch)
+	var data []byte
+	for _, v := range []uint64{triggerHeight, uint64(signerCount)} {
+		word := make([]byte, 32)
+		binary.BigEndian.PutUint64(word[24:], v)
+		data = append(data, word...)
+	}
+	r := newReceiptLog(p.addr.String())
+	r.AddEvent(action.Topics{hash.BytesToHash256(sig), epochTopic, hash.BytesToHash256(setHash[:])}, data)
+	return r.Build(ctx, nil)
 }
 
 func (p *Protocol) prepareCandidateGuardEffect(ctx context.Context, csm CandidateStateManager, c *Candidate, g *CandidateGuardRecord, m *candguard.GuardedCandidateOp) (*releaseSelfStakePlan, error) {
@@ -303,7 +716,8 @@ func (p *Protocol) prepareCandidateGuardEffect(ctx context.Context, csm Candidat
 		if err != nil {
 			return nil, err
 		}
-		if bg.IsGuarded() {
+		isOwnerBucket := address.Equal(b.Owner, c.Owner)
+		if isOwnerBucket && bg.IsGuarded() {
 			return nil, candguard.ErrGuardScope
 		}
 		entry, err := protectedCandidateBucket(csm.SR(), b.Index)
@@ -324,6 +738,9 @@ func (p *Protocol) prepareCandidateGuardEffect(ctx context.Context, csm Candidat
 			if err = p.clearCandidateSelfStake(old, c); err != nil {
 				return nil, err
 			}
+			if !address.Equal(old.Owner, c.Owner) {
+				removeProtectedBucketFromRecord(g, old.Index)
+			}
 		}
 		if err = c.SubVote(p.calculateVoteWeight(b, false)); err != nil {
 			return nil, err
@@ -333,15 +750,8 @@ func (p *Protocol) prepareCandidateGuardEffect(ctx context.Context, csm Candidat
 		}
 		c.SelfStakeBucketIdx = b.Index
 		c.SelfStake = new(big.Int).Set(b.StakedAmount)
-		found := false
-		for _, i := range g.ProtectedSelfStakeBuckets {
-			if i == b.Index {
-				found = true
-			}
-		}
-		if !found {
-			g.ProtectedSelfStakeBuckets = append(g.ProtectedSelfStakeBuckets, b.Index)
-			sort.Slice(g.ProtectedSelfStakeBuckets, func(i, j int) bool { return g.ProtectedSelfStakeBuckets[i] < g.ProtectedSelfStakeBuckets[j] })
+		if isOwnerBucket || bg.IsGuarded() {
+			addProtectedBucketToRecord(g, b.Index)
 		}
 	case candguard.OpDeactivate:
 		if !c.isSelfStakeBucketSettled() {
@@ -368,6 +778,9 @@ func (p *Protocol) prepareCandidateGuardEffect(ctx context.Context, csm Candidat
 			if err = p.clearCandidateSelfStake(b, c); err != nil {
 				return nil, err
 			}
+			if !address.Equal(b.Owner, c.Owner) {
+				removeProtectedBucketFromRecord(g, b.Index)
+			}
 			c.DeactivatedAt = 0
 		}
 	case candguard.OpSetVoterRewardOptIn:
@@ -379,13 +792,14 @@ func (p *Protocol) prepareCandidateGuardEffect(ctx context.Context, csm Candidat
 		if len(g.ConsensusSubRootPK) > 0 && len(m.ConsensusSubRootPK) == 0 {
 			return nil, candguard.ErrGuardScope
 		}
-		if m.MinSubtreeSeqFloor < g.MinSubtreeSeqFloor {
-			return nil, candguard.ErrGuardMismatch
+		if m.MinSubtreeSeqFloor > candguard.MaxSubtreeSeqJump {
+			return nil, candguard.ErrGuardScope
 		}
 		g.SubRootAlgID = m.SubRootAlgID
 		g.ConsensusSubRootPK = bytes.Clone(m.ConsensusSubRootPK)
 		g.MinSubtreeSeqFloor = m.MinSubtreeSeqFloor
 		g.Generation++
+		g.HighestSubtreeSeq = 0
 		g.BoundHeight = height
 	case candguard.OpPublishSubtreeCert:
 	case candguard.OpRotateRoot:
@@ -425,6 +839,16 @@ func (p *Protocol) prepareCandidateGuardEffect(ctx context.Context, csm Candidat
 		if err != nil {
 			return nil, err
 		}
+		if !address.Equal(b.Owner, c.Owner) {
+			// After OpTransferOwnership, a formerly owner-funded self-stake bucket still
+			// belongs to the prior owner with no Endorsement record and no BucketGuard, so
+			// it must remain releasable while third-party endorsed buckets are blocked.
+			if _, eerr := NewEndorsementStateReader(csm.SR()).Get(m.SelfStakeBucketIndex); eerr == nil {
+				return nil, candguard.ErrGuardScope
+			} else if errors.Cause(eerr) != state.ErrStateNotExist {
+				return nil, eerr
+			}
+		}
 		bg, err := getBucketGuard(csm.SR(), m.SelfStakeBucketIndex)
 		if err != nil {
 			return nil, err
@@ -432,7 +856,7 @@ func (p *Protocol) prepareCandidateGuardEffect(ctx context.Context, csm Candidat
 		if bg.IsGuarded() {
 			return nil, candguard.ErrGuardScope
 		}
-		plan := &releaseSelfStakePlan{index: m.SelfStakeBucketIndex}
+		plan := &releaseSelfStakePlan{index: m.SelfStakeBucketIndex, preBucket: copyBucket(b)}
 		switch m.DeactivateOp {
 		case 0:
 			if !protocol.MustGetFeatureCtx(ctx).EnableBucketGuard {
@@ -495,6 +919,8 @@ func (p *Protocol) prepareCandidateGuardEffect(ctx context.Context, csm Candidat
 			g.RootAlgID = m.NewRootGuard.RootAlgID
 			g.RootPubKey = bytes.Clone(m.NewRootGuard.RootPubKey)
 			g.Generation++
+			g.HighestSubtreeSeq = 0
+			g.MinSubtreeSeqFloor = 0
 			g.BoundHeight = height
 		}
 		return plan, nil
@@ -505,6 +931,8 @@ func (p *Protocol) prepareCandidateGuardEffect(ctx context.Context, csm Candidat
 		g.RootAlgID = m.NewRootGuard.RootAlgID
 		g.RootPubKey = bytes.Clone(m.NewRootGuard.RootPubKey)
 		g.Generation++
+		g.HighestSubtreeSeq = 0
+		g.MinSubtreeSeqFloor = 0
 		g.BoundHeight = height
 	}
 	return nil, nil
@@ -539,10 +967,20 @@ func (p *Protocol) publishCandidateCertificate(ctx context.Context, csm Candidat
 	} else if errors.Cause(err) != state.ErrStateNotExist {
 		return err
 	}
+	highestSeq := g.HighestSubtreeSeq
 	cursor, err := ReadConsensusCursor(csm.SR(), m.CandidateID)
 	if err == nil {
-		if cert.Sequence <= cursor.HighestSubtreeSeq {
+		if cursor.Generation > g.Generation {
 			return candguard.ErrGuardMismatch
+		}
+		cursorSameGen := cursor.Generation == g.Generation || (cursor.Generation == 0 && g.Generation == 1 && cursor.HighestSubtreeSeq > 0)
+		if cursorSameGen {
+			if cert.Sequence <= cursor.HighestSubtreeSeq {
+				return candguard.ErrGuardMismatch
+			}
+			if cursor.HighestSubtreeSeq > highestSeq {
+				highestSeq = cursor.HighestSubtreeSeq
+			}
 		}
 	} else if errors.Cause(err) != state.ErrStateNotExist {
 		return err
@@ -566,6 +1004,9 @@ func (p *Protocol) publishCandidateCertificate(ctx context.Context, csm Candidat
 			if err != nil {
 				return err
 			}
+			if other.Generation == g.Generation && other.Sequence > highestSeq {
+				highestSeq = other.Sequence
+			}
 			if other.ID != cert.ID && (other.Generation < g.Generation || other.Sequence < g.MinSubtreeSeqFloor || other.EndEpoch < curEpoch) {
 				pruneKeys = append(pruneKeys, bytes.Clone(k))
 				continue
@@ -579,6 +1020,9 @@ func (p *Protocol) publishCandidateCertificate(ctx context.Context, csm Candidat
 			activeCount++
 		}
 	}
+	if cert.Sequence > highestSeq && cert.Sequence-highestSeq > candguard.MaxSubtreeSeqJump {
+		return candguard.ErrGuardScope
+	}
 	for _, k := range pruneKeys {
 		if _, err := csm.SM().DelState(append(candGuardOptions(k), protocol.ObjectOption(&StoredSubtreeCert{}))...); err != nil && errors.Cause(err) != state.ErrStateNotExist {
 			return err
@@ -586,6 +1030,9 @@ func (p *Protocol) publishCandidateCertificate(ctx context.Context, csm Candidat
 	}
 	if activeCount >= maxActiveSubtreeCertsPerCandidate {
 		return candguard.ErrGuardScope
+	}
+	if cert.Sequence > g.HighestSubtreeSeq {
+		g.HighestSubtreeSeq = cert.Sequence
 	}
 	if err := PutUsedXMSSKey(csm.SM(), m.CandidateID, pkHash, &UsedXMSSKeyRecord{CertID: cert.ID, Sequence: cert.Sequence}); err != nil {
 		return err

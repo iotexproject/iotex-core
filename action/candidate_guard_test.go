@@ -261,6 +261,41 @@ func TestGuardedCandidateOpProtoAndGas(t *testing.T) {
 		m.Deadline = m.AnchorHeight + candguard.MaxDeadlineWindow + 1
 	})
 	r.ErrorIs(NewGuardedCandidateOp(badWindow).SanityCheck(), ErrInvalidAct)
+
+	// EmergencyElectionFreeze op proto roundtrip and gas pricing.
+	signers := make([]candguard.EmergencyFreezeSigner, candguard.MinEmergencyFreezeQuorum)
+	for i := range signers {
+		var cid [20]byte
+		cid[19] = byte(i + 1)
+		signers[i] = candguard.EmergencyFreezeSigner{
+			CandidateID: cid,
+			Role:        candguard.EmergencyFreezeRoleSubRoot,
+			Signature:   bytes.Repeat([]byte{byte(i + 1)}, alg.SignatureSize()),
+		}
+	}
+	freezePayload := &candguard.EmergencyElectionFreezePayload{
+		CommitteeEpoch: 3,
+		SetHash:        [32]byte{0x99},
+		TriggerEpoch:   3,
+		Nonce:          1,
+		Signers:        signers,
+	}
+	freezeBytes, err := freezePayload.MarshalBinary()
+	r.NoError(err)
+	freezeAct := NewGuardedCandidateOp(&candguard.GuardedCandidateOp{
+		Op:            candguard.OpEmergencyElectionFreeze,
+		FreezePayload: freezeBytes,
+	})
+	r.NoError(freezeAct.SanityCheck())
+	freezeGas, err := freezeAct.IntrinsicGas()
+	r.NoError(err)
+	r.Equal(CandidateGuardBaseGas+EpochCheckpointByteGas*uint64(freezeAct.Size())+uint64(len(signers))*CandidateGuardVerifyGas, freezeGas)
+	freezeBuilt := (&EnvelopeBuilder{}).SetNonce(5).SetGasLimit(freezeGas).SetGasPrice(big.NewInt(1)).SetAction(freezeAct).Build()
+	freezeSelp, err := Sign(freezeBuilt, identityset.PrivateKey(2))
+	r.NoError(err)
+	freezeRT, err := (&Deserializer{}).ActionToSealedEnvelope(freezeSelp.Proto())
+	r.NoError(err)
+	r.True(proto.Equal(freezeAct.Proto(), freezeRT.Action().(*GuardedCandidateOp).Proto()))
 }
 
 func TestSubmitEpochCheckpointProtoAndGas(t *testing.T) {
