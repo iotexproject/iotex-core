@@ -73,7 +73,7 @@ type (
 
 	// fileDAO implements FileDAO
 	fileDAO struct {
-		lock              sync.Mutex
+		lock              sync.RWMutex
 		topIndex          uint64
 		splitHeight       uint64
 		cfg               db.Config
@@ -119,6 +119,8 @@ func NewFileDAOInMemForTest() (FileDAO, error) {
 }
 
 func (fd *fileDAO) Start(ctx context.Context) error {
+	fd.lock.Lock()
+	defer fd.lock.Unlock()
 	if fd.legacyFd != nil {
 		if err := fd.legacyFd.Start(ctx); err != nil {
 			return err
@@ -144,19 +146,19 @@ func (fd *fileDAO) Stop(ctx context.Context) error {
 			return err
 		}
 	}
-	if fd.v2Fd != nil {
-		return fd.v2Fd.Stop(ctx)
+	if manager := fd.v2Manager(); manager != nil {
+		return manager.Stop(ctx)
 	}
 	return nil
 }
 
 func (fd *fileDAO) Height() (uint64, error) {
-	return fd.currFd.Height()
+	return fd.currentFileDAO().Height()
 }
 
 func (fd *fileDAO) GetBlockHash(height uint64) (hash.Hash256, error) {
-	if fd.v2Fd != nil {
-		if v2 := fd.v2Fd.FileDAOByHeight(height); v2 != nil {
+	if manager := fd.v2Manager(); manager != nil {
+		if v2 := manager.FileDAOByHeight(height); v2 != nil {
 			return v2.GetBlockHash(height)
 		}
 	}
@@ -172,8 +174,8 @@ func (fd *fileDAO) GetBlockHeight(hash hash.Hash256) (uint64, error) {
 		height uint64
 		err    error
 	)
-	if fd.v2Fd != nil {
-		if height, err = fd.v2Fd.GetBlockHeight(hash); err == nil {
+	if manager := fd.v2Manager(); manager != nil {
+		if height, err = manager.GetBlockHeight(hash); err == nil {
 			return height, nil
 		}
 	}
@@ -189,8 +191,8 @@ func (fd *fileDAO) GetBlock(hash hash.Hash256) (*block.Block, error) {
 		blk *block.Block
 		err error
 	)
-	if fd.v2Fd != nil {
-		if blk, err = fd.v2Fd.GetBlock(hash); err == nil {
+	if manager := fd.v2Manager(); manager != nil {
+		if blk, err = manager.GetBlock(hash); err == nil {
 			return blk, nil
 		}
 	}
@@ -202,8 +204,8 @@ func (fd *fileDAO) GetBlock(hash hash.Hash256) (*block.Block, error) {
 }
 
 func (fd *fileDAO) GetBlockByHeight(height uint64) (*block.Block, error) {
-	if fd.v2Fd != nil {
-		if v2 := fd.v2Fd.FileDAOByHeight(height); v2 != nil {
+	if manager := fd.v2Manager(); manager != nil {
+		if v2 := manager.FileDAOByHeight(height); v2 != nil {
 			return v2.GetBlockByHeight(height)
 		}
 	}
@@ -219,8 +221,8 @@ func (fd *fileDAO) Header(hash hash.Hash256) (*block.Header, error) {
 		blk *block.Block
 		err error
 	)
-	if fd.v2Fd != nil {
-		if blk, err = fd.v2Fd.GetBlock(hash); err == nil {
+	if manager := fd.v2Manager(); manager != nil {
+		if blk, err = manager.GetBlock(hash); err == nil {
 			return &blk.Header, nil
 		}
 	}
@@ -232,8 +234,8 @@ func (fd *fileDAO) Header(hash hash.Hash256) (*block.Header, error) {
 }
 
 func (fd *fileDAO) HeaderByHeight(height uint64) (*block.Header, error) {
-	if fd.v2Fd != nil {
-		if v2 := fd.v2Fd.FileDAOByHeight(height); v2 != nil {
+	if manager := fd.v2Manager(); manager != nil {
+		if v2 := manager.FileDAOByHeight(height); v2 != nil {
 			blk, err := v2.GetBlockByHeight(height)
 			if err != nil {
 				return nil, err
@@ -249,8 +251,8 @@ func (fd *fileDAO) HeaderByHeight(height uint64) (*block.Header, error) {
 }
 
 func (fd *fileDAO) FooterByHeight(height uint64) (*block.Footer, error) {
-	if fd.v2Fd != nil {
-		if v2 := fd.v2Fd.FileDAOByHeight(height); v2 != nil {
+	if manager := fd.v2Manager(); manager != nil {
+		if v2 := manager.FileDAOByHeight(height); v2 != nil {
 			blk, err := v2.GetBlockByHeight(height)
 			if err != nil {
 				return nil, err
@@ -266,8 +268,8 @@ func (fd *fileDAO) FooterByHeight(height uint64) (*block.Footer, error) {
 }
 
 func (fd *fileDAO) GetReceipts(height uint64) ([]*action.Receipt, error) {
-	if fd.v2Fd != nil {
-		if v2 := fd.v2Fd.FileDAOByHeight(height); v2 != nil {
+	if manager := fd.v2Manager(); manager != nil {
+		if v2 := manager.FileDAOByHeight(height); v2 != nil {
 			return v2.GetReceipts(height)
 		}
 	}
@@ -280,12 +282,12 @@ func (fd *fileDAO) GetReceipts(height uint64) ([]*action.Receipt, error) {
 
 func (fd *fileDAO) ContainsTransactionLog() bool {
 	// TODO: change to ContainsTransactionLog(uint64)
-	return fd.currFd.ContainsTransactionLog()
+	return fd.currentFileDAO().ContainsTransactionLog()
 }
 
 func (fd *fileDAO) TransactionLogs(height uint64) (*iotextypes.TransactionLogs, error) {
-	if fd.v2Fd != nil {
-		if v2 := fd.v2Fd.FileDAOByHeight(height); v2 != nil {
+	if manager := fd.v2Manager(); manager != nil {
+		if v2 := manager.FileDAOByHeight(height); v2 != nil {
 			return v2.TransactionLogs(height)
 		}
 	}
@@ -310,10 +312,12 @@ func (fd *fileDAO) PutBlock(ctx context.Context, blk *block.Block) error {
 			return err
 		}
 	}
-	return fd.currFd.PutBlock(ctx, blk)
+	return fd.currentFileDAO().PutBlock(ctx, blk)
 }
 
 func (fd *fileDAO) prepNextDbFile(height uint64) error {
+	fd.lock.Lock()
+	defer fd.lock.Unlock()
 	tip, err := fd.currFd.Height()
 	if err != nil {
 		return err
@@ -322,15 +326,13 @@ func (fd *fileDAO) prepNextDbFile(height uint64) error {
 		return ErrInvalidTipHeight
 	}
 
-	fd.lock.Lock()
-	defer fd.lock.Unlock()
-
 	if height > fd.splitHeight && height-fd.splitHeight >= fd.cfg.V2BlocksToSplitDB {
 		return fd.addNewV2File(height)
 	}
 	return nil
 }
 
+// addNewV2File requires fd.lock to be held.
 func (fd *fileDAO) addNewV2File(height uint64) error {
 	// create a new v2 file
 	cfg := fd.cfg
@@ -340,34 +342,48 @@ func (fd *fileDAO) addNewV2File(height uint64) error {
 		return err
 	}
 
-	defer func() {
-		if err == nil {
-			fd.currFd = v2
-			fd.topIndex++
-			fd.splitHeight = height
-		}
-	}()
-
-	// add the new v2 file to existing v2 manager
 	ctx := context.Background()
-	if fd.v2Fd != nil {
-		if err = fd.v2Fd.AddFileDAO(v2, height); err != nil {
-			return err
-		}
-		err = v2.Start(ctx)
+	if err = v2.Start(ctx); err != nil {
+		_ = v2.Stop(ctx)
 		return err
 	}
+	manager := fd.v2Fd
+	if manager != nil {
+		err = manager.AddFileDAO(v2, height)
+	} else {
+		manager, err = newFileV2Manager([]*fileDAOv2{v2})
+		if err == nil {
+			manager.Indices[0].start = height
+			manager.Indices[0].end = height - 1
+		}
+	}
+	if err != nil {
+		_ = v2.Stop(ctx)
+		return err
+	}
+	fd.v2Fd = manager
+	fd.currFd = v2
+	fd.topIndex++
+	fd.splitHeight = height
+	return nil
+}
 
-	// create v2 manager
-	fd.v2Fd, _ = newFileV2Manager([]*fileDAOv2{v2})
-	err = fd.v2Fd.Start(ctx)
-	return err
+func (fd *fileDAO) currentFileDAO() BaseFileDAO {
+	fd.lock.RLock()
+	defer fd.lock.RUnlock()
+	return fd.currFd
+}
+
+func (fd *fileDAO) v2Manager() *FileV2Manager {
+	fd.lock.RLock()
+	defer fd.lock.RUnlock()
+	return fd.v2Fd
 }
 
 // Deprecated: DeleteTipBlock is only used in tests, and its reverts are not
 // atomic
 func (fd *fileDAO) DeleteTipBlock() error {
-	return fd.currFd.DeleteTipBlock()
+	return fd.currentFileDAO().DeleteTipBlock()
 }
 
 // CreateFileDAO creates FileDAO according to master file
@@ -420,6 +436,7 @@ func createNewV2File(start uint64, cfg db.Config, deser *block.Deserializer) err
 	// calling Start() will write the header
 	ctx := context.Background()
 	if err := v2.Start(ctx); err != nil {
+		_ = v2.Stop(ctx)
 		return err
 	}
 	return v2.Stop(ctx)

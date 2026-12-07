@@ -27,7 +27,8 @@ type Block struct {
 	Footer
 
 	// TODO: move receipts out of block struct
-	Receipts []*action.Receipt
+	Receipts  []*action.Receipt
+	finalized bool
 }
 
 // ConvertToBlockPb converts Block to Block
@@ -76,10 +77,11 @@ func (b *Block) RunnableActions() RunnableActions {
 
 // Finalize creates a footer for the block
 func (b *Block) Finalize(endorsements []*endorsement.Endorsement, ts time.Time) error {
-	if len(b.endorsements) != 0 {
+	if b.finalized || len(b.endorsements) != 0 {
 		return errors.New("the block has been finalized")
 	}
-	b.endorsements = endorsements
+	b.finalized = true
+	b.endorsements = append([]*endorsement.Endorsement(nil), endorsements...)
 	b.commitTime = ts
 
 	return nil
@@ -131,6 +133,9 @@ func (b *Block) HasBlob() bool {
 }
 
 func (b *Block) WithBlobSidecars(sidecars []*types.BlobTxSidecar, txhash []string, deser *action.Deserializer) (*Block, error) {
+	if len(txhash) != len(sidecars) {
+		return nil, errors.New("sidecar and transaction hash counts differ")
+	}
 	scMap := make(map[hash.Hash256]*types.BlobTxSidecar)
 	for i := range txhash {
 		h, err := hash.HexStringToHash256(txhash[i])

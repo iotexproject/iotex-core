@@ -7,6 +7,7 @@ package poll
 
 import (
 	"context"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -16,6 +17,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rolldpos"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
+	"github.com/iotexproject/iotex-core/v2/crypto"
 	"github.com/iotexproject/iotex-core/v2/db/batch"
 	"github.com/iotexproject/iotex-core/v2/state"
 	"github.com/iotexproject/iotex-core/v2/test/mock/mock_chainmanager"
@@ -97,4 +99,49 @@ func TestProtocol_Handle_WithLifeLong(t *testing.T) {
 	receipt, error := p.Handle(ctx, elp, sm)
 	require.Nil(receipt)
 	require.NoError(error)
+}
+
+func TestLifeLongReadStateLists(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	g := genesis.TestDefault()
+	p := NewLifeLongDelegatesProtocol(g.Delegates).(*lifeLongDelegatesProtocol)
+	require.Greater(t, len(p.delegates), 4)
+	registry := protocol.NewRegistry()
+	rp := rolldpos.NewProtocol(4, 2, 1)
+	require.NoError(t, rp.Register(registry))
+	ctx := protocol.WithRegistry(context.Background(), registry)
+	sr := mock_chainmanager.NewMockStateManager(ctrl)
+	sr.EXPECT().Height().Return(uint64(1), nil).AnyTimes()
+	for _, tc := range []struct {
+		method string
+		count  int
+	}{
+		{"CandidatesByEpoch", len(p.delegates)}, {"BlockProducersByEpoch", 4}, {"ActiveBlockProducersByEpoch", 2},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			data, height, err := p.ReadState(ctx, sr, []byte(tc.method))
+			require.NoError(t, err)
+			require.EqualValues(t, 1, height)
+			var candidates state.CandidateList
+			require.NoError(t, candidates.Deserialize(data))
+			require.Len(t, candidates, tc.count)
+			if tc.method != "ActiveBlockProducersByEpoch" {
+				require.Equal(t, p.delegates[:tc.count], candidates)
+			}
+		})
+	}
+	for _, epoch := range []uint64{1, 2, 3} {
+		data, _, err := p.ReadState(ctx, sr, []byte("ActiveBlockProducersByEpoch"), []byte(strconv.FormatUint(epoch, 10)))
+		require.NoError(t, err)
+		var candidates state.CandidateList
+		require.NoError(t, candidates.Deserialize(data))
+		addresses := []string{}
+		for _, candidate := range p.delegates[:4] {
+			addresses = append(addresses, candidate.Address)
+		}
+		crypto.SortCandidates(addresses, rp.GetEpochHeight(epoch), crypto.CryptoSeed)
+		require.Equal(t, addresses[:2], []string{candidates[0].Address, candidates[1].Address})
+	}
+	_, _, err := p.ReadState(ctx, sr, []byte("ActiveBlockProducersByEpoch"), []byte("invalid"))
+	require.Error(t, err)
 }

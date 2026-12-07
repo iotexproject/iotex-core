@@ -128,12 +128,29 @@ func (bfx *bloomfilterIndexer) initRangeBloomFilter(height uint64) error {
 		return err
 	}
 	if height > 0 {
-		bfx.currRangeBfKey, err = bfx.totalRange.Get(height)
+		bfx.currRangeBfKey, err = bfx.totalRange.Get(height + 1)
 		if err != nil {
 			return err
 		}
 		if err := bfx.loadBloomRangeFromDB(bfx.curRangeBloomfilter, bfx.currRangeBfKey); err != nil {
-			return err
+			if errors.Cause(err) != db.ErrNotExist {
+				return err
+			}
+			bfx.curRangeBloomfilter.SetStart(height + 1)
+		} else if bfx.curRangeBloomfilter.NumElements() >= bfx.rangeSize {
+			// Complete range selection for databases written before batched rollover.
+			nextKey := byteutil.Uint64ToBytesBigEndian(byteutil.BytesToUint64BigEndian(bfx.currRangeBfKey) + 1)
+			b := batch.NewBatch()
+			b.Put(string(TotalBloomFilterNamespace), byteutil.Uint64ToBytesBigEndian(height), bfx.currRangeBfKey, "failed to put bloom range boundary")
+			b.Put(string(TotalBloomFilterNamespace), db.MaxKey, nextKey, "failed to put next bloom range")
+			if err := bfx.kvStore.WriteBatch(b); err != nil {
+				return err
+			}
+			bfx.currRangeBfKey = nextKey
+			if bfx.curRangeBloomfilter, err = newBloomRange(bfx.bfSize, bfx.bfNumHash); err != nil {
+				return err
+			}
+			bfx.curRangeBloomfilter.SetStart(height + 1)
 		}
 	} else {
 		bfx.curRangeBloomfilter.SetStart(1)
@@ -166,17 +183,6 @@ func (bfx *bloomfilterIndexer) PutBlock(ctx context.Context, blk *block.Block) (
 	if err := bfx.commit(blk.Height(), bfx.calculateBlockBloomFilter(ctx, blk.Receipts)); err != nil {
 		return err
 	}
-	if bfx.curRangeBloomfilter.NumElements() >= bfx.rangeSize {
-		nextIndex := byteutil.BytesToUint64BigEndian(bfx.currRangeBfKey) + 1
-		bfx.currRangeBfKey = byteutil.Uint64ToBytesBigEndian(nextIndex)
-		if err := bfx.totalRange.Insert(blk.Height()+1, bfx.currRangeBfKey); err != nil {
-			return errors.Wrapf(err, "failed to write next bloomfilter index")
-		}
-		if bfx.curRangeBloomfilter, err = newBloomRange(bfx.bfSize, bfx.bfNumHash); err != nil {
-			return err
-		}
-		bfx.curRangeBloomfilter.SetStart(blk.Height() + 1)
-	}
 	return nil
 }
 
@@ -185,10 +191,22 @@ func (bfx *bloomfilterIndexer) DeleteTipBlock(_ context.Context, blk *block.Bloc
 	bfx.mutex.Lock()
 	defer bfx.mutex.Unlock()
 	height := blk.Height()
+	key, err := bfx.totalRange.Get(height)
+	if err != nil {
+		return err
+	}
+	br, err := newBloomRange(bfx.bfSize, bfx.bfNumHash)
+	if err != nil {
+		return err
+	}
+	if err := bfx.loadBloomRangeFromDB(br, key); err != nil {
+		return err
+	}
 	if err := bfx.kvStore.Delete(BlockBloomFilterNamespace, byteutil.Uint64ToBytesBigEndian(height)); err != nil {
 		return err
 	}
-	bfx.curRangeBloomfilter = nil
+	bfx.currRangeBfKey = key
+	bfx.curRangeBloomfilter = br
 	return nil
 }
 
@@ -218,6 +236,17 @@ func (bfx *bloomfilterIndexer) BlockFilterByHeight(height uint64) (bloom.BloomFi
 // FilterBlocksInRange returns the block numbers by given logFilter in range [start, end].
 // Result blocks are limited when pagination is larger than 0
 func (bfx *bloomfilterIndexer) FilterBlocksInRange(l *filter.LogFilter, start, end uint64, pagination uint64) ([]uint64, error) {
+	return bfx.FilterBlocksInRangeWithContext(context.Background(), l, start, end, pagination)
+}
+
+// FilterBlocksInRangeWithContext bounds bloom scanning by the request context and query timeout.
+func (bfx *bloomfilterIndexer) FilterBlocksInRangeWithContext(ctx context.Context, l *filter.LogFilter, start, end uint64, pagination uint64) ([]uint64, error) {
+	ctx, cancel := context.WithTimeout(ctx, _queryTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	if start == 0 || end == 0 || end < start {
 		return nil, errors.New("start/end height should be bigger than zero")
 	}
@@ -236,13 +265,12 @@ func (bfx *bloomfilterIndexer) FilterBlocksInRange(l *filter.LogFilter, start, e
 	}
 
 	var (
-		ctx, cancel = context.WithTimeout(context.Background(), _queryTimeout)
-		blkNums     = make([][]uint64, endIndex-startIndex+1)
-		jobs        = make(chan jobDesc, endIndex-startIndex+1)
-		eg          *errgroup.Group
-		bufPool     sync.Pool
+		blkNums = make([][]uint64, endIndex-startIndex+1)
+		jobs    = make(chan jobDesc, endIndex-startIndex+1)
+		eg      *errgroup.Group
+		bufPool sync.Pool
 	)
-	defer cancel()
+	queryCtx := ctx
 	eg, ctx = errgroup.WithContext(ctx)
 
 	// create pool for BloomRange object reusing
@@ -259,6 +287,9 @@ func (bfx *bloomfilterIndexer) FilterBlocksInRange(l *filter.LogFilter, start, e
 	for w := 0; w < _workerNumbers; w++ {
 		eg.Go(func() error {
 			for {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
@@ -272,7 +303,12 @@ func (bfx *bloomfilterIndexer) FilterBlocksInRange(l *filter.LogFilter, start, e
 						return err
 					}
 					if l.ExistInBloomFilterv2(br.BloomFilter) {
-						blkNums[job.idx] = l.SelectBlocksFromRangeBloomFilter(br.BloomFilter, max(start, br.Start()), min(end, br.End()))
+						blocks, err := l.SelectBlocksFromRangeBloomFilterWithContext(ctx, br.BloomFilter, max(start, br.Start()), min(end, br.End()))
+						if err != nil {
+							bufPool.Put(br)
+							return err
+						}
+						blkNums[job.idx] = blocks
 					}
 					bufPool.Put(br)
 				}
@@ -281,12 +317,21 @@ func (bfx *bloomfilterIndexer) FilterBlocksInRange(l *filter.LogFilter, start, e
 	}
 
 	// send job to job chan
+dispatch:
 	for idx := startIndex; idx <= endIndex; idx++ {
-		jobs <- jobDesc{idx - startIndex, byteutil.Uint64ToBytesBigEndian(idx)}
+		select {
+		case <-ctx.Done():
+			break dispatch
+		case jobs <- jobDesc{idx - startIndex, byteutil.Uint64ToBytesBigEndian(idx)}:
+		}
 	}
 	close(jobs)
 
 	if err := eg.Wait(); err != nil {
+		return nil, err
+	}
+
+	if err := queryCtx.Err(); err != nil {
 		return nil, err
 	}
 
@@ -313,9 +358,28 @@ func (bfx *bloomfilterIndexer) commit(blockNumber uint64, blkBloomfilter bloom.B
 	b.Put(RangeBloomFilterNamespace, bfx.currRangeBfKey, bfBytes, "failed to put range bloom filter")
 	b.Put(BlockBloomFilterNamespace, byteutil.Uint64ToBytesBigEndian(blockNumber), blkBloomfilter.Bytes(), "failed to put block bloom filter")
 	b.Put(RangeBloomFilterNamespace, []byte(CurrentHeightKey), byteutil.Uint64ToBytesBigEndian(blockNumber), "failed to put current height")
+	var nextRange *bloomRange
+	var nextKey []byte
+	if bfx.curRangeBloomfilter.NumElements() >= bfx.rangeSize {
+		nextKey = byteutil.Uint64ToBytesBigEndian(byteutil.BytesToUint64BigEndian(bfx.currRangeBfKey) + 1)
+		if nextRange, err = newBloomRange(bfx.bfSize, bfx.bfNumHash); err != nil {
+			return err
+		}
+		nextRange.SetStart(blockNumber + 1)
+		// RangeIndex stores the preceding value at the inclusive end boundary.
+		b.Put(string(TotalBloomFilterNamespace), byteutil.Uint64ToBytesBigEndian(blockNumber), bfx.currRangeBfKey, "failed to put bloom range boundary")
+		b.Put(string(TotalBloomFilterNamespace), db.MaxKey, nextKey, "failed to put next bloom range")
+	}
 	b.AddFillPercent(RangeBloomFilterNamespace, 1.0)
 	b.AddFillPercent(BlockBloomFilterNamespace, 1.0)
-	return bfx.kvStore.WriteBatch(b)
+	if err := bfx.kvStore.WriteBatch(b); err != nil {
+		return err
+	}
+	if nextRange != nil {
+		bfx.currRangeBfKey = nextKey
+		bfx.curRangeBloomfilter = nextRange
+	}
+	return nil
 }
 
 // TODO: improve performance

@@ -128,7 +128,7 @@ func (ex *Execution) LoadProto(pbAct *iotextypes.Execution) error {
 	} else {
 		amount, ok := new(big.Int).SetString(pbAct.GetAmount(), 10)
 		if !ok {
-			return errors.Errorf("invalid amount %s", pbAct.GetAmount())
+			return errors.Errorf("invalid amount %s", formatDecimalForErr(pbAct.GetAmount()))
 		}
 		ex.amount = amount
 	}
@@ -173,7 +173,10 @@ func (ex *Execution) EthTo() (*common.Address, error) {
 	if err != nil {
 		return nil, err
 	}
-	ethAddr := common.BytesToAddress(addr.Bytes())
+	ethAddr, err := ethAddress(addr)
+	if err != nil {
+		return nil, err
+	}
 	return &ethAddr, nil
 }
 

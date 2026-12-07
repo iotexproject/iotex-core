@@ -2,6 +2,7 @@ package logfilter
 
 import (
 	"bytes"
+	"context"
 	"slices"
 
 	"github.com/iotexproject/go-pkgs/bloom"
@@ -40,6 +41,12 @@ func NewLogFilter(in *iotexapi.LogsFilter) *LogFilter {
 	}
 }
 
+// Constraints returns the address alternatives and positional topic constraints.
+// The returned slices and their contents are read-only.
+func (l *LogFilter) Constraints() ([]string, []*iotexapi.Topics) {
+	return l.pbFilter.Address, l.pbFilter.Topics
+}
+
 // MatchLogs returns matching logs in a given block
 func (l *LogFilter) MatchLogs(receipts []*action.Receipt) []*action.Log {
 	res := []*action.Log{}
@@ -52,6 +59,21 @@ func (l *LogFilter) MatchLogs(receipts []*action.Receipt) []*action.Log {
 	}
 	return res
 }
+
+// MatchLogsPb returns matching protobuf logs in input order without copying or
+// modifying them. Callers must treat the input and returned logs as read-only.
+func (l *LogFilter) MatchLogsPb(logs []*iotextypes.Log) []*iotextypes.Log {
+	var res []*iotextypes.Log
+	for _, log := range logs {
+		if l.match(log) {
+			res = append(res, log)
+		}
+	}
+	return res
+}
+
+// MatchesLog tests one immutable protobuf without allocating a result slice.
+func (l *LogFilter) MatchesLog(log *iotextypes.Log) bool { return l.match(log) }
 
 // match checks if a given log matches the filter
 // TODO: replace iotextypes.Log with action.log
@@ -98,17 +120,19 @@ func (l *LogFilter) ExistInBloomFilter(bf bloom.BloomFilter) bool {
 		return true
 	}
 
+	hasTopics := false
 	for _, e := range l.pbFilter.Topics {
 		if e == nil || len(e.Topic) == 0 {
 			continue
 		}
 
+		hasTopics = true
 		if slices.ContainsFunc(e.Topic, bf.Exist) {
 			return true
 		}
 	}
 	// {} or nil matches any address or topic list
-	return len(l.pbFilter.Topics) == 0
+	return !hasTopics
 }
 
 // ExistInBloomFilterv2 returns true if addresses and topics of filter exist in the range bloom filter (topic: position-sensitive)
@@ -151,8 +175,17 @@ func (l *LogFilter) ExistInBloomFilterv2(bf bloom.BloomFilter) bool {
 // SelectBlocksFromRangeBloomFilter filters out RangeBloomFilter for selecting block numbers which have logFilter's topics/address
 // TODO[dorothy]: optimize using goroutine
 func (l *LogFilter) SelectBlocksFromRangeBloomFilter(bf bloom.BloomFilter, start, end uint64) []uint64 {
+	blocks, _ := l.SelectBlocksFromRangeBloomFilterWithContext(context.Background(), bf, start, end)
+	return blocks
+}
+
+// SelectBlocksFromRangeBloomFilterWithContext stops range scanning when ctx is cancelled.
+func (l *LogFilter) SelectBlocksFromRangeBloomFilterWithContext(ctx context.Context, bf bloom.BloomFilter, start, end uint64) ([]uint64, error) {
 	blkNums := make([]uint64, 0)
 	for blockHeight := start; blockHeight <= end; blockHeight++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		Heightkey := append([]byte(BlockHeightPrefix), byteutil.Uint64ToBytes(blockHeight)...)
 		if len(l.pbFilter.Address) > 0 {
 			flag := false
@@ -168,11 +201,13 @@ func (l *LogFilter) SelectBlocksFromRangeBloomFilter(bf bloom.BloomFilter, start
 		}
 		if len(l.pbFilter.Topics) > 0 {
 			flag := false
+			hasTopics := false
 		checkTopic:
 			for _, e := range l.pbFilter.Topics {
 				if e == nil || len(e.Topic) == 0 {
 					continue
 				}
+				hasTopics = true
 				for _, v := range e.Topic {
 					if bf.Exist(append(Heightkey, v...)) {
 						flag = true
@@ -180,11 +215,11 @@ func (l *LogFilter) SelectBlocksFromRangeBloomFilter(bf bloom.BloomFilter, start
 					}
 				}
 			}
-			if !flag {
+			if hasTopics && !flag {
 				continue
 			}
 		}
 		blkNums = append(blkNums, blockHeight)
 	}
-	return blkNums
+	return blkNums, ctx.Err()
 }

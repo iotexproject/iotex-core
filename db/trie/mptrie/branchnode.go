@@ -277,7 +277,13 @@ func (b *branchNode) updateChild(cli client, key byte, child node) (node, error)
 
 func (b *branchNode) Clone() (branch, error) {
 	children := make(map[byte]node, len(b.children))
-	maps.Copy(children, b.children)
+	for k, child := range b.children {
+		c, err := cloneNode(child)
+		if err != nil {
+			return nil, err
+		}
+		children[k] = c
+	}
 	hashVal := make([]byte, len(b.hashVal))
 	copy(hashVal, b.hashVal)
 	ser := make([]byte, len(b.ser))
@@ -294,4 +300,31 @@ func (b *branchNode) Clone() (branch, error) {
 	}
 	clone.cacheNode.serializable = clone
 	return clone, nil
+}
+
+func cloneNode(n node) (node, error) {
+	switch n := n.(type) {
+	case *branchNode:
+		return n.Clone()
+	case *extensionNode:
+		child, err := cloneNode(n.child)
+		if err != nil {
+			return nil, err
+		}
+		c := &extensionNode{cacheNode: cloneCache(n.cacheNode), path: append([]byte(nil), n.path...), child: child}
+		c.serializable = c
+		return c, nil
+	case *leafNode:
+		c := &leafNode{cacheNode: cloneCache(n.cacheNode), key: append(keyType(nil), n.key...), value: append([]byte(nil), n.value...)}
+		c.serializable = c
+		return c, nil
+	case *hashNode:
+		return newHashNode(append([]byte(nil), n.hashVal...)), nil
+	default:
+		return nil, errors.New("invalid node type")
+	}
+}
+
+func cloneCache(c cacheNode) cacheNode {
+	return cacheNode{dirty: c.dirty, hashVal: append([]byte(nil), c.hashVal...), ser: append([]byte(nil), c.ser...)}
 }

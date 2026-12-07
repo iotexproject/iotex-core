@@ -7,6 +7,7 @@ package gasstation
 
 import (
 	"context"
+	"math"
 	"math/big"
 	"sort"
 
@@ -24,6 +25,8 @@ import (
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 )
+
+const maxFeeHistoryPercentiles = 100
 
 // BlockDAO represents the block data access object
 type BlockDAO interface {
@@ -81,7 +84,14 @@ func (gs *GasStation) SuggestGasPrice() (uint64, error) {
 			continue
 		}
 		smallestPrice := blk.Actions[0].EffectiveGasPrice(blk.BaseFee())
-		for _, receipt := range blk.Receipts {
+		receipts := blk.Receipts
+		if receipts == nil {
+			receipts, err = gs.dao.GetReceipts(height)
+			if err != nil {
+				return defaultGasPrice, err
+			}
+		}
+		for _, receipt := range receipts {
 			gasConsumed += receipt.GasConsumed
 		}
 		for _, act := range blk.Actions {
@@ -102,17 +112,21 @@ func (gs *GasStation) SuggestGasPrice() (uint64, error) {
 	sort.Slice(smallestPrices, func(i, j int) bool {
 		return smallestPrices[i].Cmp(smallestPrices[j]) < 0
 	})
-	gasPrice := smallestPrices[(len(smallestPrices)-1)*gs.cfg.Percentile/100].Uint64()
+	gasPrice := new(big.Int).Set(smallestPrices[(len(smallestPrices)-1)*gs.cfg.Percentile/100])
+	adjustment := new(big.Int).Div(new(big.Int).Set(gasPrice), big.NewInt(10))
 	switch {
 	case gasConsumed > maxGas/2:
-		gasPrice += gasPrice / 10
+		gasPrice.Add(gasPrice, adjustment)
 	case gasConsumed < maxGas/5:
-		gasPrice -= gasPrice / 10
+		gasPrice.Sub(gasPrice, adjustment)
 	}
-	if gasPrice < defaultGasPrice {
-		gasPrice = defaultGasPrice
+	if gasPrice.Cmp(new(big.Int).SetUint64(defaultGasPrice)) < 0 {
+		return defaultGasPrice, nil
 	}
-	return gasPrice, nil
+	if !gasPrice.IsUint64() {
+		return math.MaxUint64, nil
+	}
+	return gasPrice.Uint64(), nil
 }
 
 type blockFee struct {
@@ -123,12 +137,15 @@ type blockFee struct {
 }
 
 type blockPercents struct {
-	ascEffectivePriorityFees []*big.Int
+	ascEffectivePriorityFees []gasReward
 }
 
 // FeeHistory returns fee history over a series of blocks
 func (gs *GasStation) FeeHistory(ctx context.Context, blocks, lastBlock uint64, rewardPercentiles []float64) (uint64, [][]*big.Int, []*big.Int, []float64, []*big.Int, []float64, error) {
-	if blocks < 1 {
+	if len(rewardPercentiles) > maxFeeHistoryPercentiles {
+		return 0, nil, nil, nil, nil, nil, status.Error(codes.InvalidArgument, "reward percentile count must not exceed 100")
+	}
+	if blocks < 1 || lastBlock == 0 {
 		return 0, nil, nil, nil, nil, nil, nil
 	}
 	maxFeeHistory := uint64(1024)
@@ -158,14 +175,14 @@ func (gs *GasStation) FeeHistory(ctx context.Context, blocks, lastBlock uint64, 
 		lastBlk           *block.Block
 	)
 	for i := uint64(0); i < blocks; i++ {
-		height := lastBlock - i
+		height := lastBlock - blocks + 1 + i
 		if blkFee, ok := gs.feeCache.Get(height); ok {
 			// cache hit
 			log.T(ctx).Debug("fee cache hit", zap.Uint64("height", height))
 			bf := blkFee.(*blockFee)
-			baseFees[i] = bf.baseFee
+			baseFees[i] = cloneFee(bf.baseFee)
 			gasUsedRatios[i] = bf.gasUsedRatio
-			blobBaseFees[i] = bf.blobBaseFee
+			blobBaseFees[i] = cloneFee(bf.blobBaseFee)
 			blobGasUsedRatios[i] = bf.blobGasRatio
 		} else {
 			// read block fee from dao
@@ -174,7 +191,7 @@ func (gs *GasStation) FeeHistory(ctx context.Context, blocks, lastBlock uint64, 
 			if err != nil {
 				return 0, nil, nil, nil, nil, nil, status.Error(codes.NotFound, err.Error())
 			}
-			if i == 0 {
+			if i == blocks-1 {
 				lastBlk = blk
 			}
 			baseFees[i] = blk.BaseFee()
@@ -182,9 +199,9 @@ func (gs *GasStation) FeeHistory(ctx context.Context, blocks, lastBlock uint64, 
 			blobBaseFees[i] = protocol.CalcBlobFee(blk.ExcessBlobGas())
 			blobGasUsedRatios[i] = float64(blk.BlobGasUsed()) / float64(action.MaxBlobGasPerBlock)
 			gs.feeCache.Add(height, &blockFee{
-				baseFee:      baseFees[i],
+				baseFee:      cloneFee(baseFees[i]),
 				gasUsedRatio: gasUsedRatios[i],
-				blobBaseFee:  blobBaseFees[i],
+				blobBaseFee:  cloneFee(blobBaseFees[i]),
 				blobGasRatio: blobGasUsedRatios[i],
 			})
 		}
@@ -199,17 +216,18 @@ func (gs *GasStation) FeeHistory(ctx context.Context, blocks, lastBlock uint64, 
 				if err != nil {
 					return 0, nil, nil, nil, nil, nil, status.Error(codes.NotFound, err.Error())
 				}
-				fees := make([]*big.Int, 0, len(receipts))
+				fees := make([]gasReward, 0, len(receipts))
 				for _, r := range receipts {
-					if pf := r.PriorityFee(); pf != nil {
-						fees = append(fees, pf)
-					} else {
-						fees = append(fees, big.NewInt(0))
+					if r.GasConsumed == 0 {
+						continue
 					}
+					tip := new(big.Int)
+					if pf := r.PriorityFee(); pf != nil {
+						tip.Div(pf, new(big.Int).SetUint64(r.GasConsumed))
+					}
+					fees = append(fees, gasReward{tip: tip, gas: r.GasConsumed})
 				}
-				sort.Slice(fees, func(i, j int) bool {
-					return fees[i].Cmp(fees[j]) < 0
-				})
+				sort.Slice(fees, func(i, j int) bool { return fees[i].tip.Cmp(fees[j].tip) < 0 })
 				rewards = append(rewards, feesPercentiles(fees, rewardPercentiles))
 				gs.percentileCache.Add(height, &blockPercents{
 					ascEffectivePriorityFees: fees,
@@ -234,21 +252,40 @@ func (gs *GasStation) FeeHistory(ctx context.Context, blocks, lastBlock uint64, 
 	return lastBlock - blocks + 1, rewards, baseFees, gasUsedRatios, blobBaseFees, blobGasUsedRatios, nil
 }
 
-func feesPercentiles(ascFees []*big.Int, percentiles []float64) []*big.Int {
+type gasReward struct {
+	tip *big.Int
+	gas uint64
+}
+
+func cloneFee(fee *big.Int) *big.Int {
+	if fee == nil {
+		return nil
+	}
+	return new(big.Int).Set(fee)
+}
+
+func feesPercentiles(ascFees []gasReward, percentiles []float64) []*big.Int {
 	res := make([]*big.Int, len(percentiles))
-	if len(ascFees) == 0 {
-		for i := range res {
-			res[i] = big.NewInt(0)
-		}
-		return res
+	var totalGas uint64
+	for _, fee := range ascFees {
+		totalGas += fee.gas
+	}
+	idx := 0
+	var cumulativeGas uint64
+	if len(ascFees) > 0 {
+		cumulativeGas = ascFees[0].gas
 	}
 	for i, p := range percentiles {
-		// percentiles are given in [0, 100]
-		idx := int(float64(len(ascFees)) * p / 100)
-		if idx >= len(ascFees) {
-			idx = len(ascFees) - 1
+		res[i] = new(big.Int)
+		if len(ascFees) == 0 {
+			continue
 		}
-		res[i] = ascFees[idx]
+		threshold := uint64(float64(totalGas) * p / 100)
+		for cumulativeGas < threshold && idx < len(ascFees)-1 {
+			idx++
+			cumulativeGas += ascFees[idx].gas
+		}
+		res[i].Set(ascFees[idx].tip)
 	}
 	return res
 }

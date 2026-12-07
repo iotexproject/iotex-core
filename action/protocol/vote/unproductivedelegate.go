@@ -24,6 +24,9 @@ type UnproductiveDelegate struct {
 
 // NewUnproductiveDelegate creates new UnproductiveDelegate with probationperiod and cacheSize
 func NewUnproductiveDelegate(probationPeriod uint64, cacheSize uint64) (*UnproductiveDelegate, error) {
+	if probationPeriod == 0 {
+		return nil, errors.New("probation period must be positive")
+	}
 	if probationPeriod > cacheSize {
 		return nil, errors.New("cache size of unproductiveDelegate should be bigger than probation period + 1")
 	}
@@ -123,6 +126,9 @@ func (upd *UnproductiveDelegate) Equal(upd2 *UnproductiveDelegate) bool {
 		return false
 	}
 	for i, list := range upd.delegatelist {
+		if len(list) != len(upd2.delegatelist[i]) {
+			return false
+		}
 		for j, str := range list {
 			if str != upd2.delegatelist[i][j] {
 				return false

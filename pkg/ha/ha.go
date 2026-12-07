@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 
+	"go.uber.org/zap"
+
 	"github.com/iotexproject/iotex-core/v2/consensus"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 )
@@ -30,12 +32,19 @@ func New(c consensus.Consensus) *Controller {
 func (ha *Controller) Handle(w http.ResponseWriter, r *http.Request) {
 	val := strings.ToLower(r.URL.Query().Get("activate"))
 	switch val {
-	case "true":
-		log.S().Info("Set the node to active mode")
-		ha.c.Activate(true)
-	case "false":
-		log.S().Info("Set the node to stand-by mode")
-		ha.c.Activate(false)
+	case "true", "false":
+		active := val == "true"
+		if active {
+			log.S().Info("Set the node to active mode")
+		} else {
+			log.S().Info("Set the node to stand-by mode")
+		}
+		if err := ha.c.Activate(active); err != nil {
+			// the node stays as it was; the operator can retry
+			log.L().Error("failed to change the node's active mode", zap.Bool("active", active), zap.Error(err))
+			http.Error(w, "failed to change the node's active mode: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
 	case "":
 		type payload struct {
 			Active bool `json:"active"`

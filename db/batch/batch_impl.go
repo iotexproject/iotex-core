@@ -6,6 +6,7 @@
 package batch
 
 import (
+	"bytes"
 	"sync"
 
 	"github.com/pkg/errors"
@@ -214,8 +215,8 @@ func (b *baseKVStoreBatch) batch(op WriteType, namespace string, key, value []by
 		&WriteInfo{
 			writeType:    op,
 			namespace:    namespace,
-			key:          key,
-			value:        value,
+			key:          bytes.Clone(key),
+			value:        bytes.Clone(value),
 			errorMessage: errorMessage,
 		})
 }
@@ -240,6 +241,8 @@ func NewCachedBatch() CachedBatch {
 }
 
 func (cb *cachedBatch) Translate(wit WriteInfoTranslate) KVStoreBatch {
+	cb.lock.RLock()
+	defer cb.lock.RUnlock()
 	return cb.kvStoreBatch.Translate(wit)
 }
 
@@ -248,6 +251,8 @@ func (cb *cachedBatch) Entry(i int) (*WriteInfo, error) {
 }
 
 func (cb *cachedBatch) SerializeQueue(serialize WriteInfoSerialize, filter WriteInfoFilter) []byte {
+	cb.lock.RLock()
+	defer cb.lock.RUnlock()
 	return cb.kvStoreBatch.SerializeQueue(serialize, filter)
 }
 
@@ -272,14 +277,17 @@ func (cb *cachedBatch) ClearAndUnlock() {
 }
 
 func (cb *cachedBatch) currentCache() KVStoreCache {
-	return cb.caches[len(cb.caches)-1]
+	if cb.caches[cb.tag] == nil {
+		cb.caches[cb.tag] = NewKVCache()
+	}
+	return cb.caches[cb.tag]
 }
 
 func (cb *cachedBatch) clear() {
 	cb.kvStoreBatch.Clear()
 	cb.tag = 0
 	cb.batchShots = make([]int, 0)
-	cb.caches = []KVStoreCache{NewKVCache()}
+	cb.caches = []KVStoreCache{nil}
 	cb.keyTags = map[kvCacheKey]*kvCacheValue{}
 	cb.tagKeys = [][]kvCacheKey{{}}
 }
@@ -307,7 +315,7 @@ func (cb *cachedBatch) Put(namespace string, key, value []byte, errorMessage str
 func (cb *cachedBatch) put(namespace string, key, value []byte, errorMessage string) {
 	h := cb.hash(namespace, key)
 	cb.touchKey(h)
-	cb.currentCache().Write(&h, value)
+	cb.currentCache().Write(&h, bytes.Clone(value))
 	cb.kvStoreBatch.batch(Put, namespace, key, value, errorMessage)
 }
 
@@ -362,14 +370,18 @@ func (cb *cachedBatch) Get(namespace string, key []byte) ([]byte, error) {
 	err := ErrNotExist
 	if tags, ok := cb.keyTags[h]; ok {
 		for i := tags.len() - 1; i >= 0; i-- {
-			v, err = cb.caches[tags.getAt(i)].Read(&h)
+			cache := cb.caches[tags.getAt(i)]
+			if cache == nil {
+				continue
+			}
+			v, err = cache.Read(&h)
 			if errors.Cause(err) == ErrNotExist {
 				continue
 			}
 			break
 		}
 	}
-	return v, err
+	return bytes.Clone(v), err
 }
 
 // Snapshot takes a snapshot of current cached batch
@@ -379,8 +391,8 @@ func (cb *cachedBatch) Snapshot() int {
 	defer func() { cb.tag++ }()
 	// save a copy of current batch/cache
 	cb.batchShots = append(cb.batchShots, cb.kvStoreBatch.Size())
-	cb.caches = append(cb.caches, NewKVCache())
-	cb.tagKeys = append(cb.tagKeys, []kvCacheKey{})
+	cb.caches = append(cb.caches, nil)
+	cb.tagKeys = append(cb.tagKeys, nil)
 	return cb.tag
 }
 
@@ -394,8 +406,8 @@ func (cb *cachedBatch) RevertSnapshot(snapshot int) error {
 	cb.tag = snapshot + 1
 	cb.batchShots = cb.batchShots[:cb.tag]
 	cb.kvStoreBatch.truncate(cb.batchShots[snapshot])
+	clear(cb.caches[cb.tag:])
 	cb.caches = cb.caches[:cb.tag+1]
-	cb.caches[cb.tag].Clear()
 	for tag := cb.tag; tag < len(cb.tagKeys); tag++ {
 		keys := cb.tagKeys[tag]
 		for _, key := range keys {
@@ -407,7 +419,7 @@ func (cb *cachedBatch) RevertSnapshot(snapshot int) error {
 		}
 	}
 	cb.tagKeys = cb.tagKeys[:cb.tag+1]
-	cb.tagKeys[cb.tag] = []kvCacheKey{}
+	cb.tagKeys[cb.tag] = nil
 	return nil
 }
 
@@ -422,12 +434,18 @@ func (cb *cachedBatch) ResetSnapshots() {
 	cb.tag = 0
 	cb.batchShots = nil
 	cb.batchShots = make([]int, 0)
-	if len(cb.caches) > 1 {
-		if err := cb.caches[0].Append(cb.caches[1:]...); err != nil {
+	for _, cache := range cb.caches[1:] {
+		if cache == nil {
+			continue
+		}
+		if cb.caches[0] == nil {
+			cb.caches[0] = cache
+		} else if err := cb.caches[0].Append(cache); err != nil {
 			panic(errors.Wrap(err, "failed to reset snapshots"))
 		}
-		cb.caches = cb.caches[:1]
 	}
+	clear(cb.caches[1:])
+	cb.caches = cb.caches[:1]
 	keys := make([]kvCacheKey, 0, len(cb.keyTags))
 	for key, v := range cb.keyTags {
 		v.reset()

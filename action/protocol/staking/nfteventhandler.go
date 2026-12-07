@@ -119,6 +119,11 @@ func (handler *nftEventHandler) DeductBucket(contractAddr address.Address, id ui
 }
 
 func (handler *nftEventHandler) PutBucket(ctx context.Context, contractAddr address.Address, id uint64, bkt *contractstaking.Bucket) error {
+	if handler.csm != nil && MintUnregisteredDelegateCheck(ctx) {
+		if err := handler.checkMintDelegate(contractAddr, id, bkt); err != nil {
+			return err
+		}
+	}
 	if err := handler.cssm.UpsertBucket(ctx, contractAddr, id, bkt); err != nil {
 		return errors.Wrap(err, "failed to put bucket")
 	}

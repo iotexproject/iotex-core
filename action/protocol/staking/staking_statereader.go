@@ -162,8 +162,14 @@ func (c *compositeStakingStateReader) readStateBucketsByCandidate(ctx context.Co
 }
 
 func (c *compositeStakingStateReader) readStateBucketByIndices(ctx context.Context, req *iotexapi.ReadStakingDataRequest_VoteBucketsByIndexes) (*iotextypes.VoteBucketList, uint64, error) {
+	// bound and deduplicate the indices once, so that the native reader and
+	// every contract indexer are handed the same normalized list
+	indices, err := normalizeReadStateBucketIndices(req.GetIndex())
+	if err != nil {
+		return nil, 0, err
+	}
 	// read native buckets
-	buckets, height, err := c.nativeSR.readStateBucketByIndices(ctx, req)
+	buckets, height, err := c.nativeSR.readStateBucketByIndices(ctx, &iotexapi.ReadStakingDataRequest_VoteBucketsByIndexes{Index: indices})
 	if err != nil {
 		return nil, 0, err
 	}
@@ -174,7 +180,7 @@ func (c *compositeStakingStateReader) readStateBucketByIndices(ctx context.Conte
 	// read nft buckets
 	nftBuckets := make([]*VoteBucket, 0)
 	for _, indexer := range c.contractIndexers {
-		bkts, err := indexer.BucketsByIndices(req.GetIndex(), height)
+		bkts, err := indexer.BucketsByIndices(indices, height)
 		if err != nil {
 			return nil, 0, err
 		}

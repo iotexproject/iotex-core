@@ -8,11 +8,14 @@ package hdwallet
 import (
 	"encoding/hex"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	hdwallet "github.com/ethereum-optimism/go-ethereum-hdwallet"
 	ecrypt "github.com/ethereum/go-ethereum/crypto"
 	"github.com/iotexproject/go-pkgs/crypto"
+	"github.com/iotexproject/iotex-core/v2/ioctl/config"
 	"github.com/iotexproject/iotex-core/v2/ioctl/util"
 	"github.com/stretchr/testify/require"
 	"github.com/tyler-smith/go-bip39"
@@ -149,4 +152,42 @@ func TestFixedMnemonicAndDerivationPath(t *testing.T) {
 
 	require.Equal(addr.String(), "io13hwqt04le40puf73aa9w9zm9fq04qqn7qcjc6z")
 
+}
+
+func TestDeriveKeyWalletFormats(t *testing.T) {
+	mnemonic, password := "lake stove quarter shove dry matrix hire split wide attract argue core", "123"
+	previousWallet := config.ReadConfig.Wallet
+	config.ReadConfig.Wallet = t.TempDir()
+	t.Cleanup(func() { config.ReadConfig.Wallet = previousWallet })
+	for _, format := range []string{"v1", "v2"} {
+		t.Run(format, func(t *testing.T) {
+			var data []byte
+			var err error
+			if format == "v1" {
+				plaintext := append([]byte(mnemonic), util.HashSHA256([]byte(mnemonic))...)
+				data, err = util.Encrypt(plaintext, util.HashSHA256([]byte(password)))
+			} else {
+				data, err = util.EncryptMnemonic(mnemonic, password)
+			}
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(config.ReadConfig.Wallet, "hdwallet"), data, 0600))
+			address, key, err := DeriveKey(0, 1, 3, password)
+			require.NoError(t, err)
+			defer key.Zero()
+			require.Equal(t, "io13hwqt04le40puf73aa9w9zm9fq04qqn7qcjc6z", address)
+			persisted, err := os.ReadFile(filepath.Join(config.ReadConfig.Wallet, "hdwallet"))
+			require.NoError(t, err)
+			recovered, legacy, err := util.DecryptMnemonic(persisted, password)
+			require.NoError(t, err)
+			require.False(t, legacy)
+			require.Equal(t, mnemonic, recovered)
+			addressAgain, keyAgain, err := DeriveKey(0, 1, 3, password)
+			require.NoError(t, err)
+			defer keyAgain.Zero()
+			require.Equal(t, address, addressAgain)
+			require.Equal(t, key.Bytes(), keyAgain.Bytes())
+			_, _, err = DeriveKey(0, 1, 3, "wrong password")
+			require.Error(t, err)
+		})
+	}
 }
