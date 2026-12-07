@@ -169,6 +169,40 @@ func TestAssembleVoteBucket(t *testing.T) {
 	}
 }
 
+func TestBatchAssembleVoteBucket(t *testing.T) {
+	bucket := &Bucket{
+		Candidate:        identityset.Address(1),
+		Owner:            identityset.Address(2),
+		StakedAmount:     big.NewInt(1000),
+		IsTimestampBased: true,
+	}
+	contract := identityset.Address(3).String()
+	cases := []struct {
+		name string
+		idxs []uint64
+		bkts []*Bucket
+		want []uint64
+	}{
+		{"empty", nil, nil, nil},
+		{"all missing", []uint64{9, 2}, []*Bucket{nil, nil}, nil},
+		{"all present", []uint64{9, 2}, []*Bucket{bucket, bucket}, []uint64{9, 2}},
+		{"missing entries", []uint64{9, 7, 5, 2, 7, 1}, []*Bucket{nil, bucket, nil, bucket, bucket, nil}, []uint64{7, 2, 7}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			r := require.New(t)
+			vbs := batchAssembleVoteBucket(c.idxs, c.bkts, contract, nil)
+			r.Len(vbs, len(c.want))
+			for i, vb := range vbs {
+				r.NotNil(vb)
+				r.Equal(c.want[i], vb.Index)
+				r.Equal(bucket.StakedAmount, vb.StakedAmount)
+				r.Equal(contract, vb.ContractAddress)
+			}
+		})
+	}
+}
+
 func TestBucketDuration(t *testing.T) {
 	r := require.New(t)
 	forkHeight := uint64(10000)

@@ -233,7 +233,9 @@ func TestActPool_AddActs(t *testing.T) {
 		ap2.allActions.Set(nTsfHash, nTsf)
 	}
 	require.Equal(uint64(ap2.allActions.Count()), apConfig.MaxNumActsPerPool)
-	// Tx Pool is full, the new action is the lowest priority and gets evicted
+	// The pool is at capacity and the counted entries are in no queue, so the
+	// only evictable action is the new one: it is rejected and nothing else is
+	// touched.
 	require.ErrorIs(ap2.Add(ctx, tsf1), action.ErrTxPoolOverflow)
 	require.Equal(uint64(ap2.allActions.Count()), apConfig.MaxNumActsPerPool)
 	require.ErrorIs(ap2.Add(ctx, tsf4), action.ErrTxPoolOverflow)
@@ -248,10 +250,9 @@ func TestActPool_AddActs(t *testing.T) {
 		require.NoError(err)
 		nTsfHash, err := nTsf.Hash()
 		require.NoError(err)
-		ap3.allActions.Set(nTsfHash, nTsf)
 		intrinsicGas, err := nTsf.IntrinsicGas()
 		require.NoError(err)
-		ap3.gasInPool += intrinsicGas
+		ap3.trackAction(nTsfHash, nTsf, intrinsicGas)
 	}
 	tsf10, err := action.SignedTransfer(_addr2, _priKey2, uint64(apConfig.MaxGasLimitPerPool/10000), big.NewInt(50), []byte{1, 2, 3}, uint64(20000), big.NewInt(0))
 	require.NoError(err)
@@ -352,7 +353,100 @@ func TestActPool_AddActs(t *testing.T) {
 		require.NoError(ap.Add(ctx, testBlobTxWithNonce(2, 10, 2000000000000, 10)))
 		require.NoError(ap.Add(ctx, testBlobTxWithNonce(3, 10, 2000000000000, 10)))
 		require.ErrorIs(ap.Add(ctx, testBlobTxWithNonce(4, 10, 2000000000000, 10)), action.ErrNonceTooHigh)
+		validator := ap.(*actPool).privateValidators[0].(*blobValidator)
+		sender := identityset.Address(1).String()
+		require.Len(validator.blobNoncesPerAcc[sender], 3)
+		require.ErrorIs(ap.Add(ctx, testBlobTxWithNonce(2, 10, 4000000000000, 20)), action.ErrReplaceUnderpriced)
+		require.Len(validator.blobNoncesPerAcc[sender], 3)
+		replacement := testBlobTxWithNonce(2, 20, 4000000000000, 20)
+		require.NoError(ap.Add(ctx, replacement))
+		require.EqualValues(3, ap.GetSize())
+		require.Len(validator.blobNoncesPerAcc[sender], 3)
+		h, err := replacement.Hash()
+		require.NoError(err)
+		got, err := ap.GetActionByHash(h)
+		require.NoError(err)
+		require.Equal(replacement, got)
+		require.ErrorIs(ap.Add(ctx, testBlobTxWithNonce(4, 10, 2000000000000, 10)), action.ErrNonceTooHigh)
+		ap.DeleteAction(identityset.Address(1))
+		require.Empty(validator.blobNoncesPerAcc)
+		require.Zero(ap.GetSize())
+		require.NoError(ap.Add(ctx, testBlobTxWithNonce(1, 10, 2000000000000, 10)))
+		require.Len(validator.blobNoncesPerAcc[sender], 1)
 	})
+}
+
+func TestActPool_ConcurrentBlobLimit(t *testing.T) {
+	r := require.New(t)
+	ctrl := gomock.NewController(t)
+	sf := mock_chainmanager.NewMockStateReader(ctrl)
+	sf.EXPECT().Height().Return(uint64(1), nil).AnyTimes()
+	sf.EXPECT().State(gomock.Any(), gomock.Any()).DoAndReturn(func(acct interface{}, opts ...protocol.StateOption) (uint64, error) {
+		a := acct.(*state.Account)
+		r.NoError(a.AddBalance(big.NewInt(maxBalance)))
+		r.NoError(a.SetPendingNonce(1))
+		return 0, nil
+	}).AnyTimes()
+	pool, err := NewActPool(genesis.TestDefault(), sf, getActPoolCfg())
+	r.NoError(err)
+	ap := pool.(*actPool)
+	ctx := context.Background()
+	defer func() { r.NoError(ap.Stop(ctx)) }()
+
+	const submissions = 2 * _maxNumBlobTxPerAcct
+	acts := make([]*action.SealedEnvelope, submissions)
+	for i := range acts {
+		nonce := uint64(i + 1)
+		// Seed continuous nonces so each concurrent blob replacement is eligible
+		// regardless of the order in which the worker receives submissions.
+		seed, err := action.SignedTransfer(_addr2, _priKey1, nonce, big.NewInt(1), nil, 100000, big.NewInt(1))
+		r.NoError(err)
+		r.NoError(ap.Add(ctx, seed))
+		elp := (&action.EnvelopeBuilder{}).SetTxType(action.BlobTxType).
+			SetNonce(nonce).SetGasLimit(100000).SetDynamicGas(big.NewInt(2), big.NewInt(2)).
+			SetBlobTxData(uint256.NewInt(1), []common.Hash{{1}}, nil).
+			SetAction(action.NewTransfer(big.NewInt(1), _addr2, nil)).Build()
+		acts[i], err = action.Sign(elp, _priKey1)
+		r.NoError(err)
+	}
+
+	// Hold all submissions after caller-side validation and before enqueue.
+	var validated sync.WaitGroup
+	validated.Add(submissions)
+	release := make(chan struct{})
+	validator := mock_sealed_envelope_validator.NewMockSealedEnvelopeValidator(ctrl)
+	validator.EXPECT().Validate(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, *action.SealedEnvelope) error {
+		validated.Done()
+		<-release
+		return nil
+	}).Times(submissions)
+	ap.AddActionEnvelopeValidators(validator)
+	results := make(chan error, submissions)
+	for _, act := range acts {
+		go func(act *action.SealedEnvelope) { results <- ap.Add(ctx, act) }(act)
+	}
+	validated.Wait()
+	close(release)
+	accepted := 0
+	for range acts {
+		if err := <-results; err == nil {
+			accepted++
+		} else {
+			r.ErrorIs(err, action.ErrNonceTooHigh)
+			r.Contains(err.Error(), "too many blob txs in the queue")
+		}
+	}
+	r.Equal(_maxNumBlobTxPerAcct, accepted)
+	blobs := 0
+	for _, act := range ap.GetUnconfirmedActs(_addr1) {
+		if len(act.BlobHashes()) > 0 {
+			blobs++
+		}
+	}
+	r.Equal(_maxNumBlobTxPerAcct, blobs)
+	ap.blobValidator.mutex.RLock()
+	defer ap.blobValidator.mutex.RUnlock()
+	r.Len(ap.blobValidator.blobNoncesPerAcc[_addr1], _maxNumBlobTxPerAcct)
 }
 
 func TestActPool_PickActs(t *testing.T) {

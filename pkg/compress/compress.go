@@ -18,11 +18,14 @@ import (
 const (
 	Gzip   = "Gzip"
 	Snappy = "Snappy"
+	// MaxDecompressedSize limits the size of a decompressed value.
+	MaxDecompressedSize = 64 << 20
 )
 
 // error definition
 var (
-	ErrInputEmpty = errors.New("input cannot be empty")
+	ErrInputEmpty           = errors.New("input cannot be empty")
+	ErrDecompressedTooLarge = errors.New("decompressed output exceeds size limit")
 )
 
 // Compress compresses input according to compressor
@@ -77,10 +80,15 @@ func DecompGzip(data []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = r.Close(); err != nil {
+	defer r.Close()
+	output, err := io.ReadAll(io.LimitReader(r, MaxDecompressedSize+1))
+	if err != nil {
 		return nil, err
 	}
-	return io.ReadAll(r)
+	if len(output) > MaxDecompressedSize {
+		return nil, ErrDecompressedTooLarge
+	}
+	return output, nil
 }
 
 // CompSnappy uses Snappy to compress the input bytes
@@ -90,6 +98,13 @@ func CompSnappy(data []byte) ([]byte, error) {
 
 // DecompSnappy uses Snappy to decompress the input bytes
 func DecompSnappy(data []byte) ([]byte, error) {
+	size, err := snappy.DecodedLen(data)
+	if err != nil {
+		return nil, err
+	}
+	if size > MaxDecompressedSize {
+		return nil, ErrDecompressedTooLarge
+	}
 	v, err := snappy.Decode(nil, data)
 	if len(v) == 0 {
 		v = []byte{}

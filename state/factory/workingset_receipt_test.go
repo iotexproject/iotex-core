@@ -8,6 +8,7 @@ package factory
 import (
 	"context"
 	"math/big"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/account"
 	accountutil "github.com/iotexproject/iotex-core/v2/action/protocol/account/util"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/staking"
 	"github.com/iotexproject/iotex-core/v2/blockchain"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
@@ -39,10 +41,11 @@ import (
 // poisonProtocol fails actions from one sender at a chosen stage, after
 // writing to state, as a handler with a bad input would.
 type poisonProtocol struct {
-	bad     map[string]bool
-	scratch address.Address
-	stage   poisonStage
-	cancel  context.CancelFunc
+	bad           map[string]bool
+	scratch       address.Address
+	stage         poisonStage
+	cancel        context.CancelFunc
+	beforeReceipt func(context.Context)
 }
 
 type poisonStage int
@@ -58,10 +61,17 @@ const (
 	cancelHandle
 	// expireHandle waits in Handle for the mint deadline to pass, then fails
 	expireHandle
+	// invalidReceipt returns a receipt containing a non-UTF-8 string
+	invalidReceipt
+	// unregisteredDelegateReceipt fails in HandleReceipt with
+	// staking.ErrMintUnregisteredDelegate, as a contract bucket event that
+	// delegates to an unregistered candidate does, but only while a block is
+	// built
+	unregisteredDelegateReceipt
 )
 
 func (p *poisonProtocol) Handle(ctx context.Context, _ action.Envelope, sm protocol.StateManager) (*action.Receipt, error) {
-	if p.stage == failReceipt || !p.isBad(ctx) {
+	if p.stage == failReceipt || p.stage == invalidReceipt || p.stage == unregisteredDelegateReceipt || !p.isBad(ctx) {
 		return nil, nil
 	}
 	if err := p.touchState(sm); err != nil {
@@ -92,12 +102,28 @@ func (p *poisonProtocol) ForceRegister(r *protocol.Registry) error {
 
 func (p *poisonProtocol) Name() string { return "poison" }
 
-func (p *poisonProtocol) HandleReceipt(ctx context.Context, _ action.Envelope, sm protocol.StateManager, _ *action.Receipt) error {
-	if p.stage != failReceipt || !p.isBad(ctx) {
+func (p *poisonProtocol) HandleReceipt(ctx context.Context, _ action.Envelope, sm protocol.StateManager, receipt *action.Receipt) error {
+	if p.beforeReceipt != nil {
+		p.beforeReceipt(ctx)
+	}
+	if p.stage == unregisteredDelegateReceipt {
+		if !p.isBad(ctx) || !staking.MintUnregisteredDelegateCheck(ctx) {
+			return nil
+		}
+		if err := p.touchState(sm); err != nil {
+			return err
+		}
+		return errors.Wrap(staking.ErrMintUnregisteredDelegate, "injected")
+	}
+	if (p.stage != failReceipt && p.stage != invalidReceipt) || !p.isBad(ctx) {
 		return nil
 	}
 	if err := p.touchState(sm); err != nil {
 		return err
+	}
+	if p.stage == invalidReceipt {
+		receipt.SetExecutionRevertMsg("\xff\xfe")
+		return nil
 	}
 	return errors.New("injected receipt handling failure")
 }
@@ -150,8 +176,10 @@ func TestWorkingSet_Mint_DropsFailingAction(t *testing.T) {
 		reason string
 	}{
 		{"receipt", failReceipt, "run_failed"},
+		{"unserializable receipt", invalidReceipt, "run_failed"},
 		{"handle", failHandle, "run_failed"},
 		{"panic", panicHandle, "panic"},
+		{"unregistered delegate", unregisteredDelegateReceipt, "unregistered_delegate"},
 	} {
 		for _, withHistory := range []bool{false, true} {
 			store := "statedb"
@@ -304,6 +332,14 @@ type (
 		// onDisk keeps state in a file-backed store, which unlike the
 		// in-memory one supports the range reads staking needs
 		onDisk bool
+		// validatorHistory has the validator write history to erigon too
+		validatorHistory bool
+		// historyRoot, if set, holds the erigon directories, which then
+		// outlive the factories' cleanup
+		historyRoot string
+		// historyDirs receives the erigon directory of the proposer and,
+		// with validatorHistory, of the validator, in that order
+		historyDirs []string
 	}
 	// poisonEnvOption registers more protocols or adjusts the config of a
 	// poison mint env; the poison and account protocols are registered first.
@@ -348,6 +384,12 @@ func newPoisonMintEnv(t *testing.T, poison *poisonProtocol, withHistory bool, pa
 		cfg := cfg
 		if withHistory {
 			cfg.Chain.HistoryIndexPath = t.TempDir()
+			if env.historyRoot != "" {
+				dir, err := os.MkdirTemp(env.historyRoot, "history")
+				require.NoError(err)
+				cfg.Chain.HistoryIndexPath = dir
+			}
+			env.historyDirs = append(env.historyDirs, cfg.Chain.HistoryIndexPath)
 		}
 		var kv db.KVStore = db.NewMemKVStore()
 		if env.onDisk {
@@ -388,7 +430,8 @@ func newPoisonMintEnv(t *testing.T, poison *poisonProtocol, withHistory bool, pa
 		protocol.BlockchainCtx{ChainID: 1},
 	)
 	ctx = protocol.WithFeatureCtx(protocol.WithFeatureWithHeightCtx(ctx))
-	return newFactory(withHistory), newFactory(false), ctx
+	proposer := newFactory(withHistory)
+	return proposer, newFactory(env.validatorHistory), ctx
 }
 
 // newPoisonActPool returns a pool holding one action from the poison sender
@@ -411,4 +454,23 @@ func newPoisonActPoolWithPrices(t *testing.T, evictions int, poisonPrice, okPric
 		require.Equal(t, _poisonSender.String(), addr.String())
 	}).Times(evictions)
 	return ap, ok
+}
+
+// TestWorkingSet_Mint_UnregisteredDelegateOnlyAtMint verifies that the
+// unregistered-delegate check runs only while a block is built: a block from another
+// producer that includes the action is still valid.
+func TestWorkingSet_Mint_UnregisteredDelegateOnlyAtMint(t *testing.T) {
+	require := require.New(t)
+	// a producer that does not leave the action out: the sender is funded
+	fundPoison := func(_ *testing.T, env *poisonEnv) {
+		env.cfg.Genesis.InitBalanceMap[_poisonSender.String()] = "100000000"
+	}
+	other, _, ctx := newPoisonMintEnv(t, &poisonProtocol{stage: unregisteredDelegateReceipt, bad: map[string]bool{}}, false, context.Background(), fundPoison)
+	ap, _ := newPoisonActPool(t, 0)
+	blk, err := other.Mint(ctx, ap, identityset.PrivateKey(27))
+	require.NoError(err)
+	require.Len(blk.Actions, 2)
+	// a validator whose handler fails the action at mint accepts the block
+	_, validator, vctx := newPoisonMintEnv(t, &poisonProtocol{stage: unregisteredDelegateReceipt}, false, context.Background())
+	require.NoError(validator.Validate(vctx, blk))
 }

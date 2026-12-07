@@ -86,15 +86,20 @@ func (a rewardAccount) Serialize() ([]byte, error) {
 	return proto.Marshal(&gen)
 }
 
+// errMalformedRewardAccount marks bytes that do not decode as a reward account.
+// rewardAccountState uses it to tell a V1 slot that holds an ordinary Account
+// apart from a real legacy reward account.
+var errMalformedRewardAccount = errors.New("malformed reward account")
+
 // Deserialize deserializes bytes into account state
 func (a *rewardAccount) Deserialize(data []byte) error {
 	gen := rewardingpb.Account{}
 	if err := proto.Unmarshal(data, &gen); err != nil {
-		return err
+		return errors.Wrapf(errMalformedRewardAccount, "%v", err)
 	}
 	balance, ok := new(big.Int).SetString(gen.Balance, 10)
 	if !ok {
-		return errors.New("failed to set reward account balance")
+		return errors.Wrap(errMalformedRewardAccount, "failed to set reward account balance")
 	}
 	a.balance = balance
 	return nil
@@ -1606,7 +1611,7 @@ func (p *Protocol) UnclaimedBalance(
 ) (*big.Int, uint64, error) {
 	acc := rewardAccount{}
 	accKey := append(_adminKey, addr.Bytes()...)
-	height, err := p.state(ctx, sm, accKey, &acc)
+	height, _, err := p.rewardAccountState(ctx, sm, accKey, &acc)
 	if err == nil {
 		return acc.balance, height, nil
 	}
@@ -1662,10 +1667,32 @@ func (p *Protocol) creditRewardDirect(
 	}, nil
 }
 
+// rewardAccountState reads the reward account at accKey ("adm" || addr).
+//
+// Reward accounts written before Greenland still live in V1 storage and are
+// migrated lazily, so the read keeps the V1 fallback. The V1 layout is the
+// Account namespace at Hash160b(keyPrefix || accKey). Post-Greenland, a V1
+// record that does not decode as a reward account is an Account, not a legacy
+// reward account, so it reads as "not exist" and fromLegacy is false: callers
+// must neither use it nor delete it. Every V1 reward account decodes, so
+// other reads are unaffected.
+func (p *Protocol) rewardAccountState(
+	ctx context.Context,
+	sm protocol.StateReader,
+	accKey []byte,
+	acc *rewardAccount,
+) (uint64, bool, error) {
+	height, fromLegacy, err := p.stateCheckLegacy(ctx, sm, accKey, acc)
+	if err != nil && fromLegacy && useV2Storage(ctx) && errors.Is(err, errMalformedRewardAccount) {
+		return height, false, errors.Wrap(state.ErrStateNotExist, "v1 reward account slot holds a non-reward-account record")
+	}
+	return height, fromLegacy, err
+}
+
 func (p *Protocol) grantToAccount(ctx context.Context, sm protocol.StateManager, addr address.Address, amount *big.Int) error {
 	acc := rewardAccount{}
 	accKey := append(_adminKey, addr.Bytes()...)
-	_, fromLegacy, err := p.stateCheckLegacy(ctx, sm, accKey, &acc)
+	_, fromLegacy, err := p.rewardAccountState(ctx, sm, accKey, &acc)
 	if err != nil {
 		if errors.Cause(err) != state.ErrStateNotExist {
 			return err
@@ -1690,7 +1717,7 @@ func (p *Protocol) claimFromAccount(ctx context.Context, sm protocol.StateManage
 	// Update reward account
 	acc := rewardAccount{}
 	accKey := append(_adminKey, addr.Bytes()...)
-	_, fromLegacy, err := p.stateCheckLegacy(ctx, sm, accKey, &acc)
+	_, fromLegacy, err := p.rewardAccountState(ctx, sm, accKey, &acc)
 	if err != nil {
 		return err
 	}
@@ -1924,7 +1951,15 @@ func (p *Protocol) assertNoRewardYet(ctx context.Context, sm protocol.StateManag
 	history := rewardHistory{}
 	var indexBytes [8]byte
 	enc.MachineEndian.PutUint64(indexBytes[:], index)
-	_, err := p.state(ctx, sm, append(prefix, indexBytes[:]...), &history)
+	key := append(prefix, indexBytes[:]...)
+	// Post-Greenland the sentinel for the current index is only ever written to
+	// V2, so read V2 only.
+	var err error
+	if useV2Storage(ctx) {
+		_, err = p.stateV2(sm, key, &history)
+	} else {
+		_, err = p.stateV1(sm, key, &history)
+	}
 	if err == nil {
 		// The sentinel's presence is committed state, so every node reaches
 		// this verdict on the same block: settleable. The read *failure* below

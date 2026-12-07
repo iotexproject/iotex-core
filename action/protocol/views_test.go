@@ -97,3 +97,26 @@ func TestViews_Revert(t *testing.T) {
 		r.ErrorContains(vs.Revert(third), "invalid snapshot id")
 	})
 }
+
+func TestViewsSnapshotMembership(t *testing.T) {
+	vs := NewViews().(*views)
+	first, second := &stackView{}, &stackView{}
+	vs.Write("first", first)
+	outer := vs.Snapshot()
+	vs.Write("second", second)
+	first.value, second.value = 1, 2
+	inner := vs.Snapshot()
+	first.value, second.value = 3, 4
+	require.NoError(t, vs.Revert(inner))
+	require.Equal(t, 1, first.value)
+	require.Equal(t, 2, second.value)
+	require.NoError(t, vs.Revert(outer))
+	require.Equal(t, 0, first.value)
+	require.Equal(t, 2, second.value)
+	// Snapshot indices may be reused by individual views after a revert.
+	next := vs.Snapshot()
+	first.value, second.value = 5, 6
+	require.NoError(t, vs.Revert(next))
+	require.Equal(t, 0, first.value)
+	require.Equal(t, 2, second.value)
+}

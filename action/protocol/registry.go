@@ -94,10 +94,8 @@ func (r *Registry) StartAll(ctx context.Context, sr StateReader) (Views, error) 
 	if r == nil {
 		return nil, nil
 	}
-	r.mu.RLock()
-	defer r.mu.RUnlock()
 	allViews := NewViews()
-	for _, p := range r.all() {
+	for _, p := range r.All() {
 		s, ok := p.(Starter)
 		if !ok {
 			continue

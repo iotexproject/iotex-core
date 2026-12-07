@@ -8,6 +8,7 @@ package blockdao
 import (
 	"context"
 	"encoding/hex"
+	"fmt"
 	"testing"
 
 	"github.com/iotexproject/go-pkgs/crypto"
@@ -116,9 +117,9 @@ func TestBlobStore(t *testing.T) {
 			r.True(blk.HasBlob())
 			r.NoError(dao.PutBlock(ctx, blk))
 		}
-		// cannot store blocks less than tip height
+		// Repeating a completed write leaves the stored sidecars available.
 		err = bs.PutBlock(blks[len(blks)-1])
-		r.ErrorContains(err, "block height 23 is less than current tip height")
+		r.NoError(err)
 		for i := 0; i < cfg.BlockStoreBatchSize+7; i++ {
 			blk, err := dao.GetBlockByHeight(1 + uint64(i))
 			r.NoError(err)
@@ -158,6 +159,104 @@ func TestBlobStore(t *testing.T) {
 			r.Equal(h, hash)
 		}
 	})
+}
+
+func TestBlobStorePutBlockRetry(t *testing.T) {
+	for _, height := range []uint64{1, 2} {
+		for _, test := range []struct {
+			name    string
+			modify  func(*block.Block, *block.Block)
+			wantErr bool
+		}{
+			{name: "identical"},
+			{
+				name: "different blob",
+				modify: func(blk, _ *block.Block) {
+					blk.Actions[1].BlobTxSidecar().Blobs[0][0] ^= 1
+				},
+				wantErr: true,
+			},
+			{
+				name: "different commitment",
+				modify: func(blk, _ *block.Block) {
+					blk.Actions[1].BlobTxSidecar().Commitments[0][0] ^= 1
+				},
+				wantErr: true,
+			},
+			{
+				name: "different proof",
+				modify: func(blk, _ *block.Block) {
+					blk.Actions[1].BlobTxSidecar().Proofs[0][0] ^= 1
+				},
+				wantErr: true,
+			},
+			{
+				name: "different transaction hash",
+				modify: func(blk, other *block.Block) {
+					// Keep the sidecars identical while changing the action hash.
+					sidecar := other.Actions[1].BlobTxSidecar()
+					*sidecar = *blk.Actions[1].BlobTxSidecar()
+					blk.Actions[1] = other.Actions[1]
+				},
+				wantErr: true,
+			},
+			{
+				name: "missing sidecars",
+				modify: func(blk, _ *block.Block) {
+					blk.Actions = nil
+				},
+				wantErr: true,
+			},
+		} {
+			t.Run(fmt.Sprintf("height %d/%s", height, test.name), func(t *testing.T) {
+				r := require.New(t)
+				ctx := context.Background()
+				bs := NewBlobStore(db.NewMemKVStore(), 24)
+				r.NoError(bs.Start(ctx))
+				t.Cleanup(func() { r.NoError(bs.Stop(ctx)) })
+				blocks, err := block.CreateTestBlockWithBlob(1, 2)
+				r.NoError(err)
+				for _, blk := range blocks {
+					r.NoError(bs.PutBlock(blk))
+				}
+				blk := blocks[height-1]
+				stored, err := bs.kvStore.Get(_blobDataNS, keyForBlock(height))
+				r.NoError(err)
+				if test.modify != nil {
+					test.modify(blk, blocks[2-height])
+				}
+				err = bs.PutBlock(blk)
+				if test.wantErr {
+					r.ErrorContains(err, "blob sidecars differ")
+				} else {
+					r.NoError(err)
+				}
+				after, err := bs.kvStore.Get(_blobDataNS, keyForBlock(height))
+				r.NoError(err)
+				r.Equal(stored, after)
+				r.EqualValues(2, bs.currWriteBlock)
+			})
+		}
+	}
+}
+
+func TestBlobStorePutBlockRetryWithoutStoredSidecars(t *testing.T) {
+	r := require.New(t)
+	ctx := context.Background()
+	bs := NewBlobStore(db.NewMemKVStore(), 24)
+	r.NoError(bs.Start(ctx))
+	t.Cleanup(func() { r.NoError(bs.Stop(ctx)) })
+	blocks, err := block.CreateTestBlockWithBlob(1, 2)
+	r.NoError(err)
+	empty := *blocks[0]
+	empty.Actions = nil
+	r.NoError(bs.PutBlock(&empty))
+	r.NoError(bs.PutBlock(blocks[1]))
+	r.NoError(bs.PutBlock(&empty))
+	r.ErrorIs(bs.PutBlock(blocks[0]), db.ErrNotExist)
+	r.NoError(bs.kvStore.Delete(_blobDataNS, keyForBlock(2)))
+	r.ErrorIs(bs.PutBlock(blocks[1]), db.ErrNotExist)
+	r.EqualValues(2, bs.currWriteBlock)
 }
 
 func createTestHash(i int, height uint64) [][]byte {
