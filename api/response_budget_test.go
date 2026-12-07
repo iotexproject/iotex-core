@@ -290,6 +290,15 @@ func TestWebsocketSubscriptionResponseBudget(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, msg, respSize)
 	push := (<-writers).Write
+	// the handler goroutine releases the reply's budget after its write
+	// returns, which can be after the client has read it
+	require.Eventually(t, func() bool {
+		if !budget.TryAcquire(respSize) {
+			return false
+		}
+		budget.Release(respSize)
+		return true
+	}, 5*time.Second, time.Millisecond)
 
 	// pushes are delivered while the budget covers them
 	_, err = push(responseOf(respSize))
