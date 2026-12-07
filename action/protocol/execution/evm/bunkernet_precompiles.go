@@ -428,23 +428,36 @@ func defaultDelegateSnapshotFunc(ctx context.Context, sr protocol.StateReader) D
 
 		epoch := rp.GetEpochNum(blkCtx.BlockHeight)
 		var ds [24]bunkernet.DelegateKeyInfo
+		seenOps := make(map[common.Address]struct{}, bunkernet.ActiveDelegateCount)
+		validCount := 0
 		ec, present, ecErr := readFrozenEpochCommittee(sr, epoch)
 		if present {
-			if ecErr != nil || ec == nil || ec.epoch != epoch || len(ec.members) < bunkernet.ActiveDelegateCount {
+			if ecErr != nil || ec == nil || ec.epoch != epoch || len(ec.members) < bunkernet.CircuitBreakerQuorum {
 				return 0, [32]byte{}, cachedDS, false
 			}
-			for i := 0; i < bunkernet.ActiveDelegateCount; i++ {
+			limit := min(len(ec.members), bunkernet.ActiveDelegateCount)
+			for i := 0; i < limit; i++ {
 				m := ec.members[i]
-				ds[i].OperatorAddr = common.BytesToAddress(m.operatorAddr[:])
-				if m.hasGuard && m.guard.IsGuarded() && m.guard.RootAlgID == pqcrypto.AlgSLHDSA192s && len(m.guard.RootPubKey) == 48 {
-					ds[i].AuthAlgID = bunkernet.SchemeSLHDSA192s
-					ds[i].AuthPubKey = bytes.Clone(m.guard.RootPubKey)
-				} else {
-					// Unguarded delegate slot carries a 65-byte zero placeholder; ECDSA quorum
-					// signatures authenticate against OperatorAddr.
-					ds[i].AuthAlgID = 0
-					ds[i].AuthPubKey = make([]byte, 65)
+				op := common.BytesToAddress(m.operatorAddr[:])
+				if op == (common.Address{}) {
+					if m.hasGuard {
+						return 0, [32]byte{}, cachedDS, false
+					}
+					continue
 				}
+				if _, dup := seenOps[op]; dup {
+					return 0, [32]byte{}, cachedDS, false
+				}
+				seenOps[op] = struct{}{}
+				var guard *candguard.Guard
+				if m.hasGuard {
+					guard = &m.guard
+				}
+				populateDelegateSlot(&ds[i], op, guard)
+				validCount++
+			}
+			if validCount < bunkernet.CircuitBreakerQuorum {
+				return 0, [32]byte{}, cachedDS, false
 			}
 			setHash := bunkernet.DelegateSetHash(epoch, ds)
 			cachedEp, cachedH, cachedDS, cachedOK = epoch, setHash, ds, true
@@ -460,19 +473,27 @@ func defaultDelegateSnapshotFunc(ctx context.Context, sr protocol.StateReader) D
 		} else {
 			cands, err = pp.Delegates(ctx, sr)
 		}
-		if err != nil || len(cands) < bunkernet.ActiveDelegateCount {
+		if err != nil || len(cands) < bunkernet.CircuitBreakerQuorum {
 			return 0, [32]byte{}, cachedDS, false
 		}
-		for i := 0; i < bunkernet.ActiveDelegateCount; i++ {
+		limit := min(len(cands), bunkernet.ActiveDelegateCount)
+		for i := 0; i < limit; i++ {
 			c := cands[i]
-			if c == nil {
-				return 0, [32]byte{}, cachedDS, false
+			if c == nil || c.Address == "" {
+				continue
 			}
 			opAddr, err := address.FromString(c.Address)
 			if err != nil {
 				return 0, [32]byte{}, cachedDS, false
 			}
-			ds[i].OperatorAddr = common.BytesToAddress(opAddr.Bytes())
+			op := common.BytesToAddress(opAddr.Bytes())
+			if op == (common.Address{}) {
+				continue
+			}
+			if _, dup := seenOps[op]; dup {
+				return 0, [32]byte{}, cachedDS, false
+			}
+			seenOps[op] = struct{}{}
 			var candID [20]byte
 			if c.Identity != "" {
 				idAddr, idErr := address.FromString(c.Identity)
@@ -483,26 +504,38 @@ func defaultDelegateSnapshotFunc(ctx context.Context, sr protocol.StateReader) D
 			} else {
 				copy(candID[:], opAddr.Bytes())
 			}
+			var guard *candguard.Guard
 			if sp != nil {
 				if data, _, rErr := sp.ReadState(ctx, sr, []byte("CandidateGuard"), candID[:]); rErr == nil && len(data) > 0 {
-					var guard candguard.Guard
-					if guard.Deserialize(data) == nil && guard.IsGuarded() && guard.RootAlgID == pqcrypto.AlgSLHDSA192s && len(guard.RootPubKey) == 48 {
-						ds[i].AuthAlgID = bunkernet.SchemeSLHDSA192s
-						ds[i].AuthPubKey = bytes.Clone(guard.RootPubKey)
+					var g candguard.Guard
+					if g.Deserialize(data) == nil {
+						guard = &g
 					}
 				}
 			}
-			if ds[i].AuthPubKey == nil {
-				// Unguarded delegate slot receives a 65-byte zero placeholder; ECDSA quorum
-				// signatures authenticate against OperatorAddr.
-				ds[i].AuthAlgID = 0
-				ds[i].AuthPubKey = make([]byte, 65)
-			}
+			populateDelegateSlot(&ds[i], op, guard)
+			validCount++
+		}
+		if validCount < bunkernet.CircuitBreakerQuorum {
+			return 0, [32]byte{}, cachedDS, false
 		}
 		setHash := bunkernet.DelegateSetHash(epoch, ds)
 		cachedEp, cachedH, cachedDS, cachedOK = epoch, setHash, ds, true
 		return cachedEp, cachedH, cachedDS, true
 	}
+}
+
+func populateDelegateSlot(dst *bunkernet.DelegateKeyInfo, op common.Address, guard *candguard.Guard) {
+	dst.OperatorAddr = op
+	if guard != nil && guard.IsGuarded() && guard.RootAlgID == pqcrypto.AlgSLHDSA192s && len(guard.RootPubKey) == 48 {
+		dst.AuthAlgID = bunkernet.SchemeSLHDSA192s
+		dst.AuthPubKey = bytes.Clone(guard.RootPubKey)
+		return
+	}
+	// Unguarded delegate slot carries a 65-byte zero placeholder; ECDSA quorum
+	// signatures authenticate against OperatorAddr.
+	dst.AuthAlgID = 0
+	dst.AuthPubKey = make([]byte, 65)
 }
 
 const stakingEpochCommitteePrefix = byte(18)

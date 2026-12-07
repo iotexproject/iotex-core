@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"math/big"
+	"strings"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -350,7 +351,7 @@ func quorumGasEstimate(ds [24]DelegateKeyInfo, snapshotOK bool, sigs [][]byte) (
 	}
 	var seen [24]bool
 	for _, v := range sigs {
-		if len(v) < 2 || v[0] >= 24 || seen[v[0]] {
+		if len(v) < 2 || v[0] >= 24 || seen[v[0]] || ds[v[0]].OperatorAddr == (common.Address{}) {
 			return max(total, 3000), slhCost
 		}
 		seen[v[0]] = true
@@ -737,12 +738,74 @@ func collisionMetered(lim *execLimiter, r SchemeRecord, code, m1, m2 []byte, cha
 	return a.Success && b.Success && a.Output == b.Output, nil
 }
 
+func parseAnchorRolesFromMetadata(uri string) uint8 {
+	if uri == "" {
+		return 0
+	}
+	var roles uint8
+	fields := strings.FieldsFunc(uri, func(r rune) bool {
+		switch r {
+		case ' ', '\t', '\n', '\r', ';', '&', '?', '#':
+			return true
+		default:
+			return false
+		}
+	})
+	for _, field := range fields {
+		expectRole := false
+		parts := strings.FieldsFunc(field, func(r rune) bool {
+			return r == ',' || r == '|' || r == '+'
+		})
+		for _, part := range parts {
+			if val, ok := strings.CutPrefix(part, "role="); ok {
+				expectRole = true
+				part = val
+			} else if strings.ContainsRune(part, '=') {
+				expectRole = false
+				continue
+			} else if !expectRole {
+				continue
+			}
+			switch part {
+			case "consensus_vote":
+				roles |= AnchorRoleConsensusVote
+			case "subroot", "subroot_and_checkpoint":
+				roles |= AnchorRoleSubRootAndCheckpoint
+			case "cold_root":
+				roles |= AnchorRoleColdRoot
+			}
+		}
+	}
+	return roles
+}
+
+func anchorRolesForScheme(r SchemeRecord) uint8 {
+	if r.Kind != Signature {
+		return 0
+	}
+	switch {
+	case r.SchemeId == SchemeSLHDSA192s:
+		return AnchorRoleSubRootAndCheckpoint | AnchorRoleColdRoot
+	case r.SchemeId >= 0x0030 && r.SchemeId <= 0x003F:
+		return AnchorRoleConsensusVote
+	case r.SchemeId >= 0x0010 && r.SchemeId <= 0x002F, r.SchemeId >= 0x0100 && r.SchemeId < 0x8000:
+		if roles := parseAnchorRolesFromMetadata(r.MetadataURI); roles != 0 {
+			return roles
+		}
+		return AnchorRoleSubRootAndCheckpoint | AnchorRoleColdRoot
+	default:
+		return 0
+	}
+}
+
 func (t *transition) quarantineTier(s *schemeMeta, automatic bool) error {
 	if s.Record.Tier == Tier3Quarantined {
 		return nil
 	}
 	if s.Record.Tier == Tier2Anchor {
-		n := 0
+		neededRoles := anchorRolesForScheme(s.Record)
+		var coveredRoles uint8
+		now := t.s.BlockNumber()
 		for _, id := range t.ensureAnchors() {
 			if id == s.Record.SchemeId {
 				continue
@@ -751,11 +814,11 @@ func (t *transition) quarantineTier(s *schemeMeta, automatic bool) error {
 			if err != nil {
 				return err
 			}
-			if other != nil && !other.Broken && other.Record.Tier == Tier2Anchor && other.Record.RegisteredBlock <= t.s.BlockNumber() {
-				n++
+			if other != nil && !other.Broken && other.Record.Tier == Tier2Anchor && other.Record.RegisteredBlock <= now {
+				coveredRoles |= anchorRolesForScheme(other.Record)
 			}
 		}
-		if n == 0 {
+		if neededRoles&^coveredRoles != 0 {
 			if !automatic {
 				return ErrInvalidInput
 			}
@@ -839,23 +902,31 @@ func snapshot(s StateBackend) (uint64, [32]byte, [24]DelegateKeyInfo, error) {
 func validateDelegateSnapshot(epoch uint64, set [32]byte, ds [24]DelegateKeyInfo) bool {
 	b := append([]byte("IoTeX-IIP66-EpochValidatorSet-v1"), u64(epoch)...)
 	b = append(b, 24)
+	validCount := 0
 	for i, d := range ds {
 		if d.OperatorAddr == (common.Address{}) {
-			return false
-		}
-		for j := 0; j < i; j++ {
-			if ds[j].OperatorAddr == d.OperatorAddr {
+			if d.AuthAlgID != 0 || len(d.AuthPubKey) != 0 {
 				return false
 			}
-		}
-		if (d.AuthAlgID == 0 && len(d.AuthPubKey) != 0 && len(d.AuthPubKey) != 65) || (d.AuthAlgID == SchemeSLHDSA192s && len(d.AuthPubKey) != 48) || (d.AuthAlgID != 0 && d.AuthAlgID != SchemeSLHDSA192s) {
-			return false
+		} else {
+			for j := 0; j < i; j++ {
+				if ds[j].OperatorAddr == d.OperatorAddr {
+					return false
+				}
+			}
+			if (d.AuthAlgID == 0 && len(d.AuthPubKey) != 0 && len(d.AuthPubKey) != 65) || (d.AuthAlgID == SchemeSLHDSA192s && len(d.AuthPubKey) != 48) || (d.AuthAlgID != 0 && d.AuthAlgID != SchemeSLHDSA192s) {
+				return false
+			}
+			validCount++
 		}
 		h := crypto.Keccak256Hash(d.AuthPubKey)
 		b = append(b, byte(i))
 		b = append(b, d.OperatorAddr[:]...)
 		b = append(b, u16(d.AuthAlgID)...)
 		b = append(b, h[:]...)
+	}
+	if validCount < CircuitBreakerQuorum {
+		return false
 	}
 	return crypto.Keccak256Hash(b) == set
 }
@@ -913,6 +984,9 @@ func verifyQuorum(s StateBackend, lim *execLimiter, d [32]byte, sigs [][]byte) e
 		slot := v[0]
 		seen[slot] = true
 		k := ds[slot]
+		if k.OperatorAddr == (common.Address{}) {
+			return ErrUnauthorized
+		}
 		sig := v[1:]
 		switch k.AuthAlgID {
 		case SchemeSLHDSA192s:
