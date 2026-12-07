@@ -462,19 +462,23 @@ func TestSDBTwoBlocksSamePrevHash(t *testing.T) {
 	ws1, exist, err := sdbReal.getFromWorkingSets(ctx, blk1.HashBlock())
 	require.NoError(err)
 	require.True(exist)
+	defer ws1.unpin()
 	require.NotNil(ws1)
 	ws2, exist, err := sdbReal.getFromWorkingSets(ctx, blk2.HashBlock())
 	require.NoError(err)
 	require.True(exist)
+	defer ws2.unpin()
 	require.NotNil(ws2)
 	require.NotEqual(t, ws1, ws2)
 	ws11, exist, err := sdbReal.getFromWorkingSets(ctx, blk11.HashBlock())
 	require.NoError(err)
 	require.True(exist)
+	defer ws11.unpin()
 	require.NotNil(ws11)
 	ws21, exist, err := sdbReal.getFromWorkingSets(ctx, blk21.HashBlock())
 	require.NoError(err)
 	require.True(exist)
+	defer ws21.unpin()
 	require.NotNil(ws21)
 }
 
@@ -1438,6 +1442,7 @@ func TestMintBlocksWithCandidateUpdate(t *testing.T) {
 	ws1, exist, err := sdb.(*stateDB).getFromWorkingSets(ctx, blk1.HashBlock())
 	require.NoError(err)
 	require.True(exist)
+	defer ws1.unpin()
 	require.NotNil(ws1)
 
 	tsf2, err := action.NewCandidateRegister("cand2", b.String(), b.String(), b.String(), unit.ConvertIotxToRau(1200000).String(), 0, false, nil)
@@ -1478,6 +1483,7 @@ func TestMintBlocksWithCandidateUpdate(t *testing.T) {
 	ws2, exist, err := sdb.(*stateDB).getFromWorkingSets(ctx, blk2.HashBlock())
 	require.NoError(err)
 	require.True(exist)
+	defer ws2.unpin()
 	require.NotNil(ws2)
 
 	csr, err := staking.ConstructBaseView(sdb)
@@ -1576,6 +1582,7 @@ func TestMintBlocksWithTransfers(t *testing.T) {
 	ws1, exist, err := sdb.(*stateDB).getFromWorkingSets(ctx, blk1.HashBlock())
 	require.NoError(err)
 	require.True(exist)
+	defer ws1.unpin()
 	require.NotNil(ws1)
 	// Check balances after the first block
 	accountA, err := accountutil.AccountState(ctx, ws1, a)
@@ -1627,6 +1634,7 @@ func TestMintBlocksWithTransfers(t *testing.T) {
 	ws2, exist, err := sdb.(*stateDB).getFromWorkingSets(ctx, blk2.HashBlock())
 	require.NoError(err)
 	require.True(exist)
+	defer ws2.unpin()
 	require.NotNil(ws2)
 
 	// Check balances after the second block

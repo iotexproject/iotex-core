@@ -1,6 +1,7 @@
 package api
 
 import (
+	"crypto/rand"
 	"encoding/hex"
 	"sync"
 
@@ -10,7 +11,6 @@ import (
 
 	apitypes "github.com/iotexproject/iotex-core/v2/api/types"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
-	"github.com/iotexproject/iotex-core/v2/pkg/fastrand"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 )
 
@@ -160,6 +160,9 @@ func newIDGenerator(length uint8) *randID {
 
 func (id *randID) newID() string {
 	token := make([]byte, id.length)
-	fastrand.Read(token)
+	// crypto/rand: IDs are uniformly random and independent of each other
+	if _, err := rand.Read(token); err != nil {
+		panic(err) // crypto/rand.Read does not fail on supported platforms
+	}
 	return "0x" + hex.EncodeToString(token)
 }

@@ -47,3 +47,16 @@ func TestUnproductiveDelegate(t *testing.T) {
 
 	r.True(upd.Equal(upd2))
 }
+
+func TestZeroProbationPeriod(t *testing.T) {
+	_, err := NewUnproductiveDelegate(0, 1)
+	require.Error(t, err)
+}
+
+func TestEqualRowLengths(t *testing.T) {
+	first := &UnproductiveDelegate{delegatelist: [][]string{{"a"}}}
+	second := &UnproductiveDelegate{delegatelist: [][]string{{"a", "b"}}}
+	require.False(t, first.Equal(second))
+	require.False(t, second.Equal(first))
+	require.True(t, first.Equal(first))
+}

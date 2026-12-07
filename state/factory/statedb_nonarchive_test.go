@@ -20,6 +20,30 @@ import (
 	"github.com/iotexproject/iotex-core/v2/db"
 )
 
+func TestWorkingSetAtTransactionHeight(t *testing.T) {
+	f, err := NewStateDB(DefaultConfig, db.NewMemKVStore())
+	require.NoError(t, err)
+	ctx := genesis.WithGenesisContext(context.Background(), genesis.TestDefault())
+	require.NoError(t, f.Start(ctx))
+	defer func() { require.NoError(t, f.Stop(ctx)) }()
+	s := f.(*stateDB)
+	s.currentChainHeight = 100
+	for _, height := range []uint64{0, 1, 99, 100} {
+		ws, err := f.WorkingSetAtTransaction(ctx, height)
+		require.ErrorIs(t, err, ErrNotSupported)
+		require.Nil(t, ws)
+	}
+	ctx = protocol.WithBlockCtx(ctx, protocol.BlockCtx{BlockHeight: 101, Simulate: true})
+	ctx = protocol.WithFeatureCtx(ctx)
+	ctx = protocol.WithRegistry(ctx, s.registry)
+	ws, err := f.WorkingSetAtTransaction(ctx, 101)
+	require.NoError(t, err)
+	defer ws.Close()
+	height, err := ws.Height()
+	require.NoError(t, err)
+	require.EqualValues(t, 101, height)
+}
+
 // TestWorkingSetAtHeightNonArchive verifies that on a non-archive node a
 // historical-height state read is rejected with ErrNotSupported instead of
 // silently returning latest-tip state (issue #4916), while a read at the tip

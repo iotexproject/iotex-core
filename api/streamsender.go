@@ -7,6 +7,7 @@ package api
 
 import (
 	"sync"
+	"time"
 
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
@@ -15,13 +16,10 @@ import (
 )
 
 const (
-	// streamSendQueueSize bounds how many per-block message groups one streaming
-	// subscription may have pending. A consumer that falls further behind is
-	// dropped rather than allowed to apply backpressure. One block enqueues at
-	// most one group regardless of how many messages it produces, so a single
-	// block's legitimate burst (e.g. a block with many matching logs) never
-	// overflows the queue on its own.
-	streamSendQueueSize = 64
+	// Bound queued block groups; the gRPC log backlog budget includes in-flight logs.
+	streamSendQueueSize        = 16
+	maxQueuedLogsPerSubscriber = 1024
+	streamSendTimeout          = 5 * time.Second
 )
 
 // errSlowStreamConsumer is returned to the chain listener so it evicts the
@@ -50,6 +48,9 @@ type streamSender struct {
 	queue   chan []interface{}
 	closed  chan struct{}
 	once    sync.Once
+	mu      sync.Mutex
+	pending int
+	done    chan struct{}
 }
 
 func newStreamSender(kind string, handle streamHandler, errChan chan error) *streamSender {
@@ -59,6 +60,7 @@ func newStreamSender(kind string, handle streamHandler, errChan chan error) *str
 		errChan: errChan,
 		queue:   make(chan []interface{}, streamSendQueueSize),
 		closed:  make(chan struct{}),
+		done:    make(chan struct{}),
 	}
 	go s.run()
 	return s
@@ -68,41 +70,70 @@ func newStreamSender(kind string, handle streamHandler, errChan chan error) *str
 // single queue slot. It never blocks: if the queue is full the subscription is
 // terminated and the error is returned so the caller evicts this responder.
 //
-// Grouping per block is deliberate: a block that legitimately produces many
-// messages (e.g. more than streamSendQueueSize matching logs) occupies exactly
-// one slot, so a single-block burst can never be mistaken for a slow consumer.
-// Only a consumer that falls behind by streamSendQueueSize *blocks* is dropped.
+// gRPC log subscriptions also have an item budget when logs are already pending.
+// An empty sender accepts one block of any size so a large block alone cannot
+// evict a healthy reader. WebSocket log groups hold one shared block reference,
+// so the block-group cap bounds their backlog without per-log allocations.
 func (s *streamSender) enqueue(msgs ...interface{}) error {
 	if len(msgs) == 0 {
 		return nil
 	}
+	s.mu.Lock()
 	select {
 	case <-s.closed:
+		s.mu.Unlock()
 		return errSlowStreamConsumer
 	default:
 	}
-	select {
-	case s.queue <- msgs:
-		return nil
-	default:
-		apiStreamDropMtc.WithLabelValues(s.kind).Inc()
-		log.L().Warn("stream consumer is not keeping up, dropping subscription",
-			zap.String("stream", s.kind), zap.Int("queuedBlocks", cap(s.queue)))
-		s.fail(errSlowStreamConsumer)
-		return errSlowStreamConsumer
+	if s.kind != "logs" || s.pending == 0 || s.pending+len(msgs) <= maxQueuedLogsPerSubscriber {
+		select {
+		case s.queue <- msgs:
+			s.pending += len(msgs)
+			s.mu.Unlock()
+			return nil
+		default:
+		}
 	}
+	s.mu.Unlock()
+	apiStreamDropMtc.WithLabelValues(s.kind).Inc()
+	s.fail(errSlowStreamConsumer)
+	return errSlowStreamConsumer
 }
 
 func (s *streamSender) run() {
+	defer func() {
+		s.mu.Lock()
+		s.pending = 0
+		s.mu.Unlock()
+		close(s.done)
+	}()
 	for {
 		select {
 		case <-s.closed:
 			return
 		case group := <-s.queue:
-			for _, msg := range group {
-				if _, err := s.handle(msg); err != nil {
-					log.L().Info("error writing to stream",
-						zap.String("stream", s.kind), zap.Error(err))
+			for i, msg := range group {
+				select {
+				case <-s.closed:
+					return
+				default:
+				}
+				// Returning the RPC handler tears down HTTP/2 and unblocks Send. Do not
+				// spawn a new send goroutine on timeout: each subscriber has one writer.
+				var timer *time.Timer
+				if s.kind == "blocks" || s.kind == "logs" {
+					timer = time.AfterFunc(streamSendTimeout, func() { s.fail(errSlowStreamConsumer) })
+				}
+				_, err := s.handle(msg)
+				if timer != nil {
+					timer.Stop()
+				}
+				group[i] = nil
+				s.mu.Lock()
+				s.pending--
+				s.mu.Unlock()
+				if err != nil {
+					log.L().Info("error writing to stream", zap.String("stream", s.kind), zap.Error(err))
 					s.fail(err)
 					return
 				}
@@ -116,7 +147,19 @@ func (s *streamSender) run() {
 // write error can deadlock a caller that is holding the chain listener lock.
 func (s *streamSender) fail(err error) {
 	s.once.Do(func() {
+		s.mu.Lock()
 		close(s.closed)
+		// Release queued references immediately, even while Send is blocked.
+	drain:
+		for {
+			select {
+			case group := <-s.queue:
+				s.pending -= len(group)
+			default:
+				break drain
+			}
+		}
+		s.mu.Unlock()
 		select {
 		case s.errChan <- err:
 		default:

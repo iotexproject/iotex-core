@@ -17,6 +17,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/db"
 	"github.com/iotexproject/iotex-core/v2/pkg/lifecycle"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
+	"github.com/iotexproject/iotex-core/v2/pkg/util/byteutil"
 	"github.com/iotexproject/iotex-core/v2/systemcontractindex"
 )
 
@@ -150,7 +151,7 @@ func (s *Indexer) CreateEventProcessor(ctx context.Context, handler staking.Even
 func (s *Indexer) DeductBucket(addr address.Address, id uint64) (*contractstaking.Bucket, error) {
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
-	if s.ContractAddress().String() != addr.String() {
+	if s.common.ContractAddress().String() != addr.String() {
 		return nil, errors.Wrap(contractstaking.ErrBucketNotExist, "contract address not match")
 	}
 	bkt := s.cache.Bucket(id)
@@ -180,7 +181,7 @@ func (s *Indexer) LoadStakeView(ctx context.Context, sr protocol.StateReader) (s
 	cfg := &VoteViewConfig{
 		ContractAddr: s.common.ContractAddress(),
 	}
-	mgr := NewCandidateVotesManager(s.ContractAddress())
+	mgr := NewCandidateVotesManager(s.common.ContractAddress())
 	processorBuilder := newEventProcessorBuilder(s.common.ContractAddress(), s.timestamped, s.muteHeight)
 	return NewVoteView(s, cfg, s.common.Height(), s.createCandidateVotes(s.cache.buckets), processorBuilder, mgr, s.calculateContractVoteWeight), nil
 }
@@ -352,6 +353,8 @@ func (s *Indexer) IndexerAt(sr protocol.StateReader) staking.ContractStakingInde
 
 func (s *Indexer) commit(ctx context.Context, handler *eventHandler, height uint64) error {
 	delta, dirty := handler.Finalize()
+	// Persist the bucket high-water mark atomically with the buckets and height.
+	delta.Put(s.ns, stakingTotalBucketCountKey, byteutil.Uint64ToBytesBigEndian(dirty.TotalBucketCount()), "failed to put total bucket count")
 	// update db
 	if err := s.common.Commit(height, delta); err != nil {
 		return err
@@ -370,12 +373,12 @@ func (s *Indexer) commit(ctx context.Context, handler *eventHandler, height uint
 }
 
 func (s *Indexer) checkHeight(height uint64) (unstart bool, err error) {
-	if height < s.common.StartHeight() {
-		return true, nil
-	}
 	// means latest height
 	if height == 0 {
 		return false, nil
+	}
+	if height < s.common.StartHeight() {
+		return true, nil
 	}
 	tipHeight := s.common.Height()
 	if height > tipHeight {

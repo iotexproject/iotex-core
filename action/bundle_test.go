@@ -1,12 +1,14 @@
 package action
 
 import (
+	"math"
 	"math/big"
 	"testing"
 
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
 )
@@ -161,4 +163,28 @@ func TestBundleRejectsSystemActions(t *testing.T) {
 		b := NewBundle()
 		require.ErrorIs(t, b.LoadProto(pb, &Deserializer{}), ErrInvalidAct)
 	})
+}
+
+func TestBundleGasSaturates(t *testing.T) {
+	for _, gas := range []uint64{math.MaxUint64 - 21000, math.MaxUint64 - 1, math.MaxUint64} {
+		b := NewBundle()
+		se, err := SignedTransfer(identityset.Address(1).String(), identityset.PrivateKey(2), 1, big.NewInt(1), nil, gas, big.NewInt(1))
+		require.NoError(t, err)
+		require.NoError(t, b.Add(se, signedTransfer(t, 2)))
+		require.Equal(t, uint64(math.MaxUint64), b.Gas())
+	}
+}
+
+func TestBundleByteSize(t *testing.T) {
+	var b *Bundle
+	require.Zero(t, b.ByteSize())
+	b = NewBundle()
+	require.Zero(t, b.ByteSize())
+	a, c := signedTransfer(t, 1), signedTransfer(t, 2)
+	require.NoError(t, b.Add(a, c))
+	rawA, err := proto.Marshal(a.Proto())
+	require.NoError(t, err)
+	rawC, err := proto.Marshal(c.Proto())
+	require.NoError(t, err)
+	require.Equal(t, len(rawA)+len(rawC), b.ByteSize())
 }

@@ -91,6 +91,9 @@ func VerifyEndorsedDocument(endorsedDoc EndorsedDocument) bool {
 
 // VerifyEndorsement checks the signature in an endorsement against a document
 func VerifyEndorsement(doc Document, en *Endorsement) bool {
+	if doc == nil || en == nil || en.endorser == nil {
+		return false
+	}
 	hash, err := hashDocWithTime(doc, en.Timestamp())
 	if err != nil {
 		return false
@@ -138,11 +141,61 @@ func (en *Endorsement) LoadProto(ePb *iotextypes.Endorsement) (err error) {
 	en.ts = ePb.Timestamp.AsTime()
 	eb := make([]byte, len(ePb.Endorser))
 	copy(eb, ePb.Endorser)
-	if en.endorser, err = crypto.BytesToPublicKey(eb); err != nil {
+	endorser, err := crypto.BytesToPublicKey(eb)
+	if err != nil {
 		return err
 	}
+	if endorser == nil || len(endorser.Hash()) == 0 || endorser.Address() == nil {
+		return errors.New("invalid endorser public key")
+	}
+	en.endorser = endorser
 	en.signature = make([]byte, len(ePb.Signature))
 	copy(en.signature, ePb.Signature)
 
 	return nil
+}
+
+// ProtoDecoder parses each distinct wire endorsement only once. Zero value is ready
+// for use. Keep one decoder per collection, so untrusted inputs are not retained.
+type ProtoDecoder struct {
+	seen   map[protoKey]*Endorsement
+	newest map[string]time.Time
+}
+
+type protoKey struct {
+	seconds             int64
+	nanos               int32
+	endorser, signature string
+}
+
+// Decode returns the decoded endorsement and whether it is safe to skip.
+// Invalid entries are never cached or skipped.
+func (d *ProtoDecoder) Decode(pb *iotextypes.Endorsement) (*Endorsement, bool, error) {
+	if pb == nil {
+		return nil, false, errors.New("nil endorsement")
+	}
+	if err := pb.GetTimestamp().CheckValid(); err != nil {
+		return nil, false, err
+	}
+	key := protoKey{pb.Timestamp.Seconds, pb.Timestamp.Nanos, string(pb.Endorser), string(pb.Signature)}
+	if en, ok := d.seen[key]; ok {
+		// An old endorsement repeated after a newer one must still reach
+		// validation, where it can fail with ErrExpiredEndorsement. Track
+		// canonical keys because different wire encodings can name one key.
+		return en, !d.newest[en.Endorser().HexString()].After(en.Timestamp()), nil
+	}
+	en := &Endorsement{}
+	if err := en.LoadProto(pb); err != nil {
+		return nil, false, err
+	}
+	if d.seen == nil {
+		d.seen = make(map[protoKey]*Endorsement)
+		d.newest = make(map[string]time.Time)
+	}
+	d.seen[key] = en
+	endorser := en.Endorser().HexString()
+	if ts, ok := d.newest[endorser]; !ok || en.Timestamp().After(ts) {
+		d.newest[endorser] = en.Timestamp()
+	}
+	return en, false, nil
 }

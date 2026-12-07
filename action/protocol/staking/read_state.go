@@ -16,6 +16,41 @@ import (
 	"github.com/iotexproject/iotex-core/v2/state"
 )
 
+// maxReadStateBucketIndices caps the number of bucket indices one ReadState
+// request may carry. Every index costs a state read (plus one lookup per
+// contract-staking indexer), so an unbounded list lets a single API call do an
+// arbitrary amount of work.
+const maxReadStateBucketIndices = 1000
+
+// ErrTooManyBucketIndices is returned when a ReadState request asks for more
+// than maxReadStateBucketIndices bucket indices
+var ErrTooManyBucketIndices = errors.New("too many bucket indices")
+
+// normalizeReadStateBucketIndices bounds and deduplicates the bucket indices of
+// a ReadState request. The limit applies to the raw request, before
+// deduplication, so a long list of repeated indices is rejected as well.
+// Duplicates are dropped, keeping the first-seen order.
+func normalizeReadStateBucketIndices(indices []uint64) ([]uint64, error) {
+	if len(indices) > maxReadStateBucketIndices {
+		return nil, errors.Wrapf(ErrTooManyBucketIndices, "got %d, limit %d", len(indices), maxReadStateBucketIndices)
+	}
+	if len(indices) < 2 {
+		return indices, nil
+	}
+	var (
+		seen   = make(map[uint64]struct{}, len(indices))
+		unique = make([]uint64, 0, len(indices))
+	)
+	for _, index := range indices {
+		if _, ok := seen[index]; ok {
+			continue
+		}
+		seen[index] = struct{}{}
+		unique = append(unique, index)
+	}
+	return unique, nil
+}
+
 func toIoTeXTypesVoteBucketList(sr protocol.StateReader, buckets []*VoteBucket) (*iotextypes.VoteBucketList, error) {
 	esr := NewEndorsementStateReader(sr)
 	res := iotextypes.VoteBucketList{

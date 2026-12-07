@@ -131,9 +131,6 @@ func (bs *blobStore) getBlobs(height uint64) ([]*types.BlobTxSidecar, []string, 
 
 func (bs *blobStore) PutBlock(blk *block.Block) error {
 	height := blk.Height()
-	if height <= atomic.LoadUint64(&bs.currWriteBlock) {
-		return errors.Errorf("block height %d is less than current tip height", height)
-	}
 	pb := iotextypes.BlobTxSidecars{
 		TxHash:   make([][]byte, 0),
 		Sidecars: make([]*iotextypes.BlobTxSidecar, 0),
@@ -147,6 +144,24 @@ func (bs *blobStore) PutBlock(blk *block.Block) error {
 			pb.TxHash = append(pb.TxHash, h[:])
 			pb.Sidecars = append(pb.Sidecars, action.ToProtoSideCar(b))
 		}
+	}
+	if height <= atomic.LoadUint64(&bs.currWriteBlock) {
+		raw, err := bs.kvStore.Get(_blobDataNS, keyForBlock(height))
+		if errors.Cause(err) == db.ErrNotExist && len(pb.Sidecars) == 0 {
+			// Blocks without sidecars have no blob data entry.
+			return nil
+		}
+		if err != nil {
+			return errors.Wrapf(err, "failed to get blobs at height %d", height)
+		}
+		var stored iotextypes.BlobTxSidecars
+		if err := proto.Unmarshal(raw, &stored); err != nil {
+			return errors.Wrapf(err, "failed to decode blobs at height %d", height)
+		}
+		if !proto.Equal(&stored, &pb) {
+			return errors.Errorf("blob sidecars differ at height %d", height)
+		}
+		return nil
 	}
 	var (
 		raw []byte
