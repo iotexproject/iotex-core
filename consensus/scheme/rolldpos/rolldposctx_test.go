@@ -16,6 +16,7 @@ import (
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
@@ -147,7 +148,7 @@ func TestDisablePremint(t *testing.T) {
 func TestCheckVoteEndorser(t *testing.T) {
 	require := require.New(t)
 	b, sf, _, rp, pp := makeChain(t)
-	c := clock.New()
+	c := clock.NewMock()
 	g := genesis.TestDefault()
 	g.Blockchain.BlockInterval = time.Second * 20
 	delegatesByEpochFunc := func(epochnum uint64, _ []byte) ([]string, error) {
@@ -209,12 +210,21 @@ func TestCheckVoteEndorser(t *testing.T) {
 	require.Panics(func() { rctx.CheckVoteEndorser(0, nil, nil) }, "")
 
 	// case 2:endorser address error
-	en := endorsement.NewEndorsement(time.Now(), identityset.PrivateKey(3).PublicKey(), nil)
+	en := endorsement.NewEndorsement(c.Now(), identityset.PrivateKey(3).PublicKey(), nil)
 	require.Error(rctx.CheckVoteEndorser(51, nil, en))
 
 	// case 3:normal
-	en = endorsement.NewEndorsement(time.Now(), identityset.PrivateKey(10).PublicKey(), nil)
+	en = endorsement.NewEndorsement(c.Now(), identityset.PrivateKey(10).PublicKey(), nil)
 	require.NoError(rctx.CheckVoteEndorser(51, nil, en))
+	// The exact clock-skew bound is accepted; one nanosecond beyond is rejected.
+	en = endorsement.NewEndorsement(c.Now().Add(maxFutureProposalTimestamp), identityset.PrivateKey(10).PublicKey(), nil)
+	require.NoError(rctx.CheckVoteEndorser(51, nil, en))
+	en = endorsement.NewEndorsement(c.Now().Add(maxFutureProposalTimestamp+time.Nanosecond), identityset.PrivateKey(10).PublicKey(), nil)
+	require.ErrorContains(rctx.CheckVoteEndorser(51, nil, en), "too far in the future")
+	// Expiry depends on the injected clock, not host time.
+	c.Add(time.Nanosecond)
+	require.NoError(rctx.CheckVoteEndorser(51, nil, en))
+
 }
 
 func TestCheckBlockProposer(t *testing.T) {
@@ -631,4 +641,154 @@ func TestNewProposalEndorsementRejectsFutureTimestamp(t *testing.T) {
 		require.Error(err)
 		require.NotContains(err.Error(), "in the future")
 	})
+}
+
+type commitRetryChain struct {
+	ChainManager
+	commit func(*block.Block) error
+}
+
+func (c *commitRetryChain) CommitBlock(blk *block.Block) error {
+	return c.commit(blk)
+}
+
+func TestCommitRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "paused", err: blockchain.ErrPaused},
+		{name: "commit_error", err: errors.New("commit error")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require := require.New(t)
+			key := identityset.PrivateKey(0)
+			now := time.Unix(1600000000, 0)
+			blk, err := block.NewTestingBuilder().SetHeight(1).SetTimeStamp(now).SignAndBuild(key)
+			require.NoError(err)
+			manager, err := newEndorsementManager(nil, block.NewDeserializer(0))
+			require.NoError(err)
+			round := &roundCtx{
+				height:         1,
+				numOfDelegates: 1,
+				delegates:      []string{identityset.Address(0).String()},
+				roundStartTime: now,
+				eManager:       manager,
+			}
+			require.NoError(round.AddBlock(&blk))
+			blkHash := blk.HashBlock()
+			vote := NewConsensusVote(blkHash[:], COMMIT)
+			ens, err := endorsement.Endorse(vote, now, key)
+			require.NoError(err)
+			msg := NewEndorsedConsensusMessage(1, vote, ens[0])
+			g := genesis.TestDefault()
+			cfg := consensusfsm.NewConsensusConfig(DefaultConfig.FSM, consensusfsm.DefaultDardanellesUpgradeConfig, consensusfsm.DefaultWakeUpgradeConfig, g, DefaultConfig.Delay)
+			commitTime := now.Add(cfg.AcceptBlockTTL(1) + cfg.AcceptProposalEndorsementTTL(1) + cfg.AcceptLockEndorsementTTL(1))
+			attempts := 0
+			var committed *block.Block
+			chain := &commitRetryChain{commit: func(candidate *block.Block) error {
+				attempts++
+				require.NotSame(&blk, candidate)
+				require.Equal(blkHash, candidate.HashBlock())
+				require.Len(candidate.Endorsements(), 1)
+				require.Equal(commitTime, candidate.CommitTime())
+				if attempts == 1 {
+					return tc.err
+				}
+				committed = candidate
+				return nil
+			}}
+			broadcasts := 0
+			ctx := &rollDPoSCtx{
+				ConsensusConfig: cfg,
+				round:           round,
+				chain:           chain,
+				broadcastHandler: func(message proto.Message) error {
+					broadcasts++
+					broadcast, ok := message.(*iotextypes.Block)
+					require.True(ok)
+					require.True(proto.Equal(committed.ConvertToBlockPb(), broadcast))
+					return nil
+				},
+			}
+			done, err := ctx.Commit(msg)
+			if tc.err == blockchain.ErrPaused {
+				require.NoError(err)
+			} else {
+				require.ErrorIs(err, tc.err)
+			}
+			require.False(done)
+			require.Empty(blk.Endorsements())
+			require.True(blk.CommitTime().IsZero())
+			require.Same(&blk, round.Block(blkHash[:]))
+			require.Zero(broadcasts)
+			done, err = ctx.Commit(msg)
+			require.NoError(err)
+			require.True(done)
+			require.Equal(2, attempts)
+			require.Equal(1, broadcasts)
+			require.Empty(blk.Endorsements())
+		})
+	}
+}
+
+func TestFutureEventExpires(t *testing.T) {
+	clk := clock.NewMock()
+	ctx := &rollDPoSCtx{
+		clock: clk,
+		round: &roundCtx{height: 1},
+		ConsensusConfig: consensusfsm.NewConsensusConfig(
+			DefaultConfig.FSM, consensusfsm.DefaultDardanellesUpgradeConfig,
+			consensusfsm.DefaultWakeUpgradeConfig, genesis.TestDefault(), 0),
+	}
+	for _, tc := range []struct {
+		name   string
+		height uint64
+		round  uint32
+	}{
+		{"future height", 2, 0},
+		{"future round", 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evt := consensusfsm.NewConsensusEvent("receiveBlock", nil, tc.height, tc.round, clk.Now())
+			require.False(t, ctx.IsStaleEvent(evt))
+			require.True(t, ctx.IsFutureEvent(evt))
+			require.False(t, ctx.IsStaleUnmatchedEvent(evt))
+			// Retrying the same event must not reset its creation timestamp.
+			ttl := ctx.UnmatchedEventTTL(ctx.Height()) + 2*ctx.BlockInterval(ctx.Height())
+			require.Positive(t, ttl)
+			clk.Add(ttl)
+			require.False(t, ctx.IsStaleUnmatchedEvent(evt), "TTL boundary is inclusive")
+			clk.Add(time.Nanosecond)
+			require.True(t, ctx.IsFutureEvent(evt), "height/round has not advanced")
+			require.True(t, ctx.IsStaleUnmatchedEvent(evt), "future events still expire")
+		})
+	}
+}
+
+func TestFutureVoteSurvivesDelayedRoundTransition(t *testing.T) {
+	clk := clock.NewMock()
+	ctx := &rollDPoSCtx{
+		clock: clk,
+		round: &roundCtx{height: 1},
+		ConsensusConfig: consensusfsm.NewConsensusConfig(DefaultConfig.FSM,
+			consensusfsm.DefaultDardanellesUpgradeConfig, consensusfsm.DefaultWakeUpgradeConfig, genesis.TestDefault(), 0),
+	}
+	vote := NewConsensusVote(hash.ZeroHash256[:], PROPOSAL)
+	ens, err := endorsement.Endorse(vote, clk.Now(), identityset.PrivateKey(0))
+	require.NoError(t, err)
+	msg := NewEndorsedConsensusMessage(1, vote, ens[0])
+	require.True(t, endorsement.VerifyEndorsedDocument(msg))
+	evt := consensusfsm.NewConsensusEvent("receiveProposalEndorsement", msg, 1, 1, clk.Now())
+	clk.Add(ctx.UnmatchedEventTTL(1) + time.Second)
+	require.True(t, ctx.IsFutureEvent(evt))
+	require.False(t, ctx.IsStaleUnmatchedEvent(evt), "slow Prepare must not expire next-round votes")
+	ctx.round.roundNum = 1
+	require.False(t, ctx.IsFutureEvent(evt))
+	require.False(t, ctx.IsStaleUnmatchedEvent(evt), "target round is still accepting its block proposal")
+	require.False(t, ctx.IsStaleEvent(evt))
+	ctx.round.roundNum = 2
+	require.True(t, ctx.IsStaleEvent(evt))
+	far := consensusfsm.NewConsensusEvent("receiveProposalEndorsement", nil, 1, 4, clk.Now())
+	require.True(t, ctx.IsStaleUnmatchedEvent(far))
 }

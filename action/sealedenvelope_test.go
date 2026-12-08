@@ -2,6 +2,7 @@ package action
 
 import (
 	"encoding/hex"
+	"fmt"
 	"math/big"
 	"testing"
 
@@ -225,4 +226,47 @@ func createSealedEnvelope(chainID uint32) (*SealedEnvelope, error) {
 	se.srcPubkey = cPubKey
 	se.signature = _signByte
 	return se, err
+}
+
+// Copies may share immutable cached values, but reloading one must not change
+// the other's caches. Both cold and populated caches must support value copies.
+func TestSealedEnvelopeCopyCaches(t *testing.T) {
+	for _, warm := range []bool{false, true} {
+		t.Run(fmt.Sprintf("warm=%t", warm), func(t *testing.T) {
+			req := require.New(t)
+			original, err := createSealedEnvelope(0)
+			req.NoError(err)
+			wantHash, err := original.calcHash()
+			req.NoError(err)
+			wantAddress := original.SrcPubkey().Address()
+			if warm {
+				_, err = original.Hash()
+				req.NoError(err)
+				original.SenderAddress()
+			}
+			copied := *original
+			gotHash, err := copied.Hash()
+			req.NoError(err)
+			req.Equal(wantHash, gotHash)
+			req.Equal(wantAddress, copied.SenderAddress())
+
+			replacement, err := createSealedEnvelope(1)
+			req.NoError(err)
+			replacement.srcPubkey = identityset.PrivateKey(1).PublicKey()
+			replacement.signature = _validSig
+			req.NoError(copied.loadProto(replacement.Proto(), _evmNetworkID))
+			replacementHash, err := replacement.Hash()
+			req.NoError(err)
+			gotHash, err = copied.Hash()
+			req.NoError(err)
+			req.Equal(replacementHash, gotHash)
+			req.NotEqual(wantHash, gotHash)
+			req.Equal(replacement.SenderAddress(), copied.SenderAddress())
+			req.NotEqual(wantAddress, copied.SenderAddress())
+			gotHash, err = original.Hash()
+			req.NoError(err)
+			req.Equal(wantHash, gotHash)
+			req.Equal(wantAddress, original.SenderAddress())
+		})
+	}
 }

@@ -271,19 +271,18 @@ func TestGrpcServer_GetBlockMetas(t *testing.T) {
 			{},
 		},
 	}
-	rets := []*apitypes.BlockWithReceipts{ret}
 
 	t.Run("GetBlockMetasInvalidType", func(t *testing.T) {
 		_, err := grpcSvr.GetBlockMetas(context.Background(), &iotexapi.GetBlockMetasRequest{})
 		require.Contains(err.Error(), "invalid GetBlockMetasRequest type")
 	})
 	t.Run("GetBlockMetasByIndexFailed", func(t *testing.T) {
-		core.EXPECT().BlockByHeightRange(gomock.Any(), gomock.Any()).Return(nil, errors.New(errStr))
+		core.EXPECT().BlockMetasByIndex(gomock.Any(), gomock.Any()).Return(nil, errors.New(errStr))
 		_, err := grpcSvr.GetBlockMetas(context.Background(), reqIndex)
 		require.Contains(err.Error(), errStr)
 	})
 	t.Run("GetBlockMetasByIndexSuccess", func(t *testing.T) {
-		core.EXPECT().BlockByHeightRange(gomock.Any(), gomock.Any()).Return(rets, nil)
+		core.EXPECT().BlockMetasByIndex(gomock.Any(), gomock.Any()).Return([]*iotextypes.BlockMeta{generateBlockMeta(ret)}, nil)
 		res, err := grpcSvr.GetBlockMetas(context.Background(), reqIndex)
 		require.NoError(err)
 		require.Equal(res.Total, uint64(1))

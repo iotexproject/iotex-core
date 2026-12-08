@@ -79,6 +79,8 @@ func (tlt *twoLayerTrie) Start(ctx context.Context) error {
 	rootHash, err := tlt.kvStore.Get([]byte(tlt.rootKey))
 	if errors.Cause(err) == trie.ErrNotExist {
 		rootHash = nil
+	} else if err != nil {
+		return err
 	}
 	layerOne, err := New(
 		KVStoreOption(tlt.kvStore),

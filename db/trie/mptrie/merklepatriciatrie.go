@@ -129,6 +129,8 @@ func (mpt *merklePatriciaTrie) Stop(_ context.Context) error {
 }
 
 func (mpt *merklePatriciaTrie) RootHash() ([]byte, error) {
+	mpt.mutex.Lock()
+	defer mpt.mutex.Unlock()
 	if mpt.async {
 		if err := mpt.root.Flush(mpt); err != nil {
 			return nil, err
@@ -140,7 +142,7 @@ func (mpt *merklePatriciaTrie) RootHash() ([]byte, error) {
 		mpt.rootHash = h
 	}
 
-	return mpt.rootHash, nil
+	return append([]byte(nil), mpt.rootHash...), nil
 }
 
 func (mpt *merklePatriciaTrie) SetRootHash(rootHash []byte) error {

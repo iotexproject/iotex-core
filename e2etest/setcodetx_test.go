@@ -20,12 +20,20 @@ import (
 
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
+	"github.com/iotexproject/iotex-core/v2/chainservice"
 	"github.com/iotexproject/iotex-core/v2/config"
 	"github.com/iotexproject/iotex-core/v2/pkg/unit"
 	"github.com/iotexproject/iotex-core/v2/pkg/util/assertions"
+	"github.com/iotexproject/iotex-core/v2/state/factory"
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
 	"github.com/iotexproject/iotex-core/v2/testutil"
 )
+
+// mintSetCodeTxs has the node mint SetCode txs and actions from delegated
+// senders, which it otherwise holds back
+func mintSetCodeTxs() chainservice.BuildOption {
+	return chainservice.WithFactoryOptions(factory.DisableMintGasDebitRiskCheckOption())
+}
 
 func TestSetCodeTx_E2E(t *testing.T) {
 	r := require.New(t)
@@ -37,6 +45,9 @@ func TestSetCodeTx_E2E(t *testing.T) {
 	cfg.API.WebSocketPort = 0
 	cfg.Plugins[config.GatewayPlugin] = true
 	cfg.Chain.EnableAsyncIndexWrite = false
+	// exercises EIP-7702 itself: switch off the admission filter,
+	// which TestSetCodeTx_RejectedAtAdmissionByDefault covers
+	cfg.Chain.RejectSetCodeTx = false
 	cfg.Genesis.XinguBetaBlockHeight = 1
 	cfg.Genesis.YapBlockHeight = 5 // enable setcode tx
 	cfg.Genesis.InitBalanceMap[sender] = unit.ConvertIotxToRau(1000000).String()
@@ -49,7 +60,7 @@ func TestSetCodeTx_E2E(t *testing.T) {
 	// the node-local admission list must not affect the execution check
 	cfg.ActPool.BlackList = nil
 	testutil.NormalizeGenesisHeights(&cfg.Genesis.Blockchain)
-	test := newE2ETest(t, cfg)
+	test := newE2ETest(t, cfg, mintSetCodeTxs())
 	defer test.teardown()
 	chainID := cfg.Chain.ID
 	evmNetworkID := cfg.Chain.EVMNetworkID
@@ -331,11 +342,14 @@ func TestSetCodeTx_BatchTransfer(t *testing.T) {
 	cfg.API.WebSocketPort = 0
 	cfg.Plugins[config.GatewayPlugin] = true
 	cfg.Chain.EnableAsyncIndexWrite = false
+	// exercises EIP-7702 itself: switch off the admission filter,
+	// which TestSetCodeTx_RejectedAtAdmissionByDefault covers
+	cfg.Chain.RejectSetCodeTx = false
 	cfg.Genesis.XinguBetaBlockHeight = 1
 	cfg.Genesis.YapBlockHeight = 1 // enable setcode tx from the start
 	cfg.Genesis.InitBalanceMap[sender] = unit.ConvertIotxToRau(1000000).String()
 	testutil.NormalizeGenesisHeights(&cfg.Genesis.Blockchain)
-	test := newE2ETest(t, cfg)
+	test := newE2ETest(t, cfg, mintSetCodeTxs())
 	defer test.teardown()
 	chainID := cfg.Chain.ID
 	evmNetworkID := cfg.Chain.EVMNetworkID
@@ -497,11 +511,14 @@ func TestSetCodeTx_ERC20ApproveAndTransfer(t *testing.T) {
 	cfg.API.WebSocketPort = 0
 	cfg.Plugins[config.GatewayPlugin] = true
 	cfg.Chain.EnableAsyncIndexWrite = false
+	// exercises EIP-7702 itself: switch off the admission filter,
+	// which TestSetCodeTx_RejectedAtAdmissionByDefault covers
+	cfg.Chain.RejectSetCodeTx = false
 	cfg.Genesis.XinguBetaBlockHeight = 1
 	cfg.Genesis.YapBlockHeight = 1 // enable setcode tx from the start
 	cfg.Genesis.InitBalanceMap[sender] = unit.ConvertIotxToRau(1000000).String()
 	testutil.NormalizeGenesisHeights(&cfg.Genesis.Blockchain)
-	test := newE2ETest(t, cfg)
+	test := newE2ETest(t, cfg, mintSetCodeTxs())
 	defer test.teardown()
 	chainID := cfg.Chain.ID
 	evmNetworkID := cfg.Chain.EVMNetworkID
@@ -727,6 +744,9 @@ func TestSetCodeTx_GasSponsorship(t *testing.T) {
 	cfg.API.WebSocketPort = 0
 	cfg.Plugins[config.GatewayPlugin] = true
 	cfg.Chain.EnableAsyncIndexWrite = false
+	// exercises EIP-7702 itself: switch off the admission filter,
+	// which TestSetCodeTx_RejectedAtAdmissionByDefault covers
+	cfg.Chain.RejectSetCodeTx = false
 	cfg.Genesis.XinguBetaBlockHeight = 1
 	cfg.Genesis.YapBlockHeight = 1 // enable setcode tx from the start
 
@@ -741,7 +761,7 @@ func TestSetCodeTx_GasSponsorship(t *testing.T) {
 	tokenHolderEth := common.BytesToAddress(tokenHolder.Bytes())
 
 	testutil.NormalizeGenesisHeights(&cfg.Genesis.Blockchain)
-	test := newE2ETest(t, cfg)
+	test := newE2ETest(t, cfg, mintSetCodeTxs())
 	defer test.teardown()
 	chainID := cfg.Chain.ID
 	evmNetworkID := cfg.Chain.EVMNetworkID
@@ -1115,4 +1135,66 @@ func TestEstimateGas(t *testing.T) {
 		r.NoErrorf(err, "test case %d failed", i)
 		r.Equalf(tc.want, gas, "test case %d failed", i)
 	}
+}
+
+// With the default config, the admission filter (Chain.RejectSetCodeTx) refuses
+// a type-4 SetCode tx when it enters the actpool, before any other check.
+func TestSetCodeTx_RejectedAtAdmissionByDefault(t *testing.T) {
+	r := require.New(t)
+	sender := identityset.Address(10).String()
+	cfg := initCfg(r)
+	r.True(cfg.Chain.RejectSetCodeTx, "the filter must be on by default")
+	cfg.API.GRPCPort = testutil.RandomPort()
+	cfg.API.HTTPPort = testutil.RandomPort()
+	cfg.API.WebSocketPort = 0
+	cfg.Chain.EnableAsyncIndexWrite = false
+	cfg.Genesis.XinguBetaBlockHeight = 1
+	cfg.Genesis.YapBlockHeight = 1 // enable setcode tx from the start
+	cfg.Genesis.InitBalanceMap[sender] = unit.ConvertIotxToRau(1000000).String()
+	testutil.NormalizeGenesisHeights(&cfg.Genesis.Blockchain)
+	test := newE2ETest(t, cfg)
+	defer test.teardown()
+
+	chainID := cfg.Chain.ID
+	evmNetworkID := cfg.Chain.EVMNetworkID
+	sk := identityset.PrivateKey(10)
+	auth, err := types.SignSetCode(sk.EcdsaPrivateKey().(*ecdsa.PrivateKey), types.SetCodeAuthorization{
+		ChainID: *uint256.NewInt(uint64(evmNetworkID)),
+		Address: common.BytesToAddress(identityset.Address(11).Bytes()),
+		Nonce:   test.nonceMgr[sender] + 1,
+	})
+	r.NoError(err)
+	txdata := types.SetCodeTx{
+		ChainID:   uint256.NewInt(uint64(evmNetworkID)),
+		Nonce:     test.nonceMgr.pop(sender),
+		GasTipCap: uint256.NewInt(1),
+		GasFeeCap: uint256.NewInt(uint64(unit.Qev * 2)),
+		Gas:       100000,
+		To:        common.BytesToAddress(identityset.Address(10).Bytes()),
+		Value:     uint256.NewInt(0),
+		AuthList:  []types.SetCodeAuthorization{auth},
+	}
+	tx := types.MustSignNewTx(sk.EcdsaPrivateKey().(*ecdsa.PrivateKey), types.LatestSignerForChainID(txdata.ChainID.ToBig()), &txdata)
+	_, sig, pubkey, err := action.ExtractTypeSigPubkey(tx)
+	r.NoError(err)
+	selp, err := (&action.Deserializer{}).SetEvmNetworkID(evmNetworkID).ActionToSealedEnvelope(&iotextypes.Action{
+		Core:         mustNoErr(action.EthRawToContainer(chainID, hex.EncodeToString(mustNoErr(tx.MarshalBinary())))),
+		SenderPubKey: pubkey.Bytes(),
+		Signature:    sig,
+		Encoding:     iotextypes.Encoding_TX_CONTAINER,
+	})
+	r.NoError(err)
+	r.EqualValues(action.SetCodeTxType, selp.TxType())
+
+	test.run([]*testcase{
+		{
+			name: "type-4 rejected at admission",
+			act:  &actionWithTime{selp, time.Now()},
+			expect: []actionExpect{&functionExpect{func(test *e2etest, act *action.SealedEnvelope, receipt *action.Receipt, err error) {
+				r.ErrorIs(err, action.ErrInvalidAct)
+				r.ErrorContains(err, "temporarily rejected at admission")
+				r.Nil(receipt)
+			}}},
+		},
+	})
 }

@@ -41,11 +41,9 @@ const (
 )
 
 var (
-	// ErrRateOutOfRange is returned when the on-chain field decodes to a value
-	// outside [0, 10000]. Callers should treat this as a hard error at
-	// PutPollResult — a malformed profile must not be silently ignored, since
-	// silently defaulting to 0% would flip the delegate's whole reward stream
-	// to the wrong party.
+	errMalformedProfile = errors.New("delegateprofile: malformed profile response")
+
+	// ErrRateOutOfRange reports an invalid on-chain portion.
 	ErrRateOutOfRange = errors.New("delegateprofile: portion out of range [0, 10000]")
 
 	// ErrEmptyContractAddress is returned when the bridge is constructed
@@ -128,11 +126,8 @@ func (b *Bridge) Contract() string { return b.contract }
 // Reads run sequentially in `delegates` order, so per-epoch behaviour is
 // deterministic and matches the caller's PutPollResult ordering.
 //
-// A per-delegate read error is logged and represented as Configured=false;
-// rewarding then applies the full-owner commission fallback. This keeps one
-// malformed profile from blocking the entire era snapshot.
-//
-// Only wiring bugs — nil reader, nil delegate address — return an error.
+// Absent or malformed profile data uses the full-owner commission fallback.
+// Contract reader errors propagate to the caller without returning a snapshot.
 func (b *Bridge) Snapshot(
 	ctx context.Context,
 	reader ContractReader,
@@ -148,6 +143,9 @@ func (b *Bridge) Snapshot(
 		}
 		rates, err := b.readOne(ctx, reader, d)
 		if err != nil {
+			if !errors.Is(err, errMalformedProfile) && !errors.Is(err, ErrRateOutOfRange) {
+				return nil, errors.Wrapf(err, "delegateprofile: read delegate %s", d.String())
+			}
 			log.L().Warn(
 				"delegateprofile: read failed, using full-owner commission fallback",
 				zap.String("delegate", d.String()),
@@ -214,14 +212,14 @@ func (b *Bridge) queryPortion(
 	}
 	out, err := b.abi.Unpack("getProfileByField", raw)
 	if err != nil {
-		return 0, false, errors.Wrapf(err, "unpack getProfileByField(%s)", field)
+		return 0, false, errors.Wrapf(errMalformedProfile, "unpack getProfileByField(%s): %v", field, err)
 	}
 	if len(out) != 1 {
-		return 0, false, errors.Errorf("getProfileByField(%s): expected 1 return value, got %d", field, len(out))
+		return 0, false, errors.Wrapf(errMalformedProfile, "getProfileByField(%s): expected 1 return value, got %d", field, len(out))
 	}
 	valueBytes, ok := out[0].([]byte)
 	if !ok {
-		return 0, false, errors.Errorf("getProfileByField(%s): expected bytes return, got %T", field, out[0])
+		return 0, false, errors.Wrapf(errMalformedProfile, "getProfileByField(%s): expected bytes return, got %T", field, out[0])
 	}
 	if len(valueBytes) == 0 {
 		return 0, false, nil

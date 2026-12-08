@@ -145,7 +145,6 @@ func batchAssembleVoteBucket(idxs []uint64, bkts []*Bucket, contractAddr string,
 	vbs := make([]*VoteBucket, 0, len(bkts))
 	for i := range bkts {
 		if bkts[i] == nil {
-			vbs = append(vbs, nil)
 			continue
 		}
 		vbs = append(vbs, assembleVoteBucket(idxs[i], bkts[i], contractAddr, blocksToDurationFn))

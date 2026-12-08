@@ -221,6 +221,21 @@ func (mr *MockCoreServiceMockRecorder) BlockByHeightRange(arg0, arg1 any) *gomoc
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "BlockByHeightRange", reflect.TypeOf((*MockCoreService)(nil).BlockByHeightRange), arg0, arg1)
 }
 
+// BlockMetasByIndex mocks base method.
+func (m *MockCoreService) BlockMetasByIndex(start, count uint64) ([]*iotextypes.BlockMeta, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "BlockMetasByIndex", start, count)
+	ret0, _ := ret[0].([]*iotextypes.BlockMeta)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// BlockMetasByIndex indicates an expected call of BlockMetasByIndex.
+func (mr *MockCoreServiceMockRecorder) BlockMetasByIndex(start, count any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "BlockMetasByIndex", reflect.TypeOf((*MockCoreService)(nil).BlockMetasByIndex), start, count)
+}
+
 // BlockHashByBlockHeight mocks base method.
 func (m *MockCoreService) BlockHashByBlockHeight(blkHeight uint64) (hash.Hash256, error) {
 	m.ctrl.T.Helper()
@@ -554,6 +569,21 @@ func (mr *MockCoreServiceMockRecorder) PendingNonce(arg0 any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PendingNonce", reflect.TypeOf((*MockCoreService)(nil).PendingNonce), arg0)
 }
 
+// ConfirmedNonce mocks base method.
+func (m *MockCoreService) ConfirmedNonce(ctx context.Context, addr address.Address) (uint64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ConfirmedNonce", ctx, addr)
+	ret0, _ := ret[0].(uint64)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ConfirmedNonce indicates an expected call of ConfirmedNonce.
+func (mr *MockCoreServiceMockRecorder) ConfirmedNonce(ctx, addr any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ConfirmedNonce", reflect.TypeOf((*MockCoreService)(nil).ConfirmedNonce), ctx, addr)
+}
+
 // PendingNonceAt mocks base method.
 func (m *MockCoreService) PendingNonceAt(ctx context.Context, addr address.Address, height uint64) (uint64, error) {
 	m.ctrl.T.Helper()
@@ -567,6 +597,20 @@ func (m *MockCoreService) PendingNonceAt(ctx context.Context, addr address.Addre
 func (mr *MockCoreServiceMockRecorder) PendingNonceAt(ctx, addr, height any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PendingNonceAt", reflect.TypeOf((*MockCoreService)(nil).PendingNonceAt), ctx, addr, height)
+}
+
+// RangeQueryLimit mocks base method.
+func (m *MockCoreService) RangeQueryLimit() uint64 {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "RangeQueryLimit")
+	ret0, _ := ret[0].(uint64)
+	return ret0
+}
+
+// RangeQueryLimit indicates an expected call of RangeQueryLimit.
+func (mr *MockCoreServiceMockRecorder) RangeQueryLimit() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RangeQueryLimit", reflect.TypeOf((*MockCoreService)(nil).RangeQueryLimit))
 }
 
 // RawBlocks mocks base method.

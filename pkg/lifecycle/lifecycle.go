@@ -8,6 +8,7 @@ package lifecycle
 
 import (
 	"context"
+	"errors"
 
 	"golang.org/x/sync/errgroup"
 )
@@ -34,8 +35,7 @@ type StartStopper interface {
 }
 
 // Lifecycle manages lifecycle for models. Currently a Lifecycle has two phases: Start and Stop.
-// Currently Lifecycle doesn't support soft dependency models and multi-err, so all models in Lifecycle require to be
-// succeed on both phases.
+// All models are expected to succeed on both phases.
 type Lifecycle struct {
 	models []Model
 }
@@ -47,9 +47,9 @@ func (lc *Lifecycle) Add(m Model) { lc.models = append(lc.models, m) }
 func (lc *Lifecycle) AddModels(m ...Model) { lc.models = append(lc.models, m...) }
 
 // OnStart runs models OnStart function if models implemented it. All OnStart functions will be run in parallel.
-// context passed into models' OnStart method will be canceled on the first time a model's OnStart function return non-nil error.
+// Models receive the caller's context for use throughout their lifetime.
 func (lc *Lifecycle) OnStart(ctx context.Context) error {
-	g, ctx := errgroup.WithContext(ctx)
+	var g errgroup.Group
 	for _, m := range lc.models {
 		if starter, ok := m.(Starter); ok {
 			g.Go(func() error { return starter.Start(ctx) })
@@ -58,16 +58,17 @@ func (lc *Lifecycle) OnStart(ctx context.Context) error {
 	return g.Wait()
 }
 
-// OnStop runs models Stop function if models implemented it. All OnStop functions will be run in parallel.
-// context passed into models' OnStop method will be canceled on the first time a model's OnStop function return non-nil error.
+// OnStop runs models' Stop functions in parallel and collects their errors.
 func (lc *Lifecycle) OnStop(ctx context.Context) error {
-	g, ctx := errgroup.WithContext(ctx)
-	for _, m := range lc.models {
+	var g errgroup.Group
+	errs := make([]error, len(lc.models))
+	for i, m := range lc.models {
 		if stopper, ok := m.(Stopper); ok {
-			g.Go(func() error { return stopper.Stop(ctx) })
+			g.Go(func() error { errs[i] = stopper.Stop(ctx); return nil })
 		}
 	}
-	return g.Wait()
+	_ = g.Wait()
+	return errors.Join(errs...)
 }
 
 // OnStartSequentially runs models' Start function if models implemented it.
@@ -82,14 +83,15 @@ func (lc *Lifecycle) OnStartSequentially(ctx context.Context) error {
 	return nil
 }
 
-// OnStopSequentially runs models' Stop function if models implemented it.
+// OnStopSequentially runs models' Stop functions in reverse order and collects their errors.
 func (lc *Lifecycle) OnStopSequentially(ctx context.Context) error {
+	var errs []error
 	for i := len(lc.models) - 1; i >= 0; i-- {
 		if stopper, ok := lc.models[i].(Stopper); ok {
 			if err := stopper.Stop(ctx); err != nil {
-				return err
+				errs = append(errs, err)
 			}
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }

@@ -4,7 +4,6 @@ import (
 	"bytes"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"google.golang.org/protobuf/proto"
@@ -130,10 +129,11 @@ func (act *CandidateTransferOwnership) LoadProto(pbAct *iotextypes.CandidateTran
 
 // EthData returns the ABI-encoded data for converting to eth tx
 func (act *CandidateTransferOwnership) EthData() ([]byte, error) {
-	if act.newOwner == nil {
-		return nil, ErrAddress
+	newOwnerEth, err := ethAddress(act.newOwner)
+	if err != nil {
+		return nil, err
 	}
-	data, err := _candidateTransferOwnershipMethod.Inputs.Pack(common.BytesToAddress(act.newOwner.Bytes()), act.payload)
+	data, err := _candidateTransferOwnershipMethod.Inputs.Pack(newOwnerEth, act.payload)
 	if err != nil {
 		return nil, err
 	}

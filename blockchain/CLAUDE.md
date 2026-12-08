@@ -39,11 +39,28 @@ Block lifecycle: **Propose → Validate → Commit → Finalize**.
   second call **returns an error** (`"the block has been finalized"`);
   do not ignore it and re-finalize over a copy. See `block.go`.
 
-### `CommitBlock()` is idempotent
+### `CommitBlock()` is idempotent; subscribers get each block once, in order
 
-- If a block at the same height/hash already exists, `dao.PutBlock()`
-  returns nil and the commit proceeds without re-emitting subscriber
-  events. See `blockchain.go`.
+- `blockdao.PutBlock()` is idempotent: for a block the store already holds
+  (same hash) it catches up the blob store and any lagging indexer and
+  returns nil, so a retry finishes a block whose earlier `PutBlock` failed
+  part-way.
+- Whether to notify subscribers is decided in `blockchain.commitBlock`,
+  not by `PutBlock`'s return value: a block is sent only if its height is
+  above the last one sent (`notifiedHeight`). Before a block is committed,
+  every stored block between `notifiedHeight` and it (a commit that failed
+  part-way) is finished and sent first. The block store decides which heights
+  are pending; the in-memory `unnotified` block is only a cache of the
+  original object and is used only if its hash matches the stored block. So
+  within one process, every block stored after a successful `Start` is sent
+  exactly once and in height order. Blocks stored before
+  `Start` are not replayed, so a block whose notification was cut off by a
+  crash is not sent after the restart.
+- A different block at a stored height is rejected (not stored, not sent) with
+  the v2 file DAO (`ErrInvalidTipHeight`) and with stores that report an
+  existing height (`blockdao.ErrBlockHashMismatch`). The legacy file DAO with
+  `V2BlocksToSplitDB=0` does not reject it.
+- Any change to `PutBlock` or `commitBlock` must keep these guarantees.
 
 ### Receipts are not in the block file
 

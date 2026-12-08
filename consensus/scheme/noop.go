@@ -54,8 +54,9 @@ func (n *Noop) Metrics() (ConsensusMetrics, error) {
 }
 
 // Activate is not implemented for noop scheme
-func (n *Noop) Activate(_ bool) {
+func (n *Noop) Activate(_ bool) error {
 	log.S().Warn("Noop scheme could not support activate")
+	return nil
 }
 
 // Active is always true for noop scheme

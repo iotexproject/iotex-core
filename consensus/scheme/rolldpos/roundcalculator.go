@@ -7,6 +7,7 @@ package rolldpos
 
 import (
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/pkg/errors"
@@ -23,6 +24,50 @@ var errInvalidCurrentTime = errors.New("invalid current time")
 // track of its votes at a height sits out before it signs again
 const _abstainRounds = 2
 
+// knownDelegateCache caches the latest two epochs' delegate sets in memory so
+// gossip broadcast admission can recognize delegates without querying tip state.
+type knownDelegateCache struct {
+	prefetchMu      sync.Mutex
+	prefetchedEpoch uint64
+	mu              sync.RWMutex
+	epoch           uint64
+	cur             map[string]struct{}
+	prev            map[string]struct{}
+}
+
+func (k *knownDelegateCache) record(epoch uint64, delegates []string) {
+	if k == nil || len(delegates) == 0 {
+		return
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.cur != nil && epoch < k.epoch {
+		return
+	}
+	set := make(map[string]struct{}, len(delegates))
+	for _, d := range delegates {
+		set[d] = struct{}{}
+	}
+	if k.cur != nil && epoch > k.epoch {
+		k.prev = k.cur
+	}
+	k.cur = set
+	k.epoch = epoch
+}
+
+func (k *knownDelegateCache) contains(addr string) bool {
+	if k == nil {
+		return false
+	}
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+	if _, ok := k.cur[addr]; ok {
+		return true
+	}
+	_, ok := k.prev[addr]
+	return ok
+}
+
 type roundCalculator struct {
 	chain                ForkChain
 	timeBasedRotation    bool
@@ -31,6 +76,7 @@ type roundCalculator struct {
 	proposersByEpochFunc NodesSelectionByEpochFunc
 	beringHeight         uint64
 	enforceRoundLock     bool
+	knownDelegates       *knownDelegateCache
 }
 
 // UpdateRound updates previous roundCtx
@@ -124,10 +170,20 @@ func (c *roundCalculator) UpdateRound(round *roundCtx, height uint64, blockInter
 		lockRound:          lockRound,
 		enforceLock:        c.enforceRoundLock,
 	}
+	if height == round.Height() {
+		// blocks refused for their logs bloom stay registered through the
+		// height, so their bound does too
+		newRound.bloomRefusedKept = round.bloomRefusedKept
+		newRound.bloomRefusedBlocks = round.bloomRefusedBlocks
+	}
 	if height == round.Height() && roundNum == round.roundNum {
 		// the same round rebuilt: its proposal bounds still hold
 		newRound.refusedProposal = round.refusedProposal
+		newRound.failedProposal = round.failedProposal
+		newRound.failedBackedProposals = round.failedBackedProposals
+		newRound.proofOfLockVerdicts = round.proofOfLockVerdicts
 		newRound.abstainedProposal = round.abstainedProposal
+		newRound.bloomRefused = round.bloomRefused
 	}
 	if persisted != nil {
 		if newRound.restoreLock(persisted) {
@@ -155,13 +211,21 @@ func (c *roundCalculator) UpdateRound(round *roundCtx, height uint64, blockInter
 
 // Proposer returns the block producer of the round
 func (c *roundCalculator) Proposer(height uint64, blockInterval time.Duration, roundStartTime time.Time) string {
-	round, err := c.newRound(height, blockInterval, roundStartTime, nil, 0)
+	proposer, err := c.proposer(height, blockInterval, roundStartTime)
 	if err != nil {
 		log.L().Warn("Failed to get proposer", zap.Error(err))
 		return ""
 	}
+	return proposer
+}
 
-	return round.Proposer()
+// proposer is Proposer with the round calculation error preserved.
+func (c *roundCalculator) proposer(height uint64, blockInterval time.Duration, roundStartTime time.Time) (string, error) {
+	round, err := c.newRound(height, blockInterval, roundStartTime, nil, 0)
+	if err != nil {
+		return "", err
+	}
+	return round.Proposer(), nil
 }
 
 func (c *roundCalculator) IsDelegate(addr string, height uint64) bool {
@@ -234,7 +298,43 @@ func (c *roundCalculator) roundInfo(
 func (c *roundCalculator) Delegates(height uint64) ([]string, error) {
 	epochNum := c.rp.GetEpochNum(height)
 	prevHash := c.chain.TipHash()
-	return c.delegatesByEpochFunc(epochNum, prevHash[:])
+	delegates, err := c.delegatesByEpochFunc(epochNum, prevHash[:])
+	if err == nil {
+		c.knownDelegates.record(epochNum, delegates)
+	}
+	return delegates, err
+}
+
+// warmNextEpochOnCommit warms gossip admission from the last block's committed
+// state, where native staking makes the next epoch's delegates available. Fork
+// calculators share the cached sets and prefetch bookkeeping.
+func (c *roundCalculator) warmNextEpochOnCommit(committedHeight uint64) {
+	if c == nil || c.rp == nil || c.chain == nil || committedHeight == 0 || c.knownDelegates == nil {
+		return
+	}
+	k := c.knownDelegates
+	epoch := c.rp.GetEpochNum(committedHeight)
+	if committedHeight != c.rp.GetEpochLastBlockHeight(epoch) {
+		return
+	}
+	nextEpoch := epoch + 1
+	k.prefetchMu.Lock()
+	defer k.prefetchMu.Unlock()
+	if nextEpoch <= k.prefetchedEpoch {
+		return
+	}
+	prevHash := c.chain.TipHash()
+	delegates, err := c.delegatesByEpochFunc(nextEpoch, prevHash[:])
+	if err == nil && len(delegates) > 0 {
+		k.record(nextEpoch, delegates)
+		k.prefetchedEpoch = nextEpoch
+	}
+}
+
+// IsKnownDelegate reports whether addr is in the last cached epoch delegate sets
+// without touching chain or state storage.
+func (c *roundCalculator) IsKnownDelegate(addr string) bool {
+	return c.knownDelegates.contains(addr)
 }
 
 // Proposers returns list of candidate proposers at given height
@@ -352,5 +452,6 @@ func (c *roundCalculator) Fork(fork ForkChain) *roundCalculator {
 		proposersByEpochFunc: c.proposersByEpochFunc,
 		beringHeight:         c.beringHeight,
 		enforceRoundLock:     c.enforceRoundLock,
+		knownDelegates:       c.knownDelegates,
 	}
 }
