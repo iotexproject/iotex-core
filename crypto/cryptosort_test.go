@@ -37,6 +37,20 @@ func TestCryptoSort(t *testing.T) {
 	assert.False(t, same)
 }
 
+func TestCryptoSortPreservesBackingBytes(t *testing.T) {
+	backing := bytes.Repeat([]byte{0x5a}, 128)
+	first, second := backing[:32], backing[32:64]
+	first[0], second[0] = 1, 2
+	want := bytes.Clone(backing)
+	hashes := [][]byte{first, second}
+	Sort(hashes, 481)
+	assert.Equal(t, want, backing)
+
+	independent := [][]byte{bytes.Clone(first), bytes.Clone(second)}
+	Sort(independent, 481)
+	assert.Equal(t, independent, hashes)
+}
+
 func TestCryptoSortCandidates(t *testing.T) {
 	var candidates []string
 	var candidatesCp []string

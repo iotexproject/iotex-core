@@ -25,7 +25,9 @@ func Sort(hashes [][]byte, nonce uint64) {
 
 	hashMap := make(map[string]hash.Hash256)
 	for _, h := range hashes {
-		hash256 := hash.Hash256b(append(append(h, CryptoSeed...), nb...))
+		data := make([]byte, 0, len(h)+len(CryptoSeed)+len(nb))
+		data = append(data, h...)
+		hash256 := hash.Hash256b(append(append(data, CryptoSeed...), nb...))
 		hashMap[string(h)] = hash256
 	}
 

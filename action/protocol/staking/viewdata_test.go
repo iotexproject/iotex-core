@@ -4,6 +4,9 @@ import (
 	"context"
 	"math/big"
 	"testing"
+	"time"
+
+	"github.com/iotexproject/iotex-core/v2/action/protocol"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -88,4 +91,64 @@ func TestViewData_Snapshot_Revert(t *testing.T) {
 	require.Equal(t, 0, len(viewData.snapshots))
 	// the snapshot is consumed by the revert
 	require.ErrorContains(t, viewData.Revert(ss), "already reverted")
+}
+
+// snapshotContractView models copy-on-write contract views, including changes
+// that do not affect IsDirty (such as pre-state metadata).
+type snapshotContractView struct {
+	ContractStakeView
+	value int
+	wraps *int
+}
+
+func (v *snapshotContractView) Wrap() ContractStakeView {
+	*v.wraps++
+	copy := *v
+	return &copy
+}
+func (v *snapshotContractView) Revise(context.Context)                              { v.value++ }
+func (v *snapshotContractView) Commit(context.Context, protocol.StateManager) error { return nil }
+
+func TestViewDataSnapshotHotPath(t *testing.T) {
+	const count = 20000
+	vd, _ := prepareViewData(t)
+	wraps := 0
+	vd.contractsStake = &contractStakeView{v1: &snapshotContractView{value: 1, wraps: &wraps}}
+	allocs := testing.AllocsPerRun(3, func() {
+		vd.snapshots = nil
+		for i := 0; i < count; i++ {
+			vd.Snapshot()
+		}
+	})
+	require.Less(t, allocs, float64(60))
+	vd.snapshots = nil
+	start := time.Now()
+	for i := 0; i < count; i++ {
+		vd.Snapshot()
+	}
+	elapsed := time.Since(start)
+	t.Logf("%d snapshots: %s, %.0f allocations", count, elapsed, allocs)
+	require.Less(t, elapsed, 100*time.Millisecond)
+	require.Equal(t, 1, wraps)
+	vd.contractsStake.Revise(context.Background())
+	vd.bucketPool.total.AddBalance(big.NewInt(5), true)
+	changed := vd.Snapshot()
+	require.Equal(t, 2, wraps)
+	vd.contractsStake.Revise(context.Background())
+	require.NoError(t, vd.Revert(changed))
+	require.Equal(t, 2, vd.contractsStake.v1.(*snapshotContractView).value)
+	require.Equal(t, int64(105), vd.bucketPool.total.amount.Int64())
+	require.NoError(t, vd.Revert(count/2))
+	require.Equal(t, 1, vd.contractsStake.v1.(*snapshotContractView).value)
+	// A write after reverting a shared base must not change an earlier snapshot.
+	vd.contractsStake.Revise(context.Background())
+	vd.bucketPool.total.AddBalance(big.NewInt(7), true)
+	require.NoError(t, vd.Revert(0))
+	require.Equal(t, 1, vd.contractsStake.v1.(*snapshotContractView).value)
+	require.Equal(t, int64(100), vd.bucketPool.total.amount.Int64())
+	require.Equal(t, uint64(1), vd.bucketPool.total.count)
+	sm := mock_chainmanager.NewMockStateManager(gomock.NewController(t))
+	sm.EXPECT().Height().Return(uint64(100), nil)
+	require.NoError(t, vd.Commit(context.Background(), sm))
+	require.Empty(t, vd.snapshots)
 }

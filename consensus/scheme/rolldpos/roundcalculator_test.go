@@ -272,5 +272,6 @@ func makeRoundCalculator(t *testing.T) *roundCalculator {
 		delegatesByEpoch,
 		0,
 		true,
+		&knownDelegateCache{},
 	}
 }

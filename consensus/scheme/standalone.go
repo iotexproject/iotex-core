@@ -100,8 +100,9 @@ func (s *Standalone) Metrics() (ConsensusMetrics, error) {
 }
 
 // Activate is not implemented for standalone scheme
-func (s *Standalone) Activate(_ bool) {
+func (s *Standalone) Activate(_ bool) error {
 	log.S().Warn("Standalone scheme could not support activate")
+	return nil
 }
 
 // Active is always true for standalone scheme

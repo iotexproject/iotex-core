@@ -976,7 +976,7 @@ func TestGrpcServer_GetActionIntegrity(t *testing.T) {
 			_blkHash := blk.HashBlock()
 			require.Equal(hex.EncodeToString(_blkHash[:]), act.BlkHash)
 			require.Equal(test.blkNumber, act.BlkHeight)
-			require.Equal(timeStamp, act.Timestamp)
+			require.True(proto.Equal(timeStamp, act.Timestamp))
 		} else {
 			require.Equal(hex.EncodeToString(hash.ZeroHash256[:]), act.BlkHash)
 			require.Nil(act.Timestamp)
@@ -1023,7 +1023,7 @@ func TestGrpcServer_GetActionsByAddressIntegrity(t *testing.T) {
 		require.Equal(test.numActions, len(res.ActionInfo))
 		if test.numActions == 0 {
 			// returns empty response body in case of no result
-			require.Equal(&iotexapi.GetActionsResponse{}, res)
+			require.True(proto.Equal(&iotexapi.GetActionsResponse{}, res))
 		}
 		var prevAct *iotexapi.ActionInfo
 		for _, act := range res.ActionInfo {
@@ -2192,15 +2192,26 @@ func TestGrpcServer_GetEpochMetaIntegrity(t *testing.T) {
 		coreService, ok := svr.core.(*coreService)
 		require.True(ok)
 		coreService.readCache.Clear()
-		// the epoch under test (height 1) is below the non-archive statedb's tip
-		// (height 4): a historical protocol-state read is rejected rather than
-		// silently served from latest state (issue #4916).
-		_, err := grpcHandler.GetEpochMeta(context.Background(), &iotexapi.GetEpochMetaRequest{EpochNumber: test.EpochNumber})
-		require.ErrorContains(err, "not available on a non-archive node")
+		// The current epoch starts below the tip and remains readable on a
+		// non-archive node without a historical state snapshot.
+		res, err := grpcHandler.GetEpochMeta(context.Background(), &iotexapi.GetEpochMetaRequest{EpochNumber: test.EpochNumber})
+		require.NoError(err)
+		require.Equal(test.epochData, res.EpochData)
+		require.Equal(uint64(test.numBlksInEpoch), res.TotalBlocks)
+		require.Len(res.BlockProducersInfo, test.numConsenusBlockProducers)
+		var active int
+		for _, producer := range res.BlockProducersInfo {
+			if producer.Active {
+				active++
+			}
+		}
+		require.Equal(test.numActiveCensusBlockProducers, active)
 	}
 
 	// failure: epoch number
 	_, err = grpcHandler.GetEpochMeta(context.Background(), &iotexapi.GetEpochMetaRequest{EpochNumber: 0})
+	require.Error(err)
+	_, err = grpcHandler.GetEpochMeta(context.Background(), &iotexapi.GetEpochMetaRequest{EpochNumber: 2})
 	require.Error(err)
 }
 
@@ -2231,7 +2242,7 @@ func TestGrpcServer_GetRawBlocksIntegrity(t *testing.T) {
 			require.EqualValues(version.ProtocolVersion, header.Version)
 			require.Zero(header.Height)
 			ts := timestamppb.New(time.Unix(genesis.Timestamp(), 0))
-			require.Equal(ts, header.Timestamp)
+			require.True(proto.Equal(ts, header.Timestamp))
 			require.Equal(0, bytes.Compare(hash.ZeroHash256[:], header.PrevBlockHash))
 			require.Equal(0, bytes.Compare(hash.ZeroHash256[:], header.TxRoot))
 			require.Equal(0, bytes.Compare(hash.ZeroHash256[:], header.DeltaStateDigest))
@@ -2646,11 +2657,14 @@ func TestChainlinkErrIntegrity(t *testing.T) {
 func TestGrpcServer_TraceTransactionStructLogsIntegrity(t *testing.T) {
 	require := require.New(t)
 	cfg := newConfig()
+	// Replaying a committed transaction requires historical parent state.
+	cfg.chain.HistoryIndexPath = t.TempDir()
 	cfg.api.GRPCPort = testutil.RandomPort()
 	svr, bc, _, _, _, actPool, bfIndexFile, err := createServerV2(cfg, true)
 	require.NoError(err)
 	grpcHandler := newGRPCHandler(svr.core)
 	defer func() {
+		require.NoError(bc.Stop(context.Background()))
 		testutil.CleanupPath(bfIndexFile)
 	}()
 

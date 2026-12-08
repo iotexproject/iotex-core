@@ -6,16 +6,19 @@
 package factory
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"fmt"
 	"maps"
+	"math"
 	"math/big"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime/debug"
 	"slices"
+	"sync"
 	"time"
 
 	erigonstate "github.com/erigontech/erigon/core/state"
@@ -34,6 +37,7 @@ import (
 	accountutil "github.com/iotexproject/iotex-core/v2/action/protocol/account/util"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rewarding"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/staking"
 	"github.com/iotexproject/iotex-core/v2/actpool"
 	"github.com/iotexproject/iotex-core/v2/actpool/actioniterator"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
@@ -74,6 +78,7 @@ var (
 	errMintDeadline = errors.New("mint deadline passed while running an action")
 	// errMintActionPanic marks an action that panicked while running during mint
 	errMintActionPanic = errors.New("recovered from panic while running action")
+	errBundleHeldBack  = errors.New("bundle has an action the mint holds back")
 )
 
 // _mintDropLogLimit caps the actions a draft logs in detail when it drops
@@ -107,6 +112,12 @@ type (
 		CreateWorkingSetStore(context.Context, uint64, db.KVStore) (workingSetStore, error)
 	}
 	workingSet struct {
+		lifecycle struct {
+			sync.Mutex
+			pins    uint64
+			evicted bool
+			closed  bool
+		}
 		workingSetStoreFactory WorkingSetStoreFactory
 		height                 uint64
 		views                  protocol.Views
@@ -118,6 +129,10 @@ type (
 		mintDrops              int             // actions dropped from the draft for failing to run
 		mintOwnerOrOpChanged   bool            // a candidate's owner or operator changed in this block (mint only)
 		mintDeferred           map[string]bool // senders held back to the next block (mint only)
+		mintHoldBackSkips      int             // actions left out of the draft by mintHoldBackReason (mint only)
+		// mint only: do not leave out the actions mintHoldBackReason finds,
+		// set from DisableMintGasDebitRiskCheckOption
+		noMintHoldBack bool
 	}
 )
 
@@ -220,6 +235,15 @@ func (ws *workingSet) runAction(
 	selp *action.SealedEnvelope,
 	revertAllSnapshots bool,
 ) (*action.Receipt, error) {
+	return ws.runActionWithReceiptCheck(ctx, selp, revertAllSnapshots, nil)
+}
+
+func (ws *workingSet) runActionWithReceiptCheck(
+	ctx context.Context,
+	selp *action.SealedEnvelope,
+	revertAllSnapshots bool,
+	checkReceipt func(*action.Receipt) error,
+) (*action.Receipt, error) {
 	actCtx := protocol.MustGetActionCtx(ctx)
 	if protocol.MustGetBlockCtx(ctx).GasLimit < actCtx.IntrinsicGas {
 		return nil, action.ErrGasLimit
@@ -305,6 +329,11 @@ func (ws *workingSet) runAction(
 			if err := pp.HandleReceipt(ctx, selp.Envelope, ws, receipt); err != nil {
 				return nil, errors.Wrapf(err, "error when handle action %x receipt", selpHash)
 			}
+		}
+	}
+	if checkReceipt != nil {
+		if err := checkReceipt(receipt); err != nil {
+			return nil, err
 		}
 	}
 	succeeded = true
@@ -1037,7 +1066,41 @@ func (ws *workingSet) pickAndRunActions(
 				if err := nonceGate.addBundles(ctx, ws, bundles); err != nil {
 					return nil, err
 				}
+				// This deadline only governs proposer selection, never validation.
+				var bundleDeadline *time.Time
+				bCtx := ctx
+				if deadline != nil {
+					now := time.Now()
+					dl := now.Add(deadline.Sub(now) / 2)
+					bundleDeadline = &dl
+					var bCancel context.CancelFunc
+					bCtx, bCancel = context.WithDeadline(ctx, dl)
+					defer bCancel()
+				}
+				rollbackGasBudget := fullGas / 10
+				failedBundles := 0
+				var revertedBundleGas uint64
+				_, erigonErr := ws.store.ErigonStore()
 				for i, bundle := range bundles {
+					// Erigon FinalizeTx discards the journal after each action, so a
+					// multi-action bundle cannot be rolled back atomically without
+					// failing the entire Mint draft.
+					if erigonErr == nil && bundle.Len() > 1 {
+						log.L().Debug("Skip multi-action bundle on erigon store", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height))
+						continue
+					}
+					// Bound work discarded by rollback while leaving time for pending actions.
+					if failedBundles >= 3 || revertedBundleGas >= rollbackGasBudget {
+						break
+					}
+
+					// Reserve the full declared gas before executing even one action.
+					// Oversized bundles consume neither rollback gas nor the failure allowance.
+					if bundle.Gas() > rollbackGasBudget-revertedBundleGas {
+						log.L().Debug("Skip bundle exceeding remaining rollback gas budget", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height), zap.Uint64("gas", bundle.Gas()), zap.Uint64("remainingRollbackGas", rollbackGasBudget-revertedBundleGas))
+						continue
+					}
+
 					bh := bundle.Hash()
 					log.L().Info("processing bundle", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height), zap.String("hash", hex.EncodeToString(bh[:])), zap.Int("size", bundle.Len()), zap.Uint64("gas", bundle.Gas()))
 					bBlkCtx := blkCtx
@@ -1045,14 +1108,21 @@ func (ws *workingSet) pickAndRunActions(
 					// bundle's tips to them in place would also change blkCtx.
 					bBlkCtx.AccumulatedTips = *new(big.Int).Set(&blkCtx.AccumulatedTips)
 					bGasLimit := bBlkCtx.GasLimit
-					if deadline != nil && time.Now().After(*deadline) {
+					if bundleDeadline != nil && !time.Now().Before(*bundleDeadline) {
 						duration := time.Since(bBlkCtx.BlockTimeStamp)
-						log.L().Warn("Stop processing actions due to deadline, please consider increasing hardware", zap.Time("deadline", *deadline), zap.Duration("duration", duration), zap.Int("actions", len(executedActions)), zap.Uint64("gas", fullGas-bGasLimit))
+						log.L().Warn("Stop processing actions due to deadline, please consider increasing hardware", zap.Time("deadline", *bundleDeadline), zap.Duration("duration", duration), zap.Int("actions", len(executedActions)), zap.Uint64("gas", fullGas-bGasLimit))
 						_mintAbility.WithLabelValues("saturation").Set(1)
 						break
 					}
 					if bundle.Gas() > bGasLimit {
 						log.L().Info("Skip bundle exceeds gas limit", zap.String("hash", hex.EncodeToString(bh[:])), zap.Uint64("height", ws.height), zap.Uint64("gas", bundle.Gas()), zap.Uint64("blkGasLimit", bGasLimit))
+						continue
+					}
+					// see mintHoldBackReason; the bundle goes in whole or
+					// not at all
+					if reason := ws.bundleMintHoldBackReason(ctxWithBlockContext, bundle); reason != "" {
+						log.L().Info("Skip bundle held back by the mint policy", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height), zap.String("reason", reason))
+						_mintSkipMtc.WithLabelValues(reason, "Bundle").Inc()
 						continue
 					}
 					// Block validation runs checkNonceContinuity over the whole
@@ -1073,8 +1143,18 @@ func (ws *workingSet) pickAndRunActions(
 					// this path, so a proposer that skips a bundle carries on
 					// from the state it held before the bundle ran.
 					si, ownerOrOpChanged, deferred := ws.Snapshot(), ws.mintOwnerOrOpChanged, maps.Clone(ws.mintDeferred)
+					bActions := make([]*action.SealedEnvelope, 0, bundle.Len())
+					var bundleGas uint64
+					executionStarted := false
 					if err := bundle.ForEach(func(selp *action.SealedEnvelope) error {
-						_, _, receipt, err := ws.validateAndRun(ctxWithBlockContext, reg, selp, bGasLimit, bBlobCnt, uint64(blobLimit), false)
+						if bundleDeadline != nil && !time.Now().Before(*bundleDeadline) {
+							return errMintDeadline
+						}
+						// Unfold replaces fields on the envelope during validation.
+						cloned := *selp
+						selp = &cloned
+						executionStarted = true
+						_, _, receipt, err := ws.validateAndRun(protocol.WithBlockCtx(bCtx, bBlkCtx), reg, selp, bGasLimit, bBlobCnt, uint64(blobLimit), false)
 						if err != nil {
 							return errors.Wrapf(err, "failed to run action in bundle %s at height %d", bids[i], ws.height)
 						}
@@ -1085,22 +1165,31 @@ func (ws *workingSet) pickAndRunActions(
 							}
 							return errors.Errorf("receipt is nil for transaction %x", h)
 						}
+						bundleGas += receipt.GasConsumed
 						bGasLimit = deductBlockGas(fCtx, bGasLimit, receipt.GasConsumed)
 						if fCtx.EnableDynamicFeeTx && receipt.PriorityFee() != nil {
 							(&bBlkCtx.AccumulatedTips).Add(&bBlkCtx.AccumulatedTips, receipt.PriorityFee())
 						}
 						ctxWithBlockContext = protocol.WithBlockCtx(ctx, bBlkCtx)
 						bReceipts = append(bReceipts, receipt)
+						bActions = append(bActions, selp)
 						bBlobCnt += uint64(len(selp.BlobHashes()))
 
 						return nil
 					}); err != nil {
+						failedBundles++
+						if executionStarted {
+							// A failed action may have consumed gas without returning a receipt.
+							charge := max(bundleGas, bundle.Gas())
+							if charge > math.MaxUint64-revertedBundleGas {
+								revertedBundleGas = math.MaxUint64
+							} else {
+								revertedBundleGas += charge
+							}
+						}
 						log.L().Warn("failed to process bundle", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height), zap.Error(err))
-						// revertDuringMint, not Revert: a bundle action that ran
-						// through is finalized before the next one runs, and on the
-						// erigon store FinalizeTx drops the revert journal, so
-						// reverting the pre-bundle snapshot can panic;
-						// revertDuringMint returns that as an error.
+						// A rollback failure means the draft cannot safely be kept.
+						// Convert a store panic into an error as for individual actions.
 						if err := ws.revertDuringMint(si); err != nil {
 							return nil, errors.Wrapf(err, "failed to revert snapshot %d for bundle %s at height %d", si, bids[i], ws.height)
 						}
@@ -1119,11 +1208,10 @@ func (ws *workingSet) pickAndRunActions(
 						receipts = append(receipts, receipt)
 					}
 					ctxWithBlockContext = protocol.WithBlockCtx(ctx, blkCtx)
-					bundle.ForEach(func(selp *action.SealedEnvelope) error {
+					for _, selp := range bActions {
 						executedActions = append(executedActions, selp)
 						blobCnt += uint64(len(selp.BlobHashes()))
-						return nil
-					})
+					}
 					log.L().Info("processed bundle", zap.String("hash", hex.EncodeToString(bh[:])), zap.Uint64("height", ws.height))
 				}
 			case actpool.ErrNoBundlesForHeight:
@@ -1151,6 +1239,21 @@ func (ws *workingSet) pickAndRunActions(
 				actionIterator.SkipAccount(nextAction.SenderAddress())
 				continue
 			}
+			// see mintHoldBackReason; the action stays in the pool
+			if reason := ws.mintHoldBackReason(ctxWithBlockContext, nextAction); reason != "" {
+				countMintSkip(reason, nextAction)
+				if ws.mintHoldBackSkips < _mintDropLogLimit {
+					h, _ := nextAction.Hash()
+					log.L().Info("leaving out an action held back by the mint policy", zap.Uint64("height", ws.height), log.Hex("action", h[:]), zap.Stringer("sender", nextAction.SenderAddress()), zap.String("reason", reason))
+				}
+				ws.mintHoldBackSkips++
+				actionIterator.SkipAccount(nextAction.SenderAddress())
+				continue
+			}
+			// Unfold replaces fields on the envelope during validation; the
+			// iterator hands out the actpool's own objects, so work on a copy.
+			cloned := *nextAction
+			nextAction = &cloned
 			popAccount, deleteAction, receipt, err := ws.validateAndRun(ctxWithBlockContext, reg, nextAction, blkCtx.GasLimit, blobCnt, uint64(blobLimit), true)
 			if popAccount {
 				actionIterator.SkipAccount(nextAction.SenderAddress())
@@ -1279,6 +1382,18 @@ func (ws *workingSet) validateAndRun(
 		countMintSkip("nonce_too_low", nextAction)
 		return false, false, nil, nil
 	}
+	// after a candidate's owner or operator changed in this block, later
+	// candidate actions, and the rest of their senders' actions, wait. This
+	// comes before the protocol checks: a check that reads candidates can
+	// refuse such an action only because of the change earlier in the block
+	// (a former owner's second transfer), and a refusal there would evict
+	// the sender's whole queue instead of holding it for the next block.
+	if ws.mintOwnerOrOpChanged && isCandidateAction(nextAction.Action()) {
+		if sender := nextAction.SenderAddress(); sender != nil {
+			ws.mintDeferred[sender.String()] = true
+		}
+		return false, false, nil, nil
+	}
 	actionCtx, err := withActionCtx(ctx, nextAction)
 	if err == nil {
 		for _, p := range reg.All() {
@@ -1295,9 +1410,20 @@ func (ws *workingSet) validateAndRun(
 		// without a sender there is nobody to evict
 		return true, nextAction.SenderAddress() != nil, nil, nil
 	}
-	// after a candidate's owner or operator changed in this block, later
-	// candidate actions, and the rest of their senders' actions, wait
-	if ws.mintOwnerOrOpChanged && isCandidateAction(nextAction.Action()) {
+	// a blob tx whose fee cap does not cover the parent block's blob price,
+	// and the rest of its sender's actions, wait for a later block
+	if len(nextAction.BlobHashes()) > 0 && protocol.MustGetFeatureCtx(ctx).EnableBlobTransaction {
+		if price := protocol.CalcBlobFee(protocol.MustGetBlockchainCtx(ctx).Tip.ExcessBlobGas); nextAction.BlobGasFeeCap().Cmp(price) < 0 {
+			countMintSkip("blob_fee_cap", nextAction)
+			return true, false, nil, nil
+		}
+	}
+	// a same-block stake and unstake of a native bucket, and the rest of its
+	// sender's actions, wait for a later block
+	if reason, err := staking.MintSameBlockUnstakeRisk(ws, nextAction.SenderAddress(), nextAction.Action(), protocol.MustGetBlockCtx(ctx).BlockTimeStamp); err != nil {
+		return true, false, nil, errors.Wrap(err, "failed to check a staking action during mint")
+	} else if reason != "" {
+		countMintSkip(reason, nextAction)
 		if sender := nextAction.SenderAddress(); sender != nil {
 			ws.mintDeferred[sender.String()] = true
 		}
@@ -1310,7 +1436,11 @@ func (ws *workingSet) validateAndRun(
 	if revertAllSnapshots {
 		defer ws.store.ResetSnapshots()
 	}
-	receipt, err := ws.runActionDuringMint(actionCtx, nextAction, false)
+	// the evm mark only labels what the evm reports (see
+	// evm.WithBlockProductionCtx); the staking mark leaves out contract
+	// bucket events that delegate to an unregistered candidate
+	mintCtx := staking.WithMintUnregisteredDelegateCheck(evm.WithBlockProductionCtx(actionCtx))
+	receipt, err := ws.runActionDuringMint(mintCtx, nextAction, false)
 	switch {
 	case err == nil:
 		if receipt.Status == uint64(iotextypes.ReceiptStatus_Success) && changesOwnerOrOperator(nextAction.Action()) {
@@ -1343,11 +1473,69 @@ func (ws *workingSet) validateAndRun(
 		return true, true, nil, errors.Wrapf(rerr, "failed to revert action %x", nextActionHash)
 	}
 	reason := "run_failed"
-	if errors.Is(err, errMintActionPanic) {
+	switch {
+	case errors.Is(err, errMintActionPanic):
 		reason = "panic"
+	case errors.Is(err, staking.ErrMintUnregisteredDelegate):
+		reason = "unregistered_delegate"
 	}
 	countMintSkip(reason, nextAction)
 	return true, true, nil, nil
+}
+
+// _emptyCodeHash is the code hash an account keeps once its code is removed
+var _emptyCodeHash = hash.Hash256b(nil)
+
+// mintHoldBackReason returns why the mint holds selp back from the draft
+// without running it, or "" if it can run it. The mint holds back
+//   - SetCode (type 4) txs, and
+//   - actions whose sender already has code, i.e. an EIP-7702 delegation, in
+//     the draft's state.
+//
+// Both are known before the action runs, so nothing needs to be run and
+// reverted. Since SetCode txs are held back, the draft's state never gains a
+// delegation the chain did not already have. Block validation is unchanged:
+// blocks that include such actions stay valid.
+func (ws *workingSet) mintHoldBackReason(ctx context.Context, selp *action.SealedEnvelope) string {
+	if ws.noMintHoldBack {
+		return ""
+	}
+	if selp.TxType() == action.SetCodeTxType || len(selp.Envelope.SetCodeAuthorizations()) > 0 {
+		return "setcode_tx"
+	}
+	sender := selp.SenderAddress()
+	if sender == nil {
+		return ""
+	}
+	acc, err := accountutil.AccountState(ctx, ws, sender)
+	if err != nil {
+		// cannot tell: hold it back
+		log.L().Warn("failed to read the sender of an action during mint", zap.Uint64("height", ws.height), zap.Stringer("sender", sender), zap.Error(err))
+		return "delegated_sender"
+	}
+	// an account whose delegation was cleared keeps the empty code hash,
+	// and has no code to run
+	if len(acc.CodeHash) > 0 && !bytes.Equal(acc.CodeHash, _emptyCodeHash[:]) {
+		return "delegated_sender"
+	}
+	return ""
+}
+
+// bundleMintHoldBackReason is mintHoldBackReason for a bundle: it returns the
+// reason for the first action the mint holds back, or "". It checks every
+// action against the draft's state before the bundle: an earlier action of
+// the bundle could only give a later sender code by being a SetCode tx,
+// which is held back itself.
+func (ws *workingSet) bundleMintHoldBackReason(ctx context.Context, bundle *action.Bundle) string {
+	reason := ""
+	_ = bundle.ForEach(func(selp *action.SealedEnvelope) error {
+		reason = ws.mintHoldBackReason(ctx, selp)
+		if reason != "" {
+			return errBundleHeldBack
+		}
+		return nil
+	})
+	return reason
 }
 
 // countMintSkip counts an action left out of a draft block.
@@ -1426,7 +1614,14 @@ func (ws *workingSet) runActionDuringMint(ctx context.Context, selp *action.Seal
 			err = errors.Wrapf(errMintActionPanic, "%x: %v", actHash, r)
 		}
 	}()
-	return ws.runAction(ctx, selp, revertAllSnapshots)
+	return ws.runActionWithReceiptCheck(ctx, selp, revertAllSnapshots, func(receipt *action.Receipt) error {
+		// Check before FinalizeTx clears the revert journal so validateAndRun
+		// can roll back an unserializable receipt with revertDuringMint.
+		if _, err := receipt.Serialize(); err != nil {
+			return errors.Wrap(err, "failed to serialize receipt during mint")
+		}
+		return nil
+	})
 }
 
 func (ws *workingSet) generateSignedSystemActions(ctx context.Context, sign func(elp action.Envelope) (*action.SealedEnvelope, error)) ([]*action.SealedEnvelope, error) {
@@ -1616,8 +1811,47 @@ func (ws *workingSet) NewWorkingSet(ctx context.Context) (*workingSet, error) {
 	return newWorkingSet(ws.height+1, views, store, ws.workingSetStoreFactory), nil
 }
 
+// Close releases a working set owned by its caller.
 func (ws *workingSet) Close() {
-	ws.store.Close()
+	ws.lifecycle.Lock()
+	defer ws.lifecycle.Unlock()
+	if !ws.lifecycle.closed {
+		ws.lifecycle.closed = true
+		ws.store.Close()
+	}
+}
+
+// pin retains a cached working set while it is in use.
+func (ws *workingSet) pin() bool {
+	ws.lifecycle.Lock()
+	defer ws.lifecycle.Unlock()
+	if ws.lifecycle.evicted || ws.lifecycle.closed {
+		return false
+	}
+	ws.lifecycle.pins++
+	return true
+}
+
+func (ws *workingSet) unpin() {
+	ws.lifecycle.Lock()
+	defer ws.lifecycle.Unlock()
+	ws.lifecycle.pins--
+	ws.closeIfEvicted()
+}
+
+func (ws *workingSet) evict() {
+	ws.lifecycle.Lock()
+	defer ws.lifecycle.Unlock()
+	ws.lifecycle.evicted = true
+	ws.closeIfEvicted()
+}
+
+// closeIfEvicted requires the lifecycle lock.
+func (ws *workingSet) closeIfEvicted() {
+	if ws.lifecycle.evicted && ws.lifecycle.pins == 0 && !ws.lifecycle.closed {
+		ws.lifecycle.closed = true
+		ws.store.Close()
+	}
 }
 
 func (ws *workingSet) Erigon() (*erigonstate.IntraBlockState, bool) {

@@ -338,3 +338,11 @@ func TestLoadCountingIndex(t *testing.T) {
 	_, err = LoadCountingIndex(kv, nil)
 	r.ErrorIs(err, ErrInvalid)
 }
+
+func TestCountingIndexRangeBounds(t *testing.T) {
+	index := &countingIndex{size: 3}
+	for _, input := range [][2]uint64{{1, ^uint64(0)}, {^uint64(0), 2}, {3, 1}, {0, 0}, {2, 2}} {
+		_, err := index.Range(input[0], input[1])
+		require.ErrorIs(t, err, ErrInvalid)
+	}
+}

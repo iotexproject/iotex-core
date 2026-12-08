@@ -36,7 +36,7 @@ const (
 // interface here so this package does not pull the evm import — the
 // dependency direction stays rewarding → evm, rewarding → autodeposit.
 type SlotReader interface {
-	GetSlot(contract address.Address, key []byte) []byte
+	GetSlot(contract address.Address, key []byte) ([]byte, error)
 }
 
 // BucketReader is what the rewarding drain path calls once per voter.
@@ -82,22 +82,27 @@ func (b *Bridge) NewSlotBucketReader(r SlotReader) (*SlotBucketReader, error) {
 //     uint64 (malformed on-chain data). Silent fallback
 //     per feedback-consensus-fallback-vs-halt — one
 //     malformed voter must not halt the block.
-//   - (0, false, err):        wiring failure (nil voter). Wiring bugs stay
-//     hard errors; on-chain data does not.
+//   - (0, false, err):        storage read failure or nil voter.
 func (b *SlotBucketReader) LookupBucket(voter address.Address) (uint64, bool, error) {
 	if voter == nil {
 		return 0, false, errors.New("autodeposit: nil voter address")
 	}
 	voterEth := common.BytesToAddress(voter.Bytes())
 
-	reg := b.r.GetSlot(b.contract, mappingSlotKey(voterEth, slotRegistrants))
+	reg, err := b.r.GetSlot(b.contract, mappingSlotKey(voterEth, slotRegistrants))
+	if err != nil {
+		return 0, false, errors.Wrap(err, "autodeposit: read registration slot")
+	}
 	// Solidity stores a bool in the low byte of the 32-byte slot; slot 31
 	// is the last byte in big-endian layout. All-zero slot means unset.
 	if len(reg) == 0 || reg[len(reg)-1] == 0 {
 		return 0, false, nil
 	}
 
-	buck := b.r.GetSlot(b.contract, mappingSlotKey(voterEth, slotBuckets))
+	buck, err := b.r.GetSlot(b.contract, mappingSlotKey(voterEth, slotBuckets))
+	if err != nil {
+		return 0, false, errors.Wrap(err, "autodeposit: read bucket slot")
+	}
 	val := new(big.Int).SetBytes(buck)
 	// SetBytes treats the raw storage as unsigned; a Solidity int256 with
 	// the sign bit set surfaces here as a value that fails IsUint64. Both

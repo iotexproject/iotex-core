@@ -100,7 +100,7 @@ func (b *BoltDB) Put(namespace string, key, value []byte) (err error) {
 		return ErrDBNotStarted
 	}
 
-	for c := uint8(0); c < b.config.NumRetries; c++ {
+	for c := 0; c < max(1, int(b.config.NumRetries)); c++ {
 		if err = b.db.Update(func(tx *bolt.Tx) error {
 			bucket, err := tx.CreateBucketIfNotExists([]byte(namespace))
 			if err != nil {
@@ -318,7 +318,7 @@ func (b *BoltDB) GetKeyByPrefix(namespace, prefix []byte) ([][]byte, error) {
 			return ErrNotExist
 		}
 		c := buck.Cursor()
-		for k, _ := c.Seek(prefix); bytes.HasPrefix(k, prefix); k, _ = c.Next() {
+		for k, _ := c.Seek(prefix); k != nil && bytes.HasPrefix(k, prefix); k, _ = c.Next() {
 			temp := make([]byte, len(k))
 			copy(temp, k)
 			allKey = append(allKey, temp)
@@ -427,7 +427,7 @@ func (b *BoltDB) WriteBatch(kvsb batch.KVStoreBatch) (err error) {
 	}
 	boltdbMtc.WithLabelValues(b.path, "entrySize").Set(float64(kvsb.Size()))
 	boltdbMtc.WithLabelValues(b.path, "uniqueEntrySize").Set(float64(len(entryKeySet)))
-	for c := uint8(0); c < b.config.NumRetries; c++ {
+	for c := 0; c < max(1, int(b.config.NumRetries)); c++ {
 		if err = b.db.Update(func(tx *bolt.Tx) error {
 			// keep order of the writes same as the original batch
 			for i := len(uniqEntries) - 1; i >= 0; i-- {

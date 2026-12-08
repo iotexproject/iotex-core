@@ -60,6 +60,9 @@ type (
 		ps                       *patchStore
 		erigonDB                 *erigonstore.ErigonDB
 		dependencies             []blockdao.BlockIndexer
+		// noMintHoldBack is set once at construction, see
+		// DisableMintGasDebitRiskCheckOption
+		noMintHoldBack bool
 	}
 )
 
@@ -90,12 +93,40 @@ func SkipBlockValidationStateDBOption() StateDBOption {
 	}
 }
 
+// DisableMintGasDebitRiskCheckOption has Mint include the actions it
+// otherwise holds back: SetCode txs and actions from senders with code. It is
+// for tests of EIP-7702 that need such actions minted; nodes do not use it.
+func DisableMintGasDebitRiskCheckOption() StateDBOption {
+	return func(sdb *stateDB, cfg *Config) error {
+		sdb.noMintHoldBack = true
+		return nil
+	}
+}
+
+// MintGasDebitRiskCheckEnabled reports whether Mint holds back SetCode txs and
+// actions from senders with code, see DisableMintGasDebitRiskCheckOption. The
+// action pool refuses the latter at admission only when it does.
+func (sdb *stateDB) MintGasDebitRiskCheckEnabled() bool {
+	return !sdb.noMintHoldBack
+}
+
 // DisableWorkingSetCacheOption disable workingset cache
 func DisableWorkingSetCacheOption() StateDBOption {
 	return func(sdb *stateDB, cfg *Config) error {
-		sdb.workingsets = cache.NewDummyLruCache()
+		sdb.workingsets = noWorkingSetCache{cache.NewDummyLruCache()}
 		return nil
 	}
+}
+
+// noWorkingSetCache stands in for the working set cache when it is disabled.
+// It keeps nothing, so a working set handed to it is evicted, and closed, at
+// once instead of being dropped with its erigon read transaction still open.
+type noWorkingSetCache struct {
+	cache.LRUCache
+}
+
+func (noWorkingSetCache) Add(_ cache.Key, value interface{}) {
+	value.(*workingSet).evict()
 }
 
 // NewStateDB creates a new state db
@@ -105,8 +136,10 @@ func NewStateDB(cfg Config, dao db.KVStore, opts ...StateDBOption) (Factory, err
 		currentChainHeight: 0,
 		registry:           protocol.NewRegistry(),
 		protocolViews:      protocol.NewViews(),
-		workingsets:        cache.NewThreadSafeLruCache(int(cfg.Chain.WorkingSetCacheSize)),
-		dependencies:       []blockdao.BlockIndexer{},
+		workingsets: cache.NewThreadSafeLruCacheWithOnEvicted(int(cfg.Chain.WorkingSetCacheSize), func(_ cache.Key, value interface{}) {
+			value.(*workingSet).evict()
+		}),
+		dependencies: []blockdao.BlockIndexer{},
 	}
 	for _, opt := range opts {
 		if err := opt(&sdb, &cfg); err != nil {
@@ -169,9 +202,6 @@ func (sdb *stateDB) Start(ctx context.Context) error {
 		}
 	case db.ErrNotExist:
 		sdb.currentChainHeight = 0
-		if err = sdb.dao.putHeight(0); err != nil {
-			return errors.Wrap(err, "failed to init statedb's height")
-		}
 		ctx = protocol.WithBlockCtx(
 			ctx,
 			protocol.BlockCtx{
@@ -233,7 +263,7 @@ func (sdb *stateDB) Stop(ctx context.Context) error {
 func (sdb *stateDB) Height() (uint64, error) {
 	sdb.mutex.RLock()
 	defer sdb.mutex.RUnlock()
-	return sdb.dao.getHeight()
+	return sdb.currentChainHeight, nil
 }
 
 func (sdb *stateDB) AddDependency(indexer blockdao.BlockIndexer) {
@@ -350,19 +380,41 @@ func (sdb *stateDB) Validate(ctx context.Context, blk *block.Block) error {
 	if err != nil {
 		return err
 	}
-	if !isExist {
-		if err = ws.ValidateBlock(ctx, blk); err != nil {
-			ws.Close()
-			return errors.Wrap(err, "failed to validate block with workingset in statedb")
+	if isExist {
+		// the cache is keyed by header hash, which does not bind the body on
+		// its own; never vouch for a body the cached working set did not run
+		matched, err := workingSetMatchesBlock(ws, blk)
+		if err != nil {
+			ws.unpin()
+			return err
 		}
-		if existed := sdb.addWorkingSetIfNotExist(blkHash, ws); existed != nil {
-			log.L().Debug("WorkingSet already exists, skip adding it to cache", log.Hex("hash", blkHash[:]))
+		if !matched {
+			ws.unpin()
+			log.L().Warn("cached WorkingSet does not match block body, validating from scratch", log.Hex("hash", blkHash[:]))
+			if ws, err = sdb.newWorkingSetAtTip(ctx); err != nil {
+				return err
+			}
+			isExist = false
 		}
+	}
+	if isExist {
+		defer ws.unpin()
+	} else if err = ws.ValidateBlock(ctx, blk); err != nil {
+		ws.Close()
+		return errors.Wrap(err, "failed to validate block with workingset in statedb")
 	}
 	receipts, err := ws.Receipts()
 	if err != nil {
-		ws.Close()
+		if !isExist {
+			ws.Close()
+		}
 		return err
+	}
+	if !isExist {
+		if existed := sdb.addWorkingSetIfNotExist(blkHash, ws); existed != nil {
+			ws.Close()
+			log.L().Debug("WorkingSet already exists, skip adding it to cache", log.Hex("hash", blkHash[:]))
+		}
 	}
 	blk.Receipts = receipts
 	return nil
@@ -387,10 +439,11 @@ func (sdb *stateDB) Mint(
 	switch {
 	case currHeight+1 < expectedBlockHeight:
 		parent, ok := sdb.workingsets.Get(bcCtx.Tip.Hash)
-		if !ok {
+		if !ok || !parent.(*workingSet).pin() {
 			return nil, errors.Wrapf(ErrNotSupported, "failed to create block at height %d, current height is %d", expectedBlockHeight, sdb.currentChainHeight)
 		}
 		ws, err = parent.(*workingSet).NewWorkingSet(ctx)
+		parent.(*workingSet).unpin()
 	case currHeight+1 > expectedBlockHeight:
 		return nil, errors.Wrapf(ErrNotSupported, "cannot create block at height %d, current height is %d", expectedBlockHeight, sdb.currentChainHeight)
 	default:
@@ -399,25 +452,34 @@ func (sdb *stateDB) Mint(
 	if err != nil {
 		return nil, err
 	}
+	// a working set that is not handed on to the cache holds an open read
+	// transaction on the erigon history store; close it on every other exit,
+	// including a panic while drafting, which the block preparer recovers from
+	handedToCache := false
+	defer func() {
+		if !handedToCache {
+			ws.Close()
+		}
+	}()
+	ws.noMintHoldBack = sdb.noMintHoldBack
 	sign := func(elp action.Envelope) (*action.SealedEnvelope, error) {
 		return action.Sign(elp, pk)
 	}
 	blkBuilder, err := ws.CreateBuilder(ctx, ap, sign, sdb.cfg.Chain.AllowedBlockGasResidue)
 	if err != nil {
-		// a working set that is not handed on to the cache holds an open
-		// read transaction on the erigon history store; close it so the
-		// transaction is not left open when minting fails, mirroring Validate.
-		ws.Close()
 		return nil, err
 	}
 
 	blk, err := blkBuilder.SignAndBuild(pk)
 	if err != nil {
-		ws.Close()
 		return nil, errors.Wrapf(err, "failed to create block builder at new block height %d", expectedBlockHeight)
 	}
 	blkHash := blk.HashBlock()
+	// from here ws is either cached, and closed by the cache on eviction, or
+	// closed below as a duplicate
+	handedToCache = true
 	if existed := sdb.addWorkingSetIfNotExist(blkHash, ws); existed != nil {
+		ws.Close()
 		log.L().Debug("WorkingSet already exists, skip adding it to cache", log.Hex("hash", blkHash[:]))
 	}
 	return &blk, nil
@@ -431,10 +493,14 @@ func (sdb *stateDB) WorkingSet(ctx context.Context) (protocol.StateManagerWithCl
 }
 
 func (sdb *stateDB) WorkingSetAtTransaction(ctx context.Context, height uint64, acts ...*action.SealedEnvelope) (_ protocol.StateManagerWithCloser, err error) {
-	ws, err := sdb.newReadOnlyWorkingSet(ctx, height-1)
+	if height == 0 {
+		return nil, errors.Wrap(ErrNotSupported, "transaction state at height 0 is not available")
+	}
+	sm, err := sdb.WorkingSetAtHeight(ctx, height-1)
 	if err != nil {
 		return nil, err
 	}
+	ws := sm.(*workingSet)
 	// handle panic to ensure workingset is closed, and an error is returned
 	defer func() {
 		if r := recover(); r != nil {
@@ -499,9 +565,44 @@ func (sdb *stateDB) PutBlock(ctx context.Context, blk *block.Block) error {
 	if err != nil {
 		return err
 	}
-	defer ws.Close()
+	// forceValidation is set when the cached working set was built from a
+	// different body than blk's; such a block is always fully validated, and
+	// the cached working set is left alone for the block it belongs to
+	forceValidation := false
+	if isExist {
+		if _, err := ws.Receipts(); err != nil {
+			// the cached working set itself is unusable (e.g., not finalized);
+			// evict it so subsequent PutBlock calls do not keep hitting it
+			ws.unpin()
+			sdb.workingsets.Remove(blk.HashBlock())
+			return err
+		}
+		matched, err := workingSetMatchesBlock(ws, blk)
+		if err != nil {
+			// keep the cache entry: a body that cannot be hashed says
+			// nothing about the block the cached working set belongs to
+			ws.unpin()
+			return err
+		}
+		if !matched {
+			ws.unpin()
+			blkHash := blk.HashBlock()
+			log.L().Warn("cached WorkingSet does not match block body, validating from scratch", log.Hex("hash", blkHash[:]))
+			if ws, err = sdb.newWorkingSetAtTip(ctx); err != nil {
+				return err
+			}
+			isExist = false
+			forceValidation = true
+		}
+	}
+	if isExist {
+		defer ws.unpin()
+		defer sdb.workingsets.Remove(blk.HashBlock())
+	} else {
+		defer ws.Close()
+	}
 	if !isExist {
-		if !sdb.skipBlockValidationOnPut {
+		if forceValidation || !sdb.skipBlockValidationOnPut {
 			err = ws.ValidateBlock(ctx, blk)
 		} else {
 			err = ws.Process(ctx, blk.RunnableActions().Actions())
@@ -690,6 +791,9 @@ func (sdb *stateDB) createGenesisStates(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// the genesis working set is never cached; close it on every exit, as
+	// PutBlock does, so its erigon read transaction is not left open
+	defer ws.Close()
 	if err := ws.CreateGenesisStates(ctx); err != nil {
 		return err
 	}
@@ -701,24 +805,52 @@ func (sdb *stateDB) createGenesisStates(ctx context.Context) error {
 	return nil
 }
 
-// getFromWorkingSets returns (workingset, true) if it exists in a cache, otherwise generates new workingset and return (ws, false)
+// getFromWorkingSets returns a pinned cached working set, or a new caller-owned working set.
+// The caller must unpin a cached result or close a new result.
 func (sdb *stateDB) getFromWorkingSets(ctx context.Context, key hash.Hash256) (*workingSet, bool, error) {
 	if data, ok := sdb.workingsets.Get(key); ok {
-		if ws, ok := data.(*workingSet); ok {
-			// if it is already validated, return workingset
+		ws, ok := data.(*workingSet)
+		if !ok {
+			return nil, false, errors.New("type assertion failed to be WorkingSet")
+		}
+		if ws.pin() {
 			return ws, true, nil
 		}
-		return nil, false, errors.New("type assertion failed to be WorkingSet")
 	}
+	tx, err := sdb.newWorkingSetAtTip(ctx)
+	return tx, false, err
+}
+
+// newWorkingSetAtTip returns a new caller-owned working set for the next block.
+func (sdb *stateDB) newWorkingSetAtTip(ctx context.Context) (*workingSet, error) {
 	sdb.mutex.RLock()
 	currHeight := sdb.currentChainHeight
 	sdb.mutex.RUnlock()
-	var (
-		tx  *workingSet
-		err error
-	)
-	tx, err = sdb.newWorkingSet(ctx, currHeight+1)
-	return tx, false, err
+	return sdb.newWorkingSet(ctx, currHeight+1)
+}
+
+// workingSetMatchesBlock reports whether a cached working set was produced by
+// running exactly blk's actions, in order. The working set cache is keyed by
+// the block's header hash; a cached result may be reused only for the body it
+// was computed from.
+func workingSetMatchesBlock(ws *workingSet, blk *block.Block) (bool, error) {
+	receipts, err := ws.Receipts()
+	if err != nil {
+		return false, err
+	}
+	if len(receipts) != len(blk.Actions) {
+		return false, nil
+	}
+	for i, act := range blk.Actions {
+		h, err := act.Hash()
+		if err != nil {
+			return false, errors.Wrap(err, "failed to hash block action")
+		}
+		if receipts[i] == nil || receipts[i].ActionHash != h {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (sdb *stateDB) addWorkingSetIfNotExist(key hash.Hash256, ws *workingSet) (existed *workingSet) {

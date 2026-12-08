@@ -3,6 +3,7 @@ package filedao
 import (
 	"context"
 	"sort"
+	"sync"
 
 	"github.com/iotexproject/go-pkgs/hash"
 
@@ -18,6 +19,7 @@ type (
 
 	// FileV2Manager manages collection of v2 files
 	FileV2Manager struct {
+		mutex   sync.RWMutex
 		Indices []*fileV2Index
 	}
 )
@@ -39,6 +41,8 @@ func newFileV2Manager(fds []*fileDAOv2) (*FileV2Manager, error) {
 
 // Start starts the FileV2Manager
 func (fm *FileV2Manager) Start(ctx context.Context) error {
+	fm.mutex.Lock()
+	defer fm.mutex.Unlock()
 	for i := range fm.Indices {
 		fd := fm.Indices[i].fd
 		if err := fd.Start(ctx); err != nil {
@@ -64,6 +68,8 @@ func (fm *FileV2Manager) Start(ctx context.Context) error {
 
 // Stop stops the FileV2Manager
 func (fm *FileV2Manager) Stop(ctx context.Context) error {
+	fm.mutex.RLock()
+	defer fm.mutex.RUnlock()
 	for i := range fm.Indices {
 		if err := fm.Indices[i].fd.Stop(ctx); err != nil {
 			return err
@@ -74,6 +80,8 @@ func (fm *FileV2Manager) Stop(ctx context.Context) error {
 
 // FileDAOByHeight returns FileDAO for the given height
 func (fm *FileV2Manager) FileDAOByHeight(height uint64) BaseFileDAO {
+	fm.mutex.RLock()
+	defer fm.mutex.RUnlock()
 	if height == 0 {
 		return fm.Indices[0].fd
 	}
@@ -100,6 +108,8 @@ func (fm *FileV2Manager) FileDAOByHeight(height uint64) BaseFileDAO {
 
 // GetBlockHeight returns height by hash
 func (fm *FileV2Manager) GetBlockHeight(hash hash.Hash256) (uint64, error) {
+	fm.mutex.RLock()
+	defer fm.mutex.RUnlock()
 	for _, file := range fm.Indices {
 		if height, err := file.fd.GetBlockHeight(hash); err == nil {
 			return height, nil
@@ -110,6 +120,8 @@ func (fm *FileV2Manager) GetBlockHeight(hash hash.Hash256) (uint64, error) {
 
 // GetBlock returns block by hash
 func (fm *FileV2Manager) GetBlock(hash hash.Hash256) (*block.Block, error) {
+	fm.mutex.RLock()
+	defer fm.mutex.RUnlock()
 	for _, file := range fm.Indices {
 		if blk, err := file.fd.GetBlock(hash); err == nil {
 			return blk, nil
@@ -120,6 +132,8 @@ func (fm *FileV2Manager) GetBlock(hash hash.Hash256) (*block.Block, error) {
 
 // AddFileDAO add a new v2 file
 func (fm *FileV2Manager) AddFileDAO(fd *fileDAOv2, start uint64) error {
+	fm.mutex.Lock()
+	defer fm.mutex.Unlock()
 	// update current top's end
 	top := fm.Indices[len(fm.Indices)-1]
 	end, err := top.fd.Height()
@@ -138,6 +152,8 @@ func (fm *FileV2Manager) AddFileDAO(fd *fileDAOv2, start uint64) error {
 
 // TopFd returns the top (with maximum height) v2 file
 func (fm *FileV2Manager) TopFd() (BaseFileDAO, uint64) {
+	fm.mutex.RLock()
+	defer fm.mutex.RUnlock()
 	top := fm.Indices[len(fm.Indices)-1]
 	return top.fd, top.start
 }

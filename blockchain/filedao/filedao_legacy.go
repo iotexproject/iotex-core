@@ -497,10 +497,16 @@ func (fd *fileDAOLegacy) getTopDB(blkHeight uint64) (kvStore db.KVStore, index u
 	}
 	// file exists,but need create new db
 	if uint64(dat.Size()) > fd.cfg.SplitDBSize() {
-		kvStore, index, _ = fd.openDB(topIndex + 1)
+		kvStore, index, err = fd.openDB(topIndex + 1)
+		if err != nil {
+			return
+		}
+		if err = fd.indexFile(blkHeight, byteutil.Uint64ToBytesBigEndian(index)); err != nil {
+			_ = kvStore.Stop(context.Background())
+			fd.kvStores.Remove(index)
+			return
+		}
 		fd.topIndex.Store(index)
-		// index the height --> file index mapping
-		_ = fd.indexFile(blkHeight, byteutil.Uint64ToBytesBigEndian(index))
 		return
 	}
 	// db exist,need load from kvStores
@@ -604,7 +610,11 @@ func (fd *fileDAOLegacy) openDB(idx uint64) (kvStore db.KVStore, index uint64, e
 	}
 
 	kvStore = db.NewBoltDB(cfg)
-	fd.kvStores.Add(idx, kvStore)
+	defer func() {
+		if err != nil {
+			_ = kvStore.Stop(context.Background())
+		}
+	}()
 	err = kvStore.Start(context.Background())
 	if err != nil {
 		return
@@ -615,6 +625,7 @@ func (fd *fileDAOLegacy) openDB(idx uint64) (kvStore db.KVStore, index uint64, e
 			return
 		}
 	}
+	fd.kvStores.Add(idx, kvStore)
 	fd.lifecycle.Add(kvStore)
 	index = idx
 	return

@@ -2,6 +2,7 @@ package rolldpos
 
 import (
 	"context"
+	"math"
 	"strconv"
 	"testing"
 
@@ -402,4 +403,27 @@ func TestProductivityByEpoch(t *testing.T) {
 		require.Equal(retProduce, expectedProduces)
 		require.EqualError(retError, expectedErrors.Error())
 	})
+}
+
+func TestEpochArithmeticBounds(t *testing.T) {
+	for _, p := range []*Protocol{
+		NewProtocol(1, 0, 1),
+		NewProtocol(1, 1, 0),
+		NewProtocol(math.MaxUint64, math.MaxUint64, 2),
+		NewProtocol(1, 1, 1, EnableDardanellesSubEpoch(2, 0)),
+		NewProtocol(1, 1, 1, EnableDardanellesSubEpoch(2, 1), EnableWakeSubEpoch(4, 0)),
+	} {
+		require.Zero(t, p.GetEpochNum(10))
+		require.Zero(t, p.GetEpochHeight(10))
+		require.Zero(t, p.GetSubEpochNum(10))
+	}
+	p := NewProtocol(1, 1, 1)
+	require.Equal(t, uint64(0), p.GetSubEpochNum(0))
+	require.Equal(t, uint64(math.MaxUint64), p.GetEpochNum(math.MaxUint64))
+	require.Equal(t, uint64(math.MaxUint64), p.GetEpochHeight(math.MaxUint64))
+	require.Zero(t, p.GetEpochLastBlockHeight(math.MaxUint64))
+	p = NewProtocol(2, 2, 1)
+	require.Zero(t, p.GetEpochHeight(math.MaxUint64))
+	require.Equal(t, uint64(math.MaxUint64), epochHeight(1, math.MaxUint64-1, 1))
+	require.Zero(t, epochHeight(2, math.MaxUint64-1, 1))
 }

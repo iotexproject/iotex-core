@@ -396,11 +396,7 @@ func TestFreezeCandidateRewardSnapshots_PartialProfile(t *testing.T) {
 	r.Equal(uint64(10000), snap.EpochCommissionBasisPoints)
 }
 
-func TestFreezeCandidateRewardSnapshots_BridgeErrorDefaultsToFullOwnerCommission(t *testing.T) {
-	// A per-delegate bridge failure must NOT abort the block. Any single
-	// delegate's read error deterministically halts the chain at every epoch
-	// boundary — worse than the reward-misroute it would prevent. The
-	// snapshot is still written with CommissionConfigured=false and full owner commission.
+func TestFreezeCandidateRewardSnapshots_BridgeErrorPropagates(t *testing.T) {
 	r := require.New(t)
 	ctrl := gomock.NewController(t)
 	sm := testdb.NewMockStateManager(ctrl)
@@ -419,19 +415,17 @@ func TestFreezeCandidateRewardSnapshots_BridgeErrorDefaultsToFullOwnerCommission
 
 	bridge, err := delegateprofile.New("io1lfl4ppn2c3wcft04f0rk0jy9lyn4pcjcm7638u")
 	r.NoError(err)
+	readErr := errors.New("storage read failed")
 	failing := delegateprofile.ContractReaderFunc(func(context.Context, string, []byte) ([]byte, error) {
-		return nil, errors.New("rpc down")
+		return nil, readErr
 	})
 
 	_, frzErr7 := FreezeCandidateRewardSnapshots(context.Background(), sm, bridge, failing, 0, 0)
 
-	r.NoError(frzErr7)
+	r.ErrorIs(frzErr7, readErr)
 
-	snap, err := CandidateRewardSnapshotFor(sm, cand.Owner)
-	r.NoError(err)
-	r.False(snap.CommissionConfigured)
-	r.Equal(uint64(10000), snap.BlockCommissionBasisPoints)
-	r.Equal(uint64(10000), snap.EpochCommissionBasisPoints)
+	_, err = CandidateRewardSnapshotFor(sm, cand.Owner)
+	r.ErrorIs(err, state.ErrStateNotExist)
 }
 
 // The old TestFreezeCandidateRewardSnapshots_InvalidCandidateAddress lived here. It
