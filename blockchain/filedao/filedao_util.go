@@ -12,7 +12,6 @@ import (
 	"path"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/iotexproject/go-pkgs/hash"
 
@@ -58,8 +57,7 @@ func fileExists(name string) error {
 	if err != nil || info.IsDir() || info.Size() == 0 {
 		return ErrFileNotExist
 	}
-	err = syscall.Access(name, syscall.O_RDWR)
-	if err != nil {
+	if err := checkReadWrite(name); err != nil {
 		return ErrFileCantAccess
 	}
 	return nil
