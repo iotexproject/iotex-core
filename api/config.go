@@ -47,6 +47,6 @@ var DefaultConfig = Config{
 	BatchRequestLimit:      _defaultBatchRequestLimit,
 	WebsocketRateLimit:     5,
 	ConcurrentRequestLimit: 100,
-	ListenerLimit:          5000,
+	ListenerLimit:          1000,
 	ReadyDuration:          time.Second * 30,
 }

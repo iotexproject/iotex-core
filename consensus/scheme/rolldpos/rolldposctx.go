@@ -15,6 +15,7 @@ import (
 	fsm "github.com/iotexproject/go-fsm"
 	"github.com/iotexproject/go-pkgs/crypto"
 	"github.com/iotexproject/go-pkgs/hash"
+	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
@@ -24,6 +25,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rolldpos"
 	"github.com/iotexproject/iotex-core/v2/blockchain"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
+	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/consensus/consensusfsm"
 	"github.com/iotexproject/iotex-core/v2/consensus/scheme"
 	"github.com/iotexproject/iotex-core/v2/db"
@@ -85,7 +87,7 @@ type (
 		Clock() clock.Clock
 		CheckBlockProposer(uint64, *blockProposal, *endorsement.Endorsement) error
 		CheckVoteEndorser(uint64, *ConsensusVote, *endorsement.Endorsement) error
-		UpdateProducerKeys([]crypto.PrivateKey)
+		UpdateProducerKeys([]crypto.PrivateKey) error
 	}
 
 	// Option configures a rollDPoSCtx at construction time.
@@ -114,11 +116,35 @@ type (
 		// rounds up to abstainRound at abstainHeight; abstainHeight 0 is none
 		abstainHeight uint64
 		abstainRound  uint32
-		mutex         sync.RWMutex
+		// abstainUntil: rounds starting at or before it are sat out because a
+		// key started signing here at runtime (a stand-by node activated, or
+		// a producer key added) and what it signed elsewhere is unknown; zero
+		// is none. It is a time, not a height, because the key's previous
+		// holder may have been ahead of this node's chain.
+		abstainUntil time.Time
+		// abstainUntilLost: the persisted runtime cutoff could not be read
+		// back at start, so a fresh one is set when the first round starts
+		abstainUntilLost bool
+		// checkLogsBloom withholds the PROPOSAL endorsement from a proposal
+		// whose header logs bloom does not match its receipts
+		checkLogsBloom bool
+		bloomGenesis   genesis.Blockchain
+		mutex          sync.RWMutex
+		// A pre-mint signs outside mutex, in its own goroutine. premintMu
+		// guards what each of its signatures is checked against: premintGen
+		// moves on whenever the node's signing state changes in a way that
+		// may put the pre-minted round off limits (a new or later runtime
+		// cutoff, going active or stand-by, a new lost lock, Stop), and
+		// premintAddrs are the keys the node still holds. Lock order: mutex
+		// before premintMu.
+		premintMu    sync.RWMutex
+		premintGen   uint64
+		premintAddrs []string
 	}
 )
 
-// maxFutureProposalTimestamp is the maximum drift between a proposal's
+// maxFutureProposalTimestamp also bounds incoming vote endorsement clock skew.
+// It is the maximum drift between a proposal's
 // timestamp and this node's clock beyond which the node refuses to endorse
 // the proposal. It must exceed the worst-case clock skew among honest
 // delegates (NTP-synced nodes drift by far less); an honest proposal is
@@ -225,6 +251,7 @@ func NewRollDPoSCtx(
 		timeBasedRotation:    timeBasedRotation,
 		beringHeight:         beringHeight,
 		enforceRoundLock:     true,
+		knownDelegates:       &knownDelegateCache{},
 	}
 	encodedAddrs := make([]string, 0, len(priKeys))
 	for _, pk := range priKeys {
@@ -234,6 +261,7 @@ func NewRollDPoSCtx(
 		ConsensusConfig:   cfg,
 		active:            active,
 		encodedAddrs:      encodedAddrs,
+		premintAddrs:      encodedAddrs,
 		priKeys:           priKeys,
 		chain:             chain,
 		blockDeserializer: blockDeserializer,
@@ -253,6 +281,16 @@ func (ctx *rollDPoSCtx) Start(c context.Context) (err error) {
 	if err := ctx.chain.Start(c); err != nil {
 		return errors.Wrap(err, "Error when starting the chain")
 	}
+	// Best-effort warm of trusted gossip buckets before RollDPoS opens ready,
+	// even though the first Prepare is delayed. Retry transient storage failures,
+	// but allow minimal/genesis bootstrap chains without delegate state to start.
+	for attempt := 0; attempt < 3; attempt++ {
+		if _, err := ctx.roundCalc.Delegates(ctx.chain.TipHeight() + 1); err == nil {
+			break
+		} else if attempt == 2 {
+			log.L().Warn("failed to warm delegate cache at startup", zap.Error(err))
+		}
+	}
 	var eManager *endorsementManager
 	if ctx.eManagerDB != nil {
 		if err := ctx.eManagerDB.Start(c); err != nil {
@@ -270,6 +308,29 @@ func (ctx *rollDPoSCtx) Start(c context.Context) (err error) {
 	if err != nil {
 		return err
 	}
+	// a runtime abstention persisted before this start still holds
+	ctx.abstainUntilLost = false
+	if eManager != nil && ctx.startupAbstention && ctx.roundCalc.enforceRoundLock {
+		switch until := eManager.RuntimeAbstainUntil(); {
+		case eManager.RuntimeAbstainUnreadable():
+			// The cutoff it held is unknown and may lie at any height, so the
+			// one-height startup abstention below is not enough: a fresh
+			// cutoff is set when the first round starts. It is no earlier
+			// than the lost one, which was set before this start.
+			ctx.abstainUntilLost = true
+			log.L().Warn("persisted runtime abstention is unreadable: not signing in the first rounds after the start, at any height")
+		case until.After(ctx.abstainUntil):
+			ctx.abstainUntil = until
+			log.L().Warn("restored runtime abstention: not signing in rounds starting before the cutoff",
+				zap.Time("until", until))
+		case ctx.abstainUntil.After(until):
+			// set by a runtime change before this start; persist it before
+			// any round starts, or a restart would lose it
+			if err := eManager.SetRuntimeAbstainUntil(ctx.abstainUntil); err != nil {
+				return errors.Wrap(err, "failed to persist the runtime abstention")
+			}
+		}
+	}
 	// decided afresh on every start, from what this start could read back
 	ctx.abstainHeight, ctx.abstainRound = 0, 0
 	if ctx.startupAbstention && ctx.roundCalc.enforceRoundLock && len(ctx.priKeys) > 0 && !eManager.signingStateKnown() {
@@ -286,6 +347,9 @@ func (ctx *rollDPoSCtx) Start(c context.Context) (err error) {
 }
 
 func (ctx *rollDPoSCtx) Stop(c context.Context) error {
+	// a pre-mint still running signs nothing from here on; one signing now
+	// finishes before this returns
+	ctx.revokePremints()
 	if ctx.eManagerDB != nil {
 		return ctx.eManagerDB.Stop(c)
 	}
@@ -316,6 +380,9 @@ func (ctx *rollDPoSCtx) CheckVoteEndorser(
 ) error {
 	ctx.mutex.RLock()
 	defer ctx.mutex.RUnlock()
+	if en.Timestamp().After(ctx.clock.Now().Add(maxFutureProposalTimestamp)) {
+		return errors.New("vote endorsement timestamp is too far in the future")
+	}
 	endorserAddr := en.Endorser().Address()
 	if endorserAddr == nil {
 		return errors.New("failed to get address")
@@ -340,6 +407,9 @@ func (ctx *rollDPoSCtx) CheckBlockProposer(
 ) error {
 	ctx.mutex.RLock()
 	defer ctx.mutex.RUnlock()
+	if err := validateProposalFooter(proposal.block); err != nil {
+		return err
+	}
 	if height != proposal.block.Height() {
 		return errors.Errorf(
 			"block height %d different from expected %d",
@@ -372,6 +442,9 @@ func (ctx *rollDPoSCtx) CheckBlockProposer(
 		return errors.Errorf("invalid block signature")
 	}
 	if proposerAddr != endorserAddr.String() {
+		if err := ctx.checkProofOfLockStructure(proposal.proofOfLock); err != nil {
+			return err
+		}
 		round, err := roundCalc.NewRound(height, ctx.BlockInterval(height), en.Timestamp(), nil)
 		if err != nil {
 			return err
@@ -439,9 +512,15 @@ func (ctx *rollDPoSCtx) Prepare() error {
 	ctx.mutex.Lock()
 	defer ctx.mutex.Unlock()
 	height := ctx.chain.TipHeight() + 1
+	lostHeight, lostRound := ctx.round.eManager.LockLost()
 	newRound, err := ctx.roundCalc.UpdateRound(ctx.round, height, ctx.BlockInterval(height), ctx.clock.Now(), ctx.toleratedOvertime)
 	if err != nil {
 		return err
+	}
+	if h, r := newRound.eManager.LockLost(); h != lostHeight || r != lostRound {
+		// a lock that could not be restored opens a window a pre-mint
+		// started before did not check against
+		ctx.revokePremints()
 	}
 	ctx.logger().Debug(
 		"new round",
@@ -463,6 +542,13 @@ func (ctx *rollDPoSCtx) Prepare() error {
 		} else {
 			ctx.abstainHeight = 0
 		}
+	}
+	if ctx.round.height == 0 {
+		// The first round after the start: the clock is now the one rounds
+		// are timed by, so the runtime cutoff read back at start is checked
+		// here. Unlike the height bound above, a cutoff set here also holds
+		// when the tip moved before the first round, e.g. by block sync.
+		ctx.settleRuntimeCutoff(newRound.height)
 	}
 	ctx.round = newRound
 	_consensusHeightMtc.WithLabelValues().Set(float64(ctx.round.height))
@@ -500,7 +586,7 @@ func (ctx *rollDPoSCtx) Proposal() (interface{}, error) {
 		return nil, nil
 	}
 	if ctx.abstaining() {
-		ctx.logger().Info("skip proposing: votes signed at this height before the start are unknown")
+		ctx.logger().Info("skip proposing: not signing in this round", zap.String("cause", ctx.abstainCause()))
 		return nil, nil
 	}
 	if ctx.round.IsLocked() {
@@ -530,6 +616,13 @@ func (ctx *rollDPoSCtx) prepareNextProposal(prevHeight uint64, prevHash hash.Has
 		startTime = ctx.round.StartTime().Add(interval)
 		err       error
 	)
+	// Minting signs the block, so it must not run ahead of the abstention
+	// that Proposal applies once the round starts.
+	if cause := ctx.premintAbstainCause(height, startTime); cause != "" {
+		ctx.logger().Debug("skip preparing next proposal: not signing in that round",
+			zap.Uint64("height", height), zap.Time("timestamp", startTime), zap.String("cause", cause))
+		return nil
+	}
 	fork, err := ctx.chain.Fork(prevHash)
 	if err != nil {
 		return errors.Wrapf(err, "failed to check fork at block %d, hash %x", prevHeight, prevHash[:])
@@ -541,7 +634,9 @@ func (ctx *rollDPoSCtx) prepareNextProposal(prevHeight uint64, prevHash hash.Has
 	if idx < 0 {
 		return nil
 	}
-	privateKey := ctx.priKeys[idx]
+	// the key signs only while nothing changed since the checks above,
+	// which hold ctx.mutex; see premintKey
+	privateKey := ctx.newPremintKey(ctx.priKeys[idx], nextProposer)
 	ctx.logger().Debug("prepare next proposal", log.Hex("prevHash", prevHash[:]), zap.Uint64("height", ctx.round.height+1), zap.Time("timestamp", startTime), zap.String("nextproposer", nextProposer))
 	go func() {
 		blk, err := fork.MintNewBlock(startTime, privateKey, prevHash)
@@ -583,8 +678,8 @@ func (ctx *rollDPoSCtx) PreCommitEndorsement() interface{} {
 }
 
 func (ctx *rollDPoSCtx) NewProposalEndorsement(msg interface{}) (interface{}, error) {
-	ctx.mutex.RLock()
-	defer ctx.mutex.RUnlock()
+	ctx.mutex.Lock()
+	defer ctx.mutex.Unlock()
 	var blockHash []byte
 	if msg != nil {
 		ecm, ok := msg.(*EndorsedConsensusMessage)
@@ -594,6 +689,9 @@ func (ctx *rollDPoSCtx) NewProposalEndorsement(msg interface{}) (interface{}, er
 		proposal, ok := ecm.Document().(*blockProposal)
 		if !ok {
 			return nil, errors.New("invalid endorsed block")
+		}
+		if err := validateProposalFooter(proposal.block); err != nil {
+			return nil, err
 		}
 		// Refuse to endorse a proposal stamped too far into the future. This is
 		// node-local policy, not a block validity rule: the endorser simply
@@ -618,17 +716,67 @@ func (ctx *rollDPoSCtx) NewProposalEndorsement(msg interface{}) (interface{}, er
 			ctx.loggerWithStats().Warn("refuse to endorse a second proposal in the round", zap.Error(err), log.Hex("block", blockHash))
 			return nil, err
 		}
+		pastRoundDeadline := !ctx.clock.Now().Before(ctx.round.StartTime().Add(ctx.BlockInterval(ctx.round.height)))
+		// Stop before bloom admission and lock checks, both of which can verify PoL.
+		if (ctx.round.failedProposal || pastRoundDeadline) &&
+			ctx.round.failedBackedProposals >= maxFailedBackedProposals {
+			return nil, errors.New("backed proposal validation budget exhausted for this round")
+		}
+		// Once a proposal of the round was refused for its logs bloom, the
+		// rest of the round's proposals are dropped here, before validating or
+		// storing anything, unless a proof of lock backs them; a block already
+		// refused for its bloom at the height is not validated again.
+		bloomKnown := false
+		if ctx.checkLogsBloom {
+			known, err := ctx.admitAfterLogsBloomRefusal(proposal, blockHash)
+			if err != nil {
+				return nil, err
+			}
+			bloomKnown = known
+		}
 		// The round lock is checked next: it is cheap and has no side effect.
 		lockMove, moveRound, lockErr := ctx.checkRoundLock(proposal, blockHash)
+		// These are local admission limits, not block validity rules. A real
+		// polka (or our existing lock) gets a separate, bounded recovery budget.
+		alreadyLocked := lockMove == _relock ||
+			(ctx.round.IsLocked() && bytes.Equal(blockHash, ctx.round.HashOfBlockInLock()))
+		backed := alreadyLocked
+		// Verify PoL only when needed to bypass the ordinary admission limit.
+		if len(proposal.proofOfLock) > 0 && !alreadyLocked && lockErr == nil && (ctx.round.failedProposal || pastRoundDeadline) {
+			backed = ctx.proofOfLockBacked(proposal)
+		}
+		validate := func() error {
+			if backed {
+				if ctx.round.failedBackedProposals >= maxFailedBackedProposals {
+					return errors.New("backed proposal validation budget exhausted for this round")
+				}
+			} else {
+				if ctx.round.failedProposal {
+					return errors.New("proposal validation budget exhausted for this round")
+				}
+				if pastRoundDeadline {
+					return errors.New("proposal validation deadline expired for this round")
+				}
+			}
+			err := ctx.chain.ValidateBlock(proposal.block)
+			if err != nil && !transientProposalFailure(err) {
+				if backed {
+					ctx.round.failedBackedProposals++
+				} else {
+					ctx.round.failedProposal = true
+				}
+			}
+			return err
+		}
 		if lockErr != nil {
 			ctx.loggerWithStats().Warn("refuse to endorse a proposal conflicting with the round lock", zap.Error(lockErr), log.Hex("block", blockHash))
 			// Keep the first refused block of the round, so that a later
 			// polka on it can still be observed and move the lock. Further
 			// refused proposals of the round are neither validated nor stored,
 			// so an equivocating proposer cannot grow the endorsement manager.
-			if !ctx.round.refusedProposal {
+			if !ctx.round.refusedProposal && !bloomKnown {
 				ctx.round.refusedProposal = true
-				if err := ctx.chain.ValidateBlock(proposal.block); err == nil {
+				if err := validate(); err == nil {
 					if err := ctx.round.AddBlock(proposal.block); err != nil {
 						ctx.logger().Warn("failed to register refused proposal", zap.Error(err))
 					}
@@ -639,11 +787,31 @@ func (ctx *rollDPoSCtx) NewProposalEndorsement(msg interface{}) (interface{}, er
 		if abstaining {
 			ctx.round.abstainedProposal = true
 		}
-		if err := ctx.chain.ValidateBlock(proposal.block); err != nil {
-			return nil, errors.Wrapf(err, "error when validating the proposed block")
+		if !bloomKnown {
+			if err := validate(); err != nil {
+				return nil, errors.Wrapf(err, "error when validating the proposed block")
+			}
 		}
-		if err := ctx.round.AddBlock(proposal.block); err != nil {
-			return nil, err
+		// Withhold the endorsement from a proposal whose header logs bloom does
+		// not match its receipts. A block this node is locked on, or moves its
+		// lock to, is never refused: a polka of it exists, so refusing would
+		// only cost liveness, and when no proposal arrives the lock is endorsed
+		// anyway (see the locked branch below).
+		// A known block was validated, refused and registered before: its
+		// verdict stands, and its registered (validated) block is kept.
+		refuseBloom := ctx.checkLogsBloom && lockMove != _relock &&
+			!(ctx.round.IsLocked() && bytes.Equal(blockHash, ctx.round.HashOfBlockInLock())) &&
+			(bloomKnown || ctx.verifyProposalLogsBloom(proposal.block) != nil)
+		if refuseBloom {
+			// the round's budget is spent; the block is registered within the
+			// height's bound, so that this node follows a quorum on it
+			if err := ctx.keepLogsBloomRefused(proposal, blockHash); err != nil {
+				return nil, err
+			}
+		} else if !bloomKnown {
+			if err := ctx.round.AddBlock(proposal.block); err != nil {
+				return nil, err
+			}
 		}
 		switch lockMove {
 		case _relock:
@@ -655,6 +823,13 @@ func (ctx *rollDPoSCtx) NewProposalEndorsement(msg interface{}) (interface{}, er
 			if err := ctx.round.unlock(proposal.proofOfLock); err != nil {
 				return nil, err
 			}
+		}
+		if refuseBloom {
+			if !bloomKnown {
+				// counted once per block, not per replay
+				ctx.logLogsBloomRefusal(proposal.block, blockHash)
+			}
+			return nil, errLogsBloomMismatch
 		}
 		if err := ctx.prepareNextProposal(proposal.block.Height(), blkHash); err != nil {
 			ctx.loggerWithStats().Warn("failed to prepare next proposal", zap.Error(err), zap.Uint64("prevHeight", proposal.block.Height()))
@@ -775,6 +950,9 @@ func (ctx *rollDPoSCtx) Commit(msg interface{}) (bool, error) {
 	if ctx.round.Height()%100 == 0 {
 		ctx.logger().Info("consensus reached", zap.Uint64("blockHeight", ctx.round.Height()))
 	}
+	// Finalize a copy so the cached block remains available for another commit attempt.
+	commitBlock := *pendingBlock
+	pendingBlock = &commitBlock
 	if err := pendingBlock.Finalize(
 		ctx.round.Endorsements(blkHash, []ConsensusVoteTopic{COMMIT}),
 		ctx.round.StartTime().Add(
@@ -798,6 +976,7 @@ func (ctx *rollDPoSCtx) Commit(msg interface{}) (bool, error) {
 			return false, errors.Wrap(err, "error when committing a block")
 		}
 	}
+	ctx.roundCalc.warmNextEpochOnCommit(pendingBlock.Height())
 	// Broadcast the committed block to the network
 	if blkProto := pendingBlock.ConvertToBlockPb(); blkProto != nil {
 		if err := ctx.broadcastHandler(blkProto); err != nil {
@@ -873,7 +1052,23 @@ func (ctx *rollDPoSCtx) IsStaleUnmatchedEvent(evt *consensusfsm.ConsensusEvent) 
 	ctx.mutex.RLock()
 	defer ctx.mutex.RUnlock()
 
-	return ctx.clock.Now().Sub(evt.Timestamp()) > ctx.UnmatchedEventTTL(ctx.round.height)
+	ttl := ctx.UnmatchedEventTTL(ctx.round.height)
+	if ctx.round.IsFuture(evt.Height(), evt.Round()) {
+		// Retain nearby authenticated events while Prepare is delayed. Queue size
+		// remains bounded by the FSM; the extended TTL also bounds a stalled node.
+		if evt.Height() > ctx.round.height+1 || (evt.Height() == ctx.round.height && evt.Round() > ctx.round.roundNum+1) {
+			return true
+		}
+		ttl += 2 * ctx.BlockInterval(ctx.round.height)
+		if evt.UnmatchedDeadline().IsZero() {
+			evt.ExtendUnmatchedDeadline(evt.Timestamp().Add(ttl))
+		}
+	}
+	deadline := evt.UnmatchedDeadline()
+	if deadline.IsZero() {
+		deadline = evt.Timestamp().Add(ttl)
+	}
+	return ctx.clock.Now().After(deadline)
 }
 
 func (ctx *rollDPoSCtx) Height() uint64 {
@@ -883,11 +1078,26 @@ func (ctx *rollDPoSCtx) Height() uint64 {
 	return ctx.round.Height()
 }
 
-func (ctx *rollDPoSCtx) Activate(active bool) {
+// Activate switches the node between active and stand-by. Activating a
+// stand-by node fails, and leaves it stand-by, if the abstention it requires
+// cannot be persisted.
+func (ctx *rollDPoSCtx) Activate(active bool) error {
 	ctx.mutex.Lock()
 	defer ctx.mutex.Unlock()
 
+	if active && !ctx.active {
+		// a stand-by node taking over: its keys may have just signed on the
+		// node it replaces, which this node's consensus DB knows nothing of
+		if err := ctx.abstainAfterRuntimeChange("stand-by node activated"); err != nil {
+			return err
+		}
+	}
+	if active != ctx.active {
+		// taking over opened a window; going stand-by hands the keys over
+		ctx.revokePremints()
+	}
 	ctx.active = active
+	return nil
 }
 
 func (ctx *rollDPoSCtx) Active() bool {
@@ -897,16 +1107,167 @@ func (ctx *rollDPoSCtx) Active() bool {
 	return ctx.active
 }
 
-func (ctx *rollDPoSCtx) UpdateProducerKeys(priKeys []crypto.PrivateKey) {
+// UpdateProducerKeys replaces the producer keys. Adding a key fails, and leaves
+// the keys unchanged, if the abstention it requires cannot be persisted.
+func (ctx *rollDPoSCtx) UpdateProducerKeys(priKeys []crypto.PrivateKey) error {
 	encodedAddrs := make([]string, 0, len(priKeys))
 	for _, pk := range priKeys {
 		encodedAddrs = append(encodedAddrs, pk.PublicKey().Address().String())
 	}
 
 	ctx.mutex.Lock()
+	defer ctx.mutex.Unlock()
+	added := slices.ContainsFunc(encodedAddrs, func(addr string) bool {
+		return !slices.Contains(ctx.encodedAddrs, addr)
+	})
+	if added {
+		// a key moved here from another node may have just signed there
+		if err := ctx.abstainAfterRuntimeChange("producer key added"); err != nil {
+			return err
+		}
+	}
+	// a pre-mint stops signing once its key is gone; a key added that opened
+	// a window revoked the pre-mints already above
+	ctx.premintMu.Lock()
+	ctx.premintAddrs = encodedAddrs
+	ctx.premintMu.Unlock()
 	ctx.priKeys = append([]crypto.PrivateKey(nil), priKeys...)
 	ctx.encodedAddrs = encodedAddrs
-	ctx.mutex.Unlock()
+	return nil
+}
+
+// revokePremints makes every pre-mint started so far sign nothing more. A
+// signature in progress finishes first, so none is made after it returns.
+func (ctx *rollDPoSCtx) revokePremints() {
+	ctx.premintMu.Lock()
+	ctx.premintGen++
+	ctx.premintMu.Unlock()
+}
+
+// errPremintRevoked refuses a signature of a pre-mint started before a change
+// that may put its round off limits
+var errPremintRevoked = errors.New("pre-mint revoked by a change of the node's signing state")
+
+// premintKey is the producer key handed to a pre-mint. The pre-mint is checked
+// against the abstention windows when it starts, under ctx.mutex, but signs
+// later, in its own goroutine. Each signature it makes (the block, and the
+// system actions in it) is checked again, under premintMu, against what may
+// have changed since: nothing opened a new window and the node still holds
+// the key. A change takes premintMu to apply, so it either waits for a
+// signature in progress or is seen by it.
+type premintKey struct {
+	crypto.PrivateKey
+	ctx  *rollDPoSCtx
+	gen  uint64
+	addr string
+}
+
+// newPremintKey wraps pk for a pre-mint starting now. Callers hold ctx.mutex.
+func (ctx *rollDPoSCtx) newPremintKey(pk crypto.PrivateKey, addr string) *premintKey {
+	ctx.premintMu.RLock()
+	defer ctx.premintMu.RUnlock()
+	return &premintKey{PrivateKey: pk, ctx: ctx, gen: ctx.premintGen, addr: addr}
+}
+
+func (k *premintKey) Sign(h []byte) ([]byte, error) {
+	k.ctx.premintMu.RLock()
+	defer k.ctx.premintMu.RUnlock()
+	if k.gen != k.ctx.premintGen || !slices.Contains(k.ctx.premintAddrs, k.addr) {
+		return nil, errPremintRevoked
+	}
+	return k.PrivateKey.Sign(h)
+}
+
+// abstainAfterRuntimeChange makes this node sit out the rounds that start
+// before now plus runtimeAbstainMargin, at any height: a key that starts
+// signing here at runtime may have signed in those rounds elsewhere, and the
+// node it came from was not necessarily at the same height. A round that
+// starts later cannot have been signed by the previous holder, assuming it
+// stopped before the change and its clock was at most _runtimeAbstainClockSkew
+// ahead of this node's. Callers hold ctx.mutex.
+//
+// The cutoff is persisted before it takes effect, so that a restart before it
+// still sits out: the consensus DB may hold an older readable signing record,
+// which says nothing about what this key signed elsewhere. A failed write is
+// returned, and the caller must not go on with the change: a retry of the same
+// change then writes again, instead of finding it already done.
+func (ctx *rollDPoSCtx) abstainAfterRuntimeChange(cause string) error {
+	if !ctx.startupAbstention || !ctx.roundCalc.enforceRoundLock {
+		return nil
+	}
+	height := ctx.chain.TipHeight() + 1
+	until := ctx.clock.Now().Add(ctx.runtimeAbstainMargin(height))
+	if ctx.abstainUntil.After(until) {
+		until = ctx.abstainUntil
+	}
+	// before Start there is no endorsement manager yet; Start persists it
+	if ctx.round != nil && ctx.round.eManager != nil {
+		if err := ctx.round.eManager.SetRuntimeAbstainUntil(until); err != nil {
+			log.L().Error("failed to persist runtime abstention", zap.Error(err),
+				zap.String("cause", cause), zap.Time("until", until))
+			return errors.Wrapf(err, "failed to persist the abstention after a runtime change (%s)", cause)
+		}
+	}
+	if !until.Equal(ctx.abstainUntil) {
+		// a pre-mint already running was checked against the old cutoff
+		ctx.revokePremints()
+	}
+	ctx.abstainUntil = until
+	log.L().Warn("signed votes of this node's keys elsewhere are unknown: not signing in rounds starting before the cutoff",
+		zap.String("cause", cause), zap.Time("until", ctx.abstainUntil))
+	return nil
+}
+
+// _runtimeAbstainClockSkew is the largest clock difference assumed between
+// this node and the node a key comes from: the same bound honest delegates are
+// assumed to keep for maxFutureProposalTimestamp.
+const _runtimeAbstainClockSkew = maxFutureProposalTimestamp
+
+// runtimeAbstainMargin is how far past now the runtime cutoff lies. The node a
+// key comes from signs for its current round, which may start up to one
+// interval after its clock (roundInfo moves to the next round once the
+// tolerated overtime has passed), and pre-mints the round after that: every
+// round it signs starts less than two intervals after its clock. Its clock is
+// at most _runtimeAbstainClockSkew ahead of this node's, and it stopped before
+// the change, so every round it signed starts before now + 2 intervals +
+// skew, which is the cutoff.
+func (ctx *rollDPoSCtx) runtimeAbstainMargin(height uint64) time.Duration {
+	return _abstainRounds*ctx.BlockInterval(height) + _runtimeAbstainClockSkew
+}
+
+// settleRuntimeCutoff checks, when the first round after a start begins, the
+// runtime cutoff read back at start, and replaces it with a fresh one, now
+// plus the margin, if the record was unreadable or the cutoff lies further
+// ahead than any this node could have set before the start: one is set at
+// most a margin ahead of its clock, and the clock may since have been set
+// back by up to _runtimeAbstainClockSkew. The fresh cutoff is no earlier than
+// a valid lost one, as that was set before the start with the same margin; a
+// cutoff further ahead is a damaged record, or was set by a clock wrong by
+// more than the assumed skew, and keeping it would stop this node signing for
+// as long. The fresh cutoff is persisted over the record; if that fails, it
+// still holds in memory, and the record is left as it was, so the next start
+// replaces it again. Callers hold ctx.mutex.
+func (ctx *rollDPoSCtx) settleRuntimeCutoff(height uint64) {
+	fresh := ctx.clock.Now().Add(ctx.runtimeAbstainMargin(height))
+	var cause string
+	switch {
+	case ctx.abstainUntilLost:
+		cause = "persisted runtime abstention was unreadable"
+		if ctx.abstainUntil.After(fresh) && !ctx.abstainUntil.After(fresh.Add(_runtimeAbstainClockSkew)) {
+			fresh = ctx.abstainUntil
+		}
+	case ctx.abstainUntil.After(fresh.Add(_runtimeAbstainClockSkew)):
+		cause = "persisted runtime abstention lies implausibly far ahead"
+		log.L().Error(cause, zap.Time("until", ctx.abstainUntil), zap.Time("fresh", fresh))
+	default:
+		return
+	}
+	ctx.abstainUntilLost = false
+	ctx.abstainUntil = fresh
+	if err := ctx.round.eManager.SetRuntimeAbstainUntil(fresh); err != nil {
+		log.L().Error("failed to persist the fresh runtime abstention", zap.Error(err), zap.Time("until", fresh))
+	}
+	log.L().Warn(cause+": not signing in rounds starting before a fresh cutoff", zap.Time("until", fresh))
 }
 
 ///////////////////////////////////////////
@@ -1016,17 +1377,28 @@ func (ctx *rollDPoSCtx) loggerWithStats() *zap.Logger {
 // height could not be restored. It still signs when the other delegates cannot
 // form a quorum without it, since sitting out would then stop the chain.
 func (ctx *rollDPoSCtx) abstaining() bool {
+	return ctx.abstainCause() != ""
+}
+
+// abstainCause tells why this node must not sign in the current round, or ""
+func (ctx *rollDPoSCtx) abstainCause() string {
 	if !ctx.startupAbstention {
-		return false
+		return ""
 	}
 	height, num := ctx.round.Height(), ctx.round.Number()
 	if height == 0 {
-		return false
+		return ""
 	}
+	var cause string
 	lostHeight, lostRound := ctx.round.eManager.LockLost()
-	if !(height == ctx.abstainHeight && num <= ctx.abstainRound) &&
-		!(height == lostHeight && num <= lostRound) {
-		return false
+	switch {
+	case height == ctx.abstainHeight && num <= ctx.abstainRound,
+		height == lostHeight && num <= lostRound:
+		cause = "votes signed there before this start are unknown"
+	case !ctx.abstainUntil.IsZero() && !ctx.round.StartTime().After(ctx.abstainUntil):
+		cause = "votes this node's keys signed elsewhere before a runtime activation are unknown"
+	default:
+		return ""
 	}
 	// count each delegate once: the same key may be configured twice
 	mine := map[string]struct{}{}
@@ -1036,7 +1408,36 @@ func (ctx *rollDPoSCtx) abstaining() bool {
 		}
 	}
 	n := int(ctx.round.numOfDelegates)
-	return 3*(n-len(mine)) > 2*n
+	if 3*(n-len(mine)) > 2*n {
+		return cause
+	}
+	return ""
+}
+
+// premintAbstainCause tells why this node must not mint ahead for the round
+// of height that starts at startTime, or "": that round falls in one of the
+// windows abstainCause sits out. Unlike abstainCause, it makes no exception
+// for a missing quorum: the delegates of that round would come from a
+// proposed, uncommitted block, and skipping the pre-mint costs no more than
+// minting when the round starts, which Proposal does after its own check.
+func (ctx *rollDPoSCtx) premintAbstainCause(height uint64, startTime time.Time) string {
+	if !ctx.startupAbstention {
+		return ""
+	}
+	if !ctx.abstainUntil.IsZero() && !startTime.After(ctx.abstainUntil) {
+		return "votes this node's keys signed elsewhere before a runtime activation are unknown"
+	}
+	if height != ctx.round.Height() {
+		// the startup windows below bound rounds of the current height
+		return ""
+	}
+	num := ctx.round.Number() + 1
+	lostHeight, lostRound := ctx.round.eManager.LockLost()
+	if (height == ctx.abstainHeight && num <= ctx.abstainRound) ||
+		(height == lostHeight && num <= lostRound) {
+		return "votes signed there before this start are unknown"
+	}
+	return ""
 }
 
 type lockMove int
@@ -1096,22 +1497,54 @@ func (ctx *rollDPoSCtx) checkRoundLock(proposal *blockProposal, blkHash []byte) 
 // PROPOSAL endorsements of the empty hash, all of a single round, which it
 // returns. Honest nodes locked on a block never endorse the empty block, so a
 // nil polka of a round after a lock proves nothing was decided since.
-func (ctx *rollDPoSCtx) verifyProofOfUnlock(height uint64, pol []*endorsement.Endorsement) (uint32, error) {
+func (ctx *rollDPoSCtx) verifyProofOfUnlock(height uint64, pol []*endorsement.Endorsement) (polRound uint32, err error) {
+	if err := ctx.checkProofOfLockStructure(pol); err != nil {
+		return 0, err
+	}
 	if len(pol) == 0 {
 		return 0, errors.New("empty proof of unlock")
 	}
-	interval := ctx.BlockInterval(height)
-	tmp, err := ctx.roundCalc.NewRound(height, interval, ctx.round.StartTime(), nil)
+	// A failed PoL is also tried as a proof of unlock. Cache that verdict too,
+	// otherwise a conflicting-lock replay would repeat signature verification.
+	key, err := proofOfLockCacheKey(hash.ZeroHash256, pol)
 	if err != nil {
 		return 0, err
 	}
-	var polRound uint32
+	key.unlockHeight = height
+	if verdict, ok := ctx.round.proofOfLockVerdicts[key]; ok {
+		return verdict.round, verdict.err
+	}
+	if len(ctx.round.proofOfLockVerdicts) >= maxProofOfLockVerdicts {
+		return 0, errors.New("proof of lock verification budget exhausted for this round")
+	}
+	if ctx.round.proofOfLockVerdicts == nil {
+		ctx.round.proofOfLockVerdicts = make(map[proofOfLockKey]proofOfLockVerdict)
+	}
+	cacheVerdict := true
+	defer func() {
+		if !cacheVerdict {
+			return
+		}
+		ctx.round.proofOfLockVerdicts[key] = proofOfLockVerdict{round: polRound, err: err}
+	}()
+	interval := ctx.BlockInterval(height)
+	tmp, err := ctx.roundCalc.NewRound(height, interval, ctx.round.StartTime(), nil)
+	if err != nil {
+		// State availability can change within this round.
+		cacheVerdict = false
+		return 0, err
+	}
 	for i, en := range pol {
 		if err := tmp.AddVoteEndorsement(NewConsensusVote(nil, PROPOSAL), en); err != nil {
 			return 0, errors.Wrap(err, "not a PROPOSAL endorsement of the empty block")
 		}
 		r, _, err := ctx.roundCalc.RoundInfo(height, interval, en.Timestamp())
 		if err != nil {
+			// errInvalidCurrentTime is deterministic (message-supplied timestamp)
+			// and must be cached so replays cannot repeat signature work.
+			if !errors.Is(err, errInvalidCurrentTime) {
+				cacheVerdict = false
+			}
 			return 0, err
 		}
 		if i > 0 && r != polRound {
@@ -1135,10 +1568,36 @@ func (ctx *rollDPoSCtx) verifyProofOfLock(
 	if blk == nil || len(pol) == 0 {
 		return 0, false, errors.New("empty proof of lock")
 	}
+	if err := ctx.checkProofOfLockStructure(pol); err != nil {
+		return 0, false, err
+	}
+	key, err := proofOfLockCacheKey(blk.HashBlock(), pol)
+	if err != nil {
+		return 0, false, err
+	}
+	if verdict, ok := ctx.round.proofOfLockVerdicts[key]; ok {
+		return verdict.round, verdict.decided, verdict.err
+	}
+	// Never evict within a round: eviction would let replays repeat signature work.
+	if len(ctx.round.proofOfLockVerdicts) >= maxProofOfLockVerdicts {
+		return 0, false, errors.New("proof of lock verification budget exhausted for this round")
+	}
+	if ctx.round.proofOfLockVerdicts == nil {
+		ctx.round.proofOfLockVerdicts = make(map[proofOfLockKey]proofOfLockVerdict)
+	}
+	cacheVerdict := true
+	defer func() {
+		if !cacheVerdict {
+			return
+		}
+		ctx.round.proofOfLockVerdicts[key] = proofOfLockVerdict{polRound, decided, err}
+	}()
 	height := blk.Height()
 	interval := ctx.BlockInterval(height)
 	tmp, err := ctx.roundCalc.NewRound(height, interval, ctx.round.StartTime(), nil)
 	if err != nil {
+		// State availability can change within this round.
+		cacheVerdict = false
 		return 0, false, err
 	}
 	if err := tmp.AddBlock(blk); err != nil {
@@ -1150,6 +1609,11 @@ func (ctx *rollDPoSCtx) verifyProofOfLock(
 		if err := tmp.AddVoteEndorsement(NewConsensusVote(blkHash[:], PROPOSAL), en); err == nil {
 			r, _, err := ctx.roundCalc.RoundInfo(height, interval, en.Timestamp())
 			if err != nil {
+				// errInvalidCurrentTime is deterministic (message-supplied timestamp)
+				// and must be cached so replays cannot repeat signature work.
+				if !errors.Is(err, errInvalidCurrentTime) {
+					cacheVerdict = false
+				}
 				return 0, false, err
 			}
 			if hasProposal && r != polRound {
@@ -1205,11 +1669,8 @@ func (ctx *rollDPoSCtx) newEndorsement(
 	topic ConsensusVoteTopic,
 	timestamp time.Time,
 ) ([]*EndorsedConsensusMessage, error) {
-	if ctx.abstaining() {
-		return nil, errors.Errorf(
-			"not signing at height %d: votes signed there before this start are unknown",
-			ctx.round.Height(),
-		)
+	if cause := ctx.abstainCause(); cause != "" {
+		return nil, errors.Errorf("not signing at height %d: %s", ctx.round.Height(), cause)
 	}
 	if err := ctx.round.recordSigning(topic, blkHash); err != nil {
 		return nil, err
@@ -1235,4 +1696,57 @@ func (ctx *rollDPoSCtx) newEndorsement(
 	}
 
 	return msgs, nil
+}
+
+// checkProofOfLockStructure runs before any proof signature verification.
+func (ctx *rollDPoSCtx) checkProofOfLockStructure(pol []*endorsement.Endorsement) error {
+	if uint64(len(pol)) > ctx.round.numOfDelegates {
+		return errors.New("too many endorsements in proof of lock")
+	}
+	seen := make(map[string]struct{}, len(pol))
+	for _, en := range pol {
+		if en == nil || en.Endorser() == nil {
+			return errors.New("nil endorser in proof of lock")
+		}
+		key := en.Endorser().HexString()
+		if _, ok := seen[key]; ok {
+			return errors.New("duplicate endorser in proof of lock")
+		}
+		seen[key] = struct{}{}
+	}
+	return nil
+}
+
+func proofOfLockCacheKey(blockHash hash.Hash256, pol []*endorsement.Endorsement) (proofOfLockKey, error) {
+	key := proofOfLockKey{blockHash: blockHash}
+	pb := &iotextypes.BlockProposal{}
+	for _, en := range pol {
+		pb.Endorsements = append(pb.Endorsements, en.Proto())
+	}
+	digest, err := (proposalWireDocument{pb}).Hash()
+	if err != nil {
+		return key, err
+	}
+	copy(key.polDigest[:], digest)
+	return key, nil
+}
+
+// transientProposalFailure exempts explicit local storage/context failures from
+// consuming the round's failed-validation budget. All other ValidateBlock errors
+// fail closed and consume the budget so unclassified invalid blocks cannot flood.
+func transientProposalFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	for _, transient := range []error{
+		db.ErrIO,
+		db.ErrNotExist,
+		context.Canceled,
+		context.DeadlineExceeded,
+	} {
+		if errors.Is(err, transient) {
+			return true
+		}
+	}
+	return false
 }

@@ -6,6 +6,7 @@
 package autodeposit
 
 import (
+	"errors"
 	"math/big"
 	"testing"
 
@@ -23,20 +24,25 @@ import (
 // SlotBucketReader does and returns the seeded 32-byte value (zero if
 // unset, matching Solidity's default-mapping behaviour).
 type fakeSlotReader struct {
-	slots map[[32]byte][32]byte
+	slots   map[[32]byte][32]byte
+	readErr error
+	failKey string
 }
 
 func newFakeSlotReader() *fakeSlotReader {
 	return &fakeSlotReader{slots: map[[32]byte][32]byte{}}
 }
 
-func (f *fakeSlotReader) GetSlot(_ address.Address, key []byte) []byte {
+func (f *fakeSlotReader) GetSlot(_ address.Address, key []byte) ([]byte, error) {
+	if string(key) == f.failKey && f.readErr != nil {
+		return nil, f.readErr
+	}
 	var k [32]byte
 	copy(k[:], key)
 	v := f.slots[k]
 	out := make([]byte, 32)
 	copy(out, v[:])
-	return out
+	return out, nil
 }
 
 // setBucket seeds buckets[voter] with a signed int256 value. Values are
@@ -196,4 +202,19 @@ func TestMappingSlotKey_MatchesSolidityFormula(t *testing.T) {
 	expected := crypto.Keccak256(buf)
 
 	r.Equal(expected, mappingSlotKey(voterEth, slotBuckets))
+}
+
+func TestSlotBucketReader_ReadErrorPropagates(t *testing.T) {
+	voter := identityset.Address(1)
+	for _, slot := range []uint8{slotRegistrants, slotBuckets} {
+		store := newFakeSlotReader()
+		store.setRegistered(voter, true)
+		store.setBucket(voter, big.NewInt(42))
+		store.readErr = errors.New("storage read failed")
+		store.failKey = string(mappingSlotKey(common.BytesToAddress(voter.Bytes()), slot))
+		id, present, err := newSlotBucketReader(t, store).LookupBucket(voter)
+		require.ErrorIs(t, err, store.readErr)
+		require.Zero(t, id)
+		require.False(t, present)
+	}
 }

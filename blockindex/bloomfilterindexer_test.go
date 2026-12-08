@@ -342,3 +342,37 @@ func BenchmarkBloomfilterIndexer(b *testing.B) {
 	require.NoError(err)
 	require.Equal(blkNum-1, len(res))
 }
+
+// Cancel on the first range-bloom read, after range lookup has completed.
+type cancellingBloomStore struct {
+	*db.BoltDB
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (s *cancellingBloomStore) Get(namespace string, key []byte) ([]byte, error) {
+	value, err := s.BoltDB.Get(namespace, key)
+	if namespace == RangeBloomFilterNamespace && len(key) == 8 && s.cancel != nil {
+		s.once.Do(s.cancel)
+	}
+	return value, err
+}
+
+func TestBloomScanCancellation(t *testing.T) {
+	cfg := db.DefaultConfig
+	cfg.DbPath = t.TempDir() + "/bloom.db"
+	store := &cancellingBloomStore{BoltDB: db.NewBoltDB(cfg)}
+	index, err := NewBloomfilterIndexer(store, DefaultConfig)
+	require.NoError(t, err)
+	require.NoError(t, index.Start(context.Background()))
+	defer index.Stop(context.Background())
+	for _, blk := range getTestLogBlocks(t) {
+		require.NoError(t, index.PutBlock(context.Background(), blk))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store.cancel = cancel
+	blocks, err := index.(*bloomfilterIndexer).FilterBlocksInRangeWithContext(ctx, logfilter.NewLogFilter(&iotexapi.LogsFilter{}), 1, 5, 0)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, blocks)
+}

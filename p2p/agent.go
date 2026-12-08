@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
+	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -30,6 +32,7 @@ import (
 	"github.com/iotexproject/iotex-proto/golang/iotexrpc"
 
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
+	"github.com/iotexproject/iotex-core/v2/consensus/scheme"
 	"github.com/iotexproject/iotex-core/v2/pkg/lifecycle"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 	"github.com/iotexproject/iotex-core/v2/pkg/routine"
@@ -38,11 +41,25 @@ import (
 )
 
 const (
+	// Envelope limits allow bounded additive fields across protocol versions.
+	maxEnvelopeUnknownBytes  = 1024
+	maxEnvelopeOverheadBytes = 4096
+
 	_successStr = "success"
 	_failureStr = "failure"
 	// _unknownMsgTypeLabel is the "message" label value recorded for any
 	// message type outside the iotexrpc.MessageType enum
-	_unknownMsgTypeLabel = "unknown"
+	_unknownMsgTypeLabel     = "unknown"
+	_blockedPeerCacheSize    = 1024
+	_blockedPeerTTL          = 30 * time.Minute
+	_unicastLimiterCacheSize = 1024
+	// _syncCreditTTL is how long the responses a BlockSync request asked for
+	// may skip the unicast rate limit. It outlives blocksync's own pending
+	// window (max(90s, 3 × interval) with the shipped 10s/30s intervals).
+	_syncCreditTTL = 2 * time.Minute
+	// _maxSyncCreditsPerPeer caps the outstanding credits for one peer. It
+	// matches blocksync's per-peer bound: 4096 heights, two responses each.
+	_maxSyncCreditsPerPeer = 8192
 )
 
 var (
@@ -151,7 +168,7 @@ type (
 		chainID                    uint32
 		topicSuffix                string
 		validatorBroadcastInbound  ValidateBroadcastInbound
-		caches                     cache.LRUCache
+		caches                     *rpcCache
 		dedup                      cache.LRUCache
 		broadcastInboundHandler    HandleBroadcastInbound
 		unicastInboundAsyncHandler HandleUnicastInboundAsync
@@ -163,6 +180,20 @@ type (
 		unifiedTopic               atomic.Bool
 		isUnifiedTopic             func(height uint64) bool
 		enableBundleTopic          bool
+		blockedPeersMu             sync.Mutex
+		blockedPeers               map[string]time.Time
+		unicastLimiterMu           sync.Mutex
+		unicastPeerLimiters        cache.LRUCache
+		unicastGlobalLimiter       *rate.Limiter
+		// syncCredits holds, per peer, how many unicast messages may still
+		// skip the rate limit because this node asked that peer for blocks.
+		// Guarded by unicastLimiterMu.
+		syncCredits cache.LRUCache
+	}
+
+	syncCredit struct {
+		remaining uint64
+		expiry    time.Time
 	}
 
 	cacheValue struct {
@@ -263,8 +294,11 @@ func NewAgent(
 		// Make sure the honest node only care the messages related the chain from the same genesis
 		topicSuffix:               hex.EncodeToString(genesisHash[22:]), // last 10 bytes of genesis hash
 		validatorBroadcastInbound: validateBroadcastInbound,
+		blockedPeers:              make(map[string]time.Time),
+		unicastPeerLimiters:       cache.NewThreadSafeLruCache(_unicastLimiterCacheSize),
+		syncCredits:               cache.NewThreadSafeLruCache(_unicastLimiterCacheSize),
 		// TODO: make the cache size configurable
-		caches:                     cache.NewThreadSafeLruCache(cfg.RpcMsgCacheSize),
+		caches:                     newRPCCache(cfg.RpcMsgCacheSize),
 		dedup:                      cache.NewThreadSafeLruCache(cfg.RpcDedupCacheSize),
 		broadcastInboundHandler:    broadcastHandler,
 		unicastInboundAsyncHandler: unicastHandler,
@@ -274,6 +308,17 @@ func NewAgent(
 	a.unifiedTopic.Store(true)
 	for _, opt := range opts {
 		opt(a)
+	}
+	if a.cfg.EnableRateLimit {
+		globalAvg := a.cfg.RateLimit.GlobalUnicastAvg
+		globalBurst := a.cfg.RateLimit.GlobalUnicastBurst
+		if globalAvg <= 0 {
+			globalAvg = p2p.DefaultRatelimitConfig.GlobalUnicastAvg
+		}
+		if globalBurst <= 0 {
+			globalBurst = p2p.DefaultRatelimitConfig.GlobalUnicastBurst
+		}
+		a.unicastGlobalLimiter = rate.NewLimiter(rate.Limit(globalAvg), globalBurst)
 	}
 	return a
 }
@@ -293,7 +338,7 @@ func (p *agent) duplicateActions(msg *iotexrpc.BroadcastMsg) bool {
 	return false
 }
 
-func (p *agent) Start(ctx context.Context) error {
+func (p *agent) Start(ctx context.Context) (err error) {
 	ready := make(chan interface{})
 	p2p.SetLogger(log.L())
 	opts := []p2p.Option{
@@ -323,57 +368,29 @@ func (p *agent) Start(ctx context.Context) error {
 		return errors.Wrap(err, "error when instantiating Agent host")
 	}
 
-	// Unlike the delivery callback below, a pubsub validator receives the
-	// immediate forwarding peer as pid. Do not use it to attribute block authorship.
-	validateBroadcast := func(ctx context.Context, pid peer.ID, msg *pubsub.Message, allowType func(iotexrpc.MessageType) bool) pubsub.ValidationResult {
-		if pid.String() == host.HostIdentity() {
-			return pubsub.ValidationAccept
-		}
-		var broadcast iotexrpc.BroadcastMsg
-		if err := proto.Unmarshal(msg.Data, &broadcast); err != nil {
-			log.L().Debug("error when unmarshaling broadcast message", zap.Error(err))
-			return pubsub.ValidationReject
-		}
-		if broadcast.ChainId != p.chainID {
-			log.L().Debug("chain ID mismatch", zap.Uint32("received", broadcast.ChainId), zap.Uint32("expecting", p.chainID))
-			return pubsub.ValidationReject
-		}
-		if allowType != nil && !allowType(broadcast.MsgType) {
-			log.L().Debug("unexpected message type for topic", zap.Int("type", int(broadcast.MsgType)))
-			return pubsub.ValidationReject
-		}
-		pMsg, err := goproto.TypifyRPCMsg(broadcast.MsgType, broadcast.MsgBody)
+	defer func() {
+		close(ready)
 		if err != nil {
-			log.L().Debug("error when typifying broadcast message", zap.Error(err))
-			return pubsub.ValidationReject
+			if p.reconnectTask != nil {
+				if stopErr := p.reconnectTask.Stop(ctx); stopErr != nil {
+					log.L().Warn("error when stopping reconnect task", zap.Error(stopErr))
+				}
+			}
+			if closeErr := host.Close(); closeErr != nil {
+				log.L().Warn("error when closing Agent host", zap.Error(closeErr))
+			}
+			p.host = nil
+			p.bootNodeAddr = nil
+			p.reconnectTask = nil
 		}
-		// dedup message
-		if p.duplicateActions(&broadcast) {
-			log.L().Debug("duplicate msg", zap.Int("type", int(broadcast.MsgType)))
-			return pubsub.ValidationIgnore
-		}
-		ignore, err := p.validatorBroadcastInbound(pMsg)
-		if err != nil {
-			log.L().Debug("error when validating broadcast message", zap.Error(err))
-			return pubsub.ValidationReject
-		}
-		if ignore {
-			log.L().Debug("invalid broadcast message")
-			return pubsub.ValidationIgnore
-		}
-		p.caches.Add(hash.Hash256b(msg.Data), &cacheValue{
-			msgType:   broadcast.MsgType,
-			message:   pMsg,
-			timestamp: time.Now(),
-		})
-		return pubsub.ValidationAccept
-	}
+	}()
+
 	broadcastValidator := func(ctx context.Context, pid peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
-		return validateBroadcast(ctx, pid, msg, nil)
+		return p.validateBroadcast(ctx, pid, msg, host.HostIdentity(), nil)
 	}
 	// only consensus messages are published on the consensus topic (see messageTopic)
 	consensusValidator := func(ctx context.Context, pid peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
-		return validateBroadcast(ctx, pid, msg, isConsensusTopicMsgType)
+		return p.validateBroadcast(ctx, pid, msg, host.HostIdentity(), isConsensusTopicMsgType)
 	}
 	broadcastHandler := func(ctx context.Context, pid peer.ID, data []byte) (err error) {
 		// Blocking handling the broadcast message until the agent is started
@@ -381,53 +398,7 @@ func (p *agent) Start(ctx context.Context) error {
 		if pid.String() == host.HostIdentity() {
 			return nil
 		}
-		var (
-			pMsg    proto.Message
-			msgType iotexrpc.MessageType
-			latency int64
-		)
-		// go-p2p v0.3.7 passes msg.GetFrom(): the signed pubsub publisher,
-		// not msg.ReceivedFrom (the forwarding hop). Its default StrictSign
-		// policy authenticates this identity. Never use broadcast.PeerId:
-		// that payload field is publisher-controlled and can name a victim.
-		// Downstream this identity keys bookkeeping and BlockPeer().
-		peerID := pid.String()
-		defer func() {
-			status := _successStr
-			if err != nil {
-				status = _failureStr
-			}
-			label := msgTypeLabel(msgType)
-			_p2pMsgCounter.WithLabelValues("broadcast", label, "in", status).Inc()
-			_p2pMsgLatency.WithLabelValues("broadcast", label, status).Observe(float64(latency))
-		}()
-		// Check the cache first
-		cache, ok := p.caches.Get(hash.Hash256b(data))
-		if ok {
-			value := cache.(*cacheValue)
-			pMsg = value.message
-			msgType = value.msgType
-			latency = time.Since(value.timestamp).Nanoseconds() / time.Millisecond.Nanoseconds()
-		} else {
-			var broadcast iotexrpc.BroadcastMsg
-			if err = proto.Unmarshal(data, &broadcast); err != nil {
-				// TODO: unexpected error
-				err = errors.Wrap(err, "error when marshaling broadcast message")
-				return
-			}
-			t := broadcast.GetTimestamp().AsTime()
-			latency = time.Since(t).Nanoseconds() / time.Millisecond.Nanoseconds()
-			pMsg, err = goproto.TypifyRPCMsg(broadcast.MsgType, broadcast.MsgBody)
-			if err != nil {
-				err = errors.Wrap(err, "error when typifying broadcast message")
-				return
-			}
-			msgType = broadcast.MsgType
-		}
-		// TODO: skip signature verification for actions
-		p.broadcastInboundHandler(ctx, p.chainID, peerID, pMsg)
-		p.qosMetrics.updateRecvBroadcast(time.Now())
-		return
+		return p.handleBroadcast(ctx, pid, data)
 	}
 
 	// default topics
@@ -468,41 +439,7 @@ func (p *agent) Start(ctx context.Context) error {
 	if err := host.AddUnicastPubSub(_unicastTopic+p.topicSuffix, func(ctx context.Context, peerInfo peer.AddrInfo, data []byte) (err error) {
 		// Blocking handling the unicast message until the agent is started
 		<-ready
-		var (
-			unicast iotexrpc.UnicastMsg
-			peerID  = peerInfo.ID.String()
-			latency int64
-		)
-		defer func() {
-			status := _successStr
-			if err != nil {
-				status = _failureStr
-			}
-			// unicast.MsgType is still unvalidated on the error paths below
-			label := msgTypeLabel(unicast.MsgType)
-			_p2pMsgCounter.WithLabelValues("unicast", label, "in", status).Inc()
-			_p2pMsgLatency.WithLabelValues("unicast", label, status).Observe(float64(latency))
-		}()
-		if err = proto.Unmarshal(data, &unicast); err != nil {
-			err = errors.Wrap(err, "error when marshaling unicast message")
-			return
-		}
-		msg, err := goproto.TypifyRPCMsg(unicast.MsgType, unicast.MsgBody)
-		if err != nil {
-			err = errors.Wrap(err, "error when typifying unicast message")
-			return
-		}
-		if unicast.ChainId != p.chainID {
-			err = errors.Errorf("chain ID mismatch, received %d, expecting %d", unicast.ChainId, p.chainID)
-			return
-		}
-
-		t := unicast.GetTimestamp().AsTime()
-		latency = time.Since(t).Nanoseconds() / time.Millisecond.Nanoseconds()
-
-		p.unicastInboundAsyncHandler(ctx, unicast.ChainId, peerInfo, msg)
-		p.qosMetrics.updateRecvUnicast(peerID, time.Now())
-		return
+		return p.handleUnicastInbound(ctx, peerInfo, data)
 	}); err != nil {
 		return errors.Wrap(err, "error when adding unicast pubsub")
 	}
@@ -533,8 +470,6 @@ func (p *agent) Start(ctx context.Context) error {
 		return err
 	}
 
-	close(ready)
-
 	// check network connectivity every 60 blocks, and reconnect in case of disconnection
 	p.reconnectTask = routine.NewRecurringTask(p.reconnect, p.reconnectTimeout)
 	return p.reconnectTask.Start(ctx)
@@ -545,8 +480,10 @@ func (p *agent) Stop(ctx context.Context) error {
 		return ErrAgentNotStarted
 	}
 	log.L().Info("p2p is shutting down.", zap.Error(ctx.Err()))
-	if err := p.reconnectTask.Stop(ctx); err != nil {
-		return err
+	if p.reconnectTask != nil {
+		if err := p.reconnectTask.Stop(ctx); err != nil {
+			return err
+		}
 	}
 	if err := p.host.Close(); err != nil {
 		return errors.Wrap(err, "error when closing Agent host")
@@ -651,6 +588,10 @@ func (p *agent) UnicastOutbound(ctx context.Context, peer peer.AddrInfo, msg pro
 	if err != nil {
 		return
 	}
+	// Grant before sending: a response can arrive before Unicast returns.
+	if req, ok := msg.(*iotexrpc.BlockSync); ok {
+		p.grantSyncCredit(peerName, req.GetStart(), req.GetEnd())
+	}
 	unicast := iotexrpc.UnicastMsg{
 		ChainId:   p.chainID,
 		PeerId:    host.HostIdentity(),
@@ -695,12 +636,341 @@ func (p *agent) ConnectedPeers() ([]peer.AddrInfo, error) {
 	return p.host.ConnectedPeers(), nil
 }
 
+// handleBroadcast consumes a validated broadcast and releases its cache entry.
+func (p *agent) handleBroadcast(ctx context.Context, pid peer.ID, data []byte) (err error) {
+	var (
+		pMsg    proto.Message
+		msgType iotexrpc.MessageType
+		latency int64
+	)
+	// go-p2p v0.3.7 passes msg.GetFrom(): the signed pubsub publisher,
+	// not msg.ReceivedFrom (the forwarding hop). Its default StrictSign
+	// policy authenticates this identity. Never use broadcast.PeerId:
+	// that payload field is set by the publisher and can name any peer.
+	// Downstream this identity keys bookkeeping and BlockPeer().
+	peerID := pid.String()
+	if p.isPeerBlocked(peerID) {
+		return nil
+	}
+	defer func() {
+		status := _successStr
+		if err != nil {
+			status = _failureStr
+		}
+		label := msgTypeLabel(msgType)
+		_p2pMsgCounter.WithLabelValues("broadcast", label, "in", status).Inc()
+		_p2pMsgLatency.WithLabelValues("broadcast", label, status).Observe(float64(latency))
+	}()
+	// Check the cache first
+	value, ok := p.caches.Pop(hash.Hash256b(data))
+	if ok {
+		pMsg = value.message
+		msgType = value.msgType
+		latency = time.Since(value.timestamp).Nanoseconds() / time.Millisecond.Nanoseconds()
+	} else {
+		var broadcast iotexrpc.BroadcastMsg
+		if err = proto.Unmarshal(data, &broadcast); err != nil {
+			// TODO: unexpected error
+			err = errors.Wrap(err, "error when marshaling broadcast message")
+			return
+		}
+		t := broadcast.GetTimestamp().AsTime()
+		latency = time.Since(t).Nanoseconds() / time.Millisecond.Nanoseconds()
+		pMsg, err = goproto.TypifyRPCMsg(broadcast.MsgType, broadcast.MsgBody)
+		if err != nil {
+			err = errors.Wrap(err, "error when typifying broadcast message")
+			return
+		}
+		msgType = broadcast.MsgType
+	}
+	// TODO: skip signature verification for actions
+	p.broadcastInboundHandler(ctx, p.chainID, peerID, pMsg)
+	p.qosMetrics.updateRecvBroadcast(time.Now())
+	return
+}
+
+// validEnvelopeSize bounds retained unknown fields and total encoded overhead.
+func validEnvelopeSize(envelope proto.Message, timestamp *timestamppb.Timestamp, rawSize, bodySize int) bool {
+	if rawSize < bodySize || rawSize-bodySize > maxEnvelopeOverheadBytes {
+		return false
+	}
+	unknownSize := len(envelope.ProtoReflect().GetUnknown())
+	if unknownSize > maxEnvelopeUnknownBytes {
+		return false
+	}
+	return timestamp == nil || len(timestamp.ProtoReflect().GetUnknown()) <= maxEnvelopeUnknownBytes-unknownSize
+}
+
+// validateBroadcast attributes bans to the authenticated publisher, not the forwarding peer.
+func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.Message, selfID string, allowType func(iotexrpc.MessageType) bool) (res pubsub.ValidationResult) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.L().Error("panic recovered in broadcast validator", zap.Any("panic", r), zap.String("peer", pid.String()), zap.Stack("stack"))
+			res = pubsub.ValidationReject
+		}
+	}()
+	if p.isPeerBlocked(msg.GetFrom().String()) {
+		return pubsub.ValidationReject
+	}
+	var broadcast iotexrpc.BroadcastMsg
+	if err := proto.Unmarshal(msg.Data, &broadcast); err != nil {
+		log.L().Debug("error when unmarshaling broadcast message", zap.Error(err))
+		return pubsub.ValidationReject
+	}
+	if !validEnvelopeSize(&broadcast, broadcast.Timestamp, len(msg.Data), len(broadcast.MsgBody)) {
+		return pubsub.ValidationReject
+	}
+	if broadcast.ChainId != p.chainID {
+		log.L().Debug("chain ID mismatch", zap.Uint32("received", broadcast.ChainId), zap.Uint32("expecting", p.chainID))
+		return pubsub.ValidationReject
+	}
+	if allowType != nil && !allowType(broadcast.MsgType) {
+		log.L().Debug("unexpected message type for topic", zap.Int("type", int(broadcast.MsgType)))
+		return pubsub.ValidationReject
+	}
+	// BLOCK_REQUEST carries the BlockSync control message. Bound total wire size
+	// before decoding control message bodies.
+	switch broadcast.MsgType {
+	case iotexrpc.MessageType_NODE_INFO_REQUEST, iotexrpc.MessageType_NODE_INFO, iotexrpc.MessageType_BLOCK_REQUEST,
+		iotexrpc.MessageType_ACTION_HASH, iotexrpc.MessageType_ACTION_REQUEST, iotexrpc.MessageType_TEST:
+		if len(broadcast.MsgBody) > maxControlBroadcastBytes || len(msg.Data) > maxControlBroadcastBytes {
+			return pubsub.ValidationReject
+		}
+	}
+	if pid.String() == selfID {
+		return pubsub.ValidationAccept
+	}
+	pMsg, err := goproto.TypifyRPCMsg(broadcast.MsgType, broadcast.MsgBody)
+	if err != nil {
+		log.L().Debug("error when typifying broadcast message", zap.Error(err))
+		return pubsub.ValidationReject
+	}
+	// dedup message
+	if p.duplicateActions(&broadcast) {
+		log.L().Debug("duplicate msg", zap.Int("type", int(broadcast.MsgType)))
+		return pubsub.ValidationIgnore
+	}
+	ignore, err := p.validatorBroadcastInbound(pMsg)
+	if errors.Is(err, scheme.ErrDuplicateConsensusBroadcast) {
+		return pubsub.ValidationIgnore
+	}
+	if err != nil {
+		log.L().Debug("error when validating broadcast message", zap.Error(err))
+		return pubsub.ValidationReject
+	}
+	if ignore {
+		log.L().Debug("invalid broadcast message")
+		return pubsub.ValidationIgnore
+	}
+	// Large payloads are decoded again on delivery instead of being retained.
+	switch broadcast.MsgType {
+	case iotexrpc.MessageType_CONSENSUS, iotexrpc.MessageType_BLOCK, iotexrpc.MessageType_BUNDLE, iotexrpc.MessageType_ACTIONS:
+	default:
+		if len(msg.Data) > maxRPCCacheEntryBytes {
+			return pubsub.ValidationAccept
+		}
+		p.caches.Add(hash.Hash256b(msg.Data), &cacheValue{
+			msgType:   broadcast.MsgType,
+			message:   pMsg,
+			timestamp: time.Now(),
+		}, len(msg.Data))
+	}
+	return pubsub.ValidationAccept
+}
+
+// handleUnicastInbound is the ingress callback after startup readiness.
+func (p *agent) handleUnicastInbound(ctx context.Context, peerInfo peer.AddrInfo, data []byte) (err error) {
+	var (
+		unicast iotexrpc.UnicastMsg
+		peerID  = peerInfo.ID.String()
+		latency int64
+	)
+	defer func() {
+		status := _successStr
+		if err != nil {
+			status = _failureStr
+		}
+		// unicast.MsgType is still unvalidated on the error paths below
+		label := msgTypeLabel(unicast.MsgType)
+		_p2pMsgCounter.WithLabelValues("unicast", label, "in", status).Inc()
+		_p2pMsgLatency.WithLabelValues("unicast", label, status).Observe(float64(latency))
+	}()
+	if p.isPeerBlocked(peerID) {
+		err = errors.Errorf("peer %s is blocked", peerID)
+		return
+	}
+	if !p.allowUnicastPeer(peerID) {
+		err = errors.Errorf("unicast rate limit exceeded for peer %s", peerID)
+		return
+	}
+	if err = proto.Unmarshal(data, &unicast); err != nil {
+		err = errors.Wrap(err, "error when marshaling unicast message")
+		return
+	}
+	if !validEnvelopeSize(&unicast, unicast.Timestamp, len(data), len(unicast.MsgBody)) {
+		return errors.New("unicast envelope exceeds size limits")
+	}
+	// Match broadcast admission before decoding control message bodies.
+	// BLOCK_REQUEST carries the BlockSync control message.
+	switch unicast.MsgType {
+	case iotexrpc.MessageType_CONSENSUS:
+		return errors.New("consensus messages are not allowed over unicast")
+	case iotexrpc.MessageType_NODE_INFO_REQUEST, iotexrpc.MessageType_NODE_INFO, iotexrpc.MessageType_BLOCK_REQUEST,
+		iotexrpc.MessageType_ACTION_HASH, iotexrpc.MessageType_ACTION_REQUEST, iotexrpc.MessageType_TEST:
+		if len(unicast.MsgBody) > maxControlBroadcastBytes || len(data) > maxControlBroadcastBytes {
+			return errors.New("unicast control message envelope exceeds 64 KiB")
+		}
+	}
+	msg, err := goproto.TypifyRPCMsg(unicast.MsgType, unicast.MsgBody)
+	if err != nil {
+		err = errors.Wrap(err, "error when typifying unicast message")
+		return
+	}
+	if unicast.ChainId != p.chainID {
+		err = errors.Errorf("chain ID mismatch, received %d, expecting %d", unicast.ChainId, p.chainID)
+		return
+	}
+
+	t := unicast.GetTimestamp().AsTime()
+	latency = time.Since(t).Nanoseconds() / time.Millisecond.Nanoseconds()
+
+	p.unicastInboundAsyncHandler(ctx, unicast.ChainId, peerInfo, msg)
+	p.qosMetrics.updateRecvUnicast(peerID, time.Now())
+	return
+}
+
 func (p *agent) BlockPeer(pidStr string) {
 	pid, err := peer.Decode(pidStr)
 	if err != nil {
 		return
 	}
-	p.host.BlockPeer(pid)
+	p.blockedPeersMu.Lock()
+	if p.blockedPeers == nil {
+		p.blockedPeers = make(map[string]time.Time)
+	}
+	now := time.Now()
+	// Reclaim expired bans without shortening any active ban's TTL.
+	for key, expiry := range p.blockedPeers {
+		if !now.Before(expiry) {
+			delete(p.blockedPeers, key)
+		}
+	}
+	if _, exists := p.blockedPeers[pid.String()]; !exists && len(p.blockedPeers) >= _blockedPeerCacheSize {
+		log.L().Warn("blocked peer cache is full of active bans; skipping cached ban", zap.String("peer", pid.String()))
+	} else {
+		p.blockedPeers[pid.String()] = now.Add(_blockedPeerTTL)
+	}
+	p.blockedPeersMu.Unlock()
+	if p.host != nil {
+		p.host.BlockPeer(pid)
+	}
+}
+
+func (p *agent) isPeerBlocked(pidStr string) bool {
+	p.blockedPeersMu.Lock()
+	defer p.blockedPeersMu.Unlock()
+	expiry, ok := p.blockedPeers[pidStr]
+	if !ok {
+		return false
+	}
+	if !time.Now().Before(expiry) {
+		delete(p.blockedPeers, pidStr)
+		return false
+	}
+	return true
+}
+
+// grantSyncCredit lets the peer answer a BlockSync request for [start, end]
+// without being rate limited: one credit per requested height. A sync round
+// asks one peer for up to bufferSize blocks at once (400 on mainnet), far more
+// than the per-peer burst, so without credits honest responses are dropped and
+// the node waits a whole sync interval to ask again.
+func (p *agent) grantSyncCredit(pidStr string, start, end uint64) {
+	if end < start {
+		return
+	}
+	n := uint64(_maxSyncCreditsPerPeer)
+	if end-start < n {
+		n = end - start + 1
+	}
+	now := time.Now()
+	p.unicastLimiterMu.Lock()
+	defer p.unicastLimiterMu.Unlock()
+	var c syncCredit
+	if val, ok := p.syncCredits.Get(pidStr); ok {
+		if c = val.(syncCredit); !now.Before(c.expiry) {
+			c = syncCredit{}
+		}
+	}
+	c.remaining = min(c.remaining+n, _maxSyncCreditsPerPeer)
+	c.expiry = now.Add(_syncCreditTTL)
+	p.syncCredits.Add(pidStr, c)
+}
+
+// takeSyncCredit consumes one credit granted by grantSyncCredit. Any unicast
+// message from the peer consumes it, whatever its type, so a peer this node
+// asked for n blocks can send at most n messages past the limiter before it is
+// rate limited like any other peer.
+func (p *agent) takeSyncCredit(pidStr string) bool {
+	p.unicastLimiterMu.Lock()
+	defer p.unicastLimiterMu.Unlock()
+	val, ok := p.syncCredits.Get(pidStr)
+	if !ok {
+		return false
+	}
+	c := val.(syncCredit)
+	if c.remaining == 0 || !time.Now().Before(c.expiry) {
+		p.syncCredits.Remove(pidStr)
+		return false
+	}
+	if c.remaining--; c.remaining == 0 {
+		p.syncCredits.Remove(pidStr)
+	} else {
+		p.syncCredits.Add(pidStr, c)
+	}
+	return true
+}
+
+func (p *agent) allowUnicastPeer(pidStr string) bool {
+	if !p.cfg.EnableRateLimit {
+		return true
+	}
+	// Responses this node asked for skip both limiters: they are bounded by
+	// the requests it sent, not by the peer.
+	if p.takeSyncCredit(pidStr) {
+		return true
+	}
+	// Check per-peer quota BEFORE deducting from the shared global limiter so a
+	// single flooding peer cannot exhaust global tokens and starve honest peers.
+	if p.unicastPeerLimiters != nil {
+		p.unicastLimiterMu.Lock()
+		val, ok := p.unicastPeerLimiters.Get(pidStr)
+		var limiter *rate.Limiter
+		if ok {
+			limiter = val.(*rate.Limiter)
+		} else {
+			globalAvg := p.cfg.RateLimit.GlobalUnicastAvg
+			globalBurst := p.cfg.RateLimit.GlobalUnicastBurst
+			if globalAvg <= 0 {
+				globalAvg = p2p.DefaultRatelimitConfig.GlobalUnicastAvg
+			}
+			if globalBurst <= 0 {
+				globalBurst = p2p.DefaultRatelimitConfig.GlobalUnicastBurst
+			}
+			perPeerAvg := max(1, globalAvg/4)
+			perPeerBurst := max(1, globalBurst/4)
+			limiter = rate.NewLimiter(rate.Limit(perPeerAvg), perPeerBurst)
+			p.unicastPeerLimiters.Add(pidStr, limiter)
+		}
+		p.unicastLimiterMu.Unlock()
+		if !limiter.Allow() {
+			return false
+		}
+	}
+	if p.unicastGlobalLimiter != nil && !p.unicastGlobalLimiter.Allow() {
+		return false
+	}
+	return true
 }
 
 // BuildReport builds a report of p2p agent
@@ -721,19 +991,22 @@ func (p *agent) ReceiveBlock(blk *block.Block) error {
 }
 
 func (p *agent) connectBootNode(ctx context.Context) error {
-	if len(p.cfg.BootstrapNodes) == 0 {
+	if len(p.bootNodeAddr) == 0 {
 		return nil
 	}
-	var errNum, connNum, desiredConnNum int
-	conn := make(chan struct{}, len(p.cfg.BootstrapNodes))
-	connErrChan := make(chan error, len(p.cfg.BootstrapNodes))
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	host := p.host
+	conn := make(chan struct{}, len(p.bootNodeAddr))
+	connErrChan := make(chan error, len(p.bootNodeAddr))
 
 	// try to connect to all bootstrap node beside itself.
 	for i := range p.bootNodeAddr {
 		bootAddr := p.bootNodeAddr[i]
 		go func() {
 			if err := exponentialRetry(
-				func() error { return p.host.ConnectWithMultiaddr(ctx, bootAddr) },
+				ctx,
+				func() error { return host.ConnectWithMultiaddr(ctx, bootAddr) },
 				_dialRetryInterval,
 				_numDialRetries,
 			); err != nil {
@@ -746,22 +1019,24 @@ func (p *agent) connectBootNode(ctx context.Context) error {
 		}()
 	}
 
-	// wait until half+1 bootnodes get connected
-	desiredConnNum = len(p.bootNodeAddr)/2 + 1
-	for {
+	return waitForBootNodes(ctx, len(p.bootNodeAddr), conn, connErrChan)
+}
+
+func waitForBootNodes(ctx context.Context, total int, conn <-chan struct{}, connErr <-chan error) error {
+	desiredConnNum := total/2 + 1
+	var errNum, connNum int
+	for connNum < desiredConnNum {
 		select {
-		case err := <-connErrChan:
+		case <-ctx.Done():
+			return ctx.Err()
+		case err := <-connErr:
 			log.L().Info("Connection failed.", zap.Error(err))
 			errNum++
-			if errNum == len(p.bootNodeAddr) {
-				return errors.New("failed to connect to any bootstrap node")
+			if total-errNum < desiredConnNum {
+				return errors.New("failed to connect to enough bootstrap nodes")
 			}
 		case <-conn:
 			connNum++
-		}
-		// can add more condition later
-		if connNum >= desiredConnNum {
-			break
 		}
 	}
 	return nil
@@ -801,14 +1076,23 @@ func convertAppMsg(msg proto.Message) (iotexrpc.MessageType, []byte, error) {
 	return msgType, msgBody, nil
 }
 
-func exponentialRetry(f func() error, retryInterval time.Duration, numRetries int) (err error) {
+func exponentialRetry(ctx context.Context, f func() error, retryInterval time.Duration, numRetries int) (err error) {
 	for i := 0; i < numRetries; i++ {
+		if err = ctx.Err(); err != nil {
+			return
+		}
 		if err = f(); err == nil {
 			return
 		}
 		// expected during cold start (e.g. bootnode not yet reachable), will retry
 		log.L().Warn("Error happens, will retry.", zap.Error(err))
-		time.Sleep(retryInterval)
+		timer := time.NewTimer(retryInterval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 		retryInterval *= 2
 	}
 	return

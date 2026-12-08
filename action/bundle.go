@@ -1,12 +1,14 @@
 package action
 
 import (
-	"github.com/iotexproject/iotex-core/v2/pkg/util/byteutil"
+	"math"
 
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/pkg/errors"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/iotexproject/iotex-core/v2/pkg/util/byteutil"
 )
 
 // Bundle represents a collection of actions or items grouped together.
@@ -137,7 +139,11 @@ func (b *Bundle) Gas() uint64 {
 
 	var totalGas uint64
 	for _, item := range b.items {
-		totalGas += item.Gas()
+		g := item.Gas()
+		if totalGas > math.MaxUint64-g {
+			return math.MaxUint64
+		}
+		totalGas += g
 	}
 	return totalGas
 }
@@ -150,4 +156,16 @@ func (b *Bundle) ForEach(f func(item *SealedEnvelope) error) error {
 		}
 	}
 	return nil
+}
+
+// ByteSize returns the total serialized size of the actions in the bundle.
+func (b *Bundle) ByteSize() int {
+	if b == nil {
+		return 0
+	}
+	var size int
+	for _, item := range b.items {
+		size += proto.Size(item.Proto())
+	}
+	return size
 }

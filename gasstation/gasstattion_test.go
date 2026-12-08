@@ -8,12 +8,16 @@ package gasstation
 import (
 	"context"
 	"fmt"
+	"math"
 	"math/big"
 	"testing"
 	"time"
 
+	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
@@ -284,17 +288,159 @@ func prepareBlocks(r *require.Assertions, cases []testActionGas) map[uint64]*blo
 	return blocks
 }
 
-func TestFeesPercentiles(t *testing.T) {
-	r := require.New(t)
-	fees := make([]*big.Int, 10)
-	for i := range fees {
-		fees[i] = big.NewInt(int64(i + 1))
+func TestFeeHistoryOrderingAndCache(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	bc := mock_blockchain.NewMockBlockchain(ctrl)
+	dao := mock_blockdao.NewMockBlockDAO(ctrl)
+	g := genesis.TestDefault()
+	bc.EXPECT().Genesis().Return(g).AnyTimes()
+	gs := NewGasStation(bc, dao, DefaultConfig)
+	blocks := make(map[uint64]*block.Block)
+	for height := uint64(1); height <= 3; height++ {
+		blk, err := block.NewBuilder(block.RunnableActions{}).SetHeight(height).
+			SetGasUsed(height * 100).SetBaseFee(new(big.Int).SetUint64(height)).
+			SetBlobGasUsed(height * 131072).SetExcessBlobGas(height * 10000000).
+			SignAndBuild(identityset.PrivateKey(0))
+		require.NoError(t, err)
+		blocks[height] = &blk
+		dao.EXPECT().GetBlockByHeight(height).Return(&blk, nil).AnyTimes()
+		receipts := []*action.Receipt{
+			(&action.Receipt{GasConsumed: 90}).AddTransactionLogs(&action.TransactionLog{Type: iotextypes.TransactionLogType_PRIORITY_FEE, Amount: new(big.Int).SetUint64(180 * height)}),
+			(&action.Receipt{GasConsumed: 10}).AddTransactionLogs(&action.TransactionLog{Type: iotextypes.TransactionLogType_PRIORITY_FEE, Amount: new(big.Int).SetUint64(100 * height)}),
+			{GasConsumed: 0},
+		}
+		dao.EXPECT().GetReceipts(height).Return(receipts, nil).Times(1)
 	}
-	got := feesPercentiles(fees, []float64{0, 25, 50, 75, 100})
-	r.Equal([]*big.Int{big.NewInt(1), big.NewInt(3), big.NewInt(6), big.NewInt(8), big.NewInt(10)}, got)
+	for pass := 0; pass < 3; pass++ {
+		oldest, rewards, baseFees, ratios, blobFees, blobRatios, err := gs.FeeHistory(context.Background(), 3, 3, []float64{0, 50, 90, 100})
+		require.NoError(t, err)
+		require.EqualValues(t, 1, oldest)
+		for i := 0; i < 3; i++ {
+			require.Equal(t, big.NewInt(int64(i+1)), baseFees[i])
+			require.Equal(t, float64((i+1)*100)/float64(g.BlockGasLimitByHeight(uint64(i+1))), ratios[i])
+			require.Equal(t, protocol.CalcBlobFee(blocks[uint64(i+1)].ExcessBlobGas()), blobFees[i])
+			require.Equal(t, float64((i+1)*131072)/float64(action.MaxBlobGasPerBlock), blobRatios[i])
+			require.Equal(t, []*big.Int{big.NewInt(int64(2 * (i + 1))), big.NewInt(int64(2 * (i + 1))), big.NewInt(int64(2 * (i + 1))), big.NewInt(int64(10 * (i + 1)))}, rewards[i])
+		}
+		require.Len(t, baseFees, 4)
+		last := blocks[3]
+		require.Equal(t, protocol.CalcBaseFee(g.Blockchain, &protocol.TipInfo{Height: 3, GasUsed: last.GasUsed(), BaseFee: last.BaseFee()}), baseFees[3])
+		require.Equal(t, protocol.CalcBlobFee(protocol.CalcExcessBlobGas(last.ExcessBlobGas(), last.BlobGasUsed())), blobFees[3])
+		for _, fee := range baseFees {
+			if fee != nil {
+				fee.SetInt64(999)
+			}
+		}
+		for _, fee := range blobFees {
+			fee.SetInt64(999)
+		}
+		for _, row := range rewards {
+			for _, fee := range row {
+				fee.SetInt64(999)
+			}
+		}
+	}
+}
 
-	got = feesPercentiles(nil, []float64{10, 90})
-	r.Equal([]*big.Int{big.NewInt(0), big.NewInt(0)}, got)
+func TestFeesPercentilesEmpty(t *testing.T) {
+	require.Equal(t, []*big.Int{big.NewInt(0), big.NewInt(0)}, feesPercentiles(nil, []float64{0, 100}))
+}
+
+func TestFeeHistoryPercentileLimit(t *testing.T) {
+	for _, count := range []int{100, 101} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			bc := mock_blockchain.NewMockBlockchain(ctrl)
+			dao := mock_blockdao.NewMockBlockDAO(ctrl)
+			gs := NewGasStation(bc, dao, DefaultConfig)
+			percentiles := make([]float64, count)
+			for i := range percentiles {
+				percentiles[i] = float64(i)
+			}
+			if count == 100 {
+				bc.EXPECT().Genesis().Return(genesis.TestDefault())
+				dao.EXPECT().GetBlockByHeight(uint64(1)).Return(&block.Block{}, nil)
+				dao.EXPECT().GetReceipts(uint64(1)).Return(nil, nil)
+			}
+			_, rewards, _, _, _, _, err := gs.FeeHistory(context.Background(), 1, 1, percentiles)
+			if count > 100 {
+				require.Equal(t, codes.InvalidArgument, status.Code(err))
+				require.Equal(t, "reward percentile count must not exceed 100", status.Convert(err).Message())
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, rewards, 1)
+			require.Len(t, rewards[0], count)
+		})
+	}
+}
+
+func TestFeesPercentilesAscending(t *testing.T) {
+	fees := []gasReward{
+		{tip: big.NewInt(2), gas: 10},
+		{tip: big.NewInt(5), gas: 20},
+		{tip: big.NewInt(9), gas: 30},
+		{tip: big.NewInt(15), gas: 40},
+	}
+	percentiles := []float64{0, 10, 11, 30, 31, 60, 61, 99, 100}
+	want := []*big.Int{
+		big.NewInt(2), big.NewInt(2), big.NewInt(5), big.NewInt(5),
+		big.NewInt(9), big.NewInt(9), big.NewInt(15), big.NewInt(15), big.NewInt(15),
+	}
+	require.Equal(t, want, feesPercentiles(fees, percentiles))
+}
+
+func TestFeeHistoryLastBlockZero(t *testing.T) {
+	for _, blocks := range []uint64{0, 1, 1024, math.MaxUint64} {
+		t.Run(fmt.Sprint(blocks), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			bc := mock_blockchain.NewMockBlockchain(ctrl)
+			dao := mock_blockdao.NewMockBlockDAO(ctrl)
+			gs := NewGasStation(bc, dao, DefaultConfig)
+			oldest, rewards, baseFees, ratios, blobFees, blobRatios, err := gs.FeeHistory(context.Background(), blocks, 0, []float64{0, 100})
+			require.NoError(t, err)
+			require.Zero(t, oldest)
+			require.Nil(t, rewards)
+			require.Nil(t, baseFees)
+			require.Nil(t, ratios)
+			require.Nil(t, blobFees)
+			require.Nil(t, blobRatios)
+		})
+	}
+}
+
+func TestSuggestGasPriceReceiptsAndRange(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		price *big.Int
+		gas   uint64
+		want  uint64
+	}{
+		{"receipt load", big.NewInt(100), 100, 110},
+		{"price range", new(big.Int).Lsh(big.NewInt(1), 64), 100, math.MaxUint64},
+		{"adjustment range", new(big.Int).SetUint64(math.MaxUint64), 100, math.MaxUint64},
+		{"adjustment before saturation", new(big.Int).Lsh(big.NewInt(1), 64), 1, 16602069666338596455},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			bc := mock_blockchain.NewMockBlockchain(ctrl)
+			dao := mock_blockdao.NewMockBlockDAO(ctrl)
+			g := genesis.TestDefault()
+			g.BlockGasLimit = 100
+			bc.EXPECT().Genesis().Return(g)
+			bc.EXPECT().TipHeight().Return(uint64(1))
+			act, err := action.SignedTransfer(identityset.Address(1).String(), identityset.PrivateKey(0), 1, big.NewInt(0), nil, 100, tc.price)
+			require.NoError(t, err)
+			blk := &block.Block{Body: block.Body{Actions: []*action.SealedEnvelope{act}}}
+			dao.EXPECT().GetBlockByHeight(uint64(1)).Return(blk, nil)
+			dao.EXPECT().GetReceipts(uint64(1)).Return([]*action.Receipt{{GasConsumed: tc.gas}}, nil)
+			cfg := DefaultConfig
+			cfg.DefaultGas = 1
+			price, err := NewGasStation(bc, dao, cfg).SuggestGasPrice()
+			require.NoError(t, err)
+			require.Equal(t, tc.want, price)
+		})
+	}
 }
 
 func TestFeeHistoryBlobSunset(t *testing.T) {

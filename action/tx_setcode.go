@@ -74,16 +74,16 @@ func (tx *SetCodeTx) fromProto(pb *iotextypes.ActionCore) error {
 		tipCap *big.Int
 	)
 	if feeCapStr := pb.GetGasFeeCap(); len(feeCapStr) > 0 {
-		v, ok := big.NewInt(0).SetString(feeCapStr, 10)
+		v, ok := new(big.Int).SetString(feeCapStr, 10)
 		if !ok {
-			return errors.Errorf("invalid feeCap %s", feeCapStr)
+			return errors.Errorf("invalid feeCap %s", formatDecimalForErr(feeCapStr))
 		}
 		feeCap = v
 	}
 	if tipCapStr := pb.GetGasTipCap(); len(tipCapStr) > 0 {
-		v, ok := big.NewInt(0).SetString(tipCapStr, 10)
+		v, ok := new(big.Int).SetString(tipCapStr, 10)
 		if !ok {
-			return errors.Errorf("invalid tipCap %s", tipCapStr)
+			return errors.Errorf("invalid tipCap %s", formatDecimalForErr(tipCapStr))
 		}
 		tipCap = v
 	}
@@ -92,8 +92,16 @@ func (tx *SetCodeTx) fromProto(pb *iotextypes.ActionCore) error {
 	tx.chainID = pb.GetChainID()
 	tx.gasFeeCap = feeCap
 	tx.gasTipCap = tipCap
-	tx.accessList = fromAccessListProto(pb.GetAccessList())
+	accessList, err := fromAccessListProto(pb.GetAccessList())
+	if err != nil {
+		return err
+	}
+	tx.accessList = accessList
+	tx.authList = nil
 	for _, authProto := range pb.GetSetCodeAuthList() {
+		if authProto == nil {
+			return errors.Wrap(ErrInvalidProto, "nil set code authorization")
+		}
 		auth := types.SetCodeAuthorization{
 			ChainID: *uint256.NewInt(uint64(authProto.ChainID)),
 			Address: common.BytesToAddress(authProto.Address),

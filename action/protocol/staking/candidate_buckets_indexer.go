@@ -137,12 +137,11 @@ func (cbi *CandidatesBucketsIndexer) GetCandidates(height uint64, offset, limit 
 	if err := proto.Unmarshal(ret, candidateList); err != nil {
 		return nil, height, err
 	}
-	length := uint32(len(candidateList.Candidates))
-	if offset >= length {
+	start, end, ok := pageBounds(len(candidateList.Candidates), offset, limit)
+	if !ok {
 		return &iotextypes.CandidateListV2{}, height, nil
 	}
-	end := min(offset+limit, uint32(len(candidateList.Candidates)))
-	candidateList.Candidates = candidateList.Candidates[offset:end]
+	candidateList.Candidates = candidateList.Candidates[start:end]
 	// fill id if it's empty for backward compatibility
 	for i := range candidateList.Candidates {
 		if candidateList.Candidates[i].Id == "" {
@@ -183,13 +182,25 @@ func (cbi *CandidatesBucketsIndexer) GetBuckets(height uint64, offset, limit uin
 	if err := proto.Unmarshal(ret, buckets); err != nil {
 		return nil, height, err
 	}
-	length := uint32(len(buckets.Buckets))
-	if offset >= length {
+	start, end, ok := pageBounds(len(buckets.Buckets), offset, limit)
+	if !ok {
 		return &iotextypes.VoteBucketList{}, height, nil
 	}
-	end := min(offset+limit, uint32(len(buckets.Buckets)))
-	buckets.Buckets = buckets.Buckets[offset:end]
+	buckets.Buckets = buckets.Buckets[start:end]
 	return buckets, height, nil
+}
+
+// pageBounds returns the [start, end) slice bounds of the page described by
+// offset and limit within a list of the given length. ok is false when offset
+// is at or beyond the end of the list. The bounds are computed in uint64. A
+// zero limit yields an empty page (start == end).
+func pageBounds(length int, offset, limit uint32) (start, end uint64, ok bool) {
+	total := uint64(length)
+	start = uint64(offset)
+	if start >= total {
+		return 0, 0, false
+	}
+	return start, min(start+uint64(limit), total), true
 }
 
 func (cbi *CandidatesBucketsIndexer) putToIndexer(ns string, height uint64, data []byte) error {

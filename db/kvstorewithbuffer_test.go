@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"path/filepath"
 	"testing"
 
 	"github.com/pkg/errors"
@@ -604,4 +605,37 @@ func TestScanRangeBoundedBaseScanDifferential(t *testing.T) {
 		}
 		r.Equal(want, base.lastLimit(t), "iter %d: pushed-down limit (limit=%d d=%d)", iter, limit, d)
 	}
+}
+
+func TestBufferedFilterWrites(t *testing.T) {
+	cfg := DefaultConfig
+	cfg.DbPath = filepath.Join(t.TempDir(), "filter.db")
+	store := NewBoltDB(cfg)
+	require.NoError(t, store.Start(context.Background()))
+	defer store.Stop(context.Background())
+	for _, key := range []string{"a", "b", "c", "d"} {
+		require.NoError(t, store.Put("ns", []byte(key), []byte("match")))
+	}
+	flusher, err := NewKVStoreFlusher(store, batch.NewCachedBatch())
+	require.NoError(t, err)
+	buffered := flusher.KVStoreWithBuffer()
+	require.NoError(t, buffered.Put("ns", []byte("a"), []byte("other")))
+	require.NoError(t, buffered.Delete("ns", []byte("b")))
+	require.NoError(t, buffered.Put("ns", []byte("c"), []byte("match")))
+	require.NoError(t, buffered.Put("ns", []byte("c"), []byte("other")))
+	require.NoError(t, buffered.Put("ns", []byte("e"), []byte("match")))
+	require.NoError(t, buffered.Delete("ns", []byte("e")))
+	require.NoError(t, buffered.Put("ns", []byte("e"), []byte("match")))
+	cond := func(_, v []byte) bool { return bytes.Equal(v, []byte("match")) }
+	keys, values, err := buffered.Filter("ns", cond, []byte("a"), []byte("d"))
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{[]byte("d")}, keys)
+	require.Equal(t, [][]byte{[]byte("match")}, values)
+	keys, _, err = buffered.Filter("ns", cond, []byte("e"), nil)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{[]byte("e")}, keys)
+	require.NoError(t, buffered.Put("new", []byte("a"), []byte("match")))
+	keys, _, err = buffered.Filter("new", cond, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{[]byte("a")}, keys)
 }

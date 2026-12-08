@@ -104,6 +104,9 @@ func (backend *contractBackend) Deploy(callMsg *ethereum.CallMsg) (address.Addre
 		return nil, errors.Wrap(err, "failed to prepare EVM for contract deployment")
 	}
 	ret, addr, leftGas, err := evm.Create(vm.AccountRef(callMsg.From), callMsg.Data, callMsg.Gas, uint256.MustFromBig(callMsg.Value), true)
+	if stateErr := backend.intraBlockState.Error(); stateErr != nil {
+		return nil, stateErr
+	}
 	if err != nil {
 		if errors.Is(err, vm.ErrExecutionReverted) {
 			revertMsg, msgErr := iotexevm.ExtractRevertMessage(ret)
@@ -140,6 +143,9 @@ func (backend *contractBackend) StorageAt(addr common.Address, slot common.Hash)
 	stateKey := erigonComm.BytesToHash(slot.Bytes())
 	stateVal := new(uint256.Int)
 	backend.intraBlockState.GetState(erigonComm.BytesToAddress(addr.Bytes()), &stateKey, stateVal)
+	if err := backend.intraBlockState.Error(); err != nil {
+		return nil, err
+	}
 	return stateVal.PaddedBytes(32), nil
 }
 
@@ -242,13 +248,16 @@ func (backend *contractBackend) prepare(intra evmtypes.IntraBlockState) (*vm.EVM
 	return evm, nil
 }
 
-func (backend *contractBackend) call(callMsg *ethereum.CallMsg, intra evmtypes.IntraBlockState) ([]byte, error) {
+func (backend *contractBackend) call(callMsg *ethereum.CallMsg, intra *erigonstate.IntraBlockState) ([]byte, error) {
 	evm, err := backend.prepare(intra)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to prepare EVM for contract call")
 	}
 	t := time.Now()
 	ret, gasLeft, err := evm.Call(vm.AccountRef(callMsg.From), erigonComm.Address(*callMsg.To), callMsg.Data, callMsg.Gas, uint256.MustFromBig(callMsg.Value), true)
+	if stateErr := intra.Error(); stateErr != nil {
+		return nil, stateErr
+	}
 	if err != nil {
 		// Check if it's a revert error and extract the revert message
 		if errors.Is(err, vm.ErrExecutionReverted) {
@@ -302,23 +311,25 @@ func (sr *intraStateReader) ReadAccountData(address erigonComm.Address) (*erigon
 		acc.Root = org.Root
 		acc.PrevIncarnation = org.PrevIncarnation
 	}
-	return acc, nil
+	return acc, sr.intra.Error()
 }
 
 func (sr *intraStateReader) ReadAccountStorage(address erigonComm.Address, incarnation uint64, key *erigonComm.Hash) ([]byte, error) {
 	value := new(uint256.Int)
 	sr.intra.GetState(address, key, value)
-	return value.Bytes(), nil
+	return value.Bytes(), sr.intra.Error()
 }
 
 func (sr *intraStateReader) ReadAccountCode(address erigonComm.Address, incarnation uint64, codeHash erigonComm.Hash) ([]byte, error) {
 	code := sr.intra.GetCode(address)
-	return code, nil
+	return code, sr.intra.Error()
 }
 func (sr *intraStateReader) ReadAccountCodeSize(address erigonComm.Address, incarnation uint64, codeHash erigonComm.Hash) (int, error) {
-	return len(sr.intra.GetCode(address)), nil
+	size := len(sr.intra.GetCode(address))
+	return size, sr.intra.Error()
 }
 
 func (sr *intraStateReader) ReadAccountIncarnation(address erigonComm.Address) (uint64, error) {
-	return sr.intra.GetIncarnation(address), nil
+	incarnation := sr.intra.GetIncarnation(address)
+	return incarnation, sr.intra.Error()
 }

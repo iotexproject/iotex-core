@@ -340,11 +340,19 @@ func setPrecompiles(evm *vm.EVM, disableBlobAndKZG bool) {
 	// same rules NewEVM used to build the EVM's default precompile table
 	rules := evm.ChainConfig().Rules(evm.Context.BlockNumber, evm.Context.Random != nil, evm.Context.Time)
 	precompiles := vm.ActivePrecompiledContracts(rules)
+	if disableKZGPrecompile(precompiles) {
+		evm.SetPrecompiles(precompiles)
+	}
+}
+
+// disableKZGPrecompile replaces 0x0a in precompiles with disabledKZGPrecompile
+// and reports whether it was present.
+func disableKZGPrecompile(precompiles vm.PrecompiledContracts) bool {
 	if _, ok := precompiles[kzgPrecompileAddr]; !ok {
-		return
+		return false
 	}
 	precompiles[kzgPrecompileAddr] = disabledKZGPrecompile{}
-	evm.SetPrecompiles(precompiles)
+	return true
 }
 
 // HandleSystemContractCall handles system contract call
@@ -439,6 +447,8 @@ func ExecuteContract(
 		}
 	}
 
+	// only observes, see observeOriginWrittenBack
+	observeOriginWrittenBack(ctx, stateDB, ps)
 	if err := stateDB.CommitContracts(); err != nil {
 		return nil, nil, errors.Wrap(err, "failed to commit contracts to underlying db")
 	}
@@ -532,13 +542,16 @@ func NewSlotReader(ctx context.Context, sm protocol.StateManager) (*SlotReader, 
 	return &SlotReader{db: db}, nil
 }
 
-// GetSlot returns the 32-byte value stored at (contract, key). Never
-// panics: unset slots return a zero-filled slice. key must be 32 bytes;
+// GetSlot returns the 32-byte value stored at (contract, key). Unset
+// slots return a zero-filled slice with no error. key must be 32 bytes;
 // shorter keys are left-padded, longer keys are truncated to the last 32
 // bytes (matching common.BytesToHash).
-func (r *SlotReader) GetSlot(contract address.Address, key []byte) []byte {
+func (r *SlotReader) GetSlot(contract address.Address, key []byte) ([]byte, error) {
 	res := r.db.GetState(common.BytesToAddress(contract.Bytes()), common.BytesToHash(key))
-	return res[:]
+	if err := r.db.Error(); err != nil {
+		return nil, err
+	}
+	return res[:], nil
 }
 
 // ReadContractCode reads contract's code
@@ -741,7 +754,15 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 		g            = evmParams.genesis
 		remainingGas = evmParams.gas
 		chainConfig  = evmParams.chainConfig
+		rules        = chainConfig.Rules(evmParams.context.BlockNumber, g.IsSumatra(blockHeight), evmParams.context.Time)
 	)
+	// Prepare the access list before this tx writes any state, so that journal
+	// entries refer to the active list. The deposit below does not read or touch
+	// the access list of the statedb adapter that the EVM charges gas from, so
+	// gas and state are unchanged.
+	if rules.IsBerlin {
+		stateDB.Prepare(rules, evmParams.txCtx.Origin, evmParams.context.Coinbase, evmParams.contract, vm.ActivePrecompiles(rules), evmParams.accessList)
+	}
 	if err := securityDeposit(evmParams, stateDB, gasLimit); err != nil {
 		log.T(ctx).Warn("unexpected error: not enough security deposit", zap.Error(err),
 			log.Hex("actionHash", evmParams.actionCtx.ActionHash[:]))
@@ -753,6 +774,15 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 	)
 	evm := vm.NewEVM(evmParams.context, stateDB, chainConfig, evmParams.evmConfig)
 	evm.SetTxContext(evmParams.txCtx)
+	// bound the scrypt precompile on API simulations and on blocks this node
+	// produces; block validation and sync keep the stock precompile.
+	// Both guardScrypt and setPrecompiles replace the EVM's precompile table
+	// with a fresh copy, so the guard also applies the 0x0a sunset to the
+	// table it installs.
+	scrypt := guardScrypt(ctx, evm, evmParams.featureCtx.DisableBlobAndKZG)
+	if scrypt == nil {
+		setPrecompiles(evm, evmParams.featureCtx.DisableBlobAndKZG)
+	}
 	// during a traced simulation, register this EVM so the trace-timeout
 	// watchdog can abort opcode execution (see TraceCanceller); never set on
 	// the consensus path
@@ -781,12 +811,6 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 	traceGasChange(remainingGas, remainingGas-intriGas, tracing.GasChangeTxIntrinsicGas)
 	remainingGas -= intriGas
 
-	// Set up the initial access list
-	rules := chainConfig.Rules(evm.Context.BlockNumber, g.IsSumatra(evmParams.blkCtx.BlockHeight), evmParams.context.Time)
-	setPrecompiles(evm, evmParams.featureCtx.DisableBlobAndKZG)
-	if rules.IsBerlin {
-		stateDB.Prepare(rules, evmParams.txCtx.Origin, evmParams.context.Coinbase, evmParams.contract, vm.ActivePrecompiles(rules), evmParams.accessList)
-	}
 	if rules.IsPrague {
 		floorDataGas, err = action.FloorDataGas(evmParams.data)
 		if err != nil {
@@ -842,6 +866,13 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 
 		// process contract
 		ret, remainingGas, evmErr = evm.Call(executor, *evmParams.contract, evmParams.data, remainingGas, amount)
+	}
+	if scrypt.failsExecution() {
+		// in mint this producer leaves the action out of its block (other
+		// nodes still run it with the stock precompile when it comes in
+		// someone else's); a trace replay stops rather than go on from a
+		// state the chain never had
+		return nil, evmParams.gas, remainingGas, action.EmptyAddress, iotextypes.ReceiptStatus_Failure, errScryptOverBudget
 	}
 	if evmErr != nil {
 		log.T(ctx).Debug("evm error", zap.Error(evmErr), log.Hex("actionHash", evmParams.actionCtx.ActionHash[:]))

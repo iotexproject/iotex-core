@@ -13,6 +13,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/db/trie"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 	"github.com/iotexproject/iotex-core/v2/state"
+	"github.com/iotexproject/iotex-core/v2/systemcontracts"
 )
 
 type contractErigon struct {
@@ -49,6 +50,9 @@ func (c *contractErigon) GetState(key hash.Hash256) ([]byte, error) {
 }
 
 func (c *contractErigon) SetState(key hash.Hash256, value []byte) error {
+	if systemcontracts.IsSystemContractAddress(libcommon.Address(c.addr)) {
+		return nil
+	}
 	k := libcommon.Hash(key)
 	c.intra.SetState(libcommon.Address(c.addr), &k, *uint256.MustFromBig(big.NewInt(0).SetBytes(value)))
 	return nil
@@ -59,6 +63,9 @@ func (c *contractErigon) GetCode() ([]byte, error) {
 }
 
 func (c *contractErigon) SetCode(hash hash.Hash256, code []byte) {
+	if systemcontracts.IsSystemContractAddress(libcommon.Address(c.addr)) {
+		return
+	}
 	c.intra.SetCode(libcommon.Address(c.addr), code)
 }
 

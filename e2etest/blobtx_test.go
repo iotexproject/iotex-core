@@ -153,7 +153,7 @@ func TestBlobTx(t *testing.T) {
 				r.Len(resp.Blocks, 1)
 				blk := mustNoErr((&block.Deserializer{}).SetEvmNetworkID(test.cfg.Chain.EVMNetworkID).FromBlockProto(resp.Blocks[0].Block))
 				baseFee := blk.BaseFee()
-				transfer := act.Envelope.Action().(*action.Transfer)
+				transfer := blockTransfer(r, blk, act)
 				// check transaction logs
 				r.Equal([]*action.TransactionLog{
 					{
@@ -343,4 +343,23 @@ func TestBlobTxAndKZGSunset(t *testing.T) {
 	historical, err := (&block.Deserializer{}).SetEvmNetworkID(cfg.Chain.EVMNetworkID).FromBlockProto(raw.Blocks[0].Block)
 	r.NoError(err)
 	r.Equal(before.HashBlock(), historical.HashBlock())
+}
+
+// blockTransfer returns the transfer that blk carries for act. A TX_CONTAINER
+// envelope stays folded in the pool and in the caller's hands; the block
+// carries it unfolded.
+func blockTransfer(r *require.Assertions, blk *block.Block, act *action.SealedEnvelope) *action.Transfer {
+	h, err := act.Hash()
+	r.NoError(err)
+	for _, a := range blk.Actions {
+		ah, err := a.Hash()
+		r.NoError(err)
+		if ah == h {
+			transfer, ok := a.Envelope.Action().(*action.Transfer)
+			r.True(ok, "block carries %T for the action", a.Envelope.Action())
+			return transfer
+		}
+	}
+	r.Failf("action not in block", "%x", h)
+	return nil
 }
