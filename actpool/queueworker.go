@@ -7,7 +7,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/iotexproject/go-pkgs/cache/ttl"
 	"github.com/iotexproject/iotex-address/address"
@@ -33,7 +32,6 @@ type (
 	workerJob struct {
 		ctx context.Context
 		act *action.SealedEnvelope
-		rep bool
 		err chan error
 	}
 
@@ -88,7 +86,6 @@ func (worker *queueWorker) Handle(job workerJob) error {
 		sender          = act.SenderAddress().String()
 		actHash, _      = act.Hash()
 		intrinsicGas, _ = act.IntrinsicGas()
-		replace         = job.rep
 	)
 	defer span.End()
 
@@ -100,52 +97,48 @@ func (worker *queueWorker) Handle(job workerJob) error {
 	if err := worker.checkSelpWithState(act, nonce, balance); err != nil {
 		return err
 	}
-	// the caller-side check can race with other adds of the same sender;
-	// re-check here, as the counter is only updated on this worker
-	if worker.ap.blobValidator != nil {
-		if err := worker.ap.blobValidator.Validate(ctx, act); err != nil {
-			return err
-		}
-	}
-	if err := worker.putAction(sender, act, nonce, balance); err != nil {
+	if err := worker.putAction(ctx, sender, act, nonce, balance); err != nil {
 		return err
 	}
 
-	worker.ap.allActions.Set(actHash, act)
-	worker.ap.onAdded(ctx, act)
-	isBlobTx := len(act.BlobHashes()) > 0 // only store blob tx
-	if worker.ap.store != nil && isBlobTx {
-		if err := worker.ap.store.Put(act); err != nil {
-			log.L().Warn("failed to store action", zap.Error(err), log.Hex("hash", actHash[:]))
+	// Eviction acquires all worker locks, so no worker lock is held here.
+	// Only the room taken by this action has to be made: if the pool was
+	// within its limits before, evicting at least one action and at least
+	// intrinsicGas gas brings it back within both. Needing more means the
+	// counters disagree with the queues; stop instead of draining the pool.
+	var (
+		evictedCnt uint64
+		evictedGas uint64
+	)
+	for worker.ap.GetGasSize() > worker.ap.GetGasCapacity() || worker.ap.GetSize() > worker.ap.GetCapacity() {
+		if evictedCnt > 0 && evictedGas >= intrinsicGas {
+			log.L().Warn("actpool still over capacity after making room for the new action",
+				zap.Uint64("size", worker.ap.GetSize()), zap.Uint64("gasSize", worker.ap.GetGasSize()),
+				zap.Uint64("evicted", evictedCnt), zap.Uint64("evictedGas", evictedGas))
+			break
 		}
-	}
-
-	if desAddress, ok := act.Destination(); ok && !strings.EqualFold(sender, desAddress) {
-		if err := worker.ap.accountDesActs.addAction(act); err != nil {
-			log.L().Debug("fail to add destination map", zap.Error(err))
-		}
-	}
-
-	atomic.AddUint64(&worker.ap.gasInPool, intrinsicGas)
-
-	if replace {
-		// Pick the eviction victim across *all* shards, not just this sender's
-		// shard. Per-shard PopPeek lets an attacker who saturates one shard
-		// force honest senders in every other shard to evict each other.
-		// popLowestPriorityAcrossWorkers locks all workers in index order, so
-		// we must release no other worker mu before calling it. Handle's other
-		// state mutations happen via putAction / accountActs which take the
-		// lock internally, so it's safe to call here without holding mu.
 		actToReplace := worker.ap.popLowestPriorityAcrossWorkers()
 		if actToReplace == nil {
-			log.L().Warn("UNEXPECTED ERROR: action pool is full, but no action to drop")
-		} else {
-			worker.ap.removeInvalidActs([]*action.SealedEnvelope{actToReplace})
-			if actToReplace.SenderAddress().String() == sender && actToReplace.Nonce() == act.Nonce() {
-				err = action.ErrTxPoolOverflow
-				_actpoolMtc.WithLabelValues("overMaxNumActsPerPool").Inc()
-			}
+			log.L().Warn("actpool is over capacity but has no action to evict",
+				zap.Uint64("size", worker.ap.GetSize()), zap.Uint64("gasSize", worker.ap.GetGasSize()))
+			break
 		}
+		gas, tracked := worker.ap.removeInvalidAct(actToReplace)
+		if h, _ := actToReplace.Hash(); h == actHash {
+			// the new action has the lowest priority; the pool is as it was
+			break
+		}
+		if !tracked {
+			log.L().Warn("evicted an action that the pool did not count",
+				zap.Uint64("size", worker.ap.GetSize()), zap.Uint64("gasSize", worker.ap.GetGasSize()))
+			break
+		}
+		evictedCnt++
+		evictedGas += gas
+	}
+	if _, exists := worker.ap.allActions.Get(actHash); !exists {
+		err = action.ErrTxPoolOverflow
+		_actpoolMtc.WithLabelValues("overMaxNumActsPerPool").Inc()
 	}
 
 	worker.mu.Lock()
@@ -221,19 +214,67 @@ func (worker *queueWorker) checkSelpWithState(act *action.SealedEnvelope, pendin
 	return nil
 }
 
-func (worker *queueWorker) putAction(sender string, act *action.SealedEnvelope, pendingNonce uint64, confirmedBalance *big.Int) error {
+func (worker *queueWorker) putAction(ctx context.Context, sender string, act *action.SealedEnvelope, pendingNonce uint64, confirmedBalance *big.Int) error {
+	actHash, err := act.Hash()
+	if err != nil {
+		return err
+	}
+	intrinsicGas, err := act.IntrinsicGas()
+	if err != nil {
+		return err
+	}
 	worker.mu.Lock()
-	err := worker.accountActs.PutAction(
-		sender,
-		worker.ap,
-		pendingNonce,
-		confirmedBalance,
-		worker.ap.cfg.ActionExpiry,
-		act,
-	)
+	// Lock order is worker -> admission -> validator. Hold admission through
+	// OnAdded so different shards cannot spend the same available blob slots.
+	// Removals and non-blob additions can only release budget, so they
+	// need only the validator lock and do not serialize across shards.
+	if v := worker.ap.blobValidator; v != nil && len(act.BlobHashes()) > 0 {
+		v.admissionMu.Lock()
+		defer v.admissionMu.Unlock()
+		if err := v.Validate(ctx, act); err != nil {
+			worker.mu.Unlock()
+			return err
+		}
+	}
+	// Recheck under the worker lock: every action with this hash has this
+	// sender, so its admission is serialized here. A hash stays indexed until
+	// its removal has finished (see removeInvalidAct), even when the action
+	// has already left the queue, so a resubmitted copy is refused here.
+	if _, exists := worker.ap.allActions.Get(actHash); exists {
+		err = action.ErrExistedInPool
+		_actpoolMtc.WithLabelValues("existedAction").Inc()
+	} else {
+		err = worker.accountActs.PutAction(
+			sender,
+			worker.ap,
+			pendingNonce,
+			confirmedBalance,
+			worker.ap.cfg.ActionExpiry,
+			act,
+		)
+	}
+	if err == nil {
+		// Track under the worker lock: Reset, PendingActions and eviction
+		// reach this queue only under the same lock, so they cannot remove
+		// the action before it is counted.
+		worker.ap.trackAction(actHash, act, intrinsicGas)
+		// Complete registration before eviction can acquire this worker lock.
+		worker.ap.onAdded(ctx, act)
+		isBlobTx := len(act.BlobHashes()) > 0 // only store blob tx
+		if worker.ap.store != nil && isBlobTx {
+			if err := worker.ap.store.Put(act); err != nil {
+				log.L().Warn("failed to store action", zap.Error(err), log.Hex("hash", actHash[:]))
+			}
+		}
+
+		if desAddress, ok := act.Destination(); ok && !strings.EqualFold(sender, desAddress) {
+			if err := worker.ap.accountDesActs.addAction(act); err != nil {
+				log.L().Debug("fail to add destination map", zap.Error(err))
+			}
+		}
+	}
 	worker.mu.Unlock()
 	if err != nil {
-		actHash, _ := act.Hash()
 		_actpoolMtc.WithLabelValues("failedPutActQueue").Inc()
 		log.L().Debug("failed put action into ActQueue",
 			zap.String("actionHash", hex.EncodeToString(actHash[:])),
@@ -268,7 +309,9 @@ func (worker *queueWorker) Reset(ctx context.Context) {
 		confirmedState, err := accountutil.AccountState(ctx, worker.ap.sf, addr)
 		if err != nil {
 			log.L().Error("Error when removing confirmed actions", zap.Error(err))
+			acts := queue.AllActs()
 			queue.Reset()
+			worker.ap.removeInvalidActs(acts)
 			worker.emptyAccounts.Set(from, struct{}{})
 			return
 		}

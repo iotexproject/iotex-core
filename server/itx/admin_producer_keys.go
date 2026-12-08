@@ -89,6 +89,9 @@ func NewProducerKeysAdmin(svr *Server) http.Handler {
 				removeSet[strings.TrimSpace(addr)] = struct{}{}
 			}
 
+			svr.producerKeysMu.Lock()
+			defer svr.producerKeysMu.Unlock()
+
 			// Retain existing keys in original order, skipping removed addresses.
 			chainCfg := svr.Config().Chain
 			newKeys := make([]crypto.PrivateKey, 0)
@@ -134,7 +137,7 @@ func NewProducerKeysAdmin(svr *Server) http.Handler {
 				return
 			}
 
-			addresses, err := svr.UpdateProducerKeys(newKeys)
+			addresses, err := svr.updateProducerKeys(newKeys)
 			if err != nil {
 				log.L().Error("failed to patch producer keys", zap.Error(err))
 				http.Error(w, "failed to update producer keys", http.StatusInternalServerError)

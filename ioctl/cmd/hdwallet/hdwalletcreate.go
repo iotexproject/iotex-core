@@ -7,7 +7,6 @@ package hdwallet
 
 import (
 	"fmt"
-	"os"
 
 	"github.com/spf13/cobra"
 	"github.com/tyler-smith/go-bip39"
@@ -58,17 +57,21 @@ func hdwalletCreate() error {
 		return output.NewError(output.ValidationError, ErrPasswdNotMatch.Error(), nil)
 	}
 
-	entropy, _ := bip39.NewEntropy(128)
-	mnemonic, _ := bip39.NewMnemonic(entropy)
-
-	enctxt := append([]byte(mnemonic), util.HashSHA256([]byte(mnemonic))...)
-	enckey := util.HashSHA256([]byte(password))
-	out, err := util.Encrypt(enctxt, enckey)
+	entropy, err := bip39.NewEntropy(128)
 	if err != nil {
-		return output.NewError(output.ValidationError, "failed to encrypting mnemonic", nil)
+		return output.NewError(output.CryptoError, "failed to generate entropy", err)
+	}
+	mnemonic, err := bip39.NewMnemonic(entropy)
+	if err != nil {
+		return output.NewError(output.CryptoError, "failed to generate mnemonic", err)
 	}
 
-	if err := os.WriteFile(_hdWalletConfigFile, out, 0600); err != nil {
+	out, err := util.EncryptMnemonic(mnemonic, password)
+	if err != nil {
+		return output.NewError(output.ValidationError, "failed to encrypting mnemonic", err)
+	}
+
+	if err := util.WriteHdwallet(_hdWalletConfigFile, out); err != nil {
 		return output.NewError(output.WriteFileError,
 			fmt.Sprintf("failed to write to config file %s", _hdWalletConfigFile), err)
 	}

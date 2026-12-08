@@ -147,7 +147,9 @@ type (
 		lifecycle.Readiness
 		lifecycle.Lifecycle
 		// queue manager
-		queueMgr *msgQueueMgr
+		queueMgr    *msgQueueMgr
+		lifecycleMu sync.Mutex
+		stopped     bool
 		// event stats
 		eventAudit     map[iotexrpc.MessageType]int
 		eventAuditLock sync.RWMutex
@@ -217,6 +219,11 @@ func (d *IotxDispatcher) AddSubscriber(
 
 // Start starts the dispatcher.
 func (d *IotxDispatcher) Start(ctx context.Context) error {
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
+	if d.IsReady() || d.stopped {
+		return lifecycle.ErrWrongState
+	}
 	log.L().Info("Starting dispatcher.")
 	if err := d.OnStart(ctx); err != nil {
 		return err
@@ -226,10 +233,13 @@ func (d *IotxDispatcher) Start(ctx context.Context) error {
 
 // Stop gracefully shuts down the dispatcher by stopping all handlers and waiting for them to finish.
 func (d *IotxDispatcher) Stop(ctx context.Context) error {
+	d.lifecycleMu.Lock()
+	defer d.lifecycleMu.Unlock()
 	if err := d.TurnOff(); err != nil {
 		log.L().Warn("Dispatcher already in the process of shutting down.")
 		return err
 	}
+	d.stopped = true
 	log.L().Info("Dispatcher is shutting down.")
 	return d.OnStop(ctx)
 }
@@ -321,9 +331,13 @@ func (d *IotxDispatcher) HandleBroadcast(ctx context.Context, chainID uint32, pe
 	}
 	switch actions := msgProto.(type) {
 	case *iotextypes.Actions:
+		if len(actions.GetActions()) > maxActionsPerMessage {
+			log.L().Warn("Dropping oversized actions batch", zap.Int("actions", len(actions.GetActions())))
+			return
+		}
 		for _, act := range actions.Actions {
 			// never block the pubsub delivery goroutine; drop actions over the per-sender rate
-			if !d.ratelimiter.Allow(string(act.SenderPubKey)) {
+			if !d.ratelimiter.Allow(string(act.GetSenderPubKey())) {
 				requestMtc.WithLabelValues("RateLimitAction", "false").Inc()
 				continue
 			}
@@ -362,6 +376,10 @@ func (d *IotxDispatcher) HandleTell(ctx context.Context, chainID uint32, peer pe
 	if err != nil {
 		log.L().Warn("Unexpected message handled by HandleTell.", zap.Error(err))
 	}
+	if msgType == iotexrpc.MessageType_CONSENSUS {
+		log.L().Debug("Dropping consensus message received over unicast")
+		return
+	}
 	cp := peer
 	msg := &message{
 		ctx:      ctx,
@@ -370,6 +388,29 @@ func (d *IotxDispatcher) HandleTell(ctx context.Context, chainID uint32, peer pe
 		peerInfo: &cp,
 		peer:     cp.ID.String(),
 		msgType:  msgType,
+	}
+	if actions, ok := msgProto.(*iotextypes.Actions); ok {
+		if len(actions.GetActions()) > maxActionsPerMessage {
+			log.L().Warn("Dropping oversized actions batch", zap.Int("actions", len(actions.GetActions())))
+			return
+		}
+		for _, act := range actions.GetActions() {
+			if !d.ratelimiter.Allow(cp.ID.String()) {
+				requestMtc.WithLabelValues("RateLimitAction", "false").Inc()
+				log.L().Debug("Dropping rate-limited action")
+				continue
+			}
+			actionMsg := *msg
+			actionMsg.msg = act
+			d.queueMessage(&actionMsg)
+		}
+		return
+	}
+	if _, ok := msgProto.(*iotextypes.Action); ok {
+		if !d.ratelimiter.Allow(cp.ID.String()) {
+			requestMtc.WithLabelValues("RateLimitAction", "false").Inc()
+			return
+		}
 	}
 	d.queueMessage(msg)
 }
@@ -422,8 +463,12 @@ func (d *IotxDispatcher) dispatchMsg(message *message) {
 			}
 		}
 	case *iotextypes.Block:
-		if err := subscriber.HandleBlock(message.ctx, message.peer, msg); err != nil {
-			log.L().Error("Fail to handle the block.", zap.Error(err))
+		if err := subscriber.HandleBlock(withBlockDelivery(message.ctx, message.peerInfo == nil), message.peer, msg); err != nil {
+			logBlockError := log.L().Error
+			if message.peerInfo != nil {
+				logBlockError = log.L().Debug
+			}
+			logBlockError("Fail to handle the block.", zap.String("peer", message.peer), zap.Uint64("height", msg.GetHeader().GetCore().GetHeight()), zap.String("error", boundedBlockError(err)))
 		}
 	case *iotextypes.NodeInfo:
 		if err := subscriber.HandleNodeInfo(message.ctx, message.peer, msg); err != nil {

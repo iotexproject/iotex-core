@@ -6,7 +6,6 @@
 package hdwallet
 
 import (
-	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -76,23 +75,12 @@ func DeriveKey(account, change, index uint32, password string) (string, crypto.P
 		return "", nil, output.NewError(output.InputError, "failed to read config", err)
 	}
 
-	enckey := util.HashSHA256([]byte(password))
-	dectxt, err := util.Decrypt(enctxt, enckey)
+	mnemonic, err := util.DecryptMnemonicAndMigrate(enctxt, password, hdWalletConfigFile)
 	if err != nil {
 		return "", nil, output.NewError(output.InputError, "failed to decrypt", err)
 	}
 
-	dectxtLen := len(dectxt)
-	if dectxtLen <= 32 {
-		return "", nil, output.NewError(output.ValidationError, "incorrect data", nil)
-	}
-
-	mnemonic, hash := dectxt[:dectxtLen-32], dectxt[dectxtLen-32:]
-	if !bytes.Equal(hash, util.HashSHA256(mnemonic)) {
-		return "", nil, output.NewError(output.ValidationError, "password error", nil)
-	}
-
-	wallet, err := hdwallet.NewFromMnemonic(string(mnemonic))
+	wallet, err := hdwallet.NewFromMnemonic(mnemonic)
 	if err != nil {
 		return "", nil, err
 	}

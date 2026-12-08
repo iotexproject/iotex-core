@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	erigonstate "github.com/erigontech/erigon/core/state"
 	"github.com/ethereum/go-ethereum/common"
@@ -102,6 +103,72 @@ func TestExecuteContractFailure(t *testing.T) {
 	require.Nil(t, retval)
 	require.Nil(t, receipt)
 	require.Error(t, err)
+}
+
+func TestExecuteContractRevertMessageUTF8(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		message string
+		want    string
+	}{
+		// preserve legacy revert-message bytes
+		{"invalid UTF-8", "\xff\xfe", "\xff\xfe"},
+		{"ASCII", "execution reverted", "execution reverted"},
+		{"Unicode", "nope 🚫", "nope 🚫"},
+		{"empty", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := require.New(t)
+			sm, err := initMockStateManager(gomock.NewController(t))
+			r.NoError(err)
+
+			// Contract code copies an ABI Error(string) payload into memory and reverts.
+			payload := make([]byte, 4+64+((len(tc.message)+31)/32)*32)
+			copy(payload, _revertSelector)
+			payload[35] = 32
+			binary.BigEndian.PutUint64(payload[60:68], uint64(len(tc.message)))
+			copy(payload[68:], tc.message)
+			code := []byte{0x60, byte(len(payload)), 0x60, 12, 0x60, 0, 0x39,
+				0x60, byte(len(payload)), 0x60, 0, 0xfd}
+			code = append(code, payload...)
+			g := genesis.TestDefault()
+			ctx := genesis.WithGenesisContext(context.Background(), g)
+			ctx = protocol.WithActionCtx(ctx, protocol.ActionCtx{Caller: identityset.Address(27)})
+			ctx = protocol.WithBlockCtx(ctx, protocol.BlockCtx{
+				BlockHeight: g.HawaiiBlockHeight,
+				Producer:    identityset.Address(27),
+				GasLimit:    1_000_000,
+			})
+			ctx = protocol.WithBlockchainCtx(protocol.WithFeatureCtx(ctx), protocol.BlockchainCtx{
+				ChainID: 1, EvmNetworkID: 100,
+			})
+			ctx = WithHelperCtx(ctx, HelperContext{
+				GetBlockHash: func(uint64) (hash.Hash256, error) { return hash.ZeroHash256, nil },
+				GetBlockTime: func(uint64) (time.Time, error) { return time.Time{}, nil },
+				DepositGasFunc: func(context.Context, protocol.StateManager, *big.Int, ...protocol.DepositOption) ([]*action.TransactionLog, error) {
+					return nil, nil
+				},
+			})
+			contract := identityset.Address(28)
+			r.NoError(DeploySystemContracts(ctx, sm, []address.Address{contract}, [][]byte{code}))
+			elp := (&action.EnvelopeBuilder{}).SetNonce(1).SetGasPrice(big.NewInt(0)).
+				SetGasLimit(1_000_000).
+				SetAction(action.NewExecution(contract.String(), big.NewInt(0), nil)).Build()
+			retval, receipt, err := ExecuteContract(ctx, sm, elp)
+			r.NoError(err)
+			r.NotNil(receipt)
+			r.Equal(payload, retval)
+			r.Equal(uint64(iotextypes.ReceiptStatus_ErrExecutionReverted), receipt.Status)
+			r.Equal(tc.want, receipt.ExecutionRevertMsg())
+			serialized, err := receipt.Serialize()
+			if !utf8.ValidString(tc.want) {
+				r.Error(err)
+				return
+			}
+			r.NoError(err)
+			r.NotPanics(func() { r.Equal(hash.Hash256b(serialized), receipt.Hash()) })
+		})
+	}
 }
 
 func TestConstantinople(t *testing.T) {
@@ -685,8 +752,7 @@ func TestExtractRevertMessage(t *testing.T) {
 		{"well-formed empty", wellFormed(""), "", false},
 		{"well-formed with emoji", wellFormed("nope 🚫"), "nope 🚫", false},
 		{
-			// Regression guard: utf8.Valid check was intentionally removed so
-			// honest-but-non-UTF-8 reverts remain consensus-compatible.
+			// Extraction preserves raw bytes; receipt storage checks UTF-8.
 			"well-formed but non-UTF-8 string",
 			func() []byte {
 				out := append([]byte{}, _revertSelector...)
@@ -735,4 +801,52 @@ func TestNewParamsMalformedContract(t *testing.T) {
 	require.NotPanics(func() { ps, err = newParams(context.Background(), elp) })
 	require.Nil(ps)
 	require.ErrorContains(err, "invalid contract address")
+}
+
+type slotReaderStateDB struct {
+	stateDB
+	value   common.Hash
+	readErr error
+}
+
+func (db slotReaderStateDB) GetState(common.Address, common.Hash) common.Hash { return db.value }
+func (db slotReaderStateDB) Error() error                                     { return db.readErr }
+
+func TestSlotReaderGetSlot(t *testing.T) {
+	readErr := errors.New("storage read failed")
+	for _, value := range []common.Hash{{}, common.HexToHash("0x2a")} {
+		reader := &SlotReader{db: slotReaderStateDB{value: value}}
+		got, err := reader.GetSlot(identityset.Address(1), nil)
+		require.NoError(t, err)
+		require.Equal(t, value[:], got)
+
+		reader.db = slotReaderStateDB{value: value, readErr: readErr}
+		got, err = reader.GetSlot(identityset.Address(1), nil)
+		require.ErrorIs(t, err, readErr)
+		require.Nil(t, got)
+	}
+}
+
+func TestSlotReaderStorageErrorPropagates(t *testing.T) {
+	sm := mock_chainmanager.NewMockStateManager(gomock.NewController(t))
+	readErr := errors.New("storage read failed")
+	sm.EXPECT().State(gomock.Any(), gomock.Any()).Return(uint64(0), readErr)
+	db, err := NewStateDBAdapter(sm, 1, hash.ZeroHash256)
+	require.NoError(t, err)
+	reader := &SlotReader{db: db}
+	got, err := reader.GetSlot(identityset.Address(1), nil)
+	require.ErrorIs(t, err, readErr)
+	require.Nil(t, got)
+	require.ErrorIs(t, db.Error(), readErr)
+}
+
+func TestSlotReaderUnsetSlot(t *testing.T) {
+	sm := mock_chainmanager.NewMockStateManager(gomock.NewController(t))
+	sm.EXPECT().State(gomock.Any(), gomock.Any()).Return(uint64(0), state.ErrStateNotExist).AnyTimes()
+	db, err := NewStateDBAdapter(sm, 1, hash.ZeroHash256)
+	require.NoError(t, err)
+	got, err := (&SlotReader{db: db}).GetSlot(identityset.Address(1), nil)
+	require.NoError(t, err)
+	require.Equal(t, make([]byte, 32), got)
+	require.NoError(t, db.Error())
 }

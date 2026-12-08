@@ -7,6 +7,7 @@ package consensusfsm
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -575,6 +576,7 @@ func TestStateTransitionFunctions(t *testing.T) {
 		t.Run("is-future-event", func(t *testing.T) {
 			mockCtx.EXPECT().IsStaleEvent(gomock.Any()).Return(false).Times(1)
 			mockCtx.EXPECT().IsFutureEvent(gomock.Any()).Return(true).Times(1)
+			mockCtx.EXPECT().IsStaleUnmatchedEvent(gomock.Any()).Return(false).Times(1)
 			cEvt := &ConsensusEvent{
 				eventType: ePrepare,
 				height:    10,
@@ -623,4 +625,267 @@ func TestStateTransitionFunctions(t *testing.T) {
 			require.Equal(sPrepare, cfsm.CurrentState())
 		})
 	})
+}
+
+func TestInternalFollowupEvents(t *testing.T) {
+	for _, size := range []uint{0, 1} {
+		t.Run(fmt.Sprintf("capacity_%d", size), func(t *testing.T) {
+			require := require.New(t)
+			mockCtx := NewMockContext(gomock.NewController(t))
+			mockClock := clock.NewMock()
+			mockCtx.EXPECT().EventChanSize().Return(size)
+			mockCtx.EXPECT().Logger().Return(log.Logger("consensus")).AnyTimes()
+			mockCtx.EXPECT().IsFutureEvent(gomock.Any()).Return(false).AnyTimes()
+			filler := &ConsensusEvent{eventType: BackdoorEvent}
+			mockCtx.EXPECT().IsStaleEvent(gomock.Any()).DoAndReturn(func(evt *ConsensusEvent) bool {
+				return evt == filler
+			}).AnyTimes()
+			mockCtx.EXPECT().NewConsensusEvent(gomock.Any(), gomock.Any()).DoAndReturn(
+				func(kind fsm.EventType, data interface{}) []*ConsensusEvent {
+					return []*ConsensusEvent{{eventType: kind, data: data}}
+				}).AnyTimes()
+			cfsm, err := NewConsensusFSM(mockCtx, mockClock)
+			require.NoError(err)
+			mockCtx.EXPECT().Prepare().Return(nil)
+			mockCtx.EXPECT().Proposal().DoAndReturn(func() (interface{}, error) {
+				if size > 0 {
+					cfsm.evtq <- filler
+				}
+				return "proposal", nil
+			})
+			mockCtx.EXPECT().WaitUntilRoundStart().Return(time.Duration(0))
+			mockCtx.EXPECT().HasDelegate().Return(true)
+			mockCtx.EXPECT().Height().Return(uint64(1))
+			mockCtx.EXPECT().AcceptBlockTTL(uint64(1)).Return(time.Hour)
+			mockCtx.EXPECT().AcceptProposalEndorsementTTL(uint64(1)).Return(time.Hour)
+			mockCtx.EXPECT().AcceptLockEndorsementTTL(uint64(1)).Return(time.Hour)
+			mockCtx.EXPECT().CommitTTL(uint64(1)).Return(time.Hour)
+			mockCtx.EXPECT().PreCommitEndorsement().Return(nil)
+			mockCtx.EXPECT().NewProposalEndorsement("proposal").Return("proposal endorsement", nil)
+			mockCtx.EXPECT().NewLockEndorsement("proposal endorsement").Return("lock endorsement", nil)
+			mockCtx.EXPECT().NewPreCommitEndorsement("lock endorsement").Return("commit endorsement", nil)
+			mockCtx.EXPECT().Broadcast(gomock.Any()).Times(4)
+			done := make(chan struct{})
+			mockCtx.EXPECT().Commit("commit endorsement").DoAndReturn(func(interface{}) (bool, error) {
+				close(done)
+				return false, nil
+			})
+			require.NoError(cfsm.Start(context.Background()))
+			t.Cleanup(func() { require.NoError(cfsm.Stop(context.Background())) })
+			cfsm.instantProduce(&ConsensusEvent{eventType: ePrepare})
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("follow-up events did not finish")
+			}
+		})
+	}
+}
+
+func TestDeferredEventLimit(t *testing.T) {
+	require := require.New(t)
+	mockCtx := NewMockContext(gomock.NewController(t))
+	mockCtx.EXPECT().EventChanSize().Return(uint(1))
+	mockClock := clock.NewMock()
+	cfsm, err := NewConsensusFSM(mockCtx, mockClock)
+	require.NoError(err)
+	defer func() { require.NoError(cfsm.Stop(context.Background())) }()
+	mockCtx.EXPECT().IsStaleEvent(gomock.Any()).Return(false).Times(100)
+	mockCtx.EXPECT().IsFutureEvent(gomock.Any()).Return(true).Times(100)
+	mockCtx.EXPECT().IsStaleUnmatchedEvent(gomock.Any()).Return(false).Times(100)
+	mockCtx.EXPECT().Logger().Return(log.Logger("consensus")).Times(100)
+	mockCtx.EXPECT().UnmatchedEventInterval(uint64(1)).Return(time.Second).Times(100)
+	for i := 0; i < 100; i++ {
+		require.NoError(cfsm.handle(&ConsensusEvent{eventType: eReceiveBlock, height: 1}))
+	}
+	require.Len(cfsm.delayed, cap(cfsm.delayed))
+	mockClock.Add(time.Second)
+	for i := 0; i < cap(cfsm.delayed); i++ {
+		select {
+		case evt := <-cfsm.evtq:
+			require.Equal(eReceiveBlock, evt.Type())
+		case <-time.After(5 * time.Second):
+			t.Fatal("deferred event was not queued")
+		}
+	}
+	require.Eventually(func() bool { return len(cfsm.delayed) == 0 }, 5*time.Second, time.Millisecond)
+	cfsm.delayProduce(time.Second, &ConsensusEvent{eventType: eReceiveBlock})
+	require.Len(cfsm.delayed, 1)
+	mockClock.Add(time.Second)
+	select {
+	case <-cfsm.evtq:
+	case <-time.After(5 * time.Second):
+		t.Fatal("deferred slot was not reused")
+	}
+}
+
+func TestInternalTimeoutWithDeferredEventLimit(t *testing.T) {
+	require := require.New(t)
+	mockCtx := NewMockContext(gomock.NewController(t))
+	mockCtx.EXPECT().EventChanSize().Return(uint(1))
+	mockClock := clock.NewMock()
+	cfsm, err := NewConsensusFSM(mockCtx, mockClock)
+	require.NoError(err)
+	t.Cleanup(func() { require.NoError(cfsm.Stop(context.Background())) })
+
+	peerEvent := &ConsensusEvent{eventType: eReceiveBlock, height: 2}
+	limit := cap(cfsm.delayed)
+	mockCtx.EXPECT().IsStaleEvent(peerEvent).Return(false).Times(limit)
+	mockCtx.EXPECT().IsFutureEvent(peerEvent).Return(true).Times(limit)
+	mockCtx.EXPECT().IsStaleUnmatchedEvent(peerEvent).Return(false).Times(limit)
+	mockCtx.EXPECT().Logger().Return(log.Logger("consensus")).Times(limit)
+	mockCtx.EXPECT().UnmatchedEventInterval(peerEvent.Height()).Return(time.Second).Times(limit)
+	for i := 0; i < limit; i++ {
+		require.NoError(cfsm.handle(peerEvent))
+	}
+	require.Len(cfsm.delayed, limit)
+
+	timeout := &ConsensusEvent{eventType: eFailedToReceiveBlock, height: 1}
+	mockCtx.EXPECT().NewConsensusEvent(eFailedToReceiveBlock, nil).Return([]*ConsensusEvent{timeout})
+	cfsm.produceConsensusEvent(eFailedToReceiveBlock, 500*time.Millisecond)
+	require.Len(cfsm.delayed, limit)
+	mockClock.Add(500 * time.Millisecond)
+	select {
+	case evt := <-cfsm.evtq:
+		require.Same(timeout, evt)
+	case <-time.After(5 * time.Second):
+		t.Fatal("internal timeout was not queued with the deferred event cap full")
+	}
+	require.Len(cfsm.delayed, limit)
+}
+
+func TestStopWithDeferredEvents(t *testing.T) {
+	for _, delay := range []time.Duration{time.Second, time.Hour} {
+		t.Run(delay.String(), func(t *testing.T) {
+			require := require.New(t)
+			mockCtx := NewMockContext(gomock.NewController(t))
+			mockCtx.EXPECT().EventChanSize().Return(uint(1))
+			mockClock := clock.NewMock()
+			cfsm, err := NewConsensusFSM(mockCtx, mockClock)
+			require.NoError(err)
+			cfsm.instantProduce(&ConsensusEvent{eventType: ePrepare})
+			cfsm.produceOne(&ConsensusEvent{eventType: ePrepare}, delay)
+			cfsm.delayProduce(delay, &ConsensusEvent{eventType: eReceiveBlock})
+			require.Len(cfsm.delayed, 1)
+			mockClock.Add(time.Second)
+			done := make(chan struct{})
+			go func() {
+				_ = cfsm.Stop(context.Background())
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Stop did not finish")
+			}
+			require.Empty(cfsm.delayed)
+			cfsm.produceOne(&ConsensusEvent{eventType: ePrepare}, time.Hour)
+			cfsm.delayProduce(time.Hour, &ConsensusEvent{eventType: eReceiveBlock})
+			require.Empty(cfsm.delayed)
+		})
+	}
+}
+
+func TestInternalPrepareRetry(t *testing.T) {
+	require := require.New(t)
+	mockCtx := NewMockContext(gomock.NewController(t))
+	mockCtx.EXPECT().EventChanSize().Return(uint(0))
+	mockCtx.EXPECT().Logger().Return(log.Logger("consensus")).AnyTimes()
+	mockCtx.EXPECT().IsStaleEvent(gomock.Any()).Return(false).Times(2)
+	mockCtx.EXPECT().IsFutureEvent(gomock.Any()).Return(false).Times(2)
+	mockCtx.EXPECT().NewConsensusEvent(ePrepare, nil).Return([]*ConsensusEvent{{eventType: ePrepare}})
+	gomock.InOrder(
+		mockCtx.EXPECT().Prepare().Return(errors.New("prepare error")),
+		mockCtx.EXPECT().Active().Return(true),
+		mockCtx.EXPECT().Prepare().Return(nil),
+	)
+	mockCtx.EXPECT().Proposal().Return(nil, nil)
+	mockCtx.EXPECT().WaitUntilRoundStart().Return(time.Duration(0))
+	delegateCall := mockCtx.EXPECT().HasDelegate().Return(false)
+	done := make(chan struct{})
+	mockCtx.EXPECT().Active().DoAndReturn(func() bool {
+		close(done)
+		return false
+	}).After(delegateCall)
+	cfsm, err := NewConsensusFSM(mockCtx, clock.NewMock())
+	require.NoError(err)
+	require.NoError(cfsm.Start(context.Background()))
+	t.Cleanup(func() { require.NoError(cfsm.Stop(context.Background())) })
+	cfsm.instantProduce(&ConsensusEvent{eventType: ePrepare})
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("prepare retry did not finish")
+	}
+}
+
+func TestFutureEventExpires(t *testing.T) {
+	ctx := NewMockContext(gomock.NewController(t))
+	ctx.EXPECT().EventChanSize().Return(uint(1))
+	clk := clock.NewMock()
+	m, err := NewConsensusFSM(ctx, clk)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, m.Stop(context.Background())) })
+	evt := &ConsensusEvent{eventType: eReceiveBlock, height: 2}
+	ctx.EXPECT().IsStaleEvent(evt).Return(false).Times(2)
+	ctx.EXPECT().IsFutureEvent(evt).Return(true).Times(2)
+	gomock.InOrder(
+		ctx.EXPECT().IsStaleUnmatchedEvent(evt).Return(false),
+		ctx.EXPECT().IsStaleUnmatchedEvent(evt).Return(true),
+	)
+	ctx.EXPECT().Logger().Return(log.Logger("consensus"))
+	ctx.EXPECT().UnmatchedEventInterval(evt.Height()).Return(time.Second)
+	require.NoError(t, m.handle(evt))
+	clk.Add(time.Second)
+	select {
+	case got := <-m.evtq:
+		require.Same(t, evt, got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("future event was not retried")
+	}
+	require.Eventually(t, func() bool { return len(m.delayed) == 0 }, time.Second, time.Millisecond)
+	require.NoError(t, m.handle(evt))
+	require.Empty(t, m.delayed)
+	clk.Add(time.Hour)
+	require.Empty(t, m.evtq)
+}
+
+func TestFutureVoteDeliveredAfterDelayedRoundTransition(t *testing.T) {
+	ctx := NewMockContext(gomock.NewController(t))
+	ctx.EXPECT().EventChanSize().Return(uint(1))
+	ctx.EXPECT().Logger().Return(log.Logger("consensus")).AnyTimes()
+	clk := clock.NewMock()
+	m, err := NewConsensusFSM(ctx, clk)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, m.Stop(context.Background())) })
+	evt := NewConsensusEvent(eReceiveProposalEndorsement, "authenticated vote", 1, 1, clk.Now())
+	ctx.EXPECT().IsStaleEvent(evt).Return(false).Times(3)
+	gomock.InOrder(
+		ctx.EXPECT().IsFutureEvent(evt).Return(true),
+		ctx.EXPECT().IsFutureEvent(evt).Return(false).Times(2),
+	)
+	ctx.EXPECT().IsStaleUnmatchedEvent(evt).Return(false).Times(2)
+	ctx.EXPECT().UnmatchedEventInterval(uint64(1)).Return(5 * time.Second).Times(2)
+	require.NoError(t, m.handle(evt))
+	// Prepare is still in the previous round for longer than the ordinary TTL.
+	clk.Add(5 * time.Second)
+	select {
+	case got := <-m.evtq:
+		require.Same(t, evt, got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("next-round vote was not retained")
+	}
+	require.NoError(t, m.fsm.Handle(&ConsensusEvent{eventType: BackdoorEvent, data: sAcceptBlockProposal}))
+	require.NoError(t, m.handle(evt))
+	clk.Add(5 * time.Second)
+	select {
+	case got := <-m.evtq:
+		require.Same(t, evt, got)
+	case <-time.After(5 * time.Second):
+		t.Fatal("target-round vote was dropped while awaiting proposal")
+	}
+	require.NoError(t, m.fsm.Handle(&ConsensusEvent{eventType: BackdoorEvent, data: sAcceptProposalEndorsement}))
+	ctx.EXPECT().NewLockEndorsement(evt.Data()).Return(nil, nil)
+	require.NoError(t, m.handle(evt))
+	require.Equal(t, sAcceptProposalEndorsement, m.fsm.CurrentState())
 }

@@ -3,10 +3,10 @@ package erigonstore
 import (
 	"context"
 	"math/big"
-	"os"
 	"testing"
 
-	"github.com/ethereum/go-ethereum/crypto"
+	libcommon "github.com/erigontech/erigon-lib/common"
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -23,8 +23,7 @@ import (
 
 func TestErigonStoreNativeState(t *testing.T) {
 	r := require.New(t)
-	dbpath := "./data/erigonstore_testdb"
-	r.NoError(os.RemoveAll(dbpath))
+	dbpath := t.TempDir()
 	edb := NewErigonDB(dbpath)
 	r.NoError(edb.Start(context.Background()))
 	defer func() {
@@ -183,13 +182,11 @@ func TestErigonStoreNativeState(t *testing.T) {
 		store, err = edb.NewErigonStore(ctx, height)
 		r.NoError(err)
 		defer store.Close()
-		empty := crypto.Keccak256Hash(nil)
 		acctPb := &accountpb.Account{
-			Type:     accountpb.AccountType_DEFAULT,
-			Balance:  "1000000000000000000",
-			Nonce:    10,
-			Root:     []byte("root"),
-			CodeHash: empty[:],
+			Type:    accountpb.AccountType_DEFAULT,
+			Balance: "1000000000000000000",
+			Nonce:   10,
+			Root:    []byte("root"),
 		}
 		acct := &state.Account{}
 		acct.FromProto(acctPb)
@@ -204,4 +201,32 @@ func TestErigonStoreNativeState(t *testing.T) {
 		r.NoError(store.Commit(ctx, 0))
 	})
 
+}
+
+func TestFinalizeTxClearsTransientStorage(t *testing.T) {
+	r := require.New(t)
+	edb := NewErigonDB(t.TempDir())
+	r.NoError(edb.Start(context.Background()))
+	defer edb.Stop(context.Background())
+	ctx := genesis.WithGenesisContext(context.Background(), genesis.TestDefault())
+	ctx = protocol.WithBlockchainCtx(ctx, protocol.BlockchainCtx{})
+	ctx = protocol.WithBlockCtx(ctx, protocol.BlockCtx{})
+	ctx = protocol.WithFeatureCtx(ctx)
+	store, err := edb.NewErigonStore(ctx, 0)
+	r.NoError(err)
+	r.NoError(store.CreateGenesisStates(ctx))
+	intra := store.backend.intraBlockState
+	addr, key, value := libcommon.Address{1}, libcommon.Hash{2}, uint256.NewInt(3)
+	intra.SetTransientState(addr, key, *value)
+	snapshot := intra.Snapshot()
+	intra.SetTransientState(addr, key, *uint256.NewInt(4))
+	intra.RevertToSnapshot(snapshot)
+	r.Equal(*value, intra.GetTransientState(addr, key))
+	r.NoError(store.FinalizeTx(ctx))
+	r.Equal(uint256.Int{}, intra.GetTransientState(addr, key))
+	snapshot = intra.Snapshot()
+	intra.SetTransientState(addr, key, *value)
+	intra.RevertToSnapshot(snapshot)
+	r.Equal(uint256.Int{}, intra.GetTransientState(addr, key))
+	r.NoError(store.Commit(ctx, 0))
 }

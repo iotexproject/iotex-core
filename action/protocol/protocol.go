@@ -8,6 +8,7 @@ package protocol
 import (
 	"context"
 	"math/big"
+	"sort"
 
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-address/address"
@@ -128,9 +129,18 @@ type (
 		Read(name string) (View, error)
 		Write(name string, v View)
 	}
+	viewSnapshot struct {
+		name string
+		id   int
+	}
+	viewSnapshotRange struct {
+		start, end int
+	}
 	views struct {
 		snapshotID int
-		snapshots  map[int]map[string]int
+		snapshots  map[int]viewSnapshotRange
+		journal    []viewSnapshot
+		keys       []string
 		vm         map[string]View
 	}
 )
@@ -138,21 +148,25 @@ type (
 func NewViews() Views {
 	return &views{
 		snapshotID: 0,
-		snapshots:  make(map[int]map[string]int),
+		snapshots:  make(map[int]viewSnapshotRange),
 		vm:         make(map[string]View),
 	}
 }
 
 func (views *views) Snapshot() int {
 	views.snapshotID++
-	views.snapshots[views.snapshotID] = make(map[string]int)
-	keys := make([]string, 0, len(views.vm))
-	for key := range views.vm {
-		keys = append(keys, key)
+	if views.keys == nil {
+		views.keys = make([]string, 0, len(views.vm))
+		for key := range views.vm {
+			views.keys = append(views.keys, key)
+		}
+		sort.Strings(views.keys)
 	}
-	for _, key := range keys {
-		views.snapshots[views.snapshotID][key] = views.vm[key].Snapshot()
+	start := len(views.journal)
+	for _, key := range views.keys {
+		views.journal = append(views.journal, viewSnapshot{key, views.vm[key].Snapshot()})
 	}
+	views.snapshots[views.snapshotID] = viewSnapshotRange{start, len(views.journal)}
 	return views.snapshotID
 }
 
@@ -168,14 +182,16 @@ func (views *views) Revert(id int) error {
 	if !ok {
 		return errors.Errorf("snapshot id %d has already been reverted", id)
 	}
-	for k, v := range snapshot {
-		if err := views.vm[k].Revert(v); err != nil {
+	for _, entry := range views.journal[snapshot.start:snapshot.end] {
+		if err := views.vm[entry.name].Revert(entry.id); err != nil {
 			return err
 		}
 	}
 	for i := id; i <= views.snapshotID; i++ {
 		delete(views.snapshots, i)
 	}
+	clear(views.journal[snapshot.start:])
+	views.journal = views.journal[:snapshot.start]
 	views.snapshotID = id
 	return nil
 }
@@ -206,6 +222,7 @@ func (views *views) Read(name string) (View, error) {
 
 func (views *views) Write(name string, v View) {
 	views.vm[name] = v
+	views.keys = nil
 }
 
 // HashStringToAddress generates the contract address from the protocolID of each protocol

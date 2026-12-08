@@ -6,6 +6,7 @@
 package blockchain
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -15,6 +16,67 @@ import (
 type noopSubscriber struct{}
 
 func (noopSubscriber) ReceiveBlock(*block.Block) error { return nil }
+
+type blockingSubscriber struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingSubscriber) ReceiveBlock(*block.Block) error {
+	close(s.entered)
+	<-s.release
+	return nil
+}
+
+func TestPubSub_StopWithBlockedSubscriber(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+	}{
+		{name: "caller deadline", timeout: 50 * time.Millisecond},
+		{name: "default timeout", timeout: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ps := NewPubSub(1).(*pubSub)
+			sub := &blockingSubscriber{entered: make(chan struct{}), release: make(chan struct{})}
+			t.Cleanup(func() {
+				close(sub.release)
+				if err := ps.Stop(context.Background()); err != nil {
+					t.Error(err)
+				}
+				ps.wg.Wait()
+			})
+			if err := ps.AddBlockListener(sub); err != nil {
+				t.Fatal(err)
+			}
+			ps.SendBlockToSubscribers(&block.Block{})
+			select {
+			case <-sub.entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("subscriber did not enter ReceiveBlock")
+			}
+
+			ctx := context.Background()
+			wait := _pubSubShutdownTimeout
+			if tc.timeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tc.timeout)
+				defer cancel()
+				wait = tc.timeout
+			}
+			stopped := make(chan error, 1)
+			go func() { stopped <- ps.Stop(ctx) }()
+			select {
+			case err := <-stopped:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(wait + 2*time.Second):
+				t.Fatal("Stop did not return within the shutdown timeout")
+			}
+		})
+	}
+}
 
 // Regression: a concurrent RemoveBlockListener/Stop closes elem.cancel and lets
 // the handler goroutine exit, after which nothing drains pendingBlksBuffer. A

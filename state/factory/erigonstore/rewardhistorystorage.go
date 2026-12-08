@@ -33,6 +33,9 @@ func (ds *rewardHistoryStorage) Delete(key []byte) error {
 
 func (ds *rewardHistoryStorage) Load(key []byte, obj any) error {
 	_, heightKey := ds.keySplit(key)
+	if len(heightKey) != 8 {
+		return errors.Errorf("invalid reward history height key length: %d", len(heightKey))
+	}
 	height := enc.MachineEndian.Uint64(heightKey)
 	// if the requested height is greater than the storage height, it means the reward history for the requested height has not been granted yet
 	if height > ds.height {

@@ -95,18 +95,27 @@ func (fd *fileDAOv2) Start(ctx context.Context) error {
 		if errors.Cause(err) != db.ErrBucketNotExist && errors.Cause(err) != db.ErrNotExist {
 			return errors.Wrap(err, "failed to get file header")
 		}
-		// write file header and tip
-		if err = WriteHeaderV2(fd.kvStore, fd.header); err != nil {
-			return err
-		}
-		if err = WriteTip(fd.kvStore, _headerDataNs, _topHeightKey, fd.tip); err != nil {
+		if err = fd.initializeHeaderAndTip(); err != nil {
 			return err
 		}
 	} else {
 		fd.header = header
-		// read file tip
-		if fd.tip, err = ReadTip(fd.kvStore, _headerDataNs, _topHeightKey); err != nil {
-			return err
+		fd.tip, err = ReadTip(fd.kvStore, _headerDataNs, _topHeightKey)
+		if err != nil {
+			if errors.Cause(err) != db.ErrNotExist && errors.Cause(err) != db.ErrBucketNotExist {
+				return err
+			}
+			keys, _, scanErr := fd.kvStore.Filter(_hashDataNS, func(_, _ []byte) bool { return true }, nil, nil)
+			if scanErr != nil && errors.Cause(scanErr) != db.ErrNotExist && errors.Cause(scanErr) != db.ErrBucketNotExist {
+				return scanErr
+			}
+			if len(keys) != 0 || header.Start == 0 {
+				return ErrFileInvalid
+			}
+			fd.tip = &FileTip{Height: header.Start - 1}
+			if err = fd.initializeHeaderAndTip(); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -321,4 +330,22 @@ func (fd *fileDAOv2) loadTip() *FileTip {
 func (fd *fileDAOv2) storeTip(tip *FileTip) {
 	p := (*unsafe.Pointer)(unsafe.Pointer(&fd.tip))
 	atomic.StorePointer(p, unsafe.Pointer(tip))
+}
+
+func (fd *fileDAOv2) initializeHeaderAndTip() error {
+	if fd.header == nil || fd.tip == nil {
+		return ErrFileInvalid
+	}
+	header, err := fd.header.Serialize()
+	if err != nil {
+		return err
+	}
+	tip, err := fd.tip.Serialize()
+	if err != nil {
+		return err
+	}
+	b := batch.NewBatch()
+	b.Put(_headerDataNs, _fileHeaderKey, header, "failed to write file header")
+	b.Put(_headerDataNs, _topHeightKey, tip, "failed to write file tip")
+	return fd.kvStore.WriteBatch(b)
 }

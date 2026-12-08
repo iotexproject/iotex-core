@@ -7,6 +7,8 @@ package blocksync
 
 import (
 	"github.com/iotexproject/go-pkgs/hash"
+
+	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 )
 
 const (
@@ -57,7 +59,10 @@ func newUniQueue() *uniQueue {
 // never evicted, however many other peers flood the height, and memory stays
 // bounded by maxBlocksPerHeight.
 func (uq *uniQueue) enque(blk *peerBlock) bool {
-	h := blk.block.HashBlock()
+	h, err := blockDigest(blk.block)
+	if err != nil {
+		return false
+	}
 	if _, ok := uq.hashes[h]; ok {
 		return false
 	}
@@ -82,7 +87,11 @@ func (uq *uniQueue) enque(blk *peerBlock) bool {
 func (uq *uniQueue) evictOverShare() bool {
 	for i, b := range uq.blocks {
 		if uq.perPeer[b.pid] > 1 {
-			delete(uq.hashes, b.block.HashBlock())
+			h, err := blockDigest(b.block)
+			if err != nil {
+				return false
+			}
+			delete(uq.hashes, h)
 			uq.perPeer[b.pid]--
 			uq.blocks = append(uq.blocks[:i], uq.blocks[i+1:]...)
 			return true
@@ -102,4 +111,12 @@ func (uq *uniQueue) dequeAll() ([]*peerBlock, bool) {
 		uq.lossy = false
 	}
 	return blks, lossy
+}
+
+func blockDigest(blk *block.Block) (hash.Hash256, error) {
+	data, err := blk.Serialize()
+	if err != nil {
+		return hash.ZeroHash256, err
+	}
+	return hash.Hash256b(data), nil
 }

@@ -9,6 +9,7 @@ import (
 	"io"
 	"math/big"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/core/types"
@@ -39,6 +40,8 @@ import (
 )
 
 const (
+	// maxWeb3JSONDepth bounds nesting before any JSON parsing.
+	maxWeb3JSONDepth             = 128
 	_metamaskBalanceContractAddr = "io1k8uw2hrlvnfq8s2qpwwc24ws2ru54heenx8chr"
 	// _defaultBatchRequestLimit is the default maximum number of items in a batch.
 	_defaultBatchRequestLimit = 100 // Maximum number of items in a batch.
@@ -83,22 +86,23 @@ var (
 		Objectives: map[float64]float64{0.5: 0.05, 0.9: 0.01, 0.99: 0.001},
 	}, []string{"method"})
 
-	errUnkownType        = errors.New("wrong type of params")
-	errNullPointer       = errors.New("null pointer")
-	errInvalidFormat     = errors.New("invalid format of request")
-	errNotImplemented    = errors.New("method not implemented")
-	errInvalidFilterID   = errors.New("filter not found")
-	errInvalidEvmChainID = errors.New("invalid EVM chain ID")
-	errInvalidBlock      = errors.New("invalid block")
-	errUnsupportedAction = errors.New("the type of action is not supported")
-	errMsgBatchTooLarge  = errors.New("batch too large")
-	errHTTPNotSupported  = errors.New("http not supported")
-	errPanic             = errors.New("panic")
-	errSubscribeInBatch  = errors.New("eth_subscribe is not supported in batch requests")
-	errTooManySubs       = errors.New("too many subscriptions on this connection")
-	errJSTracer          = errors.New("JavaScript tracers are not supported, use a native tracer")
-	errTraceOutputLimit  = errors.New("trace output exceeds the limit; set a lower \"limit\", disable stack/storage/memory, or use callTracer")
-	errTooManyTraces     = errors.New("too many concurrent traces, retry later")
+	errUnkownType         = errors.New("wrong type of params")
+	errNullPointer        = errors.New("null pointer")
+	errInvalidFormat      = errors.New("invalid format of request")
+	errNotImplemented     = errors.New("method not implemented")
+	errInvalidFilterID    = errors.New("filter not found")
+	errInvalidEvmChainID  = errors.New("invalid EVM chain ID")
+	errInvalidBlock       = errors.New("invalid block")
+	errUnsupportedAction  = errors.New("the type of action is not supported")
+	errMsgBatchTooLarge   = errors.New("batch too large")
+	errHTTPNotSupported   = errors.New("http not supported")
+	errPanic              = errors.New("panic")
+	errSubscribeInBatch   = errors.New("eth_subscribe is not supported in batch requests")
+	errTooManySubs        = errors.New("too many subscriptions on this connection")
+	errJSTracer           = errors.New("JavaScript tracers are not supported, use a native tracer")
+	errTraceOutputLimit   = errors.New("trace output exceeds the limit; set a lower \"limit\", disable stack/storage/memory, or use callTracer")
+	errTooManyTraces      = errors.New("too many concurrent traces, retry later")
+	errTraceReplayTimeout = errors.New("trace replay of preceding actions timed out")
 
 	_pendingBlockNumber   = "pending"
 	_latestBlockNumber    = "latest"
@@ -125,7 +129,7 @@ func NewWeb3Handler(core CoreService, cacheURL string, batchRequestLimit int) We
 func (svr *web3Handler) HandlePOSTReq(ctx context.Context, reader io.Reader, writer apitypes.Web3ResponseWriter) (err error) {
 	ctx, span := tracer.NewSpan(ctx, "svr.HandlePOSTReq")
 	defer span.End()
-	web3Reqs, err := parseWeb3Reqs(reader)
+	web3Reqs, err := parseWeb3Reqs(reader, svr.batchRequestLimit)
 	if err != nil {
 		err := errors.Wrap(err, "failed to parse web3 requests.")
 		span.RecordError(err)
@@ -137,7 +141,9 @@ func (svr *web3Handler) HandlePOSTReq(ctx context.Context, reader io.Reader, wri
 			err = errors.Wrapf(errPanic, "recovered from panic: %v, request params: %+v", r, web3Reqs)
 			return
 		}
-		if err != nil {
+		// a response rejected by the budget says nothing about the request,
+		// which may be megabytes and would be logged with the error
+		if err != nil && !errors.Is(err, apitypes.ErrResponseBudgetExhausted) {
 			err = errors.Wrapf(err, "failed to handle web3 requests: %+v", web3Reqs)
 		}
 	}()
@@ -145,19 +151,13 @@ func (svr *web3Handler) HandlePOSTReq(ctx context.Context, reader io.Reader, wri
 		return svr.handleWeb3Req(ctx, &web3Reqs, writer)
 	}
 	web3ReqArr := web3Reqs.Array()
-	if len(web3ReqArr) > int(svr.batchRequestLimit) {
-		err := errors.Wrapf(
-			errMsgBatchTooLarge,
-			"batch size %d exceeds the limit %d",
-			len(web3ReqArr),
-			svr.batchRequestLimit,
-		)
-		span.RecordError(err)
-		_, err = writer.Write(&web3Response{err: err})
-		return err
-	}
 	batchWriter := apitypes.NewBatchWriter(writer)
+	// return the buffered bytes to the response budget on every exit path
+	defer batchWriter.Close()
 	for i := range web3ReqArr {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := svr.handleWeb3Req(ctx, &web3ReqArr[i], batchWriter); err != nil {
 			return err
 		}
@@ -165,17 +165,47 @@ func (svr *web3Handler) HandlePOSTReq(ctx context.Context, reader io.Reader, wri
 	return batchWriter.Flush()
 }
 
+func web3MethodLabel(method string) string {
+	switch method {
+	case "eth_accounts", "eth_gasPrice", "eth_maxPriorityFeePerGas",
+		"eth_feeHistory", "eth_blobBaseFee", "eth_getBlockByHash",
+		"eth_chainId", "eth_blockNumber", "eth_getBalance",
+		"eth_getTransactionCount", "eth_call", "eth_getCode",
+		"eth_protocolVersion", "web3_clientVersion", "net_version",
+		"net_peerCount", "net_listening", "eth_syncing",
+		"eth_mining", "eth_hashrate", "eth_getLogs",
+		"eth_getBlockTransactionCountByHash", "eth_getBlockByNumber", "eth_estimateGas",
+		"eth_sendBundle", "eth_sendRawTransaction", "eth_getTransactionByHash",
+		"eth_getTransactionByBlockNumberAndIndex", "eth_getTransactionByBlockHashAndIndex", "eth_getBlockTransactionCountByNumber",
+		"eth_getTransactionReceipt", "eth_getBlockReceipts", "eth_getStorageAt",
+		"eth_getFilterLogs", "eth_getFilterChanges", "eth_uninstallFilter",
+		"eth_newFilter", "eth_newBlockFilter", "eth_subscribe",
+		"eth_unsubscribe", "eth_getBlobSidecars", "debug_traceTransaction",
+		"debug_traceCall", "debug_traceBlockByNumber", "debug_traceBlockByHash",
+		"eth_coinbase", "eth_getUncleCountByBlockHash", "eth_getUncleCountByBlockNumber",
+		"eth_sign", "eth_signTransaction", "eth_sendTransaction",
+		"eth_getUncleByBlockHashAndIndex", "eth_getUncleByBlockNumberAndIndex", "eth_pendingTransactions",
+		"eth_deleteBundle":
+		return method
+	default:
+		return "unknown"
+	}
+}
+
 func (svr *web3Handler) handleWeb3Req(ctx context.Context, web3Req *gjson.Result, writer apitypes.Web3ResponseWriter) error {
 	var (
-		res       interface{}
-		err, err1 error
-		method    = web3Req.Get("method").Value()
-		size      int
+		res         interface{}
+		err, err1   error
+		method      = web3Req.Get("method").Value()
+		size        int
+		methodLabel = web3MethodLabel(web3Req.Get("method").String())
 	)
-	defer func(start time.Time) { svr.coreService.Track(ctx, start, method.(string), int64(size), err == nil) }(time.Now())
+	defer func(start time.Time) { svr.coreService.Track(ctx, start, methodLabel, int64(size), err == nil) }(time.Now())
 
-	log.T(ctx).Debug("handleWeb3Req", zap.String("method", method.(string)), zap.String("requestParams", fmt.Sprintf("%+v", web3Req)))
-	_web3ServerMtc.WithLabelValues(method.(string)).Inc()
+	if log.L().Core().Enabled(zap.DebugLevel) {
+		log.T(ctx).Debug("handleWeb3Req", zap.String("method", method.(string)), zap.String("requestParams", fmt.Sprintf("%+v", web3Req)))
+	}
+	_web3ServerMtc.WithLabelValues(methodLabel).Inc()
 	_web3ServerMtc.WithLabelValues("requests_total").Inc()
 	switch method {
 	case "eth_accounts":
@@ -222,7 +252,7 @@ func (svr *web3Handler) handleWeb3Req(ctx context.Context, web3Req *gjson.Result
 		var filter *filterObject
 		filter, err = parseLogRequest(web3Req.Get("params"))
 		if err == nil {
-			res, err = svr.getLogs(filter)
+			res, err = svr.getLogsWithContext(ctx, filter)
 		}
 	case "eth_getBlockTransactionCountByHash":
 		res, err = svr.getBlockTransactionCountByHash(web3Req)
@@ -249,9 +279,9 @@ func (svr *web3Handler) handleWeb3Req(ctx context.Context, web3Req *gjson.Result
 	case "eth_getStorageAt":
 		res, err = svr.getStorageAt(web3Req)
 	case "eth_getFilterLogs":
-		res, err = svr.getFilterLogs(web3Req)
+		res, err = svr.getFilterLogs(ctx, web3Req)
 	case "eth_getFilterChanges":
-		res, err = svr.getFilterChanges(web3Req)
+		res, err = svr.getFilterChanges(ctx, web3Req)
 	case "eth_uninstallFilter":
 		res, err = svr.uninstallFilter(web3Req)
 	case "eth_newFilter":
@@ -275,8 +305,14 @@ func (svr *web3Handler) handleWeb3Req(ctx context.Context, web3Req *gjson.Result
 		}
 		res, err = svr.subscribe(sc, web3Req, writer)
 	case "eth_unsubscribe":
-		res, err = svr.unsubscribe(web3Req)
-		if sc, ok := StreamFromContext(ctx); ok && (err == nil || errors.Is(err, errListenerNotFound)) {
+		sc, ok := StreamFromContext(ctx)
+		if !ok {
+			// an error for this request only, so the rest of a batch is served
+			res, err = nil, errHTTPNotSupported
+			break
+		}
+		res, err = svr.unsubscribe(sc, web3Req)
+		if err == nil || errors.Is(err, errListenerNotFound) {
 			sc.RemoveListener(web3Req.Get("params.0").String())
 		}
 	case "eth_getBlobSidecars":
@@ -299,12 +335,14 @@ func (svr *web3Handler) handleWeb3Req(ctx context.Context, web3Req *gjson.Result
 	default:
 		res, err = nil, errors.Wrapf(errors.New("web3 method not found"), "method: %s\n", web3Req.Get("method"))
 	}
-	if err != nil {
-		log.Logger("api").Debug("web3server",
-			zap.String("requestParams", fmt.Sprintf("%+v", web3Req)),
-			zap.Error(err))
-	} else {
-		log.Logger("api").Debug("web3Debug", zap.String("response", fmt.Sprintf("%+v", res)))
+	if log.Logger("api").Core().Enabled(zap.DebugLevel) {
+		if err != nil {
+			log.Logger("api").Debug("web3server",
+				zap.String("requestParams", fmt.Sprintf("%+v", web3Req)),
+				zap.Error(err))
+		} else {
+			log.Logger("api").Debug("web3Debug", zap.String("response", fmt.Sprintf("%+v", res)))
+		}
 	}
 	var id any
 	reqID := web3Req.Get("id")
@@ -325,15 +363,124 @@ func (svr *web3Handler) handleWeb3Req(ctx context.Context, web3Req *gjson.Result
 	return err1
 }
 
-func parseWeb3Reqs(reader io.Reader) (gjson.Result, error) {
+// checkJSONNestingDepth bounds container depth without recursion. JSON syntax is
+// validated separately by json.Valid.
+func checkJSONNestingDepth(data []byte, maxDepth int) error {
+	depth := 0
+	inString, escaped := false, false
+	for _, c := range data {
+		if inString {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '[', '{':
+			depth++
+			if depth > maxDepth {
+				return errors.Errorf("request json nesting depth exceeds the limit %d", maxDepth)
+			}
+		case ']', '}':
+			depth--
+			if depth < 0 {
+				return errors.New("request json format is not valid")
+			}
+		}
+	}
+	return nil
+}
+
+// boundedGJSONArray is a bounded replacement for gjson.Result.Array(), which
+// materializes one gjson.Result (~40x the bytes of a minimal element) for every
+// element before any length check can run. It returns the same elements as
+// Array() when there are at most maxLen of them, and (nil, false) as soon as
+// element maxLen+1 is seen, without scanning or allocating for the rest.
+func boundedGJSONArray(in gjson.Result, maxLen int) ([]gjson.Result, bool) {
+	if maxLen < 0 {
+		maxLen = 0
+	}
+	// same as Array(): null is an empty array, any other non-array value is a
+	// one-element array
+	if in.Type == gjson.Null {
+		return []gjson.Result{}, true
+	}
+	if !in.IsArray() {
+		if maxLen < 1 {
+			return nil, false
+		}
+		return []gjson.Result{in}, true
+	}
+	var (
+		ret = []gjson.Result{}
+		ok  = true
+	)
+	in.ForEach(func(_, value gjson.Result) bool {
+		if len(ret) >= maxLen {
+			ok = false
+			return false
+		}
+		ret = append(ret, value)
+		return true
+	})
+	if !ok {
+		return nil, false
+	}
+	return ret, true
+}
+
+// firstGJSONArrayElement returns what in.Array()[0] would, without expanding
+// the rest of the array.
+func firstGJSONArrayElement(in gjson.Result) (gjson.Result, bool) {
+	if in.Type == gjson.Null {
+		return gjson.Result{}, false
+	}
+	if !in.IsArray() {
+		return in, true
+	}
+	var (
+		first gjson.Result
+		found bool
+	)
+	in.ForEach(func(_, value gjson.Result) bool {
+		first, found = value, true
+		return false
+	})
+	return first, found
+}
+
+func parseWeb3Reqs(reader io.Reader, batchRequestLimit int) (gjson.Result, error) {
 	data, err := io.ReadAll(reader)
 	if err != nil {
 		return gjson.Result{}, err
 	}
-	if !gjson.Valid(string(data)) {
+	if err := checkJSONNestingDepth(data, maxWeb3JSONDepth); err != nil {
+		return gjson.Result{}, err
+	}
+	if !json.Valid(data) {
 		return gjson.Result{}, errors.New("request json format is not valid")
 	}
 	ret := gjson.Parse(string(data))
+	// Count without expanding the array so oversized batches cannot allocate a
+	// result slice proportional to the number of requests, and stop at the first
+	// request past the limit instead of scanning the rest of the batch.
+	if ret.IsArray() {
+		count := 0
+		ret.ForEach(func(_, _ gjson.Result) bool {
+			count++
+			return count <= batchRequestLimit
+		})
+		if count > batchRequestLimit {
+			return gjson.Result{}, errors.Wrapf(errMsgBatchTooLarge,
+				"batch size exceeds the limit %d", batchRequestLimit)
+		}
+	}
 	// check required field
 	for _, req := range ret.Array() {
 		id := req.Get("id")
@@ -368,6 +515,10 @@ func (svr *web3Handler) maxPriorityFee() (interface{}, error) {
 	return uint64ToHex(ret.Uint64()), nil
 }
 
+// maxFeeHistoryRewardPercentiles mirrors gasstation.maxFeeHistoryPercentiles,
+// which stays the authoritative check.
+const maxFeeHistoryRewardPercentiles = 100
+
 func (svr *web3Handler) feeHistory(ctx context.Context, in *gjson.Result) (interface{}, error) {
 	blkCnt, newestBlk, rewardPercentiles := in.Get("params.0"), in.Get("params.1"), in.Get("params.2")
 	if !blkCnt.Exists() || !newestBlk.Exists() {
@@ -386,7 +537,13 @@ func (svr *web3Handler) feeHistory(ctx context.Context, in *gjson.Result) (inter
 	}
 	rewardPercents := []float64{}
 	if rewardPercentiles.Exists() {
-		for _, p := range rewardPercentiles.Array() {
+		// bounded here as well as in the gas station, so an oversized array is
+		// rejected before it is expanded
+		percentiles, ok := boundedGJSONArray(rewardPercentiles, maxFeeHistoryRewardPercentiles)
+		if !ok {
+			return nil, status.Errorf(codes.InvalidArgument, "reward percentile count must not exceed %d", maxFeeHistoryRewardPercentiles)
+		}
+		for _, p := range percentiles {
 			rewardPercents = append(rewardPercents, p.Float())
 		}
 	}
@@ -484,9 +641,23 @@ func (svr *web3Handler) getTransactionCount(in *gjson.Result) (interface{}, erro
 	if err != nil {
 		return nil, err
 	}
-	height, _, err := svr.blockNumberOrHashToHeight(rpc.BlockNumberOrHashWithNumber(bn))
+	height, explicit, err := svr.blockNumberOrHashToHeight(rpc.BlockNumberOrHashWithNumber(bn))
 	if err != nil {
 		return nil, err
+	}
+	if bn == rpc.PendingBlockNumber {
+		nonce, err := svr.coreService.PendingNonce(ioAddr)
+		if err != nil {
+			return nil, err
+		}
+		return uint64ToHex(nonce), nil
+	}
+	if !explicit {
+		nonce, err := svr.coreService.ConfirmedNonce(context.Background(), ioAddr)
+		if err != nil {
+			return nil, err
+		}
+		return uint64ToHex(nonce), nil
 	}
 	pendingNonce, err := svr.coreService.PendingNonceAt(context.Background(), ioAddr, height)
 	if err != nil {
@@ -582,9 +753,9 @@ func (svr *web3Handler) call(ctx context.Context, in *gjson.Result) (interface{}
 		receipt *iotextypes.Receipt
 	)
 	if !archive {
-		ret, receipt, err = svr.coreService.ReadContract(context.Background(), callMsg.From, elp)
+		ret, receipt, err = svr.coreService.ReadContract(ctx, callMsg.From, elp)
 	} else {
-		ret, receipt, err = svr.coreService.WithHeight(height).ReadContract(context.Background(), callMsg.From, elp)
+		ret, receipt, err = svr.coreService.WithHeight(height).ReadContract(ctx, callMsg.From, elp)
 	}
 	if err != nil {
 		return nil, err
@@ -677,8 +848,13 @@ func parseBundleRequest(in *gjson.Result) (*sendBundleReqest, error) {
 		return nil, errors.Wrapf(errInvalidFormat, "txs parameter must be an array")
 	}
 
-	txs = make([]string, 0, len(txsRaw.Array()))
-	for i, txRaw := range txsRaw.Array() {
+	// bounded before the array is expanded; sendBundle rejects an empty bundle
+	txsArr, ok := boundedGJSONArray(txsRaw, action.MaxBundleActions)
+	if !ok {
+		return nil, status.Errorf(codes.InvalidArgument, "bundle must contain between 1 and %d transactions", action.MaxBundleActions)
+	}
+	txs = make([]string, 0, len(txsArr))
+	for i, txRaw := range txsArr {
 		if !txRaw.Exists() || txRaw.String() == "" {
 			return nil, errors.Wrapf(errInvalidFormat, "empty transaction at index %d", i)
 		}
@@ -688,10 +864,13 @@ func parseBundleRequest(in *gjson.Result) (*sendBundleReqest, error) {
 	if uid := in.Get("params.0.replacementUuid"); uid.Exists() && uid.String() != "" {
 		id = uid.String()
 	}
+	if len(id) > 64 {
+		return nil, status.Error(codes.InvalidArgument, "replacementUuid exceeds 64 bytes")
+	}
 	return &sendBundleReqest{
 		txs:    txs,
 		height: height,
-		id:     id,
+		id:     strings.Clone(id),
 	}, nil
 }
 
@@ -699,6 +878,9 @@ func (svr *web3Handler) sendBundle(ctx context.Context, in *gjson.Result) (inter
 	req, err := parseBundleRequest(in)
 	if err != nil {
 		return nil, err
+	}
+	if len(req.txs) == 0 || len(req.txs) > action.MaxBundleActions {
+		return nil, status.Errorf(codes.InvalidArgument, "bundle must contain between 1 and %d transactions", action.MaxBundleActions)
 	}
 	bundle := iotextypes.Bundle{
 		TargetBlockNumber: req.height,
@@ -928,6 +1110,10 @@ func (svr *web3Handler) getTransactionByHash(in *gjson.Result) (interface{}, err
 }
 
 func (svr *web3Handler) getLogs(filter *filterObject) (interface{}, error) {
+	return svr.getLogsWithContext(context.Background(), filter)
+}
+
+func (svr *web3Handler) getLogsWithContext(ctx context.Context, filter *filterObject) (interface{}, error) {
 	if filter.BlockHash != "" {
 		// parseLogRequest has rejected blockHash combined with fromBlock/toBlock
 		return svr.getLogsInBlock(filter.BlockHash, filter.Address, filter.Topics)
@@ -936,7 +1122,7 @@ func (svr *web3Handler) getLogs(filter *filterObject) (interface{}, error) {
 	if err != nil {
 		return nil, err
 	}
-	return svr.getLogsWithFilter(from, to, filter.Address, filter.Topics)
+	return svr.getLogsWithFilter(ctx, from, to, filter.Address, filter.Topics)
 }
 
 // TODO: improve the performance of this function
@@ -1041,9 +1227,13 @@ func (svr *web3Handler) getBlockReceipts(in *gjson.Result) (interface{}, error) 
 	if err != nil {
 		return nil, err
 	}
-	height, _, err := svr.blockNumberOrHashToHeight(bn)
+	height, explicit, err := svr.blockNumberOrHashToHeight(bn)
 	if err != nil {
 		return nil, err
+	}
+
+	if !explicit {
+		height = svr.coreService.TipHeight()
 	}
 
 	blk, err := svr.coreService.BlockByHeight(height)
@@ -1062,6 +1252,13 @@ func (svr *web3Handler) getBlockReceipts(in *gjson.Result) (interface{}, error) 
 	var logsBloomStr string
 	if logsBloom := blk.Block.LogsBloomfilter(); logsBloom != nil {
 		logsBloomStr = hex.EncodeToString(logsBloom.Bytes())
+	}
+
+	// A block whose stored receipts do not line up with its actions cannot be
+	// answered correctly; report it instead of indexing past the receipts or
+	// returning a list that silently misses some of them.
+	if len(blk.Receipts) != len(blk.Block.Actions) {
+		return nil, errors.Wrapf(errInvalidBlock, "block %d has %d receipts for %d actions", height, len(blk.Receipts), len(blk.Block.Actions))
 	}
 
 	// Process each transaction in the block
@@ -1135,13 +1332,13 @@ func (svr *web3Handler) getTransactionByBlockHashAndIndex(in *gjson.Result) (int
 	}
 	blkHashHex := util.Remove0xPrefix(blkHashStr.String())
 	blk, err := svr.coreService.BlockByHash(blkHashHex)
-	if errors.Cause(err) == ErrNotFound {
-		return nil, nil
-	}
 	if err != nil {
+		if errors.Cause(err) == ErrNotFound {
+			return nil, nil
+		}
 		return nil, err
 	}
-	if idx >= uint64(len(blk.Receipts)) {
+	if blk == nil || blk.Block == nil || idx >= uint64(len(blk.Receipts)) || idx >= uint64(len(blk.Block.Actions)) {
 		return nil, nil
 	}
 	blkHash, err := hash.HexStringToHash256(blkHashHex)
@@ -1165,13 +1362,13 @@ func (svr *web3Handler) getTransactionByBlockNumberAndIndex(in *gjson.Result) (i
 		return nil, err
 	}
 	blk, err := svr.coreService.BlockByHeight(num)
-	if errors.Cause(err) == ErrNotFound {
-		return nil, nil
-	}
 	if err != nil {
+		if errors.Cause(err) == ErrNotFound {
+			return nil, nil
+		}
 		return nil, err
 	}
-	if idx >= uint64(len(blk.Receipts)) {
+	if blk == nil || blk.Block == nil || idx >= uint64(len(blk.Receipts)) || idx >= uint64(len(blk.Block.Actions)) {
 		return nil, nil
 	}
 	return svr.assembleConfirmedTransaction(blk.Block.HashBlock(), blk.Block.Actions[idx], blk.Receipts[idx])
@@ -1211,7 +1408,8 @@ func (svr *web3Handler) newFilter(filter *filterObject) (interface{}, error) {
 	if filter == nil {
 		return nil, errNullPointer
 	}
-	if _, err := svr.parseBlockNumber(filter.FromBlock); err != nil {
+	from, err := svr.parseBlockNumber(filter.FromBlock)
+	if err != nil {
 		return nil, errors.Wrapf(errUnkownType, "from: %s", filter.FromBlock)
 	}
 	if _, err := svr.parseBlockNumber(filter.ToBlock); err != nil {
@@ -1231,8 +1429,17 @@ func (svr *web3Handler) newFilter(filter *filterObject) (interface{}, error) {
 	}
 
 	// cache filter and return a random filter id
+	switch filter.FromBlock {
+	case "", _latestBlockNumber, _pendingBlockNumber, _safeBlockNumber, _finalizedBlockNumber:
+		filter.FromBlock = uint64ToHex(from)
+	}
 	filter.FilterType = "log"
 	objInByte, _ := json.Marshal(*filter)
+	// backstop for the per-field limits in parseLogRequest: the filter is
+	// kept in the filter cache
+	if len(objInByte) > _maxFilterJSONSize {
+		return nil, status.Errorf(codes.InvalidArgument, "filter too large: %d bytes, at most %d", len(objInByte), _maxFilterJSONSize)
+	}
 	return svr.installFilter(objInByte)
 }
 
@@ -1271,15 +1478,18 @@ func (svr *web3Handler) uninstallFilter(in *gjson.Result) (interface{}, error) {
 	if !id.Exists() {
 		return nil, errInvalidFormat
 	}
-	return svr.cache.Del(util.Remove0xPrefix(id.String())), nil
+	filterID := util.Remove0xPrefix(id.String())
+	defer lockFilter(filterID)()
+	return svr.cache.Del(filterID), nil
 }
 
-func (svr *web3Handler) getFilterChanges(in *gjson.Result) (interface{}, error) {
+func (svr *web3Handler) getFilterChanges(ctx context.Context, in *gjson.Result) (interface{}, error) {
 	id := in.Get("params.0")
 	if !id.Exists() {
 		return nil, errInvalidFormat
 	}
 	filterID := util.Remove0xPrefix(id.String())
+	defer lockFilter(filterID)()
 	filterObj, err := loadFilterFromCache(svr.cache, filterID)
 	if err != nil {
 		return nil, err
@@ -1314,23 +1524,23 @@ func (svr *web3Handler) getFilterChanges(in *gjson.Result) (interface{}, error) 
 		if !hasNewLogs {
 			return []*getLogsResult{}, nil
 		}
-		logs, err := svr.getLogsWithFilter(from, to, filterObj.Address, filterObj.Topics)
+		to = min(to, tipHeight)
+		logs, err := svr.getLogsWithFilter(ctx, from, to, filterObj.Address, filterObj.Topics)
 		if err != nil {
 			return nil, err
 		}
-		ret, newLogHeight = logs, tipHeight+1
+		ret, newLogHeight = logs, to+1
 	case "block":
 		if filterObj.LogHeight > tipHeight {
 			return []string{}, nil
 		}
-		queryCount := tipHeight - filterObj.LogHeight + 1
-		blkStores, err := svr.coreService.BlockByHeightRange(filterObj.LogHeight, queryCount)
-		if err != nil {
-			return nil, err
-		}
+		queryCount := min(tipHeight-filterObj.LogHeight+1, svr.coreService.RangeQueryLimit())
 		hashArr := make([]string, 0)
-		for _, blkStore := range blkStores {
-			blkHash := blkStore.Block.HashBlock()
+		for offset := uint64(0); offset < queryCount; offset++ {
+			blkHash, err := svr.coreService.BlockHashByBlockHeight(filterObj.LogHeight + offset)
+			if err != nil {
+				return nil, err
+			}
 			hashArr = append(hashArr, "0x"+hex.EncodeToString(blkHash[:]))
 		}
 		ret, newLogHeight = hashArr, filterObj.LogHeight+queryCount
@@ -1347,12 +1557,13 @@ func (svr *web3Handler) getFilterChanges(in *gjson.Result) (interface{}, error) 
 	return ret, nil
 }
 
-func (svr *web3Handler) getFilterLogs(in *gjson.Result) (interface{}, error) {
+func (svr *web3Handler) getFilterLogs(ctx context.Context, in *gjson.Result) (interface{}, error) {
 	id := in.Get("params.0")
 	if !id.Exists() {
 		return nil, errInvalidFormat
 	}
 	filterID := util.Remove0xPrefix(id.String())
+	defer lockFilter(filterID)()
 	filterObj, err := loadFilterFromCache(svr.cache, filterID)
 	if err != nil {
 		return nil, err
@@ -1360,7 +1571,7 @@ func (svr *web3Handler) getFilterLogs(in *gjson.Result) (interface{}, error) {
 	if filterObj.FilterType != "log" {
 		return nil, errInvalidFilterID
 	}
-	return svr.getLogs(&filterObj)
+	return svr.getLogsWithContext(ctx, &filterObj)
 }
 
 func (svr *web3Handler) subscribe(ctx *StreamContext, in *gjson.Result, writer apitypes.Web3ResponseWriter) (interface{}, error) {
@@ -1417,10 +1628,15 @@ func (svr *web3Handler) streamLogs(ctx *StreamContext, filterObj *filterObject, 
 	return streamID, nil
 }
 
-func (svr *web3Handler) unsubscribe(in *gjson.Result) (interface{}, error) {
+func (svr *web3Handler) unsubscribe(sc *StreamContext, in *gjson.Result) (interface{}, error) {
 	id := in.Get("params.0")
 	if !id.Exists() {
 		return nil, errInvalidFormat
+	}
+	// Only the connection that subscribed may cancel the subscription; to any
+	// other, it does not exist.
+	if !sc.HasListener(id.String()) {
+		return false, errListenerNotFound
 	}
 	chainListener := svr.coreService.ChainListener()
 	return chainListener.RemoveResponder(id.String())
@@ -1488,9 +1704,12 @@ func (svr *web3Handler) traceBlockByNumber(ctx context.Context, in *gjson.Result
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to parse block number")
 	}
-	height, _, err := svr.blockNumberOrHashToHeight(blkNum)
+	height, explicit, err := svr.blockNumberOrHashToHeight(blkNum)
 	if err != nil {
 		return nil, err
+	}
+	if !explicit {
+		height = svr.coreService.TipHeight()
 	}
 	tracer := parseTracerConfig(&tracerParam)
 	_, _, results, err := svr.coreService.TraceBlockByNumber(ctx, height, tracer)
