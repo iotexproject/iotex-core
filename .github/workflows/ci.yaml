@@ -56,6 +56,13 @@ jobs:
       - name: Build Go
         run: go build ./...
 
+      # ioctl ships for Windows; keep it compiling
+      # (its CGO dependencies need a mingw cross compiler)
+      - name: Cross-compile
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq gcc-mingw-w64-x86-64
+          CGO_ENABLED=1 CC=x86_64-w64-mingw32-gcc GOOS=windows GOARCH=amd64 go build -tags nosilkworm -o /dev/null ./tools/ioctl
+
       - name: Vet
         run: |
           go mod tidy
