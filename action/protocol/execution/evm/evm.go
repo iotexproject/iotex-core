@@ -37,6 +37,7 @@ import (
 )
 
 var (
+	kzgPrecompileAddr = common.BytesToAddress([]byte{0x0a})
 	// TODO: whenever ActionGasLimit is removed from genesis, we need to hard code it to 5M to make it compatible with
 	// the mainnet.
 	_preAleutianActionGasLimit = genesis.Default.ActionGasLimit
@@ -299,6 +300,61 @@ func DeploySystemContracts(ctx context.Context, sm protocol.StateManager,
 	return stateDB.CommitContracts()
 }
 
+// ErrKZGPrecompileDisabled is returned by every call to 0x0a after the
+// blob/KZG sunset.
+var ErrKZGPrecompileDisabled = errors.New("KZG point evaluation precompile is disabled")
+
+// disabledKZGPrecompile occupies 0x0a after the blob/KZG sunset. It keeps 0x0a
+// an active precompile, so the address stays in the EIP-2929 warm set and
+// CALL/STATICCALL/DELEGATECALL gas is the same before and after the fork, but
+// every call fails. A verifier that only checks the call's success flag can
+// therefore never accept a proof, unlike an empty account at 0x0a, which
+// would succeed with empty return data.
+//
+// Run returns an error other than ErrExecutionReverted, so the EVM reverts the
+// call frame and consumes all gas forwarded to it, the same as a failed point
+// evaluation before the fork. RequiredGas returns the pre-fork point
+// evaluation price: since a failing call burns the forwarded gas anyway, the
+// value does not change the gas charged, but it keeps the out-of-gas boundary
+// and tracer gas events identical to a failed call before the fork.
+type disabledKZGPrecompile struct{}
+
+func (disabledKZGPrecompile) RequiredGas([]byte) uint64 {
+	return params.BlobTxPointEvaluationPrecompileGas
+}
+
+func (disabledKZGPrecompile) Run([]byte) ([]byte, error) {
+	return nil, ErrKZGPrecompileDisabled
+}
+
+// setPrecompiles installs the EVM's precompile table. After the blob/KZG
+// sunset it replaces the 0x0a KZG point evaluation precompile with
+// disabledKZGPrecompile. The table is a fresh copy for this EVM
+// (vm.ActivePrecompiledContracts clones), so the shared geth table is never
+// modified. The active precompile address list is unchanged, so callers keep
+// passing vm.ActivePrecompiles(rules) to stateDB.Prepare.
+func setPrecompiles(evm *vm.EVM, disableBlobAndKZG bool) {
+	if !disableBlobAndKZG {
+		return
+	}
+	// same rules NewEVM used to build the EVM's default precompile table
+	rules := evm.ChainConfig().Rules(evm.Context.BlockNumber, evm.Context.Random != nil, evm.Context.Time)
+	precompiles := vm.ActivePrecompiledContracts(rules)
+	if disableKZGPrecompile(precompiles) {
+		evm.SetPrecompiles(precompiles)
+	}
+}
+
+// disableKZGPrecompile replaces 0x0a in precompiles with disabledKZGPrecompile
+// and reports whether it was present.
+func disableKZGPrecompile(precompiles vm.PrecompiledContracts) bool {
+	if _, ok := precompiles[kzgPrecompileAddr]; !ok {
+		return false
+	}
+	precompiles[kzgPrecompileAddr] = disabledKZGPrecompile{}
+	return true
+}
+
 // HandleSystemContractCall handles system contract call
 func HandleSystemContractCall(ctx context.Context, sm protocol.StateManager, execution action.TxData) ([]byte, error) {
 	var stateDB stateDB
@@ -315,6 +371,7 @@ func HandleSystemContractCall(ctx context.Context, sm protocol.StateManager, exe
 	}
 	evm := vm.NewEVM(params.context, stateDB, params.chainConfig, params.evmConfig)
 	evm.SetTxContext(params.txCtx)
+	setPrecompiles(evm, params.featureCtx.DisableBlobAndKZG)
 	stateDB.AddAddressToAccessList(*params.contract)
 	output, _, err := evm.Call(params.txCtx.Origin, *params.contract, params.data, params.gas, uint256.MustFromBig(params.amount))
 	if err != nil {
@@ -718,8 +775,14 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 	evm := vm.NewEVM(evmParams.context, stateDB, chainConfig, evmParams.evmConfig)
 	evm.SetTxContext(evmParams.txCtx)
 	// bound the scrypt precompile on API simulations and on blocks this node
-	// produces; block validation and sync keep the stock precompile
-	scrypt := guardScrypt(ctx, evm)
+	// produces; block validation and sync keep the stock precompile.
+	// Both guardScrypt and setPrecompiles replace the EVM's precompile table
+	// with a fresh copy, so the guard also applies the 0x0a sunset to the
+	// table it installs.
+	scrypt := guardScrypt(ctx, evm, evmParams.featureCtx.DisableBlobAndKZG)
+	if scrypt == nil {
+		setPrecompiles(evm, evmParams.featureCtx.DisableBlobAndKZG)
+	}
 	// during a traced simulation, register this EVM so the trace-timeout
 	// watchdog can abort opcode execution (see TraceCanceller); never set on
 	// the consensus path
@@ -1004,7 +1067,7 @@ func SimulateExecution(
 			GasLimit:       g.BlockGasLimitByHeight(bcCtx.Tip.Height + 1),
 			Producer:       zeroAddr,
 			BaseFee:        protocol.CalcBaseFee(g.Blockchain, &bcCtx.Tip),
-			ExcessBlobGas:  protocol.CalcExcessBlobGas(bcCtx.Tip.ExcessBlobGas, bcCtx.Tip.BlobGasUsed),
+			ExcessBlobGas:  protocol.CalcExcessBlobGasForHeight(g.Blockchain, bcCtx.Tip.Height+1, bcCtx.Tip.ExcessBlobGas, bcCtx.Tip.BlobGasUsed),
 		},
 	))
 	var (

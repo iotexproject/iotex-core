@@ -248,7 +248,7 @@ func (gs *GasStation) FeeHistory(ctx context.Context, blocks, lastBlock uint64, 
 		GasUsed: lastBlk.GasUsed(),
 		BaseFee: lastBlk.BaseFee(),
 	})
-	blobBaseFees[blocks] = protocol.CalcBlobFee(protocol.CalcExcessBlobGas(lastBlk.ExcessBlobGas(), lastBlk.BlobGasUsed()))
+	blobBaseFees[blocks] = protocol.CalcBlobFee(protocol.CalcExcessBlobGasForHeight(g.Blockchain, lastBlock+1, lastBlk.ExcessBlobGas(), lastBlk.BlobGasUsed()))
 	return lastBlock - blocks + 1, rewards, baseFees, gasUsedRatios, blobBaseFees, blobGasUsedRatios, nil
 }
 

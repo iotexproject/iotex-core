@@ -206,7 +206,7 @@ func hasCtxMark(ctx context.Context, key any) bool {
 // and returns the guard, or nil when the stock precompile stays (block
 // validation, sync, and protocol contract reads, which also run as read-only
 // simulations).
-func guardScrypt(ctx context.Context, evm *vm.EVM) *scryptGuard {
+func guardScrypt(ctx context.Context, evm *vm.EVM, disableBlobAndKZG bool) *scryptGuard {
 	var phase string
 	switch {
 	case isBlockProduction(ctx):
@@ -218,7 +218,7 @@ func guardScrypt(ctx context.Context, evm *vm.EVM) *scryptGuard {
 	default:
 		return nil
 	}
-	return installScryptGuard(evm, phase)
+	return installScryptGuard(evm, phase, disableBlobAndKZG)
 }
 
 // failsExecution reports whether a tripped guard fails the whole execution
@@ -228,7 +228,7 @@ func (g *scryptGuard) failsExecution() bool {
 	return g != nil && g.tripped && g.phase != "simulate"
 }
 
-func installScryptGuard(evm *vm.EVM, phase string) *scryptGuard {
+func installScryptGuard(evm *vm.EVM, phase string, disableBlobAndKZG bool) *scryptGuard {
 	rules := evm.ChainConfig().Rules(evm.Context.BlockNumber, evm.Context.Random != nil, evm.Context.Time)
 	precompiles := vm.ActivePrecompiledContracts(rules)
 	inner, ok := precompiles[_scryptAddress]
@@ -237,6 +237,10 @@ func installScryptGuard(evm *vm.EVM, phase string) *scryptGuard {
 	}
 	g := &scryptGuard{inner: inner, phase: phase}
 	precompiles[_scryptAddress] = g
+	if disableBlobAndKZG {
+		// keep the 0x0a sunset (see setPrecompiles) in the table installed here
+		disableKZGPrecompile(precompiles)
+	}
 	evm.SetPrecompiles(precompiles)
 	return g
 }

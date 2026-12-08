@@ -442,3 +442,36 @@ func TestSuggestGasPriceReceiptsAndRange(t *testing.T) {
 		})
 	}
 }
+
+func TestFeeHistoryBlobSunset(t *testing.T) {
+	g := genesis.TestDefault()
+	g.VanuatuBlockHeight = 2
+	g.ToBeEnabledBlockHeight = 6
+	for _, tip := range []uint64{4, 5} {
+		t.Run(fmt.Sprint(tip), func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			bc := mock_blockchain.NewMockBlockchain(ctrl)
+			dao := mock_blockdao.NewMockBlockDAO(ctrl)
+			blk, err := block.NewBuilder(block.RunnableActions{}).SetHeight(tip).
+				SetBaseFee(big.NewInt(action.InitialBaseFee)).SetBlobGasUsed(action.MaxBlobGasPerBlock).
+				SetExcessBlobGas(10000000).SignAndBuild(identityset.PrivateKey(0))
+			require.NoError(t, err)
+			bc.EXPECT().Genesis().Return(g).AnyTimes()
+			bc.EXPECT().TipHeight().Return(tip).AnyTimes()
+			dao.EXPECT().GetBlockByHeight(tip).Return(&blk, nil).AnyTimes()
+			gs := NewGasStation(bc, dao, DefaultConfig)
+			// Exercise both a cache miss and a cache hit at the fork boundary.
+			for i := 0; i < 2; i++ {
+				_, _, _, _, fees, _, err := gs.FeeHistory(context.Background(), 1, tip, nil)
+				require.NoError(t, err)
+				require.Len(t, fees, 2)
+				require.Equal(t, protocol.CalcBlobFee(10000000), fees[0])
+				if tip == 5 {
+					require.Equal(t, big.NewInt(1), fees[1])
+				} else {
+					require.Equal(t, protocol.CalcBlobFee(protocol.CalcExcessBlobGas(10000000, action.MaxBlobGasPerBlock)), fees[1])
+				}
+			}
+		})
+	}
+}

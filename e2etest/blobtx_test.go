@@ -212,6 +212,139 @@ func TestBlobTx(t *testing.T) {
 	})
 }
 
+func TestBlobTxAndKZGSunset(t *testing.T) {
+	r := require.New(t)
+	cfg := initCfg(r)
+	cfg.API.GRPCPort = testutil.RandomPort()
+	cfg.API.HTTPPort = testutil.RandomPort()
+	cfg.API.WebSocketPort = 0
+	cfg.Plugins[config.GatewayPlugin] = true
+	cfg.Chain.EnableAsyncIndexWrite = false
+	cfg.Chain.BlobStoreRetentionDays = 1
+	cfg.Genesis.VanuatuBlockHeight = 2
+	testutil.NormalizeGenesisHeights(&cfg.Genesis.Blockchain)
+	cfg.Genesis.ToBeEnabledBlockHeight = 6
+	test := newE2ETest(t, cfg)
+	defer test.teardown()
+	bc, ap := test.cs.Blockchain(), test.cs.ActionPool()
+	ctx := context.Background()
+	key := identityset.PrivateKey(10)
+	sender := key.PublicKey().Address().String()
+	nonce := uint64(0)
+	timestamp := time.Unix(cfg.Genesis.Timestamp, 0)
+	legacy := func(to string, data []byte) *action.SealedEnvelope {
+		act, err := action.Sign((&action.EnvelopeBuilder{}).SetChainID(cfg.Chain.ID).SetNonce(nonce).
+			SetGasLimit(1000000).SetGasPrice(big.NewInt(unit.Qev*2)).SetAction(action.NewExecution(to, new(big.Int), data)).Build(), key)
+		r.NoError(err)
+		nonce++
+		return act
+	}
+	mine := func(acts ...*action.SealedEnvelope) (*block.Block, []*action.Receipt) {
+		timestamp = timestamp.Add(10 * time.Second)
+		txs := make([]*actionWithTime, len(acts))
+		for i, act := range acts {
+			txs[i] = &actionWithTime{act, timestamp}
+		}
+		_, receipts, blk, err := runTxs(ctx, ap, bc, txs)
+		r.NoError(err)
+		for _, receipt := range receipts {
+			r.NotNil(receipt)
+			r.EqualValues(iotextypes.ReceiptStatus_Success, receipt.Status)
+		}
+		return blk, receipts
+	}
+	// The runtime calls KZG with calldata, then logs success, return-data size,
+	// a transient-storage round trip, and BLOBBASEFEE as four ABI words.
+	runtime := common.FromHex("365f5f3760006000365f600a61fffffa5f523d602052602a5f5d5f5c6040524a60605260805fa000")
+	init := append([]byte{0x60, byte(len(runtime)), 0x60, 0x0c, 0x60, 0, 0x39, 0x60, byte(len(runtime)), 0x60, 0, 0xf3}, runtime...)
+	_, receipts := mine(legacy("", init))
+	contract := receipts[0].ContractAddress
+	r.NotEmpty(contract)
+	mine(legacy(sender, nil)) // height 2 activates Cancun
+	blob := new(kzg4844.Blob)
+	commitment, err := kzg4844.BlobToCommitment(blob)
+	r.NoError(err)
+	blobProof, err := kzg4844.ComputeBlobProof(blob, commitment)
+	r.NoError(err)
+	sidecar := &types.BlobTxSidecar{}
+	for i := 0; i < 6; i++ {
+		sidecar.Blobs = append(sidecar.Blobs, *blob)
+		sidecar.Commitments = append(sidecar.Commitments, commitment)
+		sidecar.Proofs = append(sidecar.Proofs, blobProof)
+	}
+	blobTx := func() *action.SealedEnvelope {
+		tx := types.MustSignNewTx(key.EcdsaPrivateKey().(*ecdsa.PrivateKey), types.NewCancunSigner(new(big.Int).SetUint64(uint64(cfg.Chain.EVMNetworkID))), &types.BlobTx{
+			ChainID: uint256.NewInt(uint64(cfg.Chain.EVMNetworkID)), Nonce: nonce, Gas: 100000,
+			GasTipCap: uint256.NewInt(1), GasFeeCap: uint256.NewInt(uint64(unit.Qev * 2)), Value: uint256.NewInt(1),
+			To: common.BytesToAddress(key.PublicKey().Address().Bytes()), BlobFeeCap: uint256.NewInt(10), BlobHashes: sidecar.BlobHashes(), Sidecar: sidecar,
+		})
+		_, sig, pub, err := action.ExtractTypeSigPubkey(tx)
+		r.NoError(err)
+		raw, err := tx.MarshalBinary()
+		r.NoError(err)
+		core, err := action.EthRawToContainer(cfg.Chain.ID, hex.EncodeToString(raw))
+		r.NoError(err)
+		act, err := (&action.Deserializer{}).SetEvmNetworkID(cfg.Chain.EVMNetworkID).ActionToSealedEnvelope(&iotextypes.Action{
+			Core: core, SenderPubKey: pub.Bytes(), Signature: sig, Encoding: iotextypes.Encoding_TX_CONTAINER,
+		})
+		r.NoError(err)
+		nonce++
+		return act
+	}
+	point := kzg4844.Point{}
+	proof, claim, err := kzg4844.ComputeProof(blob, point)
+	r.NoError(err)
+	h := sidecar.BlobHashes()[0]
+	input := append(append(append(append([]byte{}, h[:]...), point[:]...), claim[:]...), commitment[:]...)
+	input = append(input, proof[:]...)
+	mine(blobTx()) // height 3: six blobs
+	mine(blobTx()) // height 4: six blobs and positive excess
+	lastBlob := blobTx()
+	before, receipts := mine(lastBlob, legacy(contract, input))
+	r.Equal(uint64(5), before.Height())
+	r.Positive(before.ExcessBlobGas())
+	r.Equal(uint64(6*131072), before.BlobGasUsed())
+	foundFee := false
+	for _, log := range receipts[0].TransactionLogs() {
+		if log.Type == iotextypes.TransactionLogType_BLOB_FEE {
+			foundFee = true
+		}
+	}
+	r.True(foundFee)
+	checkCall := func(receipt *action.Receipt, success, outputSize int64) {
+		r.Len(receipt.Logs(), 1)
+		data := receipt.Logs()[0].Data
+		r.Len(data, 128)
+		r.Equal(success, new(big.Int).SetBytes(data[:32]).Int64())
+		r.Equal(outputSize, new(big.Int).SetBytes(data[32:64]).Int64())
+		r.Equal(int64(42), new(big.Int).SetBytes(data[64:96]).Int64())
+		r.Equal(int64(1), new(big.Int).SetBytes(data[96:]).Int64())
+	}
+	checkCall(receipts[1], 1, 64)
+	// Admission uses the next height, so the sunset is already active at tip 5.
+	rejected := blobTx()
+	r.ErrorIs(ap.Add(ctx, rejected), action.ErrInvalidAct)
+	nonce-- // rejected action did not consume its nonce
+	after, receipts := mine(legacy(contract, input))
+	r.Equal(uint64(6), after.Height())
+	r.Zero(after.ExcessBlobGas())
+	r.Zero(after.BlobGasUsed())
+	// 0x0a fails closed: the same valid proof is no longer accepted
+	checkCall(receipts[0], 0, 0)
+	// Historical data stays available after the fork.
+	blobs, err := test.getBlobs(before.Height())
+	r.NoError(err)
+	r.Len(blobs, 1)
+	r.Equal(sidecar, blobs[0].BlobSidecar)
+	raw, err := test.api.GetRawBlocks(ctx, &iotexapi.GetRawBlocksRequest{StartHeight: 5, Count: 1, WithReceipts: true})
+	r.NoError(err)
+	r.Len(raw.Blocks, 1)
+	r.NotEmpty(raw.Blocks[0].Receipts)
+	historical, err := (&block.Deserializer{}).SetEvmNetworkID(cfg.Chain.EVMNetworkID).FromBlockProto(raw.Blocks[0].Block)
+	r.NoError(err)
+	r.Equal(before.HashBlock(), historical.HashBlock())
+}
+
 // blockTransfer returns the transfer that blk carries for act. A TX_CONTAINER
 // envelope stays folded in the pool and in the caller's hands; the block
 // carries it unfolded.
