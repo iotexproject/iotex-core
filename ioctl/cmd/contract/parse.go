@@ -108,14 +108,14 @@ func parseInputArgument(t *abi.Type, arg interface{}) (interface{}, error) {
 		arg = slice.Interface()
 
 	case abi.ArrayTy:
-		if reflect.TypeOf(arg).Kind() != reflect.Slice {
+		s := reflect.ValueOf(arg)
+		if s.Kind() != reflect.Slice || s.Len() != t.Size {
 			return nil, ErrInvalidArg
 		}
 
 		arrayType := reflect.ArrayOf(t.Size, t.Elem.GetType())
 		array := reflect.New(arrayType).Elem()
 
-		s := reflect.ValueOf(arg)
 		for i := 0; i < s.Len(); i++ {
 			ele, err := parseInputArgument(t.Elem, s.Index(i).Interface())
 			if err != nil {
