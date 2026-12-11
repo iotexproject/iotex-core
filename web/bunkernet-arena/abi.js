@@ -535,6 +535,11 @@ export const SELECTORS = {
   getScheme: selector("getScheme(uint16)"),
   getModuleCode: selector("getModuleCode(uint16)"),
   finalizedBlock: selector("finalizedBlock()"),
+  // IIP-67 §3.5 on-chain PubKey-ID cache
+  registerPubKey: selector("registerPubKey(uint16,bytes)"),
+  getPubKey: selector("getPubKey(bytes32)"),
+  getPubKeyInfo: selector("getPubKeyInfo(bytes32)"),
+  verifyByKeyId: selector("verifyByKeyId(bytes32,bytes32,bytes)"),
 
   // 0x670002 BountyVaultRegistry
   reserveChallenge: selector("reserveChallenge(bytes32)"),
@@ -591,6 +596,24 @@ export const Registry = {
       ["uint8", "bytes", "uint32", "uint32", "uint32", "uint64", "string"],
       [kind, code, pkMin, pkMax, sigMax, maxGas, metadataURI],
     ),
+
+  // IIP-67 §3.5 on-chain PubKey-ID cache.
+  encodeRegisterPubKey: (schemeId, pubKey) =>
+    encodeCall("registerPubKey(uint16,bytes)", ["uint16", "bytes"], [schemeId, pubKey]),
+  decodeRegisterPubKey: (hex) => abiDecode(["bytes32"], hex)[0],
+  encodeGetPubKey: (keyId) => encodeCall("getPubKey(bytes32)", ["bytes32"], [keyId]),
+  decodeGetPubKey: (hex) => {
+    const [schemeId, pubKey] = abiDecode(["uint16", "bytes"], hex);
+    return { schemeId, pubKey };
+  },
+  encodeGetPubKeyInfo: (keyId) => encodeCall("getPubKeyInfo(bytes32)", ["bytes32"], [keyId]),
+  decodeGetPubKeyInfo: (hex) => {
+    const [schemeId, pubKeyLength, registeredBlock] = abiDecode(["uint16", "uint32", "uint64"], hex);
+    return { schemeId, pubKeyLength, registeredBlock };
+  },
+  encodeVerifyByKeyId: (keyId, msgHash, sig) =>
+    encodeCall("verifyByKeyId(bytes32,bytes32,bytes)", ["bytes32", "bytes32", "bytes"], [keyId, msgHash, sig]),
+  decodeVerifyByKeyId: (hex) => abiDecode(["bool"], hex)[0],
 };
 
 export const Vault = {

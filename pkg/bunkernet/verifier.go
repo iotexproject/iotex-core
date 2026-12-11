@@ -181,7 +181,17 @@ func (p *PQVerifier) guard() *SandboxCallGuard {
 }
 
 func (p *PQVerifier) executeParsed(lim *execLimiter, id uint16, pk, msg, sig []byte) rv64im.Result {
-	s, e := loadScheme(p.Backend, id)
+	c := p.Cache
+	if c == nil {
+		c = &p.local
+	}
+	return executeRegisteredVerify(lim, p.Backend, p.IsBunkerNet, c, id, pk, msg, sig)
+}
+
+// executeRegisteredVerify is the shared registry-dispatched signature check used by
+// PQVerifier (inline key) and CipherRegistry.verifyByKeyId (cached key).
+func executeRegisteredVerify(lim *execLimiter, backend StateBackend, isBunkerNet bool, cache *SandboxCache, id uint16, pk, msg, sig []byte) rv64im.Result {
+	s, e := loadScheme(backend, id)
 	if e != nil || s == nil || s.Record.Kind != Signature || s.Record.Tier == Tier3Quarantined {
 		return rv64im.Result{GasUsed: rv64im.GasBase, Trap: ErrInvalidInput}
 	}
@@ -192,7 +202,7 @@ func (p *PQVerifier) executeParsed(lim *execLimiter, id uint16, pk, msg, sig []b
 		if !lim.canAffordFixed(NativeGasSLHDSA192s) {
 			return rv64im.Result{GasUsed: NativeGasSLHDSA192s, Trap: rv64im.ErrOutOfGas}
 		}
-		return verifySignatureMetered(lim, s.Record, nil, pk, msg, sig, p.Backend.ChainID(), p.IsBunkerNet, nil)
+		return verifySignatureMetered(lim, s.Record, nil, pk, msg, sig, backend.ChainID(), isBunkerNet, nil)
 	}
 	if s.Record.SchemeId < 0x100 {
 		return rv64im.Result{GasUsed: rv64im.GasBase, Trap: ErrInvalidInput}
@@ -207,15 +217,11 @@ func (p *PQVerifier) executeParsed(lim *execLimiter, id uint16, pk, msg, sig []b
 		lim.callExhausted = true
 		return rv64im.Result{GasUsed: baseFrameGas, Trap: rv64im.ErrOutOfGas}
 	}
-	code, e := loadModuleCode(p.Backend, id)
+	code, e := loadModuleCode(backend, id)
 	if e != nil || len(code) == 0 {
 		return rv64im.Result{GasUsed: rv64im.GasBase, Trap: ErrInvalidInput}
 	}
-	c := p.Cache
-	if c == nil {
-		c = &p.local
-	}
-	return verifySignatureMetered(lim, s.Record, code, pk, msg, sig, p.Backend.ChainID(), p.IsBunkerNet, c)
+	return verifySignatureMetered(lim, s.Record, code, pk, msg, sig, backend.ChainID(), isBunkerNet, cache)
 }
 
 func (p *PQVerifier) RequiredGas(b []byte) uint64 {

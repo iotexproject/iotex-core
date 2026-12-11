@@ -191,6 +191,12 @@ func (p *CipherRegistry) RequiredGas(input []byte) uint64 {
 		switch m.Name {
 		case "proposePromotion", "finalizePromotion", "expirePromotion":
 			gas += activeQualifiedVaultCount(p.Backend, a[0].(uint16)) * exposureVaultReadGas
+		case "registerPubKey":
+			gas += registerPubKeyGas(p.Backend, a[0].(uint16), a[1].([]byte))
+		case "getPubKey", "verifyByKeyId":
+			gas += pubKeyLoadGasFor(p.Backend, a[0].([32]byte))
+		case "getPubKeyInfo":
+			gas += GasPubKeyLoadBase
 		}
 	}
 	if p.Context.HasGasLimit && p.Context.GasLimit < gas {
@@ -198,6 +204,15 @@ func (p *CipherRegistry) RequiredGas(input []byte) uint64 {
 	}
 	g := p.guard()
 	lim := g.beginRequiredGas(p.Context.Budget, input, p.Context.HasGasLimit, p.Context.GasLimit, gas)
+	if p.Backend != nil && m.Name == "verifyByKeyId" {
+		r := p.verifyByKeyId(lim, a[0].([32]byte), a[1].([32]byte), a[2].([]byte))
+		gas += r.GasUsed
+		if lim.callExhausted {
+			gas = p.Context.GasLimit + 1
+		}
+		g.endRequiredGas(lim, gas)
+		return gas
+	}
 	if p.Backend == nil || m.StateMutability == "view" {
 		g.endRequiredGas(lim, gas)
 		return gas
@@ -432,6 +447,37 @@ func (p *CipherRegistry) Run(input []byte) ([]byte, error) {
 			}
 			out = []any{bytes.Clone(code)}
 		}
+	case "registerPubKey":
+		id, err := t.registerPubKey(a[0].(uint16), a[1].([]byte))
+		if err != nil {
+			return nil, err
+		}
+		out = []any{[32]byte(id)}
+	case "getPubKey":
+		rec, pk, err := GetPubKey(p.Backend, a[0].([32]byte))
+		if err != nil {
+			return nil, ErrInvalidInput
+		}
+		out = []any{rec.SchemeId, pk}
+	case "getPubKeyInfo":
+		rec, found, err := GetPubKeyRecord(p.Backend, a[0].([32]byte))
+		if err != nil || !found {
+			return nil, ErrInvalidInput
+		}
+		out = []any{rec.SchemeId, rec.Length, rec.RegisteredBlock}
+	case "verifyByKeyId":
+		keyId := common.Hash(a[0].([32]byte))
+		if lim.hasLimit {
+			lim.remainingCall -= min(lim.remainingCall, pubKeyLoadGasFor(p.Backend, keyId))
+		}
+		r := p.verifyByKeyId(lim, keyId, a[1].([32]byte), a[2].([]byte))
+		if r.Trap != nil {
+			return nil, r.Trap
+		}
+		if !r.Success {
+			return nil, ErrInvalidInput
+		}
+		out = []any{r.Valid}
 	case "registerArenaScheme":
 		next := t.ensureRegNext()
 		if p.Backend.ChainID() == MainnetEVMChainID || (!p.IsBunkerNet && p.Backend.ChainID() != BunkerNetEVMChainID) || next > 65535 {

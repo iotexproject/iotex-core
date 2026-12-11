@@ -18,6 +18,15 @@ interface ICipherRegistry {
     }
 
     function getScheme(uint16 schemeId) external view returns (SchemeRecord memory);
+
+    /// @notice IIP-67 §3.5 on-chain PubKey-ID cache metadata (reverts for unknown keyId).
+    function getPubKeyInfo(bytes32 keyId)
+        external
+        view
+        returns (uint16 schemeId, uint32 pubKeyLength, uint64 registeredBlock);
+
+    /// @notice IIP-67 §3.5 verification of a 32-byte digest under a cached key.
+    function verifyByKeyId(bytes32 keyId, bytes32 msgHash, bytes calldata sig) external view returns (bool);
 }
 
 /// @title PluggableCipherAccount
@@ -51,6 +60,11 @@ contract PluggableCipherAccount {
     uint8 internal constant _KIND_SIGNATURE = 1;
     uint8 internal constant _TIER_UNREGISTERED = 0;
     uint8 internal constant _TIER_QUARANTINED = 5;
+    // IIP-67 §3.5 PubKey-ID cache limits and load-gas schedule mirrored for call-gas forwarding.
+    uint256 internal constant _MAX_INLINE_PUBKEY_BYTES = 65535;
+    uint256 internal constant _MAX_CACHED_PUBKEY_BYTES = 131072;
+    uint256 internal constant _G_PUBKEY_LOAD_BASE = 2100;
+    uint256 internal constant _G_PUBKEY_LOAD_WORD = 100;
 
     bytes4 internal constant _ERC165_INTERFACE = 0x01ffc9a7;
     bytes4 internal constant _ERC1271_MAGIC = 0x1626ba7e;
@@ -71,6 +85,8 @@ contract PluggableCipherAccount {
     bool public initialized;
     bytes32 public recoveryPubKeyHash;
     bytes public activePubKey;
+    // Appended slot: non-zero selects keyId-reference mode (IIP-67 §3.5); activePubKey is then empty.
+    bytes32 public activeKeyId;
 
     event AccountInitialized(
         uint16 indexed activeSchemeId,
@@ -108,6 +124,18 @@ contract PluggableCipherAccount {
         uint16 indexed oldRecoverySchemeId,
         uint16 indexed newRecoverySchemeId,
         bytes32 newRecoveryPubKeyHash
+    );
+    event AccountInitializedWithKeyId(
+        uint16 indexed activeSchemeId,
+        bytes32 indexed activeKeyId,
+        uint16 indexed recoverySchemeId,
+        bytes32 recoveryPubKeyHash
+    );
+    event CipherRotatedToKeyId(
+        uint64 indexed nonce,
+        uint16 indexed oldSchemeId,
+        uint16 indexed newSchemeId,
+        bytes32 newKeyId
     );
 
     constructor(address _factory, address _entryPoint) {
@@ -173,6 +201,27 @@ contract PluggableCipherAccount {
         recoveryPubKeyHash = _recoveryPubKeyHash;
 
         emit AccountInitialized(schemeId, pubKey, _recoverySchemeId, _recoveryPubKeyHash);
+    }
+
+    /// @notice One-time keyId-reference initializer (IIP-67 §3.5) for factory clones and EIP-7702
+    ///         self-delegation. The active scheme is the one bound into the registered keyId.
+    function initializeWithKeyId(
+        bytes32 keyId,
+        uint16 _recoverySchemeId,
+        bytes32 _recoveryPubKeyHash
+    ) external {
+        require(!initialized, "already initialized");
+        require(msg.sender == address(this) || msg.sender == factory, "unauthorized init");
+        uint16 schemeId = _validateKeyIdConfig(keyId);
+        _validateRecoveryConfig(_recoverySchemeId, _recoveryPubKeyHash);
+
+        initialized = true;
+        activeSchemeId = schemeId;
+        activeKeyId = keyId;
+        recoverySchemeId = _recoverySchemeId;
+        recoveryPubKeyHash = _recoveryPubKeyHash;
+
+        emit AccountInitializedWithKeyId(schemeId, keyId, _recoverySchemeId, _recoveryPubKeyHash);
     }
 
     /// @notice Computes the domain-separated digest signed by an EIP-7702 EOA for sponsored initialization.
@@ -278,6 +327,24 @@ contract PluggableCipherAccount {
                 _nonce,
                 newSchemeId,
                 keccak256(newPubKey),
+                deadline
+            )
+        );
+    }
+
+    /// @notice Computes the domain-separated 32-byte SHA-256 rotation-to-cached-key digest (IIP-67 §3.5).
+    function getRotateKeyIdDigest(
+        bytes32 newKeyId,
+        uint64 _nonce,
+        uint64 deadline
+    ) public view returns (bytes32) {
+        return sha256(
+            abi.encodePacked(
+                "IOTEX_BUNKERNET_ROTATE_KEYID_V1",
+                uint64(block.chainid),
+                address(this),
+                _nonce,
+                newKeyId,
                 deadline
             )
         );
@@ -543,8 +610,41 @@ contract PluggableCipherAccount {
         uint16 oldSchemeId = activeSchemeId;
         activeSchemeId = newSchemeId;
         activePubKey = newPubKey;
+        if (activeKeyId != bytes32(0)) {
+            activeKeyId = bytes32(0);
+        }
 
         emit CipherRotated(currentNonce, oldSchemeId, newSchemeId, newPubKey);
+    }
+
+    /// @notice Rotates the active key to a registered cached keyId (IIP-67 §3.5) using the recovery key.
+    function rotateCipherToKeyId(
+        bytes32 newKeyId,
+        uint64 deadline,
+        bytes calldata recoveryPubKey,
+        bytes calldata recoverySig
+    ) external {
+        require(initialized, "not initialized");
+        uint16 newSchemeId = _validateKeyIdConfig(newKeyId);
+        require(recoverySchemeId != 0 && recoveryPubKeyHash != bytes32(0), "recovery disabled");
+        require(keccak256(recoveryPubKey) == recoveryPubKeyHash, "recovery key mismatch");
+        if (deadline != 0) {
+            require(block.timestamp <= deadline, "expired");
+        }
+        uint64 currentNonce = nonce;
+        bytes32 rotDigest = getRotateKeyIdDigest(newKeyId, currentNonce, deadline);
+        nonce = currentNonce + 1;
+        require(
+            _verifyPQCalldata(recoverySchemeId, recoveryPubKey, rotDigest, recoverySig),
+            "invalid recovery signature"
+        );
+
+        uint16 oldSchemeId = activeSchemeId;
+        activeSchemeId = newSchemeId;
+        activeKeyId = newKeyId;
+        delete activePubKey;
+
+        emit CipherRotatedToKeyId(currentNonce, oldSchemeId, newSchemeId, newKeyId);
     }
 
     /// @notice Rotates or revokes the recovery cipher configuration using the current recovery key.
@@ -708,14 +808,42 @@ contract PluggableCipherAccount {
     }
 
     function _isUsableSignatureScheme(ICipherRegistry.SchemeRecord memory rec) internal pure returns (bool) {
+        return _isUsableScheme(rec, _MAX_INLINE_PUBKEY_BYTES);
+    }
+
+    function _isUsableScheme(ICipherRegistry.SchemeRecord memory rec, uint256 maxPubKeyBytes)
+        internal
+        pure
+        returns (bool)
+    {
         return rec.kind == _KIND_SIGNATURE
             && rec.tier != _TIER_UNREGISTERED
             && rec.tier != _TIER_QUARANTINED
             && rec.pubKeyMinBytes > 0
             && rec.pubKeyMaxBytes >= rec.pubKeyMinBytes
-            && rec.pubKeyMaxBytes <= 65535
+            && rec.pubKeyMaxBytes <= maxPubKeyBytes
             && rec.sigMaxBytes > 0
             && rec.sigMaxBytes <= 65535;
+    }
+
+    /// @dev Resolves a cached keyId to its bound scheme and checks scheme usability and key length bounds.
+    function _validateKeyIdConfig(bytes32 keyId) internal view returns (uint16 schemeId) {
+        require(keyId != bytes32(0), "unregistered keyId");
+        uint32 pkLen;
+        try ICipherRegistry(CIPHER_REGISTRY).getPubKeyInfo(keyId) returns (
+            uint16 sid,
+            uint32 len,
+            uint64
+        ) {
+            schemeId = sid;
+            pkLen = len;
+        } catch {
+            revert("unregistered keyId");
+        }
+        (bool exists, ICipherRegistry.SchemeRecord memory rec) = _queryScheme(schemeId);
+        require(exists, "unregistered scheme");
+        require(_isUsableScheme(rec, _MAX_CACHED_PUBKEY_BYTES), "unusable scheme");
+        require(pkLen >= rec.pubKeyMinBytes && pkLen <= rec.pubKeyMaxBytes, "invalid pubkey length");
     }
 
     function _validateActiveConfig(uint16 schemeId, bytes calldata pubKey) internal view {
@@ -763,7 +891,7 @@ contract PluggableCipherAccount {
         return recovered != address(0) && recovered == address(this);
     }
 
-    function _preflightVerify(uint16 schemeId, bytes calldata sig)
+    function _preflightVerify(uint16 schemeId, bytes calldata sig, uint256 maxPubKeyBytes)
         internal
         view
         returns (bool ok, uint256 callGas, ICipherRegistry.SchemeRecord memory rec)
@@ -772,7 +900,7 @@ contract PluggableCipherAccount {
             return (false, 0, rec);
         }
         (bool exists, ICipherRegistry.SchemeRecord memory fetched) = _queryScheme(schemeId);
-        if (!exists || !_isUsableSignatureScheme(fetched)) {
+        if (!exists || !_isUsableScheme(fetched, maxPubKeyBytes)) {
             return (false, 0, rec);
         }
         if (sig.length > fetched.sigMaxBytes) {
@@ -791,7 +919,12 @@ contract PluggableCipherAccount {
 
     function _verifyPQActive(bytes32 digest, bytes calldata sig) internal view returns (bool) {
         uint16 schemeId = activeSchemeId;
-        (bool ok, uint256 callGas, ICipherRegistry.SchemeRecord memory rec) = _preflightVerify(schemeId, sig);
+        bytes32 keyId = activeKeyId;
+        if (keyId != bytes32(0)) {
+            return _verifyByKeyId(schemeId, keyId, digest, sig);
+        }
+        (bool ok, uint256 callGas, ICipherRegistry.SchemeRecord memory rec) =
+            _preflightVerify(schemeId, sig, _MAX_INLINE_PUBKEY_BYTES);
         if (!ok) {
             return false;
         }
@@ -802,13 +935,39 @@ contract PluggableCipherAccount {
         return _packAndCallPQVerifier(schemeId, pk, digest, sig, callGas);
     }
 
+    /// @dev keyId-reference verification via CipherRegistry.verifyByKeyId (IIP-67 §3.5). The forwarded
+    ///      gas adds the cached-key load and ABI input costs to the inline preflight budget.
+    function _verifyByKeyId(
+        uint16 schemeId,
+        bytes32 keyId,
+        bytes32 digest,
+        bytes calldata sig
+    ) internal view returns (bool) {
+        (bool ok, uint256 callGas, ICipherRegistry.SchemeRecord memory rec) =
+            _preflightVerify(schemeId, sig, _MAX_CACHED_PUBKEY_BYTES);
+        if (!ok) {
+            return false;
+        }
+        callGas += _G_PUBKEY_LOAD_BASE
+            + ((uint256(rec.pubKeyMaxBytes) + 31) / 32) * _G_PUBKEY_LOAD_WORD
+            + (sig.length + 164) * 16;
+        (bool success, bytes memory ret) = CIPHER_REGISTRY.staticcall{gas: callGas}(
+            abi.encodeWithSelector(ICipherRegistry.verifyByKeyId.selector, keyId, digest, sig)
+        );
+        if (!success || ret.length != 32) {
+            return false;
+        }
+        return abi.decode(ret, (uint256)) == 1;
+    }
+
     function _verifyPQCalldata(
         uint16 schemeId,
         bytes calldata pk,
         bytes32 digest,
         bytes calldata sig
     ) internal view returns (bool) {
-        (bool ok, uint256 callGas, ICipherRegistry.SchemeRecord memory rec) = _preflightVerify(schemeId, sig);
+        (bool ok, uint256 callGas, ICipherRegistry.SchemeRecord memory rec) =
+            _preflightVerify(schemeId, sig, _MAX_INLINE_PUBKEY_BYTES);
         if (!ok || pk.length < rec.pubKeyMinBytes || pk.length > rec.pubKeyMaxBytes) {
             return false;
         }
@@ -869,6 +1028,8 @@ contract PluggableCipherAccount {
 /// @notice Deterministic EIP-1167 CREATE2 factory for PluggableCipherAccount and EIP-7702 singleton host.
 contract CipherAccountFactory {
     address public constant CANONICAL_ENTRYPOINT = 0x0000000071727De22E5E9d8BAf0edAc6f37da032;
+    // Domain tag separating keyId-mode CREATE2 salts from inline-key salts (IIP-67 §3.5).
+    bytes32 internal constant _KEYID_SALT_TAG = keccak256("IOTEX_BUNKERNET_KEYID_ACCOUNT_V1");
 
     // Nonce 1: factory-bound implementation used by 45-byte EIP-1167 CREATE2 clones.
     address public immutable accountImplementation;
@@ -879,6 +1040,14 @@ contract CipherAccountFactory {
         address indexed account,
         uint16 indexed schemeId,
         bytes32 indexed pubKeyHash,
+        uint16 recoverySchemeId,
+        bytes32 recoveryPubKeyHash,
+        bytes32 salt
+    );
+    event AccountCreatedWithKeyId(
+        address indexed account,
+        uint16 indexed schemeId,
+        bytes32 indexed keyId,
         uint16 recoverySchemeId,
         bytes32 recoveryPubKeyHash,
         bytes32 salt
@@ -953,6 +1122,60 @@ contract CipherAccountFactory {
                 recoveryPubKeyHash
             );
             emit AccountCreated(account, schemeId, keccak256(pubKey), recoverySchemeId, recoveryPubKeyHash, userSalt);
+        }
+        if (msg.value > 0) {
+            (bool ok, ) = account.call{value: msg.value}("");
+            require(ok, "funding failed");
+        }
+    }
+
+    function _keyIdSalt(
+        bytes32 keyId,
+        uint16 recoverySchemeId,
+        bytes32 recoveryPubKeyHash,
+        bytes32 userSalt
+    ) internal pure returns (bytes32) {
+        return keccak256(abi.encode(_KEYID_SALT_TAG, keyId, recoverySchemeId, recoveryPubKeyHash, userSalt));
+    }
+
+    /// @notice Computes the counterfactual CREATE2 address of a keyId-reference account clone (IIP-67 §3.5).
+    function computeAddressWithKeyId(
+        bytes32 keyId,
+        uint16 recoverySchemeId,
+        bytes32 recoveryPubKeyHash,
+        bytes32 userSalt
+    ) public view returns (address) {
+        bytes32 salt = _keyIdSalt(keyId, recoverySchemeId, recoveryPubKeyHash, userSalt);
+        bytes32 initCodeHash = keccak256(cloneInitCode(accountImplementation));
+        return address(
+            uint160(uint256(keccak256(abi.encodePacked(bytes1(0xff), address(this), salt, initCodeHash))))
+        );
+    }
+
+    /// @notice Deploys and initializes an EIP-1167 clone bound to a registered cached keyId.
+    function createAccountWithKeyId(
+        bytes32 keyId,
+        uint16 recoverySchemeId,
+        bytes32 recoveryPubKeyHash,
+        bytes32 userSalt
+    ) external payable returns (address account) {
+        account = computeAddressWithKeyId(keyId, recoverySchemeId, recoveryPubKeyHash, userSalt);
+        if (account.code.length == 0) {
+            bytes32 salt = _keyIdSalt(keyId, recoverySchemeId, recoveryPubKeyHash, userSalt);
+            bytes memory initCode = cloneInitCode(accountImplementation);
+            assembly {
+                account := create2(0, add(initCode, 32), mload(initCode), salt)
+            }
+            require(account != address(0), "create2 failed");
+            PluggableCipherAccount(payable(account)).initializeWithKeyId(keyId, recoverySchemeId, recoveryPubKeyHash);
+            emit AccountCreatedWithKeyId(
+                account,
+                PluggableCipherAccount(payable(account)).activeSchemeId(),
+                keyId,
+                recoverySchemeId,
+                recoveryPubKeyHash,
+                userSalt
+            );
         }
         if (msg.value > 0) {
             (bool ok, ) = account.call{value: msg.value}("");

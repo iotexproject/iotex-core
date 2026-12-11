@@ -89,6 +89,7 @@ var (
 	ErrInvalidValue = errors.New("account: invalid uint256 value")
 
 	create2SaltArgs     abi.Arguments
+	keyIDSaltArgs       abi.Arguments
 	accountCtorArgTypes abi.Arguments
 	eip7702InitArgs     abi.Arguments
 )
@@ -139,6 +140,13 @@ func init() {
 		{Type: b32Ty},
 	}
 	accountCtorArgTypes = abi.Arguments{{Type: addrTy}, {Type: addrTy}}
+	keyIDSaltArgs = abi.Arguments{
+		{Type: b32Ty},
+		{Type: b32Ty},
+		{Type: u16Ty},
+		{Type: b32Ty},
+		{Type: b32Ty},
+	}
 	eip7702InitArgs = abi.Arguments{
 		{Type: strTy},
 		{Type: u256Ty},
@@ -256,6 +264,27 @@ func ComputeCreate2Address(
 ) (common.Address, error) {
 	accountImpl := crypto.CreateAddress(factory, 1)
 	return ComputeCreate2AddressWithImpl(factory, accountImpl, schemeID, pubKey, recoverySchemeID, recoveryPubKeyHash, userSalt)
+}
+
+// KeyIDAccountSaltTag domain-separates keyId-mode CREATE2 salts from inline-key salts.
+var KeyIDAccountSaltTag = crypto.Keccak256Hash([]byte("IOTEX_BUNKERNET_KEYID_ACCOUNT_V1"))
+
+// ComputeCreate2AddressWithKeyID computes the deterministic CREATE2 address produced by
+// CipherAccountFactory.computeAddressWithKeyId / createAccountWithKeyId (IIP-67 §3.5).
+func ComputeCreate2AddressWithKeyID(
+	factory common.Address,
+	keyID [32]byte,
+	recoverySchemeID uint16,
+	recoveryPubKeyHash [32]byte,
+	userSalt [32]byte,
+) (common.Address, error) {
+	packedSalt, err := keyIDSaltArgs.Pack(KeyIDAccountSaltTag, keyID, recoverySchemeID, recoveryPubKeyHash, userSalt)
+	if err != nil {
+		return common.Address{}, err
+	}
+	salt := crypto.Keccak256Hash(packedSalt)
+	initCodeHash := crypto.Keccak256Hash(EIP1167InitCode(crypto.CreateAddress(factory, 1)))
+	return crypto.CreateAddress2(factory, salt, initCodeHash[:]), nil
 }
 
 // EIP7702InitDigest computes the exact keccak256 digest signed by an EIP-7702 EOA
@@ -418,6 +447,28 @@ func RotateDigest(
 	return out
 }
 
+// RotateKeyIDDigest computes the exact 32-byte SHA-256 digest verified by
+// PluggableCipherAccount.rotateCipherToKeyId (IIP-67 §3.5).
+func RotateKeyIDDigest(
+	chainID uint64,
+	account common.Address,
+	nonce uint64,
+	newKeyID [32]byte,
+	deadline uint64,
+) [32]byte {
+	h := sha256.New()
+	h.Write([]byte("IOTEX_BUNKERNET_ROTATE_KEYID_V1"))
+	h.Write(u64BE(chainID))
+	h.Write(account[:])
+	h.Write(u64BE(nonce))
+	h.Write(newKeyID[:])
+	h.Write(u64BE(deadline))
+
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
 func recoveryUpdateDigest(
 	domain string,
 	chainID uint64,
@@ -538,6 +589,26 @@ func PackFactoryImplementation() ([]byte, error) {
 	return FactoryABI.Pack("implementation")
 }
 
+// PackFactoryCreateAccountWithKeyID encodes CipherAccountFactory.createAccountWithKeyId.
+func PackFactoryCreateAccountWithKeyID(
+	keyID [32]byte,
+	recoverySchemeID uint16,
+	recoveryPubKeyHash [32]byte,
+	userSalt [32]byte,
+) ([]byte, error) {
+	return FactoryABI.Pack("createAccountWithKeyId", keyID, recoverySchemeID, recoveryPubKeyHash, userSalt)
+}
+
+// PackFactoryComputeAddressWithKeyID encodes CipherAccountFactory.computeAddressWithKeyId.
+func PackFactoryComputeAddressWithKeyID(
+	keyID [32]byte,
+	recoverySchemeID uint16,
+	recoveryPubKeyHash [32]byte,
+	userSalt [32]byte,
+) ([]byte, error) {
+	return FactoryABI.Pack("computeAddressWithKeyId", keyID, recoverySchemeID, recoveryPubKeyHash, userSalt)
+}
+
 // PackFactoryAccountImplementation encodes CipherAccountFactory.accountImplementation().
 func PackFactoryAccountImplementation() ([]byte, error) {
 	return FactoryABI.Pack("accountImplementation")
@@ -568,6 +639,30 @@ func PackAccountInitialize(
 	recoveryPubKeyHash [32]byte,
 ) ([]byte, error) {
 	return AccountABI.Pack("initialize", schemeID, pubKey, recoverySchemeID, recoveryPubKeyHash)
+}
+
+// PackAccountInitializeWithKeyID encodes PluggableCipherAccount.initializeWithKeyId.
+func PackAccountInitializeWithKeyID(
+	keyID [32]byte,
+	recoverySchemeID uint16,
+	recoveryPubKeyHash [32]byte,
+) ([]byte, error) {
+	return AccountABI.Pack("initializeWithKeyId", keyID, recoverySchemeID, recoveryPubKeyHash)
+}
+
+// PackRotateCipherToKeyID encodes PluggableCipherAccount.rotateCipherToKeyId.
+func PackRotateCipherToKeyID(
+	newKeyID [32]byte,
+	deadline uint64,
+	recoveryPubKey []byte,
+	recoverySig []byte,
+) ([]byte, error) {
+	return AccountABI.Pack("rotateCipherToKeyId", newKeyID, deadline, recoveryPubKey, recoverySig)
+}
+
+// PackGetRotateKeyIDDigest encodes PluggableCipherAccount.getRotateKeyIdDigest.
+func PackGetRotateKeyIDDigest(newKeyID [32]byte, nonce, deadline uint64) ([]byte, error) {
+	return AccountABI.Pack("getRotateKeyIdDigest", newKeyID, nonce, deadline)
 }
 
 // PackAccountInitializeWithEOASig encodes PluggableCipherAccount.initializeWithEOASig.

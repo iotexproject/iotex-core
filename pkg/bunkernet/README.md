@@ -85,6 +85,20 @@ big-endian concatenations.
 transcript construction. `PackCollisionProof` produces the unique accepted
 `abi.encode(bytes,bytes)` collision encoding.
 
+## PubKey-ID cache
+
+`CipherRegistry` hosts a write-once, content-addressed public key cache (IIP-67
+§3.5). `registerPubKey(schemeId, pubKey)` stores a key under
+`PubKeyID = keccak256("IOTEX_BUNKERNET_PUBKEY_V1" || uint16_be(schemeId) || pubKey)`
+after checking the scheme is a live signature scheme and the key fits both its
+registered bounds and `MaxPubKeyBytes` (128 KiB). Re-registration is a no-op.
+`getPubKey`, `getPubKeyInfo` and `verifyByKeyId` read the cache;
+`verifyByKeyId` shares `PQVerifier`'s dispatch and metering, so results and
+verification gas match the inline `0x64000B` call. Fresh registration charges
+`GasPubKeyRegisterBase + GasPubKeyStoreByte * len`; loads charge
+`GasPubKeyLoadBase + GasPubKeyLoadWord * words`. The cache does not lift
+verifier limits: sandbox ABI v1 still bounds RV64IM key and signature framing.
+
 ## Exposure and settlement
 
 A qualified vault must supply a corpus URI beginning with `sha256:` and 64 hex

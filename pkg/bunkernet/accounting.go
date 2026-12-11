@@ -279,6 +279,7 @@ type transition struct {
 	dirtyActiveQVs      map[uint16]bool
 	expCPs              map[uint16]*exposureCheckpoint
 	dirtyExpCPs         map[uint16]bool
+	pubKeys             []pendingPubKey
 
 	logs     []pendingLog
 	payments []payment
@@ -663,6 +664,7 @@ func (t *transition) commit() error {
 			WriteBytes(t.s, AddrCipherRegistry, keyCode(id), t.codes[id])
 		}
 	}
+	t.commitPubKeys()
 	if len(t.dirtySchemes) > 0 {
 		ids := sortedUint16Keys(t.dirtySchemes)
 		for _, id := range ids {

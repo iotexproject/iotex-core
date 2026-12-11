@@ -616,3 +616,47 @@ func TestArtifactsAndDigestParity(t *testing.T) {
 	require.Equal(t, big.NewInt(1e15), new(big.Int).Sub(sdb.GetBalance(epAddr).ToBig(), epBalBefore))
 	require.Empty(t, violations, "invalid-sig validateUserOp violated ERC-7562 bundler opcode rules: %v", violations)
 }
+
+func TestKeyIDModeHelpers(t *testing.T) {
+	for _, m := range []string{"initializeWithKeyId", "rotateCipherToKeyId", "getRotateKeyIdDigest", "activeKeyId"} {
+		require.Contains(t, AccountABI.Methods, m)
+	}
+	for _, m := range []string{"createAccountWithKeyId", "computeAddressWithKeyId"} {
+		require.Contains(t, FactoryABI.Methods, m)
+	}
+	require.Contains(t, AccountABI.Events, "AccountInitializedWithKeyId")
+	require.Contains(t, AccountABI.Events, "CipherRotatedToKeyId")
+	require.Contains(t, FactoryABI.Events, "AccountCreatedWithKeyId")
+	require.Equal(t, crypto.Keccak256Hash([]byte("IOTEX_BUNKERNET_KEYID_ACCOUNT_V1")), KeyIDAccountSaltTag)
+
+	factory := common.HexToAddress("0x00000000000000000000000000000000000fac70")
+	keyID := crypto.Keccak256Hash([]byte("key"))
+	recHash := crypto.Keccak256Hash([]byte("recovery"))
+	salt := crypto.Keccak256Hash([]byte("salt"))
+	a1, err := ComputeCreate2AddressWithKeyID(factory, keyID, bunkernet.SchemeSLHDSA192s, recHash, salt)
+	require.NoError(t, err)
+	a2, err := ComputeCreate2AddressWithKeyID(factory, keyID, bunkernet.SchemeSLHDSA192s, recHash, salt)
+	require.NoError(t, err)
+	require.Equal(t, a1, a2)
+	other, err := ComputeCreate2AddressWithKeyID(factory, crypto.Keccak256Hash([]byte("key2")), bunkernet.SchemeSLHDSA192s, recHash, salt)
+	require.NoError(t, err)
+	require.NotEqual(t, a1, other)
+
+	d1 := RotateKeyIDDigest(bunkernet.BunkerNetEVMChainID, a1, 1, keyID, 0)
+	require.NotEqual(t, d1, RotateKeyIDDigest(bunkernet.BunkerNetEVMChainID, a1, 2, keyID, 0))
+	require.NotEqual(t, d1, RotateKeyIDDigest(bunkernet.MainnetEVMChainID, a1, 1, keyID, 0))
+	require.NotEqual(t, d1, RotateDigest(bunkernet.BunkerNetEVMChainID, a1, 1, 0, keyID[:], 0))
+
+	b, err := PackRotateCipherToKeyID(keyID, 9, []byte{1, 2}, []byte{3})
+	require.NoError(t, err)
+	vals, err := AccountABI.Methods["rotateCipherToKeyId"].Inputs.Unpack(b[4:])
+	require.NoError(t, err)
+	require.Equal(t, [32]byte(keyID), vals[0].([32]byte))
+	require.Equal(t, uint64(9), vals[1].(uint64))
+	b, err = PackAccountInitializeWithKeyID(keyID, bunkernet.SchemeSLHDSA192s, recHash)
+	require.NoError(t, err)
+	require.Equal(t, AccountABI.Methods["initializeWithKeyId"].ID, b[:4])
+	b, err = PackFactoryCreateAccountWithKeyID(keyID, bunkernet.SchemeSLHDSA192s, recHash, salt)
+	require.NoError(t, err)
+	require.Equal(t, FactoryABI.Methods["createAccountWithKeyId"].ID, b[:4])
+}
