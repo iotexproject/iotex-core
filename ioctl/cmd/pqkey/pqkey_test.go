@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -461,4 +462,166 @@ func TestInteractivePromptAndJSONFormatOutput(t *testing.T) {
 	var errEnvelope map[string]any
 	require.NoError(t, json.Unmarshal([]byte(verifyFailOut), &errEnvelope))
 	require.Equal(t, "error", errEnvelope["messageType"])
+}
+
+type failingWriter struct {
+	err error
+}
+
+func (w failingWriter) Write(_ []byte) (int, error) {
+	return 0, w.err
+}
+
+func TestOutputPathCollisionRejection(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "key.pqkey.json")
+	pwFile := writePasswordFile(t, dir, "collision-pass")
+	msgFile := filepath.Join(dir, "msg.bin")
+	require.NoError(t, os.WriteFile(msgFile, []byte("do-not-overwrite-me"), 0o600))
+	opts := cmdOptions{scrypt: testScrypt}
+
+	_, _, err := runCLI(t, opts, "generate", "--scheme", "sha2-128s", "--out", keyPath, "--password-file", pwFile)
+	require.NoError(t, err)
+
+	origKeyBytes, err := os.ReadFile(keyPath)
+	require.NoError(t, err)
+	origPwBytes, err := os.ReadFile(pwFile)
+	require.NoError(t, err)
+	origMsgBytes, err := os.ReadFile(msgFile)
+	require.NoError(t, err)
+
+	keyHardlink := filepath.Join(dir, "key-hardlink.json")
+	require.NoError(t, os.Link(keyPath, keyHardlink))
+
+	signCases := []struct {
+		name      string
+		outPath   string
+		wantLabel string
+	}{
+		{name: "direct-key", outPath: keyPath, wantLabel: "--key"},
+		{name: "hardlink-key", outPath: keyHardlink, wantLabel: "--key"},
+		{name: "input-file", outPath: msgFile, wantLabel: "--in"},
+		{name: "password-file", outPath: pwFile, wantLabel: "--password-file"},
+	}
+
+	if runtime.GOOS != "windows" {
+		keySymlink := filepath.Join(dir, "key-symlink.json")
+		require.NoError(t, os.Symlink(keyPath, keySymlink))
+		signCases = append(signCases, struct {
+			name      string
+			outPath   string
+			wantLabel string
+		}{name: "symlink-key", outPath: keySymlink, wantLabel: "--key"})
+	}
+
+	for _, tc := range signCases {
+		t.Run("sign/"+tc.name, func(t *testing.T) {
+			_, _, signErr := runCLI(t, opts,
+				"sign", "--key", keyPath, "--in", msgFile, "--out", tc.outPath, "--password-file", pwFile,
+			)
+			require.Error(t, signErr)
+			require.Contains(t, signErr.Error(), "refusing to overwrite")
+			require.Contains(t, signErr.Error(), tc.wantLabel)
+		})
+	}
+
+	// Verify generate refuses to overwrite --password-file even with --force.
+	for _, force := range []bool{false, true} {
+		args := []string{"generate", "--scheme", "sha2-128s", "--out", pwFile, "--password-file", pwFile}
+		if force {
+			args = append(args, "--force")
+		}
+		_, _, genErr := runCLI(t, opts, args...)
+		require.Error(t, genErr)
+		require.Contains(t, genErr.Error(), "refusing to overwrite")
+		require.Contains(t, genErr.Error(), "--password-file")
+	}
+
+	// Verify all original files remain byte-for-byte untouched.
+	afterKeyBytes, err := os.ReadFile(keyPath)
+	require.NoError(t, err)
+	require.Equal(t, origKeyBytes, afterKeyBytes)
+
+	afterPwBytes, err := os.ReadFile(pwFile)
+	require.NoError(t, err)
+	require.Equal(t, origPwBytes, afterPwBytes)
+
+	afterMsgBytes, err := os.ReadFile(msgFile)
+	require.NoError(t, err)
+	require.Equal(t, origMsgBytes, afterMsgBytes)
+
+	// Direct helper checks: stdout no-op, stdin sentinel skip, and non-existent target collision.
+	require.NoError(t, ensureDistinctPaths("--out", "", []labeledPath{{label: "--key", path: keyPath}}))
+	require.NoError(t, ensureDistinctPaths("--out", filepath.Join(dir, "new.json"), []labeledPath{{label: "--in", path: "-"}}))
+
+	newTarget := filepath.Join(dir, "does-not-exist-yet.json")
+	collErr := ensureDistinctPaths("--out", newTarget, []labeledPath{{label: "--pub-out", path: newTarget}})
+	require.Error(t, collErr)
+	require.Contains(t, collErr.Error(), "refusing to overwrite --pub-out")
+
+	if runtime.GOOS != "windows" {
+		dirLink := filepath.Join(t.TempDir(), "dir-link")
+		require.NoError(t, os.Symlink(dir, dirLink))
+		collErr = ensureDistinctPaths(
+			"--out",
+			filepath.Join(dirLink, "sub", "new.json"),
+			[]labeledPath{{label: "--pub-out", path: filepath.Join(dir, "sub", "new.json")}},
+		)
+		require.Error(t, collErr)
+		require.Contains(t, collErr.Error(), "refusing to overwrite --pub-out")
+	}
+}
+
+func TestWriteFormattedOutputError(t *testing.T) {
+	t.Parallel()
+
+	writeErr := errors.New("broken pipe")
+	err := writeFormattedOutput(failingWriter{err: writeErr}, output.StringMessage("payload"))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "broken pipe")
+
+	// Verify CLI command propagates stdout write errors.
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "out-err.pqkey.json")
+	pwFile := writePasswordFile(t, dir, "out-err-pass")
+	opts := cmdOptions{scrypt: testScrypt}
+
+	_, _, err = runCLI(t, opts, "generate", "--scheme", "sha2-128s", "--out", keyPath, "--password-file", pwFile)
+	require.NoError(t, err)
+
+	cmd := newPQKeyCmdWithOptions(opts)
+	cmd.SetOut(failingWriter{err: writeErr})
+	cmd.SetErr(&bytes.Buffer{})
+	cmd.SetArgs([]string{"inspect", keyPath})
+	err = cmd.Execute()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "broken pipe")
+}
+
+func TestInvalidUTF8ContextRejection(t *testing.T) {
+	t.Parallel()
+
+	badCtx := string([]byte{0xff, 0xfe})
+	_, err := validateContext(badCtx)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "valid UTF-8")
+
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "utf8.pqkey.json")
+	pwFile := writePasswordFile(t, dir, "utf8-pass")
+	sigPath := filepath.Join(dir, "should-not-exist.sig.json")
+	opts := cmdOptions{scrypt: testScrypt}
+
+	_, _, err = runCLI(t, opts, "generate", "--scheme", "sha2-128s", "--out", keyPath, "--password-file", pwFile)
+	require.NoError(t, err)
+
+	_, _, err = runCLI(t, opts,
+		"sign", "--key", keyPath, "--hex", "0x0102", "--ctx", badCtx, "--out", sigPath, "--password-file", pwFile,
+	)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "valid UTF-8")
+	_, statErr := os.Stat(sigPath)
+	require.ErrorIs(t, statErr, os.ErrNotExist)
 }

@@ -87,14 +87,19 @@ func handleCmdError(cmd *cobra.Command, err error) error {
 	if output.Format != "" {
 		cmd.SilenceErrors = true
 		msg := output.NewError(0, "", err).(output.ErrorMessage)
-		_, _ = fmt.Fprintln(cmd.OutOrStdout(), msg.String())
+		if _, writeErr := fmt.Fprintln(cmd.OutOrStdout(), msg.String()); writeErr != nil {
+			return fmt.Errorf("%w (failed to write formatted error: %w)", err, writeErr)
+		}
 		return err
 	}
 	return err
 }
 
-func writeFormattedOutput(w io.Writer, msg output.Message) {
-	_, _ = fmt.Fprintln(w, msg.String())
+func writeFormattedOutput(w io.Writer, msg output.Message) error {
+	if _, err := fmt.Fprintln(w, msg.String()); err != nil {
+		return output.NewError(output.WriteFileError, "failed to write output", err)
+	}
+	return nil
 }
 
 // --- generate ---
@@ -163,6 +168,12 @@ func runGenerate(cmd *cobra.Command, opts cmdOptions, schemeName, outPath, passw
 		return output.NewError(output.ValidationError, err.Error(), nil)
 	}
 
+	if err := ensureDistinctPaths("--out", outPath, []labeledPath{
+		{label: "--password-file", path: passwordFile},
+	}); err != nil {
+		return err
+	}
+
 	cleanOut := filepath.Clean(outPath)
 	if !force {
 		if _, statErr := os.Stat(cleanOut); statErr == nil {
@@ -206,8 +217,7 @@ func runGenerate(cmd *cobra.Command, opts cmdOptions, schemeName, outPath, passw
 		PrivateKeyBytes:   spec.PrivateKeySize,
 		SignatureBytes:    spec.SignatureSize,
 	}
-	writeFormattedOutput(cmd.OutOrStdout(), res)
-	return nil
+	return writeFormattedOutput(cmd.OutOrStdout(), res)
 }
 
 // --- inspect ---
@@ -312,8 +322,7 @@ func runInspect(cmd *cobra.Command, opts cmdOptions, path string, verifyPrivate 
 		res.PrivateVerified = &verified
 	}
 
-	writeFormattedOutput(cmd.OutOrStdout(), res)
-	return nil
+	return writeFormattedOutput(cmd.OutOrStdout(), res)
 }
 
 // --- sign ---
@@ -385,6 +394,13 @@ func runSign(
 	if err != nil {
 		return err
 	}
+	if err := ensureDistinctPaths("--out", outPath, []labeledPath{
+		{label: "--key", path: keyPath},
+		{label: "--in", path: inPath},
+		{label: "--password-file", path: passwordFile},
+	}); err != nil {
+		return err
+	}
 	msgBytes, err := loadMessage(inPath, hexMsg)
 	if err != nil {
 		return err
@@ -450,8 +466,7 @@ func runSign(
 		SignatureFile: sigDoc,
 		OutputPath:    savedPath,
 	}
-	writeFormattedOutput(cmd.OutOrStdout(), res)
-	return nil
+	return writeFormattedOutput(cmd.OutOrStdout(), res)
 }
 
 // --- verify ---
@@ -554,8 +569,51 @@ func runVerify(cmd *cobra.Command, f verifyFlags) error {
 		Context:           effectiveCtx,
 		MessageSHA256:     hex.EncodeToString(msgHash[:]),
 	}
-	writeFormattedOutput(cmd.OutOrStdout(), res)
-	return nil
+	return writeFormattedOutput(cmd.OutOrStdout(), res)
+}
+
+type loadedVerifyKey struct {
+	spec     SchemeSpec
+	pubBytes []byte
+}
+
+func loadSignatureFile(path string) (*SignatureFile, error) {
+	if path == "" {
+		return nil, nil
+	}
+	raw, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		return nil, output.NewError(
+			output.ReadFileError, fmt.Sprintf("failed to read signature file %q", path), err,
+		)
+	}
+	var doc SignatureFile
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, output.NewError(output.SerializationError, "failed to parse signature JSON", err)
+	}
+	if doc.Version != 0 && doc.Version != signatureFileVersion {
+		return nil, output.NewError(
+			output.ValidationError, fmt.Sprintf("unsupported signature file version %d", doc.Version), nil,
+		)
+	}
+	return &doc, nil
+}
+
+func resolveVerifyContext(cmd *cobra.Command, f verifyFlags, sigDoc *SignatureFile) (string, error) {
+	if sigDoc == nil {
+		return f.ctxStr, nil
+	}
+	if !cmd.Flags().Changed("ctx") {
+		return sigDoc.Context, nil
+	}
+	if sigDoc.Context != "" && sigDoc.Context != f.ctxStr {
+		return "", output.NewError(
+			output.ValidationError,
+			fmt.Sprintf("context mismatch: --ctx %q does not match signature file context %q", f.ctxStr, sigDoc.Context),
+			nil,
+		)
+	}
+	return f.ctxStr, nil
 }
 
 func resolveVerifyInputs(
@@ -569,34 +627,26 @@ func resolveVerifyInputs(
 		return SchemeSpec{}, nil, nil, nil, "", output.NewError(output.FlagError, "specify only one of --sig-file or --sig", nil)
 	}
 
-	var sigDoc *SignatureFile
-	if f.sigFile != "" {
-		raw, err := os.ReadFile(filepath.Clean(f.sigFile))
-		if err != nil {
-			return SchemeSpec{}, nil, nil, nil, "", output.NewError(
-				output.ReadFileError, fmt.Sprintf("failed to read signature file %q", f.sigFile), err,
-			)
-		}
-		var doc SignatureFile
-		if err := json.Unmarshal(raw, &doc); err != nil {
-			return SchemeSpec{}, nil, nil, nil, "", output.NewError(
-				output.SerializationError, "failed to parse signature JSON", err,
-			)
-		}
-		if doc.Version != 0 && doc.Version != signatureFileVersion {
-			return SchemeSpec{}, nil, nil, nil, "", output.NewError(
-				output.ValidationError, fmt.Sprintf("unsupported signature file version %d", doc.Version), nil,
-			)
-		}
-		sigDoc = &doc
-	}
-
-	spec, err := resolveVerifyScheme(f, sigDoc)
+	sigDoc, err := loadSignatureFile(f.sigFile)
 	if err != nil {
 		return SchemeSpec{}, nil, nil, nil, "", err
 	}
 
-	pub, pubBytes, err := resolveVerifyPublicKey(spec, f, sigDoc)
+	var loadedKey *loadedVerifyKey
+	if f.keyPath != "" {
+		_, keySpec, _, keyPubBytes, keyErr := ReadKeyFile(f.keyPath)
+		if keyErr != nil {
+			return SchemeSpec{}, nil, nil, nil, "", output.NewError(output.KeystoreError, keyErr.Error(), nil)
+		}
+		loadedKey = &loadedVerifyKey{spec: keySpec, pubBytes: keyPubBytes}
+	}
+
+	spec, err := resolveVerifyScheme(f, sigDoc, loadedKey)
+	if err != nil {
+		return SchemeSpec{}, nil, nil, nil, "", err
+	}
+
+	pub, pubBytes, err := resolveVerifyPublicKey(spec, f, sigDoc, loadedKey)
 	if err != nil {
 		return SchemeSpec{}, nil, nil, nil, "", err
 	}
@@ -613,25 +663,15 @@ func resolveVerifyInputs(
 		return SchemeSpec{}, nil, nil, nil, "", output.NewError(output.InputError, "invalid signature hex", err)
 	}
 
-	effectiveCtx := f.ctxStr
-	if sigDoc != nil {
-		if cmd.Flags().Changed("ctx") {
-			if sigDoc.Context != "" && sigDoc.Context != f.ctxStr {
-				return SchemeSpec{}, nil, nil, nil, "", output.NewError(
-					output.ValidationError,
-					fmt.Sprintf("context mismatch: --ctx %q does not match signature file context %q", f.ctxStr, sigDoc.Context),
-					nil,
-				)
-			}
-		} else {
-			effectiveCtx = sigDoc.Context
-		}
+	effectiveCtx, err := resolveVerifyContext(cmd, f, sigDoc)
+	if err != nil {
+		return SchemeSpec{}, nil, nil, nil, "", err
 	}
 
 	return spec, pub, pubBytes, sigBytes, effectiveCtx, nil
 }
 
-func resolveVerifyScheme(f verifyFlags, sigDoc *SignatureFile) (SchemeSpec, error) {
+func resolveVerifyScheme(f verifyFlags, sigDoc *SignatureFile, loadedKey *loadedVerifyKey) (SchemeSpec, error) {
 	var (
 		resolved bool
 		spec     SchemeSpec
@@ -658,12 +698,8 @@ func resolveVerifyScheme(f verifyFlags, sigDoc *SignatureFile) (SchemeSpec, erro
 			return SchemeSpec{}, err
 		}
 	}
-	if f.keyPath != "" {
-		_, keySpec, _, _, err := ReadKeyFile(f.keyPath)
-		if err != nil {
-			return SchemeSpec{}, output.NewError(output.KeystoreError, err.Error(), nil)
-		}
-		if err := bindScheme("--key", keySpec.Name); err != nil {
+	if loadedKey != nil {
+		if err := bindScheme("--key", loadedKey.spec.Name); err != nil {
 			return SchemeSpec{}, err
 		}
 	}
@@ -682,15 +718,16 @@ func resolveVerifyScheme(f verifyFlags, sigDoc *SignatureFile) (SchemeSpec, erro
 	return spec, nil
 }
 
-func resolveVerifyPublicKey(spec SchemeSpec, f verifyFlags, sigDoc *SignatureFile) (*slhdsa.PublicKey, []byte, error) {
+func resolveVerifyPublicKey(
+	spec SchemeSpec,
+	f verifyFlags,
+	sigDoc *SignatureFile,
+	loadedKey *loadedVerifyKey,
+) (*slhdsa.PublicKey, []byte, error) {
 	var pubBytes []byte
 	switch {
-	case f.keyPath != "":
-		_, _, _, keyPubBytes, err := ReadKeyFile(f.keyPath)
-		if err != nil {
-			return nil, nil, output.NewError(output.KeystoreError, err.Error(), nil)
-		}
-		pubBytes = keyPubBytes
+	case loadedKey != nil:
+		pubBytes = loadedKey.pubBytes
 	case f.pubKeyHex != "":
 		decoded, err := decodeHexString(f.pubKeyHex)
 		if err != nil {

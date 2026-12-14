@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/cloudflare/circl/sign/slhdsa"
 	"golang.org/x/crypto/scrypt"
@@ -205,13 +206,8 @@ func encryptKeyBytes(spec SchemeSpec, pubBytes, privBytes []byte, password strin
 	}, nil
 }
 
-// ReadKeyFile loads and validates the public metadata of a keyfile without decrypting it.
-func ReadKeyFile(path string) (*KeyFile, SchemeSpec, *slhdsa.PublicKey, []byte, error) {
-	data, err := os.ReadFile(filepath.Clean(path))
-	if err != nil {
-		return nil, SchemeSpec{}, nil, nil, fmt.Errorf("failed to read keyfile %q: %w", path, err)
-	}
-
+// ParseKeyFile parses and validates the public metadata of a serialized keyfile JSON payload.
+func ParseKeyFile(data []byte) (*KeyFile, SchemeSpec, *slhdsa.PublicKey, []byte, error) {
 	var kf KeyFile
 	if err := json.Unmarshal(data, &kf); err != nil {
 		return nil, SchemeSpec{}, nil, nil, fmt.Errorf("failed to parse keyfile JSON: %w", err)
@@ -222,6 +218,15 @@ func ReadKeyFile(path string) (*KeyFile, SchemeSpec, *slhdsa.PublicKey, []byte, 
 		return nil, SchemeSpec{}, nil, nil, err
 	}
 	return &kf, spec, pub, pubBytes, nil
+}
+
+// ReadKeyFile loads and validates the public metadata of a keyfile without decrypting it.
+func ReadKeyFile(path string) (*KeyFile, SchemeSpec, *slhdsa.PublicKey, []byte, error) {
+	data, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		return nil, SchemeSpec{}, nil, nil, fmt.Errorf("failed to read keyfile %q: %w", path, err)
+	}
+	return ParseKeyFile(data)
 }
 
 // ValidateKeyFilePublic validates keyfile version, scheme, public key encoding, and fingerprints.
@@ -503,6 +508,13 @@ func decodeHexString(s string) ([]byte, error) {
 }
 
 func validateContext(ctx string) ([]byte, error) {
+	if !utf8.ValidString(ctx) {
+		return nil, output.NewError(
+			output.ValidationError,
+			"FIPS 205 context must be valid UTF-8",
+			nil,
+		)
+	}
 	ctxBytes := []byte(ctx)
 	if len(ctxBytes) > MaxContextLength {
 		return nil, output.NewError(
@@ -512,4 +524,79 @@ func validateContext(ctx string) ([]byte, error) {
 		)
 	}
 	return ctxBytes, nil
+}
+
+type labeledPath struct {
+	label string
+	path  string
+}
+
+func ensureDistinctPaths(outLabel, outPath string, inputs []labeledPath) error {
+	if outPath == "" {
+		return nil
+	}
+	outResolved, outInfo, err := resolveCanonicalPath(outPath)
+	if err != nil {
+		return output.NewError(output.ValidationError, fmt.Sprintf("invalid %s path %q", outLabel, outPath), err)
+	}
+	for _, in := range inputs {
+		if in.path == "" || in.path == "-" {
+			continue
+		}
+		inResolved, inInfo, inErr := resolveCanonicalPath(in.path)
+		if inErr != nil {
+			return output.NewError(output.ValidationError, fmt.Sprintf("invalid %s path %q", in.label, in.path), inErr)
+		}
+		if sameResolvedFile(outResolved, outInfo, inResolved, inInfo) {
+			return output.NewError(
+				output.ValidationError,
+				fmt.Sprintf("refusing to overwrite %s (%q) with %s", in.label, in.path, outLabel),
+				nil,
+			)
+		}
+	}
+	return nil
+}
+
+func sameResolvedFile(outResolved string, outInfo os.FileInfo, inResolved string, inInfo os.FileInfo) bool {
+	if outResolved == inResolved {
+		return true
+	}
+	return outInfo != nil && inInfo != nil && os.SameFile(outInfo, inInfo)
+}
+
+func resolveCanonicalPath(p string) (string, os.FileInfo, error) {
+	abs, err := filepath.Abs(filepath.Clean(p))
+	if err != nil {
+		return "", nil, err
+	}
+	info, statErr := os.Stat(abs)
+	if statErr != nil {
+		info = nil
+	}
+	return resolveExistingPrefix(abs), info, nil
+}
+
+func resolveExistingPrefix(absPath string) string {
+	if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
+		return resolved
+	}
+	var tail []string
+	cur := absPath
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return absPath
+		}
+		tail = append(tail, filepath.Base(cur))
+		if resolvedParent, err := filepath.EvalSymlinks(parent); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolvedParent)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...)
+		}
+		cur = parent
+	}
 }
