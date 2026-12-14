@@ -141,6 +141,14 @@ type (
 		MaxMessageSize    int                 `yaml:"maxMessageSize"`
 		RpcMsgCacheSize   int                 `yaml:"rpcMsgCacheSize"`
 		RpcDedupCacheSize int                 `yaml:"rpcDedupCacheSize"`
+		// DisableNoise stops offering the classical /noise security protocol
+		// (X25519 only), so that a peer or on-path attacker cannot steer the
+		// unauthenticated security negotiation down to it. The node then only
+		// offers /tls/1.0.0, which negotiates the X25519MLKEM768 hybrid
+		// post-quantum key exchange with Go 1.24+ peers. This is a node-local
+		// transport setting applied on restart; it needs no hardfork. Peers
+		// that only speak /noise can no longer connect to this node.
+		DisableNoise bool `yaml:"disableNoise"`
 	}
 
 	// Agent is the agent to help the blockchain node connect into the P2P networks and send/receive messages
@@ -185,6 +193,8 @@ type (
 		unicastLimiterMu           sync.Mutex
 		unicastPeerLimiters        cache.LRUCache
 		unicastGlobalLimiter       *rate.Limiter
+		// pqTLS, when non-nil, enables the /iotex-pqtls/1.0.0 transport.
+		pqTLS *p2p.PQTLSOptions
 		// syncCredits holds, per peer, how many unicast messages may still
 		// skip the rate limit because this node asked that peer for blocks.
 		// Guarded by unicastLimiterMu.
@@ -218,6 +228,24 @@ var WithBundleEnabledOption = func() Option {
 	}
 }
 
+// WithPQTLSOptions enables the /iotex-pqtls/1.0.0 security transport of
+// go-p2p: TLS 1.3 restricted to the X25519MLKEM768 hybrid key exchange,
+// optionally followed by mutual post-quantum peer authentication bound to the
+// TLS session (opts.PeerIdentity). Set opts.AllowClassicalFallback to keep
+// offering /tls/1.0.0 (and /noise unless Config.DisableNoise is set) to peers
+// that have not enabled it yet; without it only /iotex-pqtls/1.0.0 is offered.
+// A nil opts leaves the transport disabled. Invalid options make Start fail.
+func WithPQTLSOptions(opts *p2p.PQTLSOptions) Option {
+	return func(a *agent) {
+		if opts == nil {
+			a.pqTLS = nil
+			return
+		}
+		cp := *opts
+		a.pqTLS = &cp
+	}
+}
+
 // DefaultConfig is the default config of p2p
 var DefaultConfig = Config{
 	Host:              "0.0.0.0",
@@ -234,6 +262,8 @@ var DefaultConfig = Config{
 	MaxMessageSize:    p2p.DefaultConfig.MaxMessageSize,
 	RpcMsgCacheSize:   10000,
 	RpcDedupCacheSize: 40000,
+	// keep offering /noise so that peers not speaking /tls/1.0.0 can connect
+	DisableNoise: false,
 }
 
 // NewDummyAgent creates a dummy p2p agent
@@ -338,9 +368,8 @@ func (p *agent) duplicateActions(msg *iotexrpc.BroadcastMsg) bool {
 	return false
 }
 
-func (p *agent) Start(ctx context.Context) (err error) {
-	ready := make(chan interface{})
-	p2p.SetLogger(log.L())
+// hostOptions returns the go-p2p host options derived from the agent config.
+func (p *agent) hostOptions() []p2p.Option {
 	opts := []p2p.Option{
 		p2p.HostName(p.cfg.Host),
 		p2p.Port(p.cfg.Port),
@@ -363,7 +392,28 @@ func (p *agent) Start(ctx context.Context) (err error) {
 	if p.cfg.RelayType != "" {
 		opts = append(opts, p2p.WithRelay(p.cfg.RelayType))
 	}
-	host, err := p2p.NewHost(ctx, opts...)
+	if p.cfg.DisableNoise {
+		opts = append(opts, p2p.DisableNoise())
+	}
+	if p.pqTLS != nil {
+		opts = append(opts, p2p.WithPQTLS(*p.pqTLS))
+	}
+	return opts
+}
+
+func (p *agent) Start(ctx context.Context) (err error) {
+	ready := make(chan interface{})
+	p2p.SetLogger(log.L())
+	if p.cfg.DisableNoise || p.pqTLS != nil {
+		fields := []zap.Field{zap.Bool("disableNoise", p.cfg.DisableNoise), zap.Bool("pqTLS", p.pqTLS != nil)}
+		if p.pqTLS != nil {
+			fields = append(fields,
+				zap.Bool("pqTLSClassicalFallback", p.pqTLS.AllowClassicalFallback),
+				zap.Bool("pqPeerIdentity", p.pqTLS.PeerIdentity != nil))
+		}
+		log.L().Info("p2p security transport options", fields...)
+	}
+	host, err := p2p.NewHost(ctx, p.hostOptions()...)
 	if err != nil {
 		return errors.Wrap(err, "error when instantiating Agent host")
 	}
