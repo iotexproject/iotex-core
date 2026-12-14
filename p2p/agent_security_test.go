@@ -6,9 +6,7 @@
 package p2p
 
 import (
-	"bytes"
 	"context"
-	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
 	"net"
@@ -55,12 +53,6 @@ func TestAgentSecurityOptionsWiring(t *testing.T) {
 	newAgent := func(cfg Config, opts ...Option) *agent {
 		return NewAgent(cfg, 1, hash.ZeroHash256, nil, nil, nil, opts...).(*agent)
 	}
-	identity := &p2p.PQPeerIdentityConfig{
-		AlgID:  7,
-		PubKey: []byte{1, 2, 3},
-		Sign:   func([]byte) ([]byte, error) { return []byte{1}, nil },
-		Verify: func(peer.ID, uint32, []byte, []byte, []byte) error { return nil },
-	}
 
 	t.Run("Default", func(t *testing.T) {
 		require.False(t, DefaultConfig.DisableNoise)
@@ -68,7 +60,6 @@ func TestAgentSecurityOptionsWiring(t *testing.T) {
 		require.True(t, cfg.SecureIO)
 		require.True(t, cfg.Gossip)
 		require.False(t, cfg.DisableNoise)
-		require.Nil(t, cfg.PQTLS)
 	})
 
 	t.Run("DisableNoise", func(t *testing.T) {
@@ -77,54 +68,6 @@ func TestAgentSecurityOptionsWiring(t *testing.T) {
 		cfg := applyHostOptions(t, newAgent(c).hostOptions())
 		require.True(t, cfg.SecureIO)
 		require.True(t, cfg.DisableNoise)
-		require.Nil(t, cfg.PQTLS)
-	})
-
-	t.Run("NilPQTLSOptions", func(t *testing.T) {
-		cfg := applyHostOptions(t, newAgent(DefaultConfig, WithPQTLSOptions(nil)).hostOptions())
-		require.Nil(t, cfg.PQTLS)
-	})
-
-	t.Run("PQTLSOptions", func(t *testing.T) {
-		opts := &p2p.PQTLSOptions{
-			AllowClassicalFallback:   true,
-			MaxConcurrentInboundAuth: 8,
-			PeerIdentity:             identity,
-		}
-		a := newAgent(DefaultConfig, WithPQTLSOptions(opts))
-		// later changes by the caller must not leak into the agent
-		opts.AllowClassicalFallback = false
-		opts.MaxConcurrentInboundAuth = 1
-
-		cfg := applyHostOptions(t, a.hostOptions())
-		require.True(t, cfg.SecureIO)
-		require.False(t, cfg.DisableNoise)
-		require.NotNil(t, cfg.PQTLS)
-		require.True(t, cfg.PQTLS.AllowClassicalFallback)
-		require.Equal(t, 8, cfg.PQTLS.MaxConcurrentInboundAuth)
-		require.NotNil(t, cfg.PQTLS.PeerIdentity)
-		require.Equal(t, identity.AlgID, cfg.PQTLS.PeerIdentity.AlgID)
-		require.Equal(t, identity.PubKey, cfg.PQTLS.PeerIdentity.PubKey)
-	})
-
-	t.Run("DisableNoiseWithPQTLSOptions", func(t *testing.T) {
-		c := DefaultConfig
-		c.DisableNoise = true
-		cfg := applyHostOptions(t, newAgent(c, WithPQTLSOptions(&p2p.PQTLSOptions{})).hostOptions())
-		require.True(t, cfg.DisableNoise)
-		require.NotNil(t, cfg.PQTLS)
-		require.False(t, cfg.PQTLS.AllowClassicalFallback)
-		require.Nil(t, cfg.PQTLS.PeerIdentity)
-	})
-
-	t.Run("InvalidPQTLSOptionsFailStart", func(t *testing.T) {
-		c := DefaultConfig
-		c.Host = "127.0.0.1"
-		c.Port = testutil.RandomPort()
-		a := newAgent(c, WithPQTLSOptions(&p2p.PQTLSOptions{MaxConcurrentInboundAuth: -1}))
-		err := a.Start(context.Background())
-		require.ErrorContains(t, err, "MaxConcurrentInboundAuth")
-		require.ErrorIs(t, a.Stop(context.Background()), ErrAgentNotStarted)
 	})
 }
 
@@ -340,9 +283,6 @@ func TestAgentDefaultSecurity(t *testing.T) {
 
 	requireHybridPQKeyExchange(t, a)
 	requireHybridPQKeyExchange(t, b)
-	// default agents do not run /iotex-pqtls/1.0.0
-	_, ok := a.a.host.PeerPQIdentity(b.id())
-	require.False(t, ok)
 
 	// /noise is still offered for peers that do not speak /tls/1.0.0
 	conn, err := dialSecurity(a.tcpAddr(t), noise.ID)
@@ -351,148 +291,43 @@ func TestAgentDefaultSecurity(t *testing.T) {
 	require.NoError(t, connectWithTimeout(newNoiseOnlyHost(t), a.a.host.Info()))
 }
 
-// TestAgentDisableNoise covers network.disableNoise: the node stops offering
-// /noise but keeps interoperating with default nodes over /tls/1.0.0.
+// TestAgentDisableNoise covers network.disableNoise: a hardened node stops
+// offering /noise while maintaining full bidirectional gossip and unicast
+// connectivity with both default nodes and other DisableNoise nodes over
+// /tls/1.0.0.
 func TestAgentDisableNoise(t *testing.T) {
-	const chainID = 4102
-	strict := newSecurityTestNode(chainID, "disable-noise-strict", nil, true).start(t)
-	legacy := newSecurityTestNode(chainID, "disable-noise-default", strict.bootstrapAddr(t), false).start(t)
+	t.Run("MixedWithDefaultAgent", func(t *testing.T) {
+		const chainID = 4102
+		strict := newSecurityTestNode(chainID, "disable-noise-strict", nil, true).start(t)
+		legacy := newSecurityTestNode(chainID, "disable-noise-default", strict.bootstrapAddr(t), false).start(t)
 
-	// /tls/1.0.0 is the only security protocol the two agents have in common
-	requireExchange(t, legacy, strict, "default-to-strict")
-	requireExchange(t, strict, legacy, "strict-to-default")
+		// /tls/1.0.0 is the only security protocol the two agents have in common
+		requireExchange(t, legacy, strict, "default-to-strict")
+		requireExchange(t, strict, legacy, "strict-to-default")
 
-	requireHybridPQKeyExchange(t, strict)
+		requireHybridPQKeyExchange(t, strict)
 
-	_, err := dialSecurity(strict.tcpAddr(t), noise.ID)
-	require.Error(t, err, "/noise must not be offered")
-	require.Error(t, connectWithTimeout(newNoiseOnlyHost(t), strict.a.host.Info()))
-}
-
-// testPQIdentities maps peer IDs to the post-quantum keys authorized for them.
-// ed25519 stands in for a post-quantum signature scheme (e.g. ML-DSA or
-// SLH-DSA): go-p2p treats the scheme as opaque and only calls Sign/Verify.
-type testPQIdentities struct {
-	algID uint32
-	pubs  map[peer.ID]ed25519.PublicKey
-	privs map[peer.ID]ed25519.PrivateKey
-}
-
-func newTestPQIdentities(t *testing.T, masterKeys ...string) *testPQIdentities {
-	t.Helper()
-	ids := &testPQIdentities{
-		algID: 0xED25,
-		pubs:  make(map[peer.ID]ed25519.PublicKey),
-		privs: make(map[peer.ID]ed25519.PrivateKey),
-	}
-	for _, mk := range masterKeys {
-		pub, priv, err := ed25519.GenerateKey(rand.Reader)
-		require.NoError(t, err)
-		id := peerIDForMasterKey(t, mk)
-		ids.pubs[id] = pub
-		ids.privs[id] = priv
-	}
-	return ids
-}
-
-// peerIDForMasterKey returns the libp2p peer ID go-p2p derives from masterKey.
-func peerIDForMasterKey(t *testing.T, masterKey string) peer.ID {
-	t.Helper()
-	h, err := p2p.NewHost(context.Background(), p2p.HostName("127.0.0.1"), p2p.Port(0), p2p.SecureIO(), p2p.MasterKey(masterKey))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, h.Close()) }()
-	id, err := peer.Decode(h.HostIdentity())
-	require.NoError(t, err)
-	return id
-}
-
-func (ids *testPQIdentities) verify(peerID peer.ID, algID uint32, pubKey, msg, sig []byte) error {
-	want, ok := ids.pubs[peerID]
-	if !ok {
-		return errors.Errorf("no post-quantum key authorized for %s", peerID)
-	}
-	if algID != ids.algID || !bytes.Equal(want, pubKey) {
-		return errors.Errorf("unauthorized post-quantum key for %s", peerID)
-	}
-	if !ed25519.Verify(want, msg, sig) {
-		return errors.New("invalid post-quantum signature")
-	}
-	return nil
-}
-
-func (ids *testPQIdentities) options(t *testing.T, masterKey string, fallback bool) *p2p.PQTLSOptions {
-	t.Helper()
-	id := peerIDForMasterKey(t, masterKey)
-	priv := ids.privs[id]
-	require.NotNil(t, priv)
-	return &p2p.PQTLSOptions{
-		AllowClassicalFallback: fallback,
-		PeerIdentity: &p2p.PQPeerIdentityConfig{
-			AlgID:  ids.algID,
-			PubKey: ids.pubs[id],
-			Sign:   func(msg []byte) ([]byte, error) { return ed25519.Sign(priv, msg), nil },
-			Verify: ids.verify,
-		},
-	}
-}
-
-func requirePQAuthenticated(t *testing.T, ids *testPQIdentities, local, remote *securityTestNode) {
-	t.Helper()
-	info, ok := local.a.host.PeerPQIdentity(remote.id())
-	require.True(t, ok)
-	require.Equal(t, p2p.PQTLSProtocolID, info.ProtocolID)
-	require.Equal(t, tls.X25519MLKEM768, info.CurveID)
-	require.True(t, info.PQAuthenticated)
-	require.Equal(t, ids.algID, info.AlgID)
-	require.Equal(t, []byte(ids.pubs[remote.id()]), info.PQPubKey)
-}
-
-// TestAgentPQTLS covers WithPQTLSOptions end to end: agents handshake over
-// /iotex-pqtls/1.0.0 with mutual post-quantum peer authentication, in strict
-// mode and in dual-stack mode next to a default agent.
-func TestAgentPQTLS(t *testing.T) {
-	t.Run("Strict", func(t *testing.T) {
-		const chainID = 4103
-		mkA, mkB := "pqtls-strict-a", "pqtls-strict-b"
-		ids := newTestPQIdentities(t, mkA, mkB)
-		a := newSecurityTestNode(chainID, mkA, nil, false, WithPQTLSOptions(ids.options(t, mkA, false))).start(t)
-		b := newSecurityTestNode(chainID, mkB, a.bootstrapAddr(t), false, WithPQTLSOptions(ids.options(t, mkB, false))).start(t)
-
-		requireExchange(t, b, a, "b-to-a")
-		requireExchange(t, a, b, "a-to-b")
-		requirePQAuthenticated(t, ids, a, b)
-		requirePQAuthenticated(t, ids, b, a)
-
-		// without classical fallback neither /tls/1.0.0 nor /noise is offered
-		_, err := dialSecurity(a.tcpAddr(t), libp2ptls.ID)
-		require.Error(t, err)
-		_, err = dialSecurity(a.tcpAddr(t), noise.ID)
-		require.Error(t, err)
-		require.Error(t, connectWithTimeout(newNoiseOnlyHost(t), a.a.host.Info()))
+		_, err := dialSecurity(strict.tcpAddr(t), noise.ID)
+		require.Error(t, err, "/noise must not be offered")
+		require.Error(t, connectWithTimeout(newNoiseOnlyHost(t), strict.a.host.Info()))
 	})
 
-	t.Run("DualStackRollingUpgrade", func(t *testing.T) {
-		const chainID = 4104
-		mkA, mkB := "pqtls-dual-a", "pqtls-dual-b"
-		ids := newTestPQIdentities(t, mkA, mkB)
-		a := newSecurityTestNode(chainID, mkA, nil, true, WithPQTLSOptions(ids.options(t, mkA, true))).start(t)
-		b := newSecurityTestNode(chainID, mkB, a.bootstrapAddr(t), true, WithPQTLSOptions(ids.options(t, mkB, true))).start(t)
-		legacy := newSecurityTestNode(chainID, "pqtls-dual-default", a.bootstrapAddr(t), false).start(t)
+	t.Run("TwoDisableNoiseAgents", func(t *testing.T) {
+		const chainID = 4103
+		a := newSecurityTestNode(chainID, "disable-noise-pair-a", nil, true).start(t)
+		b := newSecurityTestNode(chainID, "disable-noise-pair-b", a.bootstrapAddr(t), true).start(t)
 
-		// upgraded agents authenticate each other over /iotex-pqtls/1.0.0
-		requireExchange(t, b, a, "b-to-a")
-		requireExchange(t, a, b, "a-to-b")
-		requirePQAuthenticated(t, ids, a, b)
-		requirePQAuthenticated(t, ids, b, a)
+		requireExchange(t, b, a, "strict-b-to-a")
+		requireExchange(t, a, b, "strict-a-to-b")
 
-		// and keep talking to a default agent over /tls/1.0.0
-		requireExchange(t, legacy, a, "default-to-a")
-		requireExchange(t, a, legacy, "a-to-default")
-		_, ok := a.a.host.PeerPQIdentity(legacy.id())
-		require.False(t, ok)
 		requireHybridPQKeyExchange(t, a)
+		requireHybridPQKeyExchange(t, b)
 
 		_, err := dialSecurity(a.tcpAddr(t), noise.ID)
-		require.Error(t, err, "/noise must not be offered with disableNoise")
+		require.Error(t, err, "/noise must not be offered")
+		_, err = dialSecurity(b.tcpAddr(t), noise.ID)
+		require.Error(t, err, "/noise must not be offered")
+		require.Error(t, connectWithTimeout(newNoiseOnlyHost(t), a.a.host.Info()))
+		require.Error(t, connectWithTimeout(newNoiseOnlyHost(t), b.a.host.Info()))
 	})
 }
