@@ -26,7 +26,7 @@ require (
 	github.com/holiman/billy v0.0.0-20240216141850-2abb0c79d3c4
 	github.com/holiman/uint256 v1.3.2
 	github.com/iotexproject/go-fsm v1.0.0
-	github.com/iotexproject/go-p2p v0.3.9-0.20261214210819-420b94775902
+	github.com/iotexproject/go-p2p v0.3.9-0.20261214213049-4f6cac940aa6
 	github.com/iotexproject/go-pkgs v0.1.16
 	github.com/iotexproject/iotex-address v0.2.9-0.20251203033311-6e8aa4fd43ef
 	github.com/iotexproject/iotex-antenna-go/v2 v2.6.4
