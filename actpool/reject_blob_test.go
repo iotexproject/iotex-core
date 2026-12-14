@@ -34,6 +34,25 @@ import (
 	"github.com/iotexproject/iotex-core/v2/test/mock/mock_chainmanager"
 )
 
+func wrapEthTxAsSealedContainer(t *testing.T, tx *types.Transaction) *action.SealedEnvelope {
+	t.Helper()
+	r := require.New(t)
+	raw, err := tx.MarshalBinary()
+	r.NoError(err)
+	_, sig, pubkey, err := action.ExtractTypeSigPubkey(tx)
+	r.NoError(err)
+	core, err := action.EthRawToContainer(1, hex.EncodeToString(raw))
+	r.NoError(err)
+	selp, err := (&action.Deserializer{}).SetEvmNetworkID(4689).ActionToSealedEnvelope(&iotextypes.Action{
+		Core:         core,
+		SenderPubKey: pubkey.Bytes(),
+		Signature:    sig,
+		Encoding:     iotextypes.Encoding_TX_CONTAINER,
+	})
+	r.NoError(err)
+	return selp
+}
+
 func newTestBlobTxContainer(t *testing.T, keyIdx int, nonce uint64) *action.SealedEnvelope {
 	t.Helper()
 	r := require.New(t)
@@ -58,19 +77,7 @@ func newTestBlobTxContainer(t *testing.T, keyIdx int, nonce uint64) *action.Seal
 			Proofs:      []kzg4844.Proof{proof},
 		},
 	})
-	raw, err := tx.MarshalBinary()
-	r.NoError(err)
-	_, sig, pubkey, err := action.ExtractTypeSigPubkey(tx)
-	r.NoError(err)
-	core, err := action.EthRawToContainer(1, hex.EncodeToString(raw))
-	r.NoError(err)
-	selp, err := (&action.Deserializer{}).SetEvmNetworkID(4689).ActionToSealedEnvelope(&iotextypes.Action{
-		Core:         core,
-		SenderPubKey: pubkey.Bytes(),
-		Signature:    sig,
-		Encoding:     iotextypes.Encoding_TX_CONTAINER,
-	})
-	r.NoError(err)
+	selp := wrapEthTxAsSealedContainer(t, tx)
 	r.EqualValues(action.BlobTxType, selp.TxType())
 	r.NotEmpty(selp.BlobHashes())
 	r.NotNil(selp.BlobTxSidecar())
@@ -90,19 +97,7 @@ func newTestDynamicFeeTxContainer(t *testing.T, keyIdx int, nonce uint64) *actio
 		To:        ptrAddress(common.BytesToAddress(identityset.Address(2).Bytes())),
 		Value:     big.NewInt(1),
 	})
-	raw, err := tx.MarshalBinary()
-	r.NoError(err)
-	_, sig, pubkey, err := action.ExtractTypeSigPubkey(tx)
-	r.NoError(err)
-	core, err := action.EthRawToContainer(1, hex.EncodeToString(raw))
-	r.NoError(err)
-	selp, err := (&action.Deserializer{}).SetEvmNetworkID(4689).ActionToSealedEnvelope(&iotextypes.Action{
-		Core:         core,
-		SenderPubKey: pubkey.Bytes(),
-		Signature:    sig,
-		Encoding:     iotextypes.Encoding_TX_CONTAINER,
-	})
-	r.NoError(err)
+	selp := wrapEthTxAsSealedContainer(t, tx)
 	r.EqualValues(action.DynamicFeeTxType, selp.TxType())
 	return selp
 }
