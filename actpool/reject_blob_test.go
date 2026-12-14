@@ -302,6 +302,12 @@ func TestActPool_RejectBlobTxStoreReloadPurgesBlobs(t *testing.T) {
 	gotHash, err := got.Hash()
 	r.NoError(err)
 	r.Equal(normalHash, gotHash)
+
+	// Even if a residual blob tx remains in the store, GetActionByHash hides it when RejectBlobTx is true.
+	r.NoError(ap2.(*actPool).store.Put(blobTx))
+	_, err = ap2.GetActionByHash(blobHash)
+	r.ErrorIs(err, action.ErrNotFound)
+	r.NoError(ap2.(*actPool).store.Delete(blobHash))
 	r.NoError(ap2.Stop(ctx))
 
 	// Phase 3: verify the purged blob tx is permanently gone on disk.
