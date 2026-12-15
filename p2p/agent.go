@@ -141,6 +141,14 @@ type (
 		MaxMessageSize    int                 `yaml:"maxMessageSize"`
 		RpcMsgCacheSize   int                 `yaml:"rpcMsgCacheSize"`
 		RpcDedupCacheSize int                 `yaml:"rpcDedupCacheSize"`
+		// DisableNoise stops offering the classical /noise security protocol
+		// (X25519 only), so that a peer or on-path attacker cannot steer the
+		// unauthenticated security negotiation down to it. The node then only
+		// offers /tls/1.0.0, which negotiates the X25519MLKEM768 hybrid
+		// post-quantum key exchange with Go 1.24+ peers. This is a node-local
+		// transport setting applied on restart; it needs no hardfork. Peers
+		// that only speak /noise can no longer connect to this node.
+		DisableNoise bool `yaml:"disableNoise"`
 	}
 
 	// Agent is the agent to help the blockchain node connect into the P2P networks and send/receive messages
@@ -234,6 +242,8 @@ var DefaultConfig = Config{
 	MaxMessageSize:    p2p.DefaultConfig.MaxMessageSize,
 	RpcMsgCacheSize:   10000,
 	RpcDedupCacheSize: 40000,
+	// keep offering /noise so that peers not speaking /tls/1.0.0 can connect
+	DisableNoise: false,
 }
 
 // NewDummyAgent creates a dummy p2p agent
@@ -338,9 +348,8 @@ func (p *agent) duplicateActions(msg *iotexrpc.BroadcastMsg) bool {
 	return false
 }
 
-func (p *agent) Start(ctx context.Context) (err error) {
-	ready := make(chan interface{})
-	p2p.SetLogger(log.L())
+// hostOptions returns the go-p2p host options derived from the agent config.
+func (p *agent) hostOptions() []p2p.Option {
 	opts := []p2p.Option{
 		p2p.HostName(p.cfg.Host),
 		p2p.Port(p.cfg.Port),
@@ -363,7 +372,19 @@ func (p *agent) Start(ctx context.Context) (err error) {
 	if p.cfg.RelayType != "" {
 		opts = append(opts, p2p.WithRelay(p.cfg.RelayType))
 	}
-	host, err := p2p.NewHost(ctx, opts...)
+	if p.cfg.DisableNoise {
+		opts = append(opts, p2p.DisableNoise())
+	}
+	return opts
+}
+
+func (p *agent) Start(ctx context.Context) (err error) {
+	ready := make(chan interface{})
+	p2p.SetLogger(log.L())
+	if p.cfg.DisableNoise {
+		log.L().Info("p2p security transport options", zap.Bool("disableNoise", p.cfg.DisableNoise))
+	}
+	host, err := p2p.NewHost(ctx, p.hostOptions()...)
 	if err != nil {
 		return errors.Wrap(err, "error when instantiating Agent host")
 	}
