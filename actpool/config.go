@@ -20,6 +20,7 @@ var (
 		MinGasPriceStr:     big.NewInt(unit.Qev).String(),
 		MaxNumBlobsPerAcct: 16,
 		MaxNumBlobsPerPool: 256,
+		RejectBlobTx:       false,
 		EnableBundlePool:   true,
 		// By default the pool refuses the senders that MainNet refuses as
 		// EIP-7702 authorities.
@@ -61,6 +62,9 @@ type Config struct {
 	MaxNumBlobsPerAcct uint64 `yaml:"maxNumBlobsPerAcct"`
 	// MaxNumBlobsPerPool limits the total number of blobs across all accounts. Zero uses the default.
 	MaxNumBlobsPerPool uint64 `yaml:"maxNumBlobsPerPool"`
+	// RejectBlobTx refuses EIP-4844 blob transactions at actpool admission.
+	// It is local admission policy only and does not affect block validation.
+	RejectBlobTx bool `yaml:"rejectBlobTx"`
 	// EnableBundlePool indicates whether to enable bundle pool
 	EnableBundlePool bool `yaml:"enableBundlePool"`
 }
