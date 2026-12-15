@@ -124,6 +124,9 @@ type (
 		blocksToDurationFn       func(startHeight, endHeight, currentHeight uint64) time.Duration
 		genesisStateSeeder       GenesisStateSeeder
 		delegateProfileReader    func(protocol.StateManager) delegateprofile.ContractReader
+		// candidateTransferGuardHeight is the first height at which
+		// validateCandidateTransferOwnershipState applies; 0 means never.
+		candidateTransferGuardHeight uint64
 	}
 
 	// GenesisStateSeeder plants additional genesis state inside the same
@@ -1059,7 +1062,10 @@ func (p *Protocol) Validate(ctx context.Context, elp action.Envelope, sr protoco
 	case *action.CandidateEndorsement:
 		return p.validateCandidateEndorsement(ctx, act)
 	case *action.CandidateTransferOwnership:
-		return p.validateCandidateTransferOwnershipAction(ctx, act)
+		if err := p.validateCandidateTransferOwnershipAction(ctx, act); err != nil {
+			return err
+		}
+		return p.validateCandidateTransferOwnershipState(ctx, act, sr)
 	case *action.MigrateStake:
 		return p.validateMigrateStake(ctx, act)
 	case *action.CandidateDeactivate:

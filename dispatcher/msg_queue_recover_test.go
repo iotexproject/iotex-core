@@ -6,6 +6,7 @@
 package dispatcher
 
 import (
+	"context"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -49,7 +50,7 @@ func TestConsumeBlockSyncWorkerSurvivesPanic(t *testing.T) {
 
 	m.wg.Add(1)
 	go m.consume(blockSyncQ)
-	defer func() { _ = m.Stop() }()
+	defer func() { _ = m.Stop(context.Background()) }()
 
 	bad := &message{msgType: iotexrpc.MessageType_BLOCK_REQUEST, peer: "peer1"}
 	good := &message{msgType: iotexrpc.MessageType_BLOCK_REQUEST, peer: "peer1"}

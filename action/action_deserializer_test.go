@@ -12,7 +12,6 @@ import (
 	"math/big"
 	"testing"
 
-	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -42,7 +41,7 @@ func TestActionDeserializer(t *testing.T) {
 
 		// use valid signature and reset se.Hash
 		se.signature = _validSig
-		se.hash = hash.ZeroHash256
+		se.hash = nil
 		rHash, err = se.Hash()
 		r.NoError(err)
 		r.Equal(v.hash2, hex.EncodeToString(rHash[:]))

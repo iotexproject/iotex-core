@@ -3,14 +3,19 @@ package api
 import (
 	"math"
 	"math/big"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/iotexproject/go-pkgs/cache/ttl"
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestParseCallObject(t *testing.T) {
@@ -228,4 +233,105 @@ func TestHexOrDecimalToNumber(t *testing.T) {
 		_, err := hexOrDecimalToNumber(input)
 		require.ErrorIs(err, errUnkownType, input)
 	}
+}
+
+func TestParseLogRequestLimits(t *testing.T) {
+	r := require.New(t)
+	topic := "0x" + strings.Repeat("ab", 32)
+	addr := `"0x0000000000000000000000000000000000000001"`
+	list := func(item string, n int) string {
+		return "[" + strings.TrimSuffix(strings.Repeat(item+",", n), ",") + "]"
+	}
+	parse := func(filter string) (*filterObject, error) {
+		return parseLogRequest(gjson.Parse(`[` + filter + `]`))
+	}
+
+	for _, ok := range []string{
+		`{"fromBlock":"0x1"}`,
+		`{"address":` + addr + `,"topics":["` + topic + `"]}`,
+		`{"address":` + list(addr, _maxFilterAddresses) + `}`,
+		`{"topics":[null,"` + topic + `",[],` + list(`"`+topic+`"`, _maxFilterSubTopics) + `]}`,
+		`{"topics":["",["` + strings.ToUpper(topic[2:]) + `",null]]}`,
+	} {
+		_, err := parse(ok)
+		r.NoError(err, ok[:min(len(ok), 120)])
+	}
+	f, err := parse(`{"topics":[null,["` + topic + `",null]]}`)
+	r.NoError(err)
+	r.Equal([][]string{nil, {topic[2:], ""}}, f.Topics)
+
+	for name, bad := range map[string]string{
+		"long topic":       `{"topics":["` + topic + strings.Repeat("ab", 1<<16) + `"]}`,
+		"short topic":      `{"topics":["0x5f746f70696331"]}`,
+		"odd topic":        `{"topics":[["` + topic[:len(topic)-1] + `"]]}`,
+		"non-hex topic":    `{"topics":["0x` + strings.Repeat("zz", 32) + `"]}`,
+		"non-string topic": `{"topics":[[1]]}`,
+		"empty sub-topic":  `{"topics":[[""]]}`,
+		"5 positions":      `{"topics":` + list(`"`+topic+`"`, _maxFilterTopics+1) + `}`,
+		"1001 sub-topics":  `{"topics":[` + list(`"`+topic+`"`, _maxFilterSubTopics+1) + `]}`,
+		"1001 addresses":   `{"address":` + list(addr, _maxFilterAddresses+1) + `}`,
+	} {
+		_, err := parse(bad)
+		r.Error(err, name)
+		r.Equal(codes.InvalidArgument, status.Code(err), name)
+	}
+}
+
+func TestParseLogRequestBlockNumbers(t *testing.T) {
+	r := require.New(t)
+	parse := func(from, to string) (*filterObject, error) {
+		return parseLogRequest(gjson.Parse(`[{"fromBlock":"` + from + `","toBlock":"` + to + `"}]`))
+	}
+	for _, tag := range []string{"", "earliest", "latest", "pending", "safe", "finalized"} {
+		f, err := parse(tag, tag)
+		r.NoError(err)
+		r.Equal(tag, f.FromBlock)
+		r.Equal(tag, f.ToBlock)
+	}
+	// explicit numbers are kept in their shortest form
+	f, err := parse("0x0000000000000001", "0x"+strings.Repeat("0", 62)+"ff")
+	r.NoError(err)
+	r.Equal("0x1", f.FromBlock)
+	r.Equal("0xff", f.ToBlock)
+	// unparsable values are left for parseBlockNumber to reject
+	f, err = parse("0xzz", "0x1")
+	r.NoError(err)
+	r.Equal("0xzz", f.FromBlock)
+
+	long := "0x" + strings.Repeat("0", 1<<20) + "1"
+	for _, c := range [][2]string{{long, "0x1"}, {"0x1", long}, {strings.Repeat("a", _maxFilterBlockLen+1), ""}} {
+		_, err := parse(c[0], c[1])
+		r.Equal(codes.InvalidArgument, status.Code(err))
+	}
+}
+
+func TestNewFilterSizeLimit(t *testing.T) {
+	r := require.New(t)
+	backend, err := ttl.NewCache()
+	r.NoError(err)
+	cache := newFilterCache(&localCache{ttlCache: backend}, time.Minute)
+	svr := &web3Handler{cache: cache}
+	topic := strings.Repeat("ab", 32)
+	addr := "0x" + strings.Repeat("1", 40)
+	full := &filterObject{FromBlock: "0x1", ToBlock: "0x2"}
+	for i := 0; i < _maxFilterAddresses; i++ {
+		full.Address = append(full.Address, addr)
+	}
+	for i := 0; i < _maxFilterTopics; i++ {
+		var alts []string
+		for j := 0; j < _maxFilterSubTopics; j++ {
+			alts = append(alts, topic)
+		}
+		full.Topics = append(full.Topics, alts)
+	}
+	// the largest filter parseLogRequest accepts is cached
+	id, err := svr.newFilter(full)
+	r.NoError(err)
+	_, ok := cache.Get(strings.TrimPrefix(id.(string), "0x"))
+	r.True(ok)
+
+	// anything that slips past the per-field limits is refused before caching
+	full.Topics = append(full.Topics, full.Topics[0])
+	_, err = svr.newFilter(full)
+	r.Equal(codes.InvalidArgument, status.Code(err))
 }

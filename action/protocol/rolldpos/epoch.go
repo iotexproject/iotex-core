@@ -7,6 +7,7 @@ package rolldpos
 
 import (
 	"context"
+	"math"
 	"strconv"
 
 	"github.com/pkg/errors"
@@ -216,50 +217,79 @@ func (p *Protocol) NumSubEpochs(height uint64) uint64 {
 	return p.numSubEpochsWake
 }
 
-// GetEpochNum returns the number of the epoch for a given height
+// GetEpochNum returns the number of the epoch for a given height.
+// It returns zero if the calculation is invalid or exceeds uint64.
 func (p *Protocol) GetEpochNum(height uint64) uint64 {
 	if height == 0 {
 		return 0
 	}
 	if !p.dardanellesOn || height <= p.dardanellesHeight {
-		return (height-1)/p.numDelegates/p.numSubEpochs + 1
+		return epochNumber(1, height-1, epochSize(p.numDelegates, p.numSubEpochs))
 	}
 	dardanellesEpoch := p.GetEpochNum(p.dardanellesHeight)
+	if p.dardanellesOn && p.dardanellesHeight != 0 && dardanellesEpoch == 0 {
+		return 0
+	}
 	dardanellesEpochHeight := p.GetEpochHeight(dardanellesEpoch)
 	if p.wakeHeight == 0 || height <= p.wakeHeight {
-		return dardanellesEpoch + (height-dardanellesEpochHeight)/p.numDelegates/p.numSubEpochsDardanelles
+		return epochNumber(dardanellesEpoch, height-dardanellesEpochHeight, epochSize(p.numDelegates, p.numSubEpochsDardanelles))
 	}
 	wakeEpoch := p.GetEpochNum(p.wakeHeight)
+	if p.wakeHeight != 0 && wakeEpoch == 0 {
+		return 0
+	}
 	wakeEpochHeight := p.GetEpochHeight(wakeEpoch)
-	return wakeEpoch + (height-wakeEpochHeight)/p.numDelegates/p.numSubEpochsWake
+	return epochNumber(wakeEpoch, height-wakeEpochHeight, epochSize(p.numDelegates, p.numSubEpochsWake))
 }
 
-// GetEpochHeight returns the start height of an epoch
+// GetEpochHeight returns the start height of an epoch.
+// It returns zero if the calculation is invalid or exceeds uint64.
 func (p *Protocol) GetEpochHeight(epochNum uint64) uint64 {
 	if epochNum == 0 {
 		return 0
 	}
 	dardanellesEpoch := p.GetEpochNum(p.dardanellesHeight)
+	if p.dardanellesOn && p.dardanellesHeight != 0 && dardanellesEpoch == 0 {
+		return 0
+	}
 	if !p.dardanellesOn || epochNum <= dardanellesEpoch {
-		return (epochNum-1)*p.numDelegates*p.numSubEpochs + 1
+		return epochHeight(1, epochNum-1, epochSize(p.numDelegates, p.numSubEpochs))
 	}
 	dardanellesEpochHeight := p.GetEpochHeight(dardanellesEpoch)
 	wakeEpoch := p.GetEpochNum(p.wakeHeight)
+	if p.wakeHeight != 0 && wakeEpoch == 0 {
+		return 0
+	}
 	if p.wakeHeight == 0 || epochNum <= wakeEpoch {
-		return dardanellesEpochHeight + (epochNum-dardanellesEpoch)*p.numDelegates*p.numSubEpochsDardanelles
+		return epochHeight(dardanellesEpochHeight, epochNum-dardanellesEpoch, epochSize(p.numDelegates, p.numSubEpochsDardanelles))
 	}
 	wakeEpochHeight := p.GetEpochHeight(wakeEpoch)
-	return wakeEpochHeight + (epochNum-wakeEpoch)*p.numDelegates*p.numSubEpochsWake
+	return epochHeight(wakeEpochHeight, epochNum-wakeEpoch, epochSize(p.numDelegates, p.numSubEpochsWake))
 }
 
-// GetEpochLastBlockHeight returns the last height of an epoch
+// GetEpochLastBlockHeight returns the last height of an epoch.
+// It returns zero if the calculation is invalid or exceeds uint64.
 func (p *Protocol) GetEpochLastBlockHeight(epochNum uint64) uint64 {
-	return p.GetEpochHeight(epochNum+1) - 1
+	if epochNum == math.MaxUint64 {
+		return 0
+	}
+	height := p.GetEpochHeight(epochNum + 1)
+	if height == 0 {
+		return 0
+	}
+	return height - 1
 }
 
 // GetSubEpochNum returns the sub epoch number of a block height
 func (p *Protocol) GetSubEpochNum(height uint64) uint64 {
-	return (height - p.GetEpochHeight(p.GetEpochNum(height))) / p.numDelegates
+	if height == 0 || p.numDelegates == 0 {
+		return 0
+	}
+	epochHeight := p.GetEpochHeight(p.GetEpochNum(height))
+	if epochHeight == 0 || epochHeight > height {
+		return 0
+	}
+	return (height - epochHeight) / p.numDelegates
 }
 
 // ProductivityByEpoch read the productivity in an epoch
@@ -288,5 +318,34 @@ func (p *Protocol) ProductivityByEpoch(
 
 // NumBlocksByEpoch returns the number of blocks in an epoch
 func (p *Protocol) NumBlocksByEpoch(epochNum uint64) uint64 {
-	return p.NumSubEpochs(p.GetEpochHeight(epochNum)) * p.NumDelegates()
+	return epochSize(p.NumDelegates(), p.NumSubEpochs(p.GetEpochHeight(epochNum)))
+}
+
+// epochSize checks the configured factors before multiplying them.
+func epochSize(delegates, subEpochs uint64) uint64 {
+	if delegates == 0 || subEpochs == 0 {
+		return 0
+	}
+	if delegates > math.MaxUint64/subEpochs {
+		return 0
+	}
+	return delegates * subEpochs
+}
+
+func epochHeight(base, epochs, size uint64) uint64 {
+	if size == 0 || epochs > (math.MaxUint64-base)/size {
+		return 0
+	}
+	return base + epochs*size
+}
+
+func epochNumber(base, height, size uint64) uint64 {
+	if size == 0 {
+		return 0
+	}
+	epochs := height / size
+	if epochs > math.MaxUint64-base {
+		return 0
+	}
+	return base + epochs
 }

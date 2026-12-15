@@ -6,6 +6,9 @@
 package compress
 
 import (
+	"bytes"
+	"compress/gzip"
+	"encoding/binary"
 	"encoding/hex"
 	"testing"
 
@@ -44,4 +47,48 @@ func TestCompressDataBytes(t *testing.T) {
 			r.Equal(ser, ser1)
 		}
 	}
+}
+
+func TestDecompressedSizeLimit(t *testing.T) {
+	var compressed bytes.Buffer
+	writer := gzip.NewWriter(&compressed)
+	chunk := make([]byte, 1<<20)
+	for i := 0; i < MaxDecompressedSize/len(chunk); i++ {
+		_, err := writer.Write(chunk)
+		require.NoError(t, err)
+	}
+	require.NoError(t, writer.Close())
+	output, err := DecompGzip(compressed.Bytes())
+	require.NoError(t, err)
+	require.Len(t, output, MaxDecompressedSize)
+	output = nil
+
+	compressed.Reset()
+	writer.Reset(&compressed)
+	for i := 0; i < MaxDecompressedSize/len(chunk); i++ {
+		_, err := writer.Write(chunk)
+		require.NoError(t, err)
+	}
+	_, err = writer.Write([]byte{0})
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	output, err = DecompGzip(compressed.Bytes())
+	require.ErrorIs(t, err, ErrDecompressedTooLarge)
+	require.Nil(t, output)
+
+	header := binary.AppendUvarint(nil, MaxDecompressedSize+1)
+	output, err = DecompSnappy(header)
+	require.ErrorIs(t, err, ErrDecompressedTooLarge)
+	require.Nil(t, output)
+	_, err = DecompSnappy(binary.AppendUvarint(nil, MaxDecompressedSize))
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrDecompressedTooLarge)
+}
+
+func TestGzipChecksum(t *testing.T) {
+	compressed, err := CompGzip([]byte("value"))
+	require.NoError(t, err)
+	compressed[len(compressed)-8] ^= 1
+	_, err = DecompGzip(compressed)
+	require.Error(t, err)
 }

@@ -102,7 +102,8 @@ func TestCommitBlockInvalidTipHeight(t *testing.T) {
 	tipHeader := blk.Header
 
 	dao.EXPECT().Height().Return(uint64(51), nil).Times(1)
-	dao.EXPECT().HeaderByHeight(uint64(51)).Return(&tipHeader, nil).Times(1)
+	// the store tip is not below the block, so the block runs against its parent
+	dao.EXPECT().HeaderByHeight(uint64(50)).Return(&tipHeader, nil).Times(1)
 	dao.EXPECT().PutBlock(gomock.Any(), gomock.Any()).Return(filedao.ErrInvalidTipHeight).Times(1)
 
 	bc := blockchain.NewBlockchain(blockchain.DefaultConfig, genesis.TestDefault(), dao, nil)

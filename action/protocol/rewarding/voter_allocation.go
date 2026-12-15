@@ -6,7 +6,9 @@
 package rewarding
 
 import (
+	"bytes"
 	"math/big"
+	"sort"
 
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/pkg/errors"
@@ -58,37 +60,42 @@ func computeVoterShares(
 	voter address.Address,
 ) (voterShareSet, error) {
 	out := voterShareSet{total: new(big.Int)}
-	candidates, err := staking.FrozenCandidatesForVoter(sr, in.window, voter)
-	if err != nil {
-		return out, err
-	}
-	for _, candidate := range candidates {
-		i, ok := in.byCandidate[string(candidate.Bytes())]
+	requested := make(map[string]uint64)
+	var candidates [][]byte
+	for _, work := range in.delegates {
+		key := string(work.CandidateIdentifier)
+		i, ok := in.byCandidate[key]
 		if !ok || i >= len(in.delegates) {
 			continue
 		}
+		work = in.delegates[i]
+		if safeBig(work.VoterAmountFrozen).Sign() <= 0 || safeBig(work.TotalWeight).Sign() <= 0 {
+			continue
+		}
+		if _, exists := requested[key]; !exists {
+			requested[key] = work.SelfStakeBucketIdx
+			candidates = append(candidates, work.CandidateIdentifier)
+		}
+	}
+	if len(requested) > 0 && in.freezeHeight == 0 {
+		return out, errors.New("rewarding: work item has no freeze height")
+	}
+	weights, err := staking.FrozenVoterWeightsByCandidate(
+		sr, in.window, in.staking, requested, voter, in.freezeHeight,
+	)
+	if err != nil {
+		return out, errors.Wrapf(err, "rewarding: recompute weights of voter %s", voter.String())
+	}
+	sort.Slice(candidates, func(i, j int) bool { return bytes.Compare(candidates[i], candidates[j]) < 0 })
+	for _, candidate := range candidates {
+		weight := weights[string(candidate)]
+		if weight == nil {
+			continue
+		}
+		i := in.byCandidate[string(candidate)]
 		work := in.delegates[i]
 		pool := safeBig(work.VoterAmountFrozen)
 		totalWeight := safeBig(work.TotalWeight)
-		if pool.Sign() <= 0 || totalWeight.Sign() <= 0 {
-			continue
-		}
-		if in.freezeHeight == 0 {
-			// The recompute is height-sensitive and there is no height to hand
-			// it. Refuse rather than substitute the current block's.
-			return out, errors.Errorf(
-				"rewarding: delegate %s work item has no freeze height", candidate.String(),
-			)
-		}
-		weight, err := staking.FrozenVoterWeight(
-			sr, in.window, in.staking, candidate, voter,
-			work.SelfStakeBucketIdx, in.freezeHeight,
-		)
-		if err != nil {
-			return out, errors.Wrapf(err,
-				"rewarding: recompute weight of voter %s for delegate %s",
-				voter.String(), candidate.String())
-		}
 		if weight.Sign() <= 0 {
 			continue
 		}

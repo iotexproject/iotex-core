@@ -511,11 +511,15 @@ func (c *candSR) readStateBucketsByCandidate(ctx context.Context, req *iotexapi.
 }
 
 func (c *candSR) readStateBucketByIndices(ctx context.Context, req *iotexapi.ReadStakingDataRequest_VoteBucketsByIndexes) (*iotextypes.VoteBucketList, uint64, error) {
+	indices, err := normalizeReadStateBucketIndices(req.GetIndex())
+	if err != nil {
+		return nil, 0, err
+	}
 	height, err := c.SR().Height()
 	if err != nil {
 		return &iotextypes.VoteBucketList{}, height, err
 	}
-	buckets, err := c.getExistingBucketsWithIndices(BucketIndices(req.GetIndex()))
+	buckets, err := c.getExistingBucketsWithIndices(BucketIndices(indices))
 	if err != nil {
 		return nil, height, err
 	}

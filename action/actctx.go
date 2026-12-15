@@ -140,25 +140,29 @@ func (act *AbstractAction) fromProto(pb *iotextypes.ActionCore) error {
 		act.gasPrice = &big.Int{}
 	} else {
 		if act.gasPrice, ok = new(big.Int).SetString(price, 10); !ok {
-			return errors.Errorf("invalid gasPrice %s", price)
+			return errors.Errorf("invalid gasPrice %s", formatDecimalForErr(price))
 		}
 	}
 	if gasTip := pb.GetGasTipCap(); gasTip == "" {
 		act.gasTipCap = nil
 	} else {
 		if act.gasTipCap, ok = new(big.Int).SetString(gasTip, 10); !ok {
-			return errors.Errorf("invalid gasTipCap %s", gasTip)
+			return errors.Errorf("invalid gasTipCap %s", formatDecimalForErr(gasTip))
 		}
 	}
 	if gasFee := pb.GetGasFeeCap(); gasFee == "" {
 		act.gasFeeCap = nil
 	} else {
 		if act.gasFeeCap, ok = new(big.Int).SetString(gasFee, 10); !ok {
-			return errors.Errorf("invalid gasFeeCap %s", gasFee)
+			return errors.Errorf("invalid gasFeeCap %s", formatDecimalForErr(gasFee))
 		}
 	}
 	if acl := pb.GetAccessList(); acl != nil {
-		act.accessList = fromAccessListProto(acl)
+		accessList, err := fromAccessListProto(acl)
+		if err != nil {
+			return err
+		}
+		act.accessList = accessList
 	}
 	return nil
 }

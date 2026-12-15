@@ -5,6 +5,7 @@ import (
 
 	erigonComm "github.com/erigontech/erigon-lib/common"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/holiman/uint256"
 	"github.com/pkg/errors"
@@ -73,9 +74,6 @@ func (as *accountStorage) Load(key []byte, obj any) error {
 	if !ok {
 		return errors.New("obj is not of type *state.Account")
 	}
-	if !as.backend.intraBlockState.Exist(addr) {
-		return errors.Wrapf(state.ErrStateNotExist, "address: %x", addr.Bytes())
-	}
 	value, err := as.getBySlot(addr.Bytes())
 	if err != nil {
 		return errors.Wrapf(err, "failed to get account data for address %x", addr.Bytes())
@@ -103,7 +101,16 @@ func (as *accountStorage) Load(key []byte, obj any) error {
 	default:
 		return errors.Errorf("unknown account type %v for address %x", pbAcc.Type, addr.Bytes())
 	}
-	pbAcc.CodeHash = as.backend.intraBlockState.GetCodeHash(addr).Bytes()
+	if len(pbAcc.CodeHash) == 0 {
+		codeHash := as.backend.intraBlockState.GetCodeHash(addr)
+		pbAcc.CodeHash = nil
+		if codeHash != (erigonComm.Hash{}) && common.Hash(codeHash) != types.EmptyCodeHash {
+			pbAcc.CodeHash = codeHash.Bytes()
+		}
+	}
+	if err := as.backend.intraBlockState.Error(); err != nil {
+		return err
+	}
 	acct.FromProto(pbAcc)
 	return nil
 }

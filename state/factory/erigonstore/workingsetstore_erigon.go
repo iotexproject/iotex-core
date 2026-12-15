@@ -6,6 +6,8 @@ import (
 	"io"
 	"math/big"
 
+	erigonchain "github.com/erigontech/erigon-lib/chain"
+	libcommon "github.com/erigontech/erigon-lib/common"
 	"github.com/erigontech/erigon-lib/common/datadir"
 	"github.com/erigontech/erigon-lib/kv"
 	"github.com/erigontech/erigon-lib/kv/mdbx"
@@ -89,11 +91,12 @@ func (db *ErigonDB) Stop(ctx context.Context) {
 }
 
 // NewErigonStore creates a new ErigonWorkingSetStore
-func (db *ErigonDB) NewErigonStore(ctx context.Context, height uint64) (*ErigonWorkingSetStore, error) {
+func (db *ErigonDB) NewErigonStore(ctx context.Context, height uint64) (store *ErigonWorkingSetStore, err error) {
 	tx, err := db.rw.BeginRo(ctx)
 	if err != nil {
 		return nil, err
 	}
+	defer rollbackIfNotBuilt(tx, &store)
 	r := erigonstate.NewPlainStateReader(tx)
 	intraBlockState := erigonstate.New(r)
 	g := genesis.MustExtractGenesisContext(ctx)
@@ -107,11 +110,12 @@ func (db *ErigonDB) NewErigonStore(ctx context.Context, height uint64) (*ErigonW
 }
 
 // NewErigonStoreDryrun creates a new ErigonWorkingSetStore for dryrun
-func (db *ErigonDB) NewErigonStoreDryrun(ctx context.Context, height uint64) (*ErigonWorkingSetStore, error) {
+func (db *ErigonDB) NewErigonStoreDryrun(ctx context.Context, height uint64) (store *ErigonWorkingSetStore, err error) {
 	tx, err := db.rw.BeginRo(ctx)
 	if err != nil {
 		return nil, err
 	}
+	defer rollbackIfNotBuilt(tx, &store)
 	tsw := erigonstate.NewPlainState(tx, height, nil)
 	intraBlockState := erigonstate.New(tsw)
 	g := genesis.MustExtractGenesisContext(ctx)
@@ -126,6 +130,9 @@ func (db *ErigonDB) NewErigonStoreDryrun(ctx context.Context, height uint64) (*E
 
 // BatchPrune prunes the ErigonWorkingSetStore in batches
 func (db *ErigonDB) BatchPrune(ctx context.Context, from, to, batch uint64) error {
+	if batch == 0 {
+		return errors.New("prune batch must be greater than zero")
+	}
 	if from >= to {
 		return errors.Errorf("invalid prune range: from %d >= to %d", from, to)
 	}
@@ -146,7 +153,7 @@ func (db *ErigonDB) BatchPrune(ctx context.Context, from, to, batch uint64) erro
 		return nil
 	}
 
-	for batchFrom := base; batchFrom < from; batchFrom += batch {
+	for batchFrom := base; batchFrom < from; {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -156,6 +163,10 @@ func (db *ErigonDB) BatchPrune(ctx context.Context, from, to, batch uint64) erro
 		if err = db.Prune(ctx, nil, batchFrom, to); err != nil {
 			return err
 		}
+		if batch >= from-batchFrom {
+			break
+		}
+		batchFrom += batch
 	}
 	log.L().Info("batch prune", zap.Uint64("from", from), zap.Uint64("to", to))
 	return db.Prune(ctx, nil, from, to)
@@ -214,7 +225,15 @@ func (store *ErigonWorkingSetStore) FinalizeTx(ctx context.Context) error {
 	}
 	chainRules := chainCfg.Rules(new(big.Int).SetUint64(blkCtx.BlockHeight), g.IsSumatra(blkCtx.BlockHeight), uint64(blkCtx.BlockTimeStamp.Unix()))
 	rules := evm.NewErigonRules(&chainRules)
-	return store.backend.intraBlockState.FinalizeTx(rules, erigonstate.NewNoopWriter())
+	intra := store.backend.intraBlockState
+	if err := intra.FinalizeTx(rules, erigonstate.NewNoopWriter()); err != nil {
+		return err
+	}
+	// Erigon FinalizeTx clears the journal, but leaves accessList and transient
+	// storage intact. Reset both here at the safe transaction boundary (journal
+	// is empty) rather than inside a rollback scope.
+	intra.Prepare(&erigonchain.Rules{IsBerlin: true}, libcommon.Address{}, libcommon.Address{}, nil, nil, nil, nil)
+	return nil
 }
 
 // Finalize finalizes the ErigonWorkingSetStore
@@ -297,12 +316,24 @@ func (store *ErigonWorkingSetStore) close() {
 	}
 }
 
+// rollbackIfNotBuilt rolls back a read transaction opened for a new store when
+// the store was not built, i.e. its constructor returned an error or panicked
+// (e.g. on a context without a block context). An open read transaction pins
+// an MDBX snapshot and takes a reader slot until it is rolled back, and nothing
+// rolls it back at garbage collection.
+func rollbackIfNotBuilt(tx kv.Tx, store **ErigonWorkingSetStore) {
+	if *store == nil {
+		tx.Rollback()
+	}
+}
+
 func (store *ErigonWorkingSetStore) closed() bool {
 	return store.tx == nil
 }
 
 // Snapshot creates a snapshot of the ErigonWorkingSetStore
 func (store *ErigonWorkingSetStore) Snapshot() int {
+	// Erigon appends only a revision ID and journal offset; state is not copied.
 	return store.backend.intraBlockState.Snapshot()
 }
 
@@ -385,6 +416,9 @@ func (store *ErigonWorkingSetStore) States(ns string, obj any, keys [][]byte, sc
 	if scan != nil {
 		return nil, errors.Wrap(db.ErrNotSupported, "erigon store does not support ordered range scan")
 	}
+	if keys != nil && len(keys) == 0 {
+		return NewGenericValueObjectIterator(nil, nil, nil)
+	}
 	st := store
 	if store.closed() {
 		sr, err := store.newDryrun()
@@ -407,7 +441,7 @@ func (store *ErigonWorkingSetStore) States(ns string, obj any, keys [][]byte, sc
 	if storage == nil {
 		return nil, errors.Errorf("unsupported object type %T in ns %s", obj, ns)
 	}
-	if len(keys) == 0 {
+	if keys == nil {
 		return storage.List()
 	}
 	return storage.Batch(keys)
@@ -527,11 +561,12 @@ func (store *ErigonWorkingSetStore) ErigonStore() (any, error) {
 	return store, nil
 }
 
-func (store *ErigonWorkingSetStore) newDryrun() (*ErigonWorkingSetStore, error) {
+func (store *ErigonWorkingSetStore) newDryrun() (dryrun *ErigonWorkingSetStore, err error) {
 	tx, err := store.db.rw.BeginRo(context.Background())
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to begin erigon working set store dryrun transaction")
 	}
+	defer rollbackIfNotBuilt(tx, &dryrun)
 	height := store.backend.height + 1
 	tsw := erigonstate.NewPlainState(tx, height, nil)
 	intraBlockState := erigonstate.New(tsw)

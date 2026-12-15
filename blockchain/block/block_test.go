@@ -253,3 +253,45 @@ func TestWithBlobSidecarsCopiesInput(t *testing.T) {
 	r.NotSame(&origActions[0], &nb.Actions[0])
 	r.Same(origFirst, blk.Actions[0]) // original untouched
 }
+
+// TestVerifyTxRootDuplicateAction pins that the duplicate-action rule is not
+// part of VerifyTxRoot, which also runs on historical blocks; it is enforced by
+// blockchain.ValidateBlock from Okhotsk on.
+func TestVerifyTxRootDuplicateAction(t *testing.T) {
+	require := require.New(t)
+	acts := make([]*action.SealedEnvelope, 0, 3)
+	for nonce := uint64(1); nonce <= 3; nonce++ {
+		act, err := action.SignedTransfer(identityset.Address(1).String(), identityset.PrivateKey(0),
+			nonce, big.NewInt(1), nil, 100000, big.NewInt(10))
+		require.NoError(err)
+		acts = append(acts, act)
+	}
+	blk, err := NewTestingBuilder().
+		SetHeight(1).
+		SetTimeStamp(time.Now()).
+		AddActions(acts...).
+		SignAndBuild(identityset.PrivateKey(0))
+	require.NoError(err)
+	require.NoError(blk.VerifyTxRoot())
+
+	withActions := func(acts ...*action.SealedEnvelope) *Block {
+		twin := blk
+		twin.Actions = acts
+		return &twin
+	}
+	t.Run("duplicate trailing action", func(t *testing.T) {
+		twin := withActions(acts[0], acts[1], acts[2], acts[2])
+		// same header and tx root
+		root, err := twin.CalculateTxRoot()
+		require.NoError(err)
+		require.Equal(blk.TxRoot(), root)
+		require.Equal(blk.HashBlock(), twin.HashBlock())
+		require.NoError(twin.VerifyTxRoot())
+	})
+	t.Run("duplicate leading action", func(t *testing.T) {
+		require.ErrorIs(withActions(acts[0], acts[0], acts[1], acts[2]).VerifyTxRoot(), ErrTxRootMismatch)
+	})
+	t.Run("different action", func(t *testing.T) {
+		require.ErrorIs(withActions(acts[0], acts[1]).VerifyTxRoot(), ErrTxRootMismatch)
+	})
+}

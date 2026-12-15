@@ -1,11 +1,13 @@
 package logfilter
 
 import (
+	"context"
 	"testing"
 
 	"github.com/iotexproject/go-pkgs/bloom"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-proto/golang/iotexapi"
+	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/stretchr/testify/require"
 
 	"github.com/iotexproject/iotex-core/v2/action"
@@ -178,6 +180,13 @@ func TestLogFilter_MatchBlock(t *testing.T) {
 			require.Equal(f.ExistInBloomFilter(bloom), v.exist[i])
 			log := v.log.ConvertToLogPb()
 			require.Equal(f.match(log), v.match[i])
+			matched := f.MatchLogsPb([]*iotextypes.Log{log})
+			if v.match[i] {
+				require.Len(matched, 1)
+				require.Same(log, matched[0])
+			} else {
+				require.Empty(matched)
+			}
 		}
 	}
 }
@@ -200,6 +209,54 @@ func TestLogFilter_ExistInBloomFilterv2(t *testing.T) {
 			require.Equal(v.exist2[i], f.ExistInBloomFilterv2(bloom))
 			log := v.log.ConvertToLogPb()
 			require.Equal(f.match(log), v.match[i])
+			matched := f.MatchLogsPb([]*iotextypes.Log{log})
+			if v.match[i] {
+				require.Len(matched, 1)
+				require.Same(log, matched[0])
+			} else {
+				require.Empty(matched)
+			}
 		}
 	}
+}
+
+func TestWildcardTopicsBloomFilter(t *testing.T) {
+	bf, err := bloom.NewBloomFilter(2048, 3)
+	require.NoError(t, err)
+	for _, topics := range [][]*iotexapi.Topics{
+		nil, {nil}, {{}}, {nil, {}},
+	} {
+		filter := NewLogFilter(&iotexapi.LogsFilter{Topics: topics})
+		require.True(t, filter.ExistInBloomFilter(bf))
+		require.True(t, filter.ExistInBloomFilterv2(bf))
+		require.Equal(t, []uint64{1, 2}, filter.SelectBlocksFromRangeBloomFilter(bf, 1, 2))
+	}
+	filter := NewLogFilter(&iotexapi.LogsFilter{Topics: []*iotexapi.Topics{nil, {Topic: [][]byte{[]byte("topic")}}}})
+	require.False(t, filter.ExistInBloomFilter(bf))
+	require.Empty(t, filter.SelectBlocksFromRangeBloomFilter(bf, 1, 2))
+	bf.Add([]byte("topic"))
+	require.True(t, filter.ExistInBloomFilter(bf))
+}
+
+type cancellingBloom struct {
+	bloom.BloomFilter
+	cancel context.CancelFunc
+	calls  int
+}
+
+func (b *cancellingBloom) Exist([]byte) bool {
+	b.calls++
+	b.cancel()
+	return true
+}
+
+func TestRangeBloomScanCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	bf := &cancellingBloom{cancel: cancel}
+	filter := NewLogFilter(&iotexapi.LogsFilter{Address: []string{"address"}})
+	blocks, err := filter.SelectBlocksFromRangeBloomFilterWithContext(ctx, bf, 1, 1000000)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, blocks)
+	require.Equal(t, 1, bf.calls)
 }

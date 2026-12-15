@@ -36,7 +36,7 @@ type Consensus interface {
 	Calibrate(uint64)
 	ValidateBlockFooter(*block.Block) error
 	Metrics() (scheme.ConsensusMetrics, error)
-	Activate(bool)
+	Activate(bool) error
 	Active() bool
 }
 
@@ -260,8 +260,8 @@ func (c *IotxConsensus) Scheme() scheme.Scheme {
 }
 
 // Activate activates or pauses the consensus component
-func (c *IotxConsensus) Activate(active bool) {
-	c.scheme.Activate(active)
+func (c *IotxConsensus) Activate(active bool) error {
+	return c.scheme.Activate(active)
 }
 
 // Active returns true if the consensus component is active or false if it stands by
@@ -274,4 +274,12 @@ func (c *IotxConsensus) UpdateProducerKeys(keys []crypto.PrivateKey) error {
 		return errors.Errorf("consensus scheme %T does not support producer key updates", c.scheme)
 	}
 	return updater.UpdateProducerKeys(keys)
+}
+
+// ValidateBlockHeader applies the scheme's live-ingress producer check.
+func (c *IotxConsensus) ValidateBlockHeader(header *block.Header) error {
+	if validator, ok := c.scheme.(interface{ ValidateBlockHeader(*block.Header) error }); ok {
+		return validator.ValidateBlockHeader(header)
+	}
+	return nil
 }

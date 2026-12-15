@@ -7,6 +7,7 @@ package mptrie
 
 import (
 	"bytes"
+	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -29,7 +30,7 @@ func equals(bn *branchNode, clone *branchNode) bool {
 		return false
 	}
 	for key, child := range clone.children {
-		if bn.children[key] != child {
+		if !reflect.DeepEqual(bn.children[key], child) {
 			return false
 		}
 	}
@@ -91,6 +92,9 @@ func TestBranchNodeClone(t *testing.T) {
 		cbn, ok := clone.(*branchNode)
 		require.True(ok)
 		require.True(equals(bn, cbn))
+		for key, child := range bn.children {
+			require.NotSame(child, cbn.children[key])
+		}
 	})
 }
 

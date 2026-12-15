@@ -17,7 +17,7 @@ import (
 // Context defines the context of the fsm
 type Context interface {
 	lifecycle.StartStopper
-	Activate(bool)
+	Activate(bool) error
 	Active() bool
 	IsStaleEvent(*ConsensusEvent) bool
 	IsFutureEvent(*ConsensusEvent) bool

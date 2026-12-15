@@ -6,12 +6,17 @@
 package scheme
 
 import (
+	"errors"
+
 	"google.golang.org/protobuf/proto"
 
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/pkg/lifecycle"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 )
+
+// ErrDuplicateConsensusBroadcast indicates a vote suppressed by gossip admission limits.
+var ErrDuplicateConsensusBroadcast = errors.New("duplicate consensus vote broadcast")
 
 // CreateBlockCB defines the callback to create a new block
 type CreateBlockCB func() (*block.Block, error)
@@ -36,7 +41,7 @@ type Scheme interface {
 	Calibrate(uint64)
 	ValidateBlockFooter(*block.Block) error
 	Metrics() (ConsensusMetrics, error)
-	Activate(bool)
+	Activate(bool) error
 	Active() bool
 }
 

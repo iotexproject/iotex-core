@@ -117,13 +117,33 @@ func (tx *BlobTx) AccessList() types.AccessList {
 	return tx.accessList
 }
 
-func (tx *BlobTx) BlobGas() uint64 { return tx.blob.gas() }
+func (tx *BlobTx) BlobGas() uint64 {
+	if tx.blob == nil {
+		return 0
+	}
+	return tx.blob.gas()
+}
 
-func (tx *BlobTx) BlobGasFeeCap() *big.Int { return tx.blob.gasFeeCap().ToBig() }
+func (tx *BlobTx) BlobGasFeeCap() *big.Int {
+	if tx.blob == nil {
+		return new(big.Int)
+	}
+	return tx.blob.gasFeeCap().ToBig()
+}
 
-func (tx *BlobTx) BlobHashes() []common.Hash { return tx.blob.hashes() }
+func (tx *BlobTx) BlobHashes() []common.Hash {
+	if tx.blob == nil {
+		return nil
+	}
+	return tx.blob.hashes()
+}
 
-func (tx *BlobTx) BlobTxSidecar() *types.BlobTxSidecar { return tx.blob.sidecar }
+func (tx *BlobTx) BlobTxSidecar() *types.BlobTxSidecar {
+	if tx.blob == nil {
+		return nil
+	}
+	return tx.blob.sidecar
+}
 
 func (tx *BlobTx) SanityCheck() error {
 	if tx.gasTipCap == nil || tx.gasFeeCap == nil {
@@ -138,10 +158,18 @@ func (tx *BlobTx) SanityCheck() error {
 	if tx.gasFeeCap.Cmp(tx.gasTipCap) < 0 {
 		return ErrGasTipOverFeeCap
 	}
+	if tx.blob == nil {
+		return ErrMissingBlobData
+	}
 	return tx.blob.SanityCheck()
 }
 
-func (tx *BlobTx) ValidateSidecar() error { return tx.blob.ValidateSidecar() }
+func (tx *BlobTx) ValidateSidecar() error {
+	if tx.blob == nil {
+		return ErrMissingBlobData
+	}
+	return tx.blob.ValidateSidecar()
+}
 
 func (tx *BlobTx) SetCodeAuthorizations() []types.SetCodeAuthorization { return nil }
 
@@ -185,12 +213,12 @@ func (tx *BlobTx) fromProto(pb *iotextypes.ActionCore) error {
 	)
 	if feeCapStr := pb.GetGasFeeCap(); len(feeCapStr) > 0 {
 		if err := feeCap.SetFromDecimal(feeCapStr); err != nil {
-			return errors.Errorf("invalid feeCap %s", feeCapStr)
+			return errors.Errorf("invalid feeCap %s", formatDecimalForErr(feeCapStr))
 		}
 	}
 	if tipCapStr := pb.GetGasTipCap(); len(tipCapStr) > 0 {
 		if err := tipCap.SetFromDecimal(tipCapStr); err != nil {
-			return errors.Errorf("invalid tipCap %s", tipCapStr)
+			return errors.Errorf("invalid tipCap %s", formatDecimalForErr(tipCapStr))
 		}
 	}
 	if blobPb := pb.GetBlobTxData(); blobPb != nil {
@@ -205,7 +233,11 @@ func (tx *BlobTx) fromProto(pb *iotextypes.ActionCore) error {
 	tx.chainID = pb.GetChainID()
 	tx.gasFeeCap = feeCap
 	tx.gasTipCap = tipCap
-	tx.accessList = fromAccessListProto(pb.GetAccessList())
+	accessList, err := fromAccessListProto(pb.GetAccessList())
+	if err != nil {
+		return err
+	}
+	tx.accessList = accessList
 	tx.blob = blobData
 	return nil
 }

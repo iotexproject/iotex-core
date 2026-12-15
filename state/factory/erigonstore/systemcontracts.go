@@ -58,7 +58,7 @@ const (
 	// ContractStakingBucketContractIndex is the system contract for contract staking bucket storage
 	ContractStakingBucketContractIndex
 	// SystemContractCount is the total number of system contracts
-	SystemContractCount
+	SystemContractCount = systemcontracts.ErigonSystemContractCount
 )
 
 const (
@@ -108,4 +108,10 @@ func init() {
 			Code:    byteCode,
 		}
 	}
+}
+
+// IsSystemContractAddress reports whether addr is an internal Erigon storage
+// contract. The lookup lives in systemcontracts to avoid an import cycle with evm.
+func IsSystemContractAddress(addr common.Address) bool {
+	return systemcontracts.IsSystemContractAddress(addr)
 }

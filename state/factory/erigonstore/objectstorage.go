@@ -1,7 +1,9 @@
 package erigonstore
 
 import (
+	"bytes"
 	"math/big"
+	"sort"
 
 	"github.com/pkg/errors"
 
@@ -78,7 +80,24 @@ func (cos *contractObjectStorage) List() (state.Iterator, error) {
 		return nil, err
 	}
 
-	return NewGenericValueObjectIterator(retval.KeyList, retval.Values, nil)
+	iter, err := NewGenericValueObjectIterator(retval.KeyList, retval.Values, nil)
+	if err != nil {
+		return nil, err
+	}
+	order := make([]int, len(retval.KeyList))
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(i, j int) bool {
+		return bytes.Compare(retval.KeyList[order[i]], retval.KeyList[order[j]]) < 0
+	})
+	iter.keys = make([][]byte, len(order))
+	iter.values = make([]systemcontracts.GenericValue, len(order))
+	for i, index := range order {
+		iter.keys[i] = retval.KeyList[index]
+		iter.values[i] = retval.Values[index]
+	}
+	return iter, nil
 }
 
 func (cos *contractObjectStorage) Batch(keys [][]byte) (state.Iterator, error) {

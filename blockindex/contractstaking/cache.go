@@ -42,13 +42,13 @@ type (
 		Clone() stakingCache
 	}
 	contractStakingCache struct {
-		bucketInfoMap         map[uint64]*bucketInfo      // map[token]bucketInfo
-		candidateBucketMap    map[string]map[uint64]bool  // map[candidate]bucket
-		bucketTypeMap         map[uint64]*BucketType      // map[bucketTypeId]BucketType
-		propertyBucketTypeMap map[int64]map[uint64]uint64 // map[amount][duration]index
-		totalBucketCount      uint64                      // total number of buckets including burned buckets
-		height                uint64                      // current block height, it's put in cache for consistency on merge
-		mutex                 sync.RWMutex                // a RW mutex for the cache to protect concurrent access
+		bucketInfoMap         map[uint64]*bucketInfo       // map[token]bucketInfo
+		candidateBucketMap    map[string]map[uint64]bool   // map[candidate]bucket
+		bucketTypeMap         map[uint64]*BucketType       // map[bucketTypeId]BucketType
+		propertyBucketTypeMap map[string]map[uint64]uint64 // map[amount][duration]index
+		totalBucketCount      uint64                       // total number of buckets including burned buckets
+		height                uint64                       // current block height, it's put in cache for consistency on merge
+		mutex                 sync.RWMutex                 // a RW mutex for the cache to protect concurrent access
 
 		deltaBucketTypes map[uint64]*BucketType
 		deltaBuckets     map[uint64]*contractstaking.Bucket
@@ -64,7 +64,7 @@ func newContractStakingCache() *contractStakingCache {
 	return &contractStakingCache{
 		bucketInfoMap:         make(map[uint64]*bucketInfo),
 		bucketTypeMap:         make(map[uint64]*BucketType),
-		propertyBucketTypeMap: make(map[int64]map[uint64]uint64),
+		propertyBucketTypeMap: make(map[string]map[uint64]uint64),
 		candidateBucketMap:    make(map[string]map[uint64]bool),
 		deltaBucketTypes:      make(map[uint64]*BucketType),
 		deltaBuckets:          make(map[uint64]*contractstaking.Bucket),
@@ -296,7 +296,7 @@ func (s *contractStakingCache) Clone() stakingCache {
 	for k, v := range s.bucketTypeMap {
 		c.bucketTypeMap[k] = v.Clone()
 	}
-	c.propertyBucketTypeMap = make(map[int64]map[uint64]uint64, len(s.propertyBucketTypeMap))
+	c.propertyBucketTypeMap = make(map[string]map[uint64]uint64, len(s.propertyBucketTypeMap))
 	for k, v := range s.propertyBucketTypeMap {
 		c.propertyBucketTypeMap[k] = make(map[uint64]uint64, len(v))
 		maps.Copy(c.propertyBucketTypeMap[k], v)
@@ -313,7 +313,7 @@ func (s *contractStakingCache) Clone() stakingCache {
 }
 
 func (s *contractStakingCache) getBucketTypeIndex(amount *big.Int, duration uint64) (uint64, bool) {
-	m, ok := s.propertyBucketTypeMap[amount.Int64()]
+	m, ok := s.propertyBucketTypeMap[amount.String()]
 	if !ok {
 		return 0, false
 	}
@@ -369,7 +369,7 @@ func (s *contractStakingCache) putBucketType(id uint64, bt *BucketType) {
 		}
 	}
 	// add new bucket map
-	amount := bt.Amount.Int64()
+	amount := bt.Amount.String()
 	m, ok := s.propertyBucketTypeMap[amount]
 	if !ok {
 		s.propertyBucketTypeMap[amount] = make(map[uint64]uint64)

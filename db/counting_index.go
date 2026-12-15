@@ -200,7 +200,8 @@ func (c *countingIndex) Get(slot uint64) ([]byte, error) {
 
 // Range return value of keys [start, start+count)
 func (c *countingIndex) Range(start, count uint64) ([][]byte, error) {
-	if start+count > c.Size() || count == 0 {
+	size := c.Size()
+	if start >= size || count > size-start || count == 0 {
 		return nil, errors.Wrapf(ErrInvalid, "start: %d, count: %d", start, count)
 	}
 	return c.kvStore.Range(c.bucket, byteutil.Uint64ToBytesBigEndian(start), count)

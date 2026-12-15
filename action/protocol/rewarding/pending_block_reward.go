@@ -91,7 +91,7 @@ func (p *Protocol) readPendingBlockRewardPool(
 	candID []byte,
 ) (*big.Int, error) {
 	entry := pendingBlockRewardPool{}
-	if _, err := p.state(ctx, sm, pendingBlockRewardPoolKey(candID), &entry); err != nil {
+	if _, err := p.iip59State(sm, pendingBlockRewardPoolKey(candID), &entry); err != nil {
 		if errors.Is(err, state.ErrStateNotExist) {
 			return new(big.Int), nil
 		}
@@ -118,7 +118,7 @@ func (p *Protocol) creditPendingBlockRewardPool(
 	}
 	entry := pendingBlockRewardPool{}
 	key := pendingBlockRewardPoolKey(candID)
-	if _, err := p.state(ctx, sm, key, &entry); err != nil && !errors.Is(err, state.ErrStateNotExist) {
+	if _, err := p.iip59State(sm, key, &entry); err != nil && !errors.Is(err, state.ErrStateNotExist) {
 		return err
 	}
 	// Nil on both paths: a first credit for this delegate, and a decoded entry
@@ -127,7 +127,7 @@ func (p *Protocol) creditPendingBlockRewardPool(
 		entry.amount = new(big.Int)
 	}
 	entry.amount = new(big.Int).Add(entry.amount, amount)
-	return p.putState(ctx, sm, key, &entry)
+	return p.putIIP59State(sm, key, &entry)
 }
 
 // deletePendingBlockRewardPool removes a delegate's pool entry. Idempotent —
@@ -137,7 +137,7 @@ func (p *Protocol) deletePendingBlockRewardPool(
 	sm protocol.StateManager,
 	candID []byte,
 ) error {
-	return p.deleteState(ctx, sm, pendingBlockRewardPoolKey(candID), &pendingBlockRewardPool{})
+	return p.deleteIIP59State(sm, pendingBlockRewardPoolKey(candID), &pendingBlockRewardPool{})
 }
 
 // decrementPendingBlockRewardPool subtracts amount from the delegate's
@@ -158,7 +158,7 @@ func (p *Protocol) decrementPendingBlockRewardPool(
 	}
 	entry := pendingBlockRewardPool{}
 	key := pendingBlockRewardPoolKey(candID)
-	if _, err := p.state(ctx, sm, key, &entry); err != nil {
+	if _, err := p.iip59State(sm, key, &entry); err != nil {
 		if errors.Is(err, state.ErrStateNotExist) {
 			return nil
 		}
@@ -171,7 +171,7 @@ func (p *Protocol) decrementPendingBlockRewardPool(
 		return p.deletePendingBlockRewardPool(ctx, sm, candID)
 	}
 	entry.amount = new(big.Int).Sub(entry.amount, amount)
-	return p.putState(ctx, sm, key, &entry)
+	return p.putIIP59State(sm, key, &entry)
 }
 
 // pendingBlockRewardPoolRange is the half-open V2 state-key range containing
@@ -285,11 +285,9 @@ func (p *Protocol) probePendingBlockRewardPoolIDs(sr protocol.StateReader) ([][]
 			continue
 		}
 		candID := cand.Bytes()
-		// stateV2 rather than state: the scan being stood in for covers the V2
-		// namespace alone, and the legacy fallback inside p.state would double the
-		// round-trips looking for keys that cannot be there.
+		// V2 namespace only, like every IIP-59 read (see iip59State).
 		var entry pendingBlockRewardPool
-		switch _, err := p.stateV2(sr, pendingBlockRewardPoolKey(candID), &entry); {
+		switch _, err := p.iip59State(sr, pendingBlockRewardPoolKey(candID), &entry); {
 		case err == nil:
 			ids = append(ids, candID)
 		case errors.Is(err, state.ErrStateNotExist):

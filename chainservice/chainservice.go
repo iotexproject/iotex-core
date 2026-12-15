@@ -7,10 +7,12 @@ package chainservice
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
+	lru "github.com/hashicorp/golang-lru"
 	"github.com/iotexproject/go-pkgs/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/pkg/errors"
@@ -37,6 +39,8 @@ import (
 	"github.com/iotexproject/iotex-core/v2/blockindex"
 	"github.com/iotexproject/iotex-core/v2/blocksync"
 	"github.com/iotexproject/iotex-core/v2/consensus"
+	"github.com/iotexproject/iotex-core/v2/consensus/scheme"
+	"github.com/iotexproject/iotex-core/v2/dispatcher"
 	"github.com/iotexproject/iotex-core/v2/nodeinfo"
 	"github.com/iotexproject/iotex-core/v2/p2p"
 	"github.com/iotexproject/iotex-core/v2/pkg/lifecycle"
@@ -46,7 +50,28 @@ import (
 	"github.com/iotexproject/iotex-core/v2/systemcontractindex/stakingindex"
 )
 
+// maxLiveBlockActions bounds live ingress; historical sync before Vanuatu is exempt.
+const maxLiveBlockActions = 10000
+
+const maxConsensusVoteBytes = 4096
+const maxConsensusUnknownBytes = 512
+
 var (
+	// ErrBlockParentUnavailable indicates that sync must commit the parent first.
+	ErrBlockParentUnavailable = errors.New("block parent is not available yet")
+
+	// ErrBlockAlreadySeen means this signed header has already passed gossip admission.
+	ErrBlockAlreadySeen = errors.New("block broadcast header already seen")
+
+	// ErrConsensusMessageCommitted means a consensus message targets a committed
+	// height. Honest late votes do this, so gossip ignores it rather than rejects.
+	ErrConsensusMessageCommitted = errors.New("consensus message height already committed")
+
+	// ErrConsensusProposalUnauthenticated means a next-height proposal failed
+	// authentication in the gossip validator. It is ignored, not rejected: a
+	// lookup failure on this node must not penalize the forwarding peer.
+	ErrConsensusProposalUnauthenticated = errors.New("consensus proposal failed authentication")
+
 	_stalledTipMtc = prometheus.NewGauge(
 		prometheus.GaugeOpts{
 			Name: "iotex_chainservice_stalled_tip_ticks",
@@ -72,6 +97,7 @@ type ChainService struct {
 	lifecycle                lifecycle.Lifecycle
 	actpool                  actpool.ActPool
 	blocksync                blocksync.BlockSync
+	syncBufferSize           uint64
 	consensus                consensus.Consensus
 	chain                    blockchain.Blockchain
 	factory                  factory.Factory
@@ -93,14 +119,28 @@ type ChainService struct {
 
 	lastReceivedBlockHeight uint64
 	paused                  atomic.Bool
+	lifecycleMu             sync.Mutex
+	progressCancel          context.CancelFunc
+	progressWG              sync.WaitGroup
+	producerKeysMu          sync.Mutex
+	broadcastMu             sync.Mutex
+	broadcastHeaders        *lru.Cache
 }
 
 // Start starts the server
 func (cs *ChainService) Start(ctx context.Context) error {
+	cs.lifecycleMu.Lock()
+	defer cs.lifecycleMu.Unlock()
+	if cs.progressCancel != nil {
+		return lifecycle.ErrWrongState
+	}
 	if err := cs.lifecycle.OnStartSequentially(ctx); err != nil {
 		return errors.Wrap(err, "failed to start chain service")
 	}
+	ctx, cs.progressCancel = context.WithCancel(ctx)
+	cs.progressWG.Add(1)
 	go func() {
+		defer cs.progressWG.Done()
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
 
@@ -149,6 +189,13 @@ func (cs *ChainService) monitorChainProgress(ctx context.Context, ticks <-chan t
 
 // Stop stops the server
 func (cs *ChainService) Stop(ctx context.Context) error {
+	cs.lifecycleMu.Lock()
+	defer cs.lifecycleMu.Unlock()
+	if cs.progressCancel != nil {
+		cs.progressCancel()
+		cs.progressWG.Wait()
+		cs.progressCancel = nil
+	}
 	return cs.lifecycle.OnStopSequentially(ctx)
 }
 
@@ -205,6 +252,11 @@ func (cs *ChainService) HandleBundle(ctx context.Context, bundlePb *iotextypes.B
 	if bp == nil {
 		return errors.New("bundle pool is not initialized")
 	}
+	for _, actPb := range bundlePb.GetActions() {
+		if err := action.ValidateProtoDecimalLengths(actPb); err != nil {
+			return errors.Wrap(err, "failed to deserialize bundle")
+		}
+	}
 	bundle := action.NewBundle()
 	if err := bundle.LoadProto(bundlePb, (&action.Deserializer{}).SetEvmNetworkID(cs.chain.EvmNetworkID())); err != nil {
 		log.L().Debug("failed to deserialize bundle", zap.Error(err))
@@ -220,6 +272,9 @@ func (cs *ChainService) HandleBundle(ctx context.Context, bundlePb *iotextypes.B
 
 // HandleAction handles incoming action request.
 func (cs *ChainService) HandleAction(ctx context.Context, actPb *iotextypes.Action) error {
+	if err := action.ValidateProtoDecimalLengths(actPb); err != nil {
+		return err
+	}
 	act, err := (&action.Deserializer{}).SetEvmNetworkID(cs.chain.EvmNetworkID()).ActionToSealedEnvelope(actPb)
 	if err != nil {
 		return err
@@ -264,15 +319,66 @@ func (cs *ChainService) HandleActionRequest(ctx context.Context, peer peer.AddrI
 
 // HandleBlock handles incoming block request.
 func (cs *ChainService) HandleBlock(ctx context.Context, peer string, pbBlock *iotextypes.Block) error {
+	// Sync responses may arrive ahead of their parents. Eligibility and footer
+	// quorum are checked at commit against the correct parent state.
+	var header block.Header
+	if err := header.LoadFromBlockHeaderProto(pbBlock.GetHeader()); err != nil {
+		// Header decoder errors (e.g. timestamppb.CheckValid) can echo retained
+		// unknown fields into the error text; return a fixed category instead.
+		return errors.New("failed to deserialize block header")
+	}
+	tip := cs.chain.TipHeight()
+	if header.Height() <= tip {
+		return errors.New("block height already committed")
+	}
+	if !header.VerifySignature() {
+		return errors.New("invalid block signature")
+	}
+	if header.Height()-tip > cs.blockSyncWindow() {
+		if dispatcher.IsBlockBroadcast(ctx) {
+			if o, ok := cs.blocksync.(interface{ ObserveHeight(uint64) }); ok {
+				o.ObserveHeight(header.Height())
+			}
+		}
+		return errors.New("block height outside sync window")
+	}
+	if len(pbBlock.GetBody().GetActions()) > maxLiveBlockActions {
+		g := cs.chain.Genesis()
+		if g.IsVanuatu(header.Height()) {
+			return errors.New("too many live block actions")
+		}
+	}
+	if !dispatcher.IsBlockBroadcast(ctx) {
+		matcher, ok := cs.blocksync.(interface{ MatchesPendingRequest(string, uint64) bool })
+		if !ok || !matcher.MatchesPendingRequest(peer, header.Height()) {
+			return errors.New("unsolicited unicast block")
+		}
+	}
 	blk, err := block.NewDeserializer(cs.chain.EvmNetworkID()).FromBlockProto(pbBlock)
 	if err != nil {
-		return err
+		delivery := "unicast"
+		if dispatcher.IsBlockBroadcast(ctx) {
+			delivery = "broadcast"
+		}
+		// Decoder errors can contain untrusted payload bytes. Neither log nor
+		// wrap them, even with truncation.
+		const category = "failed to deserialize block"
+		log.L().Debug(category, zap.String("peer", peer), zap.Uint64("height", header.Height()), zap.String("delivery", delivery))
+		return errors.New(category)
 	}
 	ctx, err = cs.chain.Context(ctx)
 	if err != nil {
 		return err
 	}
 	return cs.blocksync.ProcessBlock(ctx, peer, blk)
+}
+
+// blockSyncWindow also supports directly constructed services in tests.
+func (cs *ChainService) blockSyncWindow() uint64 {
+	if cs.syncBufferSize != 0 {
+		return cs.syncBufferSize
+	}
+	return blocksync.DefaultConfig.BufferSize
 }
 
 // HandleSyncRequest handles incoming sync request.
@@ -326,6 +432,8 @@ func (cs *ChainService) Consensus() consensus.Consensus {
 
 // UpdateProducerKeys refreshes consensus and node-info producer keys without restarting the process.
 func (cs *ChainService) UpdateProducerKeys(keys []crypto.PrivateKey) error {
+	cs.producerKeysMu.Lock()
+	defer cs.producerKeysMu.Unlock()
 	updater, ok := cs.consensus.(interface {
 		UpdateProducerKeys([]crypto.PrivateKey) error
 	})
@@ -387,4 +495,139 @@ func (cs *ChainService) NewAPIServer(cfg api.Config, archive bool) (*api.ServerV
 	}
 
 	return svr, nil
+}
+
+// ValidateConsensusBroadcast applies the cheap live-ingress limits to consensus
+// gossip before it is queued or relayed. RollDPoS repeats them at dequeue, but
+// without this check every mesh peer would relay and queue an oversized or
+// stale proposal.
+func (cs *ChainService) ValidateConsensusBroadcast(msg *iotextypes.ConsensusMessage) error {
+	if msg == nil || (msg.GetBlockProposal() == nil && msg.GetVote() == nil) {
+		return ErrConsensusProposalUnauthenticated
+	}
+	unknownBytes := len(msg.ProtoReflect().GetUnknown())
+	if en := msg.GetEndorsement(); en != nil {
+		unknownBytes += len(en.ProtoReflect().GetUnknown())
+		if ts := en.GetTimestamp(); ts != nil {
+			unknownBytes += len(ts.ProtoReflect().GetUnknown())
+		}
+	}
+	if vote := msg.GetVote(); vote != nil {
+		unknownBytes += len(vote.ProtoReflect().GetUnknown())
+	}
+	if unknownBytes > maxConsensusUnknownBytes {
+		return ErrConsensusProposalUnauthenticated
+	}
+	tip := cs.chain.TipHeight()
+	if msg.GetHeight() > tip && msg.GetHeight()-tip > 2 {
+		return ErrConsensusProposalUnauthenticated
+	}
+	if vote := msg.GetVote(); vote != nil {
+		if proto.Size(msg) > maxConsensusVoteBytes || (len(vote.GetBlockHash()) != 0 && len(vote.GetBlockHash()) != 32) {
+			return ErrConsensusProposalUnauthenticated
+		}
+	}
+	if msg.GetHeight() <= tip {
+		return ErrConsensusMessageCommitted
+	}
+	if len(msg.GetBlockProposal().GetBlock().GetBody().GetActions()) > maxLiveBlockActions {
+		return errors.New("too many live block actions")
+	}
+	var validator interface {
+		ValidateProposalBroadcast(*iotextypes.ConsensusMessage) error
+	}
+	if ic, ok := cs.consensus.(*consensus.IotxConsensus); ok {
+		validator, _ = ic.Scheme().(interface {
+			ValidateProposalBroadcast(*iotextypes.ConsensusMessage) error
+		})
+	} else {
+		validator, _ = cs.consensus.(interface {
+			ValidateProposalBroadcast(*iotextypes.ConsensusMessage) error
+		})
+	}
+	if validator != nil {
+		if err := validator.ValidateProposalBroadcast(msg); err != nil {
+			if errors.Is(err, scheme.ErrDuplicateConsensusBroadcast) {
+				return err
+			}
+			return errors.Wrap(ErrConsensusProposalUnauthenticated, err.Error())
+		}
+	}
+	return nil
+}
+
+// ValidateBlockBroadcast authenticates gossip before body decoding. Its parent
+// eligibility and replay checks are separate from outstanding unicast requests.
+func (cs *ChainService) ValidateBlockBroadcast(pbBlock *iotextypes.Block) error {
+	var header block.Header
+	if err := header.LoadFromBlockHeaderProto(pbBlock.GetHeader()); err != nil {
+		// Header decoder errors (e.g. timestamppb.CheckValid) can echo retained
+		// unknown fields into the error text; return a fixed category instead.
+		return errors.New("failed to deserialize block header")
+	}
+	tip := cs.chain.TipHeight()
+	if header.Height() <= tip {
+		return errors.New("block height already committed")
+	}
+	if len(pbBlock.GetBody().GetActions()) > maxLiveBlockActions {
+		return errors.New("too many live block actions")
+	}
+	// Bound the decimal fields of a gossiped body before it is relayed or
+	// queued; the body is checked against the tx root only when it is decoded.
+	// Live blocks only: no historical block is decoded through gossip
+	// admission, and a rejected broadcast leaves the header's slot free and
+	// the block to sync.
+	for _, act := range pbBlock.GetBody().GetActions() {
+		if err := action.ValidateProtoDecimalLengths(act); err != nil {
+			return err
+		}
+	}
+	if !header.VerifySignature() {
+		return errors.New("invalid block signature")
+	}
+	// Observe before the dispatcher queue filter can drop a distant block.
+	// NOOP/non-RollDPoS nodes have no header validator to supply this hint.
+	if header.Height()-tip > cs.blockSyncWindow() {
+		if o, ok := cs.blocksync.(interface{ ObserveHeight(uint64) }); ok {
+			o.ObserveHeight(header.Height())
+		}
+		return ErrBlockParentUnavailable
+	}
+	var validator interface{ ValidateBlockHeader(*block.Header) error }
+	if ic, ok := cs.consensus.(*consensus.IotxConsensus); ok {
+		validator, _ = ic.Scheme().(interface{ ValidateBlockHeader(*block.Header) error })
+	} else {
+		validator, _ = cs.consensus.(interface{ ValidateBlockHeader(*block.Header) error })
+	}
+	if validator != nil {
+		if header.Height() > tip+1 {
+			// The body is not decoded, but the signed height still tells sync
+			// how far behind this node is.
+			if o, ok := cs.blocksync.(interface{ ObserveHeight(uint64) }); ok {
+				o.ObserveHeight(header.Height())
+			}
+			return ErrBlockParentUnavailable
+		}
+		if err := validator.ValidateBlockHeader(&header); err != nil {
+			return err
+		}
+	}
+	// Reserve atomically before the dispatcher can decode the body. A peer
+	// cannot repeatedly spend decoding work using an eligible signed header.
+	// Unicast sync bypasses this cache, including recovery of a genuine body
+	// after an invalid broadcast. Only authenticated headers occupy entries.
+	cs.broadcastMu.Lock()
+	defer cs.broadcastMu.Unlock()
+	if cs.broadcastHeaders == nil {
+		cs.broadcastHeaders, _ = lru.New(256)
+	}
+	key := struct {
+		Height uint64
+		Hash   hash.Hash256
+	}{header.Height(), header.HashBlock()}
+	if _, ok := cs.broadcastHeaders.Get(key); ok {
+		return ErrBlockAlreadySeen
+	}
+	cs.broadcastHeaders.Add(key, struct{}{})
+	return nil
 }

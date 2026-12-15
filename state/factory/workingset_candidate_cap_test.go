@@ -77,7 +77,7 @@ func capConfig() Config {
 	return cfg
 }
 
-func newCapFactory(t *testing.T, cfg Config) Factory {
+func newCapFactory(t *testing.T, cfg Config, opts ...staking.Option) Factory {
 	r := require.New(t)
 	registry := protocol.NewRegistry()
 	r.NoError(account.NewProtocol(rewarding.DepositGas).Register(registry))
@@ -95,6 +95,7 @@ func newCapFactory(t *testing.T, cfg Config) Factory {
 			},
 		},
 		nil, nil, nil, nil,
+		opts...,
 	)
 	r.NoError(err)
 	r.NoError(sp.Register(registry))

@@ -3,6 +3,7 @@ package batch
 import (
 	"math/big"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -345,7 +346,7 @@ func TestBatchWriter(t *testing.T) {
 func TestBatch(t *testing.T) {
 	require := require.New(t)
 
-	readyChan := make(chan struct{})
+	readyChan := make(chan struct{}, 1)
 	var isReady int32 = 0
 	go func() {
 		for range readyChan {
@@ -448,4 +449,137 @@ func BenchmarkBatchManager(b *testing.B) {
 		}
 		b.StopTimer()
 	})
+}
+
+// receiveBatchMessages also verifies that shutdown drains every accepted message.
+func receiveBatchMessages(t *testing.T, queue <-chan *batch, want int) {
+	t.Helper()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	got := 0
+	for got < want {
+		select {
+		case b := <-queue:
+			got += b.Size()
+		case <-timer.C:
+			t.Fatalf("batch processing stalled: received %d of %d messages", got, want)
+		}
+	}
+	require.Equal(t, want, got)
+}
+
+func TestBatchWriterConcurrentPutClose(t *testing.T) {
+	for round := 0; round < 50; round++ {
+		manager := NewManager(nil)
+		writer := newBatchWriter(&writerConfig{
+			sizeLimit: 8, msgInterval: time.Microsecond,
+		}, manager)
+		// Include messages accepted before Close starts racing with Put.
+		require.NoError(t, writer.Put(_messages[0]))
+		var accepted int32 = 1
+		var workers sync.WaitGroup
+		start := make(chan struct{})
+		for i := 0; i < 8; i++ {
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				<-start
+				for j := 0; j < 100; j++ {
+					if writer.Put(_messages[0]) == nil {
+						atomic.AddInt32(&accepted, 1)
+					}
+				}
+			}()
+		}
+		for i := 0; i < 2; i++ {
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				<-start
+				writer.Close()
+			}()
+		}
+		close(start)
+		finished := make(chan struct{})
+		go func() { workers.Wait(); close(finished) }()
+		select {
+		case <-finished:
+		case <-time.After(5 * time.Second):
+			t.Fatal("concurrent Put and Close stalled")
+		}
+		require.Error(t, writer.Put(_messages[0]))
+		receiveBatchMessages(t, manager.assembleQueue, int(atomic.LoadInt32(&accepted)))
+	}
+}
+
+func TestBatchWriterFullWithTimer(t *testing.T) {
+	const count = 400
+	manager := NewManager(nil)
+	writer := newBatchWriter(&writerConfig{
+		sizeLimit: 2, msgInterval: time.Nanosecond,
+	}, manager)
+	defer writer.Close()
+	// All messages fit in the input and assembly queues even if processing pauses.
+	for i := 0; i < count; i++ {
+		require.NoError(t, writer.Put(_messages[0]))
+	}
+	writer.Close()
+	receiveBatchMessages(t, manager.assembleQueue, count)
+}
+
+func TestBatchManagerConcurrentWriterCreation(t *testing.T) {
+	const count = 32
+	manager := NewManager(nil)
+	entered := make(chan struct{}, count)
+	release := make(chan struct{})
+	results := make(chan error, count)
+	for i := 0; i < count; i++ {
+		go func() {
+			// Separate messages avoid concurrent writes to the cached batch ID.
+			results <- manager.Put(&Message{ChainID: 1, Data: txProto1}, func(cfg *writerConfig) {
+				cfg.msgInterval = time.Hour
+				cfg.sizeLimit = count + 1
+				entered <- struct{}{}
+				<-release
+			})
+		}()
+	}
+	for i := 0; i < count; i++ {
+		<-entered
+	}
+	close(release)
+	for i := 0; i < count; i++ {
+		require.NoError(t, <-results)
+	}
+	require.Len(t, manager.writerMap, 1)
+	for _, writer := range manager.writerMap {
+		writer.Close()
+	}
+	// An overwritten writer would retain messages until its one-hour timer fires.
+	receiveBatchMessages(t, manager.assembleQueue, count)
+}
+
+func TestBatchManagerConcurrentPutCleanup(t *testing.T) {
+	const count = 200
+	manager := NewManager(nil)
+	start := make(chan struct{})
+	cleaned := make(chan struct{})
+	go func() {
+		defer close(cleaned)
+		<-start
+		for i := 0; i < count; i++ {
+			manager.cleanupLoop()
+			runtime.Gosched()
+		}
+	}()
+	close(start)
+	for i := 0; i < count; i++ {
+		require.NoError(t, manager.Put(&Message{ChainID: 1, Data: txProto1}, WithInterval(time.Hour)))
+		runtime.Gosched()
+	}
+	<-cleaned
+	for _, writer := range manager.writerMap {
+		writer.Close()
+	}
+	receiveBatchMessages(t, manager.assembleQueue, count)
 }

@@ -118,7 +118,7 @@ func (tx *LegacyTx) fromProto(pb *iotextypes.ActionCore) error {
 	var gasPrice big.Int
 	if price := pb.GetGasPrice(); len(price) > 0 {
 		if _, ok := gasPrice.SetString(price, 10); !ok {
-			return errors.Errorf("invalid gasPrice %s", price)
+			return errors.Errorf("invalid gasPrice %s", formatDecimalForErr(price))
 		}
 	}
 	tx.chainID = pb.GetChainID()

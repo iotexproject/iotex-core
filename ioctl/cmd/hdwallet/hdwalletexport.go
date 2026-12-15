@@ -6,7 +6,6 @@
 package hdwallet
 
 import (
-	"bytes"
 	"fmt"
 	"os"
 
@@ -55,20 +54,9 @@ func hdwalletExport() error {
 		return output.NewError(output.InputError, "failed to read config", err)
 	}
 
-	enckey := util.HashSHA256([]byte(password))
-	dectxt, err := util.Decrypt(enctxt, enckey)
+	mnemonic, err := util.DecryptMnemonicAndMigrate(enctxt, password, _hdWalletConfigFile)
 	if err != nil {
 		return output.NewError(output.InputError, "failed to decrypt", err)
-	}
-
-	dectxtLen := len(dectxt)
-	if dectxtLen <= 32 {
-		return output.NewError(output.ValidationError, "incorrect data", nil)
-	}
-
-	mnemonic, hash := dectxt[:dectxtLen-32], dectxt[dectxtLen-32:]
-	if !bytes.Equal(hash, util.HashSHA256(mnemonic)) {
-		return output.NewError(output.ValidationError, "password error", nil)
 	}
 
 	output.PrintResult(fmt.Sprintf("Mnemonic phrase: %s\n"+

@@ -149,3 +149,19 @@ func CheckTransferAddress(act Action) error {
 	}
 	return nil
 }
+
+// ethAddress converts an IoTeX address with a 20-byte representation to Ethereum.
+// Special text addresses are valid for native actions but have no such representation.
+func ethAddress(addr address.Address) (common.Address, error) {
+	if addr == nil {
+		return common.Address{}, ErrAddress
+	}
+	if address.IsAddrV1Special(addr.String()) {
+		return common.Address{}, errors.Wrap(ErrAddress, "special address has no Ethereum representation")
+	}
+	b := addr.Bytes()
+	if len(b) != common.AddressLength {
+		return common.Address{}, errors.Wrapf(ErrAddress, "Ethereum address must be %d bytes", common.AddressLength)
+	}
+	return common.BytesToAddress(b), nil
+}

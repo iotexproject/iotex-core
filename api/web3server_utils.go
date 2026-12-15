@@ -1,11 +1,13 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/common/math"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/eth/tracers"
 	"github.com/ethereum/go-ethereum/eth/tracers/logger"
 	"github.com/ethereum/go-ethereum/rpc"
@@ -28,6 +31,8 @@ import (
 	"github.com/pkg/errors"
 	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
@@ -275,7 +280,10 @@ func (svr *web3Handler) checkContractAddr(to string) (bool, error) {
 	return accountMeta.IsContract, nil
 }
 
-func (svr *web3Handler) getLogsWithFilter(from uint64, to uint64, addrs []string, topics [][]string) ([]*getLogsResult, error) {
+func (svr *web3Handler) getLogsWithFilter(ctx context.Context, from uint64, to uint64, addrs []string, topics [][]string) ([]*getLogsResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	filter, err := newLogFilterFrom(addrs, topics)
 	if err != nil {
 		return nil, err
@@ -284,7 +292,17 @@ func (svr *web3Handler) getLogsWithFilter(from uint64, to uint64, addrs []string
 		// empty range, see parseBlockRange
 		return []*getLogsResult{}, nil
 	}
-	logs, hashes, err := svr.coreService.LogsInRange(filter, from, to, 0)
+	var (
+		logs   []*action.Log
+		hashes []hash.Hash256
+	)
+	if withCtx, ok := svr.coreService.(interface {
+		LogsInRangeWithContext(context.Context, *logfilter.LogFilter, uint64, uint64, uint64) ([]*action.Log, []hash.Hash256, error)
+	}); ok {
+		logs, hashes, err = withCtx.LogsInRangeWithContext(ctx, filter, from, to, 0)
+	} else {
+		logs, hashes, err = svr.coreService.LogsInRange(filter, from, to, 0)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -364,15 +382,56 @@ func hexToBytes(str string) ([]byte, error) {
 	return hex.DecodeString(str)
 }
 
+// Limits on a log filter, as in go-ethereum's eth/filters. A filter is parsed
+// from unauthenticated requests and eth_newFilter keeps it in the filter
+// cache, so its size has to be bounded before it is stored.
+const (
+	_maxFilterTopics    = 4    // topic positions: an event log has at most 4 topics
+	_maxFilterSubTopics = 1000 // alternatives per topic position
+	_maxFilterAddresses = 1000 // contract addresses, bounded like the topic alternatives
+	// _maxFilterBlockLen bounds fromBlock/toBlock text: a block tag, or a
+	// block number of up to 32 bytes in hex. Numbers are stored normalized.
+	_maxFilterBlockLen = 2 + 2*common.HashLength
+	// _maxFilterJSONSize bounds a filter kept by eth_newFilter: every topic
+	// is stored as 64 hex characters and every address passes IsHexAddress
+	// (at most 42 characters), each plus quotes and a comma, and 1KB covers
+	// the block numbers, filter type and JSON framing.
+	_maxFilterJSONSize = _maxFilterTopics*_maxFilterSubTopics*(2*common.HashLength+3) +
+		_maxFilterAddresses*(2+2*common.AddressLength+3) + 1024
+)
+
+// parseFilterBlock bounds a fromBlock/toBlock value and rewrites an explicit
+// block number in its shortest hex form, so leading zeros are not stored.
+// Values that are not block numbers are left for parseBlockNumber to reject.
+func parseFilterBlock(str string) (string, error) {
+	if len(str) > _maxFilterBlockLen {
+		return "", status.Errorf(codes.InvalidArgument, "invalid block number in filter: %d characters, at most %d", len(str), _maxFilterBlockLen)
+	}
+	switch str {
+	case "", _earliestBlockNumber, _pendingBlockNumber, _latestBlockNumber, _safeBlockNumber, _finalizedBlockNumber:
+		return str, nil
+	}
+	if num, err := hexStringToNumber(str); err == nil {
+		return uint64ToHex(num), nil
+	}
+	return str, nil
+}
+
 func parseLogRequest(in gjson.Result) (*filterObject, error) {
 	if !in.Exists() {
 		return nil, errInvalidFormat
 	}
 	var logReq filterObject
-	if len(in.Array()) > 0 {
-		req := in.Array()[0]
-		logReq.FromBlock = req.Get("fromBlock").String()
-		logReq.ToBlock = req.Get("toBlock").String()
+	// only the first param is used; no array below is expanded before its
+	// length is bounded
+	if req, ok := firstGJSONArrayElement(in); ok {
+		var err error
+		if logReq.FromBlock, err = parseFilterBlock(req.Get("fromBlock").String()); err != nil {
+			return nil, err
+		}
+		if logReq.ToBlock, err = parseFilterBlock(req.Get("toBlock").String()); err != nil {
+			return nil, err
+		}
 		logReq.BlockHash = req.Get("blockHash").String()
 		// same as geth's FilterCriteria: blockHash selects a single block, so it
 		// cannot be combined with a block range
@@ -384,22 +443,64 @@ func parseLogRequest(in gjson.Result) (*filterObject, error) {
 				return nil, err
 			}
 		}
-		for _, addr := range req.Get("address").Array() {
+		addrs, ok := boundedGJSONArray(req.Get("address"), _maxFilterAddresses)
+		if !ok {
+			return nil, status.Errorf(codes.InvalidArgument, "too many addresses in filter: more than %d", _maxFilterAddresses)
+		}
+		for _, addr := range addrs {
 			logReq.Address = append(logReq.Address, addr.String())
 		}
-		for _, topics := range req.Get("topics").Array() {
+		positions, ok := boundedGJSONArray(req.Get("topics"), _maxFilterTopics)
+		if !ok {
+			return nil, status.Errorf(codes.InvalidArgument, "too many topics in filter: more than %d", _maxFilterTopics)
+		}
+		for _, topics := range positions {
 			var topicArr []string
 			if topics.IsArray() {
-				for _, topic := range topics.Array() {
-					topicArr = append(topicArr, util.Remove0xPrefix(topic.String()))
+				subs, ok := boundedGJSONArray(topics, _maxFilterSubTopics)
+				if !ok {
+					return nil, status.Errorf(codes.InvalidArgument, "too many sub-topics in filter: more than %d", _maxFilterSubTopics)
+				}
+				for _, topic := range subs {
+					if topic.Type == gjson.Null {
+						// kept as before: an empty alternative that matches no topic
+						topicArr = append(topicArr, "")
+						continue
+					}
+					str, err := parseFilterTopic(topic)
+					if err != nil {
+						return nil, err
+					}
+					topicArr = append(topicArr, str)
 				}
 			} else if str := topics.String(); str != "" {
-				topicArr = append(topicArr, util.Remove0xPrefix(str))
+				str, err := parseFilterTopic(topics)
+				if err != nil {
+					return nil, err
+				}
+				topicArr = append(topicArr, str)
 			}
 			logReq.Topics = append(logReq.Topics, topicArr)
 		}
 	}
 	return &logReq, nil
+}
+
+// parseFilterTopic returns the topic without the 0x prefix. A log topic is
+// always a 32-byte hash and is matched by exact bytes, so any other length can
+// never match a log.
+func parseFilterTopic(topic gjson.Result) (string, error) {
+	if topic.Type != gjson.String {
+		return "", status.Errorf(codes.InvalidArgument, "invalid topic in filter: got %s, expected a hex string", topic.Type)
+	}
+	str := util.Remove0xPrefix(topic.Str)
+	if len(str) != 2*common.HashLength {
+		return "", status.Errorf(codes.InvalidArgument, "invalid topic in filter: hex has %d characters, expected %d", len(str), 2*common.HashLength)
+	}
+	if _, err := hex.DecodeString(str); err != nil {
+		return "", status.Errorf(codes.InvalidArgument, "invalid topic in filter: %v", err)
+	}
+	return str, nil
 }
 
 type callMsg struct {
@@ -544,6 +645,10 @@ func (svr *web3Handler) blockNumberOrHashToHeight(bn rpc.BlockNumberOrHash) (uin
 		return uint64(blk.Block.Height()), true, nil
 	}
 
+	if bn.BlockNumber == nil {
+		return 0, false, errInvalidBlock
+	}
+
 	switch *bn.BlockNumber {
 	case rpc.SafeBlockNumber, rpc.FinalizedBlockNumber, rpc.LatestBlockNumber, rpc.PendingBlockNumber:
 		return 0, false, nil
@@ -638,6 +743,16 @@ func (svr *web3Handler) getLogQueryRange(fromStr, toStr string, logHeight uint64
 	}
 }
 
+// filterLocks bound lock storage while serializing operations on each filter ID.
+var filterLocks [256]sync.Mutex
+
+func lockFilter(filterID string) func() {
+	h := hash.Hash256b([]byte(filterID))
+	mu := &filterLocks[h[0]]
+	mu.Lock()
+	return mu.Unlock
+}
+
 func loadFilterFromCache(c apiCache, filterID string) (filterObject, error) {
 	dataStr, isFound := c.Get(filterID)
 	if !isFound {
@@ -659,15 +774,120 @@ func newAPICache(expireTime time.Duration, remoteURL string) apiCache {
 	if redisClient.Ping(context.Background()).Err() != nil {
 		log.L().Info("local cache is used as API cache")
 		filterCache, _ := ttl.NewCache(ttl.AutoExpireOption(expireTime))
-		return &localCache{
-			ttlCache: filterCache,
-		}
+		return newFilterCache(&localCache{ttlCache: filterCache}, expireTime)
 	}
 	log.L().Info("remote cache is used as API cache")
-	return &remoteCache{
+	return newFilterCache(&remoteCache{
 		redisCache: redisClient,
 		expireTime: expireTime,
+	}, expireTime)
+}
+
+const (
+	maxFilterCacheSize       = 4096
+	maxFilterCacheTotalBytes = 32 << 20
+)
+
+type filterCacheEntry struct {
+	expires time.Time
+	size    int
+}
+
+type filterCache struct {
+	mu    sync.Mutex
+	cache apiCache
+	// expires tracks per-node capacity, including when Redis is shared across nodes.
+	expires    map[string]filterCacheEntry
+	expireTime time.Duration
+	totalBytes int
+}
+
+func newFilterCache(cache apiCache, expireTime time.Duration) *filterCache {
+	return &filterCache{cache: cache, expires: make(map[string]filterCacheEntry), expireTime: expireTime}
+}
+
+func (c *filterCache) Set(key string, data []byte) error {
+	if len(data) > maxFilterCacheTotalBytes {
+		return errors.Errorf("filter too large: %d bytes, at most %d", len(data), maxFilterCacheTotalBytes)
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := time.Now()
+	for key, entry := range c.expires {
+		if !now.Before(entry.expires) {
+			c.cache.Del(key)
+			c.removeEntry(key)
+		}
+	}
+	// Remove the old value before making room for its replacement.
+	if _, exists := c.expires[key]; exists {
+		c.cache.Del(key)
+		c.removeEntry(key)
+	}
+	if len(c.expires) >= maxFilterCacheSize || c.totalBytes+len(data) > maxFilterCacheTotalBytes {
+		type candidate struct {
+			key     string
+			expires time.Time
+		}
+		candidates := make([]candidate, 0, len(c.expires))
+		for k, entry := range c.expires {
+			candidates = append(candidates, candidate{key: k, expires: entry.expires})
+		}
+		slices.SortFunc(candidates, func(a, b candidate) int {
+			if a.expires.Before(b.expires) {
+				return -1
+			}
+			if a.expires.After(b.expires) {
+				return 1
+			}
+			return 0
+		})
+		for _, cand := range candidates {
+			if len(c.expires) < maxFilterCacheSize && c.totalBytes+len(data) <= maxFilterCacheTotalBytes {
+				break
+			}
+			c.cache.Del(cand.key)
+			c.removeEntry(cand.key)
+		}
+	}
+	if err := c.cache.Set(key, data); err != nil {
+		return err
+	}
+	c.expires[key] = filterCacheEntry{expires: time.Now().Add(c.expireTime), size: len(data)}
+	c.totalBytes += len(data)
+	return nil
+}
+
+// removeEntry requires c.mu. Missing entries have already been accounted for.
+func (c *filterCache) removeEntry(key string) {
+	if entry, exists := c.expires[key]; exists {
+		c.totalBytes -= entry.size
+		delete(c.expires, key)
+	}
+}
+
+func (c *filterCache) Del(key string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	deleted := c.cache.Del(key)
+	// The backend may have already expired the value.
+	c.removeEntry(key)
+	return deleted
+}
+
+func (c *filterCache) Get(key string) ([]byte, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry, exists := c.expires[key]; exists && !time.Now().Before(entry.expires) {
+		c.cache.Del(key)
+		c.removeEntry(key)
+		return nil, false
+	}
+	data, found := c.cache.Get(key)
+	if !found {
+		c.removeEntry(key)
+	}
+	return data, found
 }
 
 type apiCache interface {
@@ -974,6 +1194,242 @@ func newStructLogTracer(cfg *logger.Config, abort func(error)) *tracers.Tracer {
 	}
 }
 
+// budgetTraceState charges state fetched by native tracers (not EVM state
+// execution). In particular, prestateTracer retains reads rather than changes.
+type budgetTraceState struct {
+	tracing.StateDB
+	charge func(int) bool
+	// code is the last bytecode charged per account. It is set only when
+	// the tracer keeps that bytecode anyway (prestate diffMode with code).
+	code map[common.Address][]byte
+}
+
+func (s budgetTraceState) GetBalance(addr common.Address) *uint256.Int {
+	s.charge(64)
+	return s.StateDB.GetBalance(addr)
+}
+
+func (s budgetTraceState) GetNonce(addr common.Address) uint64 {
+	s.charge(64)
+	return s.StateDB.GetNonce(addr)
+}
+
+func (s budgetTraceState) GetCode(addr common.Address) []byte {
+	code := s.StateDB.GetCode(addr)
+	// Always charge fetched bytecode: even when prestateTracer sets disableCode,
+	// Erigon's state object retains loaded code in memory. Charge each account's
+	// code once: prestateTracer's diffMode re-reads every account's code at tx
+	// end and keeps a second copy only when the code changed.
+	cost := 2 * len(code)
+	if prev, ok := s.code[addr]; ok && bytes.Equal(prev, code) {
+		cost = 0
+	}
+	if !s.charge(cost) {
+		return nil
+	}
+	if s.code != nil {
+		s.code[addr] = code
+	}
+	return code
+}
+
+func (s budgetTraceState) GetState(addr common.Address, slot common.Hash) common.Hash {
+	s.charge(64)
+	return s.StateDB.GetState(addr, slot)
+}
+
+// wrapNativeTracerWithBudget bounds cumulative data passed to retaining hooks.
+// Hooks execute serially on the EVM goroutine, like newStructLogTracer. Charge
+// before forwarding so the event that exceeds the budget is never retained.
+// Preserve hook presence, particularly OnOpcode, to avoid adding per-step work.
+func wrapNativeTracerWithBudget(t *tracers.Tracer, tracerName string, config json.RawMessage, limit int, abort func(error)) *tracers.Tracer {
+	if tracerName == "noopTracer" {
+		return t
+	}
+	// Decode only options recognized by the selected tracer so a mistyped
+	// unrelated field (e.g. disableCode:"x" on callTracer) cannot drop valid
+	// accounting flags and diverge from the inner tracer's behavior.
+	// Only callTracer honors onlyTopCall/withLog in pinned geth; flatCallTracer
+	// retains nested calls regardless of onlyTopCall.
+	isCall := tracerName == "callTracer"
+	is4byte := tracerName == "4byteTracer"
+	var onlyTopCall, withLog, disableCode, diffMode bool
+	if isCall {
+		var callOpts struct {
+			OnlyTopCall bool `json:"onlyTopCall"`
+			WithLog     bool `json:"withLog"`
+		}
+		if len(config) > 0 {
+			_ = json.Unmarshal(config, &callOpts)
+		}
+		onlyTopCall = callOpts.OnlyTopCall
+		withLog = callOpts.WithLog
+	} else if tracerName == "prestateTracer" {
+		var prestateOpts struct {
+			DisableCode bool `json:"disableCode"`
+			DiffMode    bool `json:"diffMode"`
+		}
+		if len(config) > 0 {
+			_ = json.Unmarshal(config, &prestateOpts)
+		}
+		disableCode = prestateOpts.DisableCode
+		diffMode = prestateOpts.DiffMode
+	}
+
+	wrapped := *t
+	hooks := *t.Hooks
+	wrapped.Hooks = &hooks
+	used, currentDepth, aborted := 0, 0, false
+	// topExit is the amount charged for the top-level exit so far. Both geth and
+	// evm.TraceEnd report it, and the tracer keeps only the latest output.
+	topExit := 0
+	// fourByteKey mirrors 4byteTracer's map key; repeated keys only bump a counter.
+	type fourByteKey struct {
+		selector [4]byte
+		size     int
+	}
+	fourByteSeen := map[fourByteKey]struct{}{}
+	charge := func(n int) bool {
+		if aborted {
+			return false
+		}
+		if n > limit-used {
+			aborted = true
+			abort(errTraceOutputLimit)
+			return false
+		}
+		used += n
+		return true
+	}
+	if hook := hooks.OnTxStart; hook != nil {
+		hooks.OnTxStart = func(env *tracing.VMContext, tx *types.Transaction, from common.Address) {
+			tracerEnv := *env
+			state := budgetTraceState{StateDB: env.StateDB, charge: charge}
+			if diffMode && !disableCode {
+				state.code = map[common.Address][]byte{}
+			}
+			tracerEnv.StateDB = state
+			hook(&tracerEnv, tx, from)
+		}
+	}
+	if hook := hooks.OnTxEnd; hook != nil {
+		hooks.OnTxEnd = func(receipt *types.Receipt, err error) {
+			if !aborted {
+				hook(receipt, err)
+			}
+		}
+	}
+	if hook := hooks.OnEnter; hook != nil {
+		hooks.OnEnter = func(depth int, typ byte, from, to common.Address, input []byte, gas uint64, value *big.Int) {
+			currentDepth = depth
+			cost := 256 + depth*16 + 2*len(input)
+			if is4byte {
+				// 4byteTracer retains one counter per call-type (selector, size)
+				// key; precompile calls are dropped by the tracer, and charging
+				// them is a bounded overestimate. A new key costs a slot in the
+				// tracer's map[string]int, its key string and a slot in
+				// fourByteSeen; maps can be twice as large as their entries.
+				cost = 0
+				if op := vm.OpCode(typ); len(input) >= 4 &&
+					(op == vm.CALL || op == vm.CALLCODE || op == vm.DELEGATECALL || op == vm.STATICCALL) {
+					key := fourByteKey{[4]byte(input[:4]), len(input) - 4}
+					if _, ok := fourByteSeen[key]; !ok {
+						if !charge(128) {
+							return
+						}
+						fourByteSeen[key] = struct{}{}
+					}
+				}
+			} else if isCall && onlyTopCall && depth != 0 {
+				cost = 0
+			} else if tracerName == "prestateTracer" {
+				// Prestate retains accounts and slots, not call input.
+				cost = 256 + depth*16
+			}
+			if charge(cost) {
+				hook(depth, typ, from, to, input, gas, value)
+			}
+		}
+	}
+	if hook := hooks.OnExit; hook != nil {
+		hooks.OnExit = func(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
+			if depth > 0 {
+				currentDepth = depth - 1
+			} else {
+				currentDepth = 0
+			}
+			cost := 2 * len(output)
+			if is4byte || (isCall && onlyTopCall && depth != 0) {
+				cost = 0
+			}
+			if depth == 0 {
+				// The top-level output replaces the previous one: charge only growth.
+				full := cost
+				cost = max(full-topExit, 0)
+				topExit = max(topExit, full)
+			}
+			if charge(cost) {
+				hook(depth, output, gasUsed, err, reverted)
+			}
+		}
+	}
+	if hook := hooks.OnLog; hook != nil {
+		hooks.OnLog = func(log *types.Log) {
+			cost := 64 + 2*len(log.Data) + len(log.Topics)*66
+			if is4byte || (isCall && (!withLog || (onlyTopCall && currentDepth > 0))) {
+				cost = 0
+			}
+			if charge(cost) {
+				hook(log)
+			}
+		}
+	}
+	if hook := hooks.OnCodeChange; hook != nil {
+		hooks.OnCodeChange = func(addr common.Address, prevHash common.Hash, prev []byte, hash common.Hash, code []byte) {
+			if charge(0) && (disableCode || charge(2*len(code))) {
+				hook(addr, prevHash, prev, hash, code)
+			}
+		}
+	}
+	if hook := hooks.OnStorageChange; hook != nil {
+		hooks.OnStorageChange = func(addr common.Address, slot, prev, next common.Hash) {
+			if charge(64) {
+				hook(addr, slot, prev, next)
+			}
+		}
+	}
+	if hook := hooks.OnBalanceChange; hook != nil {
+		hooks.OnBalanceChange = func(addr common.Address, prev, next *big.Int, reason tracing.BalanceChangeReason) {
+			if charge(64) {
+				hook(addr, prev, next, reason)
+			}
+		}
+	}
+	if hook := hooks.OnNonceChange; hook != nil {
+		hooks.OnNonceChange = func(addr common.Address, prev, next uint64) {
+			if charge(64) {
+				hook(addr, prev, next)
+			}
+		}
+	}
+	if hook := hooks.OnNonceChangeV2; hook != nil {
+		hooks.OnNonceChangeV2 = func(addr common.Address, prev, next uint64, reason tracing.NonceChangeReason) {
+			if charge(64) {
+				hook(addr, prev, next, reason)
+			}
+		}
+	}
+	// Skipped enter/exit hooks can leave an incomplete frame stack. Never ask
+	// the inner tracer to marshal that stack after a budget abort.
+	wrapped.GetResult = func() (json.RawMessage, error) {
+		if aborted {
+			return nil, errTraceOutputLimit
+		}
+		return t.GetResult()
+	}
+	return &wrapped
+}
+
 // parseTracer builds the tracer described by config and arms a timeout watchdog
 // that stops the tracer once the deadline expires. The watchdog covers every
 // tracer type (default struct logger, configured struct logger and named
@@ -1007,6 +1463,10 @@ func parseTracer(ctx context.Context, txctx *tracers.Context, config *tracers.Tr
 	case config.Tracer != nil:
 		// a JS tracer runs caller-supplied code while it is being constructed,
 		// before the timeout below is armed; only native tracers are served
+		// muxTracer can construct nested JS tracers before the watchdog is armed.
+		if *config.Tracer == "muxTracer" {
+			return nil, nil, status.Error(codes.InvalidArgument, "unsupported tracer: muxTracer")
+		}
 		if tracers.DefaultDirectory.IsJS(*config.Tracer) {
 			return nil, nil, errJSTracer
 		}
@@ -1018,7 +1478,7 @@ func parseTracer(ctx context.Context, txctx *tracers.Context, config *tracers.Tr
 		if err != nil {
 			return nil, nil, err
 		}
-		tracer = t
+		tracer = wrapNativeTracerWithBudget(t, *config.Tracer, config.TracerConfig, maxTraceOutputLimit, abort)
 	default:
 		tracer = newStructLogTracer(config.Config, abort)
 	}
@@ -1039,11 +1499,13 @@ func parseTracer(ctx context.Context, txctx *tracers.Context, config *tracers.Tr
 	// tracer, then cleanup is a no-op. Stopping the tracer makes GetResult
 	// return the "execution timeout" error, which the caller surfaces as the RPC
 	// error.
-	deadlineCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	deadlineCtx, cancel := context.WithTimeout(ctx, timeout)
 	go func() {
 		<-deadlineCtx.Done()
 		if errors.Is(deadlineCtx.Err(), context.DeadlineExceeded) {
 			abort(errors.New("execution timeout"))
+		} else if ctx.Err() != nil {
+			abort(ctx.Err())
 		}
 	}()
 	return tracer, cancel, nil

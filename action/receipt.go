@@ -106,11 +106,15 @@ func (receipt *Receipt) ConvertFromReceiptPb(pbReceipt *iotextypes.Receipt) {
 	receipt.BlobGasUsed = pbReceipt.GetBlobGasUsed()
 	if pbReceipt.GetBlobGasPrice() != "" {
 		receipt.BlobGasPrice = new(big.Int)
-		receipt.BlobGasPrice.SetString(pbReceipt.GetBlobGasPrice(), 10)
+		if price, ok := new(big.Int).SetString(pbReceipt.GetBlobGasPrice(), 10); ok {
+			receipt.BlobGasPrice = price
+		}
 	}
 	if pbReceipt.GetEffectiveGasPrice() != "" {
 		receipt.EffectiveGasPrice = new(big.Int)
-		receipt.EffectiveGasPrice.SetString(pbReceipt.GetEffectiveGasPrice(), 10)
+		if price, ok := new(big.Int).SetString(pbReceipt.GetEffectiveGasPrice(), 10); ok {
+			receipt.EffectiveGasPrice = price
+		}
 	}
 }
 

@@ -7,6 +7,7 @@ package blockchain
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 
@@ -23,6 +24,8 @@ import (
 // notices the node has stopped following the chain.
 const _slowSubscriberWarnInterval = 5 * time.Second
 
+const _pubSubShutdownTimeout = 5 * time.Second
+
 type (
 	// PubSubManager is an interface which handles multi-thread publisher and subscribers
 	PubSubManager interface {
@@ -37,10 +40,13 @@ type (
 		listener          BlockCreationSubscriber
 		pendingBlksBuffer chan *block.Block // buffered channel for storing the pending blocks
 		cancel            chan interface{}  // cancel channel to end the handler thread
+		done              chan struct{}     // closed when the handler exits
 	}
 
 	pubSub struct {
 		lock                 sync.RWMutex
+		wg                   sync.WaitGroup
+		stopped              bool
 		blocklisteners       []*pubSubElem
 		pendingBlkBufferSize uint64
 	}
@@ -61,6 +67,7 @@ func (ps *pubSub) newSubscriber(s BlockCreationSubscriber) *pubSubElem {
 		listener:          s,
 		pendingBlksBuffer: pendingBlksChan,
 		cancel:            cancelChan,
+		done:              make(chan struct{}),
 	}
 }
 
@@ -71,13 +78,19 @@ func (ps *pubSub) Start(_ context.Context) error {
 
 // AddBlockListener creates new pubSubElem subscriber and append it to blocklisteners
 func (ps *pubSub) AddBlockListener(s BlockCreationSubscriber) error {
-	sub := ps.newSubscriber(s)
-	// create subscriber handler thread to handle pending blocks
-	go ps.handler(sub)
-
 	ps.lock.Lock()
+	defer ps.lock.Unlock()
+	if ps.stopped {
+		return errors.New("pubsub manager is stopped")
+	}
+	sub := ps.newSubscriber(s)
+	ps.wg.Add(1)
+	go func() {
+		defer ps.wg.Done()
+		defer close(sub.done)
+		ps.handler(sub)
+	}()
 	ps.blocklisteners = append(ps.blocklisteners, sub)
-	ps.lock.Unlock()
 	return nil
 }
 
@@ -151,14 +164,42 @@ func (ps *pubSub) SendBlockToSubscribers(blk *block.Block) {
 }
 
 // Stop stops the pubsub manager
-func (ps *pubSub) Stop(_ context.Context) error {
+func (ps *pubSub) Stop(ctx context.Context) error {
+	shutdownCtx := ctx
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		shutdownCtx, cancel = context.WithTimeout(ctx, _pubSubShutdownTimeout)
+		defer cancel()
+	}
+
 	ps.lock.Lock()
-	defer ps.lock.Unlock()
-	for i, elem := range ps.blocklisteners {
+	ps.stopped = true
+	listeners := ps.blocklisteners
+	for i, elem := range listeners {
 		close(elem.cancel)
 		log.L().Info("Successfully unsubscribe block creation.", zap.Int("listener", i))
 	}
 	ps.blocklisteners = nil
+	ps.lock.Unlock()
+	done := make(chan struct{})
+	go func() {
+		ps.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-shutdownCtx.Done():
+		for i, elem := range listeners {
+			select {
+			case <-elem.done:
+			default:
+				log.L().Warn("block subscriber did not exit before shutdown context ended",
+					zap.Int("listener", i),
+					zap.String("listenerType", fmt.Sprintf("%T", elem.listener)),
+					zap.Error(shutdownCtx.Err()))
+			}
+		}
+	}
 	return nil
 }
 

@@ -37,12 +37,28 @@ var (
 	// a restart within a round cannot make it sign a different block in the
 	// same (height, round, topic)
 	_signedVotesKey = []byte("signedVotes")
+	// _runtimeAbstainKey stores the cutoff of a runtime abstention (a
+	// stand-by node activated or a producer key added), so that a restart
+	// before the cutoff still sits it out
+	_runtimeAbstainKey = []byte("runtimeAbstainUntil")
 )
 
 const (
-	_lockStateVersion   = byte(1)
-	_signedVotesVersion = byte(1)
+	_lockStateVersion      = byte(1)
+	_signedVotesVersion    = byte(1)
+	_runtimeAbstainVersion = byte(1)
 )
+
+func serializeRuntimeAbstain(until time.Time) []byte {
+	return binary.BigEndian.AppendUint64([]byte{_runtimeAbstainVersion}, uint64(until.UnixNano()))
+}
+
+func deserializeRuntimeAbstain(buf []byte) (time.Time, error) {
+	if len(buf) != 9 || buf[0] != _runtimeAbstainVersion {
+		return time.Time{}, errors.New("invalid runtime abstention encoding")
+	}
+	return time.Unix(0, int64(binary.BigEndian.Uint64(buf[1:]))), nil
+}
 
 // signedVote is the last vote signed by this node for a topic
 type signedVote struct {
@@ -365,6 +381,11 @@ type endorsementManager struct {
 	// this node sits out
 	lockLostHeight uint64
 	lockLostRound  uint32
+	// runtimeAbstainUntil is the persisted cutoff of a runtime abstention, or
+	// zero; runtimeAbstainUnreadable tells that one existed but could not be
+	// read, so the signing state of this node's keys is unknown
+	runtimeAbstainUntil      time.Time
+	runtimeAbstainUnreadable bool
 }
 
 func newEndorsementManager(eManagerDB db.KVStore, deserializer *block.Deserializer) (*endorsementManager, error) {
@@ -401,6 +422,20 @@ func newEndorsementManager(eManagerDB db.KVStore, deserializer *block.Deserializ
 	case db.ErrNotExist:
 	default:
 		log.L().Error("failed to read persisted signed votes, starting without them", zap.Error(err))
+	}
+	switch buf, err := eManagerDB.Get(_eManagerNS, _runtimeAbstainKey); errors.Cause(err) {
+	case nil:
+		until, err := deserializeRuntimeAbstain(buf)
+		if err != nil {
+			log.L().Error("failed to decode persisted runtime abstention", zap.Error(err))
+			m.runtimeAbstainUnreadable = true
+			break
+		}
+		m.runtimeAbstainUntil = until
+	case db.ErrNotExist:
+	default:
+		log.L().Error("failed to read persisted runtime abstention", zap.Error(err))
+		m.runtimeAbstainUnreadable = true
 	}
 	return m, nil
 }
@@ -582,7 +617,31 @@ func (m *endorsementManager) SignedVote(topic ConsensusVoteTopic) *signedVote {
 // persisted lock was unreadable. A missing consensus DB (nil manager) knows
 // nothing.
 func (m *endorsementManager) signingStateKnown() bool {
-	return m != nil && m.signedVotesLoaded && !m.lockUnreadable
+	return m != nil && m.signedVotesLoaded && !m.lockUnreadable && !m.runtimeAbstainUnreadable
+}
+
+// RuntimeAbstainUntil returns the persisted cutoff of a runtime abstention
+func (m *endorsementManager) RuntimeAbstainUntil() time.Time {
+	return m.runtimeAbstainUntil
+}
+
+// RuntimeAbstainUnreadable tells that a runtime abstention was persisted but
+// could not be read back, so its cutoff is unknown
+func (m *endorsementManager) RuntimeAbstainUnreadable() bool {
+	return m.runtimeAbstainUnreadable
+}
+
+// SetRuntimeAbstainUntil persists the cutoff of a runtime abstention; the
+// in-memory cutoff changes only once the write succeeded
+func (m *endorsementManager) SetRuntimeAbstainUntil(until time.Time) error {
+	if m.eManagerDB != nil {
+		if err := m.eManagerDB.Put(_eManagerNS, _runtimeAbstainKey, serializeRuntimeAbstain(until)); err != nil {
+			return err
+		}
+	}
+	m.runtimeAbstainUntil = until
+	m.runtimeAbstainUnreadable = false
+	return nil
 }
 
 // LockLost returns a height whose persisted round lock could not be restored

@@ -14,6 +14,7 @@ import (
 
 // kvStoreWithCache is an implementation of KVStore, wrapping kvstore with LRU caches of latest states
 type kvStoreWithCache struct {
+	operation   sync.Mutex
 	mutex       sync.RWMutex // lock for stateCaches
 	store       KVStore
 	stateCaches map[string]cache.LRUCache // map having lru cache to store current states for speed up
@@ -36,6 +37,8 @@ func (kvc *kvStoreWithCache) Start(ctx context.Context) error {
 
 // Stop stops the kvStoreWithCache
 func (kvc *kvStoreWithCache) Stop(ctx context.Context) error {
+	kvc.operation.Lock()
+	defer kvc.operation.Unlock()
 	kvc.mutex.Lock()
 	defer kvc.mutex.Unlock()
 	for _, sc := range kvc.stateCaches {
@@ -46,6 +49,8 @@ func (kvc *kvStoreWithCache) Stop(ctx context.Context) error {
 
 // Put inserts a <key, value> record into stateCaches and kvstore
 func (kvc *kvStoreWithCache) Put(namespace string, key, value []byte) (err error) {
+	kvc.operation.Lock()
+	defer kvc.operation.Unlock()
 	if err := kvc.store.Put(namespace, key, value); err != nil {
 		return err
 	}
@@ -55,6 +60,8 @@ func (kvc *kvStoreWithCache) Put(namespace string, key, value []byte) (err error
 
 // Get retrieves a <key, value> record from stateCaches, and if not exists, retrieves from kvstore
 func (kvc *kvStoreWithCache) Get(namespace string, key []byte) ([]byte, error) {
+	kvc.operation.Lock()
+	defer kvc.operation.Unlock()
 	if cachedData, isExist := kvc.getStateCaches(namespace, key); isExist {
 		return cachedData, nil
 	}
@@ -89,6 +96,8 @@ func (kvc *kvStoreWithCache) ScanRange(namespace string, min, max []byte, limit 
 
 // Delete deletes a record from statecaches if exists, and from kvstore
 func (kvc *kvStoreWithCache) Delete(namespace string, key []byte) (err error) {
+	kvc.operation.Lock()
+	defer kvc.operation.Unlock()
 	if err := kvc.store.Delete(namespace, key); err != nil {
 		return err
 	}
@@ -98,13 +107,16 @@ func (kvc *kvStoreWithCache) Delete(namespace string, key []byte) (err error) {
 
 // WriteBatch commits a batch into stateCaches and kvstore
 func (kvc *kvStoreWithCache) WriteBatch(kvsb batch.KVStoreBatch) (err error) {
+	kvc.operation.Lock()
+	defer kvc.operation.Unlock()
+	writes := kvsb.Translate(nil)
 	if err := kvc.store.WriteBatch(kvsb); err != nil {
 		return err
 	}
 	kvsb.Lock()
 	defer kvsb.ClearAndUnlock()
-	for i := 0; i < kvsb.Size(); i++ {
-		write, e := kvsb.Entry(i)
+	for i := 0; i < writes.Size(); i++ {
+		write, e := writes.Entry(i)
 		if e != nil {
 			return e
 		}

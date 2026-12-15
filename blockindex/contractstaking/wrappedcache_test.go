@@ -174,3 +174,49 @@ func TestNewWrappedCache(t *testing.T) {
 		})
 	})
 }
+
+func TestBucketTypeAmounts(t *testing.T) {
+	amounts := []*big.Int{big.NewInt(7), new(big.Int).Add(new(big.Int).Lsh(big.NewInt(1), 64), big.NewInt(7))}
+	for _, cache := range []stakingCache{newContractStakingCache(), newWrappedCache(newContractStakingCache())} {
+		for i, amount := range amounts {
+			cache.PutBucketType(uint64(i+1), &BucketType{Amount: amount, Duration: 10})
+		}
+		for i, amount := range amounts {
+			id, bt := cache.MatchBucketType(amount, 10)
+			require.Equal(t, uint64(i+1), id)
+			require.Equal(t, amount, bt.Amount)
+		}
+	}
+}
+
+func TestWrappedCacheCloneProperties(t *testing.T) {
+	cache := newWrappedCache(newContractStakingCache())
+	cache.PutBucketType(1, &BucketType{Amount: big.NewInt(100), Duration: 10})
+	cache.PutBucketInfo(5, &bucketInfo{TypeIndex: 1, Delegate: identityset.Address(0), Owner: identityset.Address(1)})
+	clone := cache.Clone().(*wrappedCache)
+	require.Equal(t, uint64(5), clone.TotalBucketCount())
+	id, bt := clone.MatchBucketType(big.NewInt(100), 10)
+	require.Equal(t, uint64(1), id)
+	require.NotNil(t, bt)
+	clone.PutBucketType(2, &BucketType{Amount: big.NewInt(100), Duration: 20})
+	_, bt = cache.MatchBucketType(big.NewInt(100), 20)
+	require.Nil(t, bt)
+	cache.PutBucketType(3, &BucketType{Amount: big.NewInt(200), Duration: 10})
+	_, bt = clone.MatchBucketType(big.NewInt(200), 10)
+	require.Nil(t, bt)
+}
+
+func TestWrappedCacheDeleteBaseBucket(t *testing.T) {
+	base := newContractStakingCache()
+	base.PutBucketType(1, &BucketType{Amount: big.NewInt(100), Duration: 10})
+	base.PutBucketInfo(1, &bucketInfo{TypeIndex: 1, Delegate: identityset.Address(0), Owner: identityset.Address(1)})
+	cache := newWrappedCache(base)
+	cache.DeleteBucketInfo(1)
+	cache.DeleteBucketInfo(1)
+	_, exists := cache.BucketInfo(1)
+	require.False(t, exists)
+	ids, _, _ := cache.BucketsByCandidate(identityset.Address(0))
+	require.Empty(t, ids)
+	_, exists = base.BucketInfo(1)
+	require.True(t, exists)
+}

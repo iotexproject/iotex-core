@@ -107,7 +107,7 @@ func (sc *stakingCommand) CalculateUnproductiveDelegates(
 	ctx context.Context,
 	sr protocol.StateReader,
 ) (map[string]uint64, error) {
-	if sc.useV2(ctx, sr) && protocol.MustGetFeatureCtx(ctx).FixUnproductiveDelegates {
+	if sc.useV2(ctx, sr) && (sc.stakingV1 == nil || protocol.MustGetFeatureCtx(ctx).FixUnproductiveDelegates) {
 		return sc.stakingV2.CalculateUnproductiveDelegates(ctx, sr)
 	}
 	return sc.stakingV1.CalculateUnproductiveDelegates(ctx, sr)

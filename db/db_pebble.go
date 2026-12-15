@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/cockroachdb/pebble"
+	"github.com/cockroachdb/pebble/vfs"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
@@ -42,6 +43,7 @@ type PebbleDB struct {
 	db     *pebble.DB
 	path   string
 	config Config
+	fs     vfs.FS // nil means the OS file system; tests inject faults here
 }
 
 // NewPebbleDB creates a new PebbleDB instance
@@ -71,6 +73,7 @@ func (b *PebbleDB) Start(_ context.Context) error {
 		FormatMajorVersion: pebble.FormatPrePebblev1MarkedCompacted,
 		ReadOnly:           b.config.ReadOnly,
 		Cache:              cache,
+		FS:                 b.fs,
 	})
 	if err != nil {
 		return errors.Wrap(ErrIO, err.Error())
@@ -232,6 +235,11 @@ func (b *PebbleDB) Filter(ns string, cond Condition, minKey []byte, maxKey []byt
 		keys = append(keys, key)
 		vals = append(vals, value)
 	}
+	// A read failure ends the loop like the end of the data does; without
+	// this check a storage fault would pass as a short or empty result.
+	if err := iter.Error(); err != nil {
+		return nil, nil, errors.Wrap(err, "failed to iterate")
+	}
 	if len(keys) == 0 {
 		return nil, nil, errors.Wrap(ErrNotExist, "filter returns no match")
 	}
@@ -345,6 +353,9 @@ func (b *PebbleDB) ForEach(ns string, fn func(k, v []byte) error) error {
 		if err := fn(key, value); err != nil {
 			return err
 		}
+	}
+	if err := iter.Error(); err != nil {
+		return errors.Wrap(err, "failed to iterate")
 	}
 	return nil
 }

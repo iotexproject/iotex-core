@@ -7,6 +7,7 @@ package chainservice
 
 import (
 	"context"
+	"math"
 	"math/big"
 	"net/url"
 	"time"
@@ -58,6 +59,7 @@ type Builder struct {
 	cs            *ChainService
 	rewardingOpts []rewarding.Option
 	stakingOpts   []staking.Option
+	factoryOpts   []factory.StateDBOption
 }
 
 // BuildOption customizes a Builder before it registers protocols. It exists so
@@ -77,6 +79,13 @@ func WithRewardingOptions(opts ...rewarding.Option) BuildOption {
 func WithStakingOptions(opts ...staking.Option) BuildOption {
 	return func(builder *Builder) {
 		builder.stakingOpts = append(builder.stakingOpts, opts...)
+	}
+}
+
+// WithFactoryOptions supplies extra options to factory.NewStateDB.
+func WithFactoryOptions(opts ...factory.StateDBOption) BuildOption {
+	return func(builder *Builder) {
+		builder.factoryOpts = append(builder.factoryOpts, opts...)
 	}
 }
 
@@ -204,12 +213,13 @@ func (builder *Builder) createFactory(forTest bool) (factory.Factory, error) {
 	factoryDBCfg := builder.cfg.DB
 	factoryDBCfg.DBType = builder.cfg.Chain.FactoryDBType
 	if forTest {
-		return factory.NewStateDB(factoryCfg, db.NewMemKVStore(), factory.RegistryStateDBOption(builder.cs.registry))
+		return factory.NewStateDB(factoryCfg, db.NewMemKVStore(), append([]factory.StateDBOption{factory.RegistryStateDBOption(builder.cs.registry)}, builder.factoryOpts...)...)
 	}
 	opts := []factory.StateDBOption{
 		factory.RegistryStateDBOption(builder.cs.registry),
 		factory.DefaultPatchOption(),
 	}
+	opts = append(opts, builder.factoryOpts...)
 	if builder.cfg.Chain.EnableStateDBCaching {
 		dao, err = db.CreateKVStoreWithCache(factoryDBCfg, builder.cfg.Chain.TrieDBPath, builder.cfg.Chain.StateDBCacheSize)
 	} else {
@@ -295,6 +305,13 @@ func (builder *Builder) buildActionPool() error {
 			bp := actpool.NewBundlePool(builder.cfg.Genesis)
 			options = append(options, actpool.WithBundlePool(bp))
 		}
+		// Refuse actions that name a special address constant in an address
+		// field: they cannot execute. Ahead of the protocol validator, whose
+		// checks can compare these addresses. On Add and bundle ingress only,
+		// not block validation -- see actpool.NewSpecialAddressRejectValidator.
+		options = append(options, actpool.WithAdmissionValidator(
+			actpool.NewSpecialAddressRejectValidator(),
+		))
 		// Refuse actions the protocols themselves will certainly reject, so a
 		// feature-gated action no proposer can include is turned away at
 		// submission instead of taking a nonce and stalling the account until
@@ -307,6 +324,25 @@ func (builder *Builder) buildActionPool() error {
 		options = append(options, actpool.WithPrivateValidator(
 			actpool.NewProtocolValidator(builder.cs.registry, builder.cs.factory),
 		))
+		if builder.cfg.Chain.RejectSetCodeTx {
+			// Admission-only EIP-7702 filter: refuse type-4 SetCode txs as they
+			// enter the mempool. Private (Add-only) on purpose -- block validation
+			// must keep accepting committed type-4 blocks. See
+			// actpool.NewSetCodeRejectValidator.
+			options = append(options, actpool.WithPrivateValidator(
+				actpool.NewSetCodeRejectValidator(),
+			))
+		}
+		// The mint holds back, and keeps in the pool, every action whose sender
+		// has code (an EIP-7702 delegation). Refuse them at admission wherever
+		// the mint does that. Private (Add-only) on purpose -- blocks that
+		// include such actions are valid. See
+		// actpool.NewDelegatedSenderRejectValidator.
+		if f, ok := builder.cs.factory.(interface{ MintGasDebitRiskCheckEnabled() bool }); ok && f.MintGasDebitRiskCheckEnabled() {
+			options = append(options, actpool.WithPrivateValidator(
+				actpool.NewDelegatedSenderRejectValidator(builder.cs.factory),
+			))
+		}
 		ac, err := actpool.NewActPool(builder.cfg.Genesis, builder.cs.factory, builder.cfg.ActPool, options...)
 		if err != nil {
 			return errors.Wrap(err, "failed to create actpool")
@@ -668,6 +704,7 @@ func commitSyncedBlock(
 }
 
 func (builder *Builder) buildBlockSyncer() error {
+	builder.cs.syncBufferSize = builder.cfg.BlockSync.BufferSize
 	if builder.cs.blocksync != nil {
 		return nil
 	}
@@ -789,6 +826,7 @@ func (builder *Builder) registerStakingProtocol() error {
 	// candidate in. The reader runs a simulated view call, which staking cannot
 	// build itself without importing evm or poll; this is the seam.
 	opts = append(opts, staking.WithDelegateProfileReader(poll.NewDelegateProfileContractReader))
+	opts = append(opts, staking.WithCandidateTransferGuardHeight(builder.cfg.Chain.CandidateTransferGuardHeight))
 	opts = append(opts, builder.stakingOpts...)
 	stakingProtocol, err := staking.NewProtocol(
 		staking.HelperCtx{
@@ -817,6 +855,14 @@ func (builder *Builder) registerStakingProtocol() error {
 	)
 	if err != nil {
 		return err
+	}
+	// The guard height is a soft-fork parameter that only local config sets.
+	// Log the value the protocol ended up with, after all options, so an
+	// operator can check it against the agreed network-wide height.
+	if h := stakingProtocol.CandidateTransferGuardHeight(); h == 0 {
+		log.L().Info("Candidate transfer guard is off.")
+	} else {
+		log.L().Info("Candidate transfer guard is on.", zap.Uint64("height", h))
 	}
 
 	return stakingProtocol.Register(builder.cs.registry)
@@ -890,6 +936,8 @@ func (builder *Builder) registerRollDPoSProtocol() error {
 			if err != nil {
 				return nil, err
 			}
+			// on an erigon archive node the working set holds a read-only DB transaction
+			defer ws.Close()
 			data, _, err := evm.SimulateExecution(ctx, ws, addr, elp)
 			return data, err
 		},
@@ -1062,10 +1110,17 @@ func (builder *Builder) buildDBFileSizeCollector() {
 
 // estimateTipHeight estimates the height of the block at the given time
 // it ignores the influence of the block missing in the blockchain
-// it must >= the real head height of the block
+// with positive block intervals it must >= the real head height of the block;
+// without them it returns the block's own height
 func estimateTipHeight(cfg *config.Config, blk *block.Block, duration time.Duration) uint64 {
 	heights, intervals := []uint64{0, cfg.Genesis.DardanellesBlockHeight, cfg.Genesis.WakeBlockHeight}, []time.Duration{cfg.Genesis.BlockInterval, cfg.DardanellesUpgrade.BlockInterval, cfg.WakeUpgrade.BlockInterval}
 	tip := blk.Height()
+	// Without a positive block interval no blocks can be projected forward.
+	for _, interval := range intervals {
+		if interval <= 0 {
+			return tip
+		}
+	}
 	interval := intervals[0]
 	for i := 1; i < len(heights); i++ {
 		h := heights[i]
@@ -1073,7 +1128,13 @@ func estimateTipHeight(cfg *config.Config, blk *block.Block, duration time.Durat
 			continue
 		}
 		interval = intervals[i-1]
-		durationToFork := time.Duration(h-1-tip) * interval
+		blocksToFork := h - 1 - tip
+		// A fork too far ahead for a Duration (e.g. one left at MaxUint64 on
+		// a chain that never schedules it) comes after any duration.
+		if blocksToFork > uint64(math.MaxInt64/int64(interval)) {
+			return tip + uint64(duration/interval)
+		}
+		durationToFork := time.Duration(blocksToFork) * interval
 		if duration <= durationToFork {
 			return tip + uint64(duration/interval)
 		}

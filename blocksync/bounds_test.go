@@ -288,3 +288,44 @@ func TestBufferRecoversHeightAfterCandidatesFail(t *testing.T) {
 	r.NoError(h.bs.ProcessBlock(ctx, "honest-server", auth12))
 	r.Equal(uint64(12), h.chain.tip)
 }
+
+func TestSingleRejectedCandidateRetriesWithThrottle(t *testing.T) {
+	h := newSyncHarness(t, 10)
+	h.bs.cfg.Interval = 30 * time.Second
+	ctx := context.Background()
+	// A single invalid candidate is buffered without making the queue lossy.
+	require.NoError(t, h.bs.ProcessBlock(ctx, "bad", blockAtHeight(t, 12, 1)))
+	require.Empty(t, h.requests)
+	require.NoError(t, h.bs.ProcessBlock(ctx, "honest", h.authentic(t, 11)))
+	require.Equal(t, uint64(11), h.chain.tip)
+	require.True(t, h.requested(12))
+	requests := len(h.requests)
+	require.NoError(t, h.bs.ProcessBlock(ctx, "bad2", blockAtHeight(t, 12, 2)))
+	require.Len(t, h.requests, requests, "same height must be throttled")
+	// Simulate expiry without waiting for the real interval.
+	h.bs.lastRetryTime = h.bs.lastRetryTime.Add(-h.bs.cfg.Interval)
+	require.NoError(t, h.bs.ProcessBlock(ctx, "bad3", blockAtHeight(t, 12, 3)))
+	require.Greater(t, len(h.requests), requests)
+	// A successful replacement resumes sync. A new height has its own allowance.
+	require.NoError(t, h.bs.ProcessBlock(ctx, "honest", h.authentic(t, 12)))
+	require.Equal(t, uint64(12), h.chain.tip)
+	require.NoError(t, h.bs.ProcessBlock(ctx, "bad4", blockAtHeight(t, 14, 4)))
+	require.NoError(t, h.bs.ProcessBlock(ctx, "honest", h.authentic(t, 13)))
+	require.True(t, h.requested(14))
+	require.NoError(t, h.bs.ProcessBlock(ctx, "honest", h.authentic(t, 14)))
+	require.Equal(t, uint64(14), h.chain.tip)
+}
+
+func TestZeroIntervalRetryCooldown(t *testing.T) {
+	h := newSyncHarness(t, 10)
+	h.bs.cfg.Interval = 0
+	ctx := context.Background()
+	require.NoError(t, h.bs.ProcessBlock(ctx, "bad", blockAtHeight(t, 11, 1)))
+	require.True(t, h.requested(11))
+	requests := len(h.requests)
+	require.NoError(t, h.bs.ProcessBlock(ctx, "bad2", blockAtHeight(t, 11, 2)))
+	require.Len(t, h.requests, requests)
+	h.bs.lastRetryTime = h.bs.lastRetryTime.Add(-defaultRetryCooldown)
+	require.NoError(t, h.bs.ProcessBlock(ctx, "bad3", blockAtHeight(t, 11, 3)))
+	require.Greater(t, len(h.requests), requests)
+}

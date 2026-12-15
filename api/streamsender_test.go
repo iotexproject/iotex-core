@@ -160,9 +160,9 @@ func TestStreamSender_ExitReclaimsGoroutine(t *testing.T) {
 
 // Regression for the per-block burst false-positive: one block's messages are
 // enqueued as a single group occupying one queue slot, so a block with far more
-// than streamSendQueueSize items (e.g. >64 matching logs) does not overflow the
-// queue and drop a healthy consumer. Only a consumer that falls behind by
-// streamSendQueueSize whole blocks is dropped.
+// than streamSendQueueSize items (e.g. >16 matching logs) does not overflow the
+// queue and drop a healthy consumer. Bursts within the log item budget still
+// occupy only one block slot.
 func TestStreamSender_LargePerBlockBurstIsOneSlot(t *testing.T) {
 	r := require.New(t)
 	release := make(chan struct{})

@@ -416,3 +416,33 @@ func TestDelegateManager_GetNodeByAddr(t *testing.T) {
 	})
 
 }
+
+func TestMayHaveBlockDurationAndHeight(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		interval      time.Duration
+		height, start uint64
+		age           time.Duration
+		want          bool
+	}{
+		{"submillisecond interval", time.Microsecond, 10, 11, time.Second, true},
+		{"zero interval", 0, 10, 11, time.Second, false},
+		{"negative interval", -time.Second, 10, 11, time.Second, false},
+		{"known height with zero interval", 0, 12, 11, time.Second, true},
+		{"equal height", time.Second, 10, 10, -time.Hour, false},
+		{"future timestamp", time.Microsecond, 10, 11, -time.Hour, false},
+		{"large known height", time.Second, 1 << 63, 1<<63 - 1, -time.Hour, true},
+		{"large requested height", time.Second, 10, 1 << 63, -time.Hour, false},
+		{"large equal height", time.Second, 1 << 63, 1 << 63, -time.Hour, false},
+		{"height estimate", time.Microsecond, ^uint64(0) - 2, ^uint64(0) - 1, time.Second, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := DefaultConfig
+			cfg.DisableBroadcastNodeInfo = true
+			dm := NewInfoManager(&cfg, nil, nil, tc.interval)
+			dm.nodeMap.Add("peer", Info{Height: tc.height, Timestamp: time.Now().Add(-tc.age)})
+			require.Equal(t, tc.want, dm.MayHaveBlock("peer", tc.start))
+			require.False(t, dm.MayHaveBlock("missing", tc.start))
+		})
+	}
+}

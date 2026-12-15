@@ -22,6 +22,24 @@ import (
 	. "github.com/iotexproject/iotex-core/v2/pkg/util/assertions"
 )
 
+func TestBlobTxMissingFields(t *testing.T) {
+	tx := &BlobTx{}
+	require.Zero(t, tx.BlobGas())
+	require.Zero(t, tx.BlobGasFeeCap().Sign())
+	require.Nil(t, tx.BlobHashes())
+	require.Nil(t, tx.BlobTxSidecar())
+	require.ErrorIs(t, tx.SanityCheck(), ErrMissRequiredField)
+	require.ErrorIs(t, tx.ValidateSidecar(), ErrMissingBlobData)
+	tx.gasTipCap = uint256.NewInt(1)
+	tx.gasFeeCap = uint256.NewInt(1)
+	require.ErrorIs(t, tx.SanityCheck(), ErrMissingBlobData)
+
+	tx.blob = &BlobTxData{}
+	require.Nil(t, tx.BlobTxSidecar())
+	require.Error(t, tx.ValidateSidecar())
+	require.Error(t, tx.SanityCheck())
+}
+
 func TestBlobTx(t *testing.T) {
 	r := require.New(t)
 	testBlob := createTestBlobTxData()

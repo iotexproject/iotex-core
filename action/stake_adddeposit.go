@@ -56,7 +56,7 @@ func NewDepositToStake(
 ) (*DepositToStake, error) {
 	stake, ok := new(big.Int).SetString(amount, 10)
 	if !ok {
-		return nil, errors.Wrapf(ErrInvalidAmount, "amount %s", amount)
+		return nil, errors.Wrapf(ErrInvalidAmount, "amount %s", formatDecimalForErr(amount))
 	}
 	return &DepositToStake{
 		bucketIndex: index,
@@ -109,7 +109,7 @@ func (ds *DepositToStake) LoadProto(pbAct *iotextypes.StakeAddDeposit) error {
 	} else {
 		amount, ok := new(big.Int).SetString(pbAct.GetAmount(), 10)
 		if !ok {
-			return errors.Errorf("invalid amount %s", pbAct.GetAmount())
+			return errors.Errorf("invalid amount %s", formatDecimalForErr(pbAct.GetAmount()))
 		}
 		ds.amount = amount
 	}

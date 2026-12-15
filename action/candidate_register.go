@@ -30,8 +30,8 @@ const (
 
 var (
 	// _candidateRegisterInterface is the interface of the abi encoding of stake action
-	_candidateRegisterMethod             abi.Method
-	_candidateRegisterWithBLSMethod      abi.Method
+	_candidateRegisterMethod        abi.Method
+	_candidateRegisterWithBLSMethod abi.Method
 	// _candidateRegisterWithBLSAndPoPMethod is the V2 ABI entry that adds the
 	// BLS proof-of-possession parameter alongside the existing WithBLS fields.
 	// Required post-fork (EnforceBLSPoP gate) because the handler rejects
@@ -41,12 +41,12 @@ var (
 	// post-fork, but coexistence avoids breaking the function-selector ID of
 	// the legacy method for any client tracking it.
 	_candidateRegisterWithBLSAndPoPMethod abi.Method
-	_candidateRegisteredEvent            abi.Event
-	_stakedEvent                         abi.Event
-	_candidateActivatedEvent             abi.Event
-	_candidateDeactivationRequestedEvent abi.Event
-	_candidateDeactivationScheduledEvent abi.Event
-	_candidateDeactivatedEvent           abi.Event
+	_candidateRegisteredEvent             abi.Event
+	_stakedEvent                          abi.Event
+	_candidateActivatedEvent              abi.Event
+	_candidateDeactivationRequestedEvent  abi.Event
+	_candidateDeactivationScheduledEvent  abi.Event
+	_candidateDeactivatedEvent            abi.Event
 
 	// ErrInvalidAmount represents that amount is 0 or negative
 	ErrInvalidAmount = errors.New("invalid amount")
@@ -143,7 +143,7 @@ func NewCandidateRegister(
 
 	amount, ok := new(big.Int).SetString(amountStr, 10)
 	if !ok {
-		return nil, errors.Wrapf(ErrInvalidAmount, "amount %s", amount)
+		return nil, errors.Wrapf(ErrInvalidAmount, "amount %s", formatDecimalForErr(amountStr))
 	}
 
 	cr := &CandidateRegister{
@@ -303,9 +303,10 @@ func (cr *CandidateRegister) LoadProto(pbAct *iotextypes.CandidateRegister) erro
 	if pbAct == nil {
 		return ErrNilProto
 	}
+	var next CandidateRegister
 
 	cInfo := pbAct.GetCandidate()
-	cr.name = cInfo.GetName()
+	next.name = cInfo.GetName()
 
 	operatorAddr, err := address.FromString(cInfo.GetOperatorAddress())
 	if err != nil {
@@ -316,18 +317,18 @@ func (cr *CandidateRegister) LoadProto(pbAct *iotextypes.CandidateRegister) erro
 		return err
 	}
 
-	cr.operatorAddress = operatorAddr
-	cr.rewardAddress = rewardAddr
-	cr.duration = pbAct.GetStakedDuration()
-	cr.autoStake = pbAct.GetAutoStake()
+	next.operatorAddress = operatorAddr
+	next.rewardAddress = rewardAddr
+	next.duration = pbAct.GetStakedDuration()
+	next.autoStake = pbAct.GetAutoStake()
 
 	withBLS := len(pbAct.Candidate.GetBlsPubKey()) > 0
 	if withBLS {
-		cr.blsPubKey = make([]byte, len(pbAct.Candidate.GetBlsPubKey()))
-		copy(cr.blsPubKey, pbAct.Candidate.GetBlsPubKey())
+		next.blsPubKey = make([]byte, len(pbAct.Candidate.GetBlsPubKey()))
+		copy(next.blsPubKey, pbAct.Candidate.GetBlsPubKey())
 		if pop := pbAct.Candidate.GetBlsPop(); len(pop) > 0 {
-			cr.blsPop = make([]byte, len(pop))
-			copy(cr.blsPop, pop)
+			next.blsPop = make([]byte, len(pop))
+			copy(next.blsPop, pop)
 		}
 	}
 	// an absent StakedAmount decodes to zero, the same default Transfer,
@@ -337,20 +338,19 @@ func (cr *CandidateRegister) LoadProto(pbAct *iotextypes.CandidateRegister) erro
 	if len(pbAct.GetStakedAmount()) > 0 {
 		v, ok := new(big.Int).SetString(pbAct.GetStakedAmount(), 10)
 		if !ok {
-			return errors.Errorf("invalid amount %s", pbAct.GetStakedAmount())
+			return errors.Errorf("invalid amount %s", formatDecimalForErr(pbAct.GetStakedAmount()))
 		}
 		amount = v
 	}
 	if withBLS {
-		cr.value = amount
+		next.value = amount
 	} else {
-		cr.amount = amount
+		next.amount = amount
 	}
 
-	cr.payload = nil
 	if len(pbAct.GetPayload()) > 0 {
-		cr.payload = make([]byte, len(pbAct.GetPayload()))
-		copy(cr.payload, pbAct.GetPayload())
+		next.payload = make([]byte, len(pbAct.GetPayload()))
+		copy(next.payload, pbAct.GetPayload())
 	}
 
 	if len(pbAct.GetOwnerAddress()) > 0 {
@@ -358,9 +358,10 @@ func (cr *CandidateRegister) LoadProto(pbAct *iotextypes.CandidateRegister) erro
 		if err != nil {
 			return err
 		}
-		cr.ownerAddress = ownerAddr
+		next.ownerAddress = ownerAddr
 	}
 
+	*cr = next
 	return nil
 }
 
@@ -383,14 +384,17 @@ func (cr *CandidateRegister) SanityCheck() error {
 
 // EthData returns the ABI-encoded data for converting to eth tx
 func (cr *CandidateRegister) EthData() ([]byte, error) {
-	if cr.operatorAddress == nil {
-		return nil, ErrAddress
+	operatorAddressEth, err := ethAddress(cr.operatorAddress)
+	if err != nil {
+		return nil, err
 	}
-	if cr.rewardAddress == nil {
-		return nil, ErrAddress
+	rewardAddressEth, err := ethAddress(cr.rewardAddress)
+	if err != nil {
+		return nil, err
 	}
-	if cr.ownerAddress == nil {
-		return nil, ErrAddress
+	ownerAddressEth, err := ethAddress(cr.ownerAddress)
+	if err != nil {
+		return nil, err
 	}
 	switch {
 	case cr.WithBLS() && len(cr.blsPop) > 0:
@@ -399,9 +403,9 @@ func (cr *CandidateRegister) EthData() ([]byte, error) {
 		// "PoP-carrying registration" to all decoders.
 		data, err := _candidateRegisterWithBLSAndPoPMethod.Inputs.Pack(
 			cr.name,
-			common.BytesToAddress(cr.operatorAddress.Bytes()),
-			common.BytesToAddress(cr.rewardAddress.Bytes()),
-			common.BytesToAddress(cr.ownerAddress.Bytes()),
+			operatorAddressEth,
+			rewardAddressEth,
+			ownerAddressEth,
 			cr.duration,
 			cr.autoStake,
 			cr.blsPubKey,
@@ -416,9 +420,9 @@ func (cr *CandidateRegister) EthData() ([]byte, error) {
 		// handler rejects this for lacking proof-of-possession.
 		data, err := _candidateRegisterWithBLSMethod.Inputs.Pack(
 			cr.name,
-			common.BytesToAddress(cr.operatorAddress.Bytes()),
-			common.BytesToAddress(cr.rewardAddress.Bytes()),
-			common.BytesToAddress(cr.ownerAddress.Bytes()),
+			operatorAddressEth,
+			rewardAddressEth,
+			ownerAddressEth,
 			cr.duration,
 			cr.autoStake,
 			cr.blsPubKey,
@@ -430,9 +434,9 @@ func (cr *CandidateRegister) EthData() ([]byte, error) {
 	default:
 		data, err := _candidateRegisterMethod.Inputs.Pack(
 			cr.name,
-			common.BytesToAddress(cr.operatorAddress.Bytes()),
-			common.BytesToAddress(cr.rewardAddress.Bytes()),
-			common.BytesToAddress(cr.ownerAddress.Bytes()),
+			operatorAddressEth,
+			rewardAddressEth,
+			ownerAddressEth,
 			cr.amount,
 			cr.duration,
 			cr.autoStake,

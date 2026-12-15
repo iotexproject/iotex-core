@@ -37,13 +37,14 @@ type (
 	// ActionSync implements the action syncer
 	ActionSync struct {
 		lifecycle.Readiness
-		actions  sync.Map
-		pending  atomic.Int64 // number of live entries in `actions`; bounded by cfg.Size
-		syncChan chan hash.Hash256
-		wg       sync.WaitGroup
-		helper   *Helper
-		cfg      Config
-		quit     chan struct{}
+		lifecycleMu sync.Mutex
+		actions     sync.Map
+		pending     atomic.Int64 // number of live entries in `actions`; bounded by cfg.Size
+		syncChan    chan hash.Hash256
+		wg          sync.WaitGroup
+		helper      *Helper
+		cfg         Config
+		quit        chan struct{}
 	}
 
 	actionMsg struct {
@@ -85,6 +86,12 @@ func NewActionSync(cfg Config, helper *Helper) *ActionSync {
 
 // Start starts the action syncer
 func (as *ActionSync) Start(ctx context.Context) error {
+	as.lifecycleMu.Lock()
+	defer as.lifecycleMu.Unlock()
+	if err := as.TurnOn(); err != nil {
+		return err
+	}
+	as.quit = make(chan struct{})
 	log.L().Info("starting action sync")
 	as.wg.Add(1)
 	go as.sync()
@@ -92,11 +99,13 @@ func (as *ActionSync) Start(ctx context.Context) error {
 	as.wg.Add(1)
 	go as.triggerSync()
 
-	return as.TurnOn()
+	return nil
 }
 
 // Stop stops the action syncer
 func (as *ActionSync) Stop(ctx context.Context) error {
+	as.lifecycleMu.Lock()
+	defer as.lifecycleMu.Unlock()
 	log.L().Info("stopping action sync")
 	if err := as.TurnOff(); err != nil {
 		return err

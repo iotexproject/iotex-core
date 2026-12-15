@@ -14,11 +14,12 @@ import (
 // ConsensusEvent defines the event used in the fsm
 type ConsensusEvent struct {
 	fsm.Event
-	height       uint64
-	round        uint32
-	eventType    fsm.EventType
-	creationTime time.Time
-	data         interface{}
+	height            uint64
+	round             uint32
+	eventType         fsm.EventType
+	creationTime      time.Time
+	unmatchedDeadline time.Time
+	data              interface{}
 }
 
 // NewConsensusEvent creates a new consensus event
@@ -62,3 +63,14 @@ func (e *ConsensusEvent) Timestamp() time.Time {
 func (e *ConsensusEvent) Data() interface{} {
 	return e.data
 }
+
+// ExtendUnmatchedDeadline preserves the lifetime assigned when a future event
+// was deferred, including while its target round is waiting for a proposal.
+func (e *ConsensusEvent) ExtendUnmatchedDeadline(deadline time.Time) {
+	if deadline.After(e.unmatchedDeadline) {
+		e.unmatchedDeadline = deadline
+	}
+}
+
+// UnmatchedDeadline returns the retained deadline, or zero for ordinary events.
+func (e *ConsensusEvent) UnmatchedDeadline() time.Time { return e.unmatchedDeadline }

@@ -945,8 +945,9 @@ func (v *countingView) Commit(context.Context, protocol.StateManager) error { re
 // designated recipient, which is how the bundle below is made to give up after
 // it has already changed a view.
 type viewBumpProtocol struct {
-	poison string
-	trace  *viewTrace
+	beforeTransfer func()
+	poison         string
+	trace          *viewTrace
 }
 
 func (p *viewBumpProtocol) Name() string { return "viewbump" }
@@ -967,6 +968,9 @@ func (p *viewBumpProtocol) Handle(ctx context.Context, elp action.Envelope, sm p
 	cv, ok := v.(*countingView)
 	if !ok {
 		return nil, errors.Errorf("unexpected view type %T", v)
+	}
+	if p.beforeTransfer != nil {
+		p.beforeTransfer()
 	}
 	cv.n++
 	cv.trace.record("bump")
@@ -1208,4 +1212,93 @@ func TestWorkingSet_Mint_SkipsLossyTxContainer(t *testing.T) {
 	}
 	require.Contains(hashes, canonicalHash)
 	require.NotContains(senders, bad.String())
+}
+
+// mintDeadlineContext lets the mint loop observe a deadline passing between
+// actions without validateAndRun observing cancellation during the first action.
+type mintDeadlineContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c mintDeadlineContext) Deadline() (time.Time, bool) { return c.deadline, true }
+
+func TestWorkingSetMintFailedBundleBudgets(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		gasLimit uint64
+		bumps    int
+		prefix   int
+		deadline bool
+	}{
+		{"failure count", 2000000, 7, 1, false},
+		{"nil receipt charges declared gas", 200000, 2, 0, false},
+		// Each action declares 20,000 gas; a successful transfer consumes 10,000.
+		{"declared gas threshold", 400000, 3, 1, false},
+		{"below declared gas threshold", 399990, 1, 1, false},
+		{"remaining rollback budget", 500000, 3, 1, false},
+		{"expensive prefix", 800000, 5, 3, false},
+		{"deadline between actions", 1000000, 2, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := require.New(t)
+			trace := &viewTrace{}
+			registry := protocol.NewRegistry()
+			poison := identityset.Address(30).String()
+			p := &viewBumpProtocol{poison: poison, trace: trace}
+			r.NoError(p.Register(registry))
+			r.NoError(account.NewProtocol(rewarding.DepositGas).Register(registry))
+			cfg := Config{Chain: blockchain.DefaultConfig, Genesis: genesis.TestDefault()}
+			cfg.Genesis.InitBalanceMap[identityset.Address(28).String()] = "100000000000000000000"
+			f, err := NewStateDB(cfg, db.NewMemKVStore(), RegistryStateDBOption(registry))
+			r.NoError(err)
+			startCtx := protocol.WithBlockCtx(genesis.WithGenesisContext(context.Background(), cfg.Genesis), protocol.BlockCtx{})
+			r.NoError(f.Start(startCtx))
+			defer func() { r.NoError(f.Stop(startCtx)) }()
+			bp := actpool.NewBundlePool(cfg.Genesis)
+			for i := 0; i < 5; i++ {
+				b := action.NewBundle()
+				for n := 1; n <= tc.prefix; n++ {
+					r.NoError(b.Add(bundleTransfer(t, uint64(n), identityset.Address(i).String())))
+				}
+				// Distinct payloads keep zero-prefix failed bundles distinct too.
+				failed, err := action.SignedTransfer(poison, identityset.PrivateKey(28), uint64(tc.prefix+1), big.NewInt(1), []byte{byte(i)}, 20000, big.NewInt(1))
+				r.NoError(err)
+				r.NoError(b.Add(failed))
+				b.SetTargetBlockHeight(1)
+				r.NoError(bp.AddBundle(context.Background(), identityset.Address(28), string(rune('a'+i)), b))
+			}
+			pending := bundleTransfer(t, 1, identityset.Address(29).String())
+			ap := mock_actpool.NewMockActPool(gomock.NewController(t))
+			ap.EXPECT().BundlePool().Return(bp).Times(1)
+			ap.EXPECT().PendingActionMap().Return(map[string][]*action.SealedEnvelope{identityset.Address(28).String(): {pending}}).Times(1)
+			ctx := protocol.WithBlockCtx(context.Background(), protocol.BlockCtx{BlockHeight: 1, Producer: identityset.Address(27), GasLimit: tc.gasLimit})
+			ctx = protocol.WithBlockchainCtx(genesis.WithGenesisContext(ctx, cfg.Genesis), protocol.BlockchainCtx{})
+			ctx = protocol.WithFeatureCtx(protocol.WithFeatureWithHeightCtx(ctx))
+			if tc.deadline {
+				dl := time.Now().Add(2 * time.Second)
+				ctx = mintDeadlineContext{Context: ctx, deadline: dl}
+				p.beforeTransfer = func() {
+					// Cross the bundle deadline, retaining ample pending-action time.
+					p.beforeTransfer = nil
+					time.Sleep(time.Until(dl.Add(-500 * time.Millisecond)))
+				}
+			}
+			blk, err := f.Mint(ctx, ap, identityset.PrivateKey(27))
+			r.NoError(err)
+			r.Len(blk.Actions, 1)
+			want, err := pending.Hash()
+			r.NoError(err)
+			got, err := blk.Actions[0].Hash()
+			r.NoError(err)
+			r.Equal(want, got, "pending action must run after the bundle budget is exhausted")
+			bumps := 0
+			for _, op := range trace.snapshot() {
+				if op == "bump" {
+					bumps++
+				}
+			}
+			r.Equal(tc.bumps, bumps, "later bundles must not execute")
+		})
+	}
 }

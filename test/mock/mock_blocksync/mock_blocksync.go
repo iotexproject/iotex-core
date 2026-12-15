@@ -42,6 +42,20 @@ func (m *MockBlockSync) EXPECT() *MockBlockSyncMockRecorder {
 	return m.recorder
 }
 
+// BufferSize mocks base method.
+func (m *MockBlockSync) BufferSize() uint64 {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "BufferSize")
+	ret0, _ := ret[0].(uint64)
+	return ret0
+}
+
+// BufferSize indicates an expected call of BufferSize.
+func (mr *MockBlockSyncMockRecorder) BufferSize() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "BufferSize", reflect.TypeOf((*MockBlockSync)(nil).BufferSize))
+}
+
 // BuildReport mocks base method.
 func (m *MockBlockSync) BuildReport() string {
 	m.ctrl.T.Helper()

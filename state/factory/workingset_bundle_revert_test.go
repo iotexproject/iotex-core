@@ -7,12 +7,19 @@ package factory
 
 import (
 	"context"
+	"math/big"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
+	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/action/protocol"
+	"github.com/iotexproject/iotex-core/v2/actpool"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
+	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
+	"github.com/iotexproject/iotex-core/v2/test/mock/mock_actpool"
 )
 
 // TestMint_BundleRevertAfterFinalizedAction covers a bundle that fails after
@@ -47,13 +54,65 @@ func TestMint_BundleRevertAfterFinalizedAction(t *testing.T) {
 				blk, err = proposer.Mint(ctx, ap, identityset.PrivateKey(27))
 			}()
 			require.Nil(panicked, "bundle revert must not panic")
-			if withHistory {
-				require.Error(err, "erigon proposer must fail the mint rather than emit a half-reverted bundle")
-				return
-			}
 			require.NoError(err)
-			require.Empty(blk.Actions, "the failed bundle must be left out")
+			require.Empty(blk.Actions, "the failed or skipped multi-action bundle must be left out")
 			require.NoError(validator.Validate(ctx, blk))
+		})
+	}
+}
+
+// Successful bundles leave the rollback budget intact; failed bundles spend it.
+func TestMint_SkipsBundleOverRollbackBudget(t *testing.T) {
+	for _, priorFailure := range []bool{false, true} {
+		name := "after-success"
+		if priorFailure {
+			name = "after-rollback"
+		}
+		t.Run(name, func(t *testing.T) {
+			proposer, validator, ctx := newPoisonMintEnv(t, &poisonProtocol{stage: failHandle}, false, context.Background())
+			blkCtx := protocol.MustGetBlockCtx(ctx)
+			g := genesis.TestDefault()
+			blkCtx.GasLimit = g.BlockGasLimitByHeight(1)
+			ctx = protocol.WithBlockCtx(ctx, blkCtx)
+			bp := actpool.NewBundlePool(g)
+			prior := action.NewBundle()
+			require.NoError(t, prior.Add(makeTransferFrom(t, 26, 1, 1)))
+			nonce := uint64(2)
+			if priorFailure {
+				// The first action consumes gas before the second fails.
+				require.NoError(t, prior.Add(makeTransferFrom(t, 28, 1, 1)))
+				nonce = 1
+			}
+			prior.SetTargetBlockHeight(1)
+			require.NoError(t, bp.AddBundle(ctx, identityset.Address(26), "prior", prior))
+			expensive := signFrom(t, 26, nonce, 1, blkCtx.GasLimit/10, func(b *action.EnvelopeBuilder) *action.EnvelopeBuilder {
+				return b.SetAction(action.NewTransfer(big.NewInt(1), identityset.Address(29).String(), nil))
+			})
+			pending := makeTransferFrom(t, 26, nonce, 1)
+			bundle := action.NewBundle()
+			require.NoError(t, bundle.Add(expensive))
+			bundle.SetTargetBlockHeight(1)
+			require.NoError(t, bp.AddBundle(ctx, identityset.Address(26), "expensive", bundle))
+			ap := mock_actpool.NewMockActPool(gomock.NewController(t))
+			ap.EXPECT().BundlePool().Return(bp)
+			ap.EXPECT().PendingActionMap().Return(map[string][]*action.SealedEnvelope{
+				identityset.Address(26).String(): {pending},
+			})
+			blk, err := proposer.Mint(ctx, ap, identityset.PrivateKey(27))
+			require.NoError(t, err)
+			wantAction := expensive
+			if priorFailure {
+				require.Len(t, blk.Actions, 1)
+				wantAction = pending
+			} else {
+				require.Len(t, blk.Actions, 2)
+			}
+			want, err := wantAction.Hash()
+			require.NoError(t, err)
+			got, err := blk.Actions[len(blk.Actions)-1].Hash()
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+			require.NoError(t, validator.Validate(ctx, blk))
 		})
 	}
 }

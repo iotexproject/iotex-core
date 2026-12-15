@@ -396,38 +396,27 @@ func (c *client) HdwalletMnemonic(password string) (string, error) {
 		return "", errors.Wrapf(err, "failed to read config file %s", c.hdWalletConfigFile)
 	}
 
-	enckey := util.HashSHA256([]byte(password))
-	dectxt, err := util.Decrypt(enctxt, enckey)
+	mnemonic, err := util.DecryptMnemonicAndMigrate(enctxt, password, c.hdWalletConfigFile)
 	if err != nil {
 		return "", errors.Wrap(err, "failed to decrypt")
 	}
 
-	dectxtLen := len(dectxt)
-	if dectxtLen <= 32 {
-		return "", errors.Errorf("incorrect data dectxtLen %d", dectxtLen)
-	}
-	mnemonic, hash := dectxt[:dectxtLen-32], dectxt[dectxtLen-32:]
-	if !bytes.Equal(hash, util.HashSHA256(mnemonic)) {
-		return "", errors.New("password error")
-	}
-	return string(mnemonic), nil
+	return mnemonic, nil
 }
 
 func (c *client) WriteHdWalletConfigFile(mnemonic string, password string) error {
-	enctxt := append([]byte(mnemonic), util.HashSHA256([]byte(mnemonic))...)
-	enckey := util.HashSHA256([]byte(password))
-	out, err := util.Encrypt(enctxt, enckey)
+	out, err := util.EncryptMnemonic(mnemonic, password)
 	if err != nil {
 		return errors.Wrap(err, "failed to encrypting mnemonic")
 	}
-	if err := os.WriteFile(c.hdWalletConfigFile, out, 0600); err != nil {
+	if err := util.WriteHdwallet(c.hdWalletConfigFile, out); err != nil {
 		return errors.Wrapf(err, "failed to write to config file %s", c.hdWalletConfigFile)
 	}
 	return nil
 }
 
 func (c *client) RemoveHdWalletConfigFile() error {
-	return os.Remove(c.hdWalletConfigFile)
+	return util.RemoveHdwallet(c.hdWalletConfigFile)
 }
 
 func (c *client) IsHdWalletConfigFileExist() bool { // notest

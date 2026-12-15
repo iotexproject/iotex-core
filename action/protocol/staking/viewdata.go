@@ -63,6 +63,8 @@ type (
 		v1 ContractStakeView
 		v2 ContractStakeView
 		v3 ContractStakeView
+		// snapshotBase is shared by consecutive snapshots until a mutating operation.
+		snapshotBase *contractStakeView
 	}
 )
 
@@ -105,15 +107,29 @@ func (v *viewData) IsDirty() bool {
 
 func (v *viewData) Snapshot() int {
 	snapshot := len(v.snapshots)
-	wrapped := v.contractsStake.Wrap()
+	base := v.contractsStake
+	if base != nil {
+		if base.snapshotBase == nil {
+			v.contractsStake = base.Wrap()
+			v.contractsStake.snapshotBase = base
+		} else {
+			base = base.snapshotBase
+		}
+	}
+	// Pool totals are immutable in snapshots; share the last copy if unchanged.
+	var amount *big.Int
+	if snapshot > 0 && v.snapshots[snapshot-1].amount.Cmp(v.bucketPool.total.amount) == 0 {
+		amount = v.snapshots[snapshot-1].amount
+	} else {
+		amount = new(big.Int).Set(v.bucketPool.total.amount)
+	}
 	v.snapshots = append(v.snapshots, Snapshot{
 		size:           v.candCenter.size,
 		changes:        len(v.candCenter.change.candidates),
-		amount:         new(big.Int).Set(v.bucketPool.total.amount),
+		amount:         amount,
 		count:          v.bucketPool.total.count,
-		contractsStake: v.contractsStake,
+		contractsStake: base,
 	})
-	v.contractsStake = wrapped
 	return snapshot
 }
 
@@ -133,12 +149,17 @@ func (v *viewData) Revert(snapshot int) error {
 	v.candCenter.change = change
 	v.bucketPool.total.amount.Set(s.amount)
 	v.bucketPool.total.count = s.count
-	v.contractsStake = s.contractsStake
+	// Earlier snapshots can share this base. Keep subsequent writes isolated.
+	v.contractsStake = s.contractsStake.Wrap()
+	if v.contractsStake != nil {
+		v.contractsStake.snapshotBase = s.contractsStake
+	}
 	v.snapshots = v.snapshots[:snapshot]
 	return nil
 }
 
 func (csv *contractStakeView) Revise(ctx context.Context) {
+	csv.snapshotBase = nil
 	if csv.v1 != nil {
 		csv.v1.Revise(ctx)
 	}
@@ -151,6 +172,7 @@ func (csv *contractStakeView) Revise(ctx context.Context) {
 }
 
 func (csv *contractStakeView) Migrate(ctx context.Context, nftHandler EventHandler) error {
+	csv.snapshotBase = nil
 	if csv.v1 != nil {
 		if err := csv.v1.Migrate(ctx, nftHandler); err != nil {
 			return err
@@ -204,6 +226,7 @@ func (csv *contractStakeView) Fork() *contractStakeView {
 }
 
 func (csv *contractStakeView) CreatePreStates(ctx context.Context) error {
+	csv.snapshotBase = nil
 	if csv.v1 != nil {
 		if err := csv.v1.CreatePreStates(ctx); err != nil {
 			return err
@@ -242,6 +265,7 @@ func (csv *contractStakeView) Commit(ctx context.Context, sm protocol.StateManag
 	if csv == nil {
 		return nil
 	}
+	csv.snapshotBase = nil
 	featureCtx, ok := protocol.GetFeatureCtx(ctx)
 	if !ok || !featureCtx.StoreVoteOfNFTBucketIntoView {
 		sm = nil
@@ -265,6 +289,7 @@ func (csv *contractStakeView) Commit(ctx context.Context, sm protocol.StateManag
 }
 
 func (csv *contractStakeView) Handle(ctx context.Context, receipt *action.Receipt) error {
+	csv.snapshotBase = nil
 	if csv.v1 != nil {
 		if err := csv.v1.Handle(ctx, receipt); err != nil {
 			return err

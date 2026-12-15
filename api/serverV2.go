@@ -11,11 +11,13 @@ import (
 	"github.com/pkg/errors"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	tracesdk "go.opentelemetry.io/otel/sdk/trace"
+	"golang.org/x/sync/semaphore"
 	"golang.org/x/time/rate"
 
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
 	"github.com/iotexproject/iotex-core/v2/actpool"
+	apitypes "github.com/iotexproject/iotex-core/v2/api/types"
 	"github.com/iotexproject/iotex-core/v2/blockchain"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/blockchain/blockdao"
@@ -64,10 +66,9 @@ func NewServerV2(
 		return nil, errors.Wrapf(err, "cannot config tracer provider")
 	}
 
-	wrappedWeb3Handler := otelhttp.NewHandler(newHTTPHandler(web3Handler, cfg.ConcurrentRequestLimit), "web3.jsonrpc")
-
-	limiter := rate.NewLimiter(rate.Limit(cfg.WebsocketRateLimit), 1)
-	wrappedWebsocketHandler := otelhttp.NewHandler(NewWebsocketHandler(coreAPI, web3Handler, limiter), "web3.websocket")
+	httpHandler, websocketHandler := newServerV2BodyHandlers(coreAPI, web3Handler, cfg)
+	wrappedWeb3Handler := otelhttp.NewHandler(httpHandler, "web3.jsonrpc")
+	wrappedWebsocketHandler := otelhttp.NewHandler(websocketHandler, "web3.websocket")
 
 	return &ServerV2{
 		core:         coreAPI,
@@ -137,4 +138,19 @@ func (svr *ServerV2) ReceiveBlock(blk *block.Block) error {
 // CoreService returns the coreservice of the api
 func (svr *ServerV2) CoreService() CoreService {
 	return svr.core
+}
+
+// newServerV2BodyHandlers shares the buffered request limit across transports.
+func newServerV2BodyHandlers(core CoreService, web3 Web3Handler, cfg Config) (*hTTPHandler, *WebsocketHandler) {
+	bodyBudget := semaphore.NewWeighted(maxBufferedRequestBytes)
+	h := newHTTPHandler(web3, cfg.ConcurrentRequestLimit)
+	limiter := rate.NewLimiter(rate.Limit(cfg.WebsocketRateLimit), 1)
+	ws := NewWebsocketHandler(core, web3, limiter, cfg.ConcurrentRequestLimit)
+	h.bodyBudget = bodyBudget
+	ws.bodyBudget = bodyBudget
+	// one response budget for both transports, like the request budget
+	responseBudget := apitypes.NewPartitionedResponseBudget(maxBufferedResponseBytes, int64(apitypes.MaxResponseSize), 1<<20)
+	h.responseBudget = responseBudget
+	ws.responseBudget = responseBudget
+	return h, ws
 }

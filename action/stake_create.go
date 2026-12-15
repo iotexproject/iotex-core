@@ -60,7 +60,7 @@ func NewCreateStake(
 ) (*CreateStake, error) {
 	stake, ok := new(big.Int).SetString(amount, 10)
 	if !ok {
-		return nil, errors.Wrapf(ErrInvalidAmount, "amount %s", amount)
+		return nil, errors.Wrapf(ErrInvalidAmount, "amount %s", formatDecimalForErr(amount))
 	}
 	return &CreateStake{
 		candName:  candidateName,
@@ -130,7 +130,7 @@ func (cs *CreateStake) LoadProto(pbAct *iotextypes.StakeCreate) error {
 	if len(pbAct.GetStakedAmount()) > 0 {
 		amount, ok := new(big.Int).SetString(pbAct.GetStakedAmount(), 10)
 		if !ok {
-			return errors.Errorf("invalid amount %s", pbAct.GetStakedAmount())
+			return errors.Errorf("invalid amount %s", formatDecimalForErr(pbAct.GetStakedAmount()))
 		}
 		cs.amount = amount
 	}

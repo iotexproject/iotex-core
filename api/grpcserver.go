@@ -10,10 +10,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"math"
 	"math/big"
 	"net"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/erigontech/erigon/core/vm"
@@ -38,6 +38,7 @@ import (
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/reflection"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/iotexproject/iotex-core/v2/action"
@@ -60,7 +61,8 @@ type (
 
 	// GRPCHandler contains the pointer to api coreservice
 	gRPCHandler struct {
-		coreService CoreService
+		coreService   CoreService
+		activeStreams atomic.Int32
 	}
 )
 
@@ -93,6 +95,8 @@ func NewGRPCServer(core CoreService, bds *blockDAOService, grpcPort int, limit i
 
 	sem := semaphore.NewWeighted(int64(limit))
 	gSvr := grpc.NewServer(
+		grpc.MaxSendMsgSize(maxGRPCSendMsgBytes),
+		grpc.MaxConcurrentStreams(100),
 		grpc.StreamInterceptor(grpc_middleware.ChainStreamServer(
 			grpc_prometheus.StreamServerInterceptor,
 			otelgrpc.StreamServerInterceptor(),
@@ -198,8 +202,28 @@ func (svr *gRPCHandler) GetAccount(ctx context.Context, in *iotexapi.GetAccountR
 	}, nil
 }
 
+// contextActionReader keeps context propagation optional for CoreService implementations.
+type contextActionReader interface {
+	actionsWithContext(context.Context, uint64, uint64) ([]*iotexapi.ActionInfo, error)
+	actionsByAddressWithContext(context.Context, address.Address, uint64, uint64) ([]*iotexapi.ActionInfo, error)
+	unconfirmedActionsByAddressWithContext(context.Context, string, uint64, uint64) ([]*iotexapi.ActionInfo, error)
+}
+
+func addActionResponseBytes(responseBytes *int, act *iotexapi.ActionInfo) error {
+	// Include the repeated-message framing in GetActionsResponse.
+	*responseBytes += proto.Size(&iotexapi.GetActionsResponse{ActionInfo: []*iotexapi.ActionInfo{act}})
+	if *responseBytes > maxGRPCSendMsgBytes {
+		return status.Error(codes.ResourceExhausted, "action response exceeds byte limit; narrow the action range")
+	}
+	return nil
+}
+
 // GetActions returns actions
 func (svr *gRPCHandler) GetActions(ctx context.Context, in *iotexapi.GetActionsRequest) (*iotexapi.GetActionsResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	reader, hasContext := svr.coreService.(contextActionReader)
 	var (
 		ret []*iotexapi.ActionInfo
 		err error
@@ -207,7 +231,11 @@ func (svr *gRPCHandler) GetActions(ctx context.Context, in *iotexapi.GetActionsR
 	switch {
 	case in.GetByIndex() != nil:
 		request := in.GetByIndex()
-		ret, err = svr.coreService.Actions(request.Start, request.Count)
+		if hasContext {
+			ret, err = reader.actionsWithContext(ctx, request.Start, request.Count)
+		} else {
+			ret, err = svr.coreService.Actions(request.Start, request.Count)
+		}
 	case in.GetByHash() != nil:
 		var act *iotexapi.ActionInfo
 		request := in.GetByHash()
@@ -220,10 +248,18 @@ func (svr *gRPCHandler) GetActions(ctx context.Context, in *iotexapi.GetActionsR
 		if err != nil {
 			return nil, err
 		}
-		ret, err = svr.coreService.ActionsByAddress(addr, request.Start, request.Count)
+		if hasContext {
+			ret, err = reader.actionsByAddressWithContext(ctx, addr, request.Start, request.Count)
+		} else {
+			ret, err = svr.coreService.ActionsByAddress(addr, request.Start, request.Count)
+		}
 	case in.GetUnconfirmedByAddr() != nil:
 		request := in.GetUnconfirmedByAddr()
-		ret, err = svr.coreService.UnconfirmedActionsByAddress(request.Address, request.Start, request.Count)
+		if hasContext {
+			ret, err = reader.unconfirmedActionsByAddressWithContext(ctx, request.Address, request.Start, request.Count)
+		} else {
+			ret, err = svr.coreService.UnconfirmedActionsByAddress(request.Address, request.Start, request.Count)
+		}
 	case in.GetByBlk() != nil:
 		var (
 			request = in.GetByBlk()
@@ -233,20 +269,32 @@ func (svr *gRPCHandler) GetActions(ctx context.Context, in *iotexapi.GetActionsR
 		if err != nil {
 			break
 		}
-		ret, err = actionsInBlock(blk.Block, blk.Receipts, request.Start, request.Count)
+		ret, err = actionsInBlock(ctx, blk.Block, blk.Receipts, request.Start, request.Count)
 	default:
 		return nil, status.Error(codes.NotFound, "invalid GetActionsRequest type")
 	}
 	if err != nil {
+		switch status.Code(err) {
+		case codes.ResourceExhausted, codes.Canceled, codes.DeadlineExceeded:
+			return nil, err
+		}
 		return nil, status.Error(codes.NotFound, err.Error())
 	}
-	return &iotexapi.GetActionsResponse{
-		Total:      uint64(len(ret)),
-		ActionInfo: ret,
-	}, nil
+	response := &iotexapi.GetActionsResponse{Total: uint64(len(ret)), ActionInfo: ret}
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	if proto.Size(response) > maxGRPCSendMsgBytes {
+		return nil, status.Error(codes.ResourceExhausted, "action response exceeds byte limit; narrow the action range")
+	}
+	return response, nil
 }
 
-func actionsInBlock(blk *block.Block, receipts []*action.Receipt, start, count uint64) ([]*iotexapi.ActionInfo, error) {
+func actionsInBlock(ctx context.Context, blk *block.Block, receipts []*action.Receipt, start, count uint64) ([]*iotexapi.ActionInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	var responseBytes int
 	var res []*iotexapi.ActionInfo
 	if len(blk.Actions) == 0 {
 		return res, nil
@@ -262,16 +310,13 @@ func actionsInBlock(blk *block.Block, receipts []*action.Receipt, start, count u
 	blkHash := hex.EncodeToString(h[:])
 	blkHeight := blk.Height()
 
+	count = min(count, uint64(len(blk.Actions))-start)
 	lastAction := start + count
-	if count == math.MaxUint64 {
-		// count = -1 means to get all actions
-		lastAction = uint64(len(blk.Actions))
-	} else {
-		if lastAction >= uint64(len(blk.Actions)) {
-			lastAction = uint64(len(blk.Actions))
-		}
-	}
 	for i := start; i < lastAction; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+
 		if i >= uint64(len(receipts)) {
 			// defensive guard: an action without a corresponding receipt is
 			// skipped rather than indexing out of bounds. Aligned inputs
@@ -287,7 +332,7 @@ func actionsInBlock(blk *block.Block, receipts []*action.Receipt, start, count u
 		}
 		gas := new(big.Int).Mul(selp.GasPrice(), big.NewInt(int64(receipt.GasConsumed)))
 		sender := selp.SenderAddress()
-		res = append(res, &iotexapi.ActionInfo{
+		act := &iotexapi.ActionInfo{
 			Action:    selp.Proto(),
 			ActHash:   hex.EncodeToString(actHash[:]),
 			BlkHash:   blkHash,
@@ -296,7 +341,11 @@ func actionsInBlock(blk *block.Block, receipts []*action.Receipt, start, count u
 			Sender:    sender.String(),
 			GasFee:    gas.String(),
 			Index:     uint32(i),
-		})
+		}
+		if err := addActionResponseBytes(&responseBytes, act); err != nil {
+			return nil, err
+		}
+		res = append(res, act)
 	}
 	return res, nil
 }
@@ -307,13 +356,11 @@ func (svr *gRPCHandler) GetBlockMetas(ctx context.Context, in *iotexapi.GetBlock
 	switch {
 	case in.GetByIndex() != nil:
 		request := in.GetByIndex()
-		blkStores, err := svr.coreService.BlockByHeightRange(request.Start, request.Count)
+		metas, err := svr.coreService.BlockMetasByIndex(request.Start, request.Count)
 		if err != nil {
 			return nil, status.Error(codes.NotFound, err.Error())
 		}
-		for _, blkStore := range blkStores {
-			ret = append(ret, generateBlockMeta(blkStore))
-		}
+		ret = metas
 	case in.GetByHash() != nil:
 		blk, err := svr.coreService.BlockByHash(in.GetByHash().BlkHash)
 		if err != nil {
@@ -387,6 +434,15 @@ func (svr *gRPCHandler) GetReceiptByAction(ctx context.Context, in *iotexapi.Get
 	}, nil
 }
 
+// validateDecimalLengths bounds the decimal string fields of an untrusted
+// request before any of them is parsed. See action.ValidateProtoDecimalLengths.
+func validateDecimalLengths(core *iotextypes.ActionCore) error {
+	if err := action.ValidateProtoDecimalLengths(&iotextypes.Action{Core: core}); err != nil {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	return nil
+}
+
 // ReadContract reads the state in a contract address specified by the slot
 func (svr *gRPCHandler) ReadContract(ctx context.Context, in *iotexapi.ReadContractRequest) (*iotexapi.ReadContractResponse, error) {
 	from := in.CallerAddress
@@ -396,6 +452,11 @@ func (svr *gRPCHandler) ReadContract(ctx context.Context, in *iotexapi.ReadContr
 	callerAddr, err := address.FromString(from)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err := validateDecimalLengths(&iotextypes.ActionCore{
+		Action: &iotextypes.ActionCore_Execution{Execution: in.GetExecution()},
+	}); err != nil {
+		return nil, err
 	}
 	sc := &action.Execution{}
 	if err := sc.LoadProto(in.GetExecution()); err != nil {
@@ -428,6 +489,24 @@ func (svr *gRPCHandler) EstimateGasForAction(ctx context.Context, in *iotexapi.E
 
 // EstimateActionGasConsumption estimates gas consumption for action without signature
 func (svr *gRPCHandler) EstimateActionGasConsumption(ctx context.Context, in *iotexapi.EstimateActionGasConsumptionRequest) (*iotexapi.EstimateActionGasConsumptionResponse, error) {
+	// The request carries a bare action body rather than an iotextypes.Action;
+	// only the bodies with a decimal amount need the bound.
+	var core iotextypes.ActionCore
+	switch {
+	case in.GetExecution() != nil:
+		core.Action = &iotextypes.ActionCore_Execution{Execution: in.GetExecution()}
+	case in.GetTransfer() != nil:
+		core.Action = &iotextypes.ActionCore_Transfer{Transfer: in.GetTransfer()}
+	case in.GetStakeCreate() != nil:
+		core.Action = &iotextypes.ActionCore_StakeCreate{StakeCreate: in.GetStakeCreate()}
+	case in.GetStakeAddDeposit() != nil:
+		core.Action = &iotextypes.ActionCore_StakeAddDeposit{StakeAddDeposit: in.GetStakeAddDeposit()}
+	case in.GetCandidateRegister() != nil:
+		core.Action = &iotextypes.ActionCore_CandidateRegister{CandidateRegister: in.GetCandidateRegister()}
+	}
+	if err := validateDecimalLengths(&core); err != nil {
+		return nil, err
+	}
 	if in.GetExecution() != nil {
 		callerAddr, err := address.FromString(in.GetCallerAddress())
 		if err != nil {
@@ -555,8 +634,8 @@ func (svr *gRPCHandler) GetRawBlocks(ctx context.Context, in *iotexapi.GetRawBlo
 
 // GetLogs get logs filtered by contract address and topics
 func (svr *gRPCHandler) GetLogs(ctx context.Context, in *iotexapi.GetLogsRequest) (*iotexapi.GetLogsResponse, error) {
-	if in.GetFilter() == nil {
-		return nil, status.Error(codes.InvalidArgument, "empty filter")
+	if err := validateLogsFilter(in.GetFilter()); err != nil {
+		return nil, err
 	}
 	var (
 		ret = make([]*iotextypes.Log, 0)
@@ -573,7 +652,7 @@ func (svr *gRPCHandler) GetLogs(ctx context.Context, in *iotexapi.GetLogsRequest
 		}
 	case in.GetByRange() != nil:
 		req := in.GetByRange()
-		logs, hashes, err := svr.coreService.LogsInRange(logfilter.NewLogFilter(in.GetFilter()), req.GetFromBlock(), req.GetToBlock(), req.GetPaginationSize())
+		logs, hashes, err := logsInRangeWithContext(ctx, svr.coreService, logfilter.NewLogFilter(in.GetFilter()), req.GetFromBlock(), req.GetToBlock(), req.GetPaginationSize())
 		if err != nil {
 			return nil, status.Error(codes.InvalidArgument, err.Error())
 		}
@@ -592,8 +671,35 @@ func toLogPb(lg *action.Log, blkHash hash.Hash256) *iotextypes.Log {
 	return logPb
 }
 
+// maxActiveStreams is shared by block and log RPCs across every connection.
+// A slot remains occupied until the writer exits, including after RPC teardown.
+const maxActiveStreams = 256
+
+func (svr *gRPCHandler) acquireStream() bool {
+	for {
+		n := svr.activeStreams.Load()
+		if n >= maxActiveStreams {
+			return false
+		}
+		if svr.activeStreams.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
+func (svr *gRPCHandler) releaseStream(sender *streamSender) {
+	sender.fail(nil)
+	go func() {
+		<-sender.done
+		svr.activeStreams.Add(-1)
+	}()
+}
+
 // StreamBlocks streams blocks
 func (svr *gRPCHandler) StreamBlocks(_ *iotexapi.StreamBlocksRequest, stream iotexapi.APIService_StreamBlocksServer) error {
+	if !svr.acquireStream() {
+		return status.Error(codes.ResourceExhausted, "too many active block/log streams")
+	}
 	// buffered and never closed: the subscription reports its outcome with a
 	// non-blocking send, which must not race a close() from this goroutine
 	errChan := make(chan error, 1)
@@ -604,6 +710,7 @@ func (svr *gRPCHandler) StreamBlocks(_ *iotexapi.StreamBlocksRequest, stream iot
 		},
 		errChan,
 	)
+	defer svr.releaseStream(responder.(*gRPCBlockListener).sender)
 	id, err := chainListener.AddResponder(responder)
 	if err != nil {
 		// registration failed: the responder's sender goroutine is already
@@ -618,6 +725,9 @@ func (svr *gRPCHandler) StreamBlocks(_ *iotexapi.StreamBlocksRequest, stream iot
 	select {
 	case err = <-errChan:
 		if err != nil {
+			if errors.Is(err, errSlowStreamConsumer) {
+				return status.Error(codes.ResourceExhausted, err.Error())
+			}
 			return status.Error(codes.Aborted, err.Error())
 		}
 		return nil
@@ -628,8 +738,11 @@ func (svr *gRPCHandler) StreamBlocks(_ *iotexapi.StreamBlocksRequest, stream iot
 
 // StreamLogs streams logs that match the filter condition
 func (svr *gRPCHandler) StreamLogs(in *iotexapi.StreamLogsRequest, stream iotexapi.APIService_StreamLogsServer) error {
-	if in.GetFilter() == nil {
-		return status.Error(codes.InvalidArgument, "empty filter")
+	if err := validateLogsFilter(in.GetFilter()); err != nil {
+		return err
+	}
+	if !svr.acquireStream() {
+		return status.Error(codes.ResourceExhausted, "too many active block/log streams")
 	}
 	// buffered and never closed: the subscription reports its outcome with a
 	// non-blocking send, which must not race a close() from this goroutine
@@ -642,6 +755,7 @@ func (svr *gRPCHandler) StreamLogs(in *iotexapi.StreamLogsRequest, stream iotexa
 		},
 		errChan,
 	)
+	defer svr.releaseStream(responder.(*gRPCLogListener).sender)
 	id, err := chainListener.AddResponder(responder)
 	if err != nil {
 		// registration failed: tear down the already-running sender goroutine
@@ -654,6 +768,9 @@ func (svr *gRPCHandler) StreamLogs(in *iotexapi.StreamLogsRequest, stream iotexa
 	select {
 	case err = <-errChan:
 		if err != nil {
+			if errors.Is(err, errSlowStreamConsumer) {
+				return status.Error(codes.ResourceExhausted, err.Error())
+			}
 			return status.Error(codes.Aborted, err.Error())
 		}
 		return nil
@@ -706,13 +823,31 @@ func (svr *gRPCHandler) GetTransactionLogByBlockHeight(ctx context.Context, in *
 
 // GetActPoolActions returns all Transaction Identifiers in the mempool
 func (svr *gRPCHandler) GetActPoolActions(ctx context.Context, in *iotexapi.GetActPoolActionsRequest) (*iotexapi.GetActPoolActionsResponse, error) {
-	acts, err := svr.coreService.ActionsInActPool(in.ActionHashes)
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	if len(in.GetActionHashes()) > maxActPoolActions {
+		return nil, status.Error(codes.InvalidArgument, "too many action hashes")
+	}
+	acts, err := svr.coreService.ActionsInActPool(in.GetActionHashes())
 	if err != nil {
 		return nil, status.Error(codes.NotFound, err.Error())
 	}
+	if len(acts) > maxActPoolActions {
+		acts = acts[:maxActPoolActions]
+	}
 	ret := make([]*iotextypes.Action, 0)
+	var responseBytes int
 	for _, act := range acts {
-		ret = append(ret, act.Proto())
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+		pb := act.Proto()
+		responseBytes += proto.Size(&iotexapi.GetActPoolActionsResponse{Actions: []*iotextypes.Action{pb}})
+		if responseBytes > maxGRPCSendMsgBytes {
+			return nil, status.Error(codes.ResourceExhausted, "action response exceeds byte limit; narrow the action range")
+		}
+		ret = append(ret, pb)
 	}
 	return &iotexapi.GetActPoolActionsResponse{
 		Actions: ret,
@@ -830,4 +965,46 @@ func gasLimitAndUsed(acts []*action.SealedEnvelope, receipts []*action.Receipt) 
 		gasUsed += r.GasConsumed
 	}
 	return gasLimit, gasUsed
+}
+
+const (
+	maxActPoolActions   = 256
+	maxGRPCSendMsgBytes = 16 << 20
+)
+
+func validateLogsFilter(filter *iotexapi.LogsFilter) error {
+	if filter == nil {
+		return status.Error(codes.InvalidArgument, "empty filter")
+	}
+	if len(filter.Address) > _maxFilterAddresses || len(filter.Topics) > _maxFilterTopics {
+		return status.Error(codes.InvalidArgument, "log filter exceeds limits")
+	}
+	for _, addr := range filter.Address {
+		if len(addr) > 64 {
+			return status.Error(codes.InvalidArgument, "filter address too long")
+		}
+	}
+	for _, topics := range filter.Topics {
+		if len(topics.GetTopic()) > _maxFilterSubTopics {
+			return status.Error(codes.InvalidArgument, "too many topic alternatives")
+		}
+		for _, topic := range topics.GetTopic() {
+			if len(topic) > 32 {
+				return status.Error(codes.InvalidArgument, "filter topic too long")
+			}
+		}
+	}
+	return nil
+}
+
+func logsInRangeWithContext(ctx context.Context, core CoreService, filter *logfilter.LogFilter, start, end, size uint64) ([]*action.Log, []hash.Hash256, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if service, ok := core.(interface {
+		LogsInRangeWithContext(context.Context, *logfilter.LogFilter, uint64, uint64, uint64) ([]*action.Log, []hash.Hash256, error)
+	}); ok {
+		return service.LogsInRangeWithContext(ctx, filter, start, end, size)
+	}
+	return core.LogsInRange(filter, start, end, size)
 }

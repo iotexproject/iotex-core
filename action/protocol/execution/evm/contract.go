@@ -44,7 +44,11 @@ type (
 	}
 
 	contract struct {
+		// The first async snapshot must initialize even an untouched empty root.
+		trieSnapshotInitialized bool
+		triePending             bool
 		*state.Account
+		onChange   func()
 		async      bool
 		dirtyCode  bool                       // contract's code has been set
 		dirtyState bool                       // contract's account state has changed
@@ -102,12 +106,16 @@ func (c *contract) GetState(key hash.Hash256) ([]byte, error) {
 
 // SetState set the value into contract storage
 func (c *contract) SetState(key hash.Hash256, value []byte) error {
+	if c.onChange != nil {
+		c.onChange()
+	}
 	if _, ok := c.committed[key]; !ok {
 		if _, ok := c.missing[key]; !ok {
 			_, _ = c.GetState(key)
 		}
 	}
 	c.dirtyState = true
+	c.triePending = true
 	if err := c.trie.Upsert(key[:], value); err != nil {
 		return err
 	}
@@ -132,12 +140,18 @@ func (c *contract) GetCode() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	if c.onChange != nil {
+		c.onChange()
+	}
 	return c.code[:], nil
 
 }
 
 // SetCode sets the contract's byte-code
 func (c *contract) SetCode(hash hash.Hash256, code []byte) {
+	if c.onChange != nil {
+		c.onChange()
+	}
 	c.Account.CodeHash = hash[:]
 	c.code = code
 	c.dirtyCode = true
@@ -155,6 +169,9 @@ func (c *contract) Dirty() bool {
 
 // Commit writes the changes into underlying trie
 func (c *contract) Commit() error {
+	if c.Dirty() && c.onChange != nil {
+		c.onChange()
+	}
 	if c.dirtyState {
 		rh, err := c.trie.RootHash()
 		if err != nil {
@@ -162,6 +179,8 @@ func (c *contract) Commit() error {
 		}
 		// record the new root hash, global account trie will Commit all pending writes to DB
 		c.Account.Root = hash.BytesToHash256(rh)
+		c.trieSnapshotInitialized = true
+		c.triePending = false
 		c.dirtyState = false
 		// purge the committed value cache
 		c.committed = nil
@@ -185,24 +204,28 @@ func (c *contract) LoadRoot() error {
 
 // Snapshot takes a snapshot of the contract object
 func (c *contract) Snapshot() Contract {
-	if c.async {
+	if c.async && (!c.trieSnapshotInitialized || c.triePending) {
 		rh, err := c.trie.RootHash()
 		if err != nil {
 			log.L().Fatal("failed to calculate root hash")
 		}
 		c.Account.Root = hash.BytesToHash256(rh)
 	}
+	c.trieSnapshotInitialized = true
+	c.triePending = false
 	return &contract{
-		Account:     c.Account.Clone(),
-		async:       c.async,
-		dirtyCode:   c.dirtyCode,
-		dirtyState:  c.dirtyState,
-		code:        c.code,
-		root:        c.Account.Root,
-		committed:   c.committed,
-		trackAbsent: c.trackAbsent,
-		missing:     c.missing,
-		sm:          c.sm,
+		trieSnapshotInitialized: c.trieSnapshotInitialized,
+		triePending:             c.triePending,
+		Account:                 c.Account.Clone(),
+		async:                   c.async,
+		dirtyCode:               c.dirtyCode,
+		dirtyState:              c.dirtyState,
+		code:                    c.code,
+		root:                    c.Account.Root,
+		committed:               c.committed,
+		trackAbsent:             c.trackAbsent,
+		missing:                 c.missing,
+		sm:                      c.sm,
 		// note we simply save the trie (which is an interface/pointer)
 		// later Revert() call needs to reset the saved trie root
 		trie: c.trie,

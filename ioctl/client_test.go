@@ -7,6 +7,7 @@ package ioctl
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"gopkg.in/yaml.v2"
 
 	"github.com/iotexproject/iotex-core/v2/ioctl/config"
+	"github.com/iotexproject/iotex-core/v2/ioctl/util"
 )
 
 func TestStop(t *testing.T) {
@@ -367,6 +369,33 @@ func TestHdwalletMnemonic(t *testing.T) {
 	result, err := c.HdwalletMnemonic(password)
 	r.NoError(err)
 	r.Equal(mnemonic, result)
+	data, err := os.ReadFile(testPathWallet + "/hdwallet")
+	r.NoError(err)
+	var envelope struct {
+		Version int `json:"version"`
+	}
+	r.NoError(json.Unmarshal(data, &envelope))
+	r.Equal(2, envelope.Version)
+	_, err = c.HdwalletMnemonic("wrong password")
+	r.Error(err)
+
+	// Existing v1 files still unlock through the same client API.
+	plaintext := append([]byte(mnemonic), util.HashSHA256([]byte(mnemonic))...)
+	data, err = util.Encrypt(plaintext, util.HashSHA256([]byte(password)))
+	r.NoError(err)
+	r.NoError(os.WriteFile(testPathWallet+"/hdwallet", data, 0600))
+	result, err = c.HdwalletMnemonic(password)
+	r.NoError(err)
+	r.Equal(mnemonic, result)
+	data, err = os.ReadFile(testPathWallet + "/hdwallet")
+	r.NoError(err)
+	r.NoError(json.Unmarshal(data, &envelope))
+	r.Equal(2, envelope.Version)
+	result, err = c.HdwalletMnemonic(password)
+	r.NoError(err)
+	r.Equal(mnemonic, result)
+	_, err = c.HdwalletMnemonic("wrong password")
+	r.Error(err)
 }
 
 func TestWriteHdWalletConfigFile(t *testing.T) {

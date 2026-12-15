@@ -73,14 +73,12 @@ func hdwalletImport() error {
 		return output.NewError(output.ValidationError, ErrPasswdNotMatch.Error(), nil)
 	}
 
-	enctxt := append([]byte(mnemonic), util.HashSHA256([]byte(mnemonic))...)
-	enckey := util.HashSHA256([]byte(password))
-	out, err := util.Encrypt(enctxt, enckey)
+	out, err := util.EncryptMnemonic(mnemonic, password)
 	if err != nil {
-		return output.NewError(output.ValidationError, "failed to encrypting mnemonic", nil)
+		return output.NewError(output.ValidationError, "failed to encrypting mnemonic", err)
 	}
 
-	if err := os.WriteFile(_hdWalletConfigFile, out, 0600); err != nil {
+	if err := util.WriteHdwallet(_hdWalletConfigFile, out); err != nil {
 		return output.NewError(output.WriteFileError,
 			fmt.Sprintf("failed to write to config file %s", _hdWalletConfigFile), err)
 	}

@@ -40,6 +40,14 @@ func (sc *StreamContext) RemoveListener(id string) {
 	delete(sc.listenerIDs, id)
 }
 
+// HasListener reports whether the subscription ID belongs to this stream.
+func (sc *StreamContext) HasListener(id string) bool {
+	sc.mutex.Lock()
+	defer sc.mutex.Unlock()
+	_, ok := sc.listenerIDs[id]
+	return ok
+}
+
 // ListenerCount returns the number of listeners held by the stream
 func (sc *StreamContext) ListenerCount() int {
 	sc.mutex.Lock()

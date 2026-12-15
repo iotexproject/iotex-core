@@ -6,6 +6,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -226,3 +227,70 @@ func TestWebsocketHandlerServeHTTPParseError(t *testing.T) {
 // ensure the apitypes ResponseWriter used by the handler compiles against the
 // expected constructor signature (guards against silent API drift).
 var _ = apitypes.NewResponseWriter
+
+func TestConcurrentWebsocketUpgradeRequests(t *testing.T) {
+	handler := NewWebsocketHandler(nil, nil, nil)
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
+			if response.Code != http.StatusBadRequest {
+				t.Errorf("status = %d", response.Code)
+			}
+		}()
+	}
+	wg.Wait()
+	require.True(t, upgrader.CheckOrigin(httptest.NewRequest(http.MethodGet, "/", nil)))
+}
+
+func TestWebsocketIncompleteMessageBudget(t *testing.T) {
+	client, server, srv := newLocalWSConn(t)
+	defer srv.Close()
+	defer client.Close()
+	handler := NewWebsocketHandler(nil, nil, nil, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		handler.handleConnection(context.Background(), server)
+	}()
+	defer server.Close()
+
+	// A masked, non-final text frame containing "{". Subsequent control frames
+	// are legal, but no continuation frame ever completes the message.
+	_, err := client.UnderlyingConn().Write([]byte{0x01, 0x81, 1, 2, 3, 4, '{' ^ 1})
+	require.NoError(t, err)
+	pong := make(chan struct{}, 1)
+	client.SetPongHandler(func(string) error { pong <- struct{}{}; return nil })
+	readDone := make(chan error, 1)
+	go func() { _, _, err := client.ReadMessage(); readDone <- err }()
+	require.NoError(t, client.WriteControl(websocket.PingMessage, nil, time.Now().Add(time.Second)))
+	select {
+	case <-pong: // The server is now consuming the incomplete message.
+	case <-time.After(time.Second):
+		t.Fatal("server did not read the control frame")
+	}
+	acquired := handler.sem.TryAcquire(1)
+	if acquired {
+		handler.sem.Release(1)
+	}
+	require.True(t, acquired, "incomplete message held a request slot")
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(websocketMessageReadTimeout + 3*time.Second)
+	defer deadline.Stop()
+	for {
+		select {
+		case <-done:
+			require.Error(t, <-readDone)
+			return
+		case <-ticker.C:
+			// These keep refreshing pongWait; the independent message timer must win.
+			_ = client.WriteControl(websocket.PongMessage, nil, time.Now().Add(time.Second))
+		case <-deadline.C:
+			t.Fatal("pong frames extended the incomplete message indefinitely")
+		}
+	}
+}

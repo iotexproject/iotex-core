@@ -64,3 +64,14 @@ func makeFooter() (f *Footer) {
 	f = &Footer{endors, time.Now()}
 	return
 }
+
+func TestFooterPreservesExpiredDuplicate(t *testing.T) {
+	old := endorsement.NewEndorsement(time.Unix(10, 0), identityset.PrivateKey(0).PublicKey(), nil).Proto()
+	newer := endorsement.NewEndorsement(time.Unix(11, 0), identityset.PrivateKey(0).PublicKey(), nil).Proto()
+	var footer Footer
+	require.NoError(t, footer.ConvertFromBlockFooterPb(&iotextypes.BlockFooter{
+		Timestamp: newer.Timestamp, Endorsements: []*iotextypes.Endorsement{old, newer, old},
+	}))
+	require.Len(t, footer.Endorsements(), 3, "retain the expired duplicate for consensus validation")
+	require.Same(t, footer.endorsements[0], footer.endorsements[2])
+}

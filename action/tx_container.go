@@ -9,6 +9,8 @@ import (
 	"bytes"
 	"context"
 	"math/big"
+	"sync/atomic"
+	"unsafe"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -282,8 +284,8 @@ func (etx *txContainer) Unfold(selp *SealedEnvelope, ctx context.Context, checke
 	}
 	selp.Envelope = elp
 	selp.encoding = encoding
-	selp.hash = hash.ZeroHash256
-	selp.srcAddress = nil
+	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&selp.hash)), nil)
+	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&selp.srcAddress)), nil)
 	return nil
 }
 

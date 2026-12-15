@@ -307,3 +307,25 @@ func TestActionSync(t *testing.T) {
 		wg.Wait()
 	})
 }
+
+func TestActionSyncRepeatedLifecycle(t *testing.T) {
+	as := NewActionSync(DefaultConfig, &Helper{})
+	ctx := context.Background()
+	for i := 0; i < 2; i++ {
+		var wg sync.WaitGroup
+		var started atomic.Int32
+		for j := 0; j < 8; j++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if as.Start(ctx) == nil {
+					started.Add(1)
+				}
+			}()
+		}
+		wg.Wait()
+		require.EqualValues(t, 1, started.Load())
+		require.NoError(t, as.Stop(ctx))
+		require.Error(t, as.Stop(ctx))
+	}
+}

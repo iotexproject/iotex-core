@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/hex"
+	"sync"
 
 	"github.com/iotexproject/iotex-proto/golang/iotexapi"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
@@ -23,27 +24,47 @@ func NewGRPCBlockListener(handler streamHandler, errChan chan error) apitypes.Re
 	}
 }
 
-// Respond to new block. It only serialises the block and queues it; the write
-// itself happens on the subscription's own goroutine, so a peer that stops
-// reading cannot stall block commitment. See streamSender.
-func (bl *gRPCBlockListener) Respond(_ string, blk *block.Block) error {
+// _streamBlocks caches the latest block's response across all subscribers.
+// Committed blocks and the cached protobufs must remain immutable. Queued
+// responses keep their own reference when the single cache slot is replaced.
+var _streamBlocks streamBlocksCache
+
+type streamBlocksCache struct {
+	mu       sync.Mutex
+	blk      *block.Block
+	response *iotexapi.StreamBlocksResponse
+}
+
+func (c *streamBlocksCache) get(blk *block.Block) *iotexapi.StreamBlocksResponse {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.blk == blk {
+		return c.response
+	}
 	var receiptsPb []*iotextypes.Receipt
 	for _, receipt := range blk.Receipts {
 		receiptsPb = append(receiptsPb, receipt.ConvertToReceiptPb())
 	}
-	blockInfo := &iotexapi.BlockInfo{
-		Block:    blk.ConvertToBlockPb(),
-		Receipts: receiptsPb,
-	}
 	h := blk.HashBlock()
-	blockID := &iotextypes.BlockIdentifier{
-		Hash:   hex.EncodeToString(h[:]),
-		Height: blk.Height(),
+	c.response = &iotexapi.StreamBlocksResponse{
+		Block: &iotexapi.BlockInfo{
+			Block:    blk.ConvertToBlockPb(),
+			Receipts: receiptsPb,
+		},
+		BlockIdentifier: &iotextypes.BlockIdentifier{
+			Hash:   hex.EncodeToString(h[:]),
+			Height: blk.Height(),
+		},
 	}
-	return bl.sender.enqueue(&iotexapi.StreamBlocksResponse{
-		Block:           blockInfo,
-		BlockIdentifier: blockID,
-	})
+	c.blk = blk
+	return c.response
+}
+
+// Respond to new block. It queues the shared immutable response; the write
+// itself happens on the subscription's own goroutine, so a peer that stops
+// reading cannot stall block commitment. See streamSender.
+func (bl *gRPCBlockListener) Respond(_ string, blk *block.Block) error {
+	return bl.sender.enqueue(_streamBlocks.get(blk))
 }
 
 // Exit ends the subscription and releases the RPC handler

@@ -15,6 +15,7 @@ import (
 
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
+	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/db"
 	"github.com/iotexproject/iotex-core/v2/db/trie"
@@ -58,19 +59,9 @@ func calculateReceiptRoot(receipts []*action.Receipt) hash.Hash256 {
 func calculateLogsBloom(ctx context.Context, receipts []*action.Receipt) bloom.BloomFilter {
 	blkCtx := protocol.MustGetBlockCtx(ctx)
 	g := genesis.MustExtractGenesisContext(ctx)
-	if blkCtx.BlockHeight < g.AleutianBlockHeight {
-		return nil
-	}
-	// block-level bloom filter used legacy implementation
-	bloom, _ := bloom.NewBloomFilterLegacy(2048, 3)
-	for _, receipt := range receipts {
-		for _, l := range receipt.Logs() {
-			for _, topic := range l.Topics {
-				bloom.Add(topic[:])
-			}
-		}
-	}
-	return bloom
+	// the shared derivation is what the commit monitor and the proposal check
+	// of consensus re-run, so an honest header always matches it
+	return block.CalculateLogsBloom(&g.Blockchain, blkCtx.BlockHeight, receipts)
 }
 
 func calculateGasUsed(receipts []*action.Receipt) uint64 {

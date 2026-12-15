@@ -234,24 +234,36 @@ func TestSnapshot_LargeBigIntDegradesToUnconfigured(t *testing.T) {
 	r.False(rates.Configured)
 }
 
-func TestSnapshot_ReaderErrorDegradesToUnconfigured(t *testing.T) {
-	// Per-delegate reader failure (RPC hiccup, EVM revert, ABI mismatch) must
-	// degrade to Configured=false, not abort PutPollResult. Otherwise a single
-	// bad delegate deterministically halts the chain at every epoch boundary.
-	r := require.New(t)
+func TestSnapshot_ReaderErrorPropagates(t *testing.T) {
 	b, err := New(mainnetContract)
-	r.NoError(err)
+	require.NoError(t, err)
+	for _, failAt := range []int{1, 2, 3, 4} {
+		readErr := errors.New("contract read failed")
+		calls := 0
+		reader := ContractReaderFunc(func(context.Context, string, []byte) ([]byte, error) {
+			calls++
+			if calls == failAt {
+				return nil, readErr
+			}
+			return b.abi.Methods["getProfileByField"].Outputs.Pack([]byte{0x13, 0x88})
+		})
+		got, err := b.Snapshot(context.Background(), reader, []address.Address{identityset.Address(7), identityset.Address(8)})
+		require.ErrorIs(t, err, readErr)
+		require.Nil(t, got)
+		require.Equal(t, failAt, calls)
+	}
+}
 
-	delegate := identityset.Address(7)
-	failReader := ContractReaderFunc(func(context.Context, string, []byte) ([]byte, error) {
-		return nil, errors.New("rpc down")
-	})
-
-	got, err := b.Snapshot(context.Background(), failReader, []address.Address{delegate})
-	r.NoError(err)
-	rates := got[delegate.String()]
-	r.NotNil(rates)
-	r.False(rates.Configured)
+func TestSnapshot_MalformedResponseUsesFallback(t *testing.T) {
+	b, err := New(mainnetContract)
+	require.NoError(t, err)
+	for _, raw := range [][]byte{nil, {1, 2, 3}, make([]byte, 32)} {
+		reader := ContractReaderFunc(func(context.Context, string, []byte) ([]byte, error) { return raw, nil })
+		delegate := identityset.Address(7)
+		got, err := b.Snapshot(context.Background(), reader, []address.Address{delegate})
+		require.NoError(t, err)
+		require.Equal(t, &CommissionRates{}, got[delegate.String()])
+	}
 }
 
 func TestSnapshot_PerDelegateErrorIsolated(t *testing.T) {

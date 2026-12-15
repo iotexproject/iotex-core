@@ -7,6 +7,7 @@ package contractstaking
 
 import (
 	"context"
+	stderrors "errors"
 	"math/big"
 	"sync"
 	"time"
@@ -107,6 +108,8 @@ func (s *Indexer) CreateEventProcessor(ctx context.Context, handler staking.Even
 
 // LoadStakeView loads the contract stake view
 func (s *Indexer) LoadStakeView(ctx context.Context, sr protocol.StateReader) (staking.ContractStakeView, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if !s.IsReady() {
 		return nil, errors.New("indexer not started")
 	}
@@ -137,6 +140,8 @@ func (s *Indexer) LoadStakeView(ctx context.Context, sr protocol.StateReader) (s
 
 // Stop stops the indexer
 func (s *Indexer) Stop(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if !s.IsReady() {
 		return nil
 	}
@@ -372,10 +377,10 @@ func (s *Indexer) PutBlock(ctx context.Context, blk *block.Block) error {
 	if blk.Height() < s.config.ContractDeployHeight {
 		return nil
 	}
-	s.mu.RLock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	expectHeight := s.height + 1
 	cache := newWrappedCache(s.cache)
-	s.mu.RUnlock()
 	if expectHeight < s.config.ContractDeployHeight {
 		expectHeight = s.config.ContractDeployHeight
 	}
@@ -390,8 +395,6 @@ func (s *Indexer) PutBlock(ctx context.Context, blk *block.Block) error {
 	if err := processor.ProcessReceipts(ctx, blk.Receipts...); err != nil {
 		return errors.Wrapf(err, "failed to handle receipts at height %d", blk.Height())
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	// commit the result
 	if err := s.commit(ctx, handler, blk.Height()); err != nil {
 		return errors.Wrapf(err, "failed to commit block %d", blk.Height())
@@ -420,7 +423,7 @@ func (s *Indexer) commit(ctx context.Context, handler *contractStakingDirty, hei
 	batch.Put(_StakingNS, _stakingHeightKey, byteutil.Uint64ToBytesBigEndian(height), "failed to put height")
 	if err := s.kvstore.WriteBatch(batch); err != nil {
 		s.cache = newContractStakingCache()
-		return s.loadFromDB()
+		return stderrors.Join(err, errors.Wrap(s.loadFromDB(), "failed to reload cache"))
 	}
 	s.height = height
 	s.cache = base

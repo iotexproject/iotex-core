@@ -41,9 +41,14 @@ func (cos *kvListStorage) Store(prefix []byte, obj any) error {
 	if err != nil {
 		return err
 	}
+	// An empty value at the prefix records an empty list.
+	if len(keys) == 0 {
+		keys = [][]byte{nil}
+		values = []systemcontracts.GenericValue{{}}
+	}
 	newKeys := make(map[string]struct{})
 	for i, k := range keys {
-		nk := append(prefix, k...)
+		nk := append(bytes.Clone(prefix), k...)
 		if err := cos.contract.Put(nk, values[i]); err != nil {
 			return err
 		}
@@ -79,14 +84,20 @@ func (cos *kvListStorage) Load(prefix []byte, obj any) error {
 		keys   [][]byte
 		values []systemcontracts.GenericValue
 	)
+	found := false
 	prefixLen := len(prefix)
 	for i, k := range retval.KeyList {
 		if len(k) >= prefixLen && bytes.Equal(k[:prefixLen], prefix) {
+			found = true
+			v := retval.Values[i]
+			if len(k) == prefixLen && len(v.PrimaryData) == 0 && len(v.SecondaryData) == 0 && len(v.AuxiliaryData) == 0 {
+				continue
+			}
 			keys = append(keys, k[prefixLen:])
 			values = append(values, retval.Values[i])
 		}
 	}
-	if len(keys) == 0 {
+	if !found {
 		return errors.Wrapf(state.ErrStateNotExist, "prefix: %x", prefix)
 	}
 	return ct.Decodes(keys, values)

@@ -2,9 +2,16 @@ package actpool
 
 import (
 	"context"
+	"fmt"
 	"math/big"
+	"strings"
 	"testing"
+	"unsafe"
 
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/holiman/uint256"
+	"github.com/iotexproject/iotex-address/address"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
 
@@ -60,9 +67,8 @@ func TestBundlePool_ReceiveBlock(t *testing.T) {
 		require.ErrorIs(t, bp.ReceiveBlock(&blk99), ErrBlockHeightTooLow)
 	})
 
-	t.Run("removes bundles at target height only", func(t *testing.T) {
-		// After the first block is received (height > 0), only bundles whose
-		// targetHeight == received block height are removed; future bundles survive.
+	t.Run("removes expired bundles and keeps future bundles", func(t *testing.T) {
+		// Future bundles survive block reception.
 		bp := NewBundlePool(genesis.Default)
 		blk100 := newTestBlock(t, 100)
 		require.NoError(t, bp.ReceiveBlock(&blk100))
@@ -259,4 +265,230 @@ func TestBundlePool_AddAndGetBundles(t *testing.T) {
 			require.Error(err)
 		})
 	})
+}
+
+func TestBundlePoolCountBounds(t *testing.T) {
+	ctx := context.Background()
+	for _, perSender := range []bool{false, true} {
+		t.Run(fmt.Sprintf("perSender=%t", perSender), func(t *testing.T) {
+			bp := NewBundlePool(genesis.Default)
+			for i := 0; i < 16; i++ {
+				sender, height := identityset.Address(i), uint64(1)
+				if perSender {
+					sender, height = identityset.Address(0), uint64(i+1)
+				}
+				require.NoError(t, bp.AddBundle(ctx, sender, fmt.Sprint(i), newTestBundle(t, uint64(i), height)))
+			}
+			sender, height := identityset.Address(20), uint64(1)
+			if perSender {
+				sender, height = identityset.Address(0), uint64(17)
+			}
+			b := newTestBundle(t, 99, height)
+			require.ErrorIs(t, bp.AddBundle(ctx, sender, "overflow", b), ErrBundlePoolFull)
+			require.NoError(t, bp.DeleteBundle("0"))
+			require.NoError(t, bp.AddBundle(ctx, sender, "overflow", b))
+			require.Equal(t, 16, bp.Size())
+		})
+	}
+}
+
+func payloadBundle(t *testing.T, nonce, height uint64, payloadSize int) *action.Bundle {
+	t.Helper()
+	se, err := action.SignedTransfer(identityset.Address(1).String(), identityset.PrivateKey(2), nonce, big.NewInt(1), make([]byte, payloadSize), 21000, big.NewInt(1))
+	require.NoError(t, err)
+	b := action.NewBundle()
+	require.NoError(t, b.Add(se))
+	b.SetTargetBlockHeight(height)
+	return b
+}
+
+func TestBundlePoolBundleByteBoundary(t *testing.T) {
+	bp := NewBundlePool(genesis.Default)
+	payloadSize := defaultMaxBundleBytes - 1024
+	b := payloadBundle(t, 1, 1, payloadSize)
+	payloadSize += defaultMaxBundleBytes - b.ByteSize() - len("at-limit")
+	b = payloadBundle(t, 1, 1, payloadSize)
+	require.Equal(t, defaultMaxBundleBytes, b.ByteSize()+len("at-limit"))
+	require.NoError(t, bp.AddBundle(context.Background(), identityset.Address(2), "at-limit", b))
+	b = payloadBundle(t, 2, 1, payloadSize+1)
+	require.Equal(t, defaultMaxBundleBytes+1, b.ByteSize()+len("at-limit"))
+	require.ErrorIs(t, bp.AddBundle(context.Background(), identityset.Address(2), "at-limit", b), ErrBundleTooLarge)
+	require.Equal(t, defaultMaxBundleBytes, bp.totalBytes)
+}
+
+func TestBundlePoolByteBoundsAndAccounting(t *testing.T) {
+	ctx, sender := context.Background(), identityset.Address(2)
+	bp := NewBundlePool(genesis.Default)
+	require.ErrorIs(t, bp.AddBundle(ctx, sender, "too-big", payloadBundle(t, 0, 1, defaultMaxBundleBytes)), ErrBundleTooLarge)
+	require.Zero(t, bp.totalBytes)
+	var total int
+	for i := 0; i < 32; i++ {
+		b := payloadBundle(t, uint64(i), uint64(i+1), defaultMaxBundleBytes-1024)
+		require.NoError(t, bp.AddBundle(ctx, identityset.Address(i%4), fmt.Sprint(i), b))
+		total += b.ByteSize() + len(fmt.Sprint(i))
+	}
+	require.Equal(t, total, bp.totalBytes)
+	b := payloadBundle(t, 99, 40, defaultMaxBundleBytes-1024)
+	require.ErrorIs(t, bp.AddBundle(ctx, sender, "pool-full", b), ErrBundlePoolFull)
+	require.Equal(t, total, bp.totalBytes)
+	require.NoError(t, bp.DeleteBundle("0"))
+	require.NoError(t, bp.AddBundle(ctx, sender, "pool-full", b))
+	blk := newTestBlock(t, 10)
+	require.NoError(t, bp.ReceiveBlock(&blk))
+	blk = newTestBlock(t, 35) // prune skipped heights after the initial ReceiveBlock
+	require.NoError(t, bp.ReceiveBlock(&blk))
+	require.Equal(t, b.ByteSize()+len("pool-full"), bp.totalBytes)
+	require.Equal(t, map[string]int{sender.String(): 1}, bp.senderCounts)
+	require.Len(t, bp.targetHeightToBundles, 1)
+	require.Len(t, bp.uuids, 1)
+	require.Equal(t, 1, bp.Size())
+	require.NoError(t, bp.DeleteBundle("pool-full"))
+	require.Zero(t, bp.totalBytes)
+	require.Empty(t, bp.senderCounts)
+	require.NoError(t, bp.AddBundle(ctx, sender, "reset", newTestBundle(t, 1, 40)))
+	bp.Reset()
+	require.Zero(t, bp.totalBytes)
+	require.Empty(t, bp.senderCounts)
+	require.Empty(t, bp.uuids)
+	require.Empty(t, bp.targetHeightToBundles)
+	require.NoError(t, bp.AddBundle(ctx, sender, "reset", newTestBundle(t, 1, 1)))
+}
+
+func TestBundlePoolRejectsBlobs(t *testing.T) {
+	for _, sidecarOnly := range []bool{false, true} {
+		hashes, sidecar := []common.Hash{{1}}, (*types.BlobTxSidecar)(nil)
+		if sidecarOnly {
+			hashes, sidecar = nil, &types.BlobTxSidecar{}
+		}
+		elp := (&action.EnvelopeBuilder{}).SetTxType(action.BlobTxType).
+			SetGasLimit(21000).SetBlobTxData(uint256.NewInt(1), hashes, sidecar).
+			SetAction(action.NewTransfer(big.NewInt(1), identityset.Address(1).String(), nil)).Build()
+		se, err := action.Sign(elp, identityset.PrivateKey(2))
+		require.NoError(t, err)
+		b := action.NewBundle()
+		require.NoError(t, b.Add(se))
+		b.SetTargetBlockHeight(1)
+		bp := NewBundlePool(genesis.Default)
+		bp.SetValidator(func(context.Context, *action.SealedEnvelope) error { t.Fatal("blob reached validator"); return nil })
+		require.ErrorContains(t, bp.AddBundle(context.Background(), identityset.Address(2), "blob", b), "blob transactions")
+		require.Zero(t, bp.Size())
+		require.Zero(t, bp.totalBytes)
+		require.Empty(t, bp.senderCounts)
+	}
+}
+
+func TestBundlePoolAnonymousSenderDoesNotConsumeQuota(t *testing.T) {
+	zero, err := address.FromString(address.ZeroAddress)
+	require.NoError(t, err)
+	for _, sender := range []address.Address{nil, zero} {
+		t.Run(fmt.Sprint(sender), func(t *testing.T) {
+			ctx := context.Background()
+			bp := NewBundlePool(genesis.Default)
+			// Reuse a signer's transaction across target heights.
+			for i := 1; i <= defaultMaxBundlesPerSender+1; i++ {
+				require.NoError(t, bp.AddBundle(ctx, sender, fmt.Sprint(i), newTestBundle(t, 1, uint64(i))))
+			}
+			require.Empty(t, bp.senderCounts)
+			// The signer still has their full authenticated quota.
+			signer := identityset.Address(2)
+			for i := 1; i <= defaultMaxBundlesPerSender; i++ {
+				require.NoError(t, bp.AddBundle(ctx, signer, fmt.Sprintf("signer-%d", i), newTestBundle(t, 2, uint64(i))))
+			}
+			require.ErrorIs(t, bp.AddBundle(ctx, signer, "overflow", newTestBundle(t, 2, 17)), ErrBundlePoolFull)
+			// Anonymous ingress is still bounded by the per-height cap.
+			for i := 0; i < defaultMaxBundlesPerHeight; i++ {
+				require.NoError(t, bp.AddBundle(ctx, sender, fmt.Sprintf("height-%d", i), newTestBundle(t, uint64(i), 50)))
+			}
+			require.ErrorIs(t, bp.AddBundle(ctx, sender, "height-overflow", newTestBundle(t, 99, 50)), ErrBundlePoolFull)
+			require.NoError(t, bp.DeleteBundle("1"))
+			require.Equal(t, map[string]int{signer.String(): defaultMaxBundlesPerSender}, bp.senderCounts)
+			blk := newTestBlock(t, 50)
+			require.NoError(t, bp.ReceiveBlock(&blk))
+			require.Empty(t, bp.senderCounts)
+			require.Zero(t, bp.totalBytes)
+		})
+	}
+}
+
+func TestBundlePoolRollbackGasBoundary(t *testing.T) {
+	g := genesis.TestDefault()
+	budget := g.BlockGasLimitByHeight(1) / 10
+	for _, gas := range []uint64{budget, budget + 1} {
+		t.Run(fmt.Sprint(gas), func(t *testing.T) {
+			bp := NewBundlePool(g)
+			validated := false
+			bp.SetValidator(func(context.Context, *action.SealedEnvelope) error {
+				validated = true
+				return nil
+			})
+			act, err := action.SignedTransfer(identityset.Address(1).String(), identityset.PrivateKey(2), 1, big.NewInt(1), nil, gas, big.NewInt(1))
+			require.NoError(t, err)
+			b := action.NewBundle()
+			require.NoError(t, b.Add(act))
+			b.SetTargetBlockHeight(1)
+			err = bp.AddBundle(context.Background(), nil, "boundary", b)
+			if gas == budget {
+				require.NoError(t, err)
+				require.True(t, validated)
+			} else {
+				require.ErrorIs(t, err, ErrBundleTooLarge)
+				require.False(t, validated)
+				require.Zero(t, bp.Size())
+				require.Zero(t, bp.totalBytes)
+			}
+		})
+	}
+}
+
+// Invalid signatures must not hide cheap admission failures on public ingress.
+func TestBundlePool_CheapChecksBeforeSignature(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(*BundlePool, *action.Bundle)
+		want  error
+	}{
+		{"past height", func(bp *BundlePool, b *action.Bundle) { b.SetTargetBlockHeight(0) }, ErrBundleTargetHeight},
+		{"future height", func(bp *BundlePool, b *action.Bundle) { b.SetTargetBlockHeight(DefaultMaxBundleLookahead + 1) }, ErrBundleTargetHeight},
+		{"duplicate hash", func(bp *BundlePool, b *action.Bundle) { bp.metas[b.Hash()] = &meta{} }, ErrBundleExists},
+		{"duplicate uuid", func(bp *BundlePool, b *action.Bundle) { bp.uuids["test"] = b.Hash() }, ErrBundleUUIDExists},
+		{"height cap", func(bp *BundlePool, b *action.Bundle) {
+			for i := 0; i < defaultMaxBundlesPerHeight; i++ {
+				bp.targetHeightToBundles[1] = append(bp.targetHeightToBundles[1], b.Hash())
+			}
+		}, ErrBundlePoolFull},
+		{"byte cap", func(bp *BundlePool, b *action.Bundle) { bp.totalBytes = defaultMaxBundlePoolBytes }, ErrBundlePoolFull},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bp := NewBundlePool(genesis.TestDefault())
+			envelope := (&action.EnvelopeBuilder{}).SetNonce(1).SetGasLimit(21000).SetGasPrice(big.NewInt(1)).SetAction(action.NewTransfer(big.NewInt(1), identityset.Address(1).String(), nil)).Build()
+			invalid := action.FakeSeal(envelope, identityset.PrivateKey(2).PublicKey())
+			require.Error(t, invalid.VerifySignature())
+			b := action.NewBundle()
+			require.NoError(t, b.Add(invalid))
+			b.SetTargetBlockHeight(1)
+			tc.setup(bp, b)
+			require.ErrorIs(t, bp.AddBundle(context.Background(), nil, "test", b), tc.want)
+		})
+	}
+}
+
+func TestBundlePoolUUIDOwnership(t *testing.T) {
+	bp := NewBundlePool(genesis.Default)
+	b := newTestBundle(t, 1, 1)
+	require.ErrorIs(t, bp.AddBundle(context.Background(), nil, strings.Repeat("x", 65), b), ErrBundleTooLarge)
+	require.Zero(t, bp.totalBytes)
+	backing := strings.Repeat("x", 4<<20)
+	uuid := backing[100:102]
+	require.NoError(t, bp.AddBundle(context.Background(), nil, uuid, b))
+	m := bp.metas[b.Hash()]
+	require.Equal(t, uuid, m.uuid)
+	require.False(t, unsafe.StringData(uuid) == unsafe.StringData(m.uuid))
+	for key := range bp.uuids {
+		require.False(t, unsafe.StringData(uuid) == unsafe.StringData(key))
+	}
+	require.Equal(t, b.ByteSize()+len(uuid), m.bytes)
+	require.Equal(t, m.bytes, bp.totalBytes)
+	require.NoError(t, bp.DeleteBundle(uuid))
+	require.Zero(t, bp.totalBytes)
+	require.NoError(t, bp.AddBundle(context.Background(), nil, strings.Repeat("x", 64), b))
 }

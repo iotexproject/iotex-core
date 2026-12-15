@@ -178,3 +178,38 @@ func TestFilterThrottlesSustainedBlockRequests(t *testing.T) {
 type filterAllSubscriber struct{ dummySubscriber }
 
 func (f *filterAllSubscriber) Filter(iotexrpc.MessageType, proto.Message, int) bool { return false }
+
+func TestPendingQueueByteBudget(t *testing.T) {
+	for _, tc := range []struct {
+		typ   iotexrpc.MessageType
+		queue string
+	}{{iotexrpc.MessageType_BLOCK, blockQ}, {iotexrpc.MessageType_CONSENSUS, consensusQ}} {
+		t.Run(tc.queue, func(t *testing.T) {
+			handled := make(chan struct{}, 10)
+			m := newMsgQueueMgr(msgQueueConfig{blockChanSize: 1000, consensusSize: 1000}, func(*message) { handled <- struct{}{} })
+			pb := &iotextypes.ConsensusMessage{Endorsement: &iotextypes.Endorsement{Signature: make([]byte, maxQueueBytes/2)}}
+			msg := &message{ctx: context.Background(), msgType: tc.typ, msg: pb}
+			sub := &dummySubscriber{}
+			require.True(t, m.Queue(msg, sub))
+			require.False(t, m.Queue(msg, sub), "byte limit applies before count limit")
+			require.Equal(t, proto.Size(pb), m.pendingBytes[m.queues[tc.queue]])
+			require.NoError(t, m.Start(context.Background()))
+			<-handled
+			require.True(t, m.Queue(msg, sub), "dequeue releases byte reservation")
+			<-handled
+			require.NoError(t, m.Stop(context.Background()))
+			require.Zero(t, m.pendingBytes[m.queues[tc.queue]])
+		})
+	}
+}
+
+func TestQueueByteReservationReleasedOnCountDrop(t *testing.T) {
+	m := newMsgQueueMgr(msgQueueConfig{blockChanSize: 1}, func(*message) {})
+	msg := &message{ctx: context.Background(), msgType: iotexrpc.MessageType_BLOCK, msg: &iotextypes.Block{Header: &iotextypes.BlockHeader{Signature: []byte("signature")}}}
+	sub := &dummySubscriber{}
+	require.True(t, m.Queue(msg, sub))
+	for range 3 {
+		require.False(t, m.Queue(msg, sub))
+	}
+	require.Equal(t, proto.Size(msg.msg), m.pendingBytes[m.queues[blockQ]])
+}

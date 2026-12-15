@@ -27,8 +27,8 @@ import (
 	"github.com/iotexproject/iotex-core/v2/api"
 	"github.com/iotexproject/iotex-core/v2/chainservice"
 	"github.com/iotexproject/iotex-core/v2/config"
+	"github.com/iotexproject/iotex-core/v2/consensus/scheme"
 	"github.com/iotexproject/iotex-core/v2/dispatcher"
-	"github.com/iotexproject/iotex-core/v2/ioswarm"
 	"github.com/iotexproject/iotex-core/v2/p2p"
 	"github.com/iotexproject/iotex-core/v2/pkg/ha"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
@@ -36,7 +36,6 @@ import (
 	"github.com/iotexproject/iotex-core/v2/pkg/routine"
 	"github.com/iotexproject/iotex-core/v2/pkg/util/httputil"
 	"github.com/iotexproject/iotex-core/v2/server/itx/nodestats"
-	"github.com/iotexproject/iotex-core/v2/state/factory"
 )
 
 // Server is the iotex server instance containing all components.
@@ -49,9 +48,9 @@ type Server struct {
 	dispatcher           dispatcher.Dispatcher
 	nodeStats            *nodestats.NodeStats
 	pauseMgr             *PauseMgr
-	ioswarmCoord         *ioswarm.Coordinator
 	initializedSubChains map[uint32]bool
 	mutex                sync.RWMutex
+	producerKeysMu       sync.Mutex
 	subModuleCancel      context.CancelFunc
 }
 
@@ -75,6 +74,10 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 		// TODO: support more types of messages
 		switch pb := msg.(type) {
 		case *iotextypes.Action:
+			// untrusted gossip: bound decimal fields before they are parsed
+			if err := action.ValidateProtoDecimalLengths(pb); err != nil {
+				return "", err
+			}
 			act, err := actionDeserializer.ActionToSealedEnvelope(pb)
 			if err != nil {
 				return "", err
@@ -95,6 +98,7 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 		return nil, errors.Wrap(err, "fail to create dispatcher")
 	}
 
+	var cs *chainservice.ChainService
 	var p2pAgent p2p.Agent
 	switch cfg.Consensus.Scheme {
 	case config.StandaloneScheme:
@@ -104,7 +108,32 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 			cfg.Network,
 			cfg.Chain.ID,
 			cfg.Genesis.Hash(),
-			dispatcher.ValidateMessage,
+			func(msg proto.Message) (bool, error) {
+				if pb, ok := msg.(*iotextypes.ConsensusMessage); ok && cs != nil {
+					if err := cs.ValidateConsensusBroadcast(pb); err != nil {
+						if errors.Is(err, chainservice.ErrConsensusMessageCommitted) ||
+							errors.Is(err, chainservice.ErrConsensusProposalUnauthenticated) ||
+							errors.Is(err, scheme.ErrDuplicateConsensusBroadcast) {
+							return true, nil
+						}
+						return false, err
+					}
+				}
+				if pb, ok := msg.(*iotextypes.Block); ok {
+					if cs == nil {
+						return true, nil
+					}
+					if err := cs.ValidateBlockBroadcast(pb); err != nil {
+						// Sync lag or a repeated header does not identify a bad publisher.
+						// Ignore without queueing or relaying; sync can fetch the genuine body.
+						if errors.Is(err, chainservice.ErrBlockParentUnavailable) || errors.Is(err, chainservice.ErrBlockAlreadySeen) {
+							return true, nil
+						}
+						return false, err
+					}
+				}
+				return dispatcher.ValidateMessage(msg)
+			},
 			dispatcher.HandleBroadcast,
 			dispatcher.HandleTell,
 			p2p.WithUnifiedTopicHelper(func(height uint64) bool {
@@ -115,7 +144,6 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 	}
 	chains := make(map[uint32]*chainservice.ChainService)
 	apiServers := make(map[uint32]*api.ServerV2)
-	var cs *chainservice.ChainService
 	builder := chainservice.NewBuilder(cfg, opts...)
 	builder.SetP2PAgent(p2pAgent)
 	rpcStats := nodestats.NewAPILocalStats()
@@ -155,90 +183,61 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 	}
 	// Setup sub-chain starter
 	// TODO: sub-chain infra should use main-chain API instead of protocol directly
-
-	// IOSwarm coordinator (optional)
-	if cfg.IOSwarm.Enabled {
-		var coordOpts []ioswarm.Option
-		// On-chain reward settlement (optional)
-		log.L().Info("IOSwarm: reward config",
-			zap.String("rewardContract", cfg.IOSwarm.RewardContract),
-			zap.Bool("hasSignerKey", cfg.IOSwarm.RewardSignerKey != ""),
-			zap.String("rewardRpcUrl", cfg.IOSwarm.RewardRPCURL))
-		if cfg.IOSwarm.RewardContract != "" {
-			settler, err := ioswarm.NewOnChainSettler(cfg.IOSwarm, log.L())
-			if err != nil {
-				log.L().Warn("IOSwarm: failed to create on-chain settler", zap.Error(err))
-			} else if settler != nil {
-				coordOpts = append(coordOpts, ioswarm.WithRewardSettler(settler))
-				log.L().Info("IOSwarm: on-chain reward settlement enabled",
-					zap.String("contract", cfg.IOSwarm.RewardContract))
-			} else {
-				log.L().Warn("IOSwarm: settler is nil (rewardSignerKey may be empty)",
-					zap.String("contract", cfg.IOSwarm.RewardContract),
-					zap.Bool("hasSignerKey", cfg.IOSwarm.RewardSignerKey != ""))
-			}
-		} else {
-			log.L().Info("IOSwarm: on-chain reward settlement disabled (no rewardContract)")
-		}
-		svr.ioswarmCoord = ioswarm.NewCoordinator(
-			cfg.IOSwarm,
-			ioswarm.NewActPoolAdapter(cs.ActionPool(), cs.Blockchain()),
-			ioswarm.NewStateReaderAdapter(cs.StateFactory(), cs.Blockchain(), cfg.Genesis),
-			coordOpts...,
-		)
-		// Subscribe to block events for shadow comparison
-		if err := cs.Blockchain().AddSubscriber(svr.ioswarmCoord); err != nil {
-			log.L().Warn("IOSwarm: failed to subscribe to blocks (shadow comparison disabled)", zap.Error(err))
-		}
-		// Wire state diff callback for L4 agent support
-		ioswarm.SetupStateDiffCallback(cs.StateFactory(), svr.ioswarmCoord)
-	}
-
 	return &svr, nil
 }
 
 // Start starts the server
-func (s *Server) Start(ctx context.Context) error {
+func (s *Server) Start(ctx context.Context) (err error) {
+	var started []func(context.Context) error
 	cctx, cancel := context.WithCancel(ctx)
 	s.subModuleCancel = cancel
-	for id, cs := range s.chainservices {
+	defer func() {
+		if err == nil {
+			return
+		}
+		cancel()
+		for i := len(started) - 1; i >= 0; i-- {
+			if stopErr := started[i](context.WithoutCancel(ctx)); stopErr != nil {
+				log.L().Error("Failed to stop component after startup error.", zap.Error(stopErr))
+			}
+		}
+	}()
+	for id, cs := range s.chainServicesSnapshot() {
 		if err := cs.Start(cctx); err != nil {
 			return errors.Wrap(err, "error when starting blockchain")
 		}
-		if as, ok := s.apiServers[id]; ok {
+		started = append(started, cs.Stop)
+		if as := s.APIServer(id); as != nil {
 			if err := as.Start(cctx); err != nil {
 				return errors.Wrapf(err, "failed to start api server for chain %d", id)
 			}
+			started = append(started, as.Stop)
 		}
 	}
 	if err := s.p2pAgent.Start(cctx); err != nil {
 		return errors.Wrap(err, "error when starting P2P agent")
 	}
+	started = append(started, s.p2pAgent.Stop)
 	if err := s.dispatcher.Start(cctx); err != nil {
 		return errors.Wrap(err, "error when starting dispatcher")
 	}
+	started = append(started, s.dispatcher.Stop)
 	if err := s.nodeStats.Start(cctx); err != nil {
 		return errors.Wrap(err, "error when starting node stats")
 	}
-	if s.ioswarmCoord != nil {
-		if err := s.ioswarmCoord.Start(cctx); err != nil {
-			// Non-fatal for the node; unhook the coordinator from block commits.
-			log.L().Error("IOSwarm coordinator failed to start, IOSwarm is disabled on this node", zap.Error(err))
-			factory.SetDiffCallback(s.rootChainService.StateFactory(), nil)
-			s.ioswarmCoord = nil
-		}
-	}
+	started = append(started, s.nodeStats.Stop)
 	return nil
 }
 
 // Stop stops the server
 func (s *Server) Stop(ctx context.Context) error {
-	defer s.subModuleCancel()
-	if s.ioswarmCoord != nil {
-		s.ioswarmCoord.Stop()
+	if s.subModuleCancel != nil {
+		defer s.subModuleCancel()
 	}
-	if err := s.nodeStats.Stop(ctx); err != nil {
-		return errors.Wrap(err, "error when stopping node stats")
+	if s.nodeStats != nil {
+		if err := s.nodeStats.Stop(ctx); err != nil {
+			return errors.Wrap(err, "error when stopping node stats")
+		}
 	}
 	if err := s.p2pAgent.Stop(ctx); err != nil {
 		// notest
@@ -248,8 +247,8 @@ func (s *Server) Stop(ctx context.Context) error {
 		// notest
 		return errors.Wrap(err, "error when stopping dispatcher")
 	}
-	for id, cs := range s.chainservices {
-		if as, ok := s.apiServers[id]; ok {
+	for id, cs := range s.chainServicesSnapshot() {
+		if as := s.APIServer(id); as != nil {
 			if err := as.Stop(ctx); err != nil {
 				return errors.Wrapf(err, "error when stopping api server")
 			}
@@ -294,6 +293,12 @@ func (s *Server) Config() config.Config {
 
 // UpdateProducerKeys refreshes the root chain producer keys in memory and updates the cached config copy.
 func (s *Server) UpdateProducerKeys(keys []crypto.PrivateKey) ([]string, error) {
+	s.producerKeysMu.Lock()
+	defer s.producerKeysMu.Unlock()
+	return s.updateProducerKeys(keys)
+}
+
+func (s *Server) updateProducerKeys(keys []crypto.PrivateKey) ([]string, error) {
 	if err := s.rootChainService.UpdateProducerKeys(keys); err != nil {
 		return nil, err
 	}
@@ -431,4 +436,14 @@ func StartServer(ctx context.Context, svr *Server, probeSvr *probe.Server, cfg c
 			log.L().Panic("Failed to turn off probe server.", zap.Error(err))
 		}
 	}
+}
+
+func (s *Server) chainServicesSnapshot() map[uint32]*chainservice.ChainService {
+	s.mutex.RLock()
+	defer s.mutex.RUnlock()
+	services := make(map[uint32]*chainservice.ChainService, len(s.chainservices))
+	for id, cs := range s.chainservices {
+		services[id] = cs
+	}
+	return services
 }

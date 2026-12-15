@@ -589,7 +589,7 @@ func Test_blockDAO_PutBlock(t *testing.T) {
 		blockStore: store,
 	}
 	ctx := genesis.WithGenesisContext(context.Background(), genesis.TestDefault())
-	blk, err := block.NewTestingBuilder().SignAndBuild(identityset.PrivateKey(1))
+	blk, err := block.NewTestingBuilder().SetHeight(1).SignAndBuild(identityset.PrivateKey(1))
 	r.NoError(err)
 	t.Run("FailedToPutBlockToBlockStore", func(t *testing.T) {
 		store.EXPECT().PutBlock(gomock.Any(), gomock.Any()).Return(errors.New(t.Name())).Times(1)
@@ -601,6 +601,7 @@ func Test_blockDAO_PutBlock(t *testing.T) {
 
 	t.Run("FailedToPutBlockToIndexer", func(t *testing.T) {
 		store.EXPECT().PutBlock(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+		indexer.EXPECT().Height().Return(uint64(0), nil)
 		indexer.EXPECT().PutBlock(gomock.Any(), gomock.Any()).Return(errors.New(t.Name())).Times(1)
 		err = dao.PutBlock(ctx, &blk)
 
@@ -609,6 +610,7 @@ func Test_blockDAO_PutBlock(t *testing.T) {
 
 	t.Run("Success", func(t *testing.T) {
 		store.EXPECT().PutBlock(gomock.Any(), gomock.Any()).Return(nil).Times(1)
+		indexer.EXPECT().Height().Return(uint64(0), nil)
 		indexer.EXPECT().PutBlock(gomock.Any(), gomock.Any()).Return(nil).Times(1)
 
 		err := dao.PutBlock(ctx, &blk)
@@ -876,8 +878,8 @@ func TestBlockDAO(t *testing.T) {
 		require.NoError(err)
 		require.EqualValues(len(blks), height)
 
-		// commit an existing block
-		require.Equal(filedao.ErrAlreadyExist, dao.PutBlock(ctx, blks[2]))
+		// FileDAO rejects an existing block; BlockDAO handles retries separately.
+		require.ErrorIs(dao.PutBlock(ctx, blks[2]), filedao.ErrAlreadyExist)
 
 		// check non-exist block
 		h, err := dao.GetBlockHash(5)

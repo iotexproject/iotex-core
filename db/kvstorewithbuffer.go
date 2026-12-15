@@ -200,13 +200,9 @@ func (kvb *kvStoreWithBuffer) MustDelete(ns string, key []byte) {
 
 func (kvb *kvStoreWithBuffer) Filter(ns string, cond Condition, minKey, maxKey []byte) ([][]byte, [][]byte, error) {
 	fk, fv, err := kvb.store.Filter(ns, cond, minKey, maxKey)
-	if err != nil {
-		return fk, fv, err
+	if err != nil && errors.Cause(err) != ErrNotExist && errors.Cause(err) != ErrBucketNotExist {
+		return nil, nil, err
 	}
-
-	// filter the entries in buffer
-	checkMin := len(minKey) > 0
-	checkMax := len(maxKey) > 0
 	for i := 0; i < kvb.buffer.Size(); i++ {
 		entry, err := kvb.buffer.Entry(i)
 		if err != nil {
@@ -216,37 +212,27 @@ func (kvb *kvStoreWithBuffer) Filter(ns string, cond Condition, minKey, maxKey [
 			continue
 		}
 		k, v := entry.Key(), entry.Value()
-
-		if checkMin && bytes.Compare(k, minKey) == -1 {
+		if len(minKey) > 0 && bytes.Compare(k, minKey) < 0 {
 			continue
 		}
-		if checkMax && bytes.Compare(k, maxKey) == 1 {
+		if len(maxKey) > 0 && bytes.Compare(k, maxKey) > 0 {
 			continue
 		}
-
-		if cond(k, v) {
-			switch entry.WriteType() {
-			case batch.Put:
-				// if DB contains the same key, that should be obsoleted
-				for i := range fk {
-					if bytes.Equal(fk[i], k) {
-						fk = append(fk[:i], fk[i+1:]...)
-						fv = append(fv[:i], fv[i+1:]...)
-						break
-					}
-				}
-				fk = append(fk, k)
-				fv = append(fv, v)
-			case batch.Delete:
-				for i := range fk {
-					if bytes.Equal(fk[i], k) {
-						fk = append(fk[:i], fk[i+1:]...)
-						fv = append(fv[:i], fv[i+1:]...)
-						break
-					}
-				}
+		// Every buffered write supersedes the previous value for its key.
+		for j := range fk {
+			if bytes.Equal(fk[j], k) {
+				fk = append(fk[:j], fk[j+1:]...)
+				fv = append(fv[:j], fv[j+1:]...)
+				break
 			}
 		}
+		if entry.WriteType() == batch.Put && cond(k, v) {
+			fk = append(fk, k)
+			fv = append(fv, v)
+		}
+	}
+	if len(fk) == 0 {
+		return fk, fv, err
 	}
 	return fk, fv, nil
 }

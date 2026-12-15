@@ -112,7 +112,6 @@ type (
 		CommitContracts() error
 		Logs() []*action.Log
 		TransactionLogs() []*action.TransactionLog
-		AccessedSlots() map[common.Address][]common.Hash
 		clear()
 		Error() error
 	}
@@ -391,6 +390,8 @@ func ExecuteContract(
 		}
 	}
 
+	// only observes, see observeOriginWrittenBack
+	observeOriginWrittenBack(ctx, stateDB, ps)
 	if err := stateDB.CommitContracts(); err != nil {
 		return nil, nil, errors.Wrap(err, "failed to commit contracts to underlying db")
 	}
@@ -484,13 +485,16 @@ func NewSlotReader(ctx context.Context, sm protocol.StateManager) (*SlotReader, 
 	return &SlotReader{db: db}, nil
 }
 
-// GetSlot returns the 32-byte value stored at (contract, key). Never
-// panics: unset slots return a zero-filled slice. key must be 32 bytes;
+// GetSlot returns the 32-byte value stored at (contract, key). Unset
+// slots return a zero-filled slice with no error. key must be 32 bytes;
 // shorter keys are left-padded, longer keys are truncated to the last 32
 // bytes (matching common.BytesToHash).
-func (r *SlotReader) GetSlot(contract address.Address, key []byte) []byte {
+func (r *SlotReader) GetSlot(contract address.Address, key []byte) ([]byte, error) {
 	res := r.db.GetState(common.BytesToAddress(contract.Bytes()), common.BytesToHash(key))
-	return res[:]
+	if err := r.db.Error(); err != nil {
+		return nil, err
+	}
+	return res[:], nil
 }
 
 // ReadContractCode reads contract's code
@@ -693,7 +697,15 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 		g            = evmParams.genesis
 		remainingGas = evmParams.gas
 		chainConfig  = evmParams.chainConfig
+		rules        = chainConfig.Rules(evmParams.context.BlockNumber, g.IsSumatra(blockHeight), evmParams.context.Time)
 	)
+	// Prepare the access list before this tx writes any state, so that journal
+	// entries refer to the active list. The deposit below does not read or touch
+	// the access list of the statedb adapter that the EVM charges gas from, so
+	// gas and state are unchanged.
+	if rules.IsBerlin {
+		stateDB.Prepare(rules, evmParams.txCtx.Origin, evmParams.context.Coinbase, evmParams.contract, vm.ActivePrecompiles(rules), evmParams.accessList)
+	}
 	if err := securityDeposit(evmParams, stateDB, gasLimit); err != nil {
 		log.T(ctx).Warn("unexpected error: not enough security deposit", zap.Error(err),
 			log.Hex("actionHash", evmParams.actionCtx.ActionHash[:]))
@@ -705,6 +717,9 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 	)
 	evm := vm.NewEVM(evmParams.context, stateDB, chainConfig, evmParams.evmConfig)
 	evm.SetTxContext(evmParams.txCtx)
+	// bound the scrypt precompile on API simulations and on blocks this node
+	// produces; block validation and sync keep the stock precompile
+	scrypt := guardScrypt(ctx, evm)
 	// during a traced simulation, register this EVM so the trace-timeout
 	// watchdog can abort opcode execution (see TraceCanceller); never set on
 	// the consensus path
@@ -733,11 +748,6 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 	traceGasChange(remainingGas, remainingGas-intriGas, tracing.GasChangeTxIntrinsicGas)
 	remainingGas -= intriGas
 
-	// Set up the initial access list
-	rules := chainConfig.Rules(evm.Context.BlockNumber, g.IsSumatra(evmParams.blkCtx.BlockHeight), evmParams.context.Time)
-	if rules.IsBerlin {
-		stateDB.Prepare(rules, evmParams.txCtx.Origin, evmParams.context.Coinbase, evmParams.contract, vm.ActivePrecompiles(rules), evmParams.accessList)
-	}
 	if rules.IsPrague {
 		floorDataGas, err = action.FloorDataGas(evmParams.data)
 		if err != nil {
@@ -793,6 +803,13 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 
 		// process contract
 		ret, remainingGas, evmErr = evm.Call(executor, *evmParams.contract, evmParams.data, remainingGas, amount)
+	}
+	if scrypt.failsExecution() {
+		// in mint this producer leaves the action out of its block (other
+		// nodes still run it with the stock precompile when it comes in
+		// someone else's); a trace replay stops rather than go on from a
+		// state the chain never had
+		return nil, evmParams.gas, remainingGas, action.EmptyAddress, iotextypes.ReceiptStatus_Failure, errScryptOverBudget
 	}
 	if evmErr != nil {
 		log.T(ctx).Debug("evm error", zap.Error(evmErr), log.Hex("actionHash", evmParams.actionCtx.ActionHash[:]))
@@ -1008,56 +1025,6 @@ func SimulateExecution(
 	}()
 	retval, receipt, err = ExecuteContract(ctx, sm, ex)
 	return retval, receipt, err
-}
-
-// SimulateAndCollectAccessList runs a read-only EVM simulation and returns all
-// storage slots accessed during execution. This is used by the ioswarm coordinator
-// to discover which storage slots need to be prefetched for L3/L4 agents.
-func SimulateAndCollectAccessList(
-	ctx context.Context,
-	sm protocol.StateManager,
-	caller address.Address,
-	ex action.TxDataForSimulation,
-) (map[common.Address][]common.Hash, error) {
-	if err := ex.SanityCheck(); err != nil {
-		return nil, err
-	}
-	g := genesis.MustExtractGenesisContext(ctx)
-	bcCtx := protocol.MustGetBlockchainCtx(ctx)
-	ctx = protocol.WithActionCtx(
-		ctx,
-		protocol.ActionCtx{
-			Caller:     caller,
-			ActionHash: hash.Hash256b(byteutil.Must(proto.Marshal(ex.Proto()))),
-			ReadOnly:   true,
-		},
-	)
-	zeroAddr, err := address.FromString(address.ZeroAddress)
-	if err != nil {
-		return nil, err
-	}
-	ctx = protocol.WithFeatureCtx(protocol.WithBlockCtx(
-		ctx,
-		protocol.BlockCtx{
-			BlockHeight:    bcCtx.Tip.Height + 1,
-			BlockTimeStamp: bcCtx.Tip.Timestamp.Add(g.BlockInterval),
-			GasLimit:       g.BlockGasLimitByHeight(bcCtx.Tip.Height + 1),
-			Producer:       zeroAddr,
-			BaseFee:        protocol.CalcBaseFee(g.Blockchain, &bcCtx.Tip),
-			ExcessBlobGas:  protocol.CalcExcessBlobGas(bcCtx.Tip.ExcessBlobGas, bcCtx.Tip.BlobGasUsed),
-		},
-	))
-	stateDB, err := prepareStateDB(ctx, sm)
-	if err != nil {
-		return nil, err
-	}
-	ps, err := newParams(ctx, ex)
-	if err != nil {
-		return nil, err
-	}
-	// Run EVM — we ignore the return value/receipt, we only care about accessed slots
-	executeInEVM(ctx, ps, stateDB)
-	return stateDB.AccessedSlots(), nil
 }
 
 // ExtractRevertMessage extracts the revert message from the return value.

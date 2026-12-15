@@ -96,7 +96,7 @@ func TestDynamicFeeTx(t *testing.T) {
 				d := &block.Deserializer{}
 				blk := mustNoErr(d.SetEvmNetworkID(test.cfg.Chain.EVMNetworkID).FromBlockProto(resp.Blocks[0].Block))
 				baseFee := blk.BaseFee()
-				transfer := act.Envelope.Action().(*action.Transfer)
+				transfer := blockTransfer(r, blk, act)
 				r.Equal([]*action.TransactionLog{
 					{
 						Type:      iotextypes.TransactionLogType_NATIVE_TRANSFER,

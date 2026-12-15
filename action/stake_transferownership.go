@@ -9,7 +9,6 @@ import (
 	"bytes"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/pkg/errors"
@@ -113,7 +112,10 @@ func (ts *TransferStake) SanityCheck() error {
 
 // EthData returns the ABI-encoded data for converting to eth tx
 func (ts *TransferStake) EthData() ([]byte, error) {
-	voterEthAddr := common.BytesToAddress(ts.voterAddress.Bytes())
+	voterEthAddr, err := ethAddress(ts.voterAddress)
+	if err != nil {
+		return nil, err
+	}
 	data, err := _transferStakeMethod.Inputs.Pack(voterEthAddr, ts.bucketIndex, ts.payload)
 	if err != nil {
 		return nil, err

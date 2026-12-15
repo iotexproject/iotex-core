@@ -176,10 +176,8 @@ func safeBigInt(v *big.Int) *big.Int {
 // Sorted by identifier bytes, because the candidate center enumerates from a Go
 // map and the order reaches both PutState and the DelegateProfile bridge call.
 //
-// A per-delegate bridge read failure is
-// absorbed by the bridge itself: the affected delegate lands with
-// CommissionConfigured=false and rewarding uses the all-to-owner default. This
-// prevents one bad on-chain profile from halting every era boundary.
+// Absent or malformed profile data uses the all-to-owner default. Contract
+// reader errors abort the freeze before any candidate snapshot is written.
 //
 // Note what is deliberately absent: any materialized per-voter weight list.
 // The retired VoterWeightView had one, and freezing it meant the boundary

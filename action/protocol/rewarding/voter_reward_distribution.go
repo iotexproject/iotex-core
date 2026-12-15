@@ -384,10 +384,10 @@ func (p *Protocol) readVoterRewardDistributionState(
 	sm protocol.StateReader,
 ) (*voterRewardDistributionState, error) {
 	plan := &voterRewardDistributionPlan{}
-	if _, err := p.state(ctx, sm, state.VoterRewardDistributionPlanKey, plan); err != nil {
+	if _, err := p.iip59State(sm, state.VoterRewardDistributionPlanKey, plan); err != nil {
 		if errors.Is(err, state.ErrStateNotExist) {
 			progress := &voterRewardDistributionProgress{}
-			if _, progressErr := p.state(ctx, sm, state.VoterRewardDistributionProgressKey, progress); progressErr == nil {
+			if _, progressErr := p.iip59State(sm, state.VoterRewardDistributionProgressKey, progress); progressErr == nil {
 				return nil, errors.New("rewarding: voter reward distribution progress exists without a plan")
 			} else if !errors.Is(progressErr, state.ErrStateNotExist) {
 				return nil, progressErr
@@ -397,7 +397,7 @@ func (p *Protocol) readVoterRewardDistributionState(
 		return nil, err
 	}
 	progress := &voterRewardDistributionProgress{}
-	if _, err := p.state(ctx, sm, state.VoterRewardDistributionProgressKey, progress); err != nil {
+	if _, err := p.iip59State(sm, state.VoterRewardDistributionProgressKey, progress); err != nil {
 		if errors.Is(err, state.ErrStateNotExist) {
 			return nil, errors.New("rewarding: voter reward distribution plan exists without progress")
 		}
@@ -414,7 +414,7 @@ func (p *Protocol) writeVoterRewardDistributionState(
 	sm protocol.StateManager,
 	c *voterRewardDistributionState,
 ) error {
-	if err := p.putState(ctx, sm, state.VoterRewardDistributionPlanKey, voterRewardDistributionPlanFromState(c)); err != nil {
+	if err := p.putIIP59State(sm, state.VoterRewardDistributionPlanKey, voterRewardDistributionPlanFromState(c)); err != nil {
 		return err
 	}
 	return p.writeVoterRewardDistributionProgress(ctx, sm, c)
@@ -425,7 +425,7 @@ func (p *Protocol) writeVoterRewardDistributionProgress(
 	sm protocol.StateManager,
 	c *voterRewardDistributionState,
 ) error {
-	return p.putState(ctx, sm, state.VoterRewardDistributionProgressKey, voterRewardDistributionProgressFromState(c))
+	return p.putIIP59State(sm, state.VoterRewardDistributionProgressKey, voterRewardDistributionProgressFromState(c))
 }
 
 // deleteVoterRewardDistributionState removes both state entries. It is idempotent because
@@ -434,10 +434,10 @@ func (p *Protocol) deleteVoterRewardDistributionState(
 	ctx context.Context,
 	sm protocol.StateManager,
 ) error {
-	if err := p.deleteState(ctx, sm, state.VoterRewardDistributionProgressKey, &voterRewardDistributionProgress{}); err != nil {
+	if err := p.deleteIIP59State(sm, state.VoterRewardDistributionProgressKey, &voterRewardDistributionProgress{}); err != nil {
 		return err
 	}
-	return p.deleteState(ctx, sm, state.VoterRewardDistributionPlanKey, &voterRewardDistributionPlan{})
+	return p.deleteIIP59State(sm, state.VoterRewardDistributionPlanKey, &voterRewardDistributionPlan{})
 }
 
 // reportVoterRewardChunkFailure logs a failed distribution chunk at Error and counts

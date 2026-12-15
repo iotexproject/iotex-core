@@ -7,6 +7,7 @@ package dispatcher
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -94,9 +95,25 @@ func TestHandleTell(t *testing.T) {
 
 	for i := 0; i < 100; i++ {
 		for _, msg := range msgs {
-			d.HandleTell(ctx, defaultChainID, peer.AddrInfo{}, msg)
+			d.HandleTell(ctx, defaultChainID, peer.AddrInfo{ID: "peer1"}, msg)
 		}
 	}
+}
+
+func TestHandleTellDropsConsensus(t *testing.T) {
+	d := createDispatcher(t, defaultChainID).(*IotxDispatcher)
+	// Enable admission without starting workers so queue assertions are deterministic.
+	require.NoError(t, d.TurnOn())
+	t.Cleanup(func() { require.NoError(t, d.TurnOff()) })
+	ctx := context.Background()
+	msg := &iotextypes.ConsensusMessage{}
+	d.HandleTell(ctx, defaultChainID, peer.AddrInfo{ID: "peer1"}, msg)
+	require.Empty(t, d.queueMgr.queues[consensusQ])
+	require.Empty(t, d.EventAudit())
+	// Broadcast consensus still reaches the same queue.
+	d.HandleBroadcast(ctx, defaultChainID, "peer1", msg)
+	require.Len(t, d.queueMgr.queues[consensusQ], 1)
+	require.Same(t, msg, (<-d.queueMgr.queues[consensusQ]).msg)
 }
 
 func TestDispatcherV2(t *testing.T) {
@@ -161,7 +178,7 @@ func TestDispatcherV2(t *testing.T) {
 		// Test handle broadcast
 		cases := setTestCase()
 		for _, msg := range cases {
-			dsp.HandleTell(context.Background(), defaultChainID, peer.AddrInfo{}, msg)
+			dsp.HandleTell(context.Background(), defaultChainID, peer.AddrInfo{ID: "peer1"}, msg)
 		}
 		r.NoError(testutil.WaitUntil(100*time.Millisecond, time.Second, func() (bool, error) {
 			return dispatcherIsClean(dsp.(*IotxDispatcher)), nil
@@ -301,4 +318,83 @@ func TestHandleBroadcastDoesNotBlockOnRateLimit(t *testing.T) {
 	d.HandleBroadcast(ctx, defaultChainID, "peer1", &iotextypes.Actions{Actions: acts})
 	d.HandleBroadcast(ctx, defaultChainID, "peer1", &iotextypes.Action{SenderPubKey: []byte("same-sender")})
 	r.Less(time.Since(start), time.Second)
+}
+
+func TestActionsDeliveryBounds(t *testing.T) {
+	for _, broadcast := range []bool{false, true} {
+		t.Run(fmt.Sprint("broadcast=", broadcast), func(t *testing.T) {
+			dp, err := NewDispatcher(DefaultConfig, dummyVerificationFunc)
+			require.NoError(t, err)
+			d := dp.(*IotxDispatcher)
+			d.ratelimiter = NewRateLimiter(maxActionsPerMessage+1, 0, 1)
+			sub := &counterSubscriber{}
+			d.AddSubscriber(defaultChainID, sub)
+			require.NoError(t, d.Start(context.Background()))
+			defer func() { require.NoError(t, d.Stop(context.Background())) }()
+			send := func(acts []*iotextypes.Action) {
+				msg := &iotextypes.Actions{Actions: acts}
+				if broadcast {
+					d.HandleBroadcast(context.Background(), defaultChainID, "peer", msg)
+				} else {
+					d.HandleTell(context.Background(), defaultChainID, peer.AddrInfo{}, msg)
+				}
+			}
+			// Oversize is checked before inspecting any of the nil elements.
+			send(make([]*iotextypes.Action, maxActionsPerMessage+1))
+			require.Empty(t, d.EventAudit())
+			acts := make([]*iotextypes.Action, maxActionsPerMessage)
+			for i := range acts {
+				acts[i] = &iotextypes.Action{SenderPubKey: []byte("sender")}
+			}
+			send(acts)
+			require.Eventually(t, func() bool { return sub.action.Load() == 1 }, time.Second, time.Millisecond)
+			send([]*iotextypes.Action{{SenderPubKey: []byte("sender")}, {SenderPubKey: []byte("other")}})
+			expected := 1
+			if broadcast {
+				expected = 2
+			}
+			require.Equal(t, expected, d.EventAudit()[iotexrpc.MessageType_ACTIONS])
+			require.Eventually(t, func() bool { return sub.action.Load() == int32(expected) }, time.Second, time.Millisecond)
+		})
+	}
+}
+
+func TestHandleTellSharesSingleAndBatchActionBudget(t *testing.T) {
+	for _, batchFirst := range []bool{false, true} {
+		t.Run(fmt.Sprint("batchFirst=", batchFirst), func(t *testing.T) {
+			dp, err := NewDispatcher(DefaultConfig, dummyVerificationFunc)
+			require.NoError(t, err)
+			d := dp.(*IotxDispatcher)
+			d.ratelimiter = NewRateLimiter(10, 0, 2)
+			sub := &counterSubscriber{}
+			d.AddSubscriber(defaultChainID, sub)
+			ctx := context.Background()
+			require.NoError(t, d.Start(ctx))
+			defer func() { require.NoError(t, d.Stop(ctx)) }()
+			act := &iotextypes.Action{SenderPubKey: []byte("sender")}
+			batch := &iotextypes.Actions{Actions: []*iotextypes.Action{act, act}}
+			if batchFirst {
+				d.HandleTell(ctx, defaultChainID, peer.AddrInfo{ID: peer.ID("peer-a")}, batch)
+				d.HandleTell(ctx, defaultChainID, peer.AddrInfo{ID: peer.ID("peer-a")}, act)
+			} else {
+				d.HandleTell(ctx, defaultChainID, peer.AddrInfo{ID: peer.ID("peer-a")}, act)
+				d.HandleTell(ctx, defaultChainID, peer.AddrInfo{ID: peer.ID("peer-a")}, batch)
+			}
+			// Neither message form nor another pubkey gets past the peer budget.
+			d.HandleTell(ctx, defaultChainID, peer.AddrInfo{ID: peer.ID("peer-a")}, act)
+			d.HandleTell(ctx, defaultChainID, peer.AddrInfo{ID: peer.ID("peer-a")}, batch)
+			d.HandleTell(ctx, defaultChainID, peer.AddrInfo{ID: peer.ID("peer-a")}, &iotextypes.Action{SenderPubKey: []byte("other")})
+			audit := d.EventAudit()
+			require.Equal(t, 2, audit[iotexrpc.MessageType_ACTION]+audit[iotexrpc.MessageType_ACTIONS])
+			// Another authenticated peer has its own bucket, even for the same pubkey.
+			d.HandleTell(ctx, defaultChainID, peer.AddrInfo{ID: peer.ID("other-peer")}, act)
+			// Those unicasts have not spent the other sender's broadcast tokens.
+			d.HandleBroadcast(ctx, defaultChainID, "honest-peer", act)
+			d.HandleBroadcast(ctx, defaultChainID, "honest-peer", batch)
+			d.HandleBroadcast(ctx, defaultChainID, "honest-peer", act)
+			audit = d.EventAudit()
+			require.Equal(t, 5, audit[iotexrpc.MessageType_ACTION]+audit[iotexrpc.MessageType_ACTIONS])
+			require.Eventually(t, func() bool { return sub.action.Load() == 5 }, time.Second, time.Millisecond)
+		})
+	}
 }

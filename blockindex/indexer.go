@@ -206,6 +206,9 @@ func (x *blockIndexer) GetActionIndex(h []byte) (*ActionIndex, error) {
 	x.mutex.RLock()
 	defer x.mutex.RUnlock()
 
+	if len(h) != 32 {
+		return nil, errors.Wrapf(db.ErrInvalid, "invalid action hash length %d", len(h))
+	}
 	v, err := x.kvStore.Get(_actionToBlockHashNS, h[_hashOffset:])
 	if err != nil {
 		return nil, errors.Wrapf(err, "action hash %x not found", h)
@@ -260,7 +263,7 @@ func (x *blockIndexer) GetActionsByAddress(addrBytes hash.Hash160, start, count 
 	if start >= total {
 		return nil, errors.Wrapf(db.ErrInvalid, "start = %d >= total = %d", start, total)
 	}
-	if start+count > total {
+	if count > total-start {
 		count = total - start
 	}
 	return addr.Range(start, count)

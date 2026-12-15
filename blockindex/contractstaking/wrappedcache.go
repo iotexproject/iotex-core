@@ -22,7 +22,7 @@ type (
 		updatedBucketInfos    map[uint64]*bucketInfo
 		updatedBucketTypes    map[uint64]*BucketType
 		updatedCandidates     map[string]map[uint64]bool
-		propertyBucketTypeMap map[uint64]map[uint64]uint64
+		propertyBucketTypeMap map[string]map[uint64]uint64
 
 		mu              sync.RWMutex
 		base            stakingCache
@@ -47,7 +47,7 @@ func newWrappedCache(base stakingCache) *wrappedCache {
 		updatedBucketInfos:    make(map[uint64]*bucketInfo),
 		updatedBucketTypes:    make(map[uint64]*BucketType),
 		updatedCandidates:     make(map[string]map[uint64]bool),
-		propertyBucketTypeMap: make(map[uint64]map[uint64]uint64),
+		propertyBucketTypeMap: make(map[string]map[uint64]uint64),
 		mu:                    sync.RWMutex{},
 		base:                  base,
 	}
@@ -217,16 +217,17 @@ func (wc *wrappedCache) PutBucketType(id uint64, bt *BucketType) {
 	if oldBucketType != nil && oldId != id {
 		panic("bucket type with same amount and duration already exists")
 	}
-	if _, ok := wc.propertyBucketTypeMap[bt.Amount.Uint64()]; !ok {
-		wc.propertyBucketTypeMap[bt.Amount.Uint64()] = make(map[uint64]uint64)
+	amount := bt.Amount.String()
+	if _, ok := wc.propertyBucketTypeMap[amount]; !ok {
+		wc.propertyBucketTypeMap[amount] = make(map[uint64]uint64)
 	} else {
-		oldID, ok := wc.propertyBucketTypeMap[bt.Amount.Uint64()][bt.Duration]
+		oldID, ok := wc.propertyBucketTypeMap[amount][bt.Duration]
 		if ok && oldID != id {
 			panic("bucket type with same amount and duration already exists")
 		}
 	}
 	wc.updatedBucketTypes[id] = bt
-	wc.propertyBucketTypeMap[bt.Amount.Uint64()][bt.Duration] = id
+	wc.propertyBucketTypeMap[amount][bt.Duration] = id
 }
 
 func (wc *wrappedCache) PutBucketInfo(id uint64, bi *bucketInfo) {
@@ -275,12 +276,18 @@ func (wc *wrappedCache) Clone() stakingCache {
 		maps.Copy(updatedBuckets, buckets)
 		updatedCandidates[delegate] = updatedBuckets
 	}
+	propertyBucketTypeMap := make(map[string]map[uint64]uint64, len(wc.propertyBucketTypeMap))
+	for amount, durations := range wc.propertyBucketTypeMap {
+		propertyBucketTypeMap[amount] = maps.Clone(durations)
+	}
 	return &wrappedCache{
-		base:               wc.base.Clone(),
-		updatedBucketTypes: updatedBucketTypes,
-		updatedBucketInfos: updatedBucketInfos,
-		updatedCandidates:  updatedCandidates,
-		commitWithClone:    wc.commitWithClone,
+		totalBucketCount:      wc.totalBucketCount,
+		propertyBucketTypeMap: propertyBucketTypeMap,
+		base:                  wc.base.Clone(),
+		updatedBucketTypes:    updatedBucketTypes,
+		updatedBucketInfos:    updatedBucketInfos,
+		updatedCandidates:     updatedCandidates,
+		commitWithClone:       wc.commitWithClone,
 	}
 }
 
@@ -303,7 +310,7 @@ func (wc *wrappedCache) Commit(ctx context.Context, ca address.Address, sm proto
 	wc.updatedBucketInfos = make(map[uint64]*bucketInfo)
 	wc.updatedBucketTypes = make(map[uint64]*BucketType)
 	wc.updatedCandidates = make(map[string]map[uint64]bool)
-	wc.propertyBucketTypeMap = make(map[uint64]map[uint64]uint64)
+	wc.propertyBucketTypeMap = make(map[string]map[uint64]uint64)
 
 	return wc.base.Commit(ctx, ca, sm)
 }
@@ -320,7 +327,11 @@ func (wc *wrappedCache) DeleteBucketInfo(id uint64) {
 	if _, ok := wc.updatedBucketInfos[id]; !ok {
 		oldInfo, ok := wc.base.BucketInfo(id)
 		if ok {
-			wc.updatedCandidates[oldInfo.Delegate.String()][id] = true
+			delegate := oldInfo.Delegate.String()
+			if wc.updatedCandidates[delegate] == nil {
+				wc.updatedCandidates[delegate] = make(map[uint64]bool)
+			}
+			wc.updatedCandidates[delegate][id] = true
 		}
 	}
 	wc.updatedBucketInfos[id] = nil
@@ -333,8 +344,8 @@ func (wc *wrappedCache) MatchBucketType(amount *big.Int, duration uint64) (uint6
 }
 
 func (wc *wrappedCache) matchBucketType(amount *big.Int, duration uint64) (uint64, *BucketType) {
-	amountUint64 := amount.Uint64()
-	if amountMap, ok := wc.propertyBucketTypeMap[amountUint64]; ok {
+	amountKey := amount.String()
+	if amountMap, ok := wc.propertyBucketTypeMap[amountKey]; ok {
 		if id, ok := amountMap[duration]; ok {
 			if bt, ok := wc.updatedBucketTypes[id]; ok {
 				if bt != nil {

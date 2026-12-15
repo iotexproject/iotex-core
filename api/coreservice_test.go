@@ -671,9 +671,57 @@ func TestTraceTransaction(t *testing.T) {
 	require := require.New(t)
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
-	svr, bc, _, ap, cleanCallback := setupTestCoreService()
+	chainCfg := newConfig()
+	// Replaying a committed transaction requires historical parent state.
+	chainCfg.chain.HistoryIndexPath = t.TempDir()
+	svr, bc, _, ap, cleanCallback := setupTestCoreServiceWithConfig(chainCfg)
 	defer cleanCallback()
 	ctx := context.Background()
+	defer func() { require.NoError(bc.Stop(ctx)) }()
+	tsf, err := action.SignedExecution(identityset.Address(29).String(),
+		identityset.PrivateKey(29), 1, big.NewInt(0), testutil.TestGasLimit,
+		big.NewInt(testutil.TestGasPriceInt64), []byte{})
+	require.NoError(err)
+	tsfhash, err := tsf.Hash()
+
+	blk1Time := testutil.TimestampNow()
+	require.NoError(ap.Add(ctx, tsf))
+	blk, err := bc.MintNewBlock(blk1Time)
+	require.NoError(err)
+	require.NoError(bc.CommitBlock(blk))
+	cfg := &tracers.TraceConfig{
+		Config: &logger.Config{
+			EnableMemory:     true,
+			DisableStack:     false,
+			DisableStorage:   false,
+			EnableReturnData: true,
+		},
+	}
+	retval, receipt, _, err := svr.TraceTransaction(ctx, hex.EncodeToString(tsfhash[:]), cfg)
+	require.NoError(err)
+	require.Equal("0x", byteToHex(retval))
+	require.Equal(uint64(1), receipt.Status)
+	require.Equal(uint64(0x2710), receipt.GasConsumed)
+	require.Empty(receipt.ExecutionRevertMsg())
+}
+
+// TestTraceTransactionAfterIIP59 replays a block on the erigon simulation store
+// once IIP-59 is active. The replay runs the era copy-on-write collection from
+// the rewarding pre-states, whose ordered range scan the erigon store refuses;
+// the trace must still succeed.
+func TestTraceTransactionAfterIIP59(t *testing.T) {
+	require := require.New(t)
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	chainCfg := newConfig()
+	chainCfg.genesis.ZanzibarBlockHeight = 1
+	chainCfg.genesis.ZanzibarBetaBlockHeight = 1
+	// Replaying a committed transaction requires historical parent state.
+	chainCfg.chain.HistoryIndexPath = t.TempDir()
+	svr, bc, _, ap, cleanCallback := setupTestCoreServiceWithConfig(chainCfg)
+	defer cleanCallback()
+	ctx := context.Background()
+	defer func() { require.NoError(bc.Stop(ctx)) }()
 	tsf, err := action.SignedExecution(identityset.Address(29).String(),
 		identityset.PrivateKey(29), 1, big.NewInt(0), testutil.TestGasLimit,
 		big.NewInt(testutil.TestGasPriceInt64), []byte{})
@@ -1004,6 +1052,60 @@ func TestReverseActionsInBlock(t *testing.T) {
 	})
 }
 
+func TestReverseActionsInBlockPagination(t *testing.T) {
+	var (
+		actions  []*action.SealedEnvelope
+		receipts []*action.Receipt
+	)
+	for nonce := uint64(1); nonce <= 4; nonce++ {
+		selp, err := action.SignedTransfer(identityset.Address(1).String(), identityset.PrivateKey(0), nonce, big.NewInt(1), nil, 100000, big.NewInt(1))
+		require.NoError(t, err)
+		actHash, err := selp.Hash()
+		require.NoError(t, err)
+		actions = append(actions, selp)
+		receipts = append(receipts, &action.Receipt{ActionHash: actHash, GasConsumed: 10000})
+	}
+	blk, err := block.NewTestingBuilder().SetHeight(1).AddActions(actions...).SignAndBuild(identityset.PrivateKey(0))
+	require.NoError(t, err)
+	empty, err := block.NewTestingBuilder().SetHeight(2).SignAndBuild(identityset.PrivateKey(0))
+	require.NoError(t, err)
+
+	for _, test := range []struct {
+		name         string
+		blk          *block.Block
+		reverseStart uint64
+		count        uint64
+		indices      []uint32
+	}{
+		{name: "two actions", blk: &blk, count: 2, indices: []uint32{2, 3}},
+		{name: "two actions with offset", blk: &blk, reverseStart: 1, count: 2, indices: []uint32{1, 2}},
+		{name: "all actions", blk: &blk, count: 4, indices: []uint32{0, 1, 2, 3}},
+		{name: "count exceeds remaining actions", blk: &blk, reverseStart: 2, count: 4, indices: []uint32{0, 1}},
+		{name: "maximum count with offset", blk: &blk, reverseStart: 1, count: ^uint64(0), indices: []uint32{0, 1, 2}},
+		{name: "empty block", blk: &empty, count: 2},
+		{name: "reverse start equals size", blk: &blk, reverseStart: 4, count: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dao := mock_blockdao.NewMockBlockDAO(gomock.NewController(t))
+			core := &coreService{dao: dao}
+			if len(test.indices) > 0 {
+				dao.EXPECT().GetReceipts(test.blk.Height()).Return(receipts, nil)
+			}
+			result := core.reverseActionsInBlock(test.blk, test.reverseStart, test.count)
+			if len(test.indices) == 0 {
+				require.Nil(t, result)
+				return
+			}
+			require.Len(t, result, len(test.indices))
+			for i, index := range test.indices {
+				require.Equal(t, index, result[i].Index)
+				require.Equal(t, hex.EncodeToString(receipts[index].ActionHash[:]), result[i].ActHash)
+				require.True(t, proto.Equal(actions[index].Proto(), result[i].Action))
+			}
+		})
+	}
+}
+
 func TestActions(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -1057,17 +1159,8 @@ func TestActions(t *testing.T) {
 
 	t.Run("GetActionsFromIndexer", func(t *testing.T) {
 		require := require.New(t)
-		p := NewPatches()
-		defer p.Reset()
-
 		indexer.EXPECT().GetTotalActions().Return(uint64(1), nil).Times(1)
-		p = p.ApplyPrivateMethod(
-			cs,
-			"getActionsFromIndex",
-			func(totalActions, start, count uint64) ([]*iotexapi.ActionInfo, error) {
-				return nil, nil
-			},
-		)
+		indexer.EXPECT().GetActionHashFromIndex(uint64(0), uint64(1)).Return(nil, nil).Times(1)
 		infos, err := cs.Actions(0, 1)
 		require.NoError(err)
 		require.Empty(infos)

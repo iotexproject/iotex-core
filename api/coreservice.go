@@ -14,6 +14,7 @@ import (
 	"math"
 	"math/big"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -170,6 +171,11 @@ type (
 		ActionsInActPool(actHashes []string) ([]*action.SealedEnvelope, error)
 		// BlockByHeightRange returns blocks within the height range
 		BlockByHeightRange(uint64, uint64) ([]*apitypes.BlockWithReceipts, error)
+		// BlockMetasByIndex returns the metadata of blocks within the height
+		// range, holding at most one full block and its receipts in memory at a time
+		BlockMetasByIndex(start uint64, count uint64) ([]*iotextypes.BlockMeta, error)
+		// RangeQueryLimit returns the maximum number of blocks per range query.
+		RangeQueryLimit() uint64
 		// BlockByHeight returns the block and its receipt from block height
 		BlockByHeight(uint64) (*apitypes.BlockWithReceipts, error)
 		// BlockByHash returns the block and its receipt
@@ -232,8 +238,10 @@ type (
 
 		// Historical methods
 		BalanceAt(ctx context.Context, addr address.Address, height uint64) (string, error)
-		// PendingNonceAt returns the pending nonce of an account at a specific height
+		// PendingNonceAt returns the next confirmed nonce of an account at a specific height
 		PendingNonceAt(ctx context.Context, addr address.Address, height uint64) (uint64, error)
+		// ConfirmedNonce returns the next confirmed nonce of an account in the latest state
+		ConfirmedNonce(ctx context.Context, addr address.Address) (uint64, error)
 		// CodeAt returns the code at a specific address at a specific height
 		CodeAt(ctx context.Context, addr address.Address, height uint64) ([]byte, error)
 		// ReadContractStorageAt reads contract's storage at a specific height
@@ -410,19 +418,6 @@ func (core *coreService) BalanceAt(ctx context.Context, addr address.Address, he
 	ctx, span := tracer.NewSpan(context.Background(), "coreService.BalanceAt")
 	defer span.End()
 	addrStr := addr.String()
-	if height == 0 {
-		height = core.bc.TipHeight()
-	}
-	ctx, err := core.bc.ContextAtHeight(ctx, height)
-	if err != nil {
-		return "", status.Error(codes.Internal, err.Error())
-	}
-	bcCtx := protocol.MustGetBlockchainCtx(ctx)
-	ctx = protocol.WithBlockCtx(ctx, protocol.BlockCtx{
-		BlockHeight:    bcCtx.Tip.Height,
-		BlockTimeStamp: bcCtx.Tip.Timestamp,
-	})
-	ctx = protocol.WithFeatureCtx(ctx)
 	if addrStr == address.RewardingPoolAddr || addrStr == address.StakingBucketPoolAddr ||
 		addrStr == address.RewardingProtocol || addrStr == address.StakingProtocolAddr {
 		acc, _, err := core.getProtocolAccount(ctx, addrStr)
@@ -432,11 +427,12 @@ func (core *coreService) BalanceAt(ctx context.Context, addr address.Address, he
 		return acc.Balance, nil
 	}
 
-	ws, err := core.sf.WorkingSetAtHeight(ctx, height)
+	ctx, ws, err := core.workingSetAt(ctx, height)
 	if err != nil {
-		return "", status.Error(codes.Internal, err.Error())
+		return "", err
 	}
 	defer ws.Close()
+
 	state, err := accountutil.AccountState(ctx, ws, addr)
 	if err != nil {
 		return "", status.Error(codes.NotFound, err.Error())
@@ -545,21 +541,27 @@ func (core *coreService) ChainMeta() (*iotextypes.ChainMeta, string, error) {
 	if int64(tipHeight) < blockLimit {
 		blockLimit = int64(tipHeight)
 	}
-	blkStores, err := core.BlockByHeightRange(tipHeight-uint64(blockLimit)+1, uint64(blockLimit))
-	if err != nil {
+	// Only the action count and the first/last timestamps are needed, so walk
+	// the window one block at a time instead of materializing all of it.
+	var (
+		numActions uint64
+		numBlocks  int
+		t1, t2     time.Time
+	)
+	if err := core.forEachBlockInHeightRange(tipHeight-uint64(blockLimit)+1, uint64(blockLimit), func(blkStore *apitypes.BlockWithReceipts) {
+		numActions += uint64(len(blkStore.Block.Actions))
+		t2 = blkStore.Block.Timestamp()
+		if numBlocks == 0 {
+			t1 = t2
+		}
+		numBlocks++
+	}); err != nil {
 		return nil, "", status.Error(codes.NotFound, err.Error())
 	}
-	if len(blkStores) == 0 {
+	if numBlocks == 0 {
 		return nil, "", status.Error(codes.NotFound, "get 0 blocks! not able to calculate aps")
 	}
 
-	var numActions uint64
-	for _, blkStore := range blkStores {
-		numActions += uint64(len(blkStore.Block.Actions))
-	}
-
-	t1 := blkStores[0].Block.Timestamp()
-	t2 := blkStores[len(blkStores)-1].Block.Timestamp()
 	// duration of time difference in milli-seconds
 	// TODO: use config.Genesis.BlockInterval after PR1289 merges
 	timeDiff := (t2.Sub(t1) + 10*time.Second) / time.Millisecond
@@ -606,6 +608,11 @@ func (core *coreService) SendBundle(ctx context.Context, in *iotextypes.Bundle, 
 		return "", status.Error(codes.InvalidArgument, "bundle is empty")
 	}
 
+	for _, actPb := range in.GetActions() {
+		if err := action.ValidateProtoDecimalLengths(actPb); err != nil {
+			return "", status.Error(codes.InvalidArgument, fmt.Sprintf("failed to load bundle: %v", err))
+		}
+	}
 	bundle := action.NewBundle()
 	if err := bundle.LoadProto(in, (&action.Deserializer{}).SetEvmNetworkID(core.EVMNetworkID())); err != nil {
 		return "", status.Error(codes.InvalidArgument, fmt.Sprintf("failed to load bundle: %v", err))
@@ -642,6 +649,9 @@ func (core *coreService) DeleteBundle(ctx context.Context, id string) error {
 // SendAction is the API to send an action to blockchain.
 func (core *coreService) SendAction(ctx context.Context, in *iotextypes.Action) (string, error) {
 	log.T(ctx).Debug("receive send action request")
+	if err := action.ValidateProtoDecimalLengths(in); err != nil {
+		return "", status.Error(codes.InvalidArgument, err.Error())
+	}
 	selp, err := (&action.Deserializer{}).SetEvmNetworkID(core.EVMNetworkID()).ActionToSealedEnvelope(in)
 	if err != nil {
 		return "", status.Error(codes.InvalidArgument, err.Error())
@@ -697,10 +707,27 @@ func (core *coreService) PendingNonce(addr address.Address) (uint64, error) {
 	return core.ap.GetPendingNonce(addr.String())
 }
 
-func (core *coreService) PendingNonceAt(ctx context.Context, addr address.Address, height uint64) (uint64, error) {
-	if height == 0 {
-		return core.ap.GetPendingNonce(addr.String())
+// ConfirmedNonce returns the next confirmed nonce of an account in the latest
+// state, the state that BalanceAt serves for "latest". It does not go through
+// TipHeight, which is capped at the action indexer's height: while the indexer
+// lags the state, a non-archive node rejects that height as historical.
+func (core *coreService) ConfirmedNonce(ctx context.Context, addr address.Address) (uint64, error) {
+	ctx, ws, err := core.workingSetAt(ctx, 0)
+	if err != nil {
+		return 0, err
 	}
+	defer ws.Close()
+	confirmedState, err := accountutil.AccountState(ctx, ws, addr)
+	if err != nil {
+		return 0, status.Error(codes.Internal, err.Error())
+	}
+	if protocol.MustGetFeatureCtx(ctx).UseZeroNonceForFreshAccount {
+		return confirmedState.PendingNonceConsideringFreshAccount(), nil
+	}
+	return confirmedState.PendingNonce(), nil
+}
+
+func (core *coreService) PendingNonceAt(ctx context.Context, addr address.Address, height uint64) (uint64, error) {
 	ctx, err := core.bc.ContextAtHeight(ctx, height)
 	if err != nil {
 		return 0, status.Error(codes.Internal, err.Error())
@@ -774,6 +801,7 @@ func (core *coreService) readContract(
 	callerAddr address.Address,
 	elp action.Envelope) (string, *iotextypes.Receipt, error) {
 	// TODO: either moving readcache into the upper layer or change the storage format
+	generation := core.readCache.Generation()
 	if d, ok := core.readCache.Get(key); ok {
 		res := iotexapi.ReadContractResponse{}
 		if err := proto.Unmarshal(d, &res); err == nil {
@@ -789,14 +817,14 @@ func (core *coreService) readContract(
 	}
 	retval, receipt, err := core.simulateExecution(ctx, height, archive, callerAddr, elp)
 	if err != nil {
-		return "", nil, status.Error(codes.Internal, err.Error())
+		return "", nil, simulationError(err)
 	}
 	res := iotexapi.ReadContractResponse{
 		Data:    hex.EncodeToString(retval),
 		Receipt: receipt.ConvertToReceiptPb(),
 	}
-	if d, err := proto.Marshal(&res); err == nil {
-		core.readCache.Put(key, d)
+	if d, err := proto.Marshal(&res); err == nil && receipt.Status == uint64(iotextypes.ReceiptStatus_Success) && (archive || core.bc.TipHeight() == height) {
+		core.readCache.PutIfGeneration(key, d, generation)
 	}
 	return res.Data, res.Receipt, nil
 }
@@ -861,6 +889,9 @@ func (core *coreService) FeeHistory(ctx context.Context, blocks, lastBlock uint6
 
 // EstimateGasForAction estimates gas for action
 func (core *coreService) EstimateGasForAction(ctx context.Context, in *iotextypes.Action) (uint64, error) {
+	if err := action.ValidateProtoDecimalLengths(in); err != nil {
+		return 0, status.Error(codes.InvalidArgument, err.Error())
+	}
 	selp, err := (&action.Deserializer{}).SetEvmNetworkID(core.EVMNetworkID()).ActionToSealedEnvelope(in)
 	if err != nil {
 		return 0, status.Error(codes.Internal, err.Error())
@@ -892,6 +923,10 @@ func (core *coreService) EpochMeta(epochNum uint64) (*iotextypes.EpochData, uint
 	if epochNum < 1 {
 		return nil, 0, nil, status.Error(codes.InvalidArgument, "epoch number cannot be less than one")
 	}
+	currentEpoch := rp.GetEpochNum(core.bc.TipHeight())
+	if epochNum > currentEpoch {
+		return nil, 0, nil, status.Errorf(codes.NotFound, "epoch number %d is larger than current epoch number %d", epochNum, currentEpoch)
+	}
 	epochHeight := rp.GetEpochHeight(epochNum)
 	gravityChainStartHeight, err := core.getGravityChainStartHeight(epochHeight)
 	if err != nil {
@@ -911,7 +946,13 @@ func (core *coreService) EpochMeta(epochNum uint64) (*iotextypes.EpochData, uint
 	methodName := []byte("ActiveBlockProducersByEpoch")
 	arguments := [][]byte{[]byte(strconv.FormatUint(epochNum, 10))}
 	height := strconv.FormatUint(epochHeight, 10)
-	data, _, err := core.readState(context.Background(), pp, height, methodName, arguments...)
+	if epochNum == currentEpoch || !core.archiveSupported {
+		height = ""
+	}
+	data, readHeight, err := core.readState(context.Background(), pp, height, methodName, arguments...)
+	if err == nil && !core.archiveSupported && epochNum < currentEpoch && rp.GetEpochNum(readHeight) != epochNum {
+		err = ErrArchiveNotSupported
+	}
 	if err != nil {
 		return nil, 0, nil, status.Error(codes.NotFound, err.Error())
 	}
@@ -927,7 +968,10 @@ func (core *coreService) EpochMeta(epochNum uint64) (*iotextypes.EpochData, uint
 	}
 
 	methodName = []byte("BlockProducersByEpoch")
-	data, _, err = core.readState(context.Background(), pp, height, methodName, arguments...)
+	data, readHeight, err = core.readState(context.Background(), pp, height, methodName, arguments...)
+	if err == nil && !core.archiveSupported && epochNum < currentEpoch && rp.GetEpochNum(readHeight) != epochNum {
+		err = ErrArchiveNotSupported
+	}
 	if err != nil {
 		return nil, 0, nil, status.Error(codes.NotFound, err.Error())
 	}
@@ -955,6 +999,11 @@ func (core *coreService) EpochMeta(epochNum uint64) (*iotextypes.EpochData, uint
 	return epochData, numBlks, blockProducersInfo, nil
 }
 
+const (
+	maxLogsPerQuery     = 10000
+	maxLogBytesPerQuery = 32 << 20
+)
+
 // RawBlocks gets raw block data
 func (core *coreService) RawBlocks(startHeight uint64, count uint64, withReceipts bool, withTransactionLogs bool) ([]*iotexapi.BlockInfo, error) {
 	if count == 0 || count > core.cfg.RangeQueryLimit {
@@ -966,6 +1015,7 @@ func (core *coreService) RawBlocks(startHeight uint64, count uint64, withReceipt
 		return nil, status.Error(codes.InvalidArgument, "start height should not exceed tip height")
 	}
 	var res []*iotexapi.BlockInfo
+	var responseBytes int
 	for height := startHeight; height <= min(startHeight+count-1, tipHeight); height++ {
 		blk, err := core.dao.GetBlockByHeight(height)
 		if err != nil {
@@ -987,11 +1037,17 @@ func (core *coreService) RawBlocks(startHeight uint64, count uint64, withReceipt
 				return nil, status.Error(codes.NotFound, err.Error())
 			}
 		}
-		res = append(res, &iotexapi.BlockInfo{
+		info := &iotexapi.BlockInfo{
 			Block:           blk.ConvertToBlockPb(),
 			Receipts:        receiptsPb,
 			TransactionLogs: transactionLogs,
-		})
+		}
+		// Include the repeated-message framing in GetRawBlocksResponse.
+		responseBytes += proto.Size(&iotexapi.GetRawBlocksResponse{Blocks: []*iotexapi.BlockInfo{info}})
+		if responseBytes > maxGRPCSendMsgBytes {
+			return nil, status.Error(codes.ResourceExhausted, "block response exceeds byte limit; narrow the block range")
+		}
+		res = append(res, info)
 	}
 	return res, nil
 }
@@ -1179,6 +1235,7 @@ func (core *coreService) Stop(_ context.Context) error {
 }
 
 func (core *coreService) readState(ctx context.Context, p protocol.Protocol, height string, methodName []byte, arguments ...[]byte) ([]byte, uint64, error) {
+	generation := core.readCache.Generation()
 	key := ReadKey{
 		Name:   p.Name(),
 		Height: height,
@@ -1226,30 +1283,44 @@ func (core *coreService) readState(ctx context.Context, p protocol.Protocol, hei
 			d, h, err := p.ReadState(ctx, historySR, methodName, arguments...)
 			if err == nil {
 				key.Height = strconv.FormatUint(h, 10)
-				core.readCache.Put(key.Hash(), d)
+				core.readCache.PutIfGeneration(key.Hash(), d, generation)
 			}
 			return d, h, err
 		}
 	}
 	// TODO: need to distinguish user error and system error
 	d, h, err := p.ReadState(ctx, core.sf, methodName, arguments...)
-	if err == nil {
+	if err == nil && core.bc.TipHeight() == tipHeight {
 		key.Height = strconv.FormatUint(h, 10)
-		core.readCache.Put(key.Hash(), d)
+		core.readCache.PutIfGeneration(key.Hash(), d, generation)
 	}
 	return d, h, err
 }
 
 func (core *coreService) getActionsFromIndex(start, count uint64) ([]*iotexapi.ActionInfo, error) {
+	return core.getActionsFromIndexWithContext(context.Background(), start, count)
+}
+
+func (core *coreService) getActionsFromIndexWithContext(ctx context.Context, start, count uint64) ([]*iotexapi.ActionInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	hashes, err := core.indexer.GetActionHashFromIndex(start, count)
 	if err != nil {
 		return nil, status.Error(codes.Unavailable, err.Error())
 	}
 	var actionInfo []*iotexapi.ActionInfo
+	var responseBytes int
 	for i := range hashes {
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
 		act, err := core.getAction(hash.BytesToHash256(hashes[i]), false)
 		if err != nil {
 			return nil, status.Error(codes.Unavailable, err.Error())
+		}
+		if err := addActionResponseBytes(&responseBytes, act); err != nil {
+			return nil, err
 		}
 		actionInfo = append(actionInfo, act)
 	}
@@ -1258,6 +1329,13 @@ func (core *coreService) getActionsFromIndex(start, count uint64) ([]*iotexapi.A
 
 // Actions returns actions within the range
 func (core *coreService) Actions(start uint64, count uint64) ([]*iotexapi.ActionInfo, error) {
+	return core.actionsWithContext(context.Background(), start, count)
+}
+
+func (core *coreService) actionsWithContext(ctx context.Context, start uint64, count uint64) ([]*iotexapi.ActionInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	if err := core.checkActionIndex(); err != nil {
 		return nil, err
 	}
@@ -1278,23 +1356,23 @@ func (core *coreService) Actions(start uint64, count uint64) ([]*iotexapi.Action
 	if totalActions == uint64(0) {
 		return []*iotexapi.ActionInfo{}, nil
 	}
-	if start+count > totalActions {
+	if count > totalActions-start {
 		count = totalActions - start
 	}
 	if core.indexer != nil {
-		return core.getActionsFromIndex(start, count)
+		return core.getActionsFromIndexWithContext(ctx, start, count)
 	}
 	// Finding actions in reverse order saves time for querying most recent actions
 	reverseStart := totalActions - (start + count)
-	if totalActions < start+count {
-		reverseStart = uint64(0)
-		count = totalActions - start
-	}
 
 	var res []*iotexapi.ActionInfo
+	var responseBytes int
 	var actsList [][]*iotexapi.ActionInfo
 	var hit bool
 	for height := core.bc.TipHeight(); height >= 1 && count > 0; height-- {
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
 		blk, err := core.dao.GetBlockByHeight(height)
 		if err != nil {
 			return nil, status.Error(codes.NotFound, err.Error())
@@ -1305,12 +1383,18 @@ func (core *coreService) Actions(start uint64, count uint64) ([]*iotexapi.Action
 		}
 		// now reverseStart < len(blk.Actions), we are going to fetch actions from this block
 		hit = true
-		acts := core.reverseActionsInBlock(blk, reverseStart, count)
+		acts, err := core.reverseActionsInBlockWithContext(ctx, blk, reverseStart, count, &responseBytes)
+		if err != nil {
+			return nil, err
+		}
 		actsList = append(actsList, acts)
 		count -= uint64(len(acts))
 		reverseStart = 0
 	}
 	for i := len(actsList) - 1; i >= 0; i-- {
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
 		res = append(res, actsList[i]...)
 	}
 	return res, nil
@@ -1334,6 +1418,13 @@ func (core *coreService) Action(actionHash string, checkPending bool) (*iotexapi
 
 // ActionsByAddress returns all actions associated with an address
 func (core *coreService) ActionsByAddress(addr address.Address, start uint64, count uint64) ([]*iotexapi.ActionInfo, error) {
+	return core.actionsByAddressWithContext(context.Background(), addr, start, count)
+}
+
+func (core *coreService) actionsByAddressWithContext(ctx context.Context, addr address.Address, start uint64, count uint64) ([]*iotexapi.ActionInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	if err := core.checkActionIndex(); err != nil {
 		return nil, err
 	}
@@ -1354,10 +1445,17 @@ func (core *coreService) ActionsByAddress(addr address.Address, start uint64, co
 	}
 
 	var res []*iotexapi.ActionInfo
+	var responseBytes int
 	for i := range actions {
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
 		act, err := core.getAction(hash.BytesToHash256(actions[i]), false)
 		if err != nil {
 			continue
+		}
+		if err := addActionResponseBytes(&responseBytes, act); err != nil {
+			return nil, err
 		}
 		res = append(res, act)
 	}
@@ -1404,6 +1502,13 @@ func (core *coreService) PendingActionByActionHash(h hash.Hash256) (*action.Seal
 
 // UnconfirmedActionsByAddress returns all unconfirmed actions in actpool associated with an address
 func (core *coreService) UnconfirmedActionsByAddress(address string, start uint64, count uint64) ([]*iotexapi.ActionInfo, error) {
+	return core.unconfirmedActionsByAddressWithContext(context.Background(), address, start, count)
+}
+
+func (core *coreService) unconfirmedActionsByAddressWithContext(ctx context.Context, address string, start uint64, count uint64) ([]*iotexapi.ActionInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	if count == 0 {
 		return nil, status.Error(codes.InvalidArgument, "count must be greater than zero")
 	}
@@ -1420,8 +1525,17 @@ func (core *coreService) UnconfirmedActionsByAddress(address string, start uint6
 	}
 
 	var res []*iotexapi.ActionInfo
-	for i := start; i < uint64(len(selps)) && i < start+count; i++ {
+	var responseBytes int
+	count = min(count, uint64(len(selps))-start)
+	for i := start; i < start+count; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+
 		if act, err := core.actionToApiProto(selps[i]); err == nil {
+			if err := addActionResponseBytes(&responseBytes, act); err != nil {
+				return nil, err
+			}
 			res = append(res, act)
 		}
 	}
@@ -1451,31 +1565,66 @@ func (core *coreService) BlockByHash(blkHash string) (*apitypes.BlockWithReceipt
 	}, nil
 }
 
+// RangeQueryLimit returns the maximum number of blocks per range query.
+func (core *coreService) RangeQueryLimit() uint64 {
+	return core.cfg.RangeQueryLimit
+}
+
 // BlockByHeightRange returns blocks within the height range
+//
+// Every returned block and its receipts stay in memory together. Callers that
+// only need a small per-block summary should use BlockMetasByIndex or
+// forEachBlockInHeightRange instead.
 func (core *coreService) BlockByHeightRange(start uint64, count uint64) ([]*apitypes.BlockWithReceipts, error) {
+	res := make([]*apitypes.BlockWithReceipts, 0)
+	if err := core.forEachBlockInHeightRange(start, count, func(blkStore *apitypes.BlockWithReceipts) {
+		res = append(res, blkStore)
+	}); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// BlockMetasByIndex returns the metadata of blocks within the height range.
+//
+// It validates and clamps the range exactly like BlockByHeightRange, but loads
+// a single block with its receipts at a time and keeps only the derived
+// BlockMeta, so peak memory is one block instead of the whole range.
+func (core *coreService) BlockMetasByIndex(start uint64, count uint64) ([]*iotextypes.BlockMeta, error) {
+	var res []*iotextypes.BlockMeta
+	if err := core.forEachBlockInHeightRange(start, count, func(blkStore *apitypes.BlockWithReceipts) {
+		res = append(res, generateBlockMeta(blkStore))
+	}); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// forEachBlockInHeightRange loads the blocks in [start, start+count), clamped
+// to the tip height, one at a time in ascending height order and passes each to
+// fn. It keeps no reference to a block once fn returns, so unless fn retains
+// it, the block and its receipts are collectable before the next one is loaded.
+func (core *coreService) forEachBlockInHeightRange(start uint64, count uint64, fn func(*apitypes.BlockWithReceipts)) error {
 	if count == 0 {
-		return nil, errors.Wrap(errInvalidFormat, "count must be greater than zero")
+		return errors.Wrap(errInvalidFormat, "count must be greater than zero")
 	}
 	if count > core.cfg.RangeQueryLimit {
-		return nil, errors.Wrap(errInvalidFormat, "range exceeds the limit")
+		return errors.Wrap(errInvalidFormat, "range exceeds the limit")
 	}
 
-	var (
-		tipHeight = core.bc.TipHeight()
-		res       = make([]*apitypes.BlockWithReceipts, 0)
-	)
+	tipHeight := core.bc.TipHeight()
 	if start > tipHeight {
-		return nil, errors.Wrap(errInvalidFormat, "start height should not exceed tip height")
+		return errors.Wrap(errInvalidFormat, "start height should not exceed tip height")
 	}
 	for height := start; height <= tipHeight && count > 0; height++ {
 		blkStore, err := core.getBlockByHeight(height)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		res = append(res, blkStore)
+		fn(blkStore)
 		count--
 	}
-	return res, nil
+	return nil
 }
 
 // BlockByHeight returns the block and its receipt from block height
@@ -1614,6 +1763,9 @@ func (core *coreService) actionToApiProto(selp *action.SealedEnvelope) (*iotexap
 		if err != nil {
 			return nil, err
 		}
+		// selp may be the actpool's own object: unfold a copy
+		cloned := *selp
+		selp = &cloned
 		if err := container.Unfold(selp, ctx, core.checkContract); err != nil {
 			return nil, err
 		}
@@ -1672,30 +1824,47 @@ func (core *coreService) checkContract(ctx context.Context, to *common.Address) 
 }
 
 func (core *coreService) reverseActionsInBlock(blk *block.Block, reverseStart, count uint64) []*iotexapi.ActionInfo {
+	var responseBytes int
+	res, _ := core.reverseActionsInBlockWithContext(context.Background(), blk, reverseStart, count, &responseBytes)
+	return res
+}
+
+func (core *coreService) reverseActionsInBlockWithContext(ctx context.Context, blk *block.Block, reverseStart, count uint64, responseBytes *int) ([]*iotexapi.ActionInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
 	h := blk.HashBlock()
 	blkHash := hex.EncodeToString(h[:])
 	blkHeight := blk.Height()
 
 	size := uint64(len(blk.Actions))
-	if reverseStart > size || count == 0 {
-		return nil
+	if reverseStart >= size || count == 0 {
+		return nil, nil
 	}
 	start := uint64(0)
-	if size > reverseStart+count {
+	if size-reverseStart > count {
 		start = size - (reverseStart + count)
 	}
 	end := size - 1 - reverseStart
-	res := make([]*iotexapi.ActionInfo, 0, start-end+1)
+	res := make([]*iotexapi.ActionInfo, 0, end-start+1)
 	receipts, err := core.dao.GetReceipts(blkHeight)
 	if err != nil {
 		log.Logger("api").Debug("Skipping action due to failing to get receipt", zap.Error(err))
-		return nil
+		return nil, nil
 	}
 	receiptMap := make(map[hash.Hash256]*action.Receipt, len(receipts))
 	for _, receipt := range receipts {
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+
 		receiptMap[receipt.ActionHash] = receipt
 	}
 	for idx := start; idx <= end; idx++ {
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+
 		selp := blk.Actions[idx]
 		actHash, err := selp.Hash()
 		if err != nil {
@@ -1709,7 +1878,7 @@ func (core *coreService) reverseActionsInBlock(blk *block.Block, reverseStart, c
 		}
 		gas := new(big.Int).Mul(selp.GasPrice(), big.NewInt(int64(receipt.GasConsumed)))
 		sender := selp.SenderAddress()
-		res = append(res, &iotexapi.ActionInfo{
+		act := &iotexapi.ActionInfo{
 			Action:    selp.Proto(),
 			ActHash:   hex.EncodeToString(actHash[:]),
 			BlkHash:   blkHash,
@@ -1718,9 +1887,13 @@ func (core *coreService) reverseActionsInBlock(blk *block.Block, reverseStart, c
 			Sender:    sender.String(),
 			GasFee:    gas.String(),
 			Index:     uint32(idx),
-		})
+		}
+		if err := addActionResponseBytes(responseBytes, act); err != nil {
+			return nil, err
+		}
+		res = append(res, act)
 	}
-	return res
+	return res, nil
 }
 
 func (core *coreService) LogsInBlockByHash(filter *logfilter.LogFilter, blockHash hash.Hash256) ([]*action.Log, error) {
@@ -1751,6 +1924,14 @@ func (core *coreService) logsInBlock(filter *logfilter.LogFilter, blockNumber ui
 
 // LogsInRange filter logs among [start, end] blocks
 func (core *coreService) LogsInRange(filter *logfilter.LogFilter, start, end, paginationSize uint64) ([]*action.Log, []hash.Hash256, error) {
+	return core.LogsInRangeWithContext(context.Background(), filter, start, end, paginationSize)
+}
+
+// LogsInRangeWithContext stops scanning when the requesting client leaves.
+func (core *coreService) LogsInRangeWithContext(ctx context.Context, filter *logfilter.LogFilter, start, end, paginationSize uint64) ([]*action.Log, []hash.Hash256, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	start, end, err := core.correctQueryRange(start, end)
 	if err != nil {
 		return nil, nil, err
@@ -1759,32 +1940,69 @@ func (core *coreService) LogsInRange(filter *logfilter.LogFilter, start, end, pa
 		return nil, nil, status.Error(codes.InvalidArgument, "range exceeds the limit")
 	}
 	// getLogs via range Blooom filter [start, end]
-	blockNumbers, err := core.bfIndexer.FilterBlocksInRange(filter, start, end, paginationSize)
+	var blockNumbers []uint64
+	if indexer, ok := core.bfIndexer.(interface {
+		FilterBlocksInRangeWithContext(context.Context, *logfilter.LogFilter, uint64, uint64, uint64) ([]uint64, error)
+	}); ok {
+		blockNumbers, err = indexer.FilterBlocksInRangeWithContext(ctx, filter, start, end, paginationSize)
+	} else {
+		blockNumbers, err = core.bfIndexer.FilterBlocksInRange(filter, start, end, paginationSize)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
-	var (
-		logs      = []*action.Log{}
-		hashes    = []hash.Hash256{}
-		logsInBlk = make([][]*action.Log, len(blockNumbers))
-		HashInBlk = make([]hash.Hash256, len(blockNumbers))
-		jobs      = make(chan jobDesc, len(blockNumbers))
-		eg, ctx   = errgroup.WithContext(context.Background())
-	)
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	logs := []*action.Log{}
+	hashes := []hash.Hash256{}
+	if paginationSize > 0 {
+		var returnedBytes int
+		for _, height := range blockNumbers {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
+			logsInBlock, err := core.logsInBlock(filter, height)
+			if err != nil {
+				return nil, nil, err
+			}
+			blkHash, err := core.dao.GetBlockHash(height)
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, entry := range logsInBlock {
+				size := proto.Size(entry.ConvertToLogPb())
+				if len(logs) >= maxLogsPerQuery || returnedBytes+size > maxLogBytesPerQuery {
+					return nil, nil, status.Errorf(codes.InvalidArgument, "query returned more than %d logs or %d bytes; narrow the block range", maxLogsPerQuery, maxLogBytesPerQuery)
+				}
+				returnedBytes += size
+				logs = append(logs, entry)
+				hashes = append(hashes, blkHash)
+				if uint64(len(logs)) >= paginationSize {
+					return logs, hashes, nil
+				}
+			}
+		}
+		return logs, hashes, nil
+	}
 	if len(blockNumbers) == 0 {
 		return logs, hashes, nil
 	}
-
+	logsInBlk := make([][]*action.Log, len(blockNumbers))
+	HashInBlk := make([]hash.Hash256, len(blockNumbers))
+	jobs := make(chan jobDesc, len(blockNumbers))
+	eg, scanCtx := errgroup.WithContext(ctx)
 	for i, v := range blockNumbers {
 		jobs <- jobDesc{i, v}
 	}
 	close(jobs)
+	var logCount, logBytes atomic.Int64
 	for w := 0; w < _workerNumbers; w++ {
 		eg.Go(func() error {
 			for {
 				select {
-				case <-ctx.Done():
-					return ctx.Err()
+				case <-scanCtx.Done():
+					return scanCtx.Err()
 				default:
 					job, ok := <-jobs
 					if !ok {
@@ -1793,6 +2011,15 @@ func (core *coreService) LogsInRange(filter *logfilter.LogFilter, start, end, pa
 					logsInBlock, err := core.logsInBlock(filter, job.blkNum)
 					if err != nil {
 						return err
+					}
+					// errgroup records this error before canceling the other workers.
+					if logCount.Add(int64(len(logsInBlock))) > maxLogsPerQuery {
+						return status.Errorf(codes.InvalidArgument, "query returned more than %d logs or %d bytes; narrow the block range", maxLogsPerQuery, maxLogBytesPerQuery)
+					}
+					for _, entry := range logsInBlock {
+						if logBytes.Add(int64(proto.Size(entry.ConvertToLogPb()))) > maxLogBytesPerQuery {
+							return status.Errorf(codes.InvalidArgument, "query returned more than %d logs or %d bytes; narrow the block range", maxLogsPerQuery, maxLogBytesPerQuery)
+						}
 					}
 					blkHash, err := core.dao.GetBlockHash(job.blkNum)
 					if err != nil {
@@ -1808,13 +2035,13 @@ func (core *coreService) LogsInRange(filter *logfilter.LogFilter, start, end, pa
 		return nil, nil, err
 	}
 
-	for i := 0; i < len(blockNumbers); i++ {
-		for j := range logsInBlk[i] {
-			logs = append(logs, logsInBlk[i][j])
+	for i := range blockNumbers {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		for _, entry := range logsInBlk[i] {
+			logs = append(logs, entry)
 			hashes = append(hashes, HashInBlk[i])
-			if paginationSize > 0 && len(logs) >= int(paginationSize) {
-				return logs, hashes, nil
-			}
 		}
 	}
 
@@ -1924,6 +2151,11 @@ func (core *coreService) EstimateExecutionGasConsumptionAt(ctx context.Context, 
 }
 
 func (core *coreService) estimateExecutionGasConsumptionAt(ctx context.Context, elp action.Envelope, callerAddr address.Address, height uint64, opts ...protocol.SimulateOption) (uint64, []byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, defaultSimulationTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return 0, nil, err
+	}
 	var (
 		g             = core.bc.Genesis()
 		blockGasLimit = g.BlockGasLimitByHeight(core.bc.TipHeight())
@@ -1934,7 +2166,7 @@ func (core *coreService) estimateExecutionGasConsumptionAt(ctx context.Context, 
 	elp.SetGas(blockGasLimit)
 	enough, receipt, retval, err := core.isGasLimitEnough(ctx, callerAddr, elp, height, opts...)
 	if err != nil {
-		return 0, nil, status.Error(codes.Internal, err.Error())
+		return 0, nil, simulationError(err)
 	}
 	if !enough {
 		if receipt.Status == uint64(iotextypes.ReceiptStatus_ErrExecutionReverted) {
@@ -1955,6 +2187,9 @@ func (core *coreService) estimateExecutionGasConsumptionAt(ctx context.Context, 
 		low, high := estimatedGas, blockGasLimit
 		estimatedGas = high
 		for low <= high {
+			if err := ctx.Err(); err != nil {
+				return 0, nil, err
+			}
 			mid := (low + high) / 2
 			elp.SetGas(mid)
 			enough, _, _, err = core.isGasLimitEnough(ctx, callerAddr, elp, height, opts...)
@@ -2078,19 +2313,34 @@ func (core *coreService) getProtocolAccount(ctx context.Context, addr string) (*
 
 // ActionsInActPool returns all Transaction Identifiers in the actpool
 func (core *coreService) ActionsInActPool(actHashes []string) ([]*action.SealedEnvelope, error) {
+	if len(actHashes) > maxActPoolActions {
+		return nil, status.Error(codes.InvalidArgument, "too many action hashes")
+	}
 	var ret []*action.SealedEnvelope
 	if len(actHashes) == 0 {
 		for _, sealeds := range core.ap.PendingActionMap() {
+			remaining := maxActPoolActions - len(ret)
+			if len(sealeds) > remaining {
+				sealeds = sealeds[:remaining]
+			}
 			ret = append(ret, sealeds...)
+			if len(ret) == maxActPoolActions {
+				break
+			}
 		}
 		return ret, nil
 	}
 
+	seen := make(map[hash.Hash256]struct{}, len(actHashes))
 	for _, hashStr := range actHashes {
 		hs, err := hash.HexStringToHash256(hashStr)
 		if err != nil {
 			return nil, err
 		}
+		if _, ok := seen[hs]; ok {
+			continue
+		}
+		seen[hs] = struct{}{}
 		sealed, err := core.ap.GetActionByHash(hs)
 		if err != nil {
 			return nil, err
@@ -2125,6 +2375,8 @@ func (core *coreService) ReadContractStorage(ctx context.Context, addr address.A
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
+	// on an erigon archive node the working set holds a read-only DB transaction
+	defer ws.Close()
 	return evm.ReadContractStorage(ctx, ws, addr, key)
 }
 
@@ -2185,6 +2437,16 @@ func (core *coreService) TraceTransaction(ctx context.Context, actHash string, c
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	// Hold a trace slot before the historical working set is built and the
+	// preceding actions are replayed: that replay is the expensive part of the
+	// request, so it must count against the same bound as the trace itself.
+	// The slot is shared by every transport (HTTP, WS, gRPC) and released when
+	// the request ends.
+	release, err := acquireTraceSlot()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer release()
 	preActs := make([]*action.SealedEnvelope, 0)
 	hash, err := act.Hash()
 	if err != nil {
@@ -2213,9 +2475,11 @@ func (core *coreService) TraceTransaction(ctx context.Context, actHash string, c
 		Producer:       blk.PublicKey().Address(),
 		Simulate:       true,
 	})
+	// a trace replay: bound the scrypt precompile (see evm.WithTraceReplayCtx)
+	ctx = evm.WithTraceReplayCtx(ctx)
 	ctx = protocol.WithRegistry(ctx, core.registry)
 	ctx = protocol.WithFeatureCtx(ctx)
-	ws, err := core.sf.WorkingSetAtTransaction(ctx, actInfo.BlkHeight, preActs...)
+	ws, err := core.replayPrecedingActs(ctx, config, actInfo.BlkHeight, preActs)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -2235,7 +2499,7 @@ func (core *coreService) TraceTransaction(ctx context.Context, actHash string, c
 		},
 	)
 	bcCtx := protocol.MustGetBlockchainCtx(ctx)
-	retval, receipt, tracer, err := core.traceTx(ctx, new(tracers.Context), config, func(ctx context.Context) ([]byte, *action.Receipt, error) {
+	retval, receipt, tracer, err := core.traceTxLocked(ctx, new(tracers.Context), config, func(ctx context.Context) ([]byte, *action.Receipt, error) {
 		ctx = evm.WithHelperCtx(ctx, evm.HelperContext{
 			GetBlockHash:   bcCtx.GetBlockHash,
 			GetBlockTime:   bcCtx.GetBlockTime,
@@ -2328,12 +2592,48 @@ func (core *coreService) Track(ctx context.Context, start time.Time, method stri
 	_web3ServerLatency.WithLabelValues(method).Observe(float64(elapsed.Milliseconds()))
 }
 
+// replayPrecedingActs builds the working set just before a traced transaction
+// by replaying the actions ahead of it in its block. The whole replay shares
+// one trace timeout (see traceTimeout): when it passes, the in-flight EVM is
+// aborted, EVMs created afterwards abort at once, and the request fails. An
+// aborted replay never yields a working set, since going on would trace
+// against a state the chain never had.
+func (core *coreService) replayPrecedingActs(ctx context.Context, config *tracers.TraceConfig, height uint64, preActs []*action.SealedEnvelope) (protocol.StateManagerWithCloser, error) {
+	timeout, err := traceTimeout(config)
+	if err != nil {
+		return nil, err
+	}
+	canceller := evm.NewTraceCanceller()
+	// Derived from the request, so a client that goes away stops the replay too.
+	watch, stop := context.WithTimeout(ctx, timeout)
+	defer stop()
+	stopWatch := context.AfterFunc(watch, canceller.Cancel)
+	defer stopWatch()
+	ws, err := core.sf.WorkingSetAtTransaction(evm.WithTraceCanceller(ctx, canceller), height, preActs...)
+	if watch.Err() != nil {
+		if err == nil {
+			ws.Close()
+		}
+		if ctx.Err() != nil {
+			return nil, errors.Wrapf(ctx.Err(), "replaying %d preceding actions", len(preActs))
+		}
+		return nil, errors.Wrapf(errTraceReplayTimeout, "replaying %d preceding actions, limit %s", len(preActs), timeout)
+	}
+	return ws, err
+}
+
+// traceTx traces one simulated execution under a trace slot.
 func (core *coreService) traceTx(ctx context.Context, txctx *tracers.Context, config *tracers.TraceConfig, simulateFn func(ctx context.Context) ([]byte, *action.Receipt, error)) ([]byte, *action.Receipt, any, error) {
 	release, err := acquireTraceSlot()
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	defer release()
+	return core.traceTxLocked(ctx, txctx, config, simulateFn)
+}
+
+// traceTxLocked is traceTx for a caller that already holds a trace slot.
+func (core *coreService) traceTxLocked(ctx context.Context, txctx *tracers.Context, config *tracers.TraceConfig, simulateFn func(ctx context.Context) ([]byte, *action.Receipt, error)) ([]byte, *action.Receipt, any, error) {
 	ctx, tracer, cleanup, err := core.traceContext(ctx, txctx, config)
 	if err != nil {
 		return nil, nil, nil, err
@@ -2349,6 +2649,10 @@ func (core *coreService) traceTx(ctx context.Context, txctx *tracers.Context, co
 	// another full copy of the trace. Return only the cached result so callers
 	// cannot marshal again outside the slot or retain the logger via its hooks.
 	result, resultErr := tracer.GetResult()
+	// Native hook budgets count retained data; JSON encoding can expand it.
+	if len(result) > maxTraceOutputLimit {
+		result, resultErr = nil, errTraceOutputLimit
+	}
 	return retval, receipt, &tracers.Tracer{
 		GetResult: func() (json.RawMessage, error) { return result, resultErr },
 	}, nil
@@ -2375,6 +2679,55 @@ func (core *coreService) traceContext(ctx context.Context, txctx *tracers.Contex
 	return ctx, tracer, cleanup, nil
 }
 
+// errSimulationAmountOutOfRange is returned for an API simulation whose value
+// or gas price is out of range; simulationError reports it as InvalidArgument.
+var errSimulationAmountOutOfRange = errors.New("simulation amount out of range")
+
+// simulationError converts a simulation error to a gRPC status: an input out
+// of range is the caller's error, anything else stays Internal as before.
+func simulationError(err error) error {
+	if errors.Is(err, errSimulationAmountOutOfRange) {
+		return status.Error(codes.InvalidArgument, err.Error())
+	}
+	return status.Error(codes.Internal, err.Error())
+}
+
+// maxUint256 is the largest amount the EVM's uint256 conversions accept.
+var maxUint256 = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
+
+// checkSimulationAmounts refuses API simulation inputs that the EVM converts
+// to uint256 without a check: a value outside [0, 2^256), or a gas price
+// whose product with the envelope's gas limit is outside [0, 2^256). The
+// effective price never exceeds gasPrice or maxFeePerGas, and the gas the EVM
+// charges or refunds never exceeds the gas limit. Transactions that enter the
+// pool or a block are checked by their own SanityCheck; API calls build
+// envelopes straight from request fields.
+func checkSimulationAmounts(elp action.Envelope) error {
+	if v := elp.Value(); v != nil && (v.Sign() < 0 || v.Cmp(maxUint256) > 0) {
+		return errors.Wrapf(errSimulationAmountOutOfRange, "value (sign %d, %d bits)", v.Sign(), v.BitLen())
+	}
+	gas := new(big.Int).SetUint64(elp.Gas())
+	for _, p := range []struct {
+		name  string
+		value *big.Int
+	}{
+		{"gasPrice", elp.GasPrice()},
+		{"maxFeePerGas", elp.GasFeeCap()},
+		{"maxPriorityFeePerGas", elp.GasTipCap()},
+	} {
+		if p.value == nil {
+			continue
+		}
+		if p.value.Sign() < 0 || p.value.Cmp(maxUint256) > 0 {
+			return errors.Wrapf(errSimulationAmountOutOfRange, "%s (sign %d, %d bits)", p.name, p.value.Sign(), p.value.BitLen())
+		}
+		if fee := new(big.Int).Mul(gas, p.value); fee.Cmp(maxUint256) > 0 {
+			return errors.Wrapf(errSimulationAmountOutOfRange, "gas %d * %s (%d bits)", elp.Gas(), p.name, fee.BitLen())
+		}
+	}
+	return nil
+}
+
 func (core *coreService) simulateExecution(
 	ctx context.Context,
 	height uint64,
@@ -2382,6 +2735,14 @@ func (core *coreService) simulateExecution(
 	addr address.Address,
 	elp action.Envelope,
 	opts ...protocol.SimulateOption) ([]byte, *action.Receipt, error) {
+	ctx, cleanup := simulationContext(ctx)
+	defer cleanup()
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if err := checkSimulationAmounts(elp); err != nil {
+		return nil, nil, err
+	}
 	var (
 		err error
 		ws  protocol.StateManagerWithCloser
@@ -2430,24 +2791,35 @@ func (core *coreService) simulateExecution(
 		GetBlockTime:   bcCtx.GetBlockTime,
 		DepositGasFunc: rewarding.DepositGas,
 	})
-	return evm.SimulateExecution(ctx, ws, addr, elp, opts...)
+	// an API call: bound the scrypt precompile (see evm.WithAPISimulationCtx)
+	ret, receipt, err := evm.SimulateExecution(evm.WithAPISimulationCtx(ctx), ws, addr, elp, opts...)
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	return ret, receipt, err
 }
 
 func (core *coreService) workingSetAt(ctx context.Context, height uint64) (context.Context, protocol.StateManagerWithCloser, error) {
+	var err error
 	if height == 0 {
-		height = core.bc.TipHeight()
+		ctx, err = core.bc.Context(ctx)
+	} else {
+		ctx, err = core.bc.ContextAtHeight(ctx, height)
 	}
-	ctx, err := core.bc.ContextAtHeight(ctx, height)
 	if err != nil {
 		return ctx, nil, status.Error(codes.Internal, err.Error())
 	}
 	bcCtx := protocol.MustGetBlockchainCtx(ctx)
-	ctx = protocol.WithBlockCtx(ctx, protocol.BlockCtx{
+	ctx = protocol.WithFeatureCtx(protocol.WithBlockCtx(ctx, protocol.BlockCtx{
 		BlockHeight:    bcCtx.Tip.Height,
 		BlockTimeStamp: bcCtx.Tip.Timestamp,
-	})
-	ctx = protocol.WithFeatureCtx(ctx)
-	ws, err := core.sf.WorkingSetAtHeight(ctx, height)
+	}))
+	var ws protocol.StateManagerWithCloser
+	if height == 0 {
+		ws, err = core.sf.WorkingSet(ctx)
+	} else {
+		ws, err = core.sf.WorkingSetAtHeight(ctx, height)
+	}
 	if err != nil {
 		return ctx, nil, status.Error(codes.Internal, err.Error())
 	}
@@ -2455,6 +2827,15 @@ func (core *coreService) workingSetAt(ctx context.Context, height uint64) (conte
 }
 
 func (core *coreService) traceBlock(ctx context.Context, blk *block.Block, config *tracers.TraceConfig) ([][]byte, []*action.Receipt, any, error) {
+	if blk == nil {
+		return nil, nil, nil, status.Error(codes.InvalidArgument, "block is nil")
+	}
+	if blk.Height() == 0 {
+		return nil, nil, nil, status.Error(codes.InvalidArgument, "tracing genesis block is not supported")
+	}
+	if blk.PublicKey() == nil {
+		return nil, nil, nil, status.Error(codes.InvalidArgument, "block public key is nil")
+	}
 	release, err := acquireTraceSlot()
 	if err != nil {
 		return nil, nil, nil, err
@@ -2472,6 +2853,8 @@ func (core *coreService) traceBlock(ctx context.Context, blk *block.Block, confi
 		Producer:       blk.PublicKey().Address(),
 		Simulate:       true,
 	})
+	// a trace replay: bound the scrypt precompile (see evm.WithTraceReplayCtx)
+	ctx = evm.WithTraceReplayCtx(ctx)
 	ctx = protocol.WithRegistry(ctx, core.registry)
 	ctx = protocol.WithFeatureCtx(ctx)
 	bcCtx := protocol.MustGetBlockchainCtx(ctx)
@@ -2619,4 +3002,21 @@ func isGasTooLowError(err error) bool {
 	return errors.Is(err, action.ErrInsufficientFunds) ||
 		errors.Is(err, action.ErrFloorDataGas) ||
 		errors.Is(err, action.ErrIntrinsicGas)
+}
+
+const defaultSimulationTimeout = 5 * time.Second
+
+// simulationContext bounds API execution and aborts EVM opcode processing.
+func simulationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if canceller := evm.GetTraceCanceller(ctx); canceller != nil {
+		// Tracing has its own watchdog; preserve its caller's deadline.
+		stop := context.AfterFunc(ctx, canceller.Cancel)
+		return ctx, func() { stop() }
+	}
+	ctx, cancel := context.WithTimeout(ctx, defaultSimulationTimeout)
+	canceller := evm.NewTraceCanceller()
+	ctx = evm.WithTraceCanceller(ctx, canceller)
+	done := make(chan struct{})
+	go func() { defer close(done); <-ctx.Done(); canceller.Cancel() }()
+	return ctx, func() { cancel(); <-done }
 }

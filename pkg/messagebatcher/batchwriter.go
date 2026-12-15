@@ -98,20 +98,27 @@ func (bm *Manager) Put(msg *Message, opts ...Option) error {
 	}
 	bm.mu.RLock()
 	writer, exist := bm.writerMap[id]
+	if exist {
+		// Keep cleanup from closing and evicting the writer until Put returns.
+		defer bm.mu.RUnlock()
+		return writer.Put(msg)
+	}
 	bm.mu.RUnlock()
+
+	cfg := _defaultWriterConfig
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+	// Another Put may have created the writer while we acquired the lock.
+	writer, exist = bm.writerMap[id]
 	if !exist {
-		cfg := _defaultWriterConfig
-		for _, opt := range opts {
-			opt(&cfg)
-		}
-		bm.mu.Lock()
 		if len(bm.writerMap) > _maxWriters {
-			bm.mu.Unlock()
 			return errors.New("the batch is full")
 		}
 		writer = newBatchWriter(&cfg, bm)
 		bm.writerMap[id] = writer
-		bm.mu.Unlock()
 	}
 	return writer.Put(msg)
 }
@@ -214,6 +221,8 @@ type batchWriter struct {
 	cfg     writerConfig
 
 	msgBuffer chan *Message
+	done      chan struct{}
+	closed    bool // guarded by mu
 	curBatch  *batch
 
 	timeoutTimes uint32
@@ -224,6 +233,7 @@ func newBatchWriter(cfg *writerConfig, manager *Manager) *batchWriter {
 		manager:   manager,
 		cfg:       *cfg,
 		msgBuffer: make(chan *Message, _bufferLength),
+		done:      make(chan struct{}),
 	}
 	go bw.handleMsg()
 	bw.TurnOn()
@@ -233,12 +243,20 @@ func newBatchWriter(cfg *writerConfig, manager *Manager) *batchWriter {
 func (bw *batchWriter) handleMsg() {
 	for {
 		select {
-		case msg, more := <-bw.msgBuffer:
-			if !more {
-				bw.closeCurBatch()
-				return
+		case msg := <-bw.msgBuffer:
+			bw.addBatch(msg)
+		case <-bw.done:
+			// Close excludes Put before signaling done, so no new messages can
+			// arrive. Drain all accepted messages before flushing the last batch.
+			for {
+				select {
+				case msg := <-bw.msgBuffer:
+					bw.addBatch(msg)
+				default:
+					bw.closeCurBatch()
+					return
+				}
 			}
-			bw.addBatch(msg, more)
 		}
 	}
 }
@@ -247,12 +265,12 @@ func (bw *batchWriter) closeCurBatch() {
 	bw.mu.Lock()
 	defer bw.mu.Unlock()
 	if bw.curBatch != nil {
-		bw.curBatch.ready <- struct{}{}
-		close(bw.curBatch.ready)
+		bw.curBatch.Flush()
+		bw.curBatch = nil
 	}
 }
 
-func (bw *batchWriter) addBatch(msg *Message, more bool) {
+func (bw *batchWriter) addBatch(msg *Message) {
 	bw.mu.Lock()
 	defer bw.mu.Unlock()
 	if bw.curBatch == nil {
@@ -271,7 +289,7 @@ func (bw *batchWriter) newBatch(msgInterval time.Duration, limit uint64) *batch 
 		msgs:      make([]*Message, 0),
 		sizeLimit: limit,
 		timer:     time.NewTimer(msgInterval),
-		ready:     make(chan struct{}),
+		ready:     make(chan struct{}, 1),
 	}
 	go bw.awaitBatch(batch)
 	return batch
@@ -282,13 +300,18 @@ func (bw *batchWriter) awaitBatch(b *batch) {
 	case <-b.timer.C:
 	case <-b.ready:
 	}
+	if !b.timer.Stop() {
+		select {
+		case <-b.timer.C:
+		default:
+		}
+	}
 	bw.mu.Lock()
 	if bw.curBatch == b {
 		bw.curBatch = nil
 	}
 	bw.mu.Unlock()
 	bw.manager.assembleQueue <- b
-	b.timer.Stop()
 }
 
 func (bw *batchWriter) extendTimeout() {
@@ -296,12 +319,16 @@ func (bw *batchWriter) extendTimeout() {
 }
 
 func (bw *batchWriter) Put(msg *Message) error {
-	if !bw.IsReady() {
+	bw.mu.RLock()
+	defer bw.mu.RUnlock()
+	if bw.closed || !bw.IsReady() {
 		return errors.New("writer hasn't started yet")
 	}
 	select {
 	case bw.msgBuffer <- msg:
 		return nil
+	case <-bw.done:
+		return errors.New("writer is closed")
 	default:
 		return errors.New("the msg buffer of writer is full")
 	}
@@ -316,8 +343,14 @@ func (bw *batchWriter) Expired() bool {
 }
 
 func (bw *batchWriter) Close() {
+	bw.mu.Lock()
+	defer bw.mu.Unlock()
+	if bw.closed {
+		return
+	}
+	bw.closed = true
 	bw.TurnOff()
-	close(bw.msgBuffer)
+	close(bw.done)
 }
 
 type batch struct {
@@ -340,8 +373,10 @@ func (b *batch) Full() bool {
 }
 
 func (b *batch) Flush() {
-	b.ready <- struct{}{}
-	close(b.ready)
+	select {
+	case b.ready <- struct{}{}:
+	default:
+	}
 }
 
 // Message is the message to be batching

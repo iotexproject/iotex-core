@@ -85,3 +85,53 @@ func TestBlockDeserializerNilBody(t *testing.T) {
 	r.NoError(err)
 	r.Empty(blk.Actions)
 }
+
+func TestHistoricalBlockDecodeHasNoActionCountCap(t *testing.T) {
+	bd := &Deserializer{}
+	for _, n := range []int{10000, 10001} {
+		pb := proto.Clone(&_pbBlock).(*iotextypes.Block)
+		pb.Body.Actions = make([]*iotextypes.Action, n)
+		for i := range pb.Body.Actions {
+			pb.Body.Actions[i] = _pbBlock.Body.Actions[0]
+		}
+		_, err := bd.FromBlockProto(pb)
+		require.NoError(t, err)
+		raw, err := proto.Marshal(pb.Body)
+		require.NoError(t, err)
+		_, err = bd.DeserializeBody(raw)
+		require.NoError(t, err)
+	}
+}
+
+func TestBlockDuplicateFooterEndorsements(t *testing.T) {
+	for _, n := range []int{256, 257, 1024, 10000} {
+		pb := proto.Clone(&_pbBlock).(*iotextypes.Block)
+		pb.Footer = makeFooter().Proto()
+		seed := pb.Footer.Endorsements[0]
+		pb.Footer.Endorsements = make([]*iotextypes.Endorsement, n)
+		for i := range pb.Footer.Endorsements {
+			pb.Footer.Endorsements[i] = proto.Clone(seed).(*iotextypes.Endorsement)
+		}
+		bd := &Deserializer{}
+		blk, err := bd.FromBlockProto(pb)
+		require.NoError(t, err)
+		require.Len(t, blk.Endorsements(), n)
+		var footer Footer
+		require.NoError(t, footer.ConvertFromBlockFooterPb(pb.Footer))
+		require.Len(t, footer.Endorsements(), n)
+		wantFooter, err := proto.Marshal(pb.Footer)
+		require.NoError(t, err)
+		gotFooter, err := footer.Serialize()
+		require.NoError(t, err)
+		require.Equal(t, wantFooter, gotFooter)
+		require.Same(t, footer.endorsements[0], footer.endorsements[n-1])
+		txRoot, err := blk.CalculateTxRoot()
+		require.NoError(t, err)
+		blk.Header.txRoot = txRoot
+		raw, err := blk.Serialize()
+		require.NoError(t, err)
+		blk, err = bd.DeserializeBlock(raw)
+		require.NoError(t, err)
+		require.Len(t, blk.Endorsements(), n)
+	}
+}

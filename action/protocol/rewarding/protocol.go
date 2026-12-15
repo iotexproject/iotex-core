@@ -20,12 +20,14 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	accountutil "github.com/iotexproject/iotex-core/v2/action/protocol/account/util"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rewarding/autodeposit"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rewarding/rewardingpb"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rolldpos"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/staking"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/staking/stakingpb"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
+	"github.com/iotexproject/iotex-core/v2/db"
 	"github.com/iotexproject/iotex-core/v2/pkg/enc"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 	"github.com/iotexproject/iotex-core/v2/state"
@@ -187,9 +189,28 @@ const _eraCOWGarbagePerBlock = 256
 //
 // No-op pre-activation and whenever the backlog is empty; the staking side
 // checks the fork gate before touching state.
+//
+// One exception, API simulations and trace replays only: the erigon store such
+// a replay runs on cannot do the ordered range scan the collection needs and
+// answers db.ErrNotSupported. The collection is then skipped. It is safe
+// because it only deletes copies older than the open window, which nothing
+// reads, and it runs before any action and spends no gas. A real block (mint,
+// validate, sync, commit) never carries the simulation marks, so there the
+// same error still fails the block.
+//
+// This exception is for the garbage collection only. Other ordered range scans
+// in a block (the voter drain's ScanFrozenVoters, the era boundary's pending
+// pool freeze) decide who is paid and what the next state is; skipping them
+// would change rewards and later state, so they keep failing on a store that
+// cannot scan, and a trace of such a whole block reports that error.
 func (p *Protocol) collectEraCOWGarbage(ctx context.Context, sm protocol.StateManager) error {
 	n, err := staking.CollectEraCOWGarbage(ctx, sm, _eraCOWGarbagePerBlock)
 	if err != nil {
+		if errors.Is(err, db.ErrNotSupported) && evm.IsSimulationCtx(ctx) {
+			log.L().Debug("skip era copy-on-write garbage collection: store cannot scan ranges",
+				zap.Uint64("height", protocol.MustGetBlockCtx(ctx).BlockHeight), zap.Error(err))
+			return nil
+		}
 		return errors.Wrap(err, "failed to collect era copy-on-write garbage")
 	}
 	if n > 0 {
@@ -689,6 +710,37 @@ func (p *Protocol) stateV1(sm protocol.StateReader, key []byte, value interface{
 func (p *Protocol) stateV2(sm protocol.StateReader, key []byte, value interface{}) (uint64, error) {
 	k := append(p.keyPrefix, key...)
 	return sm.State(value, protocol.KeyOption(k), protocol.NamespaceOption(_v2RewardingNamespace))
+}
+
+// IIP-59 state accessors.
+//
+// Every IIP-59 record (voter reward distribution plan/progress, pending block
+// reward pools, voter reward destinations) was introduced at Zanzibar, and
+// genesis validation requires Zanzibar to activate at or after Greenland. So
+// none of these keys has ever been written through the V1 path, and none ever
+// will be: they live in the V2 rewarding namespace and nowhere else.
+//
+// They must therefore never be routed through state/stateCheckLegacy/deleteState,
+// whose V1 fallback addresses a record at
+// LegacyKeyOption(Hash160b(keyPrefix || key)), a slot in the Account namespace.
+//
+// The accessors ignore FeatureCtx.UseV2Storage on purpose: there is no
+// configuration in which an IIP-59 key belongs in V1 storage.
+
+// iip59State reads an IIP-59 record from the V2 rewarding namespace only.
+func (p *Protocol) iip59State(sm protocol.StateReader, key []byte, value interface{}) (uint64, error) {
+	return p.stateV2(sm, key, value)
+}
+
+// putIIP59State writes an IIP-59 record to the V2 rewarding namespace only.
+func (p *Protocol) putIIP59State(sm protocol.StateManager, key []byte, value interface{}) error {
+	return p.putStateV2(sm, key, value)
+}
+
+// deleteIIP59State deletes an IIP-59 record from the V2 rewarding namespace
+// only. A missing record is not an error.
+func (p *Protocol) deleteIIP59State(sm protocol.StateManager, key []byte, obj any) error {
+	return p.deleteStateV2(sm, key, obj)
 }
 
 func (p *Protocol) putState(ctx context.Context, sm protocol.StateManager, key []byte, value interface{}) error {

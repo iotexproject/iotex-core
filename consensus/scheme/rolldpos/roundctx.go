@@ -31,6 +31,23 @@ const (
 	_unlocked
 )
 
+const (
+	maxFailedBackedProposals = 2
+	maxProofOfLockVerdicts   = 64
+)
+
+type proofOfLockKey struct {
+	unlockHeight uint64
+	blockHash    hash.Hash256
+	polDigest    hash.Hash256
+}
+
+type proofOfLockVerdict struct {
+	round   uint32
+	decided bool
+	err     error
+}
+
 // roundCtx keeps the context data for the current round and block.
 type roundCtx struct {
 	epochNum             uint64
@@ -58,10 +75,28 @@ type roundCtx struct {
 	// refusedProposal tells whether a proposal conflicting with the lock was
 	// already refused (and its block kept) in this round
 	refusedProposal bool
+	// failedProposal bounds failed execution of unbacked proposals to one per round.
+	failedProposal bool
+	// failedBackedProposals bounds failed execution even with a lock or valid PoL.
+	failedBackedProposals uint8
+	proofOfLockVerdicts   map[proofOfLockKey]proofOfLockVerdict
 	// abstainedProposal tells whether a proposal was taken in while this node
 	// sits out after a start; it takes in one per round
 	abstainedProposal bool
-	eManager          *endorsementManager
+	// bloomRefused is the hash of the proposal of this round that this node
+	// refused for its logs bloom (see WithLogsBloomCheck); once set, further
+	// proposals of the round are dropped before validation unless a proof of
+	// lock backs them
+	bloomRefused []byte
+	// bloomRefusedKept counts the blocks refused for their logs bloom that
+	// were registered at this height without a proof of lock
+	bloomRefusedKept int
+	// bloomRefusedBlocks holds the blocks of this height this node validated,
+	// refused for their logs bloom and kept registered; a proposal of one of
+	// them is not validated again. Its bound is that of the registrations:
+	// _maxLogsBloomRefusedKept plus the blocks a proof of lock backs.
+	bloomRefusedBlocks map[string]struct{}
+	eManager           *endorsementManager
 }
 
 func (ctx *roundCtx) Log(l *zap.Logger) *zap.Logger {
@@ -333,6 +368,9 @@ func (ctx *roundCtx) EndorsedByMajority(
 }
 
 func (ctx *roundCtx) AddBlock(blk *block.Block) error {
+	if err := validateProposalFooter(blk); err != nil {
+		return err
+	}
 	return ctx.eManager.RegisterBlock(blk)
 }
 

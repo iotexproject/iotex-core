@@ -106,3 +106,88 @@ func FrozenVoterWeight(
 	}
 	return total, nil
 }
+
+// FrozenVoterWeightsByCandidate scans frozen buckets once for the requested
+// candidates, keyed by candidate address bytes with their frozen self-stake
+// indices. Missing entries have zero weight. Present entries use the same
+// arithmetic and bucket order as FrozenVoterWeight, including zero weights.
+func FrozenVoterWeightsByCandidate(
+	sr protocol.StateReader,
+	window eracow.Window,
+	p *Protocol,
+	selfStakeBucketIndices map[string]uint64,
+	voter address.Address,
+	evalHeight uint64,
+) (map[string]*big.Int, error) {
+	if p == nil {
+		return nil, errors.New("staking: nil protocol")
+	}
+	totals := make(map[string]*big.Int)
+	if !window.Open() {
+		return nil, errors.New("staking: no era window open")
+	}
+	nativeReader := newCandidateStateReader(sr)
+	contractReader := contractstaking.NewStateReader(sr)
+
+	indices, err := nativeReader.FrozenNativeBucketIndices(window, voter)
+	if err != nil {
+		return nil, err
+	}
+	for _, index := range indices {
+		bkt, err := nativeReader.FrozenNativeBucket(window, index)
+		switch {
+		case err == nil:
+		case errors.Is(err, eracow.ErrBucketPostFreeze), errors.Cause(err) == state.ErrStateNotExist:
+			continue
+		default:
+			return nil, err
+		}
+		if bkt.Candidate == nil || bkt.isUnstaked() {
+			continue
+		}
+		key := string(bkt.Candidate.Bytes())
+		selfStakeBucketIdx, ok := selfStakeBucketIndices[key]
+		if !ok {
+			continue
+		}
+		total := totals[key]
+		if total == nil {
+			total = new(big.Int)
+			totals[key] = total
+		}
+		selfStake := bkt.Index == selfStakeBucketIdx
+		total.Add(total, p.calculateVoteWeight(bkt, selfStake))
+	}
+
+	refs, err := contractReader.FrozenBucketRefs(window, voter)
+	if err != nil {
+		return nil, err
+	}
+	for _, ref := range refs {
+		bkt, err := contractReader.FrozenBucket(window, ref.Contract, ref.BucketID)
+		switch {
+		case err == nil:
+		case errors.Is(err, eracow.ErrBucketPostFreeze), errors.Cause(err) == state.ErrStateNotExist:
+			continue
+		default:
+			return nil, err
+		}
+		if bkt.Candidate == nil {
+			continue
+		}
+		key := string(bkt.Candidate.Bytes())
+		if _, ok := selfStakeBucketIndices[key]; !ok {
+			continue
+		}
+		total := totals[key]
+		if total == nil {
+			total = new(big.Int)
+			totals[key] = total
+		}
+		// Contract buckets never carry the self-stake bonus. Their converted
+		// index is always zero, so comparing it with the native self-stake index
+		// would incorrectly reward every contract bucket when that index is zero.
+		total.Add(total, p.calculateContractBucketVoteWeight(bkt, evalHeight))
+	}
+	return totals, nil
+}

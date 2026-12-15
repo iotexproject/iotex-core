@@ -91,7 +91,7 @@ func (h *historyIndexer) BucketsByCandidate(ownerAddr address.Address, height ui
 	var filteredIdxs []uint64
 	var filteredBtks []*contractstaking.Bucket
 	for i, bkt := range btks {
-		if bkt.Candidate.String() == ownerAddr.String() {
+		if !bkt.Muted && bkt.Candidate.String() == ownerAddr.String() {
 			filteredIdxs = append(filteredIdxs, idxs[i])
 			filteredBtks = append(filteredBtks, bkt)
 		}

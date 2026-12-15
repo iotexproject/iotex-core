@@ -91,7 +91,7 @@ func (p *Protocol) readVoterRewardDestination(
 	voter address.Address,
 ) (*voterRewardDestination, error) {
 	destination := &voterRewardDestination{}
-	if _, err := p.state(ctx, sr, voterRewardDestinationKey(voter), destination); err != nil {
+	if _, err := p.iip59State(sr, voterRewardDestinationKey(voter), destination); err != nil {
 		if errors.Is(err, state.ErrStateNotExist) {
 			return nil, nil
 		}
@@ -144,13 +144,13 @@ func (p *Protocol) setVoterRewardDestination(
 	}
 	if recipient == nil || common.BytesToAddress(recipient.Bytes()) == (common.Address{}) ||
 		bytes.Equal(recipient.Bytes(), voter.Bytes()) {
-		if err := p.deleteState(ctx, sm, voterRewardDestinationKey(voter), &voterRewardDestination{}); err != nil {
+		if err := p.deleteIIP59State(sm, voterRewardDestinationKey(voter), &voterRewardDestination{}); err != nil {
 			return nil, nil, err
 		}
 		return oldRecipient, voter, nil
 	}
 
-	if err := p.putState(ctx, sm, voterRewardDestinationKey(voter), &voterRewardDestination{
+	if err := p.putIIP59State(sm, voterRewardDestinationKey(voter), &voterRewardDestination{
 		recipient:     recipient,
 		updatedHeight: protocol.MustGetBlockCtx(ctx).BlockHeight,
 	}); err != nil {
