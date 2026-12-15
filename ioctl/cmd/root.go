@@ -23,6 +23,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/ioid"
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/jwt"
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/node"
+	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/pqkey"
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/update"
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/version"
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/ws"
@@ -87,6 +88,7 @@ func NewIoctl() *cobra.Command {
 	rootCmd.AddCommand(ins.InsCmd)
 	rootCmd.AddCommand(ws.WsCmd)
 	rootCmd.AddCommand(ioid.IoIDCmd)
+	rootCmd.AddCommand(pqkey.PQKeyCmd)
 	rootCmd.PersistentFlags().StringVarP(&output.Format, "output-format", "o", "",
 		config.TranslateInLang(_flagOutputFormatUsages, config.UILanguage))
 	rootCmd.PersistentFlags().BoolVar(&output.NonInteractive, "non-interactive", false,
