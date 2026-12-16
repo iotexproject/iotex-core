@@ -11,6 +11,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"math"
 	"math/big"
 	"slices"
@@ -1593,11 +1594,27 @@ func newBlobSunsetChain(t *testing.T) *blobSunsetChain {
 }
 
 func (c *blobSunsetChain) newPool(t *testing.T, opts ...Option) *actPool {
-	pool, err := NewActPool(c.g, c.sf, getActPoolCfg(), opts...)
+	return c.newPoolWithCfg(t, getActPoolCfg(), opts...)
+}
+
+func (c *blobSunsetChain) newPoolWithCfg(t *testing.T, cfg Config, opts ...Option) *actPool {
+	pool, err := NewActPool(c.g, c.sf, cfg, opts...)
 	require.NoError(t, err)
 	ap := pool.(*actPool)
 	require.NoError(t, ap.Start(context.Background()))
 	return ap
+}
+
+func blobSunsetStoreOption(t *testing.T) Option {
+	return WithStore(StoreConfig{Datadir: t.TempDir()},
+		func(act *action.SealedEnvelope) ([]byte, error) { return proto.Marshal(act.Proto()) },
+		func(data []byte) (*action.SealedEnvelope, error) {
+			pb := new(iotextypes.Action)
+			if err := proto.Unmarshal(data, pb); err != nil {
+				return nil, err
+			}
+			return (&action.Deserializer{}).ActionToSealedEnvelope(pb)
+		})
 }
 
 func signSunsetTransfer(t *testing.T, sk crypto.PrivateKey, nonce uint64) *action.SealedEnvelope {
@@ -1626,15 +1643,7 @@ func unconfirmedNonces(ap *actPool, addr string) []uint64 {
 func TestBlobTxSunsetPool(t *testing.T) {
 	r := require.New(t)
 	c := newBlobSunsetChain(t)
-	storeOption := WithStore(StoreConfig{Datadir: t.TempDir()},
-		func(act *action.SealedEnvelope) ([]byte, error) { return proto.Marshal(act.Proto()) },
-		func(data []byte) (*action.SealedEnvelope, error) {
-			pb := new(iotextypes.Action)
-			if err := proto.Unmarshal(data, pb); err != nil {
-				return nil, err
-			}
-			return (&action.Deserializer{}).ActionToSealedEnvelope(pb)
-		})
+	storeOption := blobSunsetStoreOption(t)
 	ap := c.newPool(t, storeOption)
 	t.Cleanup(func() { r.NoError(ap.Stop(context.Background())) })
 	sk := identityset.PrivateKey(1)
@@ -1733,4 +1742,81 @@ func TestBlobTxSunsetResetAfterConfirmedBlob(t *testing.T) {
 	pending, err := ap.GetPendingNonce(sender)
 	r.NoError(err)
 	r.Equal(uint64(4), pending)
+}
+
+// TestBlobTxSunsetWithRejectBlobTx checks that the forkless rejectBlobTx
+// admission policy and the blob sunset compose at both sides of the fork:
+// before the sunset the policy alone decides local admission and block
+// validation still accepts blob txs; from the sunset on blob txs are refused
+// at admission, block validation and store reload whatever the policy says.
+func TestBlobTxSunsetWithRejectBlobTx(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		chainHeight uint64 // the pool validates against block chainHeight+1
+		postFork    bool
+	}{
+		{"fork-1", 4, false},
+		{"fork", 5, true},
+	} {
+		for _, reject := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/rejectBlobTx=%v", tc.name, reject), func(t *testing.T) {
+				r := require.New(t)
+				c := newBlobSunsetChain(t)
+				c.height = tc.chainHeight
+				if tc.postFork {
+					r.Equal(c.g.ToBeEnabledBlockHeight, c.height+1)
+				} else {
+					r.Equal(c.g.ToBeEnabledBlockHeight-1, c.height+1)
+				}
+				cfg := getActPoolCfg()
+				cfg.RejectBlobTx = reject
+				storeOption := blobSunsetStoreOption(t)
+				ap := c.newPoolWithCfg(t, cfg, storeOption)
+				admitted := !reject && !tc.postFork
+
+				sk, other := identityset.PrivateKey(1), identityset.PrivateKey(3)
+				sender := sk.PublicKey().Address().String()
+				blob := signSunsetBlob(t, sk, 1)
+				blobHash, err := blob.Hash()
+				r.NoError(err)
+
+				// local admission
+				if admitted {
+					r.NoError(ap.Add(context.Background(), blob))
+					r.Equal([]uint64{1}, unconfirmedNonces(ap, sender))
+				} else {
+					r.ErrorIs(ap.Add(context.Background(), blob), action.ErrInvalidAct)
+					r.Empty(ap.GetUnconfirmedActs(sender))
+				}
+				// non-blob txs are unaffected by either gate
+				r.NoError(ap.Add(context.Background(), signSunsetTransfer(t, other, 1)))
+
+				// block validation ignores the local policy and follows the fork
+				fresh := signSunsetBlob(t, identityset.PrivateKey(4), 1)
+				if tc.postFork {
+					r.ErrorIs(ap.Validate(ap.context(context.Background()), fresh), action.ErrInvalidAct)
+				} else {
+					r.NoError(ap.Validate(ap.context(context.Background()), fresh))
+				}
+
+				// a blob persisted by an earlier run is reloaded only when admitted
+				if !admitted {
+					r.NoError(ap.store.Put(blob))
+				}
+				r.NoError(ap.Stop(context.Background()))
+				ap = c.newPoolWithCfg(t, cfg, storeOption)
+				t.Cleanup(func() { r.NoError(ap.Stop(context.Background())) })
+				_, err = ap.GetActionByHash(blobHash)
+				if admitted {
+					r.NoError(err)
+					r.Len(ap.store.lookup, 1)
+					r.Equal([]uint64{1}, unconfirmedNonces(ap, sender))
+				} else {
+					r.ErrorIs(err, action.ErrNotFound)
+					r.Empty(ap.store.lookup)
+					r.Empty(ap.GetUnconfirmedActs(sender))
+				}
+			})
+		}
+	}
 }

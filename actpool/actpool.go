@@ -199,7 +199,7 @@ func (ap *actPool) Start(ctx context.Context) error {
 	// open action store and load all actions
 	blobs := make(SortedActions, 0)
 	err := ap.store.Open(func(selp *action.SealedEnvelope) error {
-		if len(selp.BlobHashes()) > 0 || (protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && selp.HasBlob()) {
+		if selp.HasBlob() {
 			blobs = append(blobs, selp)
 			return nil
 		}
@@ -207,6 +207,21 @@ func (ap *actPool) Start(ctx context.Context) error {
 	})
 	if err != nil {
 		return err
+	}
+	// The local rejectBlobTx policy drops cached blob txs at any height. After
+	// the blob sunset they are dropped below regardless of the policy.
+	if ap.cfg.RejectBlobTx {
+		for _, selp := range blobs {
+			h, err := selp.Hash()
+			if err != nil {
+				log.L().Warn("Failed to hash rejected blob action from store", zap.Error(err))
+				continue
+			}
+			if err := ap.store.Delete(h); err != nil {
+				log.L().Warn("Failed to delete rejected blob action from store", zap.Error(err), log.Hex("hash", h[:]))
+			}
+		}
+		return nil
 	}
 	// add blob txs to actpool in nonce order
 	sort.Sort(blobs)
@@ -381,6 +396,11 @@ func (ap *actPool) checkSelpWithoutState(ctx context.Context, selp *action.Seale
 	span.AddEvent("actPool.checkSelpWithoutState")
 	defer span.End()
 
+	if ap.cfg.RejectBlobTx && selp.HasBlob() {
+		_actpoolMtc.WithLabelValues("blobTxRejected").Inc()
+		return errors.Wrap(action.ErrInvalidAct, "blob transaction is rejected by actpool policy")
+	}
+
 	hash, _ := selp.Hash()
 	// Reject action if it already exists in pool
 	if _, exist := ap.allActions.Get(hash); exist {
@@ -466,7 +486,9 @@ func (ap *actPool) GetActionByHash(hash hash.Hash256) (*action.SealedEnvelope, e
 		act, err := ap.store.Get(hash)
 		switch errors.Cause(err) {
 		case nil:
-			return act, nil
+			if !ap.cfg.RejectBlobTx || !act.HasBlob() {
+				return act, nil
+			}
 		case errBlobNotFound:
 		default:
 			return nil, err
