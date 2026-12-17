@@ -327,24 +327,51 @@ func (disabledKZGPrecompile) Run([]byte) ([]byte, error) {
 	return nil, ErrKZGPrecompileDisabled
 }
 
-// setPrecompiles installs the EVM's precompile table. After the blob/KZG
-// sunset it replaces the 0x0a KZG point evaluation precompile with
-// disabledKZGPrecompile, and after the pairing sunset it replaces the BN254
-// and BLS12-381 precompiles with disabledPairingPrecompile (see
-// sunsetPrecompiles). The table is a fresh copy for this EVM
-// (vm.ActivePrecompiledContracts clones), so the shared geth table is never
-// modified. The active precompile address list is unchanged, so callers keep
-// passing vm.ActivePrecompiles(rules) to stateDB.Prepare.
+// setPrecompiles installs the EVM's precompile table with the IoTeX
+// overrides selected by fCtx (see applyPrecompileOverrides). The table is a
+// fresh copy for this EVM (vm.ActivePrecompiledContracts clones), so the
+// shared geth table is never modified. The EIP-2929 warm set must match the
+// table: callers pass activePrecompiles(rules, fCtx) to stateDB.Prepare.
 func setPrecompiles(evm *vm.EVM, fCtx protocol.FeatureCtx) {
-	if !fCtx.DisableBlobAndKZG && !fCtx.DisablePairingPrecompiles {
+	if !fCtx.DisableBlobAndKZG && !fCtx.DisablePairingPrecompiles && !fCtx.EnablePQVerifierPrecompile {
 		return
 	}
 	// same rules NewEVM used to build the EVM's default precompile table
 	rules := evm.ChainConfig().Rules(evm.Context.BlockNumber, evm.Context.Random != nil, evm.Context.Time)
 	precompiles := vm.ActivePrecompiledContracts(rules)
-	if sunsetPrecompiles(precompiles, fCtx) {
+	if applyPrecompileOverrides(precompiles, fCtx) {
 		evm.SetPrecompiles(precompiles)
 	}
+}
+
+// applyPrecompileOverrides applies the IoTeX changes to a fresh copy of the
+// geth precompile table and reports whether it changed any entry:
+//   - the precompile sunsets (see sunsetPrecompiles): after the blob/KZG
+//     sunset 0x0a becomes disabledKZGPrecompile, and after the pairing sunset
+//     the BN254 and BLS12-381 precompiles become disabledPairingPrecompile;
+//     they stay active addresses, so the warm set is unchanged;
+//   - after the IIP-64 fork, 0x64000B becomes the PQ signature verifier
+//     (a new active address, see activePrecompiles).
+func applyPrecompileOverrides(precompiles vm.PrecompiledContracts, fCtx protocol.FeatureCtx) bool {
+	changed := sunsetPrecompiles(precompiles, fCtx)
+	if fCtx.EnablePQVerifierPrecompile {
+		precompiles[PQVerifierPrecompileAddr] = pqVerifierPrecompile{}
+		changed = true
+	}
+	return changed
+}
+
+// activePrecompiles returns the precompile addresses of the table
+// setPrecompiles installs, for the EIP-2929 warm set. It never modifies the
+// slice geth returns, which is shared.
+func activePrecompiles(rules params.Rules, fCtx protocol.FeatureCtx) []common.Address {
+	addrs := vm.ActivePrecompiles(rules)
+	if !fCtx.EnablePQVerifierPrecompile {
+		return addrs
+	}
+	out := make([]common.Address, 0, len(addrs)+1)
+	out = append(out, addrs...)
+	return append(out, PQVerifierPrecompileAddr)
 }
 
 // sunsetPrecompiles applies every precompile sunset enabled in fCtx to
@@ -776,7 +803,8 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 	// the access list of the statedb adapter that the EVM charges gas from, so
 	// gas and state are unchanged.
 	if rules.IsBerlin {
-		stateDB.Prepare(rules, evmParams.txCtx.Origin, evmParams.context.Coinbase, evmParams.contract, vm.ActivePrecompiles(rules), evmParams.accessList)
+		stateDB.Prepare(rules, evmParams.txCtx.Origin, evmParams.context.Coinbase, evmParams.contract,
+			activePrecompiles(rules, evmParams.featureCtx), evmParams.accessList)
 	}
 	if err := securityDeposit(evmParams, stateDB, gasLimit); err != nil {
 		log.T(ctx).Warn("unexpected error: not enough security deposit", zap.Error(err),
@@ -792,8 +820,8 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 	// bound the scrypt precompile on API simulations and on blocks this node
 	// produces; block validation and sync keep the stock precompile.
 	// Both guardScrypt and setPrecompiles replace the EVM's precompile table
-	// with a fresh copy, so the guard also applies the precompile sunsets to
-	// the table it installs.
+	// with a fresh copy, so the guard also applies the IoTeX precompile
+	// overrides (precompile sunsets, 0x64000B) to the table it installs.
 	scrypt := guardScrypt(ctx, evm, evmParams.featureCtx)
 	if scrypt == nil {
 		setPrecompiles(evm, evmParams.featureCtx)
