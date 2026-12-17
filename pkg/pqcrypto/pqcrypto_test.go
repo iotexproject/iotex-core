@@ -398,33 +398,120 @@ func TestConcurrentVerify(t *testing.T) {
 	}
 }
 
-// FuzzVerify checks that Verify never panics and only returns its sentinel
-// errors, for arbitrary inputs at both arbitrary and exact lengths.
+// FuzzVerify checks the Verify contract for arbitrary inputs, at both
+// arbitrary and exact lengths: it never panics, never modifies its inputs,
+// is deterministic, and returns either nil or exactly one sentinel error.
+//
+// The oracle does not assume that fuzzed inputs are invalid: the corpus is
+// seeded with valid NIST ACVP signatures, which must pass. An accepted input
+// must satisfy every length precondition, and must stop verifying once a
+// signature bit is flipped.
 func FuzzVerify(f *testing.F) {
 	f.Add(AlgMLDSA65, []byte{}, []byte{}, []byte{}, []byte{})
 	f.Add(AlgSLHDSASHA2192s, make([]byte, 48), []byte("m"), []byte("c"), make([]byte, 16224))
 	f.Add(AlgSLHDSASHAKE192s, bytes.Repeat([]byte{0xFF}, 48), []byte{}, make([]byte, 255), []byte{0xFF})
 	f.Add(uint16(0x0013), []byte{1}, []byte{2}, []byte{3}, []byte{4})
-	f.Fuzz(func(t *testing.T, alg uint16, pub, msg, ctx, sig []byte) {
-		check := func(err error) {
-			if err == nil {
-				t.Fatalf("random input verified: alg 0x%04x", alg)
+	// One valid ACVP signature per scheme.
+	for _, s := range acvpSuites {
+		v := loadACVP(f, s.alg, s.file)
+		seeded := false
+		for _, tc := range v.SigVer {
+			if tc.TestPassed {
+				f.Add(s.alg, unhex(f, tc.Pk), unhex(f, tc.Message), unhex(f, tc.Context), unhex(f, tc.Signature))
+				seeded = true
+				break
 			}
-			for _, s := range []error{
-				ErrUnsupportedAlg, ErrContextTooLong, ErrInvalidPublicKey, ErrInvalidSignature, ErrVerifyFailed,
-			} {
-				if errors.Is(err, s) {
-					return
-				}
-			}
-			t.Fatalf("unexpected error: %v", err)
 		}
-		check(Verify(alg, pub, msg, ctx, sig))
+		require.True(f, seeded, "no valid ACVP sigVer case in %s", s.file)
+	}
+	f.Fuzz(func(t *testing.T, alg uint16, pub, msg, ctx, sig []byte) {
+		checkVerifyContract(t, alg, pub, msg, ctx, sig)
 
 		// Resize to the exact lengths so the cryptographic path runs.
 		info := Schemes()[int(alg)%len(Schemes())]
-		check(Verify(info.AlgID, resize(pub, info.PublicKeySize), msg, ctx, resize(sig, info.SignatureSize)))
+		checkVerifyContract(t, info.AlgID, resize(pub, info.PublicKeySize), msg, ctx, resize(sig, info.SignatureSize))
 	})
+}
+
+// TestFuzzVerifyOracleAcceptsValidSignatures runs the fuzz oracle on valid
+// signatures, so that seeding the fuzz corpus with them can never fail.
+func TestFuzzVerifyOracleAcceptsValidSignatures(t *testing.T) {
+	t.Parallel()
+	for _, s := range acvpSuites {
+		v := loadACVP(t, s.alg, s.file)
+		for _, tc := range v.SigVer {
+			checkVerifyContract(t, s.alg, unhex(t, tc.Pk), unhex(t, tc.Message), unhex(t, tc.Context), unhex(t, tc.Signature))
+		}
+	}
+	for _, fx := range allFixtures(t) {
+		checkVerifyContract(t, fx.info.AlgID, fx.pub, testMsg, testCtx, fx.sig)
+		checkVerifyContract(t, fx.info.AlgID, fx.pub, testMsg, nil, fx.sigNoCtx)
+		checkVerifyContract(t, fx.info.AlgID, fx.pub, testMsg, fx.maxCtx, fx.sigMaxCtx)
+	}
+}
+
+var verifySentinels = []error{
+	ErrUnsupportedAlg, ErrContextTooLong, ErrInvalidPublicKey, ErrInvalidSignature, ErrVerifyFailed,
+}
+
+// verifySentinel returns the single sentinel that err wraps, or nil for a
+// nil err. It fails the test if err wraps no sentinel or more than one.
+func verifySentinel(t *testing.T, err error) error {
+	t.Helper()
+	if err == nil {
+		return nil
+	}
+	var found error
+	for _, s := range verifySentinels {
+		if errors.Is(err, s) {
+			if found != nil {
+				t.Fatalf("error %q matches both %q and %q", err, found, s)
+			}
+			found = s
+		}
+	}
+	if found == nil {
+		t.Fatalf("error %q wraps no pqcrypto sentinel", err)
+	}
+	return found
+}
+
+// checkVerifyContract checks the properties of Verify that hold for every
+// input, valid or not.
+func checkVerifyContract(t *testing.T, alg uint16, pub, msg, ctx, sig []byte) {
+	t.Helper()
+	inputs := [][]byte{pub, msg, ctx, sig}
+	saved := make([][]byte, len(inputs))
+	for i, b := range inputs {
+		saved[i] = bytes.Clone(b)
+	}
+
+	err := Verify(alg, pub, msg, ctx, sig)
+	got := verifySentinel(t, err)
+	for i, b := range inputs {
+		if !bytes.Equal(saved[i], b) {
+			t.Fatalf("Verify modified input %d (alg 0x%04x)", i, alg)
+		}
+	}
+	if again := verifySentinel(t, Verify(alg, pub, msg, ctx, sig)); again != got {
+		t.Fatalf("Verify is not deterministic (alg 0x%04x): %v, then %v", alg, got, again)
+	}
+	if err != nil {
+		return
+	}
+
+	// Accepted: every precondition must hold, and the signature must be
+	// bound to its bytes.
+	info, lookupErr := Lookup(alg)
+	if lookupErr != nil {
+		t.Fatalf("unsupported alg 0x%04x verified", alg)
+	}
+	if len(ctx) > MaxContextSize || len(pub) != info.PublicKeySize || len(sig) != info.SignatureSize {
+		t.Fatalf("%s verified with ctx %d B, pub %d B, sig %d B", info.Name, len(ctx), len(pub), len(sig))
+	}
+	if flipped := Verify(alg, pub, msg, ctx, flipBit(sig, 0)); !errors.Is(flipped, ErrVerifyFailed) {
+		t.Fatalf("%s: signature with a flipped bit gave %v, want ErrVerifyFailed", info.Name, flipped)
+	}
 }
 
 func resize(b []byte, n int) []byte {
