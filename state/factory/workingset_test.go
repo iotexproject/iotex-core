@@ -1283,11 +1283,9 @@ func TestWorkingSet_BlobSunsetActions(t *testing.T) {
 		ws := &workingSet{height: 6}
 		_, err := ws.runAction(ctx, act, true)
 		require.ErrorIs(t, err, action.ErrInvalidAct)
-		pop, remove, receipt, err := ws.validateAndRun(ctx, nil, act, 1000000, 0, 6, true)
-		require.NoError(t, err)
-		require.True(t, pop)
-		require.True(t, remove)
-		require.Nil(t, receipt)
+		// validateAndRun reads the sender's nonce to tell a consumed blob from
+		// an unconfirmed one, so it is covered against a real store in
+		// TestWorkingSet_BlobSunsetValidateAndRun
 		ra := (&block.RunnableActionsBuilder{}).AddActions(act).Build()
 		blk, err := block.NewBuilder(ra).SetHeight(6).SignAndBuild(identityset.PrivateKey(27))
 		require.NoError(t, err)
