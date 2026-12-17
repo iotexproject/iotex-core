@@ -7,6 +7,7 @@ package protocol
 
 import (
 	"context"
+	"math"
 	"math/big"
 	"testing"
 	"time"
@@ -210,6 +211,21 @@ func TestIsEraBoundary(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			require.Equal(c.want, IsEraBoundary(c.epochNum, c.epochsPerEra))
 		})
+	}
+}
+
+func TestEnablePQVerifierPrecompileFeatureCtx(t *testing.T) {
+	g := genesis.TestDefault()
+	// not scheduled: never active
+	for _, height := range []uint64{0, 1, g.YapBlockHeight, math.MaxUint64 - 1} {
+		ctx := WithFeatureCtx(WithBlockCtx(genesis.WithGenesisContext(context.Background(), g), BlockCtx{BlockHeight: height}))
+		require.False(t, MustGetFeatureCtx(ctx).EnablePQVerifierPrecompile, height)
+	}
+	const fork = 6
+	g.ToBeEnabledBlockHeight = fork
+	for _, height := range []uint64{1, fork - 1, fork, fork + 1} {
+		ctx := WithFeatureCtx(WithBlockCtx(genesis.WithGenesisContext(context.Background(), g), BlockCtx{BlockHeight: height}))
+		require.Equal(t, height >= fork, MustGetFeatureCtx(ctx).EnablePQVerifierPrecompile, height)
 	}
 }
 

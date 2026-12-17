@@ -1,0 +1,2 @@
+# IIP-64 0x64000B test vectors (see pqverifier_test.go); the repository root ignores *.gz.
+!pqverifier-vectors.json.gz
