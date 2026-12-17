@@ -573,7 +573,7 @@ func (svr *web3Handler) blobBaseFee() (interface{}, error) {
 	if err != nil {
 		return nil, err
 	}
-	return bigIntToHex(protocol.CalcBlobFee(protocol.CalcExcessBlobGas(blk.Block.ExcessBlobGas(), blk.Block.BlobGasUsed()))), nil
+	return bigIntToHex(protocol.CalcBlobFee(protocol.CalcExcessBlobGasForHeight(svr.coreService.Genesis().Blockchain, blk.Block.Height()+1, blk.Block.ExcessBlobGas(), blk.Block.BlobGasUsed()))), nil
 }
 
 func (svr *web3Handler) getBlockNumber() (interface{}, error) {
