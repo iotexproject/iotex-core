@@ -173,6 +173,12 @@ type (
 		// 0x0a KZG precompile and its EIP-2929 warm entry. Keep this separate gate to
 		// preserve historical replay, including the pre-Vanuatu execution rules.
 		DisableBlobAndKZG bool
+		// EnablePQVerifierPrecompile activates the IIP-64 §3 post-quantum
+		// signature verification precompile at 0x64000B (frame version 0x02).
+		// Before the fork the address is an ordinary empty account: it is in
+		// neither the EVM precompile table nor the EIP-2929 warm set, so a call
+		// to it succeeds with empty return data and pays cold-access gas.
+		EnablePQVerifierPrecompile bool
 		// AlwaysWriteCachedContract if true, CommitContracts writes back all cached
 		// contracts regardless of whether they were modified; if false, only dirty
 		// contracts are committed and written back
@@ -490,6 +496,7 @@ func WithFeatureCtx(ctx context.Context) context.Context {
 			EnableDynamicFeeTx:                      g.IsVanuatu(height),
 			EnableBlobTransaction:                   g.IsVanuatu(height) && !g.IsToBeEnabled(height),
 			DisableBlobAndKZG:                       g.IsToBeEnabled(height),
+			EnablePQVerifierPrecompile:              g.IsToBeEnabled(height),
 			EnableCancunEVM:                         g.IsVanuatu(height),
 			CorrectValidationOrder:                  g.IsVanuatu(height),
 			UnstakedButNotClearSelfStakeAmount:      !g.IsVanuatu(height),
