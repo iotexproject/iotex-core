@@ -15,6 +15,8 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/iotexproject/iotex-core/v2/action/protocol"
 )
 
 // This node bounds the memory and work of the scrypt precompile (0x8002) on
@@ -206,7 +208,7 @@ func hasCtxMark(ctx context.Context, key any) bool {
 // and returns the guard, or nil when the stock precompile stays (block
 // validation, sync, and protocol contract reads, which also run as read-only
 // simulations).
-func guardScrypt(ctx context.Context, evm *vm.EVM, disableBlobAndKZG bool) *scryptGuard {
+func guardScrypt(ctx context.Context, evm *vm.EVM, fCtx protocol.FeatureCtx) *scryptGuard {
 	var phase string
 	switch {
 	case isBlockProduction(ctx):
@@ -218,7 +220,7 @@ func guardScrypt(ctx context.Context, evm *vm.EVM, disableBlobAndKZG bool) *scry
 	default:
 		return nil
 	}
-	return installScryptGuard(evm, phase, disableBlobAndKZG)
+	return installScryptGuard(evm, phase, fCtx)
 }
 
 // failsExecution reports whether a tripped guard fails the whole execution
@@ -228,7 +230,7 @@ func (g *scryptGuard) failsExecution() bool {
 	return g != nil && g.tripped && g.phase != "simulate"
 }
 
-func installScryptGuard(evm *vm.EVM, phase string, disableBlobAndKZG bool) *scryptGuard {
+func installScryptGuard(evm *vm.EVM, phase string, fCtx protocol.FeatureCtx) *scryptGuard {
 	rules := evm.ChainConfig().Rules(evm.Context.BlockNumber, evm.Context.Random != nil, evm.Context.Time)
 	precompiles := vm.ActivePrecompiledContracts(rules)
 	inner, ok := precompiles[_scryptAddress]
@@ -237,10 +239,8 @@ func installScryptGuard(evm *vm.EVM, phase string, disableBlobAndKZG bool) *scry
 	}
 	g := &scryptGuard{inner: inner, phase: phase}
 	precompiles[_scryptAddress] = g
-	if disableBlobAndKZG {
-		// keep the 0x0a sunset (see setPrecompiles) in the table installed here
-		disableKZGPrecompile(precompiles)
-	}
+	// keep the precompile sunsets (see setPrecompiles) in the table installed here
+	sunsetPrecompiles(precompiles, fCtx)
 	evm.SetPrecompiles(precompiles)
 	return g
 }

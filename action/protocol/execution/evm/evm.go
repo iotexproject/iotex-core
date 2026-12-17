@@ -329,20 +329,35 @@ func (disabledKZGPrecompile) Run([]byte) ([]byte, error) {
 
 // setPrecompiles installs the EVM's precompile table. After the blob/KZG
 // sunset it replaces the 0x0a KZG point evaluation precompile with
-// disabledKZGPrecompile. The table is a fresh copy for this EVM
+// disabledKZGPrecompile, and after the pairing sunset it replaces the BN254
+// and BLS12-381 precompiles with disabledPairingPrecompile (see
+// sunsetPrecompiles). The table is a fresh copy for this EVM
 // (vm.ActivePrecompiledContracts clones), so the shared geth table is never
 // modified. The active precompile address list is unchanged, so callers keep
 // passing vm.ActivePrecompiles(rules) to stateDB.Prepare.
-func setPrecompiles(evm *vm.EVM, disableBlobAndKZG bool) {
-	if !disableBlobAndKZG {
+func setPrecompiles(evm *vm.EVM, fCtx protocol.FeatureCtx) {
+	if !fCtx.DisableBlobAndKZG && !fCtx.DisablePairingPrecompiles {
 		return
 	}
 	// same rules NewEVM used to build the EVM's default precompile table
 	rules := evm.ChainConfig().Rules(evm.Context.BlockNumber, evm.Context.Random != nil, evm.Context.Time)
 	precompiles := vm.ActivePrecompiledContracts(rules)
-	if disableKZGPrecompile(precompiles) {
+	if sunsetPrecompiles(precompiles, fCtx) {
 		evm.SetPrecompiles(precompiles)
 	}
+}
+
+// sunsetPrecompiles applies every precompile sunset enabled in fCtx to
+// precompiles and reports whether it replaced any entry.
+func sunsetPrecompiles(precompiles vm.PrecompiledContracts, fCtx protocol.FeatureCtx) bool {
+	var replaced bool
+	if fCtx.DisableBlobAndKZG {
+		replaced = disableKZGPrecompile(precompiles)
+	}
+	if fCtx.DisablePairingPrecompiles {
+		replaced = disablePairingPrecompiles(precompiles) || replaced
+	}
+	return replaced
 }
 
 // disableKZGPrecompile replaces 0x0a in precompiles with disabledKZGPrecompile
@@ -371,7 +386,7 @@ func HandleSystemContractCall(ctx context.Context, sm protocol.StateManager, exe
 	}
 	evm := vm.NewEVM(params.context, stateDB, params.chainConfig, params.evmConfig)
 	evm.SetTxContext(params.txCtx)
-	setPrecompiles(evm, params.featureCtx.DisableBlobAndKZG)
+	setPrecompiles(evm, params.featureCtx)
 	stateDB.AddAddressToAccessList(*params.contract)
 	output, _, err := evm.Call(params.txCtx.Origin, *params.contract, params.data, params.gas, uint256.MustFromBig(params.amount))
 	if err != nil {
@@ -777,11 +792,11 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 	// bound the scrypt precompile on API simulations and on blocks this node
 	// produces; block validation and sync keep the stock precompile.
 	// Both guardScrypt and setPrecompiles replace the EVM's precompile table
-	// with a fresh copy, so the guard also applies the 0x0a sunset to the
-	// table it installs.
-	scrypt := guardScrypt(ctx, evm, evmParams.featureCtx.DisableBlobAndKZG)
+	// with a fresh copy, so the guard also applies the precompile sunsets to
+	// the table it installs.
+	scrypt := guardScrypt(ctx, evm, evmParams.featureCtx)
 	if scrypt == nil {
-		setPrecompiles(evm, evmParams.featureCtx.DisableBlobAndKZG)
+		setPrecompiles(evm, evmParams.featureCtx)
 	}
 	// during a traced simulation, register this EVM so the trace-timeout
 	// watchdog can abort opcode execution (see TraceCanceller); never set on
