@@ -167,6 +167,19 @@ type (
 		CandidateBLSPublicKeyNotCopied          bool
 		OnlyOwnerCanUpdateBLSPublicKey          bool
 		PrePectraEVM                            bool
+		// DisableBlobAndKZG sunsets blobs independently of EnableBlobTransaction.
+		// Turning off blob accounting alone does not reject type 0x03 or blob-carrying
+		// actions, require zero blobGasUsed and excessBlobGas headers, or remove the
+		// 0x0a KZG precompile and its EIP-2929 warm entry. Keep this separate gate to
+		// preserve historical replay, including the pre-Vanuatu execution rules.
+		DisableBlobAndKZG bool
+		// DisablePairingPrecompiles sunsets the BN254 (0x06-0x08, EIP-196/197) and
+		// BLS12-381 (0x0b-0x11, EIP-2537) elliptic curve precompiles (IIP-64). Each
+		// of them that is active stays a warm precompile that always fails, so
+		// EIP-2929 gas is unchanged and a verifier checking only the call's success
+		// flag cannot accept a proof. Kept apart from DisableBlobAndKZG so the two
+		// sunsets can be scheduled independently.
+		DisablePairingPrecompiles bool
 		// AlwaysWriteCachedContract if true, CommitContracts writes back all cached
 		// contracts regardless of whether they were modified; if false, only dirty
 		// contracts are committed and written back
@@ -482,7 +495,9 @@ func WithFeatureCtx(ctx context.Context) context.Context {
 			AddClaimRewardAddress:                   g.IsUpernavik(height),
 			EnforceLegacyEndorsement:                !g.IsUpernavik(height),
 			EnableDynamicFeeTx:                      g.IsVanuatu(height),
-			EnableBlobTransaction:                   g.IsVanuatu(height),
+			EnableBlobTransaction:                   g.IsVanuatu(height) && !g.IsToBeEnabled(height),
+			DisableBlobAndKZG:                       g.IsToBeEnabled(height),
+			DisablePairingPrecompiles:               g.IsToBeEnabled(height),
 			EnableCancunEVM:                         g.IsVanuatu(height),
 			CorrectValidationOrder:                  g.IsVanuatu(height),
 			UnstakedButNotClearSelfStakeAmount:      !g.IsVanuatu(height),
