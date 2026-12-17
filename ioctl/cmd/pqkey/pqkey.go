@@ -556,9 +556,17 @@ func newVerifyCmd() *cobra.Command {
 	var f verifyFlags
 
 	cmd := &cobra.Command{
-		Use:   "verify (--pubkey <hex> | --key <keyfile.json> | --sig-file <sig.json>) (--in <file> | --hex <0x...>) [--sig <hex>] [--ctx <domain>]",
+		Use:   "verify (--key <keyfile> | --pubkey <hex>) (--sig-file <sig.json> | --sig <hex>) (--in <file> | --hex <0x...>) [--ctx <domain>]",
 		Short: config.TranslateInLang(_verifyCmdShorts, config.UILanguage),
-		Args:  cobra.ExactArgs(0),
+		Long: "Verify a detached ML-DSA or SLH-DSA signature offline.\n\n" +
+			"The expected signer must always be pinned with --key or --pubkey, including when\n" +
+			"--sig-file is used. The public_key embedded in a signature file is self-asserted by\n" +
+			"whoever produced the file and is never trusted on its own; when present, it must\n" +
+			"match the pinned key or verification fails.",
+		Example: "  ioctl pqkey verify --key signer.pqkey.json --sig-file sig.json --in msg.bin\n" +
+			"  ioctl pqkey verify --pubkey 0x<hex> --sig-file sig.json --in msg.bin\n" +
+			"  ioctl pqkey verify --pubkey 0x<hex> --scheme ML-DSA-65 --sig 0x<hex> --hex 0xdeadbeef --ctx iotex:validator:v1",
+		Args: cobra.ExactArgs(0),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cmd.SilenceUsage = true
 			name, err := resolveSchemeFlag(cmd, f.schemeName, f.algName)
@@ -571,9 +579,12 @@ func newVerifyCmd() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&f.pubKeyHex, "pubkey", "", "hex-encoded ML-DSA or SLH-DSA public key")
-	cmd.Flags().StringVar(&f.keyPath, "key", "", "path to ML-DSA or SLH-DSA keyfile (reads public key only, no password needed)")
-	cmd.Flags().StringVar(&f.sigFile, "sig-file", "", "path to detached signature JSON file produced by `ioctl pqkey sign`")
+	cmd.Flags().StringVar(&f.pubKeyHex, "pubkey", "",
+		"hex-encoded ML-DSA or SLH-DSA public key of the expected signer (this or --key is required)")
+	cmd.Flags().StringVar(&f.keyPath, "key", "",
+		"path to the expected signer's ML-DSA or SLH-DSA keyfile (reads public key only, no password needed; this or --pubkey is required)")
+	cmd.Flags().StringVar(&f.sigFile, "sig-file", "",
+		"detached `sig.json` produced by ioctl pqkey sign (still requires --key or --pubkey; its embedded public_key must match)")
 	cmd.Flags().StringVar(&f.schemeName, "scheme", "", schemeFlagUsage("signature scheme"))
 	cmd.Flags().StringVar(&f.algName, "alg", "", "alias of --scheme")
 	cmd.Flags().StringVar(&f.inPath, "in", "", "path to message file to verify")
@@ -626,6 +637,25 @@ func runVerify(cmd *cobra.Command, f verifyFlags) error {
 		label:             spec.Label(),
 	}
 	return writeFormattedOutput(cmd.OutOrStdout(), res)
+}
+
+// missingPinnedKeyError is returned when verify is called without --key or
+// --pubkey. withSigFile selects the message that explains why the public_key
+// embedded in a signature file cannot stand in for a pinned key.
+func missingPinnedKeyError(withSigFile bool) error {
+	if withSigFile {
+		return output.NewError(
+			output.FlagError,
+			"--key or --pubkey is required with --sig-file to authenticate the signer; "+
+				"the public_key embedded in the signature file is self-asserted and is not trusted on its own",
+			nil,
+		)
+	}
+	return output.NewError(
+		output.FlagError,
+		"one of --key or --pubkey is required to specify the expected signer's public key",
+		nil,
+	)
 }
 
 type loadedVerifyKey struct {
@@ -681,6 +711,12 @@ func resolveVerifyInputs(
 	}
 	if f.sigFile != "" && f.sigHex != "" {
 		return SchemeSpec{}, nil, nil, "", output.NewError(output.FlagError, "specify only one of --sig-file or --sig", nil)
+	}
+	// Fail closed: the expected signer must always be pinned by the caller.
+	// A signature file's public_key is self-asserted by whoever produced the
+	// file, so trusting it would let anyone "verify" their own signature.
+	if f.pubKeyHex == "" && f.keyPath == "" {
+		return SchemeSpec{}, nil, nil, "", missingPinnedKeyError(f.sigFile != "")
 	}
 
 	sigDoc, err := loadSignatureFile(f.sigFile)
@@ -790,14 +826,9 @@ func resolveVerifyPublicKey(
 			return nil, output.NewError(output.InputError, "invalid --pubkey hex", err)
 		}
 		pubBytes = decoded
-	case sigDoc != nil && sigDoc.PublicKey != "":
-		decoded, err := decodeHexString(sigDoc.PublicKey)
-		if err != nil {
-			return nil, output.NewError(output.InputError, "invalid public key hex in signature file", err)
-		}
-		pubBytes = decoded
 	default:
-		return nil, output.NewError(output.FlagError, "one of --pubkey, --key, or --sig-file (with public_key) is required", nil)
+		// Never fall back to the signature file's self-asserted public_key.
+		return nil, missingPinnedKeyError(sigDoc != nil)
 	}
 
 	if len(pubBytes) != spec.PublicKeySize {
@@ -808,8 +839,9 @@ func resolveVerifyPublicKey(
 		)
 	}
 
-	// If caller pinned a public key (--key or --pubkey) AND provided --sig-file with a public_key, enforce match.
-	if sigDoc != nil && sigDoc.PublicKey != "" && (f.keyPath != "" || f.pubKeyHex != "") {
+	// The pinned key (--key or --pubkey) is authoritative; if --sig-file also
+	// carries a public_key, it must match the pinned key.
+	if sigDoc != nil && sigDoc.PublicKey != "" {
 		sigPubBytes, err := decodeHexString(sigDoc.PublicKey)
 		if err != nil {
 			return nil, output.NewError(output.InputError, "invalid public key hex in signature file", err)
