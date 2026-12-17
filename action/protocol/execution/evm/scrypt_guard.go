@@ -239,7 +239,8 @@ func installScryptGuard(evm *vm.EVM, phase string, fCtx protocol.FeatureCtx) *sc
 	}
 	g := &scryptGuard{inner: inner, phase: phase}
 	precompiles[_scryptAddress] = g
-	// keep the IoTeX overrides (see setPrecompiles) in the table installed here
+	// keep the IoTeX overrides (precompile sunsets and 0x64000B, see
+	// setPrecompiles) in the table installed here
 	applyPrecompileOverrides(precompiles, fCtx)
 	evm.SetPrecompiles(precompiles)
 	return g

@@ -333,29 +333,32 @@ func (disabledKZGPrecompile) Run([]byte) ([]byte, error) {
 // shared geth table is never modified. The EIP-2929 warm set must match the
 // table: callers pass activePrecompiles(rules, fCtx) to stateDB.Prepare.
 func setPrecompiles(evm *vm.EVM, fCtx protocol.FeatureCtx) {
-	if !fCtx.DisableBlobAndKZG && !fCtx.EnablePQVerifierPrecompile {
+	if !fCtx.DisableBlobAndKZG && !fCtx.DisablePairingPrecompiles && !fCtx.EnablePQVerifierPrecompile {
 		return
 	}
 	// same rules NewEVM used to build the EVM's default precompile table
 	rules := evm.ChainConfig().Rules(evm.Context.BlockNumber, evm.Context.Random != nil, evm.Context.Time)
 	precompiles := vm.ActivePrecompiledContracts(rules)
-	applyPrecompileOverrides(precompiles, fCtx)
-	evm.SetPrecompiles(precompiles)
+	if applyPrecompileOverrides(precompiles, fCtx) {
+		evm.SetPrecompiles(precompiles)
+	}
 }
 
 // applyPrecompileOverrides applies the IoTeX changes to a fresh copy of the
-// geth precompile table:
-//   - after the blob/KZG sunset, 0x0a becomes disabledKZGPrecompile (it
-//     stays an active address, so the warm set is unchanged);
+// geth precompile table and reports whether it changed any entry:
+//   - the precompile sunsets (see sunsetPrecompiles): after the blob/KZG
+//     sunset 0x0a becomes disabledKZGPrecompile, and after the pairing sunset
+//     the BN254 and BLS12-381 precompiles become disabledPairingPrecompile;
+//     they stay active addresses, so the warm set is unchanged;
 //   - after the IIP-64 fork, 0x64000B becomes the PQ signature verifier
 //     (a new active address, see activePrecompiles).
-func applyPrecompileOverrides(precompiles vm.PrecompiledContracts, fCtx protocol.FeatureCtx) {
-	if fCtx.DisableBlobAndKZG {
-		disableKZGPrecompile(precompiles)
-	}
+func applyPrecompileOverrides(precompiles vm.PrecompiledContracts, fCtx protocol.FeatureCtx) bool {
+	changed := sunsetPrecompiles(precompiles, fCtx)
 	if fCtx.EnablePQVerifierPrecompile {
 		precompiles[PQVerifierPrecompileAddr] = pqVerifierPrecompile{}
+		changed = true
 	}
+	return changed
 }
 
 // activePrecompiles returns the precompile addresses of the table
@@ -369,6 +372,19 @@ func activePrecompiles(rules params.Rules, fCtx protocol.FeatureCtx) []common.Ad
 	out := make([]common.Address, 0, len(addrs)+1)
 	out = append(out, addrs...)
 	return append(out, PQVerifierPrecompileAddr)
+}
+
+// sunsetPrecompiles applies every precompile sunset enabled in fCtx to
+// precompiles and reports whether it replaced any entry.
+func sunsetPrecompiles(precompiles vm.PrecompiledContracts, fCtx protocol.FeatureCtx) bool {
+	var replaced bool
+	if fCtx.DisableBlobAndKZG {
+		replaced = disableKZGPrecompile(precompiles)
+	}
+	if fCtx.DisablePairingPrecompiles {
+		replaced = disablePairingPrecompiles(precompiles) || replaced
+	}
+	return replaced
 }
 
 // disableKZGPrecompile replaces 0x0a in precompiles with disabledKZGPrecompile
@@ -805,7 +821,7 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 	// produces; block validation and sync keep the stock precompile.
 	// Both guardScrypt and setPrecompiles replace the EVM's precompile table
 	// with a fresh copy, so the guard also applies the IoTeX precompile
-	// overrides (0x0a sunset, 0x64000B) to the table it installs.
+	// overrides (precompile sunsets, 0x64000B) to the table it installs.
 	scrypt := guardScrypt(ctx, evm, evmParams.featureCtx)
 	if scrypt == nil {
 		setPrecompiles(evm, evmParams.featureCtx)
