@@ -61,6 +61,16 @@ func TestParseScheme(t *testing.T) {
 		{"SLH-DSA-SHAKE-256s", "SLH-DSA-SHAKE-256s"},
 		{"shake-256s", "SLH-DSA-SHAKE-256s"},
 		{"  SHA2-192S  ", "SLH-DSA-SHA2-192s"},
+		{"ML-DSA-65", "ML-DSA-65"},
+		{"ml-dsa-65", "ML-DSA-65"},
+		{"mldsa65", "ML-DSA-65"},
+		{"slh-dsa-sha2-192s", "SLH-DSA-SHA2-192s"},
+		{"slh-dsa-shake-192s", "SLH-DSA-SHAKE-192s"},
+		// IIP-64 algorithm identifiers.
+		{"0x0002", "ML-DSA-65"},
+		{"0x2", "ML-DSA-65"},
+		{"0x0012", "SLH-DSA-SHA2-192s"},
+		{"0X0022", "SLH-DSA-SHAKE-192s"},
 	}
 
 	for _, tc := range cases {
@@ -72,7 +82,10 @@ func TestParseScheme(t *testing.T) {
 		require.Greater(t, spec.SignatureSize, 0)
 	}
 
-	for _, bad := range []string{"", "ed25519", "SLH-DSA-SHA2-128f", "sha2-192f", "ml-dsa-65"} {
+	for _, bad := range []string{
+		"", "ed25519", "SLH-DSA-SHA2-128f", "sha2-192f", "ml-dsa-44", "ml-dsa-87",
+		"0x0000", "0x0001", "0x0013", "0x10002", "0x", "0xzz",
+	} {
 		_, err := ParseScheme(bad)
 		require.Error(t, err, "expected error for unsupported scheme %q", bad)
 	}
@@ -125,7 +138,7 @@ func TestGenerateKeyFilePermissionsAtomicAndAuthFailures(t *testing.T) {
 	require.NoError(t, err)
 
 	// Load generated keyfile and test wrong password & GCM auth failures.
-	kf, spec, _, _, err := ReadKeyFile(keyPath)
+	kf, spec, _, err := ReadKeyFile(keyPath)
 	require.NoError(t, err)
 	require.Equal(t, DefaultSchemeName, spec.Name)
 
@@ -192,12 +205,11 @@ func TestInspectOfflineAndVerifyPrivate(t *testing.T) {
 
 	// Re-encrypt a keyfile whose private seed is corrupted while keeping the public key tail intact;
 	// VerifyKeyPairConsistency must detect the broken cryptographic relation.
-	kf, spec, _, pubBytes, err := ReadKeyFile(keyPath)
+	kf, spec, pubBytes, err := ReadKeyFile(keyPath)
 	require.NoError(t, err)
 	_, priv, _, err := DecryptPrivateKey(kf, "inspect-pass")
 	require.NoError(t, err)
-	privBytes, err := priv.MarshalBinary()
-	require.NoError(t, err)
+	privBytes := bytes.Clone(priv)
 	privBytes[0] ^= 0xff // flip a bit in skSeed while leaving pkSeed/pkRoot untouched
 	corruptKF, err := encryptKeyBytes(spec, pubBytes, privBytes, "inspect-pass", testScrypt)
 	require.NoError(t, err)
@@ -221,6 +233,7 @@ func TestSignAndVerifySchemesAndContexts(t *testing.T) {
 		{name: "SLH-DSA-SHA2-128s", wrongScheme: "SLH-DSA-SHAKE-128s"},
 		{name: "SLH-DSA-SHA2-192s", wrongScheme: "SLH-DSA-SHAKE-192s"},
 		{name: "SLH-DSA-SHAKE-192s", wrongScheme: "SLH-DSA-SHA2-192s"},
+		{name: "ML-DSA-65", wrongScheme: "SLH-DSA-SHA2-192s"},
 	}
 
 	for _, sc := range schemes {
@@ -236,7 +249,7 @@ func TestSignAndVerifySchemesAndContexts(t *testing.T) {
 			_, _, err := runCLI(t, opts, "generate", "--scheme", sc.name, "--out", keyPath, "--password-file", pwFile)
 			require.NoError(t, err)
 
-			kf, _, _, _, err := ReadKeyFile(keyPath)
+			kf, _, _, err := ReadKeyFile(keyPath)
 			require.NoError(t, err)
 
 			// 1) Sign and verify file payload WITHOUT context (default randomized signing).
