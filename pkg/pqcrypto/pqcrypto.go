@@ -183,6 +183,13 @@ func Schemes() []SchemeInfo {
 // ErrInvalidSignature (length), then ErrVerifyFailed. No cryptographic work
 // is done unless every length check passes. A nil and an empty msg or ctx
 // are equivalent. Verify never panics, whatever its inputs.
+//
+// Callers MUST bound len(msg), and charge for it, before calling Verify.
+// The exact key and signature lengths enforced here only bound the fixed
+// part of the cost: both schemes hash msg in time linear in its length,
+// and SLH-DSA in circl also copies the whole FIPS 205 message M' (the
+// domain-separation prefix and ctx followed by msg), so memory use grows
+// linearly with len(msg) as well. Verify itself imposes no message limit.
 func Verify(algID uint16, pubKey, msg, ctx, sig []byte) error {
 	s, err := lookup(algID)
 	if err != nil {
@@ -229,6 +236,15 @@ func GenerateKey(algID uint16, rand io.Reader) (pubKey, privKey []byte, err erro
 // standards recommend, so signing the same message twice gives different,
 // equally valid signatures. Sign is not used by on-chain execution, which
 // only verifies.
+//
+// Sign only checks input lengths: a wrong private key, or a private key
+// passed with another algorithm ID of the same key length (for example
+// SLH-DSA-SHA2-192s and SLH-DSA-SHAKE-192s), still succeeds and returns a
+// signature that does not verify under the expected public key. Wallet,
+// HSM and other signing callers should therefore check the produced
+// signature with Verify against the expected public key and the rebuilt
+// transcript before releasing it (verify-before-release, IIP-64 and
+// IIP-65 §12.3).
 func Sign(algID uint16, privKey, msg, ctx []byte) ([]byte, error) {
 	s, err := lookup(algID)
 	if err != nil {

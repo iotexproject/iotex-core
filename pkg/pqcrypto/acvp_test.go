@@ -53,7 +53,7 @@ var acvpSuites = []struct {
 	{AlgSLHDSASHAKE192s, "testdata/acvp-slhdsa-shake-192s.json.gz", 10, 14},
 }
 
-func loadACVP(t *testing.T, alg uint16, path string) *acvpFile {
+func loadACVP(t testing.TB, alg uint16, path string) *acvpFile {
 	t.Helper()
 	r := require.New(t)
 	f, err := os.Open(path)
@@ -71,7 +71,7 @@ func loadACVP(t *testing.T, alg uint16, path string) *acvpFile {
 	return &v
 }
 
-func unhex(t *testing.T, s string) []byte {
+func unhex(t testing.TB, s string) []byte {
 	t.Helper()
 	b, err := hex.DecodeString(s)
 	require.NoError(t, err)

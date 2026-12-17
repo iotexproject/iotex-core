@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "scheme": "SLH-DSA-SHA2-192s",
+  "public_key": "7997af5a2c2c420099bc92f540b79a81af9cdb3d91fff2e81c6cdb9862c67943a1f36792a6377fc1e4c7b565c4b9b3ce",
+  "fingerprint_sha256": "216e3e4773b7bf12b1bdc000e32f0e6cdbfe6a6c6d45ef85de2a77ba8bc82272",
+  "fingerprint_sha512": "c5d43ef27700425380d1557068f9affafdd31e000aaae911c2a6b6495566297f49404cd78026db398134b5be3165d04d48852a71b381006fd8921cc29234f4c9",
+  "crypto": {
+    "kdf": "scrypt",
+    "kdfparams": {
+      "n": 1024,
+      "r": 8,
+      "p": 1,
+      "salt": "d24f02f838df2231d247b037821ecb13a40bc3554bf2de6a57f0fc96f9abc784"
+    },
+    "cipher": "aes-256-gcm",
+    "nonce": "c742849e023d5e4edad9adad",
+    "ciphertext": "ad711688bfcdbfa787533b4649421aed2c28cfacb0f320ba19d57aa3fcc24061dc9c4abf8a3ad4efcdf4615828a3e51ee0915e083a4bd9fa76a0328b8993225a30bb5f0852c249bdfac76b2029f2037910705714073ebe7628185c9aef1756f6152f6b990a97a7787428661a306970a2"
+  }
+}
