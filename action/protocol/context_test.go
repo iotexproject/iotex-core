@@ -15,6 +15,8 @@ import (
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/stretchr/testify/require"
+
+	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 )
 
 func TestRegistryCtx(t *testing.T) {
@@ -209,4 +211,18 @@ func TestIsEraBoundary(t *testing.T) {
 			require.Equal(c.want, IsEraBoundary(c.epochNum, c.epochsPerEra))
 		})
 	}
+}
+
+func TestDisablePairingPrecompilesFeatureCtx(t *testing.T) {
+	g := genesis.TestDefault()
+	g.ToBeEnabledBlockHeight = 6
+	for _, height := range []uint64{1, 5, 6, 7} {
+		f := MustGetFeatureCtx(WithFeatureCtx(WithBlockCtx(genesis.WithGenesisContext(context.Background(), g), BlockCtx{BlockHeight: height})))
+		require.Equal(t, height >= 6, f.DisablePairingPrecompiles, height)
+		require.Equal(t, g.IsToBeEnabled(height), f.DisablePairingPrecompiles, height)
+	}
+	// unscheduled, the precompiles stay enabled
+	g = genesis.TestDefault()
+	f := MustGetFeatureCtx(WithFeatureCtx(WithBlockCtx(genesis.WithGenesisContext(context.Background(), g), BlockCtx{BlockHeight: g.YapBlockHeight})))
+	require.False(t, f.DisablePairingPrecompiles)
 }

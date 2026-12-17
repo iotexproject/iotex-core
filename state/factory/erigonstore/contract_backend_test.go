@@ -13,8 +13,10 @@ import (
 	"github.com/erigontech/erigon/core/types/accounts"
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
+	gethvm "github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
@@ -93,6 +95,78 @@ func TestContractBackendKZGSunset(t *testing.T) {
 			msg.To = &to
 			r.NoError(backend.Handle(msg))
 		})
+	}
+}
+
+func TestContractBackendPairingSunset(t *testing.T) {
+	// BN254 G1 generator (1, 2)
+	g1 := append(common.LeftPadBytes([]byte{1}, 32), common.LeftPadBytes([]byte{2}, 32)...)
+	vectors := []struct {
+		addr  byte
+		input []byte
+	}{
+		{0x06, append(append([]byte{}, g1...), make([]byte, 64)...)},
+		{0x07, append(append([]byte{}, g1...), common.LeftPadBytes([]byte{2}, 32)...)},
+		{0x08, make([]byte, 192)},
+		{0x0b, make([]byte, 256)},
+		{0x0c, make([]byte, 160)},
+		{0x0d, make([]byte, 512)},
+		{0x0e, make([]byte, 288)},
+		{0x0f, make([]byte, 384)},
+		{0x10, make([]byte, 64)},
+		{0x11, make([]byte, 128)},
+	}
+	// the BN254 precompiles the backend's EVM runs before the sunset
+	bn254 := gethvm.ActivePrecompiledContracts(params.Rules{IsByzantium: true, IsIstanbul: true})
+
+	g := genesis.TestDefault()
+	g.VanuatuBlockHeight = 1
+	testutil.NormalizeGenesisHeights(&g.Blockchain)
+	g.ToBeEnabledBlockHeight = 6
+	from := identityset.Address(27)
+	for _, height := range []uint64{5, 6} {
+		for _, v := range vectors {
+			t.Run(fmt.Sprintf("%d/%#x", height, v.addr), func(t *testing.T) {
+				r := require.New(t)
+				to := common.BytesToAddress([]byte{v.addr})
+				r.True(iotexevm.IsPairingPrecompile(to))
+				var reader emptyStateReader
+				backend := NewContractBackend(erigonstate.New(reader), reader, height,
+					time.Unix(g.Timestamp, 0).Add(time.Duration(height)*time.Second), from, &g, 4689, true)
+				msg := &ethereum.CallMsg{
+					From:  to, // any sender
+					To:    &to,
+					Data:  v.input,
+					Gas:   1_000_000,
+					Value: big.NewInt(0),
+				}
+				ret, callErr := backend.Call(msg)
+				handleErr := backend.Handle(msg)
+				_, deployErr := backend.Deploy(msg)
+				if height < 6 {
+					r.NoError(callErr)
+					r.NoError(handleErr)
+					r.NotErrorIs(deployErr, iotexevm.ErrPairingPrecompileDisabled)
+					if p, ok := bn254[to]; ok {
+						// the real precompile runs
+						want, err := p.Run(v.input)
+						r.NoError(err)
+						r.Equal(want, ret)
+					}
+					return
+				}
+				r.ErrorIs(callErr, iotexevm.ErrPairingPrecompileDisabled)
+				r.Nil(ret)
+				r.ErrorIs(handleErr, iotexevm.ErrPairingPrecompileDisabled)
+				r.ErrorIs(deployErr, iotexevm.ErrPairingPrecompileDisabled)
+				// the KZG sunset and other targets are unaffected
+				msg.To = &kzgPrecompileAddr
+				r.ErrorIs(backend.Handle(msg), iotexevm.ErrKZGPrecompileDisabled)
+				other := common.BytesToAddress(identityset.Address(28).Bytes())
+				msg.To = &other
+				r.NoError(backend.Handle(msg))
+			})
+		}
 	}
 }
 

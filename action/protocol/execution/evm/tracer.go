@@ -133,6 +133,6 @@ func newEVM(ctx context.Context, sm protocol.StateManager, execution action.TxDa
 	}
 	evm := vm.NewEVM(evmParams.context, stateDB, evmParams.chainConfig, evmParams.evmConfig)
 	evm.SetTxContext(evmParams.txCtx)
-	setPrecompiles(evm, evmParams.featureCtx.DisableBlobAndKZG)
+	setPrecompiles(evm, evmParams.featureCtx)
 	return evm, nil
 }

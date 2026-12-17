@@ -846,7 +846,7 @@ func TestBlobTxKZGSunset(t *testing.T) {
 		blockCtx := vm.BlockContext{BlockNumber: new(big.Int).SetUint64(height), Time: 1, Random: &common.Hash{}, BlobBaseFee: big.NewInt(1),
 			CanTransfer: CanTransfer, Transfer: MakeTransfer}
 		machine := vm.NewEVM(blockCtx, db, &cfg, vm.Config{})
-		setPrecompiles(machine, sunset)
+		setPrecompiles(machine, protocol.FeatureCtx{DisableBlobAndKZG: sunset})
 		rules := cfg.Rules(blockCtx.BlockNumber, true, blockCtx.Time)
 		// 0x0a stays active and warm after the sunset
 		require.Contains(t, vm.ActivePrecompiles(rules), kzgPrecompileAddr)
