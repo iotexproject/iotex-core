@@ -195,10 +195,11 @@ func (ap *actPool) Start(ctx context.Context) error {
 	if ap.store == nil {
 		return nil
 	}
+	ctx = ap.context(ctx)
 	// open action store and load all actions
 	blobs := make(SortedActions, 0)
 	err := ap.store.Open(func(selp *action.SealedEnvelope) error {
-		if isBlobTx(selp) {
+		if selp.HasBlob() {
 			blobs = append(blobs, selp)
 			return nil
 		}
@@ -207,6 +208,8 @@ func (ap *actPool) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// The local rejectBlobTx policy drops cached blob txs at any height. After
+	// the blob sunset they are dropped below regardless of the policy.
 	if ap.cfg.RejectBlobTx {
 		for _, selp := range blobs {
 			h, err := selp.Hash()
@@ -223,6 +226,17 @@ func (ap *actPool) Start(ctx context.Context) error {
 	// add blob txs to actpool in nonce order
 	sort.Sort(blobs)
 	for _, selp := range blobs {
+		if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && selp.HasBlob() {
+			// Open holds the store lock during callbacks; delete only after it returns.
+			h, err := selp.Hash()
+			if err != nil {
+				return err
+			}
+			if err := ap.store.Delete(h); err != nil {
+				return err
+			}
+			continue
+		}
 		if err := ap.add(ctx, selp); err != nil {
 			log.L().Info("Failed to load action from store", zap.Error(err))
 			hash, err := selp.Hash()
@@ -377,16 +391,12 @@ func checkSelpData(act *action.SealedEnvelope) error {
 	return action.CheckTransferAddress(act.Action())
 }
 
-func isBlobTx(selp *action.SealedEnvelope) bool {
-	return selp.TxType() == action.BlobTxType || len(selp.BlobHashes()) > 0 || selp.BlobTxSidecar() != nil
-}
-
 func (ap *actPool) checkSelpWithoutState(ctx context.Context, selp *action.SealedEnvelope) error {
 	span := tracer.SpanFromContext(ctx)
 	span.AddEvent("actPool.checkSelpWithoutState")
 	defer span.End()
 
-	if ap.cfg.RejectBlobTx && isBlobTx(selp) {
+	if ap.cfg.RejectBlobTx && selp.HasBlob() {
 		_actpoolMtc.WithLabelValues("blobTxRejected").Inc()
 		return errors.Wrap(action.ErrInvalidAct, "blob transaction is rejected by actpool policy")
 	}
@@ -476,7 +486,7 @@ func (ap *actPool) GetActionByHash(hash hash.Hash256) (*action.SealedEnvelope, e
 		act, err := ap.store.Get(hash)
 		switch errors.Cause(err) {
 		case nil:
-			if !ap.cfg.RejectBlobTx || !isBlobTx(act) {
+			if !ap.cfg.RejectBlobTx || !act.HasBlob() {
 				return act, nil
 			}
 		case errBlobNotFound:
@@ -544,6 +554,13 @@ func (ap *actPool) validate(ctx context.Context, selp *action.SealedEnvelope) er
 	if ap.isBlackListed(caller.String(), ap.getBlockHeight(ctx)) {
 		_actpoolMtc.WithLabelValues("blacklisted").Inc()
 		return errors.Wrap(action.ErrAddress, "action source address is blacklisted")
+	}
+	disableBlobAndKZG := ap.g.IsToBeEnabled(ap.getBlockHeight(ctx))
+	if fCtx, ok := protocol.GetFeatureCtx(ctx); ok {
+		disableBlobAndKZG = fCtx.DisableBlobAndKZG
+	}
+	if disableBlobAndKZG && selp.HasBlob() {
+		return errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled")
 	}
 	// if already validated
 	selpHash, err := selp.Hash()

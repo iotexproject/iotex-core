@@ -8,6 +8,8 @@ package factory
 import (
 	"context"
 	"crypto/ecdsa"
+	"encoding/hex"
+	"fmt"
 	"math"
 	"math/big"
 	"sync"
@@ -17,6 +19,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
+	"github.com/holiman/uint256"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
@@ -1212,6 +1215,133 @@ func TestWorkingSet_Mint_SkipsLossyTxContainer(t *testing.T) {
 	}
 	require.Contains(hashes, canonicalHash)
 	require.NotContains(senders, bad.String())
+}
+
+func TestWorkingSet_BlobSunsetHeaders(t *testing.T) {
+	// Use independent stores so both sides exercise full block validation.
+	for _, sunset := range []uint64{1, 2} {
+		t.Run(fmt.Sprint(sunset), func(t *testing.T) {
+			cfg := gasFieldTestConfig(math.MaxUint64)
+			cfg.Genesis.ToBeEnabledBlockHeight = sunset
+			minter, ctx := newGasFieldTestFactory(t, cfg)
+			validator, _ := newGasFieldTestFactory(t, cfg)
+			ap := mock_actpool.NewMockActPool(gomock.NewController(t))
+			ap.EXPECT().BundlePool().Return(nil)
+			ap.EXPECT().PendingActionMap().Return(map[string][]*action.SealedEnvelope{})
+			blk, err := minter.Mint(ctx, ap, identityset.PrivateKey(27))
+			require.NoError(t, err)
+			require.Zero(t, blk.BlobGasUsed())
+			require.Zero(t, blk.ExcessBlobGas())
+			require.NoError(t, validator.Validate(ctx, blk))
+			for _, fields := range [][2]uint64{{params.BlobTxBlobGasPerBlob, 0}, {0, 1}} {
+				bad, err := block.NewBuilder(blk.RunnableActions()).SetHeight(blk.Height()).
+					SetTimestamp(blk.Timestamp()).SetPrevBlockHash(blk.PrevHash()).
+					SetDeltaStateDigest(blk.DeltaStateDigest()).SetReceiptRoot(blk.ReceiptRoot()).
+					SetLogsBloom(blk.LogsBloomfilter()).SetBaseFee(blk.BaseFee()).SetGasUsed(blk.GasUsed()).
+					SetBlobGasUsed(fields[0]).SetExcessBlobGas(fields[1]).SignAndBuild(identityset.PrivateKey(27))
+				require.NoError(t, err)
+				err = validator.Validate(ctx, &bad)
+				if sunset == 1 {
+					require.ErrorContains(t, err, "blob gas fields must be zero")
+				} else if fields[1] == 0 {
+					// Preserve the historical pre-sunset header validation rule.
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, "invalid excessBlobGas")
+				}
+			}
+		})
+	}
+}
+
+func TestWorkingSet_BlobSunsetActions(t *testing.T) {
+	g := genesis.TestDefault()
+	g.ToBeEnabledBlockHeight = 6
+	ctx := protocol.WithFeatureCtx(protocol.WithBlockCtx(genesis.WithGenesisContext(context.Background(), g), protocol.BlockCtx{BlockHeight: 6}))
+	// Raw blob envelope without hashes still has to be rejected by type.
+	raw := action.FakeSeal(action.NewEnvelope(action.NewBlobTx(1, 0, 100000, big.NewInt(1), big.NewInt(1), nil,
+		action.NewBlobTxData(uint256.NewInt(1), nil, nil)), action.NewTransfer(big.NewInt(1), identityset.Address(2).String(), nil)), identityset.PrivateKey(1).PublicKey())
+	tx := types.MustSignNewTx(identityset.PrivateKey(1).EcdsaPrivateKey().(*ecdsa.PrivateKey), types.NewCancunSigner(big.NewInt(1)), &types.BlobTx{
+		ChainID: uint256.NewInt(1), Gas: 100000, GasTipCap: uint256.NewInt(1), GasFeeCap: uint256.NewInt(1), Value: uint256.NewInt(1),
+		To: common.BytesToAddress(identityset.Address(2).Bytes()), BlobFeeCap: uint256.NewInt(1), BlobHashes: []common.Hash{{1}},
+	})
+	_, sig, pub, err := action.ExtractTypeSigPubkey(tx)
+	require.NoError(t, err)
+	data, err := tx.MarshalBinary()
+	require.NoError(t, err)
+	core, err := action.EthRawToContainer(1, hex.EncodeToString(data))
+	require.NoError(t, err)
+	folded, err := (&action.Deserializer{}).SetEvmNetworkID(1).ActionToSealedEnvelope(&iotextypes.Action{
+		Core: core, Signature: sig, SenderPubKey: pub.Bytes(), Encoding: iotextypes.Encoding_TX_CONTAINER,
+	})
+	require.NoError(t, err)
+	native := *folded
+	require.NoError(t, folded.Envelope.(action.TxContainer).Unfold(&native, ctx,
+		func(context.Context, *common.Address) (bool, bool, bool, error) { return false, false, false, nil }))
+	for _, act := range []*action.SealedEnvelope{raw, folded, &native} {
+		// No store is attached: any attempted state access would fail this test.
+		ws := &workingSet{height: 6}
+		_, err := ws.runAction(ctx, act, true)
+		require.ErrorIs(t, err, action.ErrInvalidAct)
+		pop, remove, receipt, err := ws.validateAndRun(ctx, nil, act, 1000000, 0, 6, true)
+		require.NoError(t, err)
+		require.True(t, pop)
+		require.True(t, remove)
+		require.Nil(t, receipt)
+		ra := (&block.RunnableActionsBuilder{}).AddActions(act).Build()
+		blk, err := block.NewBuilder(ra).SetHeight(6).SignAndBuild(identityset.PrivateKey(27))
+		require.NoError(t, err)
+		require.ErrorIs(t, ws.ValidateBlock(ctx, &blk), action.ErrInvalidAct)
+	}
+}
+
+// TestWorkingSet_BlobSunsetFoldedBlock feeds a block received from a peer,
+// carrying a blob transaction folded in a TX_CONTAINER, through the full
+// factory validation path.
+func TestWorkingSet_BlobSunsetFoldedBlock(t *testing.T) {
+	for _, sunset := range []uint64{1, 2} {
+		t.Run(fmt.Sprint(sunset), func(t *testing.T) {
+			r := require.New(t)
+			cfg := gasFieldTestConfig(math.MaxUint64)
+			cfg.Genesis.ToBeEnabledBlockHeight = sunset
+			validator, ctx := newGasFieldTestFactory(t, cfg)
+			evmID := cfg.Chain.EVMNetworkID
+			tx := types.MustSignNewTx(identityset.PrivateKey(28).EcdsaPrivateKey().(*ecdsa.PrivateKey), types.NewCancunSigner(new(big.Int).SetUint64(uint64(evmID))), &types.BlobTx{
+				ChainID: uint256.NewInt(uint64(evmID)), Nonce: 1, Gas: 100000, GasTipCap: uint256.NewInt(1),
+				GasFeeCap: uint256.NewInt(action.InitialBaseFee), Value: uint256.NewInt(1),
+				To: common.BytesToAddress(identityset.Address(29).Bytes()), BlobFeeCap: uint256.NewInt(1), BlobHashes: []common.Hash{{1}},
+			})
+			_, sig, pub, err := action.ExtractTypeSigPubkey(tx)
+			r.NoError(err)
+			data, err := tx.MarshalBinary()
+			r.NoError(err)
+			core, err := action.EthRawToContainer(cfg.Chain.ID, hex.EncodeToString(data))
+			r.NoError(err)
+			act, err := (&action.Deserializer{}).SetEvmNetworkID(evmID).ActionToSealedEnvelope(&iotextypes.Action{
+				Core: core, Signature: sig, SenderPubKey: pub.Bytes(), Encoding: iotextypes.Encoding_TX_CONTAINER,
+			})
+			r.NoError(err)
+			ra := (&block.RunnableActionsBuilder{}).AddActions(act).Build()
+			blk, err := block.NewBuilder(ra).SetHeight(1).SetTimestamp(protocol.MustGetBlockCtx(ctx).BlockTimeStamp).
+				SetBaseFee(big.NewInt(action.InitialBaseFee)).SignAndBuild(identityset.PrivateKey(27))
+			r.NoError(err)
+			// round trip through the wire format, as a block from a peer
+			received, err := (&block.Deserializer{}).SetEvmNetworkID(evmID).FromBlockProto(blk.ConvertToBlockPb())
+			r.NoError(err)
+			r.Len(received.Actions, 1)
+			_, folded := received.Actions[0].Envelope.(action.TxContainer)
+			r.True(folded)
+			err = validator.Validate(ctx, received)
+			r.Error(err)
+			if sunset == 1 {
+				r.ErrorIs(err, action.ErrInvalidAct)
+				r.ErrorContains(err, "blob transaction is disabled")
+			} else {
+				// rejected for other reasons, not by the sunset rule
+				r.NotContains(err.Error(), "blob transaction is disabled")
+			}
+		})
+	}
 }
 
 // mintDeadlineContext lets the mint loop observe a deadline passing between
