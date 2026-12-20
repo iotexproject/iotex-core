@@ -6,6 +6,8 @@
 package evm
 
 import (
+	"bytes"
+	"context"
 	"encoding/binary"
 	"math/big"
 
@@ -15,6 +17,9 @@ import (
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/pkg/errors"
+
+	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/action/protocol"
 )
 
 // IIP-64 §4: PQKeyRegistry singleton system contract address and Go-side
@@ -183,6 +188,116 @@ func ReadPQActiveKeyOwner(sdb pqStateReader, keyOrBundleHash common.Hash) common
 func ReadPQEverBoundOwner(sdb pqStateReader, keyOrBundleHash common.Hash) common.Address {
 	word := sdb.GetState(PQKeyRegistryAddr, mappingBytes32Slot(keyOrBundleHash, pqRegSlotEverBoundOwner))
 	return common.BytesToAddress(word.Bytes())
+}
+
+// ValidatePQTxAgainstRegistry implements IIP-64 §5.2 #1–#5: verifies a Type 0x05
+// PQTx cryptographically, resolves its sender via PQKeyRegistry.activeKeyOwner,
+// asserts exact public-key and scheme match, and enforces Account State x Fork
+// Stage rules (rejecting legacy ECDSA fields for PQ_ONLY/NATIVE_PQ accounts and
+// requiring a matching ECDSA signature for TRANSITIONAL_HYBRID accounts).
+func ValidatePQTxAgainstRegistry(sdb pqStateReader, pqTx *action.PQTx, evmChainID uint64) (common.Address, error) {
+	if err := pqTx.VerifyStateless(evmChainID); err != nil {
+		return common.Address{}, err
+	}
+	bHash := pqTx.BundleHash()
+	sender := ReadPQActiveKeyOwner(sdb, bHash)
+	if sender == (common.Address{}) {
+		return common.Address{}, errors.Wrap(action.ErrInvalidSender, "pqkeyregistry: unregistered PQ key or bundle")
+	}
+	st := ReadPQAccountState(sdb, sender)
+	if !st.Active {
+		return common.Address{}, errors.Wrap(action.ErrInvalidSender, "pqkeyregistry: account inactive")
+	}
+	if st.SchemeID != pqTx.PQAlgorithmID ||
+		!bytes.Equal(st.PublicKey, pqTx.PQPublicKey) ||
+		st.SecondarySchemeID != pqTx.SecondarySchemeID ||
+		!bytes.Equal(st.SecondaryPublicKey, pqTx.SecondaryPublicKey) {
+		return common.Address{}, errors.Wrap(action.ErrInvalidSender, "pqkeyregistry: key or scheme mismatch")
+	}
+	if st.PQOnly {
+		// IIP-64 §4.2 & §5.2 #5: PQ_ONLY and NATIVE_PQ accounts MUST omit legacy ECDSA fields.
+		if pqTx.HasLegacySignature() {
+			return common.Address{}, errors.Wrap(action.ErrInvalidPQTx, "legacy signature fields must be empty in PQ_ONLY/NATIVE_PQ mode")
+		}
+		return sender, nil
+	}
+	// TRANSITIONAL_HYBRID: MUST verify BOTH PQ signature(s) AND ECDSA recovering sender.
+	ecdsaSender, err := pqTx.RecoverLegacyECDSASender()
+	if err != nil {
+		return common.Address{}, errors.Wrap(err, "transitional hybrid requires valid legacy ECDSA signature")
+	}
+	if ecdsaSender != sender {
+		return common.Address{}, errors.Wrap(action.ErrInvalidSender, "legacy ECDSA signer does not match PQ account")
+	}
+	return sender, nil
+}
+
+// ValidateLegacyTxAllowedForAccount implements IIP-64 §4.2 Stage 1 legacy ECDSA
+// rejection: once an account is in PQ_ONLY or NATIVE_PQ mode, legacy ECDSA
+// outer transactions MUST be rejected.
+func ValidateLegacyTxAllowedForAccount(sdb pqStateReader, sender common.Address) error {
+	if IsPQOnlyAccount(sdb, sender) {
+		return errors.Wrapf(action.ErrPQOnlyLegacyRejected, "account %s is PQ-only", sender.Hex())
+	}
+	return nil
+}
+
+func ensureActionCtx(ctx context.Context) context.Context {
+	if _, ok := protocol.GetActionCtx(ctx); !ok {
+		return protocol.WithActionCtx(ctx, protocol.ActionCtx{})
+	}
+	return ctx
+}
+
+// ValidatePQTxWithSM validates a Type 0x05 PQTx against PQKeyRegistry using a
+// protocol.StateManager (works identically on StateDB and Erigon backends).
+func ValidatePQTxWithSM(ctx context.Context, sm protocol.StateManager, pqTx *action.PQTx, evmChainID uint64) (common.Address, error) {
+	sdb, err := prepareStateDB(ensureActionCtx(ctx), sm)
+	if err != nil {
+		return common.Address{}, err
+	}
+	sender, valErr := ValidatePQTxAgainstRegistry(sdb, pqTx, evmChainID)
+	if dbErr := sdb.Error(); dbErr != nil {
+		return common.Address{}, dbErr
+	}
+	return sender, valErr
+}
+
+// ValidateLegacyTxAllowedWithSM checks whether sender is allowed to submit a
+// legacy ECDSA outer transaction using a protocol.StateManager.
+func ValidateLegacyTxAllowedWithSM(ctx context.Context, sm protocol.StateManager, sender common.Address) error {
+	sdb, err := prepareStateDB(ensureActionCtx(ctx), sm)
+	if err != nil {
+		return err
+	}
+	valErr := ValidateLegacyTxAllowedForAccount(sdb, sender)
+	if dbErr := sdb.Error(); dbErr != nil {
+		return dbErr
+	}
+	return valErr
+}
+
+// ResolvePQHistoricalSenderWithSM resolves the owner of a confirmed Type 0x05
+// PQTx via PQKeyRegistry's activeKeyOwner (slot 3) with fallback to permanent
+// everBoundOwner (slot 4), so confirmed RPC queries still resolve `from` even
+// after the account rotates keys.
+func ResolvePQHistoricalSenderWithSM(ctx context.Context, sm protocol.StateManager, pqTx *action.PQTx) (common.Address, error) {
+	sdb, err := prepareStateDB(ensureActionCtx(ctx), sm)
+	if err != nil {
+		return common.Address{}, err
+	}
+	bHash := pqTx.BundleHash()
+	owner := ReadPQActiveKeyOwner(sdb, bHash)
+	if owner == (common.Address{}) {
+		owner = ReadPQEverBoundOwner(sdb, bHash)
+	}
+	if dbErr := sdb.Error(); dbErr != nil {
+		return common.Address{}, dbErr
+	}
+	if owner == (common.Address{}) {
+		return common.Address{}, errors.Wrap(action.ErrInvalidSender, "pqkeyregistry: unknown PQ key bundle")
+	}
+	return owner, nil
 }
 
 // PQKeyHash computes IIP-64 §4.4 keyHash(id, pk) = Keccak256(uint16_be(id) || keccak256(pk)).

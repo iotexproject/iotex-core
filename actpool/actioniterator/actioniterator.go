@@ -84,7 +84,12 @@ func NewActionIterator(accountActs map[string][]*action.SealedEnvelope) ActionIt
 
 // loadNextActionForTopAccount load next action of account of top action
 func (ai *actionIterator) loadNextActionForTopAccount() {
-	callerAddrStr := ai.heads[0].SenderAddress().String()
+	sender := ai.heads[0].SenderAddress()
+	if sender == nil {
+		heap.Pop(&ai.heads)
+		return
+	}
+	callerAddrStr := sender.String()
 	if actions, ok := ai.accountActs[callerAddrStr]; ok && len(actions) > 0 {
 		ai.heads[0], ai.accountActs[callerAddrStr] = actions[0], actions[1:]
 		heap.Fix(&ai.heads, 0)

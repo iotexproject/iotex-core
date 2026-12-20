@@ -33,6 +33,42 @@ type SealedEnvelope struct {
 	hash       *hash.Hash256
 }
 
+// NewPQSealedEnvelope wraps a signed IIP-64 Type 0x05 PQTx in a SealedEnvelope.
+// The sender address is resolved against PQKeyRegistry (0x640001) at execution
+// time via SetPQSender.
+func NewPQSealedEnvelope(chainID, evmNetworkID uint32, tx *PQTx) (*SealedEnvelope, error) {
+	elp, err := NewPQTxEnvelope(chainID, tx)
+	if err != nil {
+		return nil, err
+	}
+	return &SealedEnvelope{
+		Envelope:     elp,
+		encoding:     iotextypes.Encoding_TX_CONTAINER,
+		evmNetworkID: evmNetworkID,
+	}, nil
+}
+
+// PQTx returns the underlying Type 0x05 PQTx if this envelope carries one.
+func (sealed *SealedEnvelope) PQTx() *PQTx {
+	if sealed == nil {
+		return nil
+	}
+	if pqElp, ok := sealed.Envelope.(*PQTxEnvelope); ok {
+		return pqElp.PQTx()
+	}
+	return nil
+}
+
+// SetPQSender binds the PQKeyRegistry-resolved sender address onto a Type 0x05
+// SealedEnvelope.
+func (sealed *SealedEnvelope) SetPQSender(addr address.Address) {
+	if sealed == nil || addr == nil {
+		return
+	}
+	a := addr
+	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&sealed.srcAddress)), unsafe.Pointer(&a))
+}
+
 // HasBlob reports blob transactions and envelopes carrying blob data, including
 // folded transaction containers and malformed blob transactions without hashes.
 func (sealed *SealedEnvelope) HasBlob() bool {
@@ -93,6 +129,9 @@ func (sealed *SealedEnvelope) Hash() (hash.Hash256, error) {
 func (sealed *SealedEnvelope) calcHash() (hash.Hash256, error) {
 	switch sealed.encoding {
 	case iotextypes.Encoding_TX_CONTAINER:
+		if pqElp, ok := sealed.Envelope.(*PQTxEnvelope); ok {
+			return pqElp.tx.Hash()
+		}
 		act, ok := sealed.Envelope.(*txContainer)
 		if !ok {
 			return hash.ZeroHash256, ErrInvalidAct
@@ -123,6 +162,9 @@ func (sealed *SealedEnvelope) SenderAddress() address.Address {
 	if cached := (*address.Address)(atomic.LoadPointer((*unsafe.Pointer)(unsafe.Pointer(&sealed.srcAddress)))); cached != nil {
 		return *cached
 	}
+	if sealed.srcPubkey == nil {
+		return nil
+	}
 	addr := sealed.srcPubkey.Address()
 	if addr != nil {
 		atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&sealed.srcAddress)), unsafe.Pointer(&addr))
@@ -149,9 +191,13 @@ func (sealed *SealedEnvelope) ToEthTx() (*types.Transaction, error) {
 
 // Proto converts it to it's proto scheme.
 func (sealed *SealedEnvelope) Proto() *iotextypes.Action {
+	var pubBytes []byte
+	if sealed.srcPubkey != nil {
+		pubBytes = sealed.srcPubkey.Bytes()
+	}
 	return &iotextypes.Action{
 		Core:         sealed.Envelope.Proto(),
-		SenderPubKey: sealed.srcPubkey.Bytes(),
+		SenderPubKey: pubBytes,
 		Signature:    sealed.Signature(),
 		Encoding:     sealed.encoding,
 	}
@@ -173,6 +219,25 @@ func (sealed *SealedEnvelope) loadProto(pbAct *iotextypes.Action, evmID uint32) 
 	}
 	if sealed == nil {
 		return ErrNilAction
+	}
+	// IIP-64 Type 0x05 PQ transactions are carried inside Encoding_TX_CONTAINER
+	// with inline PQ public key(s) and signature(s) in Raw, so outer classical
+	// SenderPubKey / Signature are empty.
+	if pbAct.GetEncoding() == iotextypes.Encoding_TX_CONTAINER {
+		if raw := pbAct.GetCore().GetTxContainer().GetRaw(); len(raw) > 0 && raw[0] == PQTxType {
+			pqElp := &PQTxEnvelope{}
+			if err := pqElp.LoadProto(pbAct.GetCore()); err != nil {
+				return err
+			}
+			sealed.Envelope = pqElp
+			sealed.srcPubkey = nil
+			sealed.signature = nil
+			sealed.encoding = iotextypes.Encoding_TX_CONTAINER
+			sealed.evmNetworkID = evmID
+			atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&sealed.hash)), nil)
+			atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&sealed.srcAddress)), nil)
+			return nil
+		}
 	}
 	sigSize := len(pbAct.GetSignature())
 	if sigSize != 65 {
@@ -260,6 +325,9 @@ func protoToEnvelope(pbAct *iotextypes.Action) (Envelope, error) {
 
 // VerifySignature verifies the action using sender's public key
 func (sealed *SealedEnvelope) VerifySignature() error {
+	if pqTx := sealed.PQTx(); pqTx != nil {
+		return pqTx.VerifyStateless(uint64(sealed.evmNetworkID))
+	}
 	if sealed.SrcPubkey() == nil {
 		return errors.New("empty public key")
 	}
@@ -280,6 +348,9 @@ func (sealed *SealedEnvelope) VerifySignature() error {
 func (sealed *SealedEnvelope) Protected() bool {
 	switch sealed.encoding {
 	case iotextypes.Encoding_TX_CONTAINER:
+		if sealed.PQTx() != nil {
+			return true
+		}
 		return sealed.Envelope.(*txContainer).tx.Protected()
 	default:
 		return sealed.encoding != iotextypes.Encoding_ETHEREUM_UNPROTECTED

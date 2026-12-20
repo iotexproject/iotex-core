@@ -257,9 +257,35 @@ func (ws *workingSet) runActionWithReceiptCheck(
 			return nil, err
 		}
 	}
-	// verify the tx is not container format (unfolded correctly)
-	if selp.Encoding() == uint32(iotextypes.Encoding_TX_CONTAINER) {
-		return nil, errors.Wrap(action.ErrInvalidAct, "cannot run tx container without unfolding")
+	fCtx := protocol.MustGetFeatureCtx(ctx)
+	if pqTx := selp.PQTx(); pqTx != nil {
+		if !fCtx.EnablePQKeyRegistry {
+			return nil, action.ErrPQTxDisabled
+		}
+		bcCtx := protocol.MustGetBlockchainCtx(ctx)
+		senderEvm, err := evm.ValidatePQTxWithSM(ctx, ws, pqTx, uint64(bcCtx.EvmNetworkID))
+		if err != nil {
+			return nil, err
+		}
+		ioSender, err := address.FromBytes(senderEvm.Bytes())
+		if err != nil {
+			return nil, err
+		}
+		selp.SetPQSender(ioSender)
+		actCtx.Caller = ioSender
+		ctx = protocol.WithActionCtx(ctx, actCtx)
+	} else {
+		// verify the tx is not container format (unfolded correctly)
+		if selp.Encoding() == uint32(iotextypes.Encoding_TX_CONTAINER) {
+			return nil, errors.Wrap(action.ErrInvalidAct, "cannot run tx container without unfolding")
+		}
+		if fCtx.EnablePQKeyRegistry && !action.IsSystemAction(selp) {
+			if caller := selp.SenderAddress(); caller != nil {
+				if err := evm.ValidateLegacyTxAllowedWithSM(ctx, ws, common.BytesToAddress(caller.Bytes())); err != nil {
+					return nil, err
+				}
+			}
+		}
 	}
 	// for replay tx, check against deployer whitelist
 	g := genesis.MustExtractGenesisContext(ctx)
@@ -290,7 +316,6 @@ func (ws *workingSet) runActionWithReceiptCheck(
 	if err := ws.freshAccountConversion(ctx, &actCtx); err != nil {
 		return nil, err
 	}
-	fCtx := protocol.MustGetFeatureCtx(ctx)
 	var receipt *action.Receipt
 	// System actions (e.g. GrantReward) are implementation details and must not
 	// appear in block-level traces (debug_traceBlock*). Skip TraceStart/TraceEnd
@@ -581,6 +606,30 @@ func (ws *workingSet) CreateGenesisStates(ctx context.Context) error {
 	}
 
 	return ws.finalize(ctx)
+}
+
+func (ws *workingSet) resolvePQActions(ctx context.Context, acts []*action.SealedEnvelope) error {
+	fCtx := protocol.MustGetFeatureCtx(ctx)
+	bcCtx := protocol.MustGetBlockchainCtx(ctx)
+	for _, selp := range acts {
+		pqTx := selp.PQTx()
+		if pqTx == nil {
+			continue
+		}
+		if !fCtx.EnablePQKeyRegistry {
+			return action.ErrPQTxDisabled
+		}
+		senderEvm, err := evm.ValidatePQTxWithSM(ctx, ws, pqTx, uint64(bcCtx.EvmNetworkID))
+		if err != nil {
+			return err
+		}
+		ioSender, err := address.FromBytes(senderEvm.Bytes())
+		if err != nil {
+			return err
+		}
+		selp.SetPQSender(ioSender)
+	}
+	return nil
 }
 
 func (ws *workingSet) validateNonce(ctx context.Context, blk *block.Block) error {
@@ -1380,6 +1429,26 @@ func (ws *workingSet) validateAndRun(
 		countMintSkip("blob_disabled", nextAction)
 		return true, true, nil, nil
 	}
+	if pqTx := nextAction.PQTx(); pqTx != nil {
+		fCtx := protocol.MustGetFeatureCtx(ctx)
+		if !fCtx.EnablePQKeyRegistry {
+			countMintSkip("pq_disabled", nextAction)
+			return true, true, nil, nil
+		}
+		bcCtx := protocol.MustGetBlockchainCtx(ctx)
+		senderEvm, err := evm.ValidatePQTxWithSM(ctx, ws, pqTx, uint64(bcCtx.EvmNetworkID))
+		if err != nil {
+			log.L().Debug("failed to validate PQ tx in mint", zap.Uint64("height", ws.height), zap.Error(err))
+			countMintSkip("pq_validate", nextAction)
+			return true, true, nil, nil
+		}
+		ioSender, err := address.FromBytes(senderEvm.Bytes())
+		if err != nil {
+			countMintSkip("pq_validate", nextAction)
+			return true, true, nil, nil
+		}
+		nextAction.SetPQSender(ioSender)
+	}
 	// a sender held back by the candidate cap below waits for the next block
 	if sender := nextAction.SenderAddress(); sender != nil && ws.mintDeferred[sender.String()] {
 		return false, false, nil, nil
@@ -1690,6 +1759,9 @@ func (ws *workingSet) ValidateBlock(ctx context.Context, blk *block.Block) (err 
 		if blk.BlobGasUsed() != 0 || blk.ExcessBlobGas() != 0 {
 			return errors.Errorf("blob gas fields must be zero after blob sunset: blobGasUsed %d, excessBlobGas %d", blk.BlobGasUsed(), blk.ExcessBlobGas())
 		}
+	}
+	if err := ws.resolvePQActions(ctx, blk.Actions); err != nil {
+		return err
 	}
 	if fCtx.SkipSystemActionNonce {
 		if err := ws.validateNonceSkipSystemAction(ctx, blk); err != nil {

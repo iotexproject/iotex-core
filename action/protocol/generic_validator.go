@@ -59,6 +59,9 @@ func (v *GenericValidator) Validate(ctx context.Context, selp *action.SealedEnve
 		return errors.New("failed to get address")
 	}
 	featureCtx := MustGetFeatureCtx(ctx)
+	if !action.IsSystemAction(selp) && selp.TxType() == action.PQTxType && !featureCtx.EnablePQKeyRegistry {
+		return action.ErrPQTxDisabled
+	}
 	if !action.IsSystemAction(selp) && featureCtx.DisableBlobAndKZG && selp.HasBlob() {
 		return errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled")
 	}

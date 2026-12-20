@@ -24,6 +24,8 @@ const (
 	DynamicFeeTxType = 2
 	BlobTxType       = 3
 	SetCodeTxType    = 4
+	// PQTxType is the IIP-64 §5 EIP-2718 post-quantum transaction type (0x05).
+	PQTxType = 5
 )
 
 type (
