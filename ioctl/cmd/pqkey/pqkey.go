@@ -76,6 +76,9 @@ func newPQKeyCmdWithOptions(opts cmdOptions) *cobra.Command {
 		newInspectCmd(opts),
 		newSignCmd(opts),
 		newVerifyCmd(),
+		newAddressCmd(),
+		newRegisterCalldataCmd(opts),
+		newSignTxCmd(opts),
 	)
 	return root
 }

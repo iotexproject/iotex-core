@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
@@ -24,6 +25,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	accountutil "github.com/iotexproject/iotex-core/v2/action/protocol/account/util"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/pkg/lifecycle"
@@ -352,6 +354,10 @@ func (ap *actPool) add(ctx context.Context, act *action.SealedEnvelope) error {
 		return err
 	}
 
+	if err := ap.resolveAndCheckPQ(ctx, act); err != nil {
+		return err
+	}
+
 	if err := ap.checkSelpWithoutState(ctx, act); err != nil {
 		return err
 	}
@@ -385,10 +391,70 @@ func checkSelpData(act *action.SealedEnvelope) error {
 	if err != nil {
 		return err
 	}
-	if act.SrcPubkey() == nil {
+	if act.PQTx() == nil && act.SrcPubkey() == nil {
 		return action.ErrAddress
 	}
 	return action.CheckTransferAddress(act.Action())
+}
+
+type workingSetProvider interface {
+	WorkingSet(context.Context) (protocol.StateManagerWithCloser, error)
+}
+
+func (ap *actPool) resolveAndCheckPQ(ctx context.Context, act *action.SealedEnvelope) error {
+	enablePQ := ap.g.IsToBeEnabled(ap.getBlockHeight(ctx))
+	if fCtx, ok := protocol.GetFeatureCtx(ctx); ok {
+		enablePQ = fCtx.EnablePQKeyRegistry
+	}
+	pqTx := act.PQTx()
+	if pqTx != nil {
+		if !enablePQ {
+			return action.ErrPQTxDisabled
+		}
+		evmChainID := uint64(act.EvmNetworkID())
+		if bcCtx, ok := protocol.GetBlockchainCtx(ctx); ok && bcCtx.EvmNetworkID != 0 {
+			evmChainID = uint64(bcCtx.EvmNetworkID)
+		}
+		if provider, ok := ap.sf.(workingSetProvider); ok {
+			wsCtx := ap.context(ctx)
+			ws, err := provider.WorkingSet(wsCtx)
+			if err != nil {
+				return err
+			}
+			defer ws.Close()
+			senderEvm, err := evm.ValidatePQTxWithSM(wsCtx, ws, pqTx, evmChainID)
+			if err != nil {
+				return err
+			}
+			ioSender, err := address.FromBytes(senderEvm.Bytes())
+			if err != nil {
+				return err
+			}
+			act.SetPQSender(ioSender)
+		} else if act.SenderAddress() == nil {
+			return action.ErrInvalidSender
+		}
+		return nil
+	}
+	if !enablePQ {
+		return nil
+	}
+	caller := act.SenderAddress()
+	if caller == nil {
+		return nil
+	}
+	if provider, ok := ap.sf.(workingSetProvider); ok {
+		wsCtx := ap.context(ctx)
+		ws, err := provider.WorkingSet(wsCtx)
+		if err != nil {
+			return err
+		}
+		defer ws.Close()
+		if err := evm.ValidateLegacyTxAllowedWithSM(wsCtx, ws, common.BytesToAddress(caller.Bytes())); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (ap *actPool) checkSelpWithoutState(ctx context.Context, selp *action.SealedEnvelope) error {
@@ -547,6 +613,10 @@ func (ap *actPool) validate(ctx context.Context, selp *action.SealedEnvelope) er
 	span.AddEvent("actPool.validate")
 	defer span.End()
 
+	if err := ap.resolveAndCheckPQ(ctx, selp); err != nil {
+		return err
+	}
+
 	caller := selp.SenderAddress()
 	if caller == nil {
 		return errors.New("failed to get address")
@@ -653,7 +723,8 @@ func (ap *actPool) untrackAction(h hash.Hash256) (uint64, bool) {
 func (ap *actPool) context(ctx context.Context) context.Context {
 	height, _ := ap.sf.Height()
 	return protocol.WithFeatureCtx(protocol.WithBlockCtx(
-		genesis.WithGenesisContext(ctx, ap.g), protocol.BlockCtx{
+		protocol.WithFeatureWithHeightCtx(genesis.WithGenesisContext(ctx, ap.g)),
+		protocol.BlockCtx{
 			BlockHeight: height + 1,
 		}))
 }

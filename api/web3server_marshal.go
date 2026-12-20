@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/hex"
 	"encoding/json"
+	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -56,6 +57,9 @@ type (
 		blockHash *hash.Hash256
 		to        *string
 		ethTx     *types.Transaction
+		pqTx      *action.PQTx
+		pqHash    hash.Hash256
+		fromAddr  address.Address
 		receipt   *action.Receipt
 		pubkey    crypto.PublicKey
 	}
@@ -264,6 +268,9 @@ func (obj *getBlockResult) MarshalJSON() ([]byte, error) {
 }
 
 func (obj *getTransactionResult) MarshalJSON() ([]byte, error) {
+	if obj.pqTx != nil {
+		return obj.marshalPQJSON()
+	}
 	if obj.pubkey == nil || obj.ethTx == nil {
 		return nil, errInvalidObject
 	}
@@ -379,6 +386,111 @@ func (obj *getTransactionResult) MarshalJSON() ([]byte, error) {
 	return json.Marshal(result)
 }
 
+func (obj *getTransactionResult) marshalPQJSON() ([]byte, error) {
+	pqTx := obj.pqTx
+	txHash := obj.pqHash[:]
+	var (
+		blkNum  *string
+		txIndex *string
+		blkHash *string
+	)
+	if obj.receipt != nil {
+		txHash = obj.receipt.ActionHash[:]
+		bn := uint64ToHex(obj.receipt.BlockHeight)
+		blkNum = &bn
+		ti := uint64ToHex(uint64(obj.receipt.TxIndex))
+		txIndex = &ti
+	}
+	if obj.blockHash != nil {
+		bh := "0x" + hex.EncodeToString(obj.blockHash[:])
+		blkHash = &bh
+	}
+	val := pqTx.Value
+	if val == nil {
+		val = new(big.Int)
+	}
+	feeCap := pqTx.GasFeeCap
+	if feeCap == nil {
+		feeCap = new(big.Int)
+	}
+	tipCap := pqTx.GasTipCap
+	if tipCap == nil {
+		tipCap = new(big.Int)
+	}
+	gasPrice := hexutil.EncodeBig(feeCap)
+	if obj.receipt != nil && obj.receipt.EffectiveGasPrice != nil {
+		gasPrice = hexutil.EncodeBig(obj.receipt.EffectiveGasPrice)
+	}
+	from := ""
+	if obj.fromAddr != nil {
+		from = obj.fromAddr.Hex()
+	}
+	rHex, sHex, vHex := "0x0", "0x0", "0x0"
+	if pqTx.HasLegacySignature() {
+		if pqTx.LegacyR != nil {
+			rHex = hexutil.EncodeBig(pqTx.LegacyR)
+		}
+		if pqTx.LegacyS != nil {
+			sHex = hexutil.EncodeBig(pqTx.LegacyS)
+		}
+		if pqTx.LegacyV != nil {
+			vHex = hexutil.EncodeBig(pqTx.LegacyV)
+		}
+	}
+	al := pqTx.AccessList
+	chainID := new(big.Int).SetUint64(pqTx.ChainID)
+	type rpcPQTransaction struct {
+		Hash                   string            `json:"hash"`
+		Nonce                  string            `json:"nonce"`
+		BlockHash              *string           `json:"blockHash"`
+		BlockNumber            *string           `json:"blockNumber"`
+		TransactionIndex       *string           `json:"transactionIndex"`
+		From                   string            `json:"from"`
+		To                     *string           `json:"to"`
+		Value                  string            `json:"value"`
+		GasPrice               string            `json:"gasPrice"`
+		Gas                    string            `json:"gas"`
+		Input                  string            `json:"input"`
+		R                      string            `json:"r"`
+		S                      string            `json:"s"`
+		V                      string            `json:"v"`
+		Type                   hexutil.Uint64    `json:"type"`
+		GasFeeCap              *hexutil.Big      `json:"maxFeePerGas,omitempty"`
+		GasTipCap              *hexutil.Big      `json:"maxPriorityFeePerGas,omitempty"`
+		Accesses               *types.AccessList `json:"accessList,omitempty"`
+		ChainID                *hexutil.Big      `json:"chainId,omitempty"`
+		PQAlgorithmID          hexutil.Uint64    `json:"pqAlgorithmId"`
+		PQSecondaryAlgorithmID *hexutil.Uint64   `json:"pqSecondaryAlgorithmId,omitempty"`
+	}
+	res := &rpcPQTransaction{
+		Hash:             "0x" + hex.EncodeToString(txHash),
+		Nonce:            uint64ToHex(pqTx.Nonce),
+		BlockHash:        blkHash,
+		BlockNumber:      blkNum,
+		TransactionIndex: txIndex,
+		From:             from,
+		To:               obj.to,
+		Value:            hexutil.EncodeBig(val),
+		GasPrice:         gasPrice,
+		Gas:              uint64ToHex(pqTx.GasLimit),
+		Input:            byteToHex(pqTx.Data),
+		R:                rHex,
+		S:                sHex,
+		V:                vHex,
+		Type:             hexutil.Uint64(action.PQTxType),
+		GasFeeCap:        (*hexutil.Big)(feeCap),
+		GasTipCap:        (*hexutil.Big)(tipCap),
+		Accesses:         &al,
+		ChainID:          (*hexutil.Big)(chainID),
+		PQAlgorithmID:    hexutil.Uint64(pqTx.PQAlgorithmID),
+	}
+	if pqTx.SecondarySchemeID != 0 {
+		sec := hexutil.Uint64(pqTx.SecondarySchemeID)
+		res.PQSecondaryAlgorithmID = &sec
+	}
+	return json.Marshal(res)
+}
+
 func (obj *getReceiptResult) MarshalJSON() ([]byte, error) {
 	if obj.receipt == nil {
 		return nil, errInvalidObject
@@ -386,6 +498,10 @@ func (obj *getReceiptResult) MarshalJSON() ([]byte, error) {
 	logs := make([]*getLogsResult, 0, len(obj.receipt.Logs()))
 	for _, v := range append(obj.receipt.Logs(), obj.transferEvents...) {
 		logs = append(logs, &getLogsResult{obj.blockHash, v})
+	}
+	fromHex := ""
+	if obj.from != nil {
+		fromHex = obj.from.Hex()
 	}
 
 	return json.Marshal(&struct {
@@ -410,7 +526,7 @@ func (obj *getReceiptResult) MarshalJSON() ([]byte, error) {
 		TransactionHash:   "0x" + hex.EncodeToString(obj.receipt.ActionHash[:]),
 		BlockHash:         "0x" + hex.EncodeToString(obj.blockHash[:]),
 		BlockNumber:       uint64ToHex(obj.receipt.BlockHeight),
-		From:              obj.from.Hex(),
+		From:              fromHex,
 		To:                obj.to,
 		CumulativeGasUsed: uint64ToHex(obj.receipt.GasConsumed),
 		GasUsed:           uint64ToHex(obj.receipt.GasConsumed),

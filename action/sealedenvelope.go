@@ -184,6 +184,11 @@ func (sealed *SealedEnvelope) Encoding() uint32 {
 	return uint32(sealed.encoding)
 }
 
+// EvmNetworkID returns the EVM network ID associated with this envelope.
+func (sealed *SealedEnvelope) EvmNetworkID() uint32 {
+	return sealed.evmNetworkID
+}
+
 // ToEthTx converts to Ethereum tx
 func (sealed *SealedEnvelope) ToEthTx() (*types.Transaction, error) {
 	return sealed.Envelope.ToEthTx()

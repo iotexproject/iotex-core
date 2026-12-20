@@ -912,6 +912,31 @@ func (svr *web3Handler) decodeEthTx(hexedRaw string) (*iotextypes.Action, error)
 		err      error
 		req      *iotextypes.Action
 	)
+	if rawBytes, hexErr := hex.DecodeString(util.Remove0xPrefix(hexedRaw)); hexErr == nil && len(rawBytes) > 0 && rawBytes[0] == action.PQTxType {
+		g := cs.Genesis()
+		if !g.IsToBeEnabled(cs.TipHeight() + 1) {
+			return nil, action.ErrPQTxDisabled
+		}
+		pqTx, err := action.DecodePQTx(rawBytes)
+		if err != nil {
+			return nil, err
+		}
+		if pqTx.ChainID != uint64(cs.EVMNetworkID()) {
+			return nil, errors.Wrapf(errInvalidEvmChainID, "expect chainID = %d, got %d", cs.EVMNetworkID(), pqTx.ChainID)
+		}
+		if err := pqTx.VerifyStateless(uint64(cs.EVMNetworkID())); err != nil {
+			return nil, err
+		}
+		return &iotextypes.Action{
+			Core: &iotextypes.ActionCore{
+				ChainID: cs.ChainID(),
+				Action: &iotextypes.ActionCore_TxContainer{
+					TxContainer: &iotextypes.TxContainer{Raw: rawBytes},
+				},
+			},
+			Encoding: iotextypes.Encoding_TX_CONTAINER,
+		}, nil
+	}
 	tx, err = action.DecodeEtherTx(hexedRaw)
 	if err != nil {
 		return nil, err
@@ -1145,9 +1170,15 @@ func (svr *web3Handler) getTransactionReceipt(in *gjson.Result) (interface{}, er
 		}
 		return nil, err
 	}
-	tx, err := selp.ToEthTx()
-	if err != nil {
-		return nil, err
+	var txType uint
+	if selp.PQTx() != nil {
+		txType = uint(action.PQTxType)
+	} else {
+		tx, err := selp.ToEthTx()
+		if err != nil {
+			return nil, err
+		}
+		txType = uint(tx.Type())
 	}
 	receipt, err := svr.coreService.ReceiptByActionHash(actHash)
 	if err != nil {
@@ -1211,7 +1242,7 @@ func (svr *web3Handler) getTransactionReceipt(in *gjson.Result) (interface{}, er
 		contractAddress: contractAddr,
 		logsBloom:       logsBloomStr,
 		receipt:         receipt,
-		txType:          uint(tx.Type()),
+		txType:          txType,
 		transferEvents:  transferLogs,
 	}, nil
 
@@ -1265,18 +1296,24 @@ func (svr *web3Handler) getBlockReceipts(in *gjson.Result) (interface{}, error) 
 	for i, selp := range blk.Block.Actions {
 		receipt := blk.Receipts[i]
 
-		// Convert action to ethereum transaction to get type
-		tx, err := selp.ToEthTx()
-		if err != nil {
-			if errors.Is(err, errUnsupportedAction) || errors.Is(err, action.ErrInvalidAct) {
-				txHash, _ := selp.Hash()
-				log.Logger("api").Debug("getBlockReceipts: unsupported action type",
-					zap.String("action", fmt.Sprintf("%T", selp.Action())),
-					log.Hex("actionHash", txHash[:]),
-					zap.Int("index", i))
-				continue // Skip unsupported actions
+		var txType uint
+		if selp.PQTx() != nil {
+			txType = uint(action.PQTxType)
+		} else {
+			// Convert action to ethereum transaction to get type
+			tx, err := selp.ToEthTx()
+			if err != nil {
+				if errors.Is(err, errUnsupportedAction) || errors.Is(err, action.ErrInvalidAct) {
+					txHash, _ := selp.Hash()
+					log.Logger("api").Debug("getBlockReceipts: unsupported action type",
+						zap.String("action", fmt.Sprintf("%T", selp.Action())),
+						log.Hex("actionHash", txHash[:]),
+						zap.Int("index", i))
+					continue // Skip unsupported actions
+				}
+				return nil, err
 			}
-			return nil, err
+			txType = uint(tx.Type())
 		}
 
 		// Get recipient and contract address
@@ -1293,7 +1330,7 @@ func (svr *web3Handler) getBlockReceipts(in *gjson.Result) (interface{}, error) 
 			contractAddress: contractAddr,
 			logsBloom:       logsBloomStr,
 			receipt:         receipt,
-			txType:          uint(tx.Type()),
+			txType:          txType,
 		}
 
 		receipts = append(receipts, receiptResult)

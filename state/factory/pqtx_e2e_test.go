@@ -30,6 +30,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rewarding"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rolldpos"
+	"github.com/iotexproject/iotex-core/v2/actpool"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/db"
@@ -327,4 +328,252 @@ func TestPQAccount_EndToEnd_SLHDSA_PreForkAndPostFork(t *testing.T) {
 	afterNativeBack, err := accountutil.AccountState(baseCtx, sf, recipientAddr)
 	r.NoError(err)
 	r.Equal(0, new(big.Int).Sub(afterNativeBack.Balance, beforeNativeBackBal).Cmp(nativeReturnAmt))
+}
+
+// TestPQAccount_RealActPool_RawTx05_EndToEnd exercises the complete production
+// path without mocking actpool: raw EIP-2718 0x05 bytes -> action.Deserializer ->
+// real actpool.ActPool (PQKeyRegistry sender resolution + PQ_ONLY legacy block) ->
+// StateDB.Mint -> StateDB.PutBlock.
+func TestPQAccount_RealActPool_RawTx05_EndToEnd(t *testing.T) {
+	r := require.New(t)
+	const (
+		forkHeight = uint64(2)
+		chainID    = uint32(1)
+		evmChainID = uint32(4689)
+	)
+
+	cfg := DefaultConfig
+	cfg.Genesis = genesis.TestDefault()
+	cfg.Genesis.YapBlockHeight = 1
+	testutil.NormalizeGenesisHeights(&cfg.Genesis.Blockchain)
+	cfg.Genesis.ToBeEnabledBlockHeight = forkHeight
+	cfg.Chain.ID = chainID
+	cfg.Chain.EVMNetworkID = evmChainID
+
+	relayerPriv := identityset.PrivateKey(27)
+	userPriv := identityset.PrivateKey(28)
+	userAddr := identityset.Address(28)
+	userEvmAddr := common.BytesToAddress(userAddr.Bytes())
+	userECDSAKey, err := ethcrypto.HexToECDSA(userPriv.HexString())
+	r.NoError(err)
+	recipientAddr := identityset.Address(29)
+	recipientEvmAddr := common.BytesToAddress(recipientAddr.Bytes())
+
+	cfg.Genesis.InitBalanceMap[identityset.Address(27).String()] = unit.ConvertIotxToRau(1_000_000).String()
+	cfg.Genesis.InitBalanceMap[userAddr.String()] = unit.ConvertIotxToRau(1_000_000).String()
+
+	registry := protocol.NewRegistry()
+	r.NoError(account.NewProtocol(rewarding.DepositGas).Register(registry))
+	r.NoError(rolldpos.NewProtocol(cfg.Genesis.NumCandidateDelegates, cfg.Genesis.NumDelegates, cfg.Genesis.NumSubEpochs).Register(registry))
+	ep := execution.NewProtocol(
+		func(uint64) (hash.Hash256, error) { return hash.ZeroHash256, nil },
+		rewarding.DepositGas,
+		func(uint64) (time.Time, error) { return time.Now(), nil },
+		nil,
+	)
+	r.NoError(ep.Register(registry))
+	r.NoError(rewarding.NewProtocol(cfg.Genesis.Rewarding).Register(registry))
+
+	sf, err := NewStateDB(cfg, db.NewMemKVStore(), RegistryStateDBOption(registry))
+	r.NoError(err)
+
+	baseCtx := genesis.WithGenesisContext(context.Background(), cfg.Genesis)
+	baseCtx = protocol.WithRegistry(baseCtx, registry)
+	baseCtx = protocol.WithFeatureWithHeightCtx(baseCtx)
+	r.NoError(sf.Start(baseCtx))
+	defer func() { r.NoError(sf.Stop(baseCtx)) }()
+
+	apCfg := actpool.DefaultConfig
+	apCfg.MinGasPriceStr = "0"
+	ap, err := actpool.NewActPool(cfg.Genesis, sf, apCfg)
+	r.NoError(err)
+	ap.AddActionEnvelopeValidators(protocol.NewGenericValidator(sf, accountutil.AccountState))
+	r.NoError(ap.Start(baseCtx))
+	defer func() { r.NoError(ap.Stop(baseCtx)) }()
+
+	blockCtxFor := func(height uint64) context.Context {
+		c := protocol.WithBlockchainCtx(baseCtx, protocol.BlockchainCtx{
+			ChainID:      chainID,
+			EvmNetworkID: evmChainID,
+			Tip: protocol.TipInfo{
+				Height:  height - 1,
+				Hash:    hash.ZeroHash256,
+				BaseFee: big.NewInt(1_000_000_000_000),
+			},
+		})
+		c = protocol.WithBlockCtx(c, protocol.BlockCtx{
+			BlockHeight:    height,
+			BlockTimeStamp: time.Unix(int64(height)*3, 0),
+			GasLimit:       25_000_000,
+			Producer:       identityset.Address(27),
+			BaseFee:        big.NewInt(1_000_000_000_000),
+		})
+		return protocol.WithFeatureCtx(c)
+	}
+
+	mintAndCommit := func(height uint64) *block.Block {
+		c := blockCtxFor(height)
+		blk, err := sf.Mint(c, ap, relayerPriv)
+		r.NoError(err)
+		r.NoError(sf.PutBlock(c, blk))
+		r.NoError(ap.ReceiveBlock(blk))
+		return blk
+	}
+
+	// Generate SLH-DSA-SHA2-192s key for userAddr (EOA -> PQ_ONLY) and native account (NATIVE_PQ).
+	slhPub, slhPriv, err := pqcrypto.GenerateKey(pqcrypto.AlgSLHDSASHA2192s, rand.Reader)
+	r.NoError(err)
+	nativePub, nativePriv, err := pqcrypto.GenerateKey(pqcrypto.AlgSLHDSASHA2192s, rand.Reader)
+	r.NoError(err)
+	nativeBHash := evm.PQBundleHash(pqcrypto.AlgSLHDSASHA2192s, nativePub, 0, nil)
+	nativeEvmAddr := evm.DeriveNativePQAddress(uint64(evmChainID), nativeBHash)
+	nativeIoAddr, err := address.FromBytes(nativeEvmAddr.Bytes())
+	r.NoError(err)
+
+	// Helper: serialize PQTx to raw EIP-2718 0x05... bytes and deserialize exactly like eth_sendRawTransaction -> SendAction.
+	wireDeserialize := func(tx *action.PQTx) *action.SealedEnvelope {
+		raw, err := tx.Encode()
+		r.NoError(err)
+		protoAct := &iotextypes.Action{
+			Core: &iotextypes.ActionCore{
+				ChainID: chainID,
+				Action: &iotextypes.ActionCore_TxContainer{
+					TxContainer: &iotextypes.TxContainer{Raw: raw},
+				},
+			},
+			Encoding: iotextypes.Encoding_TX_CONTAINER,
+		}
+		selp, err := (&action.Deserializer{}).SetEvmNetworkID(evmChainID).ActionToSealedEnvelope(protoAct)
+		r.NoError(err)
+		return selp
+	}
+
+	// Height 1 (pre-fork): real actpool MUST reject Type 0x05 with ErrPQTxDisabled.
+	preTx := &action.PQTx{
+		ChainID:       uint64(evmChainID),
+		Nonce:         0,
+		GasTipCap:     big.NewInt(1),
+		GasFeeCap:     big.NewInt(2_000_000_000_000),
+		GasLimit:      100_000,
+		To:            &recipientEvmAddr,
+		Value:         big.NewInt(100),
+		PQAlgorithmID: pqcrypto.AlgSLHDSASHA2192s,
+		PQPublicKey:   nativePub,
+	}
+	r.NoError(preTx.SignPQ(nativePriv, nil))
+	err = ap.Add(blockCtxFor(1), wireDeserialize(preTx))
+	r.ErrorIs(err, action.ErrPQTxDisabled)
+	mintAndCommit(1)
+
+	// Height 2 (forkHeight): deploy PQKeyRegistry (0x640001), fund nativeIoAddr,
+	// activate nativeIoAddr via registerNativePQ, and upgrade userAddr to PQ_ONLY.
+	regABI, err := abi.JSON(strings.NewReader(systemcontracts.PQKeyRegistryABI))
+	r.NoError(err)
+	pqRegIoAddr, err := address.FromBytes(evm.PQKeyRegistryAddr.Bytes())
+	r.NoError(err)
+
+	// Nonce 0: fund nativeIoAddr from relayer EOA.
+	fundSelp, err := action.Sign((&action.EnvelopeBuilder{}).
+		SetChainID(chainID).
+		SetNonce(0).
+		SetGasLimit(100_000).
+		SetGasPrice(big.NewInt(2_000_000_000_000)).
+		SetAction(action.NewTransfer(unit.ConvertIotxToRau(100), nativeIoAddr.String(), nil)).
+		Build(), relayerPriv)
+	r.NoError(err)
+
+	// Nonce 1: registerNativePQ for nativeIoAddr.
+	deadline := forkHeight + 50
+	nativeDigest := evm.PQRegisterDigest(uint64(evmChainID), evm.PQKeyRegistryAddr, nativeEvmAddr, nativeBHash, false, true, 0, deadline)
+	nativeSig, err := pqcrypto.Sign(pqcrypto.AlgSLHDSASHA2192s, nativePriv, nativeDigest.Bytes(), []byte(evm.PQDomainRegister))
+	r.NoError(err)
+	nativeCall, err := regABI.Pack("registerNativePQ", uint16(pqcrypto.AlgSLHDSASHA2192s), nativePub, deadline, nativeSig)
+	r.NoError(err)
+	nativeRegSelp, err := action.Sign((&action.EnvelopeBuilder{}).
+		SetChainID(chainID).
+		SetNonce(1).
+		SetGasLimit(20_000_000).
+		SetGasPrice(big.NewInt(2_000_000_000_000)).
+		SetAction(action.NewExecution(pqRegIoAddr.String(), big.NewInt(0), nativeCall)).
+		Build(), relayerPriv)
+	r.NoError(err)
+
+	// Nonce 2: registerDualSignature(enablePQOnly=true) for userAddr.
+	userBHash := evm.PQBundleHash(pqcrypto.AlgSLHDSASHA2192s, slhPub, 0, nil)
+	userDigest := evm.PQRegisterDigest(uint64(evmChainID), evm.PQKeyRegistryAddr, userEvmAddr, userBHash, false, true, 0, deadline)
+	userPQSig, err := pqcrypto.Sign(pqcrypto.AlgSLHDSASHA2192s, slhPriv, userDigest.Bytes(), []byte(evm.PQDomainRegister))
+	r.NoError(err)
+	userECDSASig, err := ethcrypto.Sign(userDigest.Bytes(), userECDSAKey)
+	r.NoError(err)
+	userECDSASig[64] += 27
+	userCall, err := regABI.Pack("registerDualSignature", userEvmAddr, uint16(pqcrypto.AlgSLHDSASHA2192s), slhPub, true, deadline, userPQSig, userECDSASig)
+	r.NoError(err)
+	userRegSelp, err := action.Sign((&action.EnvelopeBuilder{}).
+		SetChainID(chainID).
+		SetNonce(2).
+		SetGasLimit(20_000_000).
+		SetGasPrice(big.NewInt(2_000_000_000_000)).
+		SetAction(action.NewExecution(pqRegIoAddr.String(), big.NewInt(0), userCall)).
+		Build(), relayerPriv)
+	r.NoError(err)
+
+	r.NoError(ap.Add(blockCtxFor(2), fundSelp))
+	r.NoError(ap.Add(blockCtxFor(2), nativeRegSelp))
+	r.NoError(ap.Add(blockCtxFor(2), userRegSelp))
+	blk2 := mintAndCommit(2)
+	r.GreaterOrEqual(len(blk2.Receipts), 3)
+	r.EqualValues(iotextypes.ReceiptStatus_Success, blk2.Receipts[0].Status)
+	r.EqualValues(iotextypes.ReceiptStatus_Success, blk2.Receipts[1].Status)
+	r.EqualValues(iotextypes.ReceiptStatus_Success, blk2.Receipts[2].Status)
+
+	// Height 3:
+	//  (a) Real actpool MUST reject legacy ECDSA tx from PQ_ONLY userAddr at admission!
+	legacySelp, err := action.Sign((&action.EnvelopeBuilder{}).
+		SetChainID(chainID).
+		SetNonce(0).
+		SetGasLimit(100_000).
+		SetGasPrice(big.NewInt(2_000_000_000_000)).
+		SetAction(action.NewTransfer(big.NewInt(1), recipientAddr.String(), nil)).
+		Build(), userPriv)
+	r.NoError(err)
+	err = ap.Add(blockCtxFor(3), legacySelp)
+	r.ErrorIs(err, action.ErrPQOnlyLegacyRejected)
+
+	//  (b) Real actpool accepts raw 0x05 SLH-DSA-SHA2-192s tx from NATIVE_PQ account,
+	//      resolves its SenderAddress via PQKeyRegistry, mints it into block 3, and
+	//      credits the exact IOTX amount to legacy EOA recipientAddr.
+	beforeRecip, err := accountutil.AccountState(baseCtx, sf, recipientAddr)
+	r.NoError(err)
+	beforeBal := new(big.Int).Set(beforeRecip.Balance)
+
+	sendAmt := big.NewInt(555_000)
+	pqTx := &action.PQTx{
+		ChainID:       uint64(evmChainID),
+		Nonce:         0,
+		GasTipCap:     big.NewInt(1),
+		GasFeeCap:     big.NewInt(2_000_000_000_000),
+		GasLimit:      100_000,
+		To:            &recipientEvmAddr,
+		Value:         sendAmt,
+		PQAlgorithmID: pqcrypto.AlgSLHDSASHA2192s,
+		PQPublicKey:   nativePub,
+	}
+	r.NoError(pqTx.SignPQ(nativePriv, nil))
+	wireSelp := wireDeserialize(pqTx)
+	r.Nil(wireSelp.SenderAddress()) // unresolved on the wire
+
+	r.NoError(ap.Add(blockCtxFor(3), wireSelp))
+	r.NotNil(wireSelp.SenderAddress())
+	r.Equal(nativeIoAddr.String(), wireSelp.SenderAddress().String())
+
+	pqHash, err := wireSelp.Hash()
+	r.NoError(err)
+	blk3 := mintAndCommit(3)
+	r.GreaterOrEqual(len(blk3.Receipts), 1)
+	r.Equal(pqHash, blk3.Receipts[0].ActionHash)
+	r.EqualValues(iotextypes.ReceiptStatus_Success, blk3.Receipts[0].Status)
+
+	afterRecip, err := accountutil.AccountState(baseCtx, sf, recipientAddr)
+	r.NoError(err)
+	r.Equal(0, new(big.Int).Sub(afterRecip.Balance, beforeBal).Cmp(sendAmt))
 }

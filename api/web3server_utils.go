@@ -165,6 +165,17 @@ func (svr *web3Handler) assemblePendingTransaction(selp *action.SealedEnvelope) 
 }
 
 func getRecipientAndContractAddrFromAction(selp *action.SealedEnvelope, receipt *action.Receipt) (*string, *string, error) {
+	if pqTx := selp.PQTx(); pqTx != nil {
+		if pqTx.To == nil {
+			addr, err := ioAddrToEthAddr(receipt.ContractAddress)
+			if err != nil {
+				return nil, nil, err
+			}
+			return nil, &addr, nil
+		}
+		toTmp := pqTx.To.String()
+		return &toTmp, nil, nil
+	}
 	// recipient is empty when contract is created
 	if exec, ok := selp.Action().(*action.Execution); ok && len(exec.Contract()) == 0 {
 		addr, err := ioAddrToEthAddr(receipt.ContractAddress)
@@ -990,6 +1001,25 @@ func newGetTransactionResult(
 	receipt *action.Receipt,
 	evmChainID uint32,
 ) (*getTransactionResult, error) {
+	if pqTx := selp.PQTx(); pqTx != nil {
+		pqHash, err := selp.Hash()
+		if err != nil {
+			return nil, err
+		}
+		var to *string
+		if pqTx.To != nil {
+			tmp := pqTx.To.String()
+			to = &tmp
+		}
+		return &getTransactionResult{
+			blockHash: blkHash,
+			to:        to,
+			pqTx:      pqTx,
+			pqHash:    pqHash,
+			fromAddr:  selp.SenderAddress(),
+			receipt:   receipt,
+		}, nil
+	}
 	ethTx, err := selp.ToEthTx()
 	if err != nil {
 		return nil, err
