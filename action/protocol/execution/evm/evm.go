@@ -871,12 +871,14 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 		refund             uint64
 		amount             = uint256.MustFromBig(evmParams.amount)
 		pqSnapshot         int
+		preCreateNonce     uint64
 	)
-	if evmParams.featureCtx.EnablePQKeyRegistry {
-		pqSnapshot = stateDB.Snapshot()
-	}
 	if evmParams.contract == nil {
 		// create contract
+		if evmParams.featureCtx.EnablePQKeyRegistry {
+			preCreateNonce = stateDB.GetNonce(executor)
+			pqSnapshot = stateDB.Snapshot()
+		}
 		var evmContractAddress common.Address
 		var createRet []byte
 		createRet, evmContractAddress, remainingGas, evmErr = evm.Create(executor, evmParams.data, remainingGas, amount)
@@ -898,6 +900,9 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 		for _, auth := range evmParams.authList {
 			// Note errors are ignored, we simply skip invalid authorizations here.
 			if err := applyAuthorization(evm, stateDB, &auth, evmParams.helperCtx.IsBlackListed, evmParams.blkCtx.BlockHeight, evmParams.featureCtx.EnablePQKeyRegistry); err != nil {
+				if evmParams.featureCtx.EnablePQKeyRegistry && stateDB.Error() != nil {
+					return nil, evmParams.gas, remainingGas, action.EmptyAddress, iotextypes.ReceiptStatus_Failure, stateDB.Error()
+				}
 				log.T(ctx).Debug("failed to apply authorization", zap.Error(err), zap.String("auth", auth.Address.String()))
 			}
 		}
@@ -911,12 +916,26 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 			stateDB.AddAddressToAccessList(addr)
 		}
 
+		// Snapshot after sender nonce increment and EIP-7702 authorization processing
+		// so a PQ post-effect revert preserves tx-level nonce/authorization state.
+		if evmParams.featureCtx.EnablePQKeyRegistry {
+			pqSnapshot = stateDB.Snapshot()
+		}
+
 		// process contract
 		ret, remainingGas, evmErr = evm.Call(executor, *evmParams.contract, evmParams.data, remainingGas, amount)
 	}
 	if evmErr == nil && evmParams.featureCtx.EnablePQKeyRegistry {
 		if pqErr := applyPQKeyRegistryPostEffects(stateDB); pqErr != nil {
+			if !errors.Is(pqErr, ErrPQNativeAddrNonZeroNonce) {
+				return nil, evmParams.gas, remainingGas, action.EmptyAddress, iotextypes.ReceiptStatus_Failure, pqErr
+			}
 			stateDB.RevertToSnapshot(pqSnapshot)
+			if evmParams.contract == nil {
+				// Preserve creator nonce advancement on reverted creation.
+				stateDB.SetNonce(executor, preCreateNonce+1, tracing.NonceChangeUnspecified)
+				contractRawAddress = action.EmptyAddress
+			}
 			ret = nil
 			evmErr = vm.ErrExecutionReverted
 		}
@@ -1185,8 +1204,14 @@ func validateAuthorization(evm *vm.EVM, sdb stateDB, auth *types.SetCodeAuthoriz
 	}
 	// IIP-64 §5.3: reject EIP-7702 authorization tuples targeting any
 	// registered PQ account (TRANSITIONAL_HYBRID, PQ_ONLY, or NATIVE_PQ).
-	if enablePQKeyRegistry && IsPQAccountActive(sdb, authority) {
-		return authority, errors.Errorf("authority %s has an active PQ key registration", authority.String())
+	if enablePQKeyRegistry {
+		active := IsPQAccountActive(sdb, authority)
+		if err := sdb.Error(); err != nil {
+			return authority, err
+		}
+		if active {
+			return authority, errors.Errorf("authority %s has an active PQ key registration", authority.String())
+		}
 	}
 	// Check the authority account
 	//  1) doesn't have code or has exisiting delegation

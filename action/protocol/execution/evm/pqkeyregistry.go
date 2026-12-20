@@ -68,6 +68,7 @@ const (
 	pqRegSlotPrimaryPubKey   uint64 = 1
 	pqRegSlotSecondaryPubKey uint64 = 2
 	pqRegSlotActiveKeyOwner  uint64 = 3
+	pqRegSlotEverBoundOwner  uint64 = 4
 )
 
 // Event topic0 hashes emitted by PQKeyRegistry.sol.
@@ -173,6 +174,14 @@ func ReadPQAccountState(sdb pqStateReader, addr common.Address) PQAccountState {
 // from PQKeyRegistry slot 3.
 func ReadPQActiveKeyOwner(sdb pqStateReader, keyOrBundleHash common.Hash) common.Address {
 	word := sdb.GetState(PQKeyRegistryAddr, mappingBytes32Slot(keyOrBundleHash, pqRegSlotActiveKeyOwner))
+	return common.BytesToAddress(word.Bytes())
+}
+
+// ReadPQEverBoundOwner returns the permanent historical owner of
+// keyOrBundleHash from PQKeyRegistry slot 4 (everBoundOwner), which persists
+// across key rotations.
+func ReadPQEverBoundOwner(sdb pqStateReader, keyOrBundleHash common.Hash) common.Address {
+	word := sdb.GetState(PQKeyRegistryAddr, mappingBytes32Slot(keyOrBundleHash, pqRegSlotEverBoundOwner))
 	return common.BytesToAddress(word.Bytes())
 }
 
@@ -287,17 +296,24 @@ func applyPQKeyRegistryPostEffects(sdb stateDB) error {
 		target := common.BytesToAddress(lg.Topics[1][:])
 		switch lg.Topics[0] {
 		case pqEventPQOnlyActivated:
-			if _, ok := types.ParseDelegation(sdb.GetCode(target)); ok {
+			code := sdb.GetCode(target)
+			if err := sdb.Error(); err != nil {
+				return err
+			}
+			if _, ok := types.ParseDelegation(code); ok {
 				sdb.SetCode(target, nil)
 			}
 		case pqEventKeyRegistered:
 			meta := ReadPQAccountMeta(sdb, target)
+			if err := sdb.Error(); err != nil {
+				return err
+			}
 			if meta.IsNativePQ && sdb.GetNonce(target) != 0 {
 				return ErrPQNativeAddrNonZeroNonce
 			}
 		}
 	}
-	return nil
+	return sdb.Error()
 }
 
 func mappingAddrSlot(addr common.Address, slot uint64) common.Hash {

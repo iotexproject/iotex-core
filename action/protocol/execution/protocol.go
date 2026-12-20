@@ -94,7 +94,7 @@ func (p *Protocol) CreatePreStates(ctx context.Context, sm protocol.StateManager
 			return err
 		}
 	}
-	if fCtx.EnablePQKeyRegistry && blkCtx.BlockHeight == g.ToBeEnabledBlockHeight {
+	if fCtx.EnablePQKeyRegistry && (blkCtx.BlockHeight == g.ToBeEnabledBlockHeight || (g.ToBeEnabledBlockHeight == 0 && blkCtx.BlockHeight == 1)) {
 		if err := p.deployPQKeyRegistryContract(ctx, sm); err != nil {
 			return err
 		}

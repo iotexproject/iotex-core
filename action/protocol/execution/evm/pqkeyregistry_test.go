@@ -330,4 +330,7 @@ func TestPQKeyRegistry_HybridBundle_MLDSA65_And_SLHDSA192s(t *testing.T) {
 	r.NoError(err)
 	_, _, err = machine.Call(relayer, PQKeyRegistryAddr, rotCall, gasLimit, new(uint256.Int))
 	r.ErrorIs(err, vm.ErrExecutionReverted)
+
+	// Verify permanent historical owner lookup persists in slot 4 (everBoundOwner).
+	r.Equal(eoaAddr, ReadPQEverBoundOwner(db, bHash))
 }
