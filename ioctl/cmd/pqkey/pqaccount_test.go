@@ -107,7 +107,8 @@ func TestPQKey_AddressRegisterCalldataAndSignTx_SLHDSA(t *testing.T) {
 	digest := evm.PQRegisterDigest(4689, evm.PQKeyRegistryAddr, expectedAddr, expectedBHash, false, true, 0, 1000)
 	r.NoError(pqcrypto.Verify(pqcrypto.AlgSLHDSASHA2192s, pubBytes, digest.Bytes(), []byte(evm.PQDomainRegister), sigBytes))
 
-	// 4. Sign a Type 0x05 transaction and verify raw EIP-2718 decode + stateless SLH-DSA verification.
+	// 4. Sign a Type 0x05 transaction using DEFAULT --max-priority-fee (must be admissible >= 1 Rau)
+	//    and verify raw EIP-2718 decode + stateless SLH-DSA verification.
 	rawTxFile := filepath.Join(dir, "tx05.hex")
 	recip := common.HexToAddress("0x1111111111111111111111111111111111111111")
 	txOut := runCLI(
@@ -118,7 +119,6 @@ func TestPQKey_AddressRegisterCalldataAndSignTx_SLHDSA(t *testing.T) {
 		"--value", "123456789",
 		"--gas-limit", "100000",
 		"--max-fee", "2000000000000",
-		"--max-priority-fee", "1000",
 		"--evm-chain-id", "4689",
 		"--password-file", pwPath,
 		"--out", rawTxFile,
@@ -138,6 +138,10 @@ func TestPQKey_AddressRegisterCalldataAndSignTx_SLHDSA(t *testing.T) {
 	r.NotNil(decoded.To)
 	r.Equal(recip, *decoded.To)
 	r.Equal("123456789", decoded.Value.String())
+	r.Equal("1", decoded.GasTipCap.String())
 	r.Equal(uint16(pqcrypto.AlgSLHDSASHA2192s), decoded.PQAlgorithmID)
 	r.NoError(decoded.VerifyStateless(4689))
+	selp, err := action.NewPQSealedEnvelope(1, 4689, decoded)
+	r.NoError(err)
+	r.NoError(selp.SanityCheck())
 }

@@ -180,6 +180,39 @@ func newRegisterCalldataCmd(opts cmdOptions) *cobra.Command {
 	return cmd
 }
 
+func loadAndDecryptIIP64Key(
+	cmd *cobra.Command,
+	opts cmdOptions,
+	keyPath, passwordFile, outPath string,
+) (SchemeSpec, []byte, []byte, error) {
+	if err := ensureDistinctPaths("--out", outPath, []labeledPath{
+		{label: "--key", path: keyPath},
+		{label: "--password-file", path: passwordFile},
+	}); err != nil {
+		return SchemeSpec{}, nil, nil, err
+	}
+	kf, keySpec, pubBytes, err := ReadKeyFile(keyPath)
+	if err != nil {
+		return SchemeSpec{}, nil, nil, output.NewError(output.KeystoreError, err.Error(), nil)
+	}
+	if keySpec.AlgID == 0 {
+		return SchemeSpec{}, nil, nil, output.NewError(
+			output.ValidationError,
+			fmt.Sprintf("scheme %s does not have an active IIP-64 algorithm ID", keySpec.Name),
+			nil,
+		)
+	}
+	password, err := readPassword(passwordFile, keySpec.Family, false, cmd.ErrOrStderr(), opts.promptFn)
+	if err != nil {
+		return SchemeSpec{}, nil, nil, err
+	}
+	spec, priv, _, err := DecryptPrivateKey(kf, password)
+	if err != nil {
+		return SchemeSpec{}, nil, nil, output.NewError(output.CryptoError, err.Error(), nil)
+	}
+	return spec, priv, pubBytes, nil
+}
+
 func runRegisterCalldata(
 	cmd *cobra.Command,
 	opts cmdOptions,
@@ -190,26 +223,9 @@ func runRegisterCalldata(
 	if deadlineBlock == 0 {
 		return output.NewError(output.ValidationError, "--deadline must be > 0", nil)
 	}
-	if err := ensureDistinctPaths("--out", outPath, []labeledPath{
-		{label: "--key", path: keyPath},
-		{label: "--password-file", path: passwordFile},
-	}); err != nil {
-		return err
-	}
-	kf, keySpec, pubBytes, err := ReadKeyFile(keyPath)
-	if err != nil {
-		return output.NewError(output.KeystoreError, err.Error(), nil)
-	}
-	if keySpec.AlgID == 0 {
-		return output.NewError(output.ValidationError, fmt.Sprintf("scheme %s does not have an active IIP-64 algorithm ID", keySpec.Name), nil)
-	}
-	password, err := readPassword(passwordFile, keySpec.Family, false, cmd.ErrOrStderr(), opts.promptFn)
+	spec, priv, pubBytes, err := loadAndDecryptIIP64Key(cmd, opts, keyPath, passwordFile, outPath)
 	if err != nil {
 		return err
-	}
-	spec, priv, _, err := DecryptPrivateKey(kf, password)
-	if err != nil {
-		return output.NewError(output.CryptoError, err.Error(), nil)
 	}
 	defer clear(priv)
 
@@ -326,7 +342,7 @@ func newSignTxCmd(opts cmdOptions) *cobra.Command {
 	cmd.Flags().StringVar(&valueStr, "value", "0", "transfer value in Rau (base-10 integer)")
 	cmd.Flags().Uint64Var(&gasLimit, "gas-limit", 100_000, "gas limit")
 	cmd.Flags().StringVar(&maxFeeStr, "max-fee", "1000000000000", "maxFeePerGas in Rau (base-10 integer)")
-	cmd.Flags().StringVar(&maxPriorityStr, "max-priority-fee", "0", "maxPriorityFeePerGas in Rau (base-10 integer)")
+	cmd.Flags().StringVar(&maxPriorityStr, "max-priority-fee", "1", "maxPriorityFeePerGas in Rau (base-10 integer, >= 1)")
 	cmd.Flags().StringVar(&dataHex, "data", "", "optional calldata hex (with optional 0x prefix)")
 	cmd.Flags().Uint64Var(&evmChainID, "evm-chain-id", defaultEVMChainID, "EVM chain ID (4689 mainnet, 4690 testnet)")
 	cmd.Flags().StringVar(&passwordFile, "password-file", "", "path to file containing keyfile password")
@@ -364,6 +380,9 @@ func runSignTx(
 	if !ok || tipCap.Sign() < 0 {
 		return output.NewError(output.ValidationError, fmt.Sprintf("invalid --max-priority-fee %q", maxPriorityStr), nil)
 	}
+	if feeCap.Cmp(tipCap) < 0 {
+		return output.NewError(output.ValidationError, "--max-fee must be >= --max-priority-fee", nil)
+	}
 	var toAddr *common.Address
 	if s := strings.TrimSpace(toStr); s != "" {
 		parsed, err := parseRecipientAddress(s)
@@ -382,20 +401,9 @@ func runSignTx(
 		}
 	}
 
-	kf, keySpec, pubBytes, err := ReadKeyFile(keyPath)
-	if err != nil {
-		return output.NewError(output.KeystoreError, err.Error(), nil)
-	}
-	if keySpec.AlgID == 0 {
-		return output.NewError(output.ValidationError, fmt.Sprintf("scheme %s does not have an active IIP-64 algorithm ID", keySpec.Name), nil)
-	}
-	password, err := readPassword(passwordFile, keySpec.Family, false, cmd.ErrOrStderr(), opts.promptFn)
+	spec, priv, pubBytes, err := loadAndDecryptIIP64Key(cmd, opts, keyPath, passwordFile, outPath)
 	if err != nil {
 		return err
-	}
-	spec, priv, _, err := DecryptPrivateKey(kf, password)
-	if err != nil {
-		return output.NewError(output.CryptoError, err.Error(), nil)
 	}
 	defer clear(priv)
 

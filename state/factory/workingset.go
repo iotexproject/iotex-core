@@ -922,6 +922,21 @@ func (ws *workingSet) process(ctx context.Context, actions []*action.SealedEnvel
 		fCtx                = protocol.MustGetFeatureCtx(ctx)
 	)
 	for _, act := range userActions {
+		if pqTx := act.PQTx(); pqTx != nil {
+			if !fCtx.EnablePQKeyRegistry {
+				return action.ErrPQTxDisabled
+			}
+			bcCtx := protocol.MustGetBlockchainCtx(ctxWithBlockContext)
+			senderEvm, err := evm.ValidatePQTxWithSM(ctxWithBlockContext, ws, pqTx, uint64(bcCtx.EvmNetworkID))
+			if err != nil {
+				return err
+			}
+			ioSender, err := address.FromBytes(senderEvm.Bytes())
+			if err != nil {
+				return err
+			}
+			act.SetPQSender(ioSender)
+		}
 		if err := ws.txValidator.ValidateWithState(ctxWithBlockContext, act); err != nil {
 			return err
 		}

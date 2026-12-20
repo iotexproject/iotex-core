@@ -50,17 +50,17 @@ func (v *GenericValidator) Validate(ctx context.Context, selp *action.SealedEnve
 	if intrinsicGas > selp.Gas() {
 		return action.ErrIntrinsicGas
 	}
-	// Verify action using action sender's public key
+	featureCtx := MustGetFeatureCtx(ctx)
+	if !action.IsSystemAction(selp) && selp.TxType() == action.PQTxType && !featureCtx.EnablePQKeyRegistry {
+		return action.ErrPQTxDisabled
+	}
+	// Verify action using action sender's public key (or stateless PQ verification for Type 0x05)
 	if err := selp.VerifySignature(); err != nil {
 		return err
 	}
 	caller := selp.SenderAddress()
-	if caller == nil {
+	if caller == nil && selp.PQTx() == nil {
 		return errors.New("failed to get address")
-	}
-	featureCtx := MustGetFeatureCtx(ctx)
-	if !action.IsSystemAction(selp) && selp.TxType() == action.PQTxType && !featureCtx.EnablePQKeyRegistry {
-		return action.ErrPQTxDisabled
 	}
 	if !action.IsSystemAction(selp) && featureCtx.DisableBlobAndKZG && selp.HasBlob() {
 		return errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled")
@@ -75,7 +75,7 @@ func (v *GenericValidator) Validate(ctx context.Context, selp *action.SealedEnve
 		}
 	} else {
 		var nonce uint64
-		if featureCtx.FixGasAndNonceUpdate || selp.Nonce() != 0 {
+		if caller != nil && (featureCtx.FixGasAndNonceUpdate || selp.Nonce() != 0) {
 			confirmedState, err := v.accountState(ctx, v.sr, caller)
 			if err != nil {
 				return errors.Wrapf(err, "invalid state of account %s", caller.String())

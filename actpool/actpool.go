@@ -354,11 +354,7 @@ func (ap *actPool) add(ctx context.Context, act *action.SealedEnvelope) error {
 		return err
 	}
 
-	if err := ap.resolveAndCheckPQ(ctx, act); err != nil {
-		return err
-	}
-
-	if err := ap.checkSelpWithoutState(ctx, act); err != nil {
+	if err := ap.checkSelpPreState(ctx, act); err != nil {
 		return err
 	}
 
@@ -373,6 +369,14 @@ func (ap *actPool) add(ctx context.Context, act *action.SealedEnvelope) error {
 	if intrinsicGas > ap.cfg.MaxGasLimitPerPool {
 		_actpoolMtc.WithLabelValues("overMaxGasLimitPerPool").Inc()
 		return ErrGasTooHigh
+	}
+
+	if err := ap.resolveAndCheckPQ(ctx, act); err != nil {
+		return err
+	}
+
+	if err := ap.checkSelpWithSender(ctx, act); err != nil {
+		return err
 	}
 
 	return ap.enqueue(ctx, act)
@@ -457,9 +461,21 @@ func (ap *actPool) resolveAndCheckPQ(ctx context.Context, act *action.SealedEnve
 	return nil
 }
 
+// checkSelpWithoutState runs both pre-state and sender-dependent stateless
+// checks in order (preserved for internal tests).
 func (ap *actPool) checkSelpWithoutState(ctx context.Context, selp *action.SealedEnvelope) error {
+	if err := ap.checkSelpPreState(ctx, selp); err != nil {
+		return err
+	}
+	return ap.checkSelpWithSender(ctx, selp)
+}
+
+// checkSelpPreState runs cheap sender-independent admission checks before any
+// WorkingSet / PQKeyRegistry lookup so duplicate or underpriced submissions
+// cannot trigger unnecessary state reads.
+func (ap *actPool) checkSelpPreState(ctx context.Context, selp *action.SealedEnvelope) error {
 	span := tracer.SpanFromContext(ctx)
-	span.AddEvent("actPool.checkSelpWithoutState")
+	span.AddEvent("actPool.checkSelpPreState")
 	defer span.End()
 
 	if ap.cfg.RejectBlobTx && selp.HasBlob() {
@@ -483,6 +499,15 @@ func (ap *actPool) checkSelpWithoutState(ctx context.Context, selp *action.Seale
 			zap.String("GasFeeCap", selp.GasFeeCap().String()))
 		return action.ErrUnderpriced
 	}
+	return nil
+}
+
+// checkSelpWithSender runs sender-dependent checks and envelope validators
+// after PQ sender resolution has completed.
+func (ap *actPool) checkSelpWithSender(ctx context.Context, selp *action.SealedEnvelope) error {
+	span := tracer.SpanFromContext(ctx)
+	span.AddEvent("actPool.checkSelpWithSender")
+	defer span.End()
 
 	if ap.isBlackListed(selp.SenderAddress().String(), ap.getBlockHeight(ctx)) {
 		_actpoolMtc.WithLabelValues("blacklisted").Inc()
@@ -613,8 +638,31 @@ func (ap *actPool) validate(ctx context.Context, selp *action.SealedEnvelope) er
 	span.AddEvent("actPool.validate")
 	defer span.End()
 
-	if err := ap.resolveAndCheckPQ(ctx, selp); err != nil {
-		return err
+	enablePQ := ap.g.IsToBeEnabled(ap.getBlockHeight(ctx))
+	if fCtx, ok := protocol.GetFeatureCtx(ctx); ok {
+		enablePQ = fCtx.EnablePQKeyRegistry
+	}
+	if selp.PQTx() != nil {
+		if !enablePQ {
+			return action.ErrPQTxDisabled
+		}
+		// Received blocks may contain a Type 0x05 tx whose PQ key is registered or
+		// rotated earlier in the same block; defer stateful PQKeyRegistry sender
+		// resolution to sequential block execution in workingSet.ValidateBlock
+		// while still enforcing stateless signature & envelope checks in parallel.
+		if caller := selp.SenderAddress(); caller != nil {
+			if ap.isBlackListed(caller.String(), ap.getBlockHeight(ctx)) {
+				_actpoolMtc.WithLabelValues("blacklisted").Inc()
+				return errors.Wrap(action.ErrAddress, "action source address is blacklisted")
+			}
+		}
+		for _, ev := range ap.actionEnvelopeValidators {
+			span.AddEvent("ev.Validate")
+			if err := ev.Validate(ctx, selp); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 
 	caller := selp.SenderAddress()

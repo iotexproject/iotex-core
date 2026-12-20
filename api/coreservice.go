@@ -1482,13 +1482,37 @@ func (core *coreService) ActionByActionHash(h hash.Hash256) (*action.SealedEnvel
 		return nil, nil, 0, errors.Wrap(ErrNotFound, err.Error())
 	}
 	if actIndex.TxNumber() > 0 {
-		return blk.Actions[actIndex.TxNumber()-1], blk, actIndex.TxNumber() - 1, nil
+		selp := blk.Actions[actIndex.TxNumber()-1]
+		core.resolvePQSender(selp)
+		return selp, blk, actIndex.TxNumber() - 1, nil
 	}
 	selp, index, err := blk.ActionByHash(h)
 	if err != nil {
 		return nil, nil, 0, errors.Wrap(ErrNotFound, err.Error())
 	}
+	core.resolvePQSender(selp)
 	return selp, blk, index, nil
+}
+
+// resolvePQSender populates SenderAddress on a confirmed Type 0x05 PQ envelope
+// read back from disk by looking up activeKeyOwner / permanent everBoundOwner
+// in PQKeyRegistry (0x640001).
+func (core *coreService) resolvePQSender(selp *action.SealedEnvelope) {
+	if selp == nil || selp.PQTx() == nil || selp.SenderAddress() != nil {
+		return
+	}
+	ctx, ws, err := core.workingSetAt(context.Background(), 0)
+	if err != nil {
+		return
+	}
+	defer ws.Close()
+	owner, err := evm.ResolvePQHistoricalSenderWithSM(ctx, ws, selp.PQTx())
+	if err != nil {
+		return
+	}
+	if ioAddr, err := address.FromBytes(owner.Bytes()); err == nil {
+		selp.SetPQSender(ioAddr)
+	}
 }
 
 // PendingActionByActionHash returns action by action hash
@@ -1558,6 +1582,9 @@ func (core *coreService) BlockByHash(blkHash string) (*apitypes.BlockWithReceipt
 	receipts, err := core.dao.GetReceipts(blk.Height())
 	if err != nil {
 		return nil, errors.Wrap(ErrNotFound, err.Error())
+	}
+	for _, selp := range blk.Actions {
+		core.resolvePQSender(selp)
 	}
 	return &apitypes.BlockWithReceipts{
 		Block:    blk,
@@ -1648,6 +1675,9 @@ func (core *coreService) getBlockByHeight(height uint64) (*apitypes.BlockWithRec
 			return nil, errors.Wrap(ErrNotFound, err.Error())
 		}
 	}
+	for _, selp := range blk.Actions {
+		core.resolvePQSender(selp)
+	}
 	return &apitypes.BlockWithReceipts{
 		Block:    blk,
 		Receipts: receipts,
@@ -1730,7 +1760,11 @@ func (core *coreService) committedAction(selp *action.SealedEnvelope, blkHash ha
 	if err != nil {
 		return nil, err
 	}
-	sender := selp.SenderAddress()
+	core.resolvePQSender(selp)
+	senderStr := ""
+	if sender := selp.SenderAddress(); sender != nil {
+		senderStr = sender.String()
+	}
 	receipts, err := core.dao.GetReceipts(blkHeight)
 	if err != nil {
 		return nil, err
@@ -1747,7 +1781,7 @@ func (core *coreService) committedAction(selp *action.SealedEnvelope, blkHash ha
 		ActHash:   hex.EncodeToString(actHash[:]),
 		BlkHash:   hex.EncodeToString(blkHash[:]),
 		BlkHeight: header.Height(),
-		Sender:    sender.String(),
+		Sender:    senderStr,
 		GasFee:    gas.String(),
 		Timestamp: header.BlockHeaderCoreProto().Timestamp,
 	}, nil
@@ -1770,13 +1804,17 @@ func (core *coreService) actionToApiProto(selp *action.SealedEnvelope) (*iotexap
 			return nil, err
 		}
 	}
-	sender := selp.SenderAddress()
+	core.resolvePQSender(selp)
+	senderStr := ""
+	if sender := selp.SenderAddress(); sender != nil {
+		senderStr = sender.String()
+	}
 	return &iotexapi.ActionInfo{
 		Action:    selp.Proto(),
 		ActHash:   hex.EncodeToString(actHash[:]),
 		BlkHash:   hex.EncodeToString(hash.ZeroHash256[:]),
 		BlkHeight: 0,
-		Sender:    sender.String(),
+		Sender:    senderStr,
 		Timestamp: nil,
 		Index:     0,
 	}, nil
