@@ -332,9 +332,14 @@ func (x *blockIndexer) addToBatch(b batch.KVStoreBatch, p *pendingIndex) (func()
 
 // indexAction builds index for an action
 func indexAction(p *pendingIndex, actHash hash.Hash256, elp *action.SealedEnvelope, tolerateLegacyAddress bool) error {
-	// add to sender's index
-	callerAddrBytes := elp.SrcPubkey().Hash()
-	p.addAddrAction(callerAddrBytes, actHash)
+	// add to sender's index (Type 0x05 PQ transactions have SrcPubkey()==nil and
+	// resolve SenderAddress() via PQKeyRegistry during execution; skip sender
+	// indexing safely if a disk-replayed PQ envelope has not been resolved).
+	var callerAddrBytes []byte
+	if caller := elp.SenderAddress(); caller != nil {
+		callerAddrBytes = caller.Bytes()
+		p.addAddrAction(callerAddrBytes, actHash)
+	}
 
 	dst, ok := elp.Destination()
 	if !ok || dst == "" {

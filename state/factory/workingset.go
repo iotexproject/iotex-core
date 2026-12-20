@@ -927,7 +927,7 @@ func (ws *workingSet) process(ctx context.Context, actions []*action.SealedEnvel
 				return action.ErrPQTxDisabled
 			}
 			bcCtx := protocol.MustGetBlockchainCtx(ctxWithBlockContext)
-			senderEvm, err := evm.ValidatePQTxWithSM(ctxWithBlockContext, ws, pqTx, uint64(bcCtx.EvmNetworkID))
+			senderEvm, err := evm.ValidatePQEnvelopeWithSM(ctxWithBlockContext, ws, act, uint64(bcCtx.EvmNetworkID))
 			if err != nil {
 				return err
 			}

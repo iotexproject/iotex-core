@@ -903,6 +903,7 @@ func (core *coreService) EstimateGasForAction(ctx context.Context, in *iotextype
 		}
 		return gas, nil
 	}
+	core.resolvePQSender(selp)
 	callerAddr := selp.SenderAddress()
 	if callerAddr == nil {
 		return 0, status.Error(codes.Internal, "failed to get address")
@@ -1915,14 +1916,18 @@ func (core *coreService) reverseActionsInBlockWithContext(ctx context.Context, b
 			continue
 		}
 		gas := new(big.Int).Mul(selp.GasPrice(), big.NewInt(int64(receipt.GasConsumed)))
-		sender := selp.SenderAddress()
+		core.resolvePQSender(selp)
+		senderStr := ""
+		if sender := selp.SenderAddress(); sender != nil {
+			senderStr = sender.String()
+		}
 		act := &iotexapi.ActionInfo{
 			Action:    selp.Proto(),
 			ActHash:   hex.EncodeToString(actHash[:]),
 			BlkHash:   blkHash,
 			Timestamp: blk.Header.BlockHeaderCoreProto().Timestamp,
 			BlkHeight: blkHeight,
-			Sender:    sender.String(),
+			Sender:    senderStr,
 			GasFee:    gas.String(),
 			Index:     uint32(idx),
 		}
@@ -2525,6 +2530,18 @@ func (core *coreService) TraceTransaction(ctx context.Context, actHash string, c
 	intrinsicGas, err := act.IntrinsicGas()
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	if pqTx := act.PQTx(); pqTx != nil && act.SenderAddress() == nil {
+		if senderEvm, err := evm.ResolvePQHistoricalSenderWithSM(ctx, ws, pqTx); err == nil {
+			if ioSender, err := address.FromBytes(senderEvm.Bytes()); err == nil {
+				act.SetPQSender(ioSender)
+			}
+		} else {
+			core.resolvePQSender(act)
+		}
+	}
+	if act.SenderAddress() == nil {
+		return nil, nil, nil, status.Error(codes.Internal, "failed to resolve transaction sender")
 	}
 	ctx = protocol.WithActionCtx(
 		ctx,

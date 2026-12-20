@@ -426,7 +426,7 @@ func (ap *actPool) resolveAndCheckPQ(ctx context.Context, act *action.SealedEnve
 				return err
 			}
 			defer ws.Close()
-			senderEvm, err := evm.ValidatePQTxWithSM(wsCtx, ws, pqTx, evmChainID)
+			senderEvm, err := evm.ValidatePQEnvelopeWithSM(wsCtx, ws, act, evmChainID)
 			if err != nil {
 				return err
 			}

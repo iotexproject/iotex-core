@@ -85,6 +85,10 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 			if err := act.VerifySignature(); err != nil {
 				return "", err
 			}
+			if pqTx := act.PQTx(); pqTx != nil {
+				bh := pqTx.BundleHash()
+				return string(bh[:]), nil
+			}
 			pubkey := act.SrcPubkey()
 			if pubkey == nil {
 				return "", errors.New("public key is nil")
