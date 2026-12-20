@@ -526,6 +526,69 @@ func bigIntOrZero(v *big.Int) *big.Int {
 	return v
 }
 
+func cloneBigInt(v *big.Int) *big.Int {
+	if v == nil {
+		return nil
+	}
+	return new(big.Int).Set(v)
+}
+
+func cloneBytes(b []byte) []byte {
+	if b == nil {
+		return nil
+	}
+	out := make([]byte, len(b))
+	copy(out, b)
+	return out
+}
+
+func cloneAccessList(al types.AccessList) types.AccessList {
+	if al == nil {
+		return nil
+	}
+	out := make(types.AccessList, len(al))
+	for i, tuple := range al {
+		keys := make([]common.Hash, len(tuple.StorageKeys))
+		copy(keys, tuple.StorageKeys)
+		out[i] = types.AccessTuple{
+			Address:     tuple.Address,
+			StorageKeys: keys,
+		}
+	}
+	return out
+}
+
+func (tx *PQTx) clone() *PQTx {
+	if tx == nil {
+		return nil
+	}
+	var toCopy *common.Address
+	if tx.To != nil {
+		addr := *tx.To
+		toCopy = &addr
+	}
+	return &PQTx{
+		ChainID:            tx.ChainID,
+		Nonce:              tx.Nonce,
+		GasTipCap:          cloneBigInt(tx.GasTipCap),
+		GasFeeCap:          cloneBigInt(tx.GasFeeCap),
+		GasLimit:           tx.GasLimit,
+		To:                 toCopy,
+		Value:              cloneBigInt(tx.Value),
+		Data:               cloneBytes(tx.Data),
+		AccessList:         cloneAccessList(tx.AccessList),
+		PQAlgorithmID:      tx.PQAlgorithmID,
+		PQPublicKey:        cloneBytes(tx.PQPublicKey),
+		SecondarySchemeID:  tx.SecondarySchemeID,
+		SecondaryPublicKey: cloneBytes(tx.SecondaryPublicKey),
+		PQSignature:        cloneBytes(tx.PQSignature),
+		SecondarySignature: cloneBytes(tx.SecondarySignature),
+		LegacyV:            cloneBigInt(tx.LegacyV),
+		LegacyR:            cloneBigInt(tx.LegacyR),
+		LegacyS:            cloneBigInt(tx.LegacyS),
+	}
+}
+
 func canonicalBigIntBytes(v *big.Int) []byte {
 	if v == nil {
 		return nil

@@ -17,8 +17,9 @@ import (
 
 var _ Envelope = (*PQTxEnvelope)(nil)
 
-// PQTxEnvelope wraps a decoded IIP-64 §5 Type 0x05 PQTx as an IoTeX Envelope
-// carried inside Encoding_TX_CONTAINER without requiring protobuf schema changes.
+// PQTxEnvelope wraps an immutable, canonical IIP-64 §5 Type 0x05 PQTx as an
+// IoTeX Envelope carried inside Encoding_TX_CONTAINER without requiring
+// protobuf schema changes.
 type PQTxEnvelope struct {
 	chainID uint32
 	raw     []byte
@@ -26,13 +27,17 @@ type PQTxEnvelope struct {
 	exec    *Execution
 }
 
-// NewPQTxEnvelope constructs a PQTxEnvelope from a canonical PQTx.
+// NewPQTxEnvelope constructs an immutable PQTxEnvelope from a canonical PQTx.
 func NewPQTxEnvelope(chainID uint32, tx *PQTx) (*PQTxEnvelope, error) {
 	raw, err := tx.Encode()
 	if err != nil {
 		return nil, err
 	}
-	return newPQTxEnvelopeFromRaw(chainID, raw, tx)
+	owned, err := DecodePQTx(raw)
+	if err != nil {
+		return nil, err
+	}
+	return newPQTxEnvelopeFromRaw(chainID, raw, owned)
 }
 
 func newPQTxEnvelopeFromRaw(chainID uint32, raw []byte, tx *PQTx) (*PQTxEnvelope, error) {
@@ -44,23 +49,26 @@ func newPQTxEnvelopeFromRaw(chainID uint32, raw []byte, tx *PQTx) (*PQTxEnvelope
 		}
 		contract = ioAddr.String()
 	}
-	rawCopy := make([]byte, len(raw))
-	copy(rawCopy, raw)
-	exec := NewExecution(contract, bigIntOrZero(tx.Value), tx.Data)
+	rawCopy := cloneBytes(raw)
+	owned := tx.clone()
+	owned.GasTipCap = new(big.Int).Set(bigIntOrZero(owned.GasTipCap))
+	owned.GasFeeCap = new(big.Int).Set(bigIntOrZero(owned.GasFeeCap))
+	owned.Value = new(big.Int).Set(bigIntOrZero(owned.Value))
+	exec := NewExecution(contract, new(big.Int).Set(owned.Value), cloneBytes(owned.Data))
 	return &PQTxEnvelope{
 		chainID: chainID,
 		raw:     rawCopy,
-		tx:      tx,
+		tx:      owned,
 		exec:    exec,
 	}, nil
 }
 
-// PQTx returns the underlying Type 0x05 PQTx.
+// PQTx returns a defensive copy of the underlying Type 0x05 PQTx.
 func (e *PQTxEnvelope) PQTx() *PQTx {
-	if e == nil {
+	if e == nil || e.tx == nil {
 		return nil
 	}
-	return e.tx
+	return e.tx.clone()
 }
 
 // Raw returns a copy of the canonical 0x05 || rlp(...) bytes.
@@ -68,9 +76,7 @@ func (e *PQTxEnvelope) Raw() []byte {
 	if e == nil {
 		return nil
 	}
-	out := make([]byte, len(e.raw))
-	copy(out, e.raw)
-	return out
+	return cloneBytes(e.raw)
 }
 
 func (e *PQTxEnvelope) TxType() uint32      { return PQTxType }
@@ -93,18 +99,24 @@ func (e *PQTxEnvelope) EffectiveGasPrice(baseFee *big.Int) *big.Int {
 	return tip.Add(tip, baseFee)
 }
 
-func (e *PQTxEnvelope) AccessList() types.AccessList                        { return e.tx.AccessList }
+func (e *PQTxEnvelope) AccessList() types.AccessList                        { return cloneAccessList(e.tx.AccessList) }
 func (e *PQTxEnvelope) BlobGas() uint64                                     { return 0 }
 func (e *PQTxEnvelope) BlobGasFeeCap() *big.Int                             { return nil }
 func (e *PQTxEnvelope) BlobHashes() []common.Hash                           { return nil }
 func (e *PQTxEnvelope) BlobTxSidecar() *types.BlobTxSidecar                 { return nil }
 func (e *PQTxEnvelope) SetCodeAuthorizations() []types.SetCodeAuthorization { return nil }
 func (e *PQTxEnvelope) Value() *big.Int                                     { return new(big.Int).Set(bigIntOrZero(e.tx.Value)) }
-func (e *PQTxEnvelope) To() *common.Address                                 { return e.tx.To }
-func (e *PQTxEnvelope) Data() []byte                                        { return e.tx.Data }
-func (e *PQTxEnvelope) Action() Action                                      { return e.exec }
-func (e *PQTxEnvelope) Size() uint32                                        { return uint32(len(e.raw)) }
-func (e *PQTxEnvelope) ValidateSidecar() error                              { return nil }
+func (e *PQTxEnvelope) To() *common.Address {
+	if e.tx.To == nil {
+		return nil
+	}
+	addr := *e.tx.To
+	return &addr
+}
+func (e *PQTxEnvelope) Data() []byte           { return cloneBytes(e.tx.Data) }
+func (e *PQTxEnvelope) Action() Action         { return e.exec }
+func (e *PQTxEnvelope) Size() uint32           { return uint32(len(e.raw)) }
+func (e *PQTxEnvelope) ValidateSidecar() error { return nil }
 
 func (e *PQTxEnvelope) Destination() (string, bool) {
 	if e.tx.To == nil {
@@ -167,12 +179,14 @@ func (e *PQTxEnvelope) LoadProto(pbAct *iotextypes.ActionCore) error {
 	return nil
 }
 
-func (e *PQTxEnvelope) SetNonce(nonce uint64)     { e.tx.Nonce = nonce }
-func (e *PQTxEnvelope) SetGas(gas uint64)         { e.tx.GasLimit = gas }
-func (e *PQTxEnvelope) SetChainID(chainID uint32) { e.chainID = chainID }
+// Sealed Type 0x05 envelopes are immutable; mutating nonce/gas/chainID would
+// diverge from the canonical signed raw bytes and cached hash.
+func (e *PQTxEnvelope) SetNonce(uint64)   {}
+func (e *PQTxEnvelope) SetGas(uint64)     {}
+func (e *PQTxEnvelope) SetChainID(uint32) {}
 
 func (e *PQTxEnvelope) SanityCheck() error {
-	if e == nil || e.tx == nil {
+	if e == nil || e.tx == nil || e.exec == nil {
 		return ErrInvalidPQTx
 	}
 	if len(e.raw) > PQTxMaxEnvelopeBytes {
@@ -181,7 +195,15 @@ func (e *PQTxEnvelope) SanityCheck() error {
 	if len(e.tx.Data) > PQTxMaxDataBytes {
 		return errors.Wrapf(ErrInvalidPQTx, "data length %d exceeds cap %d", len(e.tx.Data), PQTxMaxDataBytes)
 	}
-	if e.tx.GasFeeCap.Cmp(e.tx.GasTipCap) < 0 {
+	feeCap := bigIntOrZero(e.tx.GasFeeCap)
+	tipCap := bigIntOrZero(e.tx.GasTipCap)
+	if feeCap.Sign() < 0 || tipCap.Sign() < 0 {
+		return errors.Wrap(ErrInvalidPQTx, "negative fee cap or tip cap")
+	}
+	if feeCap.BitLen() > 256 || tipCap.BitLen() > 256 {
+		return errors.Wrap(ErrInvalidPQTx, "fee cap or tip cap exceeds 256 bits")
+	}
+	if feeCap.Cmp(tipCap) < 0 {
 		return errors.Wrap(ErrInvalidPQTx, "max_fee_per_gas < max_priority_fee_per_gas")
 	}
 	return e.exec.SanityCheck()

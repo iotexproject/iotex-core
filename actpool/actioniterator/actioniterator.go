@@ -14,19 +14,24 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action"
 )
 
-// ActionByPrice implements both the sort and the heap interface, making it useful
+type actionItem struct {
+	accountKey string
+	act        *action.SealedEnvelope
+}
+
+// actionByPrice implements both the sort and the heap interface, making it useful
 // for all at once sorting as well as individually adding and removing elements.
-// It's essentially a big root heap of actions
-type actionByPrice []*action.SealedEnvelope
+// It's essentially a big root heap of actions.
+type actionByPrice []actionItem
 
 func (s actionByPrice) Len() int { return len(s) }
 func (s actionByPrice) Less(i, j int) bool {
-	switch s[i].GasPrice().Cmp(s[j].GasPrice()) {
+	switch s[i].act.GasPrice().Cmp(s[j].act.GasPrice()) {
 	case 1:
 		return true
 	case 0:
-		hi, _ := s[i].Hash()
-		hj, _ := s[j].Hash()
+		hi, _ := s[i].act.Hash()
+		hj, _ := s[j].act.Hash()
 		return bytes.Compare(hi[:], hj[:]) > 0
 	default:
 		return false
@@ -35,12 +40,12 @@ func (s actionByPrice) Less(i, j int) bool {
 
 func (s actionByPrice) Swap(i, j int) { s[i], s[j] = s[j], s[i] }
 
-// Push define the push function of heap
+// Push defines the push function of heap.
 func (s *actionByPrice) Push(x interface{}) {
-	*s = append(*s, x.(*action.SealedEnvelope))
+	*s = append(*s, x.(actionItem))
 }
 
-// Pop define the pop function of heap
+// Pop defines the pop function of heap.
 func (s *actionByPrice) Pop() interface{} {
 	old := *s
 	n := len(old)
@@ -49,7 +54,7 @@ func (s *actionByPrice) Pop() interface{} {
 	return x
 }
 
-// ActionIterator define the interface of action iterator
+// ActionIterator defines the interface of action iterator.
 type ActionIterator interface {
 	Next() (*action.SealedEnvelope, bool)
 	SkipAccount(sender address.Address)
@@ -60,7 +65,7 @@ type actionIterator struct {
 	heads       actionByPrice
 }
 
-// NewActionIterator return a new action iterator
+// NewActionIterator returns a new action iterator.
 func NewActionIterator(accountActs map[string][]*action.SealedEnvelope) ActionIterator {
 	heads := make(actionByPrice, 0, len(accountActs))
 	for sender, accActs := range accountActs {
@@ -68,7 +73,7 @@ func NewActionIterator(accountActs map[string][]*action.SealedEnvelope) ActionIt
 			continue
 		}
 
-		heads = append(heads, accActs[0])
+		heads = append(heads, actionItem{accountKey: sender, act: accActs[0]})
 		if len(accActs) > 1 {
 			accountActs[sender] = accActs[1:]
 		} else {
@@ -82,29 +87,26 @@ func NewActionIterator(accountActs map[string][]*action.SealedEnvelope) ActionIt
 	}
 }
 
-// loadNextActionForTopAccount load next action of account of top action
+// loadNextActionForTopAccount loads the next action of the top account using
+// its map key, so unresolved PQ envelopes still advance their account queue.
 func (ai *actionIterator) loadNextActionForTopAccount() {
-	sender := ai.heads[0].SenderAddress()
-	if sender == nil {
-		heap.Pop(&ai.heads)
-		return
-	}
-	callerAddrStr := sender.String()
+	callerAddrStr := ai.heads[0].accountKey
 	if actions, ok := ai.accountActs[callerAddrStr]; ok && len(actions) > 0 {
-		ai.heads[0], ai.accountActs[callerAddrStr] = actions[0], actions[1:]
+		ai.heads[0] = actionItem{accountKey: callerAddrStr, act: actions[0]}
+		ai.accountActs[callerAddrStr] = actions[1:]
 		heap.Fix(&ai.heads, 0)
 	} else {
 		heap.Pop(&ai.heads)
 	}
 }
 
-// Next load next action of account of top action
+// Next loads the next action of the top account.
 func (ai *actionIterator) Next() (*action.SealedEnvelope, bool) {
 	if len(ai.heads) == 0 {
 		return nil, false
 	}
 
-	headAction := ai.heads[0]
+	headAction := ai.heads[0].act
 	ai.loadNextActionForTopAccount()
 	return headAction, true
 }
@@ -116,9 +118,10 @@ func (ai *actionIterator) SkipAccount(sender address.Address) {
 	if sender == nil {
 		return
 	}
-	delete(ai.accountActs, sender.String())
+	senderStr := sender.String()
+	delete(ai.accountActs, senderStr)
 	for i := range ai.heads {
-		if address.Equal(ai.heads[i].SenderAddress(), sender) {
+		if ai.heads[i].accountKey == senderStr || address.Equal(ai.heads[i].act.SenderAddress(), sender) {
 			heap.Remove(&ai.heads, i)
 			return
 		}

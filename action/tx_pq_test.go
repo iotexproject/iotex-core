@@ -128,7 +128,9 @@ func TestPQTx_TransitionalHybridAndZeroV(t *testing.T) {
 func TestPQTx_RejectMalformedAndDisallowed(t *testing.T) {
 	r := require.New(t)
 	r.ErrorIs(func() error { _, err := DecodePQTx([]byte{0x04, 0xc0}); return err }(), ErrInvalidPQTx)
-	r.ErrorIs(func() error { _, err := DecodePQTx(make([]byte, PQTxMaxEnvelopeBytes+1)); return err }(), ErrInvalidPQTx)
+	oversized := make([]byte, PQTxMaxEnvelopeBytes+1)
+	oversized[0] = PQTxType
+	r.ErrorIs(func() error { _, err := DecodePQTx(oversized); return err }(), ErrInvalidPQTx)
 
 	// Disallowed algorithm IDs (0x0000, 0x0022 SHAKE reserved, 0x0030 XMSS consensus-only, 0x8000 BunkerNet).
 	for _, badAlg := range []uint16{0x0000, 0x0022, 0x0030, 0x8000} {
@@ -143,4 +145,36 @@ func TestPQTx_RejectMalformedAndDisallowed(t *testing.T) {
 		}
 		r.ErrorIs(tx.VerifyStateless(4689), ErrInvalidPQTx)
 	}
+}
+
+func TestPQTxEnvelope_ImmutabilityAndNilFees(t *testing.T) {
+	r := require.New(t)
+	to := common.HexToAddress("0x3333333333333333333333333333333333333333")
+	tx := &PQTx{
+		ChainID:       4689,
+		Nonce:         5,
+		GasLimit:      21_000,
+		To:            &to,
+		Data:          []byte{0xaa, 0xbb},
+		PQAlgorithmID: pqcrypto.AlgSLHDSASHA2192s,
+		PQPublicKey:   make([]byte, 48),
+		PQSignature:   make([]byte, 64),
+	}
+	// Nil GasTipCap / GasFeeCap / Value must normalize cleanly and never panic in SanityCheck.
+	elp, err := NewPQTxEnvelope(1, tx)
+	r.NoError(err)
+	r.NoError(elp.SanityCheck())
+
+	origRaw := elp.Raw()
+	// Mutating original input struct and returned getters must NOT affect envelope.
+	tx.Nonce = 999
+	tx.Data[0] = 0xff
+	elp.Data()[0] = 0xee
+	elp.PQTx().Nonce = 888
+	elp.SetNonce(777)
+	elp.SetGas(666)
+	r.Equal(uint64(5), elp.Nonce())
+	r.Equal(uint64(21_000), elp.Gas())
+	r.Equal([]byte{0xaa, 0xbb}, elp.Data())
+	r.Equal(origRaw, elp.Raw())
 }

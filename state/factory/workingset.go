@@ -274,6 +274,19 @@ func (ws *workingSet) runActionWithReceiptCheck(
 		selp.SetPQSender(ioSender)
 		actCtx.Caller = ioSender
 		ctx = protocol.WithActionCtx(ctx, actCtx)
+		// Enforce sequential nonce continuity against the evolving in-block state,
+		// ensuring ValidateBlock and Mint agree even when registration/rotation
+		// happens earlier in the same block.
+		expectedNonce, err := ws.continuityBaseNonce(ctx, ioSender)
+		if err != nil {
+			return nil, err
+		}
+		if selp.Nonce() < expectedNonce {
+			return nil, errors.Wrapf(action.ErrNonceTooLow, "PQ tx nonce %d < expected %d for %s", selp.Nonce(), expectedNonce, ioSender)
+		}
+		if selp.Nonce() > expectedNonce {
+			return nil, errors.Wrapf(action.ErrNonceTooHigh, "PQ tx nonce %d > expected %d for %s", selp.Nonce(), expectedNonce, ioSender)
+		}
 	} else {
 		// verify the tx is not container format (unfolded correctly)
 		if selp.Encoding() == uint32(iotextypes.Encoding_TX_CONTAINER) {
@@ -608,33 +621,64 @@ func (ws *workingSet) CreateGenesisStates(ctx context.Context) error {
 	return ws.finalize(ctx)
 }
 
-func (ws *workingSet) resolvePQActions(ctx context.Context, acts []*action.SealedEnvelope) error {
+// preResolvePendingPQActions resolves any unresolved Type 0x05 PQ actions in
+// the pending map before Mint constructs its nonce gate, so nonceGate sees
+// real sender baselines and rejects nonce gaps consistently with ValidateBlock.
+func (ws *workingSet) preResolvePendingPQActions(ctx context.Context, pending map[string][]*action.SealedEnvelope) {
 	fCtx := protocol.MustGetFeatureCtx(ctx)
 	bcCtx := protocol.MustGetBlockchainCtx(ctx)
-	for _, selp := range acts {
-		pqTx := selp.PQTx()
-		if pqTx == nil {
-			continue
+	for key, acts := range pending {
+		filtered := acts[:0]
+		for _, selp := range acts {
+			pqTx := selp.PQTx()
+			if pqTx == nil {
+				filtered = append(filtered, selp)
+				continue
+			}
+			if !fCtx.EnablePQKeyRegistry {
+				continue
+			}
+			if selp.SenderAddress() == nil {
+				senderEvm, err := evm.ValidatePQTxWithSM(ctx, ws, pqTx, uint64(bcCtx.EvmNetworkID))
+				if err != nil {
+					continue
+				}
+				ioSender, err := address.FromBytes(senderEvm.Bytes())
+				if err != nil {
+					continue
+				}
+				selp.SetPQSender(ioSender)
+			}
+			filtered = append(filtered, selp)
 		}
-		if !fCtx.EnablePQKeyRegistry {
-			return action.ErrPQTxDisabled
+		if len(filtered) == 0 {
+			delete(pending, key)
+		} else {
+			pending[key] = filtered
 		}
-		senderEvm, err := evm.ValidatePQTxWithSM(ctx, ws, pqTx, uint64(bcCtx.EvmNetworkID))
-		if err != nil {
-			return err
-		}
-		ioSender, err := address.FromBytes(senderEvm.Bytes())
-		if err != nil {
-			return err
-		}
-		selp.SetPQSender(ioSender)
 	}
-	return nil
 }
 
 func (ws *workingSet) validateNonce(ctx context.Context, blk *block.Block) error {
+	fCtx := protocol.MustGetFeatureCtx(ctx)
 	accountNonceMap := make(map[string][]uint64)
 	for _, selp := range blk.Actions {
+		if pqTx := selp.PQTx(); pqTx != nil {
+			if !fCtx.EnablePQKeyRegistry {
+				return action.ErrPQTxDisabled
+			}
+			// If a TRANSITIONAL_HYBRID PQ tx carries a legacy ECDSA signature, include
+			// its statelessly recovered sender so mixed legacy+PQ blocks check continuity.
+			if pqTx.HasLegacySignature() {
+				if legacyAddr, err := pqTx.RecoverLegacyECDSASender(); err == nil {
+					if ioAddr, err := address.FromBytes(legacyAddr.Bytes()); err == nil {
+						appendActionIndex(accountNonceMap, ioAddr.String(), selp.Nonce())
+					}
+				}
+			}
+			// Sequential nonce continuity for all PQ txs is enforced in runActionWithReceiptCheck.
+			continue
+		}
 		caller := selp.SenderAddress()
 		if caller == nil {
 			return errors.New("failed to get address")
@@ -645,9 +689,24 @@ func (ws *workingSet) validateNonce(ctx context.Context, blk *block.Block) error
 }
 
 func (ws *workingSet) validateNonceSkipSystemAction(ctx context.Context, blk *block.Block) error {
+	fCtx := protocol.MustGetFeatureCtx(ctx)
 	accountNonceMap := make(map[string][]uint64)
 	for _, selp := range blk.Actions {
 		if action.IsSystemAction(selp) {
+			continue
+		}
+		if pqTx := selp.PQTx(); pqTx != nil {
+			if !fCtx.EnablePQKeyRegistry {
+				return action.ErrPQTxDisabled
+			}
+			if pqTx.HasLegacySignature() {
+				if legacyAddr, err := pqTx.RecoverLegacyECDSASender(); err == nil {
+					if ioAddr, err := address.FromBytes(legacyAddr.Bytes()); err == nil {
+						srcAddr := ioAddr.String()
+						accountNonceMap[srcAddr] = append(accountNonceMap[srcAddr], selp.Nonce())
+					}
+				}
+			}
 			continue
 		}
 
@@ -1106,6 +1165,7 @@ func (ws *workingSet) pickAndRunActions(
 			deadline = &dl
 		}
 		pending := ap.PendingActionMap()
+		ws.preResolvePendingPQActions(ctxWithBlockContext, pending)
 		nonceGate, err := ws.newMintNonceGate(ctx, pending)
 		if err != nil {
 			return nil, err
@@ -1448,6 +1508,14 @@ func (ws *workingSet) validateAndRun(
 			return true, true, nil, nil
 		}
 		nextAction.SetPQSender(ioSender)
+	} else if fCtx := protocol.MustGetFeatureCtx(ctx); fCtx.EnablePQKeyRegistry && !action.IsSystemAction(nextAction) {
+		if sender := nextAction.SenderAddress(); sender != nil {
+			if err := evm.ValidateLegacyTxAllowedWithSM(ctx, ws, common.BytesToAddress(sender.Bytes())); err != nil {
+				log.L().Debug("skipping legacy tx for PQ-only account in mint", zap.Uint64("height", ws.height), zap.Error(err))
+				countMintSkip("pq_only_legacy", nextAction)
+				return true, true, nil, nil
+			}
+		}
 	}
 	// a sender held back by the candidate cap below waits for the next block
 	if sender := nextAction.SenderAddress(); sender != nil && ws.mintDeferred[sender.String()] {
@@ -1759,9 +1827,6 @@ func (ws *workingSet) ValidateBlock(ctx context.Context, blk *block.Block) (err 
 		if blk.BlobGasUsed() != 0 || blk.ExcessBlobGas() != 0 {
 			return errors.Errorf("blob gas fields must be zero after blob sunset: blobGasUsed %d, excessBlobGas %d", blk.BlobGasUsed(), blk.ExcessBlobGas())
 		}
-	}
-	if err := ws.resolvePQActions(ctx, blk.Actions); err != nil {
-		return err
 	}
 	if fCtx.SkipSystemActionNonce {
 		if err := ws.validateNonceSkipSystemAction(ctx, blk); err != nil {
