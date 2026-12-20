@@ -179,6 +179,11 @@ type (
 		// neither the EVM precompile table nor the EIP-2929 warm set, so a call
 		// to it succeeds with empty return data and pays cold-access gas.
 		EnablePQVerifierPrecompile bool
+		// EnablePQKeyRegistry deploys the IIP-64 §4.3 PQKeyRegistry singleton
+		// system contract at 0x640001, enables atomic EIP-7702 delegation
+		// clearing on PQ_ONLY activation, and rejects new 0x04 authorization
+		// tuples targeting registered PQ accounts.
+		EnablePQKeyRegistry bool
 		// DisablePairingPrecompiles sunsets the BN254 (0x06-0x08, EIP-196/197) and
 		// BLS12-381 (0x0b-0x11, EIP-2537) elliptic curve precompiles (IIP-64). Each
 		// of them that is active stays a warm precompile that always fails, so
@@ -504,6 +509,7 @@ func WithFeatureCtx(ctx context.Context) context.Context {
 			EnableBlobTransaction:                   g.IsVanuatu(height) && !g.IsToBeEnabled(height),
 			DisableBlobAndKZG:                       g.IsToBeEnabled(height),
 			EnablePQVerifierPrecompile:              g.IsToBeEnabled(height),
+			EnablePQKeyRegistry:                     g.IsToBeEnabled(height),
 			DisablePairingPrecompiles:               g.IsToBeEnabled(height),
 			EnableCancunEVM:                         g.IsVanuatu(height),
 			CorrectValidationOrder:                  g.IsVanuatu(height),

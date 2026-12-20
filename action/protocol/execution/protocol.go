@@ -22,6 +22,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
+	"github.com/iotexproject/iotex-core/v2/systemcontracts"
 )
 
 const (
@@ -81,17 +82,24 @@ func (p *Protocol) CreatePreStates(ctx context.Context, sm protocol.StateManager
 	g := genesis.MustExtractGenesisContext(ctx)
 	blkCtx := protocol.MustGetBlockCtx(ctx)
 	fCtx := protocol.MustGetFeatureCtx(ctx)
-	if fCtx.PrePectraEVM {
-		return nil
-	}
-	// deploy the history storage contract at block
-	if blkCtx.BlockHeight == g.YapBlockHeight {
-		if err := p.deployHistoryBlockStorageContract(ctx, sm); err != nil {
+	if !fCtx.PrePectraEVM {
+		// deploy the history storage contract at block
+		if blkCtx.BlockHeight == g.YapBlockHeight {
+			if err := p.deployHistoryBlockStorageContract(ctx, sm); err != nil {
+				return err
+			}
+		}
+		// set the block hash of previous block
+		if err := p.setPreviousBlockHash(ctx, sm); err != nil {
 			return err
 		}
 	}
-	// set the block hash of previous block
-	return p.setPreviousBlockHash(ctx, sm)
+	if fCtx.EnablePQKeyRegistry && blkCtx.BlockHeight == g.ToBeEnabledBlockHeight {
+		if err := p.deployPQKeyRegistryContract(ctx, sm); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (p *Protocol) systemCallContext(ctx context.Context, sm protocol.StateManager) (context.Context, error) {
@@ -146,6 +154,25 @@ func (p *Protocol) deployHistoryBlockStorageContract(ctx context.Context, sm pro
 		return errors.Wrap(err, "failed to deploy history storage contract")
 	}
 	log.L().Info("Deployed history block storage contract", zap.String("address", contractAddr.String()))
+	return nil
+}
+
+func (p *Protocol) deployPQKeyRegistryContract(ctx context.Context, sm protocol.StateManager) error {
+	sctx, err := p.systemCallContext(ctx, sm)
+	if err != nil {
+		return errors.Wrap(err, "failed to create system call context")
+	}
+	contractAddr, err := address.FromBytes(evm.PQKeyRegistryAddr.Bytes())
+	if err != nil {
+		return errors.Wrap(err, "failed to parse PQKeyRegistry contract address")
+	}
+	if err := evm.DeploySystemContracts(sctx, sm,
+		[]address.Address{contractAddr},
+		[][]byte{systemcontracts.PQKeyRegistryRuntimeCode},
+	); err != nil {
+		return errors.Wrap(err, "failed to deploy PQKeyRegistry contract")
+	}
+	log.L().Info("Deployed IIP-64 PQKeyRegistry contract", zap.String("address", contractAddr.String()))
 	return nil
 }
 

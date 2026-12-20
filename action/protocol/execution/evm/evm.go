@@ -870,7 +870,11 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 		evmErr             error
 		refund             uint64
 		amount             = uint256.MustFromBig(evmParams.amount)
+		pqSnapshot         int
 	)
+	if evmParams.featureCtx.EnablePQKeyRegistry {
+		pqSnapshot = stateDB.Snapshot()
+	}
 	if evmParams.contract == nil {
 		// create contract
 		var evmContractAddress common.Address
@@ -893,7 +897,7 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 		// Apply EIP-7702 authorizations.
 		for _, auth := range evmParams.authList {
 			// Note errors are ignored, we simply skip invalid authorizations here.
-			if err := applyAuthorization(evm, stateDB, &auth, evmParams.helperCtx.IsBlackListed, evmParams.blkCtx.BlockHeight); err != nil {
+			if err := applyAuthorization(evm, stateDB, &auth, evmParams.helperCtx.IsBlackListed, evmParams.blkCtx.BlockHeight, evmParams.featureCtx.EnablePQKeyRegistry); err != nil {
 				log.T(ctx).Debug("failed to apply authorization", zap.Error(err), zap.String("auth", auth.Address.String()))
 			}
 		}
@@ -909,6 +913,13 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 
 		// process contract
 		ret, remainingGas, evmErr = evm.Call(executor, *evmParams.contract, evmParams.data, remainingGas, amount)
+	}
+	if evmErr == nil && evmParams.featureCtx.EnablePQKeyRegistry {
+		if pqErr := applyPQKeyRegistryPostEffects(stateDB); pqErr != nil {
+			stateDB.RevertToSnapshot(pqSnapshot)
+			ret = nil
+			evmErr = vm.ErrExecutionReverted
+		}
 	}
 	if scrypt.failsExecution() {
 		// in mint this producer leaves the action out of its block (other
@@ -1150,7 +1161,7 @@ func ExtractRevertMessage(ret []byte) (string, error) {
 	return string(data[64 : 64+msgLength]), nil
 }
 
-func validateAuthorization(evm *vm.EVM, sdb stateDB, auth *types.SetCodeAuthorization, isBlackListed IsBlackListedFunc, blockHeight uint64) (authority common.Address, err error) {
+func validateAuthorization(evm *vm.EVM, sdb stateDB, auth *types.SetCodeAuthorization, isBlackListed IsBlackListedFunc, blockHeight uint64, enablePQKeyRegistry bool) (authority common.Address, err error) {
 	chainID := evm.ChainConfig().ChainID.Uint64()
 	// Verify chain ID is 0 or equal to current chain ID.
 	if !auth.ChainID.IsZero() && chainID != (auth.ChainID.Uint64()) {
@@ -1172,6 +1183,11 @@ func validateAuthorization(evm *vm.EVM, sdb stateDB, auth *types.SetCodeAuthoriz
 			return authority, errors.Errorf("authority %s is blacklisted", authority.String())
 		}
 	}
+	// IIP-64 §5.3: reject EIP-7702 authorization tuples targeting any
+	// registered PQ account (TRANSITIONAL_HYBRID, PQ_ONLY, or NATIVE_PQ).
+	if enablePQKeyRegistry && IsPQAccountActive(sdb, authority) {
+		return authority, errors.Errorf("authority %s has an active PQ key registration", authority.String())
+	}
 	// Check the authority account
 	//  1) doesn't have code or has exisiting delegation
 	//  2) matches the auth's nonce
@@ -1188,8 +1204,8 @@ func validateAuthorization(evm *vm.EVM, sdb stateDB, auth *types.SetCodeAuthoriz
 	return authority, nil
 }
 
-func applyAuthorization(evm *vm.EVM, sdb stateDB, auth *types.SetCodeAuthorization, isBlackListed IsBlackListedFunc, blockHeight uint64) error {
-	authority, err := validateAuthorization(evm, sdb, auth, isBlackListed, blockHeight)
+func applyAuthorization(evm *vm.EVM, sdb stateDB, auth *types.SetCodeAuthorization, isBlackListed IsBlackListedFunc, blockHeight uint64, enablePQKeyRegistry bool) error {
+	authority, err := validateAuthorization(evm, sdb, auth, isBlackListed, blockHeight, enablePQKeyRegistry)
 	if err != nil {
 		return err
 	}

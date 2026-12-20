@@ -220,12 +220,14 @@ func TestEnablePQVerifierPrecompileFeatureCtx(t *testing.T) {
 	for _, height := range []uint64{0, 1, g.YapBlockHeight, math.MaxUint64 - 1} {
 		ctx := WithFeatureCtx(WithBlockCtx(genesis.WithGenesisContext(context.Background(), g), BlockCtx{BlockHeight: height}))
 		require.False(t, MustGetFeatureCtx(ctx).EnablePQVerifierPrecompile, height)
+		require.False(t, MustGetFeatureCtx(ctx).EnablePQKeyRegistry, height)
 	}
 	const fork = 6
 	g.ToBeEnabledBlockHeight = fork
 	for _, height := range []uint64{1, fork - 1, fork, fork + 1} {
 		ctx := WithFeatureCtx(WithBlockCtx(genesis.WithGenesisContext(context.Background(), g), BlockCtx{BlockHeight: height}))
 		require.Equal(t, height >= fork, MustGetFeatureCtx(ctx).EnablePQVerifierPrecompile, height)
+		require.Equal(t, height >= fork, MustGetFeatureCtx(ctx).EnablePQKeyRegistry, height)
 	}
 }
 
