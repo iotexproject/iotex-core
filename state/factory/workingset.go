@@ -263,7 +263,7 @@ func (ws *workingSet) runActionWithReceiptCheck(
 			return nil, action.ErrPQTxDisabled
 		}
 		bcCtx := protocol.MustGetBlockchainCtx(ctx)
-		senderEvm, err := evm.ValidatePQTxWithSM(ctx, ws, pqTx, uint64(bcCtx.EvmNetworkID))
+		senderEvm, err := evm.ValidatePQEnvelopeWithSM(ctx, ws, selp, uint64(bcCtx.EvmNetworkID))
 		if err != nil {
 			return nil, err
 		}
@@ -639,7 +639,7 @@ func (ws *workingSet) preResolvePendingPQActions(ctx context.Context, pending ma
 				continue
 			}
 			if selp.SenderAddress() == nil {
-				senderEvm, err := evm.ValidatePQTxWithSM(ctx, ws, pqTx, uint64(bcCtx.EvmNetworkID))
+				senderEvm, err := evm.ValidatePQEnvelopeWithSM(ctx, ws, selp, uint64(bcCtx.EvmNetworkID))
 				if err != nil {
 					continue
 				}
@@ -1496,7 +1496,7 @@ func (ws *workingSet) validateAndRun(
 			return true, true, nil, nil
 		}
 		bcCtx := protocol.MustGetBlockchainCtx(ctx)
-		senderEvm, err := evm.ValidatePQTxWithSM(ctx, ws, pqTx, uint64(bcCtx.EvmNetworkID))
+		senderEvm, err := evm.ValidatePQEnvelopeWithSM(ctx, ws, nextAction, uint64(bcCtx.EvmNetworkID))
 		if err != nil {
 			log.L().Debug("failed to validate PQ tx in mint", zap.Uint64("height", ws.height), zap.Error(err))
 			countMintSkip("pq_validate", nextAction)

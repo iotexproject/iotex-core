@@ -7,6 +7,7 @@ package action
 
 import (
 	"math/big"
+	"sync/atomic"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -21,10 +22,11 @@ var _ Envelope = (*PQTxEnvelope)(nil)
 // IoTeX Envelope carried inside Encoding_TX_CONTAINER without requiring
 // protobuf schema changes.
 type PQTxEnvelope struct {
-	chainID uint32
-	raw     []byte
-	tx      *PQTx
-	exec    *Execution
+	chainID     uint32
+	raw         []byte
+	tx          *PQTx
+	exec        *Execution
+	sigVerified *atomic.Bool
 }
 
 // NewPQTxEnvelope constructs an immutable PQTxEnvelope from a canonical PQTx.
@@ -56,11 +58,36 @@ func newPQTxEnvelopeFromRaw(chainID uint32, raw []byte, tx *PQTx) (*PQTxEnvelope
 	owned.Value = new(big.Int).Set(bigIntOrZero(owned.Value))
 	exec := NewExecution(contract, new(big.Int).Set(owned.Value), cloneBytes(owned.Data))
 	return &PQTxEnvelope{
-		chainID: chainID,
-		raw:     rawCopy,
-		tx:      owned,
-		exec:    exec,
+		chainID:     chainID,
+		raw:         rawCopy,
+		tx:          owned,
+		exec:        exec,
+		sigVerified: new(atomic.Bool),
 	}, nil
+}
+
+// VerifyPQStateless performs stateless Type 0x05 verification (chain ID check
+// plus cryptographic PQ signature verification) and caches the pure
+// cryptographic result on this immutable envelope so subsequent validation
+// stages (actpool -> Mint -> ValidateBlock -> process) do not re-verify the
+// same SLH-DSA/ML-DSA signature multiple times.
+func (e *PQTxEnvelope) VerifyPQStateless(evmChainID uint64) error {
+	if e == nil || e.tx == nil {
+		return ErrInvalidPQTx
+	}
+	if e.tx.ChainID != evmChainID {
+		return errors.Wrapf(ErrInvalidPQTx, "chain id mismatch: tx=%d want=%d", e.tx.ChainID, evmChainID)
+	}
+	if e.sigVerified != nil && e.sigVerified.Load() {
+		return nil
+	}
+	if err := e.tx.VerifyStateless(evmChainID); err != nil {
+		return err
+	}
+	if e.sigVerified != nil {
+		e.sigVerified.Store(true)
+	}
+	return nil
 }
 
 // PQTx returns a defensive copy of the underlying Type 0x05 PQTx.

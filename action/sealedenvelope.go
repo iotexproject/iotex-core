@@ -325,6 +325,9 @@ func protoToEnvelope(pbAct *iotextypes.Action) (Envelope, error) {
 
 // VerifySignature verifies the action using sender's public key
 func (sealed *SealedEnvelope) VerifySignature() error {
+	if pqEnv, ok := sealed.Envelope.(*PQTxEnvelope); ok {
+		return pqEnv.VerifyPQStateless(uint64(sealed.evmNetworkID))
+	}
 	if pqTx := sealed.PQTx(); pqTx != nil {
 		return pqTx.VerifyStateless(uint64(sealed.evmNetworkID))
 	}

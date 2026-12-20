@@ -178,3 +178,44 @@ func TestPQTxEnvelope_ImmutabilityAndNilFees(t *testing.T) {
 	r.Equal([]byte{0xaa, 0xbb}, elp.Data())
 	r.Equal(origRaw, elp.Raw())
 }
+
+func TestPQTxEnvelope_VerifyPQStatelessCacheAndChainIDGuard(t *testing.T) {
+	r := require.New(t)
+	pub, priv, err := pqcrypto.GenerateKey(pqcrypto.AlgMLDSA65, rand.Reader)
+	r.NoError(err)
+	to := common.HexToAddress("0x4444444444444444444444444444444444444444")
+	tx := &PQTx{
+		ChainID:       4689,
+		Nonce:         1,
+		GasTipCap:     big.NewInt(1),
+		GasFeeCap:     big.NewInt(100),
+		GasLimit:      100_000,
+		To:            &to,
+		Value:         big.NewInt(42),
+		PQAlgorithmID: pqcrypto.AlgMLDSA65,
+		PQPublicKey:   pub,
+	}
+	r.NoError(tx.SignPQ(priv, nil))
+
+	elp, err := NewPQTxEnvelope(1, tx)
+	r.NoError(err)
+	r.False(elp.sigVerified.Load())
+
+	// Wrong chainID must fail and MUST NOT warm the verification cache.
+	r.ErrorIs(elp.VerifyPQStateless(4690), ErrInvalidPQTx)
+	r.False(elp.sigVerified.Load())
+
+	// Matching chainID succeeds and caches stateless verification.
+	r.NoError(elp.VerifyPQStateless(4689))
+	r.True(elp.sigVerified.Load())
+	r.NoError(elp.VerifyPQStateless(4689))
+
+	// Wrong chainID must STILL fail even after cache is warm.
+	r.ErrorIs(elp.VerifyPQStateless(4690), ErrInvalidPQTx)
+
+	// LoadProto installs a fresh envelope with an unwarmed cache.
+	r.NoError(elp.LoadProto(elp.Proto()))
+	r.False(elp.sigVerified.Load())
+	r.NoError(elp.VerifyPQStateless(4689))
+	r.True(elp.sigVerified.Load())
+}

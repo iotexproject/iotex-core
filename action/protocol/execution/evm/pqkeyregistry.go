@@ -199,6 +199,10 @@ func ValidatePQTxAgainstRegistry(sdb pqStateReader, pqTx *action.PQTx, evmChainI
 	if err := pqTx.VerifyStateless(evmChainID); err != nil {
 		return common.Address{}, err
 	}
+	return validatePQTxStateAgainstRegistry(sdb, pqTx)
+}
+
+func validatePQTxStateAgainstRegistry(sdb pqStateReader, pqTx *action.PQTx) (common.Address, error) {
 	bHash := pqTx.BundleHash()
 	sender := ReadPQActiveKeyOwner(sdb, bHash)
 	if sender == (common.Address{}) {
@@ -257,6 +261,31 @@ func ValidatePQTxWithSM(ctx context.Context, sm protocol.StateManager, pqTx *act
 		return common.Address{}, err
 	}
 	sender, valErr := ValidatePQTxAgainstRegistry(sdb, pqTx, evmChainID)
+	if dbErr := sdb.Error(); dbErr != nil {
+		return common.Address{}, dbErr
+	}
+	return sender, valErr
+}
+
+// ValidatePQEnvelopeWithSM validates a Type 0x05 SealedEnvelope against
+// PQKeyRegistry, reusing the immutable PQTxEnvelope's cached stateless PQ
+// signature verification when already verified in an earlier pipeline stage.
+func ValidatePQEnvelopeWithSM(ctx context.Context, sm protocol.StateManager, selp *action.SealedEnvelope, evmChainID uint64) (common.Address, error) {
+	if selp == nil {
+		return common.Address{}, action.ErrInvalidPQTx
+	}
+	pqEnv, ok := selp.Envelope.(*action.PQTxEnvelope)
+	if !ok {
+		return ValidatePQTxWithSM(ctx, sm, selp.PQTx(), evmChainID)
+	}
+	if err := pqEnv.VerifyPQStateless(evmChainID); err != nil {
+		return common.Address{}, err
+	}
+	sdb, err := prepareStateDB(ensureActionCtx(ctx), sm)
+	if err != nil {
+		return common.Address{}, err
+	}
+	sender, valErr := validatePQTxStateAgainstRegistry(sdb, pqEnv.PQTx())
 	if dbErr := sdb.Error(); dbErr != nil {
 		return common.Address{}, dbErr
 	}
