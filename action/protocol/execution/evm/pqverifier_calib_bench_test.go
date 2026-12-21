@@ -27,14 +27,17 @@ import (
 
 // IIP-64 §3.4 gas calibration benchmarks for the 0x64000B PQVerifier.
 //
-// Every benchmark here times the complete call boundary the EVM uses:
-// RequiredGas(frame) followed by Run(frame), for the precompile under test
-// and for the ecrecover baseline alike, so ns/gas compares like with like.
-// Each reports gas/op (RequiredGas under the current schedule) and ns/gas in
-// addition to the usual Go metrics, except where noted. The benchmarks do not
-// depend on pqverifier_bench_test.go (#5128); they repeat its valid 32 B and
-// 64 KiB cases only because those must be measured at the same call boundary
-// as everything else.
+// The pricing benchmarks (CalibEcrecover, CalibValid, CalibInvalid,
+// CalibCtx255, CalibEdge, CalibMalformed) time the complete call boundary the
+// EVM uses: RequiredGas(frame) followed by Run(frame), for the precompile
+// under test and for the ecrecover baseline alike, so ns/gas compares like
+// with like. Each of them reports gas/op (RequiredGas under the current
+// schedule) and ns/gas in addition to the usual Go metrics. CalibVerifyOnly
+// and CalibRequiredGas are component timings: each times a single step and
+// reports only the usual Go metrics. The benchmarks do not depend on
+// pqverifier_bench_test.go (#5128); they repeat its valid 32 B and 64 KiB
+// cases only because those must be measured at the same call boundary as the
+// others.
 //
 // The matrix:
 //
@@ -53,13 +56,15 @@ import (
 //	CalibMalformed  frames Run rejects with an error; each case asserts which
 //	                check rejected it
 //	CalibVerifyOnly the scheme's verifier alone, without parsing and Run
-//	                (no gas metrics)
-//	CalibRequiredGas RequiredGas alone on a 64 KiB frame (no gas metrics)
+//	                (component timing, no gas metrics)
+//	CalibRequiredGas RequiredGas alone on a 64 KiB frame (component timing,
+//	                no gas metrics)
 //
-// Keys, messages and signatures are derived from fixed seeds and the
-// deterministic FIPS 204 / FIPS 205 signers, so the fixtures are identical in
-// every run. Signing the fixtures happens once per case, outside the timed
-// region.
+// The PQVerifier fixtures (keys, messages, contexts and signatures) are
+// derived from fixed seeds and the deterministic FIPS 204 / FIPS 205 signers,
+// so they are identical in every run. The ecrecover baseline is the exception:
+// it uses a freshly generated random key. Signing the PQVerifier fixtures
+// happens once per case, outside the timed region.
 
 const pqCalibSamples = 3
 
@@ -243,7 +248,8 @@ func pqCalibRunErr(b *testing.B, frame []byte, wantErr error, wantMsg string) {
 }
 
 // BenchmarkPQVerifierCalibEcrecover is the 0x01 ecrecover baseline (3,000
-// gas) at the same call boundary as every other benchmark in this file.
+// gas) at the same call boundary as the other pricing benchmarks in this file.
+// Its key is random, unlike the fixed-seed PQVerifier fixtures.
 func BenchmarkPQVerifierCalibEcrecover(b *testing.B) {
 	key, err := crypto.GenerateKey()
 	if err != nil {
@@ -412,6 +418,9 @@ func BenchmarkPQVerifierCalibMalformed(b *testing.B) {
 		{"Early/ShortInput", valid[:pqVerifierFixedSize-1], ErrPQVerifierMalformedInput, "need at least"},
 		{"Early/BadVersion", raw(0x01, algID, n), ErrPQVerifierMalformedInput, "version"},
 		{"Early/DisallowedAlg", raw(PQVerifierFrameVersion, 0x0004, n), ErrPQVerifierDisallowedAlg, "disallowed"},
+		// The input holds the whole context but only one byte of the 2-byte
+		// public key length that follows it, which the "truncated ctx" check
+		// rejects: it requires ctxLen + 2 bytes after the 4-byte header.
 		{"Early/CtxTruncated", valid[:ctxEnd+1], ErrPQVerifierMalformedInput, "truncated ctx"},
 		{"Early/PkTruncated", valid[:ctxEnd+2+100], ErrPQVerifierMalformedInput, "truncated public key"},
 		{"Early/MsgLenZero", raw(PQVerifierFrameVersion, algID, 0), ErrPQVerifierMalformedInput, "msgLen"},

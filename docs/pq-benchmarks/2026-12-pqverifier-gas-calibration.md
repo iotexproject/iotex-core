@@ -247,32 +247,50 @@ The three schemes this package implements, with keys and signatures generated fr
 2. **Samples differ.** The three valid samples of one cell differ by up to **9%** for SLH-DSA (≤2% for ML-DSA on amd64, ≤4.5% on arm64), which is why the tables show the slowest sample. SLH-DSA's verification work depends on the message digest (for instance the length of the WOTS+ chain completions), so unsampled inputs can be slower than the slowest sample here.
 3. **Full-path invalid signatures cost what valid ones cost** (flipped sig and wrong msg within −6% to +6% of the valid cost).
 4. **ML-DSA has a fast-fail path, SLH-DSA has none.** An all-`0xFF` signature is rejected by ML-DSA at 55–70% of the full cost for 32 B–1 KiB messages and at 13–39% for 64 KiB (before the message is hashed); SLH-DSA-SHA2 costs 93–103% of the valid cost. Pricing is therefore set by the full path.
-5. **The 255-byte context** changes the cost by −6% to +3.5% (all schemes, 32 B and 64 KiB, all classes), within the sample spread of finding 2; it is included in every highest-ns/gas figure.
+5. **The 255-byte context** (§4.7): over the 54 paired comparisons per CPU class the pooled difference to the 16-byte context ranges from −7.7% to +20.3%, with a median of +0.3% to +0.8%. All pairs but one lie within −7.7% to +9.0%, the same size as the sample spread of finding 2 (a different context changes the digest, so SLH-DSA does different work); the one outlier is a noise burst in one pass (§4.7). Every Ctx255 cell is included in every highest-ns/gas figure and in the pricing rule of §5.
 6. **Short and unaligned lengths** (1, 31, 33, 1000, 65,535 B) cost within −6% to +3% of the matrix cell of the nearest size (1 B, 31 B and 33 B against 32 B; 1000 B against 1 KiB; 65,535 B against 64 KiB) for the same scheme.
 7. **Malformed frames** cost 0.7–0.95 µs on amd64 (0.4–0.53 µs on arm64) at the last checks and 0.45–0.78 µs (0.24–0.42 µs) at the early ones, at every message size, for `RequiredGas` plus `Run` together (each parses the frame and builds an error); §7.
 8. **Binary-to-binary variation is a few percent**: `pkg/pqcrypto`'s ML-DSA-65 verifies in 72 µs in its own test binary and 77–79 µs through the precompile (different binary, fresh keys); `...CalibVerifyOnly` and the `RequiredGas` + `Run` path agree within a few percent.
+
+### 4.7 Context length: paired comparison
+
+Rule: for each scheme, CPU class, message length (32 B, 64 KiB) and error type (valid, wrong msg, flipped sig), compare the `Ctx255` cell (255-byte context) with the corresponding default-context cell (16-byte context, sample 0 of the main matrix): `ctx255 / default − 1`, on medians. That is 9 × 2 × 3 = 54 pairs per CPU class. "Pooled" uses all runs of both passes (the figures used everywhere else); "pass N only" repeats the comparison with the medians of that pass alone.
+
+| CPU class | Scope | Pairs | Min | Median | Max | Outside −9%…+9% |
+|---|---|---:|---:|---:|---:|---:|
+| amd64 + SHA-NI | pooled | 54 | -7.1% | +0.8% | +8.2% | 0 |
+| amd64 + SHA-NI | pass 1 only | 54 | -7.6% | +0.9% | +41.9% | 2 |
+| amd64 + SHA-NI | pass 2 only | 54 | -7.9% | +0.9% | +25.0% | 3 |
+| amd64, SHA-NI off | pooled | 54 | -7.4% | +0.5% | +20.3% | 1 |
+| amd64, SHA-NI off | pass 1 only | 54 | -7.3% | +0.5% | +50.5% | 2 |
+| amd64, SHA-NI off | pass 2 only | 54 | -30.2% | +0.6% | +8.2% | 1 |
+| arm64 | pooled | 54 | -7.7% | +0.3% | +9.0% | 0 |
+| arm64 | pass 1 only | 54 | -7.8% | +0.2% | +8.4% | 0 |
+| arm64 | pass 2 only | 54 | -7.0% | +0.4% | +12.2% | 1 |
+
+The largest pooled difference, +20.3%, is SLH-DSA-SHA2-192s with SHA-NI off, 64 KiB, wrong msg: 1.186 ms (default context) against 1.427 ms (255 B). It is a noise artifact: in pass 1 the 255-byte cell ran at 1.59, 1.98 and 1.76 ms, in pass 2 at 1.27, 1.22 and 1.21 ms, and the pooled median falls between the two groups; pass 2 alone gives +3.2%. The other single-pass extremes (+25% to +51%, −30%) are bursts of the same kind that pooling removes. Without that cell the pooled range is −7.7% to +9.0% on all three classes, and the consistent ±6–9% pairs are SLH-DSA cells whose runs are tight but whose context change moves the digest (e.g. SLH-DSA-SHA2-128s, 32 B, wrong msg: +8.2% with SHA-NI, +8.6% without, +8.4% on arm64).
 
 ---
 
 ## 5. Gas Recommendation
 
-Rule: for every scheme, every cell measured (§2.2: 40 per scheme per CPU class, including the 255-byte context, short and unaligned lengths, and all invalid kinds), every CPU class, the time per gas must be at most **0.8×** that of `ecrecover` measured at the same call boundary on the same CPU class (25% headroom for hardware slower than what was measured), with the per-word charge unchanged. Solving it for `baseGas` from the unrounded medians gives:
+Rule: for every scheme, every cell measured (§2.2: 40 per scheme per CPU class, including the 255-byte context, short and unaligned lengths, and all invalid kinds), every CPU class, the time per gas must be at most **0.8×** that of `ecrecover` measured at the same call boundary on the same CPU class (25% headroom for hardware slower than what was measured), with the per-word charge unchanged. Solving it for the smallest integer `baseGas` (the unrounded requirement rounded **up**) from the medians gives:
 
 | Algorithm | Current `baseGas` | Min for ecrecover parity | Min with 25% headroom | Min with 25% headroom, amd64 only | Driven by (headroom min) | Recommended `baseGas` |
 |---|---:|---:|---:|---:|---|---:|
-| ML-DSA-44 | 2,700 | 3,088 | 3,861 | 3,227 | arm64: Valid/32B/s1 | 3,900 |
-| ML-DSA-65 | 4,500 | 4,812 | 6,017 | 5,160 | arm64: Valid/32B/s0 | 6,100 |
-| ML-DSA-87 | 6,000 | 8,016 | 10,069 | 8,220 | arm64: Valid/1KiB/s2 | 10,100 |
-| SLH-DSA-SHA2-128s | 111,000 | 41,185 | 51,485 | 51,485 | amd64, SHA-NI off: Edge/33B/FlippedSig | 111,000 (unchanged) |
-| SLH-DSA-SHA2-128f | 195,000 | 114,541 | 144,449 | 144,449 | amd64, SHA-NI off: Valid/64KiB/s0 | 195,000 (unchanged) |
-| SLH-DSA-SHA2-192s | 255,000 | 62,438 | 81,120 | 81,120 | amd64, SHA-NI off: Ctx255/64KiB/WrongMsg | 255,000 (unchanged) |
-| SLH-DSA-SHA2-192f | 360,000 | 168,615 | 210,770 | 210,770 | amd64, SHA-NI off: Edge/1B/Valid | 360,000 (unchanged) |
-| SLH-DSA-SHA2-256s | 420,000 | 85,951 | 107,440 | 107,440 | amd64, SHA-NI off: Edge/31B/FlippedSig | 420,000 (unchanged) |
-| SLH-DSA-SHA2-256f | 540,000 | 172,833 | 216,043 | 216,043 | amd64, SHA-NI off: Ctx255/32B/FlippedSig | 540,000 (unchanged) |
+| ML-DSA-44 | 2,700 | 3,088 | 3,861 | 3,228 | arm64: Valid/32B/s1 | 3,900 |
+| ML-DSA-65 | 4,500 | 4,813 | 6,017 | 5,161 | arm64: Valid/32B/s0 | 6,100 |
+| ML-DSA-87 | 6,000 | 8,017 | 10,069 | 8,221 | arm64: Valid/1KiB/s2 | 10,100 |
+| SLH-DSA-SHA2-128s | 111,000 | 41,186 | 51,485 | 51,485 | amd64, SHA-NI off: Edge/33B/FlippedSig | 111,000 (unchanged) |
+| SLH-DSA-SHA2-128f | 195,000 | 114,542 | 144,450 | 144,450 | amd64, SHA-NI off: Valid/64KiB/s0 | 195,000 (unchanged) |
+| SLH-DSA-SHA2-192s | 255,000 | 62,439 | 81,120 | 81,120 | amd64, SHA-NI off: Ctx255/64KiB/WrongMsg | 255,000 (unchanged) |
+| SLH-DSA-SHA2-192f | 360,000 | 168,616 | 210,771 | 210,771 | amd64, SHA-NI off: Edge/1B/Valid | 360,000 (unchanged) |
+| SLH-DSA-SHA2-256s | 420,000 | 85,952 | 107,441 | 107,441 | amd64, SHA-NI off: Edge/31B/FlippedSig | 420,000 (unchanged) |
+| SLH-DSA-SHA2-256f | 540,000 | 172,834 | 216,044 | 216,044 | amd64, SHA-NI off: Ctx255/32B/FlippedSig | 540,000 (unchanged) |
 
-"Min for ecrecover parity" is the smallest `baseGas` at which the worst cell costs exactly as much time per gas as `ecrecover`; "min with 25% headroom" applies the 0.8× rule; "amd64 only" drops the arm64 row. Recommended values are the headroom minimum over the three CPU classes, rounded **up to the next 100** for the ML-DSA schemes; the SLH-DSA schemes are kept because their current `baseGas` already exceeds the headroom minimum. The arm64 row decides all three ML-DSA values (on amd64 alone the headroom minimums are 3,227 / 5,160 / 8,220), because `ecrecover` is relatively cheap on that CPU, which is why the arm64 numbers must be re-verified before they are used (§8.1).
+"Min for ecrecover parity" is the smallest `baseGas` at which the worst cell costs exactly as much time per gas as `ecrecover`; "min with 25% headroom" applies the 0.8× rule; "amd64 only" drops the arm64 row. Recommended values are the headroom minimum over the three CPU classes, rounded **up to the next 100** for the ML-DSA schemes; the SLH-DSA schemes are kept because their current `baseGas` already exceeds the headroom minimum. The arm64 row decides all three ML-DSA values (on amd64 alone the smallest integer headroom minimums are 3,228 / 5,161 / 8,221), because `ecrecover` is relatively cheap on that CPU, which is why the arm64 numbers must be re-verified before they are used (§8.1).
 
-**Proposed IIP-64 §3.4 formulas** (`gas = baseGas + 6 × ⌈msgLen / 32⌉`; no separate charge for frame size or context length: a 255-byte context changed the cost by only −6% to +3.5%, §4.6):
+**Proposed IIP-64 §3.4 formulas** (`gas = baseGas + 6 × ⌈msgLen / 32⌉`; no separate charge for frame size or context length is proposed, because at the prices below every sampled cell, including all Ctx255 cells, satisfies the 0.8× rule (at the current prices for the SLH-DSA schemes), §4.7):
 
 | Algorithm | Current `baseGas` | Recommended `baseGas` |
 |---|---:|---:|
@@ -285,6 +303,22 @@ Rule: for every scheme, every cell measured (§2.2: 40 per scheme per CPU class,
 | SLH-DSA-SHA2-192f | 360,000 | **360,000** (unchanged) |
 | SLH-DSA-SHA2-256s | 420,000 | **420,000** (unchanged) |
 | SLH-DSA-SHA2-256f | 540,000 | **540,000** (unchanged) |
+
+**Sensitivity to the pass.** The 0.8× rule was checked against the medians of both passes pooled. Solving it for each pass alone (the `ecrecover` baseline of that pass, smallest integer `baseGas`, 0.8×) gives the following; single-pass values are exposed to the host-noise bursts described in §8.2:
+
+| Algorithm | amd64 + SHA-NI: pass 1 / 2 | amd64, SHA-NI off: pass 1 / 2 | arm64: pass 1 / 2 | Highest single-pass | Merged (§5) | Current / recommended |
+|---|---:|---:|---:|---:|---:|---:|
+| ML-DSA-44 | 3,168 / 3,457 | 3,258 / 3,356 | 3,938 / 3,719 | 3,938 | 3,861 | 2,700 / 3,900 |
+| ML-DSA-65 | 5,196 / 6,537 | 5,451 / 5,185 | 5,956 / 6,059 | 6,537 | 6,017 | 4,500 / 6,100 |
+| ML-DSA-87 | 14,639 / 8,137 | 8,402 / 11,672 | 10,245 / 10,028 | 14,639 | 10,069 | 6,000 / 10,100 |
+| SLH-DSA-SHA2-128s | 18,431 / 19,185 | 51,256 / 51,628 | 7,940 / 7,994 | 51,628 | 51,485 | 111,000 / 111,000 |
+| SLH-DSA-SHA2-128f | 50,889 / 51,590 | 146,095 / 223,286 | 22,012 / 23,307 | 223,286 | 144,450 | 195,000 / 195,000 |
+| SLH-DSA-SHA2-192s | 35,061 / 34,254 | 102,638 / 76,824 | 14,301 / 14,095 | 102,638 | 81,120 | 255,000 / 255,000 |
+| SLH-DSA-SHA2-192f | 87,308 / 100,868 | 209,723 / 213,912 | 35,370 / 35,852 | 213,912 | 210,771 | 360,000 / 360,000 |
+| SLH-DSA-SHA2-256s | 46,736 / 56,962 | 156,055 / 106,431 | 19,581 / 19,938 | 156,055 | 107,441 | 420,000 / 420,000 |
+| SLH-DSA-SHA2-256f | 89,635 / 103,509 | 215,843 / 215,162 | 37,147 / 38,057 | 215,843 | 216,044 | 540,000 / 540,000 |
+
+At the recommended prices a single pass can exceed 0.8× (the highest per-pass ratio of any ML-DSA cell to `ecrecover` is 0.96), and the arm64 pass 1 minimums for ML-DSA-44 and ML-DSA-87 (3,938 and 10,245) are above the recommended 3,900 and 10,100. For SLH-DSA-SHA2-128f the single-pass minimum with SHA-NI off in pass 2 (223,286) exceeds the current 195,000, because of a burst in one 64 KiB cell, although the merged minimum (144,450) is well below it. The rule is a check on the **merged medians**; when these values are re-verified on the target hardware, leave margin above the recommended `baseGas` rather than treating 3,900 / 6,100 / 10,100 as exact thresholds.
 
 **Per-word charge (6 gas per 32-byte word).** The marginal cost of one extra message word at `ecrecover` parity, in gas per word (from the 32 B → 64 KiB difference of the slowest valid samples):
 
@@ -354,7 +388,7 @@ Each case asserts which check rejected the frame. The early rejections are built
 | input shorter than the 14-byte fixed part | `need at least` | 620 | 632 | 357 |
 | version byte ≠ 0x02 | `version` | 756 | 734 | 400 |
 | algorithm ID not active (0x0004) | `ErrPQVerifierDisallowedAlg` | 613 | 605 | 310 |
-| input ends inside the context | `truncated ctx` | 456 | 452 | 245 |
+| context complete, but only 1 of the 2 public-key length bytes present | `truncated ctx` (needs ctxLen + 2 bytes) | 456 | 452 | 245 |
 | input ends inside the public key | `truncated public key` | 471 | 478 | 252 |
 | msgLen = 0 | `msgLen` range | 669 | 653 | 390 |
 | msgLen = 65,537 | `msgLen` range | 753 | 711 | 415 |
@@ -383,7 +417,7 @@ The last checks, measured per scheme and message size (range over the 27 scheme/
 - **Sampled inputs, not an upper bound.** 40 cells per scheme per CPU class, three keys/messages/signatures per size. SLH-DSA verification time depends on the input, and sample spread reached 9%; the 25% headroom is meant to absorb that and unmodeled hardware differences, not to prove a bound. The time estimates of §6 inherit this.
 - **Single core, single thread, no contention.** No concurrent verification, no cache pressure from a running node (state trie, p2p), no NUMA, no SMT contention beyond the idle-ish sibling.
 - **No WAN, no consensus, no end-to-end block execution.** The report times the precompile boundary (`RequiredGas` + `Run`) and a hypothetical block full of it.
-- **Noisy shared hosts.** The amd64 host runs other services, and the arm64 host is a laptop under load (§2.1); individual runs showed bursts of 15–60% that the pooled medians remove but cannot account for in general. Repeated runs shift individual figures by a few percent. Pass-to-pass differences are visible in the samples file.
+- **Noisy shared hosts.** The amd64 host runs other services, and the arm64 host is a laptop under load (§2.1); individual runs showed bursts of 15–60% that the pooled medians remove but cannot account for in general. Repeated runs shift individual figures by a few percent. Pass-to-pass differences are visible in the samples file; §4.7 and the sensitivity table of §5 quantify their effect on the context comparison and on the minimum `baseGas`.
 - **Toolchain differences.** The amd64 binary was built with Go 1.26.12 (in a container, since the test binary needs `cgo` on linux/amd64 and cannot be cross-compiled without a C toolchain), the arm64 one with Go 1.26.0; both default build tags (assembly enabled). #5128 additionally compares `-tags purego`; that is not repeated here.
 - **ns/gas uses `ecrecover` as the unit of value**, so the result is relative: if `ecrecover` is mispriced on some CPU, so is every recommendation. The `ecrecover` baseline is built from the same Go binary and its library, which may differ from production binaries.
 - **Gas is not only CPU time.** State growth, calldata, and the economic spam-deterrence role of price are outside the scope.
@@ -415,13 +449,14 @@ GODEBUG=cpu.sha=off go test -run='^$' -bench=PQVerifierCalib -benchtime=100ms -c
 
   Its numbers exclude `RequiredGas` from the loop and so run a little lower than the same cells here.
 - **Raw samples:** `2026-12-pqverifier-gas-calibration-samples.csv`, one row per platform and benchmark: `platform,benchmark,gas_per_op,ns_per_op_runs` (runs separated by `;`; `benchmark` omits the `Benchmark` prefix; `VerifyCalib/...` rows are `pkg/pqcrypto`, `PQVerifierCalib...` rows the precompile). It contains no host names, addresses or paths.
-- **Recomputing the pricing table.** The following script reads the samples file and recomputes the "min with 25% headroom" column for one scheme (here ML-DSA-87, whose current `baseGas` is 6,000), per platform, from the unrounded medians:
+- **Recomputing the pricing table.** The following script reads the samples file and recomputes the "min with 25% headroom" column for one scheme (here ML-DSA-87, whose current `baseGas` is 6,000), per platform, rounding up to the smallest integer:
 
 ```python
-import csv, statistics
+import csv, math, statistics
 
 rows = {}
-with open("2026-12-pqverifier-gas-calibration-samples.csv") as f:
+# run from the repository root
+with open("docs/pq-benchmarks/2026-12-pqverifier-gas-calibration-samples.csv") as f:
     for r in csv.DictReader(f):
         runs = [float(x) for x in r["ns_per_op_runs"].split(";")]
         rows[(r["platform"], r["benchmark"])] = (statistics.median(runs), r["gas_per_op"])
@@ -439,11 +474,11 @@ def min_base_gas(platform, alg, current_base_gas, ratio):
             continue
         words = (float(gas) - current_base_gas) / 6  # ceil(msgLen / 32)
         need.append(ns / (ratio * ecrecover_ns_per_gas) - 6 * words)
-    return max(need)
+    return math.ceil(max(need))  # smallest integer baseGas
 
 
 for platform in ("amd64-shani", "amd64-nosha", "arm64"):
-    print(platform, round(min_base_gas(platform, "ML-DSA-87", 6000, 0.8)))
+    print(platform, min_base_gas(platform, "ML-DSA-87", 6000, 0.8))
 ```
 
-  It prints the unrounded ML-DSA-87 minimums: 8,182 (amd64 + SHA-NI), 8,220 (amd64, SHA-NI off), 10,069 (arm64).
+  Run from the repository root (the CSV path is relative to it). It prints the smallest integer ML-DSA-87 minimums: 8,183 (amd64 + SHA-NI), 8,221 (amd64, SHA-NI off), 10,069 (arm64).
