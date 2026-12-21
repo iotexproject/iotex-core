@@ -275,13 +275,30 @@ func (d *IotxDispatcher) subscriber(chainID uint32) Subscriber {
 
 // ValidateMessage validates the message
 func (d *IotxDispatcher) ValidateMessage(pMsg proto.Message) (bool, error) {
+	return d.ValidatePeerMessage("", pMsg)
+}
+
+// ValidatePeerMessage validates an inbound gossip message with the authenticated
+// libp2p publisher peer ID. Actions whose verificationFunc returns an empty key
+// (e.g. EIP-8141 FrameTx prior to stateful PROOF/VERIFY authorization) are
+// budgeted per authenticated peer rather than per unauthenticated claimed sender.
+func (d *IotxDispatcher) ValidatePeerMessage(peer string, pMsg proto.Message) (bool, error) {
+	rateKey := func(verifiedKey string) string {
+		if verifiedKey != "" {
+			return verifiedKey
+		}
+		if peer != "" {
+			return "peer:" + peer
+		}
+		return ""
+	}
 	switch pb := pMsg.(type) {
 	case *iotextypes.Action:
 		sender, err := d.verificationFunc(pb)
 		if err != nil {
 			return true, err
 		}
-		return d.ratelimiter.Remainings(sender) == 0, nil
+		return d.ratelimiter.Remainings(rateKey(sender)) == 0, nil
 	case *iotextypes.Actions:
 		actions := pb.GetActions()
 		// bound the per-element work before doing any of it: every action below
@@ -296,7 +313,7 @@ func (d *IotxDispatcher) ValidateMessage(pMsg proto.Message) (bool, error) {
 			if err != nil {
 				return true, err
 			}
-			counters[sender]++
+			counters[rateKey(sender)]++
 		}
 		for sender, count := range counters {
 			if d.ratelimiter.Remainings(sender) < count {
@@ -319,16 +336,22 @@ func (d *IotxDispatcher) queueMessage(msg *message) {
 	d.updateEventAudit(msg.msgType)
 }
 
-func (d *IotxDispatcher) actionRateLimitKey(act *iotextypes.Action) (string, bool) {
+func (d *IotxDispatcher) actionRateLimitKey(peer string, act *iotextypes.Action) (string, bool) {
 	if pubKey := act.GetSenderPubKey(); len(pubKey) > 0 {
 		return string(pubKey), true
 	}
 	if d.verificationFunc == nil {
+		if peer != "" {
+			return "peer:" + peer, true
+		}
 		return "", true
 	}
 	key, err := d.verificationFunc(act)
 	if err != nil {
 		return "", false
+	}
+	if key == "" && peer != "" {
+		return "peer:" + peer, true
 	}
 	return key, true
 }
@@ -350,7 +373,7 @@ func (d *IotxDispatcher) HandleBroadcast(ctx context.Context, chainID uint32, pe
 			return
 		}
 		for _, act := range actions.Actions {
-			key, ok := d.actionRateLimitKey(act)
+			key, ok := d.actionRateLimitKey(peer, act)
 			if !ok {
 				requestMtc.WithLabelValues("RateLimitAction", "false").Inc()
 				continue
@@ -371,7 +394,7 @@ func (d *IotxDispatcher) HandleBroadcast(ctx context.Context, chainID uint32, pe
 		}
 		return
 	case *iotextypes.Action:
-		key, ok := d.actionRateLimitKey(actions)
+		key, ok := d.actionRateLimitKey(peer, actions)
 		if !ok || !d.ratelimiter.Allow(key) {
 			requestMtc.WithLabelValues("RateLimitAction", "false").Inc()
 			return

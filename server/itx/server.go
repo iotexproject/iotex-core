@@ -89,11 +89,13 @@ func newActionBroadcastVerifier(evmNetworkID uint32, isHegotaPQ func() bool) fun
 					if isHegotaPQ != nil && !isHegotaPQ() {
 						return "", errors.Wrap(action.ErrInvalidAct, "frame tx is not enabled before Hegota PQ upgrade")
 					}
-					sender := act.SenderAddress()
-					if sender == nil {
+					if act.SenderAddress() == nil {
 						return "", errors.New("frame tx sender is nil")
 					}
-					return "frame:" + sender.String(), nil
+					// FrameTx sender is not authenticated until stateful PROOF/VERIFY
+					// execution in actpool; return empty key so dispatcher budgets by
+					// the authenticated libp2p publisher peer rather than claimed sender.
+					return "", nil
 				}
 				return "", errors.New("public key is nil")
 			}
@@ -126,38 +128,47 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 	case config.StandaloneScheme:
 		p2pAgent = p2p.NewDummyAgent()
 	default:
+		validateInbound := func(peer string, msg proto.Message) (bool, error) {
+			if pb, ok := msg.(*iotextypes.ConsensusMessage); ok && cs != nil {
+				if err := cs.ValidateConsensusBroadcast(pb); err != nil {
+					if errors.Is(err, chainservice.ErrConsensusMessageCommitted) ||
+						errors.Is(err, chainservice.ErrConsensusProposalUnauthenticated) ||
+						errors.Is(err, scheme.ErrDuplicateConsensusBroadcast) {
+						return true, nil
+					}
+					return false, err
+				}
+			}
+			if pb, ok := msg.(*iotextypes.Block); ok {
+				if cs == nil {
+					return true, nil
+				}
+				if err := cs.ValidateBlockBroadcast(pb); err != nil {
+					// Sync lag or a repeated header does not identify a bad publisher.
+					// Ignore without queueing or relaying; sync can fetch the genuine body.
+					if errors.Is(err, chainservice.ErrBlockParentUnavailable) || errors.Is(err, chainservice.ErrBlockAlreadySeen) {
+						return true, nil
+					}
+					return false, err
+				}
+			}
+			if pv, ok := dispatcher.(interface {
+				ValidatePeerMessage(string, proto.Message) (bool, error)
+			}); ok {
+				return pv.ValidatePeerMessage(peer, msg)
+			}
+			return dispatcher.ValidateMessage(msg)
+		}
 		p2pAgent = p2p.NewAgent(
 			cfg.Network,
 			cfg.Chain.ID,
 			cfg.Genesis.Hash(),
 			func(msg proto.Message) (bool, error) {
-				if pb, ok := msg.(*iotextypes.ConsensusMessage); ok && cs != nil {
-					if err := cs.ValidateConsensusBroadcast(pb); err != nil {
-						if errors.Is(err, chainservice.ErrConsensusMessageCommitted) ||
-							errors.Is(err, chainservice.ErrConsensusProposalUnauthenticated) ||
-							errors.Is(err, scheme.ErrDuplicateConsensusBroadcast) {
-							return true, nil
-						}
-						return false, err
-					}
-				}
-				if pb, ok := msg.(*iotextypes.Block); ok {
-					if cs == nil {
-						return true, nil
-					}
-					if err := cs.ValidateBlockBroadcast(pb); err != nil {
-						// Sync lag or a repeated header does not identify a bad publisher.
-						// Ignore without queueing or relaying; sync can fetch the genuine body.
-						if errors.Is(err, chainservice.ErrBlockParentUnavailable) || errors.Is(err, chainservice.ErrBlockAlreadySeen) {
-							return true, nil
-						}
-						return false, err
-					}
-				}
-				return dispatcher.ValidateMessage(msg)
+				return validateInbound("", msg)
 			},
 			dispatcher.HandleBroadcast,
 			dispatcher.HandleTell,
+			p2p.WithPeerBroadcastValidator(validateInbound),
 			p2p.WithUnifiedTopicHelper(func(height uint64) bool {
 				return height <= cfg.Genesis.WakeBlockHeight
 			}),

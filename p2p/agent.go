@@ -116,6 +116,10 @@ type (
 	// ValidateBroadcastInbound validates the inbound broadcast message
 	ValidateBroadcastInbound func(proto.Message) (bool, error)
 
+	// ValidateBroadcastInboundWithPeer validates the inbound broadcast message
+	// with the authenticated libp2p publisher peer ID.
+	ValidateBroadcastInboundWithPeer func(string, proto.Message) (bool, error)
+
 	// HandleBroadcastInbound handles broadcast message when agent listens it from the network
 	HandleBroadcastInbound func(context.Context, uint32, string, proto.Message)
 
@@ -176,6 +180,7 @@ type (
 		chainID                    uint32
 		topicSuffix                string
 		validatorBroadcastInbound  ValidateBroadcastInbound
+		validatorBroadcastWithPeer ValidateBroadcastInboundWithPeer
 		caches                     *rpcCache
 		dedup                      cache.LRUCache
 		broadcastInboundHandler    HandleBroadcastInbound
@@ -223,6 +228,14 @@ var WithUnifiedTopicHelper = func(isUnifiedTopic func(height uint64) bool) Optio
 var WithBundleEnabledOption = func() Option {
 	return func(a *agent) {
 		a.enableBundleTopic = true
+	}
+}
+
+// WithPeerBroadcastValidator configures a broadcast validator that receives the
+// authenticated libp2p publisher peer ID alongside the decoded message.
+func WithPeerBroadcastValidator(fn ValidateBroadcastInboundWithPeer) Option {
+	return func(a *agent) {
+		a.validatorBroadcastWithPeer = fn
 	}
 }
 
@@ -771,7 +784,12 @@ func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.
 		log.L().Debug("duplicate msg", zap.Int("type", int(broadcast.MsgType)))
 		return pubsub.ValidationIgnore
 	}
-	ignore, err := p.validatorBroadcastInbound(pMsg)
+	var ignore bool
+	if p.validatorBroadcastWithPeer != nil {
+		ignore, err = p.validatorBroadcastWithPeer(pid.String(), pMsg)
+	} else {
+		ignore, err = p.validatorBroadcastInbound(pMsg)
+	}
 	if errors.Is(err, scheme.ErrDuplicateConsensusBroadcast) {
 		return pubsub.ValidationIgnore
 	}

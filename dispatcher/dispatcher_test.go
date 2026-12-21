@@ -399,7 +399,7 @@ func TestHandleTellSharesSingleAndBatchActionBudget(t *testing.T) {
 	}
 }
 
-func TestHandleBroadcastEmptyPubkeyPerSenderRateLimit(t *testing.T) {
+func TestHandleBroadcastEmptyPubkeyPerPeerRateLimit(t *testing.T) {
 	verifier := func(msg proto.Message) (string, error) {
 		act, ok := msg.(*iotextypes.Action)
 		if !ok {
@@ -408,7 +408,10 @@ func TestHandleBroadcastEmptyPubkeyPerSenderRateLimit(t *testing.T) {
 		if len(act.GetCore().GetTxContainer().GetRaw()) == 0 {
 			return "", fmt.Errorf("invalid empty action")
 		}
-		return "frame:" + string(act.GetCore().GetTxContainer().GetRaw()), nil
+		// Empty key mirrors FrameTx: sender is unauthenticated at pubsub ingress,
+		// so rate limiting must charge the authenticated publisher peer, never
+		// the claimed victim sender.
+		return "", nil
 	}
 	dp, err := NewDispatcher(DefaultConfig, verifier)
 	require.NoError(t, err)
@@ -420,17 +423,25 @@ func TestHandleBroadcastEmptyPubkeyPerSenderRateLimit(t *testing.T) {
 	require.NoError(t, d.Start(ctx))
 	defer func() { require.NoError(t, d.Stop(ctx)) }()
 
-	actA := &iotextypes.Action{
+	spoofClaimingVictim := &iotextypes.Action{
 		Encoding: iotextypes.Encoding_TX_CONTAINER,
-		Core:     &iotextypes.ActionCore{Action: &iotextypes.ActionCore_TxContainer{TxContainer: &iotextypes.TxContainer{Raw: []byte("sender-a")}}},
-	}
-	actB := &iotextypes.Action{
-		Encoding: iotextypes.Encoding_TX_CONTAINER,
-		Core:     &iotextypes.ActionCore{Action: &iotextypes.ActionCore_TxContainer{TxContainer: &iotextypes.TxContainer{Raw: []byte("sender-b")}}},
+		Core:     &iotextypes.ActionCore{Action: &iotextypes.ActionCore_TxContainer{TxContainer: &iotextypes.TxContainer{Raw: []byte("victim-sender")}}},
 	}
 	badAct := &iotextypes.Action{}
 
-	// Two distinct empty-pubkey FrameTx senders get independent buckets; second from A is rate-limited; badAct is dropped.
-	d.HandleBroadcast(ctx, defaultChainID, "peer-1", &iotextypes.Actions{Actions: []*iotextypes.Action{actA, actA, actB, badAct}})
+	// Malicious peer floods impersonations claiming victim-sender and exhausts its own peer bucket.
+	ignore, err := d.ValidatePeerMessage("malicious-peer", spoofClaimingVictim)
+	require.NoError(t, err)
+	require.False(t, ignore)
+	d.HandleBroadcast(ctx, defaultChainID, "malicious-peer", &iotextypes.Actions{Actions: []*iotextypes.Action{spoofClaimingVictim, spoofClaimingVictim, badAct}})
+	ignore, err = d.ValidatePeerMessage("malicious-peer", spoofClaimingVictim)
+	require.NoError(t, err)
+	require.True(t, ignore, "malicious peer budget must now be exhausted")
+
+	// Honest peer relaying the legitimate tx for the same victim-sender is completely unaffected.
+	ignore, err = d.ValidatePeerMessage("honest-peer", spoofClaimingVictim)
+	require.NoError(t, err)
+	require.False(t, ignore, "malicious peer impersonation must not exhaust honest peer budget")
+	d.HandleBroadcast(ctx, defaultChainID, "honest-peer", spoofClaimingVictim)
 	require.Eventually(t, func() bool { return sub.action.Load() == 2 }, time.Second, time.Millisecond)
 }

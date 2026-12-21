@@ -11,7 +11,6 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/holiman/uint256"
-	"github.com/iotexproject/iotex-address/address"
 	"github.com/stretchr/testify/require"
 
 	"github.com/iotexproject/iotex-core/v2/action"
@@ -20,8 +19,6 @@ import (
 func TestActionBroadcastVerifier_FrameTxForkGating(t *testing.T) {
 	r := require.New(t)
 	senderEth := common.HexToAddress("0x1111111111111111111111111111111111111111")
-	senderIo, err := address.FromBytes(senderEth.Bytes())
-	r.NoError(err)
 
 	ftx := types.NewTx(&types.FrameTx{
 		ChainID: uint256.NewInt(4689),
@@ -49,9 +46,10 @@ func TestActionBroadcastVerifier_FrameTxForkGating(t *testing.T) {
 	_, err = preForkVerifier(pb)
 	r.ErrorIs(err, action.ErrInvalidAct)
 
-	// Post-fork: FrameTx gossip is accepted and keyed by sender address.
+	// Post-fork: FrameTx gossip is accepted and returns empty key so dispatcher
+	// budgets against the authenticated publisher peer instead of claimed sender.
 	postForkVerifier := newActionBroadcastVerifier(4689, func() bool { return true })
 	key, err := postForkVerifier(pb)
 	r.NoError(err)
-	r.Equal("frame:"+senderIo.String(), key)
+	r.Empty(key)
 }
