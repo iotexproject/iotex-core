@@ -116,6 +116,7 @@ func TestErigonSystemContractMutations(t *testing.T) {
 						require.True(t, intra.HasSelfdestructed(addr))
 					case "SetCode":
 						require.Equal(t, newCode, intra.GetCode(addr))
+						require.Equal(t, uint64(1), intra.GetIncarnation(addr))
 					case "SetState":
 						require.Equal(t, uint256.NewInt(99), &got)
 					}
