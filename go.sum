@@ -304,6 +304,8 @@ github.com/envestcc/erigon v0.0.0-20251229032433-18f245cc374a h1:k+/OV4d1LRnuYgN
 github.com/envestcc/erigon v0.0.0-20251229032433-18f245cc374a/go.mod h1:h2tioSCsc7EL0D1YH0KN+sVz3sSzhSOWE6rHMhbtSIw=
 github.com/envestcc/erigon/erigon-lib v0.0.0-20251229032433-18f245cc374a h1:BE2G7rZPOIg3jwjZvHAYS9pWqAnshzk9oOhyI91F+Fw=
 github.com/envestcc/erigon/erigon-lib v0.0.0-20251229032433-18f245cc374a/go.mod h1:7LneN7BMglt3mEe6/ypXrq64LiXgvGcDvbJgEzZnEpI=
+github.com/envestcc/go-p2p v0.0.0-20261221070552-d0dc7eae0372 h1:05zEHSlPsRqxFLCgJEq6kcblP5Z8REtj8t0C0r2K9zs=
+github.com/envestcc/go-p2p v0.0.0-20261221070552-d0dc7eae0372/go.mod h1:cG2bNB10a0jVIIsgATaIxTZz5QmAmDCY3odmshuh/cI=
 github.com/envestcc/go-verkle v0.0.0-20251216081422-a9d13963495d h1:vPl7sjgea9uQFeGdUr1uhrtT2kDbtRozOC9QnhnrX5E=
 github.com/envestcc/go-verkle v0.0.0-20251216081422-a9d13963495d/go.mod h1:CFlPtIrMHxhNuguRY0fdyKPr6hvbFDfUd1q8YcOcoYE=
 github.com/envoyproxy/go-control-plane v0.9.0/go.mod h1:YTl/9mNaCwkRvm6d1a2C3ymFceY/DCBVvsKhRF0iEA4=
@@ -577,8 +579,6 @@ github.com/iotexproject/go-ethereum v1.7.4-0.20260114032628-a8ad6229e289 h1:ELZ6
 github.com/iotexproject/go-ethereum v1.7.4-0.20260114032628-a8ad6229e289/go.mod h1:jwOeu6lAFPwW5ewmovizj6w5Zn+VKbySwTSkj5eoEGU=
 github.com/iotexproject/go-fsm v1.0.0 h1:Zrg9JnNDUZg4Anpj6oa0Tk4+sXbHTpJzI0v5/Cj5N6A=
 github.com/iotexproject/go-fsm v1.0.0/go.mod h1:t3aYXtCCcQxyS7oduQZyuUpPnVI4ddFTwbAagHN7fT0=
-github.com/iotexproject/go-p2p v0.3.9 h1:nic94h9Q+qV5pBsxXEdpZSDq5ghzPmabJ6CqoacEDig=
-github.com/iotexproject/go-p2p v0.3.9/go.mod h1:cG2bNB10a0jVIIsgATaIxTZz5QmAmDCY3odmshuh/cI=
 github.com/iotexproject/go-pkgs v0.1.16 h1:ehZkP1eoOJtCHL0qCOEPQwSzZS9PHUGR5tiGdCSLbtI=
 github.com/iotexproject/go-pkgs v0.1.16/go.mod h1:UFzcLDeXZFxZqQrHXKe5P5wXMgT/lCD7NbUTBkU855Y=
 github.com/iotexproject/iotex-address v0.2.9-0.20251203033311-6e8aa4fd43ef h1:mQStcicCjjrh24CTIBzNg4LzqxUFdJpAWhXiw4r9SsM=

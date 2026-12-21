@@ -97,6 +97,7 @@ var (
 		ValidateAPI,
 		ValidateActPool,
 		ValidateForkHeights,
+		ValidateNetwork,
 	}
 )
 
@@ -262,6 +263,14 @@ func ValidateRollDPoS(cfg Config) error {
 	fsm := rollDPoS.FSM
 	if fsm.EventChanSize <= 0 {
 		return errors.Wrap(ErrInvalidCfg, "roll-DPoS event chan size should be greater than 0")
+	}
+	return nil
+}
+
+// ValidateNetwork validates the p2p network configs
+func ValidateNetwork(cfg Config) error {
+	if err := p2p.ValidateGossipSub(cfg.Network); err != nil {
+		return errors.Wrap(ErrInvalidCfg, err.Error())
 	}
 	return nil
 }

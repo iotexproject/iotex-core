@@ -626,3 +626,48 @@ func TestNewSubConfigWithLookupEnv(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, cfg)
 }
+
+func TestNetworkGossipSubFromYAML(t *testing.T) {
+	load := func(t *testing.T, network string) (Config, error) {
+		name := filepath.Join(t.TempDir(), "config.yaml")
+		require.NoError(t, os.WriteFile(name, []byte("network:\n"+network), 0600))
+		return New([]string{name}, nil)
+	}
+	t.Run("absent", func(t *testing.T) {
+		r := require.New(t)
+		cfg, err := load(t, "  port: 4689\n")
+		r.NoError(err)
+		r.False(cfg.Network.GossipSub.IsSet())
+		r.Equal(Default.Network.GossipSub, cfg.Network.GossipSub)
+	})
+	t.Run("tuned", func(t *testing.T) {
+		r := require.New(t)
+		cfg, err := load(t, "  gossipSub:\n    d: 6\n    dlo: 4\n    dhi: 8\n    heartbeatInterval: 700ms\n")
+		r.NoError(err)
+		g := cfg.Network.GossipSub
+		r.Equal(6, *g.D)
+		r.Equal(4, *g.Dlo)
+		r.Equal(8, *g.Dhi)
+		r.Equal(700*time.Millisecond, *g.HeartbeatInterval)
+		r.Nil(g.Dout)
+		r.Nil(g.Dlazy)
+	})
+	for _, tc := range []struct {
+		name, yaml, errMsg string
+	}{
+		// an explicit zero is a value, not "unset"
+		{"d zero", "    d: 0\n", "network.gossipSub.d=0 is out of range [1, 32]"},
+		{"d negative", "    d: -1\n", "network.gossipSub.d=-1 is out of range"},
+		{"dlo above d", "    d: 6\n    dlo: 7\n    dhi: 8\n", "Dlo=7 must not exceed D=6"},
+		{"d above dhi", "    d: 9\n    dlo: 4\n    dhi: 8\n", "D=9 must not exceed Dhi=8"},
+		{"dout not below d/2", "    d: 4\n    dlo: 3\n    dhi: 8\n", "Dout=2 must be less than D/2=2"},
+		{"d too large", "    d: 100\n    dhi: 100\n", "network.gossipSub.d=100 is out of range [1, 32]"},
+		{"heartbeat zero", "    heartbeatInterval: 0s\n", "network.gossipSub.heartbeatInterval=0s is out of range"},
+		{"unknown key", "    dscore: 4\n", "dscore"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := load(t, "  gossipSub:\n"+tc.yaml)
+			require.ErrorContains(t, err, tc.errMsg)
+		})
+	}
+}

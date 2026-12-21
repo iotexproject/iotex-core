@@ -149,6 +149,10 @@ type (
 		// transport setting applied on restart; it needs no hardfork. Peers
 		// that only speak /noise can no longer connect to this node.
 		DisableNoise bool `yaml:"disableNoise"`
+		// GossipSub overrides GossipSub mesh parameters (d, dlo, dhi, dout,
+		// dlazy, heartbeatInterval). Unset fields keep the go-libp2p-pubsub
+		// defaults (6, 5, 12, 2, 6, 1s). See ValidateGossipSub for the bounds.
+		GossipSub p2p.GossipSubParams `yaml:"gossipSub"`
 	}
 
 	// Agent is the agent to help the blockchain node connect into the P2P networks and send/receive messages
@@ -375,6 +379,9 @@ func (p *agent) hostOptions() []p2p.Option {
 	if p.cfg.DisableNoise {
 		opts = append(opts, p2p.DisableNoise())
 	}
+	if p.cfg.GossipSub.IsSet() {
+		opts = append(opts, p2p.WithGossipSubParams(p.cfg.GossipSub))
+	}
 	return opts
 }
 
@@ -383,6 +390,13 @@ func (p *agent) Start(ctx context.Context) (err error) {
 	p2p.SetLogger(log.L())
 	if p.cfg.DisableNoise {
 		log.L().Info("p2p security transport options", zap.Bool("disableNoise", p.cfg.DisableNoise))
+	}
+	// also enforced here for callers that skip config validation
+	if err := ValidateGossipSub(p.cfg); err != nil {
+		return err
+	}
+	if p.cfg.GossipSub.IsSet() {
+		log.L().Info("p2p gossipsub overrides", zap.Any("gossipSub", p.cfg.GossipSub))
 	}
 	host, err := p2p.NewHost(ctx, p.hostOptions()...)
 	if err != nil {
