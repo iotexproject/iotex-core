@@ -666,7 +666,10 @@ func (core *coreService) SendAction(ctx context.Context, in *iotextypes.Action) 
 		g        = core.Genesis()
 		deployer = selp.SenderAddress()
 	)
-	if !selp.Protected() && !g.IsDeployerWhitelisted(deployer) {
+	if !selp.Protected() && (deployer == nil || !g.IsDeployerWhitelisted(deployer)) {
+		if deployer == nil {
+			return "", status.Error(codes.InvalidArgument, "replay deployer missing")
+		}
 		return "", status.Errorf(codes.InvalidArgument, "replay deployer %v not whitelisted", deployer.Hex())
 	}
 
@@ -1730,7 +1733,10 @@ func (core *coreService) committedAction(selp *action.SealedEnvelope, blkHash ha
 	if err != nil {
 		return nil, err
 	}
-	sender := selp.SenderAddress()
+	senderStr := ""
+	if sender := selp.SenderAddress(); sender != nil {
+		senderStr = sender.String()
+	}
 	receipts, err := core.dao.GetReceipts(blkHeight)
 	if err != nil {
 		return nil, err
@@ -1747,7 +1753,7 @@ func (core *coreService) committedAction(selp *action.SealedEnvelope, blkHash ha
 		ActHash:   hex.EncodeToString(actHash[:]),
 		BlkHash:   hex.EncodeToString(blkHash[:]),
 		BlkHeight: header.Height(),
-		Sender:    sender.String(),
+		Sender:    senderStr,
 		GasFee:    gas.String(),
 		Timestamp: header.BlockHeaderCoreProto().Timestamp,
 	}, nil
@@ -1770,13 +1776,16 @@ func (core *coreService) actionToApiProto(selp *action.SealedEnvelope) (*iotexap
 			return nil, err
 		}
 	}
-	sender := selp.SenderAddress()
+	senderStr := ""
+	if sender := selp.SenderAddress(); sender != nil {
+		senderStr = sender.String()
+	}
 	return &iotexapi.ActionInfo{
 		Action:    selp.Proto(),
 		ActHash:   hex.EncodeToString(actHash[:]),
 		BlkHash:   hex.EncodeToString(hash.ZeroHash256[:]),
 		BlkHeight: 0,
-		Sender:    sender.String(),
+		Sender:    senderStr,
 		Timestamp: nil,
 		Index:     0,
 	}, nil
@@ -1877,14 +1886,17 @@ func (core *coreService) reverseActionsInBlockWithContext(ctx context.Context, b
 			continue
 		}
 		gas := new(big.Int).Mul(selp.GasPrice(), big.NewInt(int64(receipt.GasConsumed)))
-		sender := selp.SenderAddress()
+		senderStr := ""
+		if sender := selp.SenderAddress(); sender != nil {
+			senderStr = sender.String()
+		}
 		act := &iotexapi.ActionInfo{
 			Action:    selp.Proto(),
 			ActHash:   hex.EncodeToString(actHash[:]),
 			BlkHash:   blkHash,
 			Timestamp: blk.Header.BlockHeaderCoreProto().Timestamp,
 			BlkHeight: blkHeight,
-			Sender:    sender.String(),
+			Sender:    senderStr,
 			GasFee:    gas.String(),
 			Index:     uint32(idx),
 		}
@@ -2488,10 +2500,14 @@ func (core *coreService) TraceTransaction(ctx context.Context, actHash string, c
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	caller := act.SenderAddress()
+	if caller == nil {
+		return nil, nil, nil, status.Error(codes.Internal, "failed to resolve transaction sender")
+	}
 	ctx = protocol.WithActionCtx(
 		ctx,
 		protocol.ActionCtx{
-			Caller:       act.SenderAddress(),
+			Caller:       caller,
 			ActionHash:   hash,
 			GasPrice:     act.GasPrice(),
 			IntrinsicGas: intrinsicGas,

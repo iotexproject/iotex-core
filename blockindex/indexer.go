@@ -332,9 +332,13 @@ func (x *blockIndexer) addToBatch(b batch.KVStoreBatch, p *pendingIndex) (func()
 
 // indexAction builds index for an action
 func indexAction(p *pendingIndex, actHash hash.Hash256, elp *action.SealedEnvelope, tolerateLegacyAddress bool) error {
-	// add to sender's index
-	callerAddrBytes := elp.SrcPubkey().Hash()
-	p.addAddrAction(callerAddrBytes, actHash)
+	// add to sender's index using SenderAddress so non-ECDSA envelopes
+	// (which may have SrcPubkey() == nil) do not panic during indexing.
+	var callerAddrBytes []byte
+	if caller := elp.SenderAddress(); caller != nil {
+		callerAddrBytes = caller.Bytes()
+		p.addAddrAction(callerAddrBytes, actHash)
+	}
 
 	dst, ok := elp.Destination()
 	if !ok || dst == "" {
