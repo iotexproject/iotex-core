@@ -8,6 +8,7 @@
 package pqkey
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -76,4 +77,25 @@ func TestSinglePassKeyReadFromFIFO(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, <-inspectErrCh)
 	require.Contains(t, inspectOut, "SLH-DSA-SHA2-128s")
+}
+
+func TestInspectFIFOAndDeviceInputs(t *testing.T) {
+	t.Parallel()
+	opts := cmdOptions{scrypt: testScrypt}
+
+	// A named pipe is accepted (single-pass input), and a device is rejected
+	// before any read, with a clear error.
+	v := inspectVectors[1]
+	pubHex := hex.EncodeToString(v.pub(t))
+	fifo := filepath.Join(t.TempDir(), "pub.fifo")
+	errCh := feedOnceFIFO(t, fifo, []byte(pubHex))
+	out, _, err := runCLI(t, opts, "inspect", "--pubkey-file", fifo, "--scheme", v.scheme)
+	require.NoError(t, err)
+	require.NoError(t, <-errCh)
+	require.Contains(t, out, v.keyHash)
+
+	_, _, err = runCLI(t, opts, "inspect", "/dev/null")
+	require.ErrorContains(t, err, "not a regular file")
+	_, _, err = runCLI(t, opts, "inspect", "--pubkey-file", "/dev/zero", "--scheme", v.scheme)
+	require.ErrorContains(t, err, "not a regular file")
 }
