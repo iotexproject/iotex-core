@@ -106,12 +106,6 @@ func (v *frameTxAdmissionValidator) Validate(ctx context.Context, selp *action.S
 		blkCtx.GasLimit = g.BlockGasLimitByHeight(blkCtx.BlockHeight)
 	}
 
-	ws, err := v.wsProvider.WorkingSet(ctx)
-	if err != nil {
-		return errors.Wrap(err, "failed to open read-only working set for frame tx admission")
-	}
-	defer ws.Close()
-
 	selpHash, err := selp.Hash()
 	if err != nil {
 		return err
@@ -133,6 +127,12 @@ func (v *frameTxAdmissionValidator) Validate(ctx context.Context, selp *action.S
 		},
 	})
 	evalCtx = protocol.WithFeatureCtx(evalCtx)
+
+	ws, err := v.wsProvider.WorkingSet(evalCtx)
+	if err != nil {
+		return errors.Wrap(err, "failed to open read-only working set for frame tx admission")
+	}
+	defer ws.Close()
 
 	stateDB, err := prepareSimulateStateDB(evalCtx, ws)
 	if err != nil {

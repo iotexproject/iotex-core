@@ -648,6 +648,12 @@ type testNoopCloserSM struct {
 
 func (testNoopCloserSM) Close() {}
 
-func (p *testStaticWSProvider) WorkingSet(context.Context) (protocol.StateManagerWithCloser, error) {
+func (p *testStaticWSProvider) WorkingSet(ctx context.Context) (protocol.StateManagerWithCloser, error) {
+	// Erigon archive nodes (erigonstore.newContractBackend) require BlockCtx,
+	// BlockchainCtx, GenesisCtx, and FeatureCtx on the context passed to WorkingSet.
+	_ = protocol.MustGetBlockCtx(ctx)
+	_ = protocol.MustGetBlockchainCtx(ctx)
+	_ = genesis.MustExtractGenesisContext(ctx)
+	_ = protocol.MustGetFeatureCtx(ctx)
 	return testNoopCloserSM{p.sm}, nil
 }
