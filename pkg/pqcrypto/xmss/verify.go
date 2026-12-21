@@ -8,7 +8,6 @@ package xmss
 import (
 	"crypto/subtle"
 	"encoding/binary"
-	"fmt"
 
 	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto"
 )
@@ -37,12 +36,22 @@ import (
 // value that a different byte string could only replace by a hash
 // collision. Errors never contain input bytes.
 //
-// Verify never panics and allocates a constant amount of memory. Its work
-// is bounded independently of the signature: at most 765 F (WOTS+ chains),
-// 50 + 16 H (L-tree and authentication path) and one H_msg over
+// Verify never panics, never allocates memory sized by its input, and its
+// work is bounded independently of the signature: at most 765 F (WOTS+
+// chains), 50 + 16 H (L-tree and authentication path) and one H_msg over
 // 76 + len(msg) bytes, which is at most 4,353 SHA-256 compressions plus
 // ceil((len(msg) + 85) / 64). Callers MUST bound len(msg) and charge for
 // it before calling Verify; nil and empty msg are equivalent.
+//
+// Heap allocation depends on the build. In a default (optimized) build,
+// Verify makes no heap allocation on any path: success, ErrVerifyFailed
+// and every structural rejection (the rejection errors are preallocated).
+// Building with inlining disabled (-gcflags=all=-l, as the repository's
+// CI and make test do) makes the fixed-size hash buffers escape: a
+// verification that reaches the hashing step then makes about 4,000 small
+// allocations (about 300 KB in total, measured with Go 1.26 on arm64),
+// bounded by the fixed number of hash calls; structural rejections still
+// allocate nothing.
 func Verify(algID uint16, pubKey, msg, sig []byte) error {
 	p, err := lookup(algID)
 	if err != nil {
@@ -65,7 +74,7 @@ func LeafIndex(algID uint16, sig []byte) (uint32, error) {
 
 func (p *params) leafIndex(sig []byte) (uint32, error) {
 	if len(sig) != p.sigSize() {
-		return 0, fmt.Errorf("%w: %s signature must be %d bytes", pqcrypto.ErrInvalidSignature, p.name, p.sigSize())
+		return 0, p.errSigSize()
 	}
 	idx := binary.BigEndian.Uint32(sig)
 	if uint64(idx) >= p.leaves() {
@@ -78,7 +87,7 @@ func (p *params) leafIndex(sig []byte) (uint32, error) {
 // described on Verify.
 func (p *params) verify(pubKey, msg, sig []byte) error {
 	if len(pubKey) != PublicKeySize {
-		return fmt.Errorf("%w: %s public key must be %d bytes", pqcrypto.ErrInvalidPublicKey, p.name, PublicKeySize)
+		return errPublicKeySize
 	}
 	if binary.BigEndian.Uint32(pubKey) != p.oid {
 		return ErrInvalidOID

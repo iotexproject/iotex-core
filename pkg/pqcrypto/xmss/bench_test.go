@@ -49,12 +49,12 @@ func BenchmarkKeyGen(b *testing.B) {
 // than NumLeaves signatures in total.
 func BenchmarkSign(b *testing.B) {
 	k := full16(b)
-	defer k.next.Store(0)
-	k.next.Store(0)
+	defer setNext(k, 0)
+	setNext(k, 0)
 	b.ReportAllocs()
 	for b.Loop() {
 		if k.Exhausted() {
-			k.next.Store(0)
+			setNext(k, 0)
 		}
 		if _, err := k.Sign(benchMsg); err != nil {
 			b.Fatal(err)
@@ -64,7 +64,7 @@ func BenchmarkSign(b *testing.B) {
 
 func BenchmarkVerify(b *testing.B) {
 	k := full16(b)
-	defer k.next.Store(0)
+	defer setNext(k, 0)
 	sig, err := k.Sign(benchMsg)
 	if err != nil {
 		b.Fatal(err)
@@ -83,7 +83,7 @@ func BenchmarkVerify(b *testing.B) {
 // verifies up to 24 votes).
 func BenchmarkVerifyParallel(b *testing.B) {
 	k := full16(b)
-	defer k.next.Store(0)
+	defer setNext(k, 0)
 	sig, err := k.Sign(benchMsg)
 	if err != nil {
 		b.Fatal(err)

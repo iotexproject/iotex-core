@@ -116,9 +116,9 @@ func TestVectorsFullTree(t *testing.T) {
 	vs := loadVectors(t, vectors16)
 	k := full16(t)
 	require.Equal(t, vs.pk, k.PublicKey())
-	defer k.next.Store(0)
+	defer setNext(k, 0)
 	for _, v := range vs.sigs {
-		k.next.Store(uint64(v.Idx))
+		setNext(k, uint64(v.Idx))
 		msg := mustHex(t, v.Msg)
 		sig, err := k.Sign(msg)
 		require.NoError(t, err)
@@ -126,7 +126,7 @@ func TestVectorsFullTree(t *testing.T) {
 	}
 
 	// The last leaf, then fail closed.
-	k.next.Store(NumLeaves - 1)
+	setNext(k, NumLeaves-1)
 	require.False(t, k.Exhausted())
 	msg := []byte("last leaf")
 	sig, err := k.Sign(msg)
@@ -141,5 +141,5 @@ func TestVectorsFullTree(t *testing.T) {
 		require.ErrorIs(t, err, ErrLeavesExhausted)
 		require.Nil(t, sig)
 	}
-	require.EqualValues(t, NumLeaves, k.next.Load(), "counter must stop at NumLeaves")
+	require.EqualValues(t, NumLeaves, nextLeaf(k), "counter must stop at NumLeaves")
 }

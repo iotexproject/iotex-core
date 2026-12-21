@@ -135,12 +135,20 @@ func full16(t testing.TB) *PrivateKey {
 }
 
 // skipFullTree skips tests that build the full h = 16 tree (65,536 leaves,
-// several CPU-seconds, far more under -race) in -short mode, which is what
-// CI and `make test` use. The h = 16 known-answer verification and the
-// small-tree tests still run there.
+// several CPU-seconds, far more under -race or -gcflags=all=-l) in -short
+// mode, which is what `ci flow` and `make test` use. The h = 16
+// known-answer verification and the small-tree tests still run there, and
+// the `xmss` CI job runs the full-tree tests with default flags.
 func skipFullTree(t testing.TB) {
 	t.Helper()
 	if testing.Short() {
 		t.Skip("builds a full h = 16 tree; run without -short")
 	}
 }
+
+// setNext moves the key's leaf counter (and clears the retired flag), so
+// tests can sign at chosen leaves of the shared full tree.
+func setNext(k *PrivateKey, v uint64) { k.st().state.Store(v) }
+
+// nextLeaf returns the key's next unreserved leaf.
+func nextLeaf(k *PrivateKey) uint64 { return k.st().state.Load() & stateCounter }

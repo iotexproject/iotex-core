@@ -31,10 +31,14 @@ How the tests use them:
   matches the public key, signs all 16 leaves in order through `Sign`, matches
   every signature byte for byte, checks the `neg` cases, then expects
   `ErrLeavesExhausted`.
-- `TestVectorsFullTree` (skipped with `-short`): rebuilds the full h = 16 tree
-  from the seed, matches the public key and every listed signature byte for
-  byte, then checks that leaf 65,535 signs and verifies and that the next
-  `Sign` fails closed.
+- `TestVectorsFullTree` (skipped with `-short`; CI runs it in the `xmss`
+  job of `.github/workflows/ci.yaml`): rebuilds the full h = 16 tree from the
+  seed, matches the public key and every listed signature byte for byte,
+  then checks that leaf 65,535 signs and verifies and that the next `Sign`
+  fails closed.
+- `FuzzXMSSVerify` seeds its corpus with these signatures and boundary
+  mutations of them; for the reference key and messages it accepts exactly
+  the reference signatures.
 
 ## One patch to the reference
 
@@ -51,7 +55,9 @@ reference is modified; verification (`xmss_core_sign_open`) is untouched.
 `refgen/gen.sh` clones the reference at the pinned commit in a
 `debian:bookworm-slim` container, applies the patch, compiles
 `refgen/gen_vectors.c` against it with the distribution's OpenSSL (`-lcrypto`,
-the reference's SHA-256), and rewrites both files. The output is
+the reference's SHA-256), and rewrites both files. It replaces a file only
+after every generator process exited successfully and printed the shared
+key header plus exactly the line of its own leaf. The output is
 deterministic: rerunning it must leave the files unchanged. The h = 16 set
 recomputes the whole tree for each signature (the reference's `xmss_core.c`
 keeps no tree), so it takes about 12 minutes with the leaves signed in

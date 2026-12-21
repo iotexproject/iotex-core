@@ -27,9 +27,10 @@
 // same leaf lets anyone forge signatures. PrivateKey.Sign therefore
 // reserves a leaf with an atomic counter before doing any work, never
 // hands a reserved leaf out again (a failed signature burns its leaf), and
-// fails closed once all 65,536 leaves are reserved. Reserving leaf 60,000
-// raises the IIP-66 §4.2 standby signal (Options.OnStandbyThreshold,
-// PrivateKey.StandbyThresholdReached).
+// fails closed once all 65,536 leaves are reserved. A PrivateKey is a
+// handle: all copies of it share the one counter. Reserving leaf 60,000
+// raises the IIP-66 §4.2 standby signal at once, before that signature is
+// computed (Options.OnStandbyThreshold, PrivateKey.StandbyThresholdReached).
 //
 // # Volatile-only private state (IIP-66 §4.2)
 //
@@ -50,9 +51,18 @@
 //   - Zeroize and Close wipe and release that memory, waiting for in-flight
 //     signatures; afterwards Sign returns ErrKeyDestroyed. A key dropped
 //     without Close is wiped when the garbage collector reclaims it.
+//   - fmt prints a PrivateKey only as a redacted description, encoding/json
+//     and encoding/gob refuse it, and the handle keeps its state where
+//     reflection cannot reach it.
 //
 // It cannot guarantee more, and callers must not assume more:
 //
+//   - The leaf counter, the retired flag, the public key and the handle's
+//     bookkeeping are ordinary Go heap memory: not locked, and visible in
+//     swap, core dumps and hibernation images. The counter is not secret
+//     (every signature carries its leaf index), but IIP-66 §4.2 also bars
+//     recoverable counters from such images; it is useless without the
+//     seeds, which are what the locked memory protects.
 //   - Hashing copies key material into short-lived buffers on goroutine
 //     stacks and inside crypto/sha256 state. The package clears the
 //     buffers it owns, but the compiler may keep copies in registers or

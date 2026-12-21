@@ -132,6 +132,14 @@ var (
 	}
 )
 
+// Rejection errors are built once, so that no rejection path of Verify
+// allocates. They carry only fixed text and parameter-set constants.
+var (
+	errUnsupportedAlg = fmt.Errorf("%w: not an implemented XMSS parameter set", pqcrypto.ErrUnsupportedAlg)
+	errPublicKeySize  = fmt.Errorf("%w: XMSS public key must be %d bytes", pqcrypto.ErrInvalidPublicKey, PublicKeySize)
+	errSignatureSize  = fmt.Errorf("%w: XMSS-SHA2_16_192 signature must be %d bytes", pqcrypto.ErrInvalidSignature, SignatureSize)
+)
+
 // lookup resolves an implemented parameter set. The error does not echo
 // algID: it may come from an untrusted message.
 func lookup(algID uint16) (*params, error) {
@@ -139,8 +147,16 @@ func lookup(algID uint16) (*params, error) {
 	case pqcrypto.AlgXMSSSHA2_16_192:
 		return sha2_16_192, nil
 	default:
-		return nil, fmt.Errorf("%w: not an implemented XMSS parameter set", pqcrypto.ErrUnsupportedAlg)
+		return nil, errUnsupportedAlg
 	}
+}
+
+// errSigSize is the wrong-length error for p's signatures.
+func (p *params) errSigSize() error {
+	if p.sigSize() == SignatureSize {
+		return errSignatureSize
+	}
+	return fmt.Errorf("%w: %s signature must be %d bytes", pqcrypto.ErrInvalidSignature, p.name, p.sigSize())
 }
 
 // hash is the fixed-input core hash: SHA-256 truncated to its first n = 24

@@ -15,57 +15,107 @@ import (
 )
 
 // FuzzXMSSVerify feeds attacker-shaped public keys, messages and
-// signatures to Verify and LeafIndex. Neither may panic; every rejection
-// must be one of the documented sentinel errors; and the only accepted
-// inputs are the reference signatures themselves (a single accepted
-// encoding). The corpus starts from the reference vectors, valid and with
-// the index, OID and length at their boundaries.
+// signatures to Verify and LeafIndex. Neither may panic, and for every
+// input the result must be exactly the one predicted from the input's
+// structure alone (lengths, OID, leaf index), checked in Verify's
+// documented order:
+//
+//   - a malformed input gets the matching sentinel error;
+//   - a well-formed input is either accepted or gets ErrVerifyFailed;
+//   - LeafIndex agrees with the same checks and returns the encoded index;
+//   - for the reference public key and a reference message, the input is
+//     accepted exactly when the signature is one of that message's
+//     reference signatures: no other encoding and no other signature
+//     verifies.
+//
+// The corpus starts from the reference vectors, valid and with the index,
+// OID, length and signature bytes changed at their boundaries.
 func FuzzXMSSVerify(f *testing.F) {
 	vs := loadVectors(f, vectors16)
-	type triple struct{ pk, msg, sig []byte }
-	var valid []triple
+	// Reference message -> its reference signatures (leaves 0 and 60,000
+	// both sign the empty message).
+	refSigs := make(map[string][][]byte)
 	for _, v := range vs.sigs {
-		valid = append(valid, triple{vs.pk, mustHex(f, v.Msg), mustHex(f, v.Sig)})
-	}
-	for _, v := range valid {
-		f.Add(v.pk, v.msg, v.sig)
-		for _, idx := range []uint32{NumLeaves - 1, NumLeaves, 0xffffffff} {
-			s := bytes.Clone(v.sig)
+		msg, sig := mustHex(f, v.Msg), mustHex(f, v.Sig)
+		refSigs[string(msg)] = append(refSigs[string(msg)], sig)
+
+		f.Add(vs.pk, msg, sig)
+		for _, idx := range []uint32{v.Idx ^ 1, NumLeaves - 1, NumLeaves, NumLeaves | v.Idx, 0xffffffff} {
+			s := bytes.Clone(sig)
 			binary.BigEndian.PutUint32(s, idx)
-			f.Add(v.pk, v.msg, s)
+			f.Add(vs.pk, msg, s)
 		}
-		k := bytes.Clone(v.pk)
+		for _, off := range []int{4, 4 + n, 4 + n + wotsLen*n, SignatureSize - 1} {
+			s := bytes.Clone(sig)
+			s[off] ^= 0x80
+			f.Add(vs.pk, msg, s)
+		}
+		k := bytes.Clone(vs.pk)
 		binary.BigEndian.PutUint32(k, OIDSHAKE256_16_192)
-		f.Add(k, v.msg, v.sig)
-		f.Add(v.pk[:PublicKeySize-1], v.msg, v.sig)
-		f.Add(v.pk, v.msg, v.sig[:SignatureSize-1])
-		f.Add(v.pk, v.msg, append(bytes.Clone(v.sig), 0))
+		f.Add(k, msg, sig)
+		f.Add(vs.pk[:PublicKeySize-1], msg, sig)
+		f.Add(vs.pk, msg, sig[:SignatureSize-1])
+		f.Add(vs.pk, msg, append(bytes.Clone(sig), 0))
+		f.Add(vs.pk, append(bytes.Clone(msg), 0), sig)
 	}
 	f.Add([]byte{}, []byte{}, []byte{})
 
 	f.Fuzz(func(t *testing.T, pk, msg, sig []byte) {
 		err := Verify(pqcrypto.AlgXMSSSHA2_16_192, pk, msg, sig)
-		if err == nil {
-			for _, v := range valid {
-				if bytes.Equal(pk, v.pk) && bytes.Equal(msg, v.msg) && bytes.Equal(sig, v.sig) {
-					return
-				}
+
+		// Structural prediction, independent of the implementation.
+		var want error
+		sigOK := len(sig) == SignatureSize
+		var idx uint32
+		if sigOK {
+			idx = binary.BigEndian.Uint32(sig)
+		}
+		switch {
+		case len(pk) != PublicKeySize:
+			want = pqcrypto.ErrInvalidPublicKey
+		case binary.BigEndian.Uint32(pk) != OIDSHA2_16_192:
+			want = ErrInvalidOID
+		case !sigOK:
+			want = pqcrypto.ErrInvalidSignature
+		case idx >= NumLeaves:
+			want = ErrInvalidLeafIndex
+		}
+		switch {
+		case want != nil:
+			if !errors.Is(err, want) {
+				t.Fatalf("got %v, want %v", err, want)
 			}
-			t.Fatalf("accepted an input that is not a reference signature")
+		case err != nil && !errors.Is(err, pqcrypto.ErrVerifyFailed):
+			t.Fatalf("well-formed input: got %v, want nil or ErrVerifyFailed", err)
 		}
-		known := false
-		for _, target := range []error{
-			pqcrypto.ErrInvalidPublicKey, ErrInvalidOID, pqcrypto.ErrInvalidSignature,
-			ErrInvalidLeafIndex, pqcrypto.ErrVerifyFailed,
-		} {
-			known = known || errors.Is(err, target)
+		if err2 := Verify(pqcrypto.AlgXMSSSHA2_16_192, pk, msg, sig); (err == nil) != (err2 == nil) {
+			t.Fatalf("Verify is not deterministic")
 		}
-		if !known {
-			t.Fatalf("undocumented error: %v", err)
+
+		// Reference key and message: only a reference signature verifies.
+		if refs, ok := refSigs[string(msg)]; ok && bytes.Equal(pk, vs.pk) {
+			isRef := false
+			for _, r := range refs {
+				isRef = isRef || bytes.Equal(sig, r)
+			}
+			if (err == nil) != isRef {
+				t.Fatalf("reference message: accepted=%v, reference signature=%v", err == nil, isRef)
+			}
 		}
-		idx, lerr := LeafIndex(pqcrypto.AlgXMSSSHA2_16_192, sig)
-		if lerr == nil && (len(sig) != SignatureSize || idx >= NumLeaves) {
-			t.Fatalf("LeafIndex accepted a malformed signature")
+
+		// LeafIndex applies the signature checks alone.
+		gotIdx, lerr := LeafIndex(pqcrypto.AlgXMSSSHA2_16_192, sig)
+		switch {
+		case !sigOK:
+			if !errors.Is(lerr, pqcrypto.ErrInvalidSignature) {
+				t.Fatalf("LeafIndex: got %v, want ErrInvalidSignature", lerr)
+			}
+		case idx >= NumLeaves:
+			if !errors.Is(lerr, ErrInvalidLeafIndex) {
+				t.Fatalf("LeafIndex: got %v, want ErrInvalidLeafIndex", lerr)
+			}
+		case lerr != nil || gotIdx != idx:
+			t.Fatalf("LeafIndex: got (%d, %v), want (%d, nil)", gotIdx, lerr, idx)
 		}
 	})
 }

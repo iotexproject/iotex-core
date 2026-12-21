@@ -45,35 +45,36 @@ type Options struct {
 	// [1, MaxParallelism]. Zero means min(runtime.GOMAXPROCS(0),
 	// MaxParallelism).
 	Parallelism int
-	// OnStandbyThreshold, if set, is called once, by the Sign call that
-	// reserves leaf StandbyThreshold (60,000), after that call has released
-	// the key and whether or not its signature succeeds. It runs on the
-	// signing goroutine, so it should return quickly (for example by
-	// starting the standby tree generation in a new goroutine). It may call
-	// any PrivateKey method.
+	// OnStandbyThreshold, if set, is called once, in a new goroutine, as
+	// soon as a Sign call reserves leaf StandbyThreshold (60,000): before
+	// that signature is computed and whether or not it succeeds. It runs
+	// outside every key lock and may call any PrivateKey method. Zeroize
+	// and Close do not wait for it.
 	OnStandbyThreshold func()
 }
 
-// PrivateKey is one XMSS tree held in memory only. It is safe for
-// concurrent use.
-//
-// There is deliberately no way to serialize, export or import it, its
-// seeds, its tree or its leaf counter (IIP-66 §4.2): a key exists only in
-// the process that generated it, and is lost on restart. See the package
-// documentation for what the memory protection does and does not cover.
-type PrivateKey struct {
+// The key state word packs the leaf counter and the retired flag, so that
+// reserving a leaf, retiring the key and checking for retirement before
+// release are each one atomic step on the same word.
+const (
+	stateRetired = uint64(1) << 63
+	stateCounter = stateRetired - 1
+)
+
+// keyState is the single, shared state of one XMSS tree. Every copy of a
+// PrivateKey refers to the same keyState, so there is exactly one leaf
+// counter, one retired flag, one lock and one cleanup per tree.
+type keyState struct {
 	p   *params
 	pub [PublicKeySize]byte // OID || root || PUB_SEED; public
 
 	onStandby func()
 
-	// next is the next unreserved leaf index. It only grows, and never
-	// beyond p.leaves().
-	next atomic.Uint64
-
-	// retired is set, before the read lock is released, by a signature that
-	// failed verify-before-release; no later Sign proceeds.
-	retired atomic.Bool
+	// state is the next unreserved leaf index (stateCounter bits; it only
+	// grows, and never beyond p.leaves()) and the retired flag (set by a
+	// signature that failed verify-before-release; no leaf is reserved and
+	// no signature is released after it).
+	state atomic.Uint64
 
 	// mu guards sec. Sign holds it for reading for the whole signature, so
 	// Zeroize, which takes it for writing, waits for in-flight signatures
@@ -81,6 +82,37 @@ type PrivateKey struct {
 	mu      sync.RWMutex
 	sec     *secret // nil once zeroized
 	cleanup runtime.Cleanup
+
+	// testHookBeforeRelease, if set by a test, runs after a signature is
+	// computed and self-checked, while the read lock is still held, just
+	// before the release check. Always nil outside tests.
+	testHookBeforeRelease func(idx uint64)
+}
+
+// PrivateKey is a handle to one XMSS tree held in memory only. It is safe
+// for concurrent use, and copies of it (by value or by pointer) all refer
+// to the same tree: they share one leaf counter, and closing any copy
+// destroys the key for all of them.
+//
+// There is deliberately no way to serialize, export or import a key, its
+// seeds, its tree or its leaf counter (IIP-66 §4.2): a key exists only in
+// the process that generated it, and is lost on restart. Formatting with
+// the fmt package prints only a redacted description, and encoding/json
+// and encoding/gob refuse it. The handle holds its state in a closure,
+// which reflection cannot look into, so reflection-based printers and
+// encoders stop at the handle. See the package documentation for what the
+// memory protection does and does not cover.
+//
+// The zero PrivateKey is a destroyed key: Sign returns ErrKeyDestroyed.
+type PrivateKey struct {
+	state func() *keyState
+}
+
+func (k PrivateKey) st() *keyState {
+	if k.state == nil {
+		return nil
+	}
+	return k.state()
 }
 
 // GenerateTreeParallel creates a new XMSS key of algorithm algID (only
@@ -121,8 +153,8 @@ func newKey(ctx context.Context, p *params, seed io.Reader, opts *Options) (*Pri
 	}
 
 	sec := &secret{seed: allocSecret(2 * n), tree: allocSecret(p.treeNodes() * n)}
-	k := &PrivateKey{p: p, onStandby: opts.OnStandbyThreshold}
-	pubSeed := (*[n]byte)(k.pub[4+n:])
+	s := &keyState{p: p, onStandby: opts.OnStandbyThreshold}
+	pubSeed := (*[n]byte)(s.pub[4+n:])
 	if _, err := io.ReadFull(seed, sec.seed.b); err != nil {
 		sec.free()
 		return nil, fmt.Errorf("xmss: reading key seed: %w", err)
@@ -135,23 +167,34 @@ func newKey(ctx context.Context, p *params, seed io.Reader, opts *Options) (*Pri
 		sec.free()
 		return nil, err
 	}
-	binary.BigEndian.PutUint32(k.pub[:4], p.oid)
-	copy(k.pub[4:4+n], p.root(sec.tree.b)[:])
-	k.sec = sec
-	// If the key is dropped without Close, wipe and unmap its memory when
-	// the garbage collector finds it unreachable.
-	k.cleanup = runtime.AddCleanup(k, (*secret).free, sec)
-	return k, nil
+	binary.BigEndian.PutUint32(s.pub[:4], p.oid)
+	copy(s.pub[4:4+n], p.root(sec.tree.b)[:])
+	s.sec = sec
+	// If every handle is dropped without Close, wipe and unmap the memory
+	// when the garbage collector finds the state unreachable.
+	s.cleanup = runtime.AddCleanup(s, (*secret).free, sec)
+	return &PrivateKey{state: func() *keyState { return s }}, nil
 }
 
-// AlgID returns the key's algorithm identifier.
-func (k *PrivateKey) AlgID() uint16 { return k.p.algID }
+// AlgID returns the key's algorithm identifier, or 0 for the zero
+// PrivateKey.
+func (k PrivateKey) AlgID() uint16 {
+	s := k.st()
+	if s == nil {
+		return 0
+	}
+	return s.p.algID
+}
 
-// PublicKey returns a copy of the encoded public key (PublicKeySize bytes).
-// It stays available after Zeroize.
-func (k *PrivateKey) PublicKey() []byte {
+// PublicKey returns a copy of the encoded public key (PublicKeySize bytes),
+// or nil for the zero PrivateKey. It stays available after Zeroize.
+func (k PrivateKey) PublicKey() []byte {
+	s := k.st()
+	if s == nil {
+		return nil
+	}
 	out := make([]byte, PublicKeySize)
-	copy(out, k.pub[:])
+	copy(out, s.pub[:])
 	return out
 }
 
@@ -161,73 +204,90 @@ func (k *PrivateKey) PublicKey() []byte {
 // (IIP-66 §7).
 //
 // The leaf is reserved atomically before any signing work, so concurrent
-// calls always get distinct, increasing leaves and no leaf is ever used
-// twice. A reserved leaf is never handed out again, whatever happens to
-// that call: a failed or abandoned signature burns it. Signing is
-// deterministic in (key, leaf, msg).
+// calls, through any copy of the key, always get distinct, increasing
+// leaves and no leaf is ever used twice. A reserved leaf is never handed
+// out again, whatever happens to that call: a failed or abandoned
+// signature burns it. Signing is deterministic in (key, leaf, msg).
+// Reserving leaf StandbyThreshold starts Options.OnStandbyThreshold.
 //
 // Every signature is verified against the public key before it is returned
 // (IIP-66 §2). If that check fails, the signature is wiped, Sign returns
-// ErrSelfCheckFailed, and the key is retired and zeroized: later calls
-// return ErrKeyRetired. Callers must still verify against the transcript
-// they rebuild themselves before release.
+// ErrSelfCheckFailed, and the key is retired and zeroized. Retirement and
+// reservation are steps on one atomic state word: after it, no Sign
+// reserves a leaf, and no signature still in flight is released (those
+// calls return ErrKeyRetired). Callers must still verify against the
+// transcript they rebuild themselves before release.
 //
 // Sign fails closed with ErrLeavesExhausted once all NumLeaves leaves are
 // reserved, and with ErrKeyDestroyed after Zeroize or Close. A Zeroize
 // that races with Sign either waits for the signature to finish or makes
 // Sign return ErrKeyDestroyed; it never lets Sign read wiped memory.
-func (k *PrivateKey) Sign(msg []byte) ([]byte, error) {
-	idx, sig, err := k.signLocked(msg)
-	if errors.Is(err, ErrSelfCheckFailed) {
-		k.mu.Lock()
-		if k.sec != nil {
-			k.cleanup.Stop()
-			k.sec.free()
-			k.sec = nil
-		}
-		k.mu.Unlock()
+func (k PrivateKey) Sign(msg []byte) ([]byte, error) {
+	s := k.st()
+	if s == nil {
+		return nil, ErrKeyDestroyed
 	}
-	if idx == k.p.standby && k.onStandby != nil {
-		k.onStandby()
+	sig, err := s.signLocked(msg)
+	if errors.Is(err, ErrSelfCheckFailed) {
+		s.mu.Lock()
+		if s.sec != nil {
+			s.cleanup.Stop()
+			s.sec.free()
+			s.sec = nil
+		}
+		s.mu.Unlock()
 	}
 	return sig, err
 }
 
-// signLocked holds k.mu for reading while it reserves a leaf and signs. It
-// returns the reserved leaf index, or k.p.leaves() if none was reserved.
-func (k *PrivateKey) signLocked(msg []byte) (uint64, []byte, error) {
-	k.mu.RLock()
-	defer k.mu.RUnlock()
-	none := k.p.leaves()
+// signLocked holds s.mu for reading while it reserves a leaf and signs.
+func (s *keyState) signLocked(msg []byte) ([]byte, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	switch {
-	case k.retired.Load():
-		return none, nil, ErrKeyRetired
-	case k.sec == nil:
-		return none, nil, ErrKeyDestroyed
+	case s.state.Load()&stateRetired != 0:
+		return nil, ErrKeyRetired // the retired key is also zeroized
+	case s.sec == nil:
+		return nil, ErrKeyDestroyed
 	}
-	idx, ok := k.reserve()
-	if !ok {
-		return none, nil, ErrLeavesExhausted
+	idx, err := s.reserve()
+	if err != nil {
+		return nil, err
 	}
-	sig := k.p.sign(k.sec, &k.pub, uint32(idx), msg)
-	if err := k.p.verify(k.pub[:], msg, sig); err != nil {
+	if idx == s.p.standby && s.onStandby != nil {
+		go s.onStandby()
+	}
+	sig := s.p.sign(s.sec, &s.pub, uint32(idx), msg)
+	if err := s.p.verify(s.pub[:], msg, sig); err != nil {
 		clear(sig)
-		k.retired.Store(true)
-		return idx, nil, ErrSelfCheckFailed
+		s.state.Or(stateRetired)
+		return nil, ErrSelfCheckFailed
 	}
-	return idx, sig, nil
+	if s.testHookBeforeRelease != nil {
+		s.testHookBeforeRelease(idx)
+	}
+	if s.state.Load()&stateRetired != 0 {
+		clear(sig)
+		return nil, ErrKeyRetired
+	}
+	return sig, nil
 }
 
-// reserve atomically takes the next leaf. The counter stops at
-// p.leaves(), so it cannot wrap however often Sign is called.
-func (k *PrivateKey) reserve() (uint64, bool) {
+// reserve atomically takes the next leaf, unless the key is retired. The
+// counter stops at p.leaves(), so it cannot wrap however often Sign is
+// called.
+func (s *keyState) reserve() (uint64, error) {
 	for {
-		cur := k.next.Load()
-		if cur >= k.p.leaves() {
-			return 0, false
+		cur := s.state.Load()
+		if cur&stateRetired != 0 {
+			return 0, ErrKeyRetired
 		}
-		if k.next.CompareAndSwap(cur, cur+1) {
-			return cur, true
+		next := cur & stateCounter
+		if next >= s.p.leaves() {
+			return 0, ErrLeavesExhausted
+		}
+		if s.state.CompareAndSwap(cur, cur+1) {
+			return next, nil
 		}
 	}
 }
@@ -235,53 +295,93 @@ func (k *PrivateKey) reserve() (uint64, bool) {
 // StandbyThresholdReached reports whether leaf StandbyThreshold has been
 // reserved, at which point IIP-66 §4.2 requires the signer to start
 // generating and certifying a standby tree.
-func (k *PrivateKey) StandbyThresholdReached() bool {
-	return k.next.Load() > k.p.standby
+func (k PrivateKey) StandbyThresholdReached() bool {
+	s := k.st()
+	return s != nil && s.state.Load()&stateCounter > s.p.standby
 }
 
 // Exhausted reports whether every leaf has been reserved, so that Sign can
 // only fail.
-func (k *PrivateKey) Exhausted() bool {
-	return k.next.Load() >= k.p.leaves()
+func (k PrivateKey) Exhausted() bool {
+	s := k.st()
+	return s != nil && s.state.Load()&stateCounter >= s.p.leaves()
 }
 
 // MemoryLocked reports whether all of the key's private memory was locked
 // against swapping (mlock). It is false on platforms without mlock support,
 // when RLIMIT_MEMLOCK is too low for the tree, and after Zeroize.
-func (k *PrivateKey) MemoryLocked() bool {
-	k.mu.RLock()
-	defer k.mu.RUnlock()
-	return k.sec != nil && k.sec.seed.locked && k.sec.tree.locked
+func (k PrivateKey) MemoryLocked() bool {
+	s := k.st()
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.sec != nil && s.sec.seed.locked && s.sec.tree.locked
 }
 
 // Zeroize wipes the private seeds and the tree, then unlocks and releases
-// their memory. It waits for in-flight Sign calls to finish; every later
-// Sign returns ErrKeyDestroyed. The public key stays available. Zeroize is
-// idempotent and safe for concurrent use.
-func (k *PrivateKey) Zeroize() {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if k.sec == nil {
+// their memory, for every copy of the key. It waits for in-flight Sign
+// calls to finish; every later Sign returns ErrKeyDestroyed. The public key
+// stays available. Zeroize is idempotent and safe for concurrent use.
+func (k PrivateKey) Zeroize() {
+	s := k.st()
+	if s == nil {
 		return
 	}
-	k.cleanup.Stop()
-	k.sec.free()
-	k.sec = nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sec == nil {
+		return
+	}
+	s.cleanup.Stop()
+	s.sec.free()
+	s.sec = nil
 }
 
 // Close zeroizes the key (see Zeroize). It always returns nil, and
 // implements io.Closer.
-func (k *PrivateKey) Close() error {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if k.sec == nil {
+func (k PrivateKey) Close() error {
+	s := k.st()
+	if s == nil {
 		return nil
 	}
-	k.cleanup.Stop()
-	k.sec.free()
-	k.sec = nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sec == nil {
+		return nil
+	}
+	s.cleanup.Stop()
+	s.sec.free()
+	s.sec = nil
 	return nil
 }
+
+// errNotExportable is returned by the encoding hooks: private keys are
+// never serialized (IIP-66 §4.2).
+var errNotExportable = errors.New("xmss: private keys cannot be serialized")
+
+// String returns a redacted description naming only the algorithm.
+func (k PrivateKey) String() string {
+	name := "destroyed"
+	if s := k.st(); s != nil {
+		name = s.p.name
+	}
+	return "xmss.PrivateKey(" + name + ", redacted)"
+}
+
+// GoString returns the same redacted description as String, for %#v.
+func (k PrivateKey) GoString() string { return k.String() }
+
+// Format prints the redacted description for every verb and flag, so no
+// fmt verb (%v, %+v, %#v, %x, %s, ...) can reach the key state.
+func (k PrivateKey) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, k.String()) }
+
+// MarshalJSON always fails: private keys are never serialized.
+func (PrivateKey) MarshalJSON() ([]byte, error) { return nil, errNotExportable }
+
+// GobEncode always fails: private keys are never serialized.
+func (PrivateKey) GobEncode() ([]byte, error) { return nil, errNotExportable }
 
 // sign computes the signature of msg with leaf idx (RFC 8391 Algorithms 11
 // and 12). The caller has reserved idx and holds the key's read lock.

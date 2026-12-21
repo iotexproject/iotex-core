@@ -39,21 +39,38 @@ gcc -O3 -o gen/gen_vectors gen/gen_vectors.c params.c hash.c fips202.c \
   hash_address.c randombytes.c wots.c xmss.c xmss_core.c xmss_commons.c utils.c -lcrypto
 
 # One process per leaf (each recomputes the key pair and the whole tree, as
-# xmss_core.c does), run in parallel; the header line comes from the first.
+# xmss_core.c does), run in parallel. Every process must exit 0 and print
+# exactly the shared key header plus the line of its own leaf; only then is
+# the output file replaced.
 gen_set() {
   local set=$1 dst=$2; shift 2
-  local tmp; tmp=$(mktemp -d)
+  local first=$1 tmp idx pid failed=0
+  local -a pids=()
+  tmp=$(mktemp -d)
   for idx in "$@"; do
     ./gen/gen_vectors "$set" "$idx" >"$tmp/$idx.jsonl" &
+    pids+=("$!")
   done
-  wait
-  {
-    head -n1 "$tmp/$1.jsonl"
-    for idx in "$@"; do tail -n +2 "$tmp/$idx.jsonl"; done
-  } >"$dst"
+  for pid in "${pids[@]}"; do
+    wait "$pid" || failed=1
+  done
+  if [ "$failed" -ne 0 ]; then
+    echo "gen_vectors failed for $set" >&2
+    return 1
+  fi
   for idx in "$@"; do
-    cmp -s <(head -n1 "$tmp/$1.jsonl") <(head -n1 "$tmp/$idx.jsonl")
+    if [ "$(wc -l <"$tmp/$idx.jsonl")" -ne 2 ] ||
+      ! cmp -s <(head -n1 "$tmp/$first.jsonl") <(head -n1 "$tmp/$idx.jsonl") ||
+      [[ "$(sed -n 2p "$tmp/$idx.jsonl")" != "{\"idx\":$idx,"* ]]; then
+      echo "unexpected output for $set leaf $idx" >&2
+      return 1
+    fi
   done
+  {
+    head -n1 "$tmp/$first.jsonl"
+    for idx in "$@"; do sed -n 2p "$tmp/$idx.jsonl"; done
+  } >"$dst.tmp"
+  mv "$dst.tmp" "$dst"
 }
 gen_set sha2_4_192 /out/vectors-sha2_4_192.jsonl $LEAVES4
 gen_set sha2_16_192 /out/vectors-sha2_16_192.jsonl $LEAVES16

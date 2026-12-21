@@ -36,7 +36,8 @@ func (p *params) hashNode(tree []byte, pubSeed *[n]byte, layer int, index uint64
 // The leaves are split into 2^split equal subtrees, which up to parallelism
 // goroutines build independently, each writing only its own nodes; the top
 // split layers (at most 255 nodes) are then hashed serially. buildTree
-// returns ctx.Err() if ctx is cancelled, after every goroutine has stopped.
+// returns ctx.Err() if ctx is cancelled at any point before it returns,
+// after every goroutine has stopped.
 func (p *params) buildTree(ctx context.Context, tree []byte, skSeed, pubSeed *[n]byte, parallelism int) error {
 	split := min(p.h, 8)
 	jobs := 1 << uint(split)
@@ -79,7 +80,9 @@ func (p *params) buildTree(ctx context.Context, tree []byte, skSeed, pubSeed *[n
 			p.hashNode(tree, pubSeed, layer, i)
 		}
 	}
-	return nil
+	// A cancellation that arrived while the top layers were hashed still
+	// wins: the caller then wipes the tree instead of publishing a key.
+	return ctx.Err()
 }
 
 // root returns the tree root.
