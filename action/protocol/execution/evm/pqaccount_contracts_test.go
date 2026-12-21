@@ -81,8 +81,7 @@ func pqBundleHash(id1 uint16, pk1 []byte, id2 uint16, pk2 []byte) common.Hash {
 }
 
 func buildProofAdapterInput(claimKey, resolvedMsg common.Hash, algID uint16, pk, sig []byte) []byte {
-	out := make([]byte, 0, 74+len(pk)+len(sig))
-	out = append(out, 32, 32)
+	out := make([]byte, 0, 72+len(pk)+len(sig))
 	out = append(out, claimKey.Bytes()...)
 	out = append(out, resolvedMsg.Bytes()...)
 	out = binary.BigEndian.AppendUint16(out, algID)
@@ -174,10 +173,8 @@ func TestPQProofVerifierAdapterLiveEVM(t *testing.T) {
 	_, err = callAdapter(buildProofAdapterInput(common.Hash{}, msgHash, pqcrypto.AlgMLDSA65, mldsaPK, mldsaSig))
 	r.ErrorIs(err, vm.ErrExecutionReverted)
 
-	// Negative 5: malformed k != 32.
-	badK := buildProofAdapterInput(mldsaKey, msgHash, pqcrypto.AlgMLDSA65, mldsaPK, mldsaSig)
-	badK[0] = 31
-	_, err = callAdapter(badK)
+	// Negative 5: truncated input (< 72 bytes).
+	_, err = callAdapter(make([]byte, 71))
 	r.ErrorIs(err, vm.ErrExecutionReverted)
 
 	// Negative 6: trailing byte appended.
@@ -466,16 +463,36 @@ func TestIoTeXPQAccountDeploymentModesLiveEVM(t *testing.T) {
 	machine, db, rules, fCtx := newTestPQContractEVM(t, true, blockNum)
 	db.Prepare(rules, deployer, common.Address{}, nil, activePrecompiles(rules, fCtx), nil)
 
-	packInitCode := func(p, s keySpec, lock bool, dl uint64, sig1, sig2 []byte) []byte {
-		args, err := accountABI.Pack("", p, s, lock, dl, sig1, sig2)
+	packInitCodeWithVerifiers := func(verifier, frameOps common.Address, p, s keySpec, lock bool, dl uint64, sig1, sig2 []byte) []byte {
+		args, err := accountABI.Pack("", verifier, frameOps, p, s, lock, dl, sig1, sig2)
 		r.NoError(err)
 		return append(append([]byte(nil), creationBin...), args...)
 	}
+	packInitCode := func(p, s keySpec, lock bool, dl uint64, sig1, sig2 []byte) []byte {
+		return packInitCodeWithVerifiers(common.Address{}, common.Address{}, p, s, lock, dl, sig1, sig2)
+	}
+
+	// 0. Half-configured frame validation constructor args must revert.
+	halfCfg1 := packInitCodeWithVerifiers(common.BytesToAddress([]byte{0x11}), common.Address{}, keySpec{}, keySpec{}, false, 0, nil, nil)
+	_, _, _, err := machine.Create(deployer, halfCfg1, 10_000_000, new(uint256.Int))
+	r.ErrorIs(err, vm.ErrExecutionReverted)
+	halfCfg2 := packInitCodeWithVerifiers(common.Address{}, common.BytesToAddress([]byte{0x12}), keySpec{}, keySpec{}, false, 0, nil, nil)
+	_, _, _, err = machine.Create(deployer, halfCfg2, 10_000_000, new(uint256.Int))
+	r.ErrorIs(err, vm.ErrExecutionReverted)
 
 	// 1. Singleton deployment via CREATE2 (all-zero constructor args) stays uninitialized.
 	singletonInit := packInitCode(keySpec{}, keySpec{}, false, 0, nil, nil)
 	_, singletonAddr, _, err := machine.Create2(deployer, singletonInit, 10_000_000, new(uint256.Int), uint256.NewInt(1))
 	r.NoError(err)
+
+	// Verify validateFrame rejects non-EntryPoint caller and unconfigured frameOps.
+	valFrameData, err := accountABI.Pack("validateFrame", uint8(3))
+	r.NoError(err)
+	_, _, err = machine.Call(deployer, singletonAddr, valFrameData, 1_000_000, new(uint256.Int))
+	r.ErrorIs(err, vm.ErrExecutionReverted)
+	entryPoint := common.BytesToAddress([]byte{0xaa})
+	_, _, err = machine.StaticCall(entryPoint, singletonAddr, valFrameData, 1_000_000)
+	r.ErrorIs(err, vm.ErrExecutionReverted)
 	initData, err := accountABI.Pack("isInitialized")
 	r.NoError(err)
 	out, _, err := machine.StaticCall(deployer, singletonAddr, initData, 1_000_000)
