@@ -40,8 +40,9 @@ Rules:
 `generate` writes one JSON keyfile (mode `0600`, atomic write) holding the
 public key, its fingerprints and the private key encrypted with scrypt
 (N=32768, r=8, p=1) + AES-256-GCM. The private key never appears on stdout.
-`inspect` reads only the public fields; it does not decrypt, needs no
-passphrase, and shows the encryption as `scrypt (...) / aes-256-gcm` only when
+`inspect` reads the keyfile and shows the public key, fingerprints and the
+recognised encryption parameters; by default it does not decrypt and needs no
+passphrase. It shows the encryption as `scrypt (...) / aes-256-gcm` only when
 the file declares exactly those; anything else is shown as `unrecognized`.
 
 ## 3. Preparation
@@ -49,8 +50,12 @@ the file declares exactly those; anything else is shown as `unrecognized`.
 1. Use a dedicated machine that has never been, and will not be, connected to
    a network (remove or disable Wi-Fi/Ethernet/Bluetooth). Boot from a trusted
    live image if possible.
-2. Copy only the `ioctl` binary over, and verify its checksum against a build
-   you made yourself from the tagged source.
+2. Copy over only the `ioctl` binary, `jq` and a SHA-256 tool (`shasum` on
+   macOS, `sha256sum` on Linux; the commands below use `shasum -a 256`),
+   together with the standard `awk`, `diff`, `cp` and `wc`. Verify the `ioctl`
+   checksum against a build you made yourself from the tagged source, and
+   check on the offline machine that each tool runs (`ioctl pqkey --help`,
+   `jq --version`, `shasum -a 256 </dev/null`) before you need it.
 3. Create a **RAM-backed** working directory (a tmpfs mount on Linux, a RAM
    disk on macOS), mounted so only you can access it, and `cd` into it. Confirm
    with `df .` / `mount` that it is the RAM volume before continuing. Then:
@@ -149,19 +154,51 @@ locations:
 |---|---|
 | `root.pqkey.json` (encrypted keyfile) | The only copy of the private key |
 | `cold.pub.hex` and `ids.txt` (public record) | Trusted reference to check the restored key against; also print `ids.txt` on paper |
-| `SHA256SUMS` | Detects media corruption |
-| `ioctl` source revision (git tag / commit, containing PR #5136) and the binary's checksum | So the restore uses the same tool |
+| `ioctl.version` | Source revision (git tag / commit, containing PR #5136) the `ioctl` was built from |
+| `ioctl.sha256` | SHA-256 of the `ioctl` binary used |
+| `SHA256SUMS` | Digests of the files above, generated from the **source** files |
 
 The **passphrase** goes on paper, sealed and stored separately from the media.
 Never on the same medium.
 
+Stage the set in the RAM working directory first. The digests are generated
+here, from the source files, and are what every copy is checked against:
+
 ```sh
-mkdir usb
-cp -p cold/root.pqkey.json record/cold.pub.hex record/ids.txt usb/
-(cd usb && shasum -a 256 root.pqkey.json cold.pub.hex ids.txt > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
+mkdir stage
+cp cold/root.pqkey.json record/cold.pub.hex record/ids.txt stage/
+printf '%s\n' '<git tag or commit of the ioctl build>' > stage/ioctl.version
+shasum -a 256 "$(command -v ioctl)" | awk '{print $1}' > stage/ioctl.sha256
+(cd stage && shasum -a 256 root.pqkey.json cold.pub.hex ids.txt ioctl.version ioctl.sha256 > SHA256SUMS)
 ```
 
-(Use `sha256sum` instead of `shasum -a 256` where that is what the system has.)
+Then **for each medium, separately**: mount it, confirm it is the intended
+device (`df "$MEDIA"` must show the medium, not the RAM disk), set `MEDIA` to
+the confirmed mount point, and run the block. The same `MEDIA` variable is used
+for both macOS (for example `/Volumes/BACKUP1`) and Linux (for example
+`/mnt/backup1`) mount points. The block stops at the first failed check:
+
+```sh
+MEDIA=/path/to/confirmed/mount      # set once per medium; check with: df "$MEDIA"
+(
+  set -eu
+  [ -d "$MEDIA" ] && [ -w "$MEDIA" ]
+  mkdir "$MEDIA/coldroot"                       # fails if a backup is already there
+  cp -p stage/root.pqkey.json stage/cold.pub.hex stage/ids.txt \
+        stage/ioctl.version stage/ioctl.sha256 stage/SHA256SUMS "$MEDIA/coldroot/"
+  sync
+  # check the copies on the medium against the digests generated from the source
+  (cd "$MEDIA/coldroot" && shasum -a 256 -c "$OLDPWD/stage/SHA256SUMS")
+  # on media with POSIX permissions the encrypted file must still be 0600
+  perm=$(stat -c %a "$MEDIA/coldroot/root.pqkey.json" 2>/dev/null || stat -f %Lp "$MEDIA/coldroot/root.pqkey.json")
+  echo "root.pqkey.json mode on medium: $perm"
+  [ "$perm" = 600 ] || echo "WARNING: not 0600; expected only on FAT/exFAT media"
+) && echo BACKUP-OK || echo BACKUP-FAILED
+```
+
+If the output is not `BACKUP-OK`, treat that medium as unusable and redo it.
+Unmount each medium only after `BACKUP-OK`. Delete `stage/` when all media are
+done.
 
 ## 7. Out-of-band fingerprint verification
 
@@ -184,22 +221,50 @@ Start from a **clean offline machine** (fresh boot, no leftovers from the
 ceremony) with the `ioctl` binary from the recorded revision and the following
 in hand: one backup medium, the sealed passphrase, and the printed `ids.txt`.
 
-1. **Mount the backup medium read-only** (for example `mount -o ro <device> /mnt/backup`
-   on Linux, or mount it read-only from Disk Utility on macOS) and check the
-   mount is the medium you expect.
-2. **Fresh private working directory** on a RAM volume, owner-only:
+1. **Mount the backup medium read-only** (for example `mount -o ro <device> <mountpoint>`
+   on Linux, or read-only from Disk Utility on macOS), check it is the medium
+   you expect, and set the confirmed mount point once:
+
+   ```sh
+   MEDIA=/path/to/confirmed/mount      # same variable on macOS and Linux; check with: df "$MEDIA"
+   ```
+2. **Pre-check, then copy into a fresh private working directory** on a RAM
+   volume, owner-only. The pre-check runs before anything is copied: every
+   expected file must be a regular file (not a symlink, FIFO or device) of
+   plausible size. The files are read by their fixed names, never by names
+   taken from the medium's own manifest. Any failure stops the drill:
 
    ```sh
    umask 077
    mkdir restore && chmod 700 restore
-   cp /mnt/backup/root.pqkey.json /mnt/backup/cold.pub.hex /mnt/backup/ids.txt /mnt/backup/SHA256SUMS restore/
+   (
+     set -eu
+     for f in root.pqkey.json cold.pub.hex ids.txt ioctl.version ioctl.sha256 SHA256SUMS; do
+       p="$MEDIA/coldroot/$f"
+       [ -f "$p" ] && [ ! -L "$p" ] || { echo "not a regular file: $f"; exit 1; }
+       [ "$(wc -c < "$p")" -le 65536 ] || { echo "too large: $f"; exit 1; }
+     done
+     for f in root.pqkey.json cold.pub.hex ids.txt ioctl.version ioctl.sha256 SHA256SUMS; do
+       cp "$MEDIA/coldroot/$f" "restore/$f"
+     done
+     cd restore
+     for f in root.pqkey.json cold.pub.hex ids.txt ioctl.version ioctl.sha256; do
+       want=$(awk -v n="$f" '$2 == n {print $1}' SHA256SUMS)
+       got=$(shasum -a 256 "$f" | awk '{print $1}')
+       [ -n "$want" ] && [ "$want" = "$got" ] || { echo "digest mismatch: $f"; exit 1; }
+     done
+     # the ioctl in use must be the one recorded at backup time
+     [ "$(shasum -a 256 "$(command -v ioctl)" | awk '{print $1}')" = "$(cat ioctl.sha256)" ] \
+       || { echo "ioctl binary differs from the recorded one"; exit 1; }
+     chmod 600 root.pqkey.json cold.pub.hex ids.txt ioctl.version ioctl.sha256 SHA256SUMS
+   ) && echo RESTORE-COPY-OK || echo RESTORE-COPY-FAILED
    cd restore
-   ls -l            # copies must be owner-only (-rw-------); fix with chmod 600 if not
-   shasum -a 256 -c SHA256SUMS
+   ls -l                # all files must be owner-only (-rw-------)
    ```
-   On media without POSIX permissions (FAT/exFAT) the originals will not show
-   `0600`; that is why the working copy is made in the private directory and
-   checked here.
+   Stop if the output is not `RESTORE-COPY-OK`. (Check against a different
+   backup medium instead.) On media without POSIX permissions (FAT/exFAT) the
+   originals will not show `0600`; that is why the working copy is made in
+   the private directory with the permissions set and checked here.
 3. **Trusted public record.** The reference values are the printed `ids.txt`
    and the one on the medium. They must agree with each other:
 
@@ -256,7 +321,8 @@ available, or power off the RAM disk), unmount the medium and seal it again.
   and silent blocks the command. Feed pipes only from a trusted producer that
   closes its end.
 - Malformed, truncated, wrong-length or unknown-algorithm inputs give a short
-  error that does not echo file contents; control characters in a file path
+  error that does not echo file contents (an unknown scheme name is shown
+  clipped to 64 bytes); control characters in a file path
   are escaped in the text output.
 
 ## 10. Not covered (pending)
