@@ -100,7 +100,9 @@ func (backend *contractBackend) checkKZGSunset(callMsg *ethereum.CallMsg) error 
 // because this backend only targets fixed IoTeX system contracts, and none of
 // them call these precompiles.
 func (backend *contractBackend) checkPairingSunset(callMsg *ethereum.CallMsg) error {
-	if callMsg.To != nil && iotexevm.IsPairingPrecompile(*callMsg.To) && backend.g.IsToBeEnabled(backend.height) {
+	if callMsg.To != nil &&
+		iotexevm.IsPairingPrecompileAtHeight(*callMsg.To, backend.g.Blockchain, backend.height) &&
+		backend.g.IsToBeEnabled(backend.height) {
 		return errors.Wrapf(iotexevm.ErrPairingPrecompileDisabled, "system contract call to %x", callMsg.To.Bytes())
 	}
 	return nil

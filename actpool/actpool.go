@@ -486,7 +486,8 @@ func (ap *actPool) GetActionByHash(hash hash.Hash256) (*action.SealedEnvelope, e
 		act, err := ap.store.Get(hash)
 		switch errors.Cause(err) {
 		case nil:
-			if !ap.cfg.RejectBlobTx || !act.HasBlob() {
+			blobDisabled := ap.cfg.RejectBlobTx || (ap.sf != nil && protocol.MustGetFeatureCtx(ap.context(context.Background())).DisableBlobAndKZG)
+			if !blobDisabled || !act.HasBlob() {
 				return act, nil
 			}
 		case errBlobNotFound:

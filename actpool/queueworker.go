@@ -224,6 +224,13 @@ func (worker *queueWorker) putAction(ctx context.Context, sender string, act *ac
 		return err
 	}
 	worker.mu.Lock()
+	// Re-check the next-block blob sunset gate under the worker lock so an
+	// in-flight blob validated just before a fork-boundary Reset cannot be
+	// inserted after Reset has evicted blobs.
+	if act.HasBlob() && worker.ap.sf != nil && protocol.MustGetFeatureCtx(worker.ap.context(ctx)).DisableBlobAndKZG {
+		worker.mu.Unlock()
+		return errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled")
+	}
 	// Lock order is worker -> admission -> validator. Hold admission through
 	// OnAdded so different shards cannot spend the same available blob slots.
 	// Removals and non-blob additions can only release budget, so they

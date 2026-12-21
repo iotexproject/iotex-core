@@ -1335,8 +1335,8 @@ func (ws *workingSet) validateAndRun(
 	revertAllSnapshots bool,
 ) (bool, bool, *action.Receipt, error) {
 	if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && nextAction.HasBlob() {
-		countMintSkip("blob_disabled", nextAction)
-		return true, true, nil, nil
+		popAccount, deleteAction := ws.handleDisabledBlob(ctx, nextAction)
+		return popAccount, deleteAction, nil, nil
 	}
 	if nextAction.Gas() > gasLimit {
 		log.L().Info("action gas exceeds limit", zap.Uint64("height", ws.height), zap.Uint64("gasLimit", gasLimit), zap.Uint64("actionGas", nextAction.Gas()))
@@ -1377,8 +1377,8 @@ func (ws *workingSet) validateAndRun(
 		}
 	}
 	if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && nextAction.HasBlob() {
-		countMintSkip("blob_disabled", nextAction)
-		return true, true, nil, nil
+		popAccount, deleteAction := ws.handleDisabledBlob(ctx, nextAction)
+		return popAccount, deleteAction, nil, nil
 	}
 	// a sender held back by the candidate cap below waits for the next block
 	if sender := nextAction.SenderAddress(); sender != nil && ws.mintDeferred[sender.String()] {
@@ -1547,6 +1547,43 @@ func (ws *workingSet) bundleMintHoldBackReason(ctx context.Context, bundle *acti
 		return nil
 	})
 	return reason
+}
+
+// handleDisabledBlob handles a blob-carrying action encountered during mint
+// once DisableBlobAndKZG is active, without mutating the actpool queue.
+// A blob whose nonce is already consumed (e.g. confirmed in block H-1 before
+// the actpool has reset) is skipped so later valid nonces from the same sender
+// can still be minted; an unconfirmed blob skips the sender for this block and
+// leaves eviction to Reset against committed state.
+func (ws *workingSet) handleDisabledBlob(ctx context.Context, selp *action.SealedEnvelope) (popAccount bool, deleteAction bool) {
+	if ws.isActionNonceConsumed(ctx, selp) {
+		countMintSkip("nonce_too_low", selp)
+		return false, false
+	}
+	countMintSkip("blob_disabled", selp)
+	return true, false
+}
+
+func (ws *workingSet) isActionNonceConsumed(ctx context.Context, selp *action.SealedEnvelope) bool {
+	sender := selp.SenderAddress()
+	if sender == nil {
+		return false
+	}
+	fCtx := protocol.MustGetFeatureCtx(ctx)
+	if !fCtx.FixGasAndNonceUpdate && selp.Nonce() == 0 {
+		return false
+	}
+	confirmedState, err := accountutil.AccountState(ctx, ws, sender)
+	if err != nil {
+		return false
+	}
+	var pendingNonce uint64
+	if fCtx.UseZeroNonceForFreshAccount {
+		pendingNonce = confirmedState.PendingNonceConsideringFreshAccount()
+	} else {
+		pendingNonce = confirmedState.PendingNonce()
+	}
+	return pendingNonce > selp.Nonce()
 }
 
 // countMintSkip counts an action left out of a draft block.

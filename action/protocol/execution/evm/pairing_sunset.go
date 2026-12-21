@@ -9,33 +9,61 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/pkg/errors"
+
+	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 )
 
 // ErrPairingPrecompileDisabled is returned by every call to a BN254 or
 // BLS12-381 precompile after the pairing precompile sunset (IIP-64).
 var ErrPairingPrecompileDisabled = errors.New("elliptic curve pairing precompile is disabled")
 
-// _pairingPrecompileAddrs lists, in address order, the elliptic curve
-// precompiles sunset by protocol.FeatureCtx.DisablePairingPrecompiles.
-var _pairingPrecompileAddrs = []common.Address{
-	// BN254 (alt_bn128), EIP-196 and EIP-197
-	common.BytesToAddress([]byte{0x06}), // ecAdd
-	common.BytesToAddress([]byte{0x07}), // ecMul
-	common.BytesToAddress([]byte{0x08}), // ecPairing
-	// BLS12-381, EIP-2537 (IIP-60)
-	common.BytesToAddress([]byte{0x0b}), // G1ADD
-	common.BytesToAddress([]byte{0x0c}), // G1MSM
-	common.BytesToAddress([]byte{0x0d}), // G2ADD
-	common.BytesToAddress([]byte{0x0e}), // G2MSM
-	common.BytesToAddress([]byte{0x0f}), // PAIRING_CHECK
-	common.BytesToAddress([]byte{0x10}), // MAP_FP_TO_G1
-	common.BytesToAddress([]byte{0x11}), // MAP_FP2_TO_G2
-}
+var (
+	// _bn254PrecompileAddrs lists the BN254 (alt_bn128, EIP-196/197) precompiles.
+	_bn254PrecompileAddrs = []common.Address{
+		common.BytesToAddress([]byte{0x06}), // ecAdd
+		common.BytesToAddress([]byte{0x07}), // ecMul
+		common.BytesToAddress([]byte{0x08}), // ecPairing
+	}
+	// _bls12381PrecompileAddrs lists the BLS12-381 (EIP-2537, IIP-60/Yap) precompiles.
+	_bls12381PrecompileAddrs = []common.Address{
+		common.BytesToAddress([]byte{0x0b}), // G1ADD
+		common.BytesToAddress([]byte{0x0c}), // G1MSM
+		common.BytesToAddress([]byte{0x0d}), // G2ADD
+		common.BytesToAddress([]byte{0x0e}), // G2MSM
+		common.BytesToAddress([]byte{0x0f}), // PAIRING_CHECK
+		common.BytesToAddress([]byte{0x10}), // MAP_FP_TO_G1
+		common.BytesToAddress([]byte{0x11}), // MAP_FP2_TO_G2
+	}
+	// _pairingPrecompileAddrs lists, in address order, the elliptic curve
+	// precompiles sunset by protocol.FeatureCtx.DisablePairingPrecompiles.
+	_pairingPrecompileAddrs = append(append([]common.Address(nil), _bn254PrecompileAddrs...), _bls12381PrecompileAddrs...)
+)
 
 // IsPairingPrecompile reports whether addr is one of the BN254 or BLS12-381
 // precompiles sunset by protocol.FeatureCtx.DisablePairingPrecompiles.
 func IsPairingPrecompile(addr common.Address) bool {
 	for _, a := range _pairingPrecompileAddrs {
+		if a == addr {
+			return true
+		}
+	}
+	return false
+}
+
+// IsPairingPrecompileAtHeight reports whether addr is a BN254 or BLS12-381
+// precompile that is active at height under g (before sunset). BN254 is active
+// from genesis (Byzantium/Constantinople); BLS12-381 activates with EIP-2537
+// at Yap.
+func IsPairingPrecompileAtHeight(addr common.Address, g genesis.Blockchain, height uint64) bool {
+	for _, a := range _bn254PrecompileAddrs {
+		if a == addr {
+			return true
+		}
+	}
+	if !g.IsYap(height) {
+		return false
+	}
+	for _, a := range _bls12381PrecompileAddrs {
 		if a == addr {
 			return true
 		}

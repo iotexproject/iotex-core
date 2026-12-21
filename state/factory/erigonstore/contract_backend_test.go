@@ -121,6 +121,7 @@ func TestContractBackendPairingSunset(t *testing.T) {
 
 	g := genesis.TestDefault()
 	g.VanuatuBlockHeight = 1
+	g.YapBlockHeight = 1
 	testutil.NormalizeGenesisHeights(&g.Blockchain)
 	g.ToBeEnabledBlockHeight = 6
 	from := identityset.Address(27)
@@ -168,6 +169,31 @@ func TestContractBackendPairingSunset(t *testing.T) {
 			})
 		}
 	}
+
+	// When ToBeEnabled activates before Yap (EIP-2537), only BN254 (0x06-0x08)
+	// is active and therefore sunset; BLS12-381 (0x0b-0x11) stays unactivated,
+	// matching the native EVM path.
+	t.Run("sunset_before_yap_matches_native_evm", func(t *testing.T) {
+		r := require.New(t)
+		gPreYap := genesis.TestDefault()
+		gPreYap.VanuatuBlockHeight = 1
+		testutil.NormalizeGenesisHeights(&gPreYap.Blockchain)
+		gPreYap.YapBlockHeight = 100
+		gPreYap.ToBeEnabledBlockHeight = 6
+		var reader emptyStateReader
+		backend := NewContractBackend(erigonstate.New(reader), reader, 6,
+			time.Unix(gPreYap.Timestamp, 0).Add(6*time.Second), from, &gPreYap, 4689, true)
+		for _, v := range vectors {
+			to := common.BytesToAddress([]byte{v.addr})
+			msg := &ethereum.CallMsg{From: to, To: &to, Data: v.input, Gas: 1_000_000, Value: big.NewInt(0)}
+			err := backend.Handle(msg)
+			if v.addr <= 0x08 {
+				r.ErrorIs(err, iotexevm.ErrPairingPrecompileDisabled, "BN254 %#x must be sunset", v.addr)
+			} else {
+				r.NoError(err, "BLS12-381 %#x is not yet active before Yap", v.addr)
+			}
+		}
+	})
 }
 
 type testStateReader struct {

@@ -228,7 +228,8 @@ func newParams(
 		Origin:   executorAddr,
 		GasPrice: execution.GasPrice(),
 	}
-	if g.IsVanuatu(blkCtx.BlockHeight) {
+	fCtx, hasFCtx := protocol.GetFeatureCtx(ctx)
+	if g.IsVanuatu(blkCtx.BlockHeight) && (!hasFCtx || !fCtx.DisableBlobAndKZG) {
 		// enable BLOBHASH opcode
 		vmTxCtx.BlobHashes = execution.BlobHashes()
 		vmTxCtx.BlobFeeCap = execution.BlobGasFeeCap()
@@ -1113,6 +1114,9 @@ func SimulateExecution(
 			ExcessBlobGas:  protocol.CalcExcessBlobGasForHeight(g.Blockchain, bcCtx.Tip.Height+1, bcCtx.Tip.ExcessBlobGas, bcCtx.Tip.BlobGasUsed),
 		},
 	))
+	if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && len(ex.BlobHashes()) > 0 {
+		return nil, nil, errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled")
+	}
 	var (
 		retval  []byte
 		receipt *action.Receipt

@@ -1820,3 +1820,39 @@ func TestBlobTxSunsetWithRejectBlobTx(t *testing.T) {
 		}
 	}
 }
+
+func TestBlobTxSunsetStoreLookupAndWorkerRecheck(t *testing.T) {
+	r := require.New(t)
+	c := newBlobSunsetChain(t)
+	cfg := getActPoolCfg()
+	ap := c.newPoolWithCfg(t, cfg, blobSunsetStoreOption(t))
+	t.Cleanup(func() { r.NoError(ap.Stop(context.Background())) })
+
+	sk := identityset.PrivateKey(1)
+	blob := signSunsetBlob(t, sk, 1)
+	blobHash, err := blob.Hash()
+	r.NoError(err)
+
+	// Persist blob directly in store to simulate a failed store delete during eviction.
+	r.NoError(ap.store.Put(blob))
+	// Pre-sunset: still retrievable from store.
+	c.height = 4
+	got, err := ap.GetActionByHash(blobHash)
+	r.NoError(err)
+	r.NotNil(got)
+
+	// At sunset (next block == 6): GetActionByHash hides the stored blob.
+	c.height = 5
+	_, err = ap.GetActionByHash(blobHash)
+	r.ErrorIs(err, action.ErrNotFound)
+
+	// Under worker lock, putAction re-checks live sunset gate even if passed a stale pre-sunset ctx.
+	staleCtx := protocol.WithFeatureCtx(protocol.WithBlockCtx(
+		genesis.WithGenesisContext(context.Background(), c.g),
+		protocol.BlockCtx{BlockHeight: 5},
+	))
+	r.False(protocol.MustGetFeatureCtx(staleCtx).DisableBlobAndKZG)
+	w := ap.worker[ap.allocatedWorker(blob.SenderAddress())]
+	err = w.putAction(staleCtx, blob.SenderAddress().String(), blob, 1, big.NewInt(1e18))
+	r.ErrorIs(err, action.ErrInvalidAct)
+}

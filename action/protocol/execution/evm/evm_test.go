@@ -1013,3 +1013,24 @@ func TestSlotReaderUnsetSlot(t *testing.T) {
 	require.Equal(t, make([]byte, 32), got)
 	require.NoError(t, db.Error())
 }
+
+func TestBlobSunsetSimulation(t *testing.T) {
+	r := require.New(t)
+	g := genesis.TestDefault()
+	g.VanuatuBlockHeight = 1
+	g.ToBeEnabledBlockHeight = 6
+
+	// Tip is at sunset-1 (height 5) with no pre-populated FeatureCtx: SimulateExecution
+	// simulates block Tip.Height+1 == 6 (sunset) and must reject blob inputs.
+	ctx := genesis.WithGenesisContext(context.Background(), g)
+	ctx = protocol.WithBlockchainCtx(ctx, protocol.BlockchainCtx{
+		Tip: protocol.TipInfo{Height: 5, BaseFee: big.NewInt(action.InitialBaseFee)},
+	})
+
+	elp := (&action.EnvelopeBuilder{}).SetTxType(action.BlobTxType).SetChainID(1).
+		SetNonce(1).SetGasLimit(100000).SetDynamicGas(big.NewInt(1), big.NewInt(1)).
+		SetBlobTxData(uint256.NewInt(1), []common.Hash{{0x01}}, nil).
+		SetAction(action.NewExecution(identityset.Address(29).String(), big.NewInt(0), nil)).Build()
+	_, _, err := SimulateExecution(ctx, nil, identityset.Address(28), elp)
+	r.ErrorIs(err, action.ErrInvalidAct)
+}
