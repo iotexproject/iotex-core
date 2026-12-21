@@ -54,9 +54,10 @@ var PQKeyCmd = NewPQKeyCmd()
 // cmdOptions allows tests to inject lightweight scrypt parameters, password readers
 // or a faulty signer without exposing insecure flags on the CLI.
 type cmdOptions struct {
-	scrypt   ScryptConfig
-	promptFn func() (string, error)
-	signFn   signFunc // nil means SchemeSpec.Sign
+	scrypt    ScryptConfig
+	promptFn  func() (string, error)
+	signFn    signFunc       // nil means SchemeSpec.Sign
+	hostCheck hostCheckHooks // zero value means real CPU detection and signing
 }
 
 // NewPQKeyCmd constructs a fresh `pqkey` command tree with isolated flag state.
@@ -76,6 +77,7 @@ func newPQKeyCmdWithOptions(opts cmdOptions) *cobra.Command {
 		newInspectCmd(opts),
 		newSignCmd(opts),
 		newVerifyCmd(),
+		newHostCheckCmd(opts),
 	)
 	return root
 }

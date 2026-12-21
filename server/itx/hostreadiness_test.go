@@ -1,0 +1,35 @@
+// Copyright (c) 2026 IoTeX Foundation
+// This source code is provided 'as is' and no warranties are given as to title or non-infringement, merchantability
+// or fitness for purpose and, to the extent permitted by law, all liability for your use of the code is disclaimed.
+// This source code is governed by Apache License 2.0 that can be found in the LICENSE file.
+
+package itx
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/iotexproject/iotex-core/v2/config"
+)
+
+func TestIsConsensusParticipant(t *testing.T) {
+	const explicitKey = "82a1556b2dbd0e3615e367edf5d3b90ce04346ec4d12ed71f67c70920ef9ac90"
+	mk := func(scheme string, active bool, key string) config.Config {
+		cfg := config.Default
+		cfg.Consensus.Scheme = scheme
+		cfg.System.Active = active
+		cfg.Chain.ProducerPrivKey = key
+		return cfg
+	}
+	require.True(t, isConsensusParticipant(mk(config.RollDPoSScheme, true, explicitKey)))
+	// full node: RollDPoS but only the generated default key
+	require.False(t, isConsensusParticipant(mk(config.RollDPoSScheme, true, config.Default.Chain.ProducerPrivKey)))
+	require.False(t, isConsensusParticipant(mk(config.RollDPoSScheme, true, "")))
+	require.False(t, isConsensusParticipant(mk(config.RollDPoSScheme, false, explicitKey)))
+	require.False(t, isConsensusParticipant(mk(config.StandaloneScheme, true, explicitKey)))
+}
+
+func TestLogHostReadinessDoesNotPanic(t *testing.T) {
+	require.NotPanics(t, func() { LogHostReadiness(config.Default) })
+}
