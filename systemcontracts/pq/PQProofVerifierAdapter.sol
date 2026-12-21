@@ -13,16 +13,14 @@ pragma solidity 0.8.28;
 /// - Only reads calldata, performs pure keccak256/memory operations, and
 ///   STATICCALLs active stateless precompile 0x64000B.
 ///
-/// Wire format (IIP-64 §4.1, resolved_claim || proof):
-///   [0 : 1]                     k        = 32 (uint8)
-///   [1 : 2]                     m        = 32 (uint8)
-///   [2 : 34]                    key      = keccak256(uint16_be(algID) || keccak256(pk))
-///   [34 : 66]                   msg      = 32-byte resolved EIP-8141 sig_hash
-///   [66 : 68]                   algID    (uint16_be)
-///   [68 : 70]                   pkLen    (uint16_be)
-///   [70 : 70+pkLen]             pk
-///   [70+pkLen : 74+pkLen]       sigLen   (uint32_be)
-///   [74+pkLen : 74+pkLen+sigLen] sig
+/// Wire format (EIP-8141 hegota-devnet-0 64-byte claim || proof):
+///   [0 : 32]                    key      = keccak256(uint16_be(algID) || keccak256(pk))
+///   [32 : 64]                   msg      = 32-byte resolved EIP-8141 sig_hash
+///   [64 : 66]                   algID    (uint16_be)
+///   [66 : 68]                   pkLen    (uint16_be)
+///   [68 : 68+pkLen]             pk
+///   [68+pkLen : 72+pkLen]       sigLen   (uint32_be)
+///   [72+pkLen : 72+pkLen+sigLen] sig
 ///
 /// Reverts on any malformed input, key mismatch, or invalid signature.
 /// Returns empty output on valid signature (claim holds).
@@ -32,29 +30,23 @@ contract PQProofVerifierAdapter {
     fallback() external payable {
         assembly {
             let cdLen := calldatasize()
-            // Minimum length: 2 (k,m) + 32 (key) + 32 (msg) + 2 (algID) + 2 (pkLen) + 4 (sigLen) = 74
-            if lt(cdLen, 74) {
+            // Minimum length: 32 (key) + 32 (msg) + 2 (algID) + 2 (pkLen) + 4 (sigLen) = 72
+            if lt(cdLen, 72) {
                 revert(0, 0)
             }
 
-            let header := calldataload(0)
-            // k == 32 && m == 32 -> top 2 bytes must be 0x2020
-            if iszero(eq(shr(240, header), 0x2020)) {
-                revert(0, 0)
-            }
-
-            let claimedKey := calldataload(2)
+            let claimedKey := calldataload(0)
             // EIP-8141 requires non-zero claim key
             if iszero(claimedKey) {
                 revert(0, 0)
             }
 
-            let resolvedMsg := calldataload(34)
-            let algAndPkLen := shr(224, calldataload(66))
+            let resolvedMsg := calldataload(32)
+            let algAndPkLen := shr(224, calldataload(64))
             let algID := shr(16, algAndPkLen)
             let pkLen := and(algAndPkLen, 0xffff)
 
-            let sigLenOffset := add(70, pkLen)
+            let sigLenOffset := add(68, pkLen)
             if lt(cdLen, add(sigLenOffset, 4)) {
                 revert(0, 0)
             }
@@ -69,7 +61,7 @@ contract PQProofVerifierAdapter {
             // Copy pk into scratch memory to compute keccak256(pk), then verify
             // keccak256(uint16_be(algID) || keccak256(pk)) == claimedKey.
             let mem := 0x80
-            calldatacopy(mem, 70, pkLen)
+            calldatacopy(mem, 68, pkLen)
             let pkHash := keccak256(mem, pkLen)
 
             mstore(0x00, shl(240, algID))
@@ -108,7 +100,7 @@ contract PQProofVerifierAdapter {
             )
             mstore(p, word0)
             let pkDst := add(p, 25)
-            calldatacopy(pkDst, 70, pkLen)
+            calldatacopy(pkDst, 68, pkLen)
 
             let msgLenDst := add(pkDst, pkLen)
             mstore(msgLenDst, shl(224, 32))

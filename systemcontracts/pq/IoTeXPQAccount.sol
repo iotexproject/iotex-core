@@ -31,12 +31,21 @@ import "./PQVerifierLib.sol";
 ///   PoP, fail-closed ERC-1271 signature verification via `0x64000B`, and
 ///   self-only batched execution (`execute`/`executeBatch`).
 ///
-/// Scope note: EIP-8141 `validateFrame` (`HASCLAIM` + `APPROVE` opcodes) is
-/// intentionally deferred until Ethereum Hegotá freezes those opcode numbers
-/// and `iotexproject/go-ethereum` exposes them.
+/// - Supports EIP-8141 VERIFY-frame validation (`validateFrame`) via immutable
+///   `proofVerifier` (`PQProofVerifierAdapter`) and `frameOps` (`EIP8141FrameOps`
+///   executing `TXPARAM 0x08`, `HASCLAIM 0xb4`, and `APPROVE 0xaa`).
 contract IoTeXPQAccount {
+    address internal constant FRAME_TX_ENTRY_POINT =
+        0x00000000000000000000000000000000000000AA;
+
     bytes4 internal constant ERC1271_MAGICVALUE = 0x1626ba7e;
     bytes4 internal constant ERC1271_INVALID = 0xffffffff;
+
+    /// @notice Immutable trusted PQProofVerifierAdapter address checked by HASCLAIM.
+    address public immutable proofVerifier;
+
+    /// @notice Immutable stateless EIP-8141 opcode helper (TXPARAM/HASCLAIM/APPROVE).
+    address public immutable frameOps;
 
     bytes internal constant CTX_INIT = "IoTeX-PQ-Init-v1";
     bytes internal constant CTX_ROTATE = "IoTeX-PQ-Rotate-v1";
@@ -87,6 +96,9 @@ contract IoTeXPQAccount {
     );
 
     error OnlySelf();
+    error OnlyEntryPoint();
+    error FrameValidationNotConfigured();
+    error InvalidApproveScope();
     error AlreadyInitialized();
     error NotInitialized();
     error ExpiredDeadline();
@@ -108,7 +120,11 @@ contract IoTeXPQAccount {
     /// @notice Deploys either an uninitialized singleton implementation
     /// (`primary.algID == 0`, compatible with `CREATE2`) or an atomically
     /// initialized standalone `CREATE` native PQ account (`primary.algID != 0`).
+    /// `_proofVerifier` and `_frameOps` may both be zero when EIP-8141 frame
+    /// validation is not configured, or both non-zero to enable `validateFrame`.
     constructor(
+        address _proofVerifier,
+        address _frameOps,
         KeySpec memory primary,
         KeySpec memory secondary,
         bool lockHybridPolicy,
@@ -116,6 +132,11 @@ contract IoTeXPQAccount {
         bytes memory primaryPopSig,
         bytes memory secondaryPopSig
     ) {
+        if ((_proofVerifier == address(0)) != (_frameOps == address(0))) {
+            revert InvalidConstructorArgs();
+        }
+        proofVerifier = _proofVerifier;
+        frameOps = _frameOps;
         if (primary.algID == 0) {
             if (
                 secondary.algID != 0 ||
@@ -559,6 +580,62 @@ contract IoTeXPQAccount {
         returns (bytes memory pk1, bytes memory sig1, bytes memory pk2, bytes memory sig2)
     {
         return abi.decode(signature, (bytes, bytes, bytes, bytes));
+    }
+
+    // -------------------------------------------------------------------------
+    // EIP-8141 VERIFY Frame Validation (HASCLAIM + APPROVE)
+    // -------------------------------------------------------------------------
+
+    /// @notice Validates an EIP-8141 Type 0x06 transaction in a VERIFY frame.
+    /// Checks HASCLAIM against the immutable `proofVerifier` for the account's
+    /// configured PQ key (and secondary Core Hash Anchor if hybrid), then
+    /// executes APPROVE(scope) via `DELEGATECALL` into immutable `frameOps`.
+    function validateFrame(uint8 scope) external {
+        if (msg.sender != FRAME_TX_ENTRY_POINT) revert OnlyEntryPoint();
+        if (proofVerifier == address(0) || frameOps == address(0)) {
+            revert FrameValidationNotConfigured();
+        }
+        if (scope == 0 || scope > 3) revert InvalidApproveScope();
+
+        AccountStorage storage s = _storage();
+        if (s.primaryAlgID == 0) revert NotInitialized();
+
+        bytes32 sigHash = _txSigHash();
+        bytes32 verifierClaim = bytes32(uint256(uint160(proofVerifier)));
+        if (!_hasClaim(verifierClaim, s.primaryKeyHash, sigHash)) {
+            revert InvalidSignature();
+        }
+        if (s.secondaryAlgID != 0) {
+            if (!_hasClaim(verifierClaim, s.secondaryKeyHash, sigHash)) {
+                revert InvalidSignature();
+            }
+        }
+        _approve(scope);
+    }
+
+    function _txSigHash() internal returns (bytes32 sigHash) {
+        (bool ok, bytes memory ret) = frameOps.delegatecall(hex"01");
+        if (!ok || ret.length != 32) revert InvalidSignature();
+        assembly ("memory-safe") {
+            sigHash := mload(add(ret, 32))
+        }
+    }
+
+    function _hasClaim(bytes32 verifierClaim, bytes32 keyHash, bytes32 msgHash) internal returns (bool) {
+        (bool ok, bytes memory ret) = frameOps.delegatecall(
+            abi.encodePacked(uint8(0x02), verifierClaim, keyHash, msgHash)
+        );
+        if (!ok || ret.length != 32) return false;
+        uint256 flag;
+        assembly ("memory-safe") {
+            flag := mload(add(ret, 32))
+        }
+        return flag == 1;
+    }
+
+    function _approve(uint8 scope) internal {
+        (bool ok, ) = frameOps.delegatecall(abi.encodePacked(uint8(0x03), scope));
+        if (!ok) revert InvalidSignature();
     }
 
     // -------------------------------------------------------------------------
