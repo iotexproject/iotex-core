@@ -558,6 +558,7 @@ func (p *agent) BroadcastOutbound(ctx context.Context, msg proto.Message) (err e
 		return
 	}
 	p.qosMetrics.updateSendBroadcast(t, true)
+	recordTraffic(trafficBroadcast, trafficOut, msgType, len(data))
 	return
 }
 
@@ -633,6 +634,7 @@ func (p *agent) UnicastOutbound(ctx context.Context, peer peer.AddrInfo, msg pro
 		return
 	}
 	p.qosMetrics.updateSendUnicast(peerName, t, true)
+	recordTraffic(trafficUnicast, trafficOut, msgType, len(data))
 	return
 }
 
@@ -724,16 +726,27 @@ func validEnvelopeSize(envelope proto.Message, timestamp *timestamppb.Timestamp,
 
 // validateBroadcast attributes bans to the authenticated publisher, not the forwarding peer.
 func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.Message, selfID string, allowType func(iotexrpc.MessageType) bool) (res pubsub.ValidationResult) {
+	var (
+		broadcast iotexrpc.BroadcastMsg
+		// Inbound traffic is counted here, before it is validated, so that
+		// rejected traffic shows up too. Only this node's own messages,
+		// counted as outbound, are skipped.
+		fromSelf bool
+	)
 	defer func() {
 		if r := recover(); r != nil {
 			log.L().Error("panic recovered in broadcast validator", zap.Any("panic", r), zap.String("peer", pid.String()), zap.Stack("stack"))
 			res = pubsub.ValidationReject
 		}
+		if !fromSelf {
+			// MsgType is still unset (other) if decoding failed or was
+			// skipped. GetData is nil-safe, unlike msg.Data.
+			recordTraffic(trafficBroadcast, trafficIn, broadcast.MsgType, len(msg.GetData()))
+		}
 	}()
 	if p.isPeerBlocked(msg.GetFrom().String()) {
 		return pubsub.ValidationReject
 	}
-	var broadcast iotexrpc.BroadcastMsg
 	if err := proto.Unmarshal(msg.Data, &broadcast); err != nil {
 		log.L().Debug("error when unmarshaling broadcast message", zap.Error(err))
 		return pubsub.ValidationReject
@@ -759,6 +772,7 @@ func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.
 		}
 	}
 	if pid.String() == selfID {
+		fromSelf = true
 		return pubsub.ValidationAccept
 	}
 	pMsg, err := goproto.TypifyRPCMsg(broadcast.MsgType, broadcast.MsgBody)
@@ -814,6 +828,9 @@ func (p *agent) handleUnicastInbound(ctx context.Context, peerInfo peer.AddrInfo
 		// unicast.MsgType is still unvalidated on the error paths below
 		label := msgTypeLabel(unicast.MsgType)
 		_p2pMsgCounter.WithLabelValues("unicast", label, "in", status).Inc()
+		// counted before validation, like inbound broadcasts; MsgType is
+		// unset (other) if the message was dropped before decoding
+		recordTraffic(trafficUnicast, trafficIn, unicast.MsgType, len(data))
 		_p2pMsgLatency.WithLabelValues("unicast", label, status).Observe(float64(latency))
 	}()
 	if p.isPeerBlocked(peerID) {
