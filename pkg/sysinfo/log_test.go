@@ -16,9 +16,9 @@ import (
 
 func TestLogStartup(t *testing.T) {
 	amd := func(sha bool) HostInfo {
-		return Analyze(Features{GOOS: "linux", GOARCH: "amd64", NumCPU: 2, ProbeOK: true, X86SHA: sha})
+		return Analyze(Features{GOOS: "linux", GOARCH: "amd64", NumCPU: 2, X86Probe: true, X86AVX: true, X86SSE41: true, X86SSSE3: true, X86SHA: sha})
 	}
-	unknown := Analyze(Features{GOOS: "linux", GOARCH: "arm64", NumCPU: 2})
+	unknown := Analyze(Features{GOOS: "linux", GOARCH: "arm64", NumCPU: 2}) // OS probe failed
 	cases := []struct {
 		name        string
 		info        HostInfo

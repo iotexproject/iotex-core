@@ -12,6 +12,10 @@
 // golang.org/x/sys/cpu has no x86 SHA field (cpu.X86.HasSHA does not exist as
 // of v0.51.0), so sha_ni comes from klauspost/cpuid/v2, which is already a
 // dependency of the node through libp2p and runs CPUID directly.
+//
+// The sha2_accel verdict is not just "the CPU has a SHA flag": it follows the
+// back end the Go 1.26 standard library actually selects for SHA-256 (which is
+// what SLH-DSA-SHA2 signing uses), see Analyze.
 package sysinfo
 
 import (
@@ -41,53 +45,72 @@ const (
 const Advice = "choose a host with SHA-2 CPU instructions (x86-64 with SHA-NI such as AMD Zen or Intel Ice Lake and newer, " +
 	"or ARMv8 with the SHA2 extension such as AWS Graviton or Apple silicon)"
 
-// Features is the raw capability input. Detect fills it from
-// golang.org/x/sys/cpu; tests inject their own values.
+// Features is the raw capability input. CurrentFeatures fills it from the
+// running process; tests inject their own values.
 type Features struct {
 	GOOS   string
 	GOARCH string
+	// NumCPU is the number of logical CPUs usable by the process (runtime.NumCPU).
 	NumCPU int
-	// ProbeOK reports whether the arm64 feature read evidently worked. It is
-	// derived from cpu.ARM64.HasASIMD, which every arm64 CPU has and every
-	// successful probe sets; false means the OS interface (HWCAP, sysctl, ...)
-	// could not be read, so absent flags are not evidence of absent hardware.
-	// (cpu.Initialized cannot be used: it stays false on a successful read.)
-	ProbeOK   bool
-	X86SHA    bool
-	X86AVX2   bool
-	ARM64SHA2 bool
-	ARM64SHA3 bool
+
+	// X86Probe reports whether CPUID actually ran. It is false for builds
+	// without the assembly implementation (noasm), where every x86 flag reads
+	// as absent although nothing was probed.
+	X86Probe bool
+	X86SHA   bool
+	X86AVX   bool
+	X86AVX2  bool
+	X86SSE41 bool
+	X86SSSE3 bool
+
+	// ARM64ASIMD is cpu.ARM64.HasASIMD. Every arm64 CPU has it and every
+	// successful OS probe sets it, so on platforms that probe the OS at run time
+	// (Linux, BSDs) false means the probe failed. (cpu.Initialized cannot serve
+	// here: it stays false after a successful HWCAP read.)
+	ARM64ASIMD bool
+	ARM64SHA2  bool
+	ARM64SHA3  bool
 }
 
-// HostInfo is the detection result. The JSON field names are stable.
+// HostInfo is the detection result. The JSON field names are stable. Each flag
+// is the raw CPU capability; SHA2Accel is the derived verdict.
 type HostInfo struct {
-	OS     string `json:"os"`
-	Arch   string `json:"arch"`
-	NumCPU int    `json:"num_cpu"`
-	// SHANI is x86 SHA extensions (sha_ni).
+	OS   string `json:"os"`
+	Arch string `json:"arch"`
+	// NumCPU is the number of logical CPUs available to the process (runtime.NumCPU),
+	// not physical cores: on SMT hosts it is up to twice the core count.
+	NumCPU int `json:"num_cpu"`
+	// SHANI is the x86 SHA extensions flag (sha_ni) as reported by CPUID.
 	SHANI Support `json:"sha_ni"`
-	// AVX2 is x86 AVX2.
+	// AVX2 is the x86 AVX2 flag.
 	AVX2 Support `json:"avx2"`
-	// ARMSHA2 is the ARMv8 SHA-256 instructions (sha2).
+	// ARMSHA2 is the ARMv8 SHA-256 instruction flag (sha2).
 	ARMSHA2 Support `json:"arm_sha2"`
-	// ARMSHA3 is the ARMv8.2 SHA-3 instructions (sha3).
+	// ARMSHA3 is the ARMv8.2 SHA-3 instruction flag (sha3). On macOS "no" cannot
+	// be told apart from a failed sysctl, so it is reported as unknown.
 	ARMSHA3 Support `json:"arm_sha3"`
-	// SHA2Accel is the overall verdict: whether SHA-256 runs on dedicated CPU
-	// instructions (sha_ni on amd64, sha2 on arm64).
-	SHA2Accel Support `json:"sha2_accel"`
+	// SHA2Accel is the overall verdict: whether the Go standard library will run
+	// SHA-256 on dedicated CPU instructions on this host. It can be "no" even when
+	// the raw flag is "yes"; SHA2AccelNote then says why.
+	SHA2Accel     Support `json:"sha2_accel"`
+	SHA2AccelNote string  `json:"sha2_accel_note,omitempty"`
 }
 
 // CurrentFeatures reads the capabilities of the running process's CPU.
 func CurrentFeatures() Features {
 	return Features{
-		GOOS:      runtime.GOOS,
-		GOARCH:    runtime.GOARCH,
-		NumCPU:    runtime.NumCPU(),
-		ProbeOK:   runtime.GOARCH != "arm64" || cpu.ARM64.HasASIMD,
-		X86SHA:    runtime.GOARCH == "amd64" && cpuid.CPU.Supports(cpuid.SHA),
-		X86AVX2:   cpu.X86.HasAVX2,
-		ARM64SHA2: cpu.ARM64.HasSHA2,
-		ARM64SHA3: cpu.ARM64.HasSHA3,
+		GOOS:       runtime.GOOS,
+		GOARCH:     runtime.GOARCH,
+		NumCPU:     runtime.NumCPU(),
+		X86Probe:   runtime.GOARCH == "amd64" && cpuid.CPU.VendorString != "",
+		X86SHA:     runtime.GOARCH == "amd64" && cpuid.CPU.Supports(cpuid.SHA),
+		X86AVX:     cpu.X86.HasAVX,
+		X86AVX2:    cpu.X86.HasAVX2,
+		X86SSE41:   cpu.X86.HasSSE41,
+		X86SSSE3:   cpu.X86.HasSSSE3,
+		ARM64ASIMD: cpu.ARM64.HasASIMD,
+		ARM64SHA2:  cpu.ARM64.HasSHA2,
+		ARM64SHA3:  cpu.ARM64.HasSHA3,
 	}
 }
 
@@ -103,12 +126,31 @@ func yesNo(b bool) Support {
 	return No
 }
 
+// goUsesARMSHA2 reports whether Go 1.26's internal/cpu fills ARM64.HasSHA2 on
+// goos, which is what makes crypto/sha256 take the hardware path. Elsewhere
+// (notably windows/arm64) it never does, even though x/sys/cpu can see the flag.
+func goUsesARMSHA2(goos string) bool {
+	switch goos {
+	case "linux", "android", "freebsd", "openbsd", "darwin":
+		return true
+	}
+	return false
+}
+
 // Analyze turns raw features into a report. It is pure.
 //
-// amd64 is probed with CPUID, which is reliable on every OS. arm64 is read
-// from the OS (HWCAP on Linux, sysctl on macOS, IsProcessorFeaturePresent on
-// Windows); on platforms where that read can fail, ProbeOK=false yields
-// Unknown instead of a false "no". Other architectures are Unknown.
+// amd64: CPUID is reliable on every OS. Go 1.26 selects its SHA-NI SHA-256
+// back end only if the CPU has SHA, AVX, SSE4.1 and SSSE3, so a VM that keeps
+// the SHA bit but masks AVX gets sha_ni=yes and sha2_accel=no. Builds without
+// the CPUID assembly (noasm) are unknown.
+//
+// arm64: flags come from the OS (HWCAP on Linux, sysctl on macOS,
+// IsProcessorFeaturePresent on Windows). macOS and Windows set the baseline
+// themselves, so their SHA2 flag is always trustworthy; elsewhere a clear ASIMD
+// flag means the probe failed and the SHA flags are unknown. Go does not use
+// ARM SHA2 on every OS (see goUsesARMSHA2), which makes sha2_accel "no".
+//
+// Other architectures are unknown.
 func Analyze(f Features) HostInfo {
 	h := HostInfo{
 		OS:        f.GOOS,
@@ -122,17 +164,45 @@ func Analyze(f Features) HostInfo {
 	}
 	switch f.GOARCH {
 	case "amd64":
-		h.SHANI = yesNo(f.X86SHA)
 		h.AVX2 = yesNo(f.X86AVX2)
-		h.SHA2Accel = h.SHANI
+		if !f.X86Probe {
+			h.SHANI = Unknown
+			h.SHA2AccelNote = "CPUID is not available in this build, so SHA-NI cannot be detected"
+			break
+		}
+		h.SHANI = yesNo(f.X86SHA)
+		switch {
+		case !f.X86SHA:
+			h.SHA2Accel = No
+		case f.X86AVX && f.X86SSE41 && f.X86SSSE3:
+			h.SHA2Accel = Yes
+		default:
+			h.SHA2Accel = No
+			h.SHA2AccelNote = "CPU reports SHA-NI but Go's SHA-256 also requires AVX, SSE4.1 and SSSE3, which are missing (typical of a restricted VM CPU model)"
+		}
 	case "arm64":
-		if !f.ProbeOK {
-			h.ARMSHA2, h.ARMSHA3, h.SHA2Accel = Unknown, Unknown, Unknown
+		reliable := f.GOOS == "darwin" || f.GOOS == "windows" || f.ARM64ASIMD
+		if !reliable {
+			h.ARMSHA2, h.ARMSHA3 = Unknown, Unknown
+			h.SHA2AccelNote = "the OS did not report CPU features, so ARM SHA flags are unknown"
 			break
 		}
 		h.ARMSHA2 = yesNo(f.ARM64SHA2)
 		h.ARMSHA3 = yesNo(f.ARM64SHA3)
-		h.SHA2Accel = h.ARMSHA2
+		if f.GOOS == "darwin" && !f.ARM64SHA3 {
+			h.ARMSHA3 = Unknown
+		}
+		switch {
+		case !f.ARM64SHA2:
+			h.SHA2Accel = No
+		case !goUsesARMSHA2(f.GOOS):
+			h.SHA2Accel = No
+			h.SHA2AccelNote = "CPU reports ARM SHA2 but Go 1.26's standard library does not use it on " + f.GOOS + "/arm64, so SHA-256 runs in generic code"
+		default:
+			h.SHA2Accel = Yes
+		}
+	default:
+		h.SHA2AccelNote = "SHA-2 acceleration is not probed on " + f.GOARCH
 	}
 	return h
 }

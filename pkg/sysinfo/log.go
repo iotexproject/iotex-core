@@ -28,6 +28,9 @@ func LogStartup(l *zap.Logger, h HostInfo, consensusParticipant bool) {
 		zap.String("armSHA3", string(h.ARMSHA3)),
 		zap.Bool("consensusParticipant", consensusParticipant),
 	}
+	if h.SHA2AccelNote != "" {
+		fields = append(fields, zap.String("sha2AccelNote", h.SHA2AccelNote))
+	}
 	if consensusParticipant && h.SHA2Accel == No {
 		l.Warn("Host CPU has no SHA-2 hardware acceleration; post-quantum hash-based signing will be slow. "+
 			"Recommendation: "+Advice, fields...)
