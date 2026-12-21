@@ -1724,6 +1724,13 @@ func (core *coreService) getGravityChainStartHeight(epochHeight uint64) (uint64,
 	return gravityChainStartHeight, nil
 }
 
+func senderAddressString(selp *action.SealedEnvelope) string {
+	if sender := selp.SenderAddress(); sender != nil {
+		return sender.String()
+	}
+	return ""
+}
+
 func (core *coreService) committedAction(selp *action.SealedEnvelope, blkHash hash.Hash256, blkHeight uint64) (*iotexapi.ActionInfo, error) {
 	actHash, err := selp.Hash()
 	if err != nil {
@@ -1733,10 +1740,7 @@ func (core *coreService) committedAction(selp *action.SealedEnvelope, blkHash ha
 	if err != nil {
 		return nil, err
 	}
-	senderStr := ""
-	if sender := selp.SenderAddress(); sender != nil {
-		senderStr = sender.String()
-	}
+	senderStr := senderAddressString(selp)
 	receipts, err := core.dao.GetReceipts(blkHeight)
 	if err != nil {
 		return nil, err
@@ -1776,16 +1780,12 @@ func (core *coreService) actionToApiProto(selp *action.SealedEnvelope) (*iotexap
 			return nil, err
 		}
 	}
-	senderStr := ""
-	if sender := selp.SenderAddress(); sender != nil {
-		senderStr = sender.String()
-	}
 	return &iotexapi.ActionInfo{
 		Action:    selp.Proto(),
 		ActHash:   hex.EncodeToString(actHash[:]),
 		BlkHash:   hex.EncodeToString(hash.ZeroHash256[:]),
 		BlkHeight: 0,
-		Sender:    senderStr,
+		Sender:    senderAddressString(selp),
 		Timestamp: nil,
 		Index:     0,
 	}, nil
@@ -1886,17 +1886,13 @@ func (core *coreService) reverseActionsInBlockWithContext(ctx context.Context, b
 			continue
 		}
 		gas := new(big.Int).Mul(selp.GasPrice(), big.NewInt(int64(receipt.GasConsumed)))
-		senderStr := ""
-		if sender := selp.SenderAddress(); sender != nil {
-			senderStr = sender.String()
-		}
 		act := &iotexapi.ActionInfo{
 			Action:    selp.Proto(),
 			ActHash:   hex.EncodeToString(actHash[:]),
 			BlkHash:   blkHash,
 			Timestamp: blk.Header.BlockHeaderCoreProto().Timestamp,
 			BlkHeight: blkHeight,
-			Sender:    senderStr,
+			Sender:    senderAddressString(selp),
 			GasFee:    gas.String(),
 			Index:     uint32(idx),
 		}
