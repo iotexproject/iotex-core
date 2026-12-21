@@ -414,6 +414,7 @@ func (p *agent) Start(ctx context.Context) (err error) {
 			if closeErr := host.Close(); closeErr != nil {
 				log.L().Warn("error when closing Agent host", zap.Error(closeErr))
 			}
+			_unicastStatsHost.CompareAndSwap(host, nil)
 			p.host = nil
 			p.bootNodeAddr = nil
 			p.reconnectTask = nil
@@ -492,6 +493,8 @@ func (p *agent) Start(ctx context.Context) (err error) {
 	}
 	host.JoinOverlay()
 	p.host = host
+	// one agent per node process; with several, the last started is exported
+	_unicastStatsHost.Store(host)
 
 	// connect to bootstrap nodes
 	if err := p.connectBootNode(ctx); err != nil {
@@ -520,6 +523,7 @@ func (p *agent) Stop(ctx context.Context) error {
 			return err
 		}
 	}
+	_unicastStatsHost.CompareAndSwap(p.host, nil)
 	if err := p.host.Close(); err != nil {
 		return errors.Wrap(err, "error when closing Agent host")
 	}

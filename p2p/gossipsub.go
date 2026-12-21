@@ -13,20 +13,38 @@ import (
 
 // Bounds on the GossipSub overrides in Config.GossipSub. go-p2p checks that
 // the combination is a valid mesh; these bound what an operator may ask for.
+// History is fixed at the go-libp2p-pubsub v0.18.0 defaults: HistoryLength=5
+// and HistoryGossip=3 heartbeats.
 const (
-	// _maxGossipSubDegree caps D, Dlo, Dhi, Dout and Dlazy. Every broadcast is
-	// pushed in full to about D mesh peers (up to Dhi before the heartbeat
-	// prunes), so the outbound bytes of each message grow linearly with it. 32
-	// is 2.7x the default Dhi of 12 and above the default MaxPeers of 30, past
-	// which a mesh cannot fill anyway.
-	_maxGossipSubDegree = 32
-	// A heartbeat drives mesh repair and IHAVE emission. Peers can fetch a
-	// missed message with IWANT for 5 heartbeats (3 of which are advertised),
-	// so 250ms keeps that window above 1s for WAN round trips and runs the
-	// heartbeat at most 4 times per second. 10s keeps mesh repair within 4
-	// blocks at a 2.5s block interval.
-	_minGossipSubHeartbeat = 250 * time.Millisecond
-	_maxGossipSubHeartbeat = 10 * time.Second
+	// _maxGossipSubDegree caps D, Dlo, Dhi, Dout and Dlazy.
+	//
+	// Every new message is pushed in full to every mesh peer, so the
+	// bandwidth of a broadcast scales with the mesh size. Neither Dhi nor
+	// maxPeers is a hard limit on that: the heartbeat prunes a mesh above Dhi
+	// back to D, but between heartbeats GRAFTs from peers this node dialed
+	// are accepted even at Dhi, and maxPeers is only the discovery target
+	// (connections are bounded by the connection manager, 500 by default).
+	// The cap therefore bounds the steady-state fan-out, not every transient.
+	//
+	// go-libp2p-pubsub v0.18.0 also asks for IDontWantMessageThreshold
+	// (1 KiB, not configurable here) to exceed Dhi times the message ID
+	// size, or small messages could be amplified into larger IDONTWANTs to
+	// every mesh peer. A message ID is the publisher's peer ID plus an 8-byte
+	// sequence number, 46 bytes with the Ed25519 IDs go-p2p uses:
+	// 16 x 46 = 736 < 1024, while 23 x 46 = 1058 would not satisfy it.
+	// 16 is 2.7x the default D and 1.33x the default Dhi.
+	_maxGossipSubDegree = 16
+	// The heartbeat sets how long full messages stay in the message cache
+	// (HistoryLength x heartbeat, with no byte limit), how long a peer can
+	// fetch a message with IWANT after its last IHAVE (2 heartbeats), and
+	// how often the per-peer IHAVE and IDONTWANT quotas reset.
+	//
+	// 500ms keeps the IWANT window at 1s or more, above WAN round trips
+	// plus queuing, and at most doubles the quota reset rate. 2s keeps the
+	// cache to 10s of traffic, at most double the default 5s, and repairs
+	// the mesh within one 2.5s block interval.
+	_minGossipSubHeartbeat = 500 * time.Millisecond
+	_maxGossipSubHeartbeat = 2 * time.Second
 )
 
 // ValidateGossipSub checks the GossipSub overrides of cfg. Unset fields keep

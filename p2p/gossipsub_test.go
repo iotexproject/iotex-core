@@ -7,12 +7,16 @@ package p2p
 
 import (
 	"context"
+	"crypto/rand"
 	"math"
 	"net"
 	"strconv"
 	"testing"
 	"time"
 
+	pubsub "github.com/libp2p/go-libp2p-pubsub"
+	"github.com/libp2p/go-libp2p/core/crypto"
+	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -55,9 +59,9 @@ func TestValidateGossipSubAccepts(t *testing.T) {
 		{},
 		{D: gsInt(6), Dlo: gsInt(4), Dhi: gsInt(8)},
 		{D: gsInt(4), Dlo: gsInt(3), Dhi: gsInt(6), Dout: gsInt(1), Dlazy: gsInt(3)},
-		{D: gsInt(32), Dlo: gsInt(32), Dhi: gsInt(32), Dout: gsInt(15), Dlazy: gsInt(32)},
-		{HeartbeatInterval: gsDur(250 * time.Millisecond)},
-		{HeartbeatInterval: gsDur(10 * time.Second)},
+		{D: gsInt(16), Dlo: gsInt(16), Dhi: gsInt(16), Dout: gsInt(7), Dlazy: gsInt(16)},
+		{HeartbeatInterval: gsDur(500 * time.Millisecond)},
+		{HeartbeatInterval: gsDur(2 * time.Second)},
 		{Dlazy: gsInt(1)},
 	} {
 		require.NoError(t, ValidateGossipSub(gsConfig(p)), "%+v", p)
@@ -70,12 +74,12 @@ func TestValidateGossipSubRejects(t *testing.T) {
 		params p2p.GossipSubParams
 		errMsg string
 	}{
-		{"d zero", p2p.GossipSubParams{D: gsInt(0)}, "network.gossipSub.d=0 is out of range [1, 32]"},
-		{"d negative", p2p.GossipSubParams{D: gsInt(-6)}, "network.gossipSub.d=-6 is out of range [1, 32]"},
+		{"d zero", p2p.GossipSubParams{D: gsInt(0)}, "network.gossipSub.d=0 is out of range [1, 16]"},
+		{"d negative", p2p.GossipSubParams{D: gsInt(-6)}, "network.gossipSub.d=-6 is out of range [1, 16]"},
 		{"dlo zero", p2p.GossipSubParams{Dlo: gsInt(0)}, "network.gossipSub.dlo=0 is out of range"},
 		{"dhi negative", p2p.GossipSubParams{Dhi: gsInt(-1)}, "network.gossipSub.dhi=-1 is out of range"},
-		{"dout negative", p2p.GossipSubParams{Dout: gsInt(-1)}, "network.gossipSub.dout=-1 is out of range [0, 32]"},
-		{"dlazy zero", p2p.GossipSubParams{Dlazy: gsInt(0)}, "network.gossipSub.dlazy=0 is out of range [1, 32]"},
+		{"dout negative", p2p.GossipSubParams{Dout: gsInt(-1)}, "network.gossipSub.dout=-1 is out of range [0, 16]"},
+		{"dlazy zero", p2p.GossipSubParams{Dlazy: gsInt(0)}, "network.gossipSub.dlazy=0 is out of range [1, 16]"},
 		{"dlo above d", p2p.GossipSubParams{D: gsInt(6), Dlo: gsInt(7), Dhi: gsInt(8)}, "Dlo=7 must not exceed D=6"},
 		{"dlo above default d", p2p.GossipSubParams{Dlo: gsInt(7)}, "Dlo=7 must not exceed D=6"},
 		{"d above dhi", p2p.GossipSubParams{D: gsInt(9), Dlo: gsInt(4), Dhi: gsInt(8)}, "D=9 must not exceed Dhi=8"},
@@ -83,20 +87,37 @@ func TestValidateGossipSubRejects(t *testing.T) {
 		{"dhi below dscore", p2p.GossipSubParams{D: gsInt(3), Dlo: gsInt(2), Dhi: gsInt(3), Dout: gsInt(0)}, "Dhi=3 must be at least Dscore=4"},
 		{"dout not below dlo", p2p.GossipSubParams{D: gsInt(10), Dlo: gsInt(3), Dhi: gsInt(12), Dout: gsInt(3)}, "Dout=3 must be less than Dlo=3"},
 		{"dout not below d/2", p2p.GossipSubParams{D: gsInt(4), Dlo: gsInt(3), Dhi: gsInt(8)}, "Dout=2 must be less than D/2=2"},
-		{"dout above cap", p2p.GossipSubParams{Dout: gsInt(33)}, "network.gossipSub.dout=33 is out of range"},
-		{"d huge", p2p.GossipSubParams{D: gsInt(1000), Dhi: gsInt(1000)}, "network.gossipSub.d=1000 is out of range [1, 32]"},
+		{"dout above cap", p2p.GossipSubParams{Dout: gsInt(17)}, "network.gossipSub.dout=17 is out of range"},
+		{"d above cap", p2p.GossipSubParams{D: gsInt(17), Dhi: gsInt(17)}, "network.gossipSub.d=17 is out of range [1, 16]"},
+		{"dhi above cap", p2p.GossipSubParams{Dhi: gsInt(17)}, "network.gossipSub.dhi=17 is out of range [1, 16]"},
+		{"d huge", p2p.GossipSubParams{D: gsInt(1000), Dhi: gsInt(1000)}, "network.gossipSub.d=1000 is out of range [1, 16]"},
 		{"dhi max int", p2p.GossipSubParams{Dhi: gsInt(math.MaxInt)}, "network.gossipSub.dhi=" + strconv.Itoa(math.MaxInt) + " is out of range"},
-		{"dlazy above cap", p2p.GossipSubParams{Dlazy: gsInt(33)}, "network.gossipSub.dlazy=33 is out of range"},
-		{"heartbeat zero", p2p.GossipSubParams{HeartbeatInterval: gsDur(0)}, "network.gossipSub.heartbeatInterval=0s is out of range [250ms, 10s]"},
+		{"dlazy above cap", p2p.GossipSubParams{Dlazy: gsInt(17)}, "network.gossipSub.dlazy=17 is out of range"},
+		{"heartbeat zero", p2p.GossipSubParams{HeartbeatInterval: gsDur(0)}, "network.gossipSub.heartbeatInterval=0s is out of range [500ms, 2s]"},
 		{"heartbeat negative", p2p.GossipSubParams{HeartbeatInterval: gsDur(-time.Second)}, "heartbeatInterval=-1s is out of range"},
-		{"heartbeat too short", p2p.GossipSubParams{HeartbeatInterval: gsDur(100 * time.Millisecond)}, "heartbeatInterval=100ms is out of range"},
-		{"heartbeat too long", p2p.GossipSubParams{HeartbeatInterval: gsDur(time.Minute)}, "heartbeatInterval=1m0s is out of range"},
+		{"heartbeat 1ns", p2p.GossipSubParams{HeartbeatInterval: gsDur(time.Nanosecond)}, "heartbeatInterval=1ns is out of range"},
+		{"heartbeat too short", p2p.GossipSubParams{HeartbeatInterval: gsDur(499 * time.Millisecond)}, "heartbeatInterval=499ms is out of range"},
+		{"heartbeat too long", p2p.GossipSubParams{HeartbeatInterval: gsDur(2*time.Second + 1)}, "heartbeatInterval=2.000000001s is out of range"},
 		{"heartbeat max", p2p.GossipSubParams{HeartbeatInterval: gsDur(math.MaxInt64)}, "is out of range"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.ErrorContains(t, ValidateGossipSub(gsConfig(tc.params)), tc.errMsg)
 		})
 	}
+}
+
+// The degree cap keeps go-libp2p-pubsub's advice for IDONTWANT: the
+// threshold must exceed Dhi times the message ID size, here an Ed25519 peer
+// ID (what go-p2p hosts use) plus an 8-byte sequence number.
+func TestGossipSubDegreeCapIDontWant(t *testing.T) {
+	r := require.New(t)
+	_, pub, err := crypto.GenerateEd25519Key(rand.Reader)
+	r.NoError(err)
+	id, err := peer.IDFromPublicKey(pub)
+	r.NoError(err)
+	msgIDSize := len(id) + 8
+	r.Equal(46, msgIDSize)
+	r.Less(_maxGossipSubDegree*msgIDSize, pubsub.GossipSubIDontWantMessageThreshold)
 }
 
 // The agent refuses to start with invalid overrides even when config

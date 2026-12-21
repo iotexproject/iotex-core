@@ -360,4 +360,4 @@ replace github.com/anacrolix/go-libutp => github.com/anacrolix/go-libutp v0.0.0-
 
 // Temporary: iotexproject/go-p2p#54 (WithGossipSubParams). Replace with the
 // go-p2p release tag before merging.
-replace github.com/iotexproject/go-p2p => github.com/envestcc/go-p2p v0.0.0-20261221070552-d0dc7eae0372
+replace github.com/iotexproject/go-p2p => github.com/envestcc/go-p2p v0.0.0-20261221075932-8de48f83aa00

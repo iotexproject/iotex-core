@@ -656,13 +656,18 @@ func TestNetworkGossipSubFromYAML(t *testing.T) {
 		name, yaml, errMsg string
 	}{
 		// an explicit zero is a value, not "unset"
-		{"d zero", "    d: 0\n", "network.gossipSub.d=0 is out of range [1, 32]"},
+		{"d zero", "    d: 0\n", "network.gossipSub.d=0 is out of range [1, 16]"},
 		{"d negative", "    d: -1\n", "network.gossipSub.d=-1 is out of range"},
 		{"dlo above d", "    d: 6\n    dlo: 7\n    dhi: 8\n", "Dlo=7 must not exceed D=6"},
 		{"d above dhi", "    d: 9\n    dlo: 4\n    dhi: 8\n", "D=9 must not exceed Dhi=8"},
 		{"dout not below d/2", "    d: 4\n    dlo: 3\n    dhi: 8\n", "Dout=2 must be less than D/2=2"},
-		{"d too large", "    d: 100\n    dhi: 100\n", "network.gossipSub.d=100 is out of range [1, 32]"},
+		{"d too large", "    d: 100\n    dhi: 100\n", "network.gossipSub.d=100 is out of range [1, 16]"},
 		{"heartbeat zero", "    heartbeatInterval: 0s\n", "network.gossipSub.heartbeatInterval=0s is out of range"},
+		{"heartbeat too long", "    heartbeatInterval: 10s\n", "network.gossipSub.heartbeatInterval=10s is out of range [500ms, 2s]"},
+		// values decoding would silently convert
+		{"fractional degree", "    dhi: 12.9\n", "network.gossipSub.dhi must be an integer, got 12.9"},
+		{"heartbeat without unit", "    heartbeatInterval: 1000000000\n", "network.gossipSub.heartbeatInterval must be a duration with a unit"},
+		{"heartbeat quoted without unit", "    heartbeatInterval: \"1000\"\n", "cannot unmarshal !!str `1000` into time.Duration"},
 		{"unknown key", "    dscore: 4\n", "dscore"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
