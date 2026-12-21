@@ -59,14 +59,14 @@ var (
 	_p2pTrafficMessages = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "iotex_p2p_traffic_messages_total",
-			Help: "P2P messages by protocol (broadcast/unicast), category (consensus/block/action/other) and direction (in/out)",
+			Help: "P2P messages by protocol (broadcast/unicast), category (consensus/block/action/other) and direction (in/out). Inbound messages are counted before validation, so this includes messages the node then rejects; the category is the declared type of a fully decoded envelope, other otherwise",
 		},
 		[]string{"protocol", "category", "direction"},
 	)
 	_p2pTrafficBytes = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "iotex_p2p_traffic_bytes_total",
-			Help: "Envelope bytes of P2P messages by protocol, category and direction, excluding libp2p framing and GossipSub forwarding",
+			Help: "Envelope bytes of P2P messages by protocol, category and direction, excluding libp2p framing and GossipSub forwarding. Inbound bytes are counted before validation, so this includes messages the node then rejects",
 		},
 		[]string{"protocol", "category", "direction"},
 	)

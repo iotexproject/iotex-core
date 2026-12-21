@@ -19,6 +19,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -333,4 +334,80 @@ func TestOutboundTraffic(t *testing.T) {
 		msgs, _ := before.delta(trafficBroadcast, c, trafficIn)
 		r.Zero(msgs, trafficCategoryNames[c])
 	}
+}
+
+// partiallyDecodable returns an envelope that sets msgType and then fails to
+// decode: a truncated length-delimited field follows the valid fields.
+func partiallyDecodable(t *testing.T, valid proto.Message) []byte {
+	data, err := proto.Marshal(valid)
+	require.NoError(t, err)
+	data = protowire.AppendTag(data, 15, protowire.BytesType)
+	data = protowire.AppendVarint(data, 100) // 100 bytes announced, none follow
+	return data
+}
+
+// An envelope that fails to decode is "other", even if the decoder had
+// already filled in a known type before failing.
+func TestBroadcastInboundTrafficPartialDecode(t *testing.T) {
+	r := require.New(t)
+	a := NewAgent(DefaultConfig, 1, hash.ZeroHash256, func(proto.Message) (bool, error) {
+		return false, nil
+	}, nil, nil).(*agent)
+	data := partiallyDecodable(t, &iotexrpc.BroadcastMsg{ChainId: 1, MsgType: iotexrpc.MessageType_CONSENSUS})
+	var partial iotexrpc.BroadcastMsg
+	r.Error(proto.Unmarshal(data, &partial))
+	r.Equal(iotexrpc.MessageType_CONSENSUS, partial.MsgType, "the decoder fills the type before failing")
+
+	before := takeTraffic()
+	msg := &pubsub.Message{Message: &pubsubpb.Message{From: []byte(ingressPeer(t)), Data: data}}
+	r.Equal(pubsub.ValidationReject, a.validateBroadcast(context.Background(), ingressPeer(t), msg, "", nil))
+	msgs, bytes := before.delta(trafficBroadcast, trafficOther, trafficIn)
+	r.Equal(float64(1), msgs)
+	r.Equal(float64(len(data)), bytes)
+	msgs, _ = before.delta(trafficBroadcast, trafficConsensus, trafficIn)
+	r.Zero(msgs)
+}
+
+func TestUnicastInboundTrafficPartialDecode(t *testing.T) {
+	r := require.New(t)
+	cfg := DefaultConfig
+	cfg.EnableRateLimit = false
+	a := NewAgent(cfg, 1, hash.ZeroHash256, nil, nil, func(context.Context, uint32, peer.AddrInfo, proto.Message) {}).(*agent)
+	data := partiallyDecodable(t, &iotexrpc.UnicastMsg{ChainId: 1, MsgType: iotexrpc.MessageType_BLOCK})
+	var partial iotexrpc.UnicastMsg
+	r.Error(proto.Unmarshal(data, &partial))
+	r.Equal(iotexrpc.MessageType_BLOCK, partial.MsgType, "the decoder fills the type before failing")
+
+	before := takeTraffic()
+	r.Error(a.handleUnicastInbound(context.Background(), peer.AddrInfo{ID: ingressPeer(t)}, data))
+	msgs, bytes := before.delta(trafficUnicast, trafficOther, trafficIn)
+	r.Equal(float64(1), msgs)
+	r.Equal(float64(len(data)), bytes)
+	msgs, _ = before.delta(trafficUnicast, trafficBlock, trafficIn)
+	r.Zero(msgs)
+}
+
+// A nil message (libp2p never passes one) is rejected without a second
+// panic in the metering defer; this node's own message rejected before the
+// self check is not counted as inbound.
+func TestBroadcastInboundTrafficEdgeCases(t *testing.T) {
+	r := require.New(t)
+	a := NewAgent(DefaultConfig, 1, hash.ZeroHash256, func(proto.Message) (bool, error) {
+		return false, nil
+	}, nil, nil).(*agent)
+	before := takeTraffic()
+	r.NotPanics(func() {
+		r.Equal(pubsub.ValidationReject, a.validateBroadcast(context.Background(), ingressPeer(t), nil, "", nil))
+	})
+	msgs, bytes := before.delta(trafficBroadcast, trafficOther, trafficIn)
+	r.Equal(float64(1), msgs)
+	r.Zero(bytes)
+
+	self := ingressPeer(t)
+	data, err := proto.Marshal(&iotexrpc.BroadcastMsg{ChainId: 2, MsgType: iotexrpc.MessageType_CONSENSUS})
+	r.NoError(err)
+	msg := &pubsub.Message{Message: &pubsubpb.Message{From: []byte(self), Data: data}}
+	before = takeTraffic()
+	r.Equal(pubsub.ValidationReject, a.validateBroadcast(context.Background(), self, msg, self.String(), nil))
+	r.Equal(before, takeTraffic())
 }

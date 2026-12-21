@@ -729,9 +729,12 @@ func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.
 	var (
 		broadcast iotexrpc.BroadcastMsg
 		// Inbound traffic is counted here, before it is validated, so that
-		// rejected traffic shows up too. Only this node's own messages,
-		// counted as outbound, are skipped.
-		fromSelf bool
+		// rejected traffic shows up too. This node's own messages, which
+		// pubsub validates as well, are counted as outbound instead.
+		fromSelf = pid.String() == selfID
+		// set only once the whole envelope has decoded: a failed Unmarshal
+		// may already have filled broadcast.MsgType
+		meteredType = iotexrpc.MessageType_UNKNOWN
 	)
 	defer func() {
 		if r := recover(); r != nil {
@@ -739,9 +742,11 @@ func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.
 			res = pubsub.ValidationReject
 		}
 		if !fromSelf {
-			// MsgType is still unset (other) if decoding failed or was
-			// skipped. GetData is nil-safe, unlike msg.Data.
-			recordTraffic(trafficBroadcast, trafficIn, broadcast.MsgType, len(msg.GetData()))
+			size := 0
+			if msg != nil {
+				size = len(msg.GetData()) // nil-safe, unlike msg.Data
+			}
+			recordTraffic(trafficBroadcast, trafficIn, meteredType, size)
 		}
 	}()
 	if p.isPeerBlocked(msg.GetFrom().String()) {
@@ -751,6 +756,7 @@ func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.
 		log.L().Debug("error when unmarshaling broadcast message", zap.Error(err))
 		return pubsub.ValidationReject
 	}
+	meteredType = broadcast.MsgType
 	if !validEnvelopeSize(&broadcast, broadcast.Timestamp, len(msg.Data), len(broadcast.MsgBody)) {
 		return pubsub.ValidationReject
 	}
@@ -771,8 +777,7 @@ func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.
 			return pubsub.ValidationReject
 		}
 	}
-	if pid.String() == selfID {
-		fromSelf = true
+	if fromSelf {
 		return pubsub.ValidationAccept
 	}
 	pMsg, err := goproto.TypifyRPCMsg(broadcast.MsgType, broadcast.MsgBody)
@@ -819,6 +824,9 @@ func (p *agent) handleUnicastInbound(ctx context.Context, peerInfo peer.AddrInfo
 		unicast iotexrpc.UnicastMsg
 		peerID  = peerInfo.ID.String()
 		latency int64
+		// set only once the whole envelope has decoded: a failed Unmarshal
+		// may already have filled unicast.MsgType
+		meteredType = iotexrpc.MessageType_UNKNOWN
 	)
 	defer func() {
 		status := _successStr
@@ -828,9 +836,9 @@ func (p *agent) handleUnicastInbound(ctx context.Context, peerInfo peer.AddrInfo
 		// unicast.MsgType is still unvalidated on the error paths below
 		label := msgTypeLabel(unicast.MsgType)
 		_p2pMsgCounter.WithLabelValues("unicast", label, "in", status).Inc()
-		// counted before validation, like inbound broadcasts; MsgType is
-		// unset (other) if the message was dropped before decoding
-		recordTraffic(trafficUnicast, trafficIn, unicast.MsgType, len(data))
+		// counted before validation, like inbound broadcasts; "other" if
+		// the message was dropped before its envelope decoded
+		recordTraffic(trafficUnicast, trafficIn, meteredType, len(data))
 		_p2pMsgLatency.WithLabelValues("unicast", label, status).Observe(float64(latency))
 	}()
 	if p.isPeerBlocked(peerID) {
@@ -845,6 +853,7 @@ func (p *agent) handleUnicastInbound(ctx context.Context, peerInfo peer.AddrInfo
 		err = errors.Wrap(err, "error when marshaling unicast message")
 		return
 	}
+	meteredType = unicast.MsgType
 	if !validEnvelopeSize(&unicast, unicast.Timestamp, len(data), len(unicast.MsgBody)) {
 		return errors.New("unicast envelope exceeds size limits")
 	}
