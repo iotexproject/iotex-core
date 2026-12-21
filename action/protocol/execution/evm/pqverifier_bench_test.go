@@ -16,6 +16,29 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 )
 
+func benchPrecompile(b *testing.B, name string, p vm.PrecompiledContract, input, want []byte) {
+	b.Helper()
+	gas := p.RequiredGas(input)
+	out, err := p.Run(input)
+	if err != nil || !bytes.Equal(out, want) {
+		b.Fatalf("%s setup check failed: err=%v out=%x want=%x", name, err, out, want)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, err = p.Run(input)
+		if err != nil || len(out) != len(want) {
+			b.Fatalf("%s run failed: %v", name, err)
+		}
+	}
+	b.StopTimer()
+	if gas > 0 && b.N > 0 {
+		nsPerOp := float64(b.Elapsed().Nanoseconds()) / float64(b.N)
+		b.ReportMetric(float64(gas), "gas/op")
+		b.ReportMetric(nsPerOp/float64(gas), "ns/gas")
+	}
+}
+
 // BenchmarkPQVerifierBaselineEcrecover measures the 0x01 ecrecover precompile
 // (3,000 gas) as the ns/gas calibration baseline for IIP-64 §3.4.
 func BenchmarkPQVerifierBaselineEcrecover(b *testing.B) {
@@ -28,7 +51,6 @@ func BenchmarkPQVerifierBaselineEcrecover(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	// ecrecover input: hash(32) || v(32, right-aligned 27/28) || r(32) || s(32)
 	input := make([]byte, 128)
 	copy(input[0:32], digest[:])
 	input[63] = sig[64] + 27
@@ -36,27 +58,8 @@ func BenchmarkPQVerifierBaselineEcrecover(b *testing.B) {
 	copy(input[96:128], sig[32:64])
 
 	ecrecover := vm.ActivePrecompiledContracts(params.Rules{IsIstanbul: true})[common.BytesToAddress([]byte{0x01})]
-	gas := ecrecover.RequiredGas(input)
 	want := common.LeftPadBytes(crypto.PubkeyToAddress(key.PublicKey).Bytes(), 32)
-	out, err := ecrecover.Run(input)
-	if err != nil || !bytes.Equal(out, want) {
-		b.Fatalf("ecrecover setup check failed: err=%v out=%x want=%x", err, out, want)
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		out, err = ecrecover.Run(input)
-		if err != nil || len(out) != 32 {
-			b.Fatalf("ecrecover failed: %v", err)
-		}
-	}
-	b.StopTimer()
-	if gas > 0 && b.N > 0 {
-		nsPerOp := float64(b.Elapsed().Nanoseconds()) / float64(b.N)
-		b.ReportMetric(float64(gas), "gas/op")
-		b.ReportMetric(nsPerOp/float64(gas), "ns/gas")
-	}
+	benchPrecompile(b, "ecrecover", ecrecover, input, want)
 }
 
 // BenchmarkPQVerifierShortMsg benchmarks 0x64000B verification for all 9 active
@@ -68,26 +71,8 @@ func BenchmarkPQVerifierShortMsg(b *testing.B) {
 	for _, spec := range pqSpec {
 		spec := spec
 		frame := fixtures[spec.algID].frame()
-		gas := p.RequiredGas(frame)
 		b.Run(spec.name, func(b *testing.B) {
-			out, err := p.Run(frame)
-			if err != nil || !bytes.Equal(out, pqVerifierTrue) {
-				b.Fatalf("%s setup check failed: err=%v out=%x", spec.name, err, out)
-			}
-			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				out, err = p.Run(frame)
-				if err != nil || len(out) != 32 || out[31] != 1 {
-					b.Fatalf("%s verify failed: %v", spec.name, err)
-				}
-			}
-			b.StopTimer()
-			if gas > 0 && b.N > 0 {
-				nsPerOp := float64(b.Elapsed().Nanoseconds()) / float64(b.N)
-				b.ReportMetric(float64(gas), "gas/op")
-				b.ReportMetric(nsPerOp/float64(gas), "ns/gas")
-			}
+			benchPrecompile(b, spec.name, p, frame, pqVerifierTrue)
 		})
 	}
 }
@@ -109,25 +94,7 @@ func BenchmarkPQVerifierMaxMsg(b *testing.B) {
 				b.Fatal(err)
 			}
 			frame := pqFrame(spec.algID, pqTestCtx, pk, msg, sig)
-			gas := p.RequiredGas(frame)
-			out, err := p.Run(frame)
-			if err != nil || !bytes.Equal(out, pqVerifierTrue) {
-				b.Fatalf("%s max-msg setup check failed: err=%v out=%x", spec.name, err, out)
-			}
-			b.ReportAllocs()
-			b.ResetTimer()
-			for i := 0; i < b.N; i++ {
-				out, err = p.Run(frame)
-				if err != nil || len(out) != 32 || out[31] != 1 {
-					b.Fatalf("%s max-msg verify failed: %v", spec.name, err)
-				}
-			}
-			b.StopTimer()
-			if gas > 0 && b.N > 0 {
-				nsPerOp := float64(b.Elapsed().Nanoseconds()) / float64(b.N)
-				b.ReportMetric(float64(gas), "gas/op")
-				b.ReportMetric(nsPerOp/float64(gas), "ns/gas")
-			}
+			benchPrecompile(b, spec.name, p, frame, pqVerifierTrue)
 		})
 	}
 }
