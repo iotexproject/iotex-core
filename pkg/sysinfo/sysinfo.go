@@ -19,7 +19,9 @@
 package sysinfo
 
 import (
+	"os"
 	"runtime"
+	"strings"
 
 	"github.com/klauspost/cpuid/v2"
 	"golang.org/x/sys/cpu"
@@ -44,6 +46,24 @@ const (
 // Advice is the machine-selection hint attached to a "no acceleration" warning.
 const Advice = "choose a host with SHA-2 CPU instructions (x86-64 with SHA-NI such as AMD Zen or Intel Ice Lake and newer, " +
 	"or ARMv8 with the SHA2 extension such as AWS Graviton or Apple silicon)"
+
+// Cause says why sha2_accel is "no".
+type Cause string
+
+const (
+	// CauseNone is used when sha2_accel is not "no".
+	CauseNone Cause = ""
+	// CauseCPU means the CPU (or the VM's CPU model) lacks a feature Go needs.
+	CauseCPU Cause = "cpu"
+	// CauseSoftware means the hardware may be capable but Go will run SHA-256 in
+	// software: a purego build, a GODEBUG cpu.* override, or an OS on which Go's
+	// standard library does not use the instructions.
+	CauseSoftware Cause = "software"
+)
+
+// SoftwareAdvice is the hint attached to a "Go runs SHA-256 in software" warning.
+const SoftwareAdvice = "do not build with the purego tag and remove GODEBUG cpu.* overrides, and use a Go toolchain/OS " +
+	"combination whose standard library uses the CPU's SHA instructions (see sha2_accel_note)"
 
 // Features is the raw capability input. CurrentFeatures fills it from the
 // running process; tests inject their own values.
@@ -70,6 +90,12 @@ type Features struct {
 	ARM64ASIMD bool
 	ARM64SHA2  bool
 	ARM64SHA3  bool
+
+	// PureGo is true for a build with the purego tag (Go's SHA-256 is generic).
+	PureGo bool
+	// GoDebug is the GODEBUG environment value; cpu.<feature>=off entries switch
+	// off the corresponding flag inside Go's own runtime and standard library.
+	GoDebug string
 }
 
 // HostInfo is the detection result. The JSON field names are stable. Each flag
@@ -92,8 +118,11 @@ type HostInfo struct {
 	// SHA2Accel is the overall verdict: whether the Go standard library will run
 	// SHA-256 on dedicated CPU instructions on this host. It can be "no" even when
 	// the raw flag is "yes"; SHA2AccelNote then says why.
-	SHA2Accel     Support `json:"sha2_accel"`
-	SHA2AccelNote string  `json:"sha2_accel_note,omitempty"`
+	SHA2Accel Support `json:"sha2_accel"`
+	// SHA2AccelCause is set when SHA2Accel is "no": "cpu" (missing CPU feature) or
+	// "software" (Go runs SHA-256 in software for a non-hardware reason).
+	SHA2AccelCause Cause  `json:"sha2_accel_cause,omitempty"`
+	SHA2AccelNote  string `json:"sha2_accel_note,omitempty"`
 }
 
 // CurrentFeatures reads the capabilities of the running process's CPU.
@@ -111,6 +140,8 @@ func CurrentFeatures() Features {
 		ARM64ASIMD: cpu.ARM64.HasASIMD,
 		ARM64SHA2:  cpu.ARM64.HasSHA2,
 		ARM64SHA3:  cpu.ARM64.HasSHA3,
+		PureGo:     pureGo,
+		GoDebug:    os.Getenv("GODEBUG"),
 	}
 }
 
@@ -137,18 +168,44 @@ func goUsesARMSHA2(goos string) bool {
 	return false
 }
 
+// goDebugDisables reports whether a GODEBUG cpu.<name>=off (or cpu.all=off)
+// entry, as Go's internal/cpu parses it (comma separated, later entries win,
+// only "on" / "off" accepted), switches the feature off.
+func goDebugDisables(godebug, name string) bool {
+	off := false
+	for _, field := range strings.Split(godebug, ",") {
+		key, val, ok := strings.Cut(strings.TrimPrefix(field, "cpu."), "=")
+		if !strings.HasPrefix(field, "cpu.") || !ok || (key != "all" && key != name) {
+			continue
+		}
+		switch val {
+		case "off":
+			off = true
+		case "on":
+			off = false
+		}
+	}
+	return off
+}
+
 // Analyze turns raw features into a report. It is pure.
+//
+// sha2_accel is the answer to "will Go's SHA-256 run on SHA instructions", not
+// just "does the CPU have them": a purego build or a GODEBUG cpu.* override makes
+// it "no" with cause "software" even on capable hardware, and the raw hardware
+// fields are always kept as detected.
 //
 // amd64: CPUID is reliable on every OS. Go 1.26 selects its SHA-NI SHA-256
 // back end only if the CPU has SHA, AVX, SSE4.1 and SSSE3, so a VM that keeps
-// the SHA bit but masks AVX gets sha_ni=yes and sha2_accel=no. Builds without
-// the CPUID assembly (noasm) are unknown.
+// the SHA bit but masks AVX gets sha_ni=yes and sha2_accel=no (cause cpu).
+// Builds without the CPUID assembly (noasm) are unknown.
 //
 // arm64: flags come from the OS (HWCAP on Linux, sysctl on macOS,
 // IsProcessorFeaturePresent on Windows). macOS and Windows set the baseline
-// themselves, so their SHA2 flag is always trustworthy; elsewhere a clear ASIMD
-// flag means the probe failed and the SHA flags are unknown. Go does not use
-// ARM SHA2 on every OS (see goUsesARMSHA2), which makes sha2_accel "no".
+// themselves, so their flags are always trustworthy; elsewhere a clear ASIMD
+// flag means the probe may have failed: a positive SHA flag is still believed,
+// a negative one becomes unknown. Go does not use ARM SHA2 on every OS (see
+// goUsesARMSHA2), which makes sha2_accel "no" (cause software).
 //
 // Other architectures are unknown.
 func Analyze(f Features) HostInfo {
@@ -162,6 +219,9 @@ func Analyze(f Features) HostInfo {
 		ARMSHA3:   NotApplicable,
 		SHA2Accel: Unknown,
 	}
+	software := func(note string) {
+		h.SHA2Accel, h.SHA2AccelCause, h.SHA2AccelNote = No, CauseSoftware, note
+	}
 	switch f.GOARCH {
 	case "amd64":
 		h.AVX2 = yesNo(f.X86AVX2)
@@ -173,31 +233,42 @@ func Analyze(f Features) HostInfo {
 		h.SHANI = yesNo(f.X86SHA)
 		switch {
 		case !f.X86SHA:
-			h.SHA2Accel = No
-		case f.X86AVX && f.X86SSE41 && f.X86SSSE3:
-			h.SHA2Accel = Yes
-		default:
-			h.SHA2Accel = No
+			h.SHA2Accel, h.SHA2AccelCause = No, CauseCPU
+		case !(f.X86AVX && f.X86SSE41 && f.X86SSSE3):
+			h.SHA2Accel, h.SHA2AccelCause = No, CauseCPU
 			h.SHA2AccelNote = "CPU reports SHA-NI but Go's SHA-256 also requires AVX, SSE4.1 and SSSE3, which are missing (typical of a restricted VM CPU model)"
+		case f.PureGo:
+			software("built with the purego tag: Go's SHA-256 runs in software")
+		case goDebugDisables(f.GoDebug, "sha") || goDebugDisables(f.GoDebug, "avx") ||
+			goDebugDisables(f.GoDebug, "sse41") || goDebugDisables(f.GoDebug, "ssse3"):
+			software("GODEBUG cpu.* switches off a CPU feature Go's SHA-NI SHA-256 needs")
+		default:
+			h.SHA2Accel = Yes
 		}
 	case "arm64":
 		reliable := f.GOOS == "darwin" || f.GOOS == "windows" || f.ARM64ASIMD
-		if !reliable {
-			h.ARMSHA2, h.ARMSHA3 = Unknown, Unknown
-			h.SHA2AccelNote = "the OS did not report CPU features, so ARM SHA flags are unknown"
-			break
+		h.ARMSHA2, h.ARMSHA3 = Unknown, Unknown
+		if f.ARM64SHA2 {
+			h.ARMSHA2 = Yes
+		} else if reliable {
+			h.ARMSHA2 = No
 		}
-		h.ARMSHA2 = yesNo(f.ARM64SHA2)
-		h.ARMSHA3 = yesNo(f.ARM64SHA3)
-		if f.GOOS == "darwin" && !f.ARM64SHA3 {
-			h.ARMSHA3 = Unknown
+		if f.ARM64SHA3 {
+			h.ARMSHA3 = Yes
+		} else if reliable && f.GOOS != "darwin" { // a macOS sysctl error reads as false
+			h.ARMSHA3 = No
 		}
 		switch {
-		case !f.ARM64SHA2:
-			h.SHA2Accel = No
+		case h.ARMSHA2 == Unknown:
+			h.SHA2AccelNote = "the OS did not report CPU features, so ARM SHA flags are unknown"
+		case h.ARMSHA2 == No:
+			h.SHA2Accel, h.SHA2AccelCause = No, CauseCPU
 		case !goUsesARMSHA2(f.GOOS):
-			h.SHA2Accel = No
-			h.SHA2AccelNote = "CPU reports ARM SHA2 but Go 1.26's standard library does not use it on " + f.GOOS + "/arm64, so SHA-256 runs in generic code"
+			software("CPU reports ARM SHA2 but Go 1.26's standard library does not use it on " + f.GOOS + "/arm64, so SHA-256 runs in generic code")
+		case f.PureGo:
+			software("built with the purego tag: Go's SHA-256 runs in software")
+		case goDebugDisables(f.GoDebug, "sha2"):
+			software("GODEBUG cpu.sha2=off switches off ARM SHA2 in Go")
 		default:
 			h.SHA2Accel = Yes
 		}

@@ -41,12 +41,30 @@ func TestLogStartup(t *testing.T) {
 			require.Equal(t, c.level, e.Level)
 			m := e.ContextMap()
 			require.Equal(t, string(c.info.SHA2Accel), m["sha2Accel"])
-			require.Equal(t, c.participant, m["consensusParticipant"])
+			require.Equal(t, c.participant, m["configuredProducerKey"])
 			if c.level == zapcore.WarnLevel {
 				require.Contains(t, e.Message, "Recommendation")
 			}
 		})
 	}
+}
+
+func TestLogStartupSoftwareFallbackWarning(t *testing.T) {
+	f := Features{GOOS: "windows", GOARCH: "arm64", NumCPU: 4, ARM64ASIMD: true, ARM64SHA2: true}
+	core, logs := observer.New(zapcore.DebugLevel)
+	LogStartup(zap.New(core), Analyze(f), true)
+	e := logs.All()[0]
+	require.Equal(t, zapcore.WarnLevel, e.Level)
+	require.NotContains(t, e.Message, "Host CPU has no SHA-2", "software fallback must not be blamed on the CPU")
+	require.Contains(t, e.Message, "SHA-256 in software")
+	require.Equal(t, "software", e.ContextMap()["sha2AccelCause"])
+	require.Equal(t, true, e.ContextMap()["configuredProducerKey"])
+
+	core, logs = observer.New(zapcore.DebugLevel)
+	LogStartup(zap.New(core), Analyze(Features{GOOS: "linux", GOARCH: "amd64", NumCPU: 2, X86Probe: true}), true)
+	e = logs.All()[0]
+	require.Contains(t, e.Message, "Host CPU has no SHA-2")
+	require.Equal(t, "cpu", e.ContextMap()["sha2AccelCause"])
 }
 
 func TestLogStartupNilLogger(t *testing.T) {

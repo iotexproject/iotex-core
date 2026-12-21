@@ -64,6 +64,48 @@ func TestAnalyzeAMD64(t *testing.T) {
 	})
 }
 
+func TestAnalyzeSoftwareFallbacks(t *testing.T) {
+	// hardware fields stay raw; only the verdict changes
+	pure := x86(true, true, true, true, true)
+	pure.PureGo = true
+	h := Analyze(pure)
+	require.Equal(t, Yes, h.SHANI)
+	require.Equal(t, No, h.SHA2Accel)
+	require.Equal(t, CauseSoftware, h.SHA2AccelCause)
+	require.Contains(t, h.SHA2AccelNote, "purego")
+
+	for _, gd := range []string{"cpu.sha=off", "cpu.all=off", "foo=1,cpu.avx=off", "cpu.ssse3=off", "cpu.sse41=off", "cpu.all=off,cpu.sha=on,cpu.avx=off"} {
+		f := x86(true, true, true, true, true)
+		f.GoDebug = gd
+		h := Analyze(f)
+		require.Equal(t, Yes, h.SHANI, gd)
+		require.Equal(t, No, h.SHA2Accel, gd)
+		require.Equal(t, CauseSoftware, h.SHA2AccelCause, gd)
+	}
+	// overrides that do not disable it, malformed entries, or "on" after "off"
+	for _, gd := range []string{"", "cpu.sha=on", "cpu.aes=off", "cpu.sha=maybe", "cpu.sha", "http2debug=1", "cpu.all=off,cpu.all=on", "cpu.sha=off,cpu.sha=on"} {
+		f := x86(true, true, true, true, true)
+		f.GoDebug = gd
+		require.Equal(t, Yes, Analyze(f).SHA2Accel, gd)
+	}
+
+	a := arm("linux", true, true, true)
+	a.PureGo = true
+	require.Equal(t, No, Analyze(a).SHA2Accel)
+	require.Equal(t, CauseSoftware, Analyze(a).SHA2AccelCause)
+	require.Equal(t, Yes, Analyze(a).ARMSHA2)
+	a = arm("linux", true, true, true)
+	a.GoDebug = "cpu.sha2=off"
+	require.Equal(t, No, Analyze(a).SHA2Accel)
+	require.Equal(t, CauseSoftware, Analyze(a).SHA2AccelCause)
+
+	// cause cpu for missing features
+	require.Equal(t, CauseCPU, Analyze(x86(false, true, true, true, true)).SHA2AccelCause)
+	require.Equal(t, CauseCPU, Analyze(x86(true, false, false, true, true)).SHA2AccelCause)
+	require.Equal(t, CauseNone, Analyze(x86(true, true, true, true, true)).SHA2AccelCause)
+	require.Equal(t, CauseSoftware, Analyze(arm("windows", true, true, true)).SHA2AccelCause)
+}
+
 func arm(goos string, asimd, sha2, sha3 bool) Features {
 	return Features{GOOS: goos, GOARCH: "arm64", NumCPU: 4, ARM64ASIMD: asimd, ARM64SHA2: sha2, ARM64SHA3: sha3}
 }
@@ -80,6 +122,9 @@ func TestAnalyzeARM64(t *testing.T) {
 		{"linux sha2 only", arm("linux", true, true, false), Yes, No, Yes, false},
 		{"linux no sha2", arm("linux", true, false, false), No, No, No, false},
 		{"linux probe failed", arm("linux", false, false, false), Unknown, Unknown, Unknown, true},
+		// GODEBUG=cpu.asimd=off: positive flags are kept, absent ones are not trusted
+		{"linux asimd off keeps positive sha2", arm("linux", false, true, true), Yes, Yes, Yes, false},
+		{"linux asimd off, sha2 yes sha3 absent", arm("linux", false, true, false), Yes, Unknown, Yes, false},
 		{"darwin sha2, sha3 present", arm("darwin", true, true, true), Yes, Yes, Yes, false},
 		// a false sysctl result cannot be told from a sysctl error
 		{"darwin sha3 false is unknown", arm("darwin", true, true, false), Yes, Unknown, Yes, false},

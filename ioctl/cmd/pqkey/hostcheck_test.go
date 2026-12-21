@@ -23,6 +23,16 @@ func fakeDetect(f sysinfo.Features) func() sysinfo.HostInfo {
 	return func() sysinfo.HostInfo { return sysinfo.Analyze(f) }
 }
 
+type legacyBench = func(algID uint16) (time.Duration, time.Duration, error)
+
+// adapt turns a simple fake into a bench that stamps its return with the run clock.
+func adapt(f legacyBench) func(uint16, benchEnv) (benchResult, error) {
+	return func(algID uint16, env benchEnv) (benchResult, error) {
+		sign, verify, err := f(algID)
+		return benchResult{Sign: sign, Verify: verify, FinishedAt: env.now()}, err
+	}
+}
+
 func fastBench(algID uint16) (time.Duration, time.Duration, error) {
 	return 3 * time.Millisecond, 1500 * time.Microsecond, nil
 }
@@ -44,7 +54,7 @@ func TestHostCheckHumanOutput(t *testing.T) {
 		{
 			name:     "no acceleration",
 			features: sysinfo.Features{GOOS: "linux", GOARCH: "amd64", NumCPU: 2, X86Probe: true},
-			contains: []string{"SHA-2 hw accel:   no", "Warning: no SHA-2 hardware acceleration"},
+			contains: []string{"SHA-2 hw accel:   no", "Warning: the CPU has no usable SHA-2 hardware acceleration"},
 		},
 		{
 			name:     "unknown is not reported as missing",
@@ -60,7 +70,7 @@ func TestHostCheckHumanOutput(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			out, _, err := runCLI(t, cmdOptions{hostCheck: hostCheckHooks{detect: fakeDetect(c.features), bench: fastBench}}, "host-check")
+			out, _, err := runCLI(t, cmdOptions{hostCheck: hostCheckHooks{detect: fakeDetect(c.features), bench: adapt(fastBench)}}, "host-check")
 			require.NoError(t, err)
 			for _, s := range c.contains {
 				require.Contains(t, out, s)
@@ -72,6 +82,15 @@ func TestHostCheckHumanOutput(t *testing.T) {
 	}
 }
 
+func TestHostCheckSoftwareFallbackWarning(t *testing.T) {
+	f := sysinfo.Features{GOOS: "windows", GOARCH: "arm64", NumCPU: 4, ARM64ASIMD: true, ARM64SHA2: true}
+	out, _, err := runCLI(t, cmdOptions{hostCheck: hostCheckHooks{detect: fakeDetect(f), bench: adapt(fastBench)}}, "host-check")
+	require.NoError(t, err)
+	require.Contains(t, out, "Warning: Go runs SHA-256 in software")
+	require.NotContains(t, out, "the CPU has no usable")
+	require.Contains(t, out, "sha2 (arm64):     yes", "raw hardware flag is still shown")
+}
+
 func TestHostCheckJSONFields(t *testing.T) {
 	// Not parallel: touches the global output.Format.
 	orig := output.Format
@@ -80,7 +99,7 @@ func TestHostCheckJSONFields(t *testing.T) {
 
 	opts := cmdOptions{hostCheck: hostCheckHooks{
 		detect: fakeDetect(sysinfo.Features{GOOS: "linux", GOARCH: "amd64", NumCPU: 4, X86Probe: true, X86SHA: true, X86AVX: true, X86AVX2: true, X86SSE41: true, X86SSSE3: true}),
-		bench:  fastBench,
+		bench:  adapt(fastBench),
 	}}
 	out, _, err := runCLI(t, opts, "host-check", "--timeout", "30s")
 	require.NoError(t, err)
@@ -131,8 +150,8 @@ func (c *fakeClock) advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
-func hooksWith(c *fakeClock, detect func() sysinfo.HostInfo, bench func(uint16) (time.Duration, time.Duration, error)) hostCheckHooks {
-	return hostCheckHooks{detect: detect, bench: bench, now: c.now}
+func hooksWith(c *fakeClock, detect func() sysinfo.HostInfo, bench legacyBench) hostCheckHooks {
+	return hostCheckHooks{detect: detect, bench: adapt(bench), now: c.now}
 }
 
 var amdNoSHA = fakeDetect(sysinfo.Features{GOOS: "linux", GOARCH: "amd64", NumCPU: 2, X86Probe: true})
@@ -154,7 +173,7 @@ func TestHostCheckTimeoutReturnsPartialResult(t *testing.T) {
 		}
 		return time.Millisecond, time.Millisecond, nil
 	}
-	opts := cmdOptions{hostCheck: hostCheckHooks{detect: amdNoSHA, bench: slow}}
+	opts := cmdOptions{hostCheck: hostCheckHooks{detect: amdNoSHA, bench: adapt(slow)}}
 
 	start := time.Now()
 	out, _, err := runCLI(t, opts, "host-check", "--timeout", "200ms")
@@ -162,7 +181,7 @@ func TestHostCheckTimeoutReturnsPartialResult(t *testing.T) {
 	require.Less(t, time.Since(start), 5*time.Second, "command must return near the limit, not wait for the signer")
 	require.Contains(t, out, "ML-DSA-65")
 	require.Contains(t, out, "sign 1.00 ms")
-	require.Contains(t, out, "not finished within the time limit")
+	require.Contains(t, out, "not finished within the time budget")
 	require.Contains(t, out, "runs to completion in the background and its result is discarded")
 
 	res := runHostCheck(opts.hostCheck, time.Now(), 100*time.Millisecond)
@@ -179,7 +198,7 @@ func TestHostCheckTimeoutBeforeFirstScheme(t *testing.T) {
 		<-release
 		return 0, 0, nil
 	}
-	res := runHostCheck(hostCheckHooks{detect: amdNoSHA, bench: stuck}, time.Now(), 50*time.Millisecond)
+	res := runHostCheck(hostCheckHooks{detect: amdNoSHA, bench: adapt(stuck)}, time.Now(), 50*time.Millisecond)
 	require.True(t, res.TimedOut)
 	require.Equal(t, []string{statusTimeout, statusNotRun}, statuses(res))
 }
@@ -226,7 +245,7 @@ func TestHostCheckResultAtDeadlineBoundary(t *testing.T) {
 	// one nanosecond late: discarded
 	res = run(limit + time.Nanosecond)
 	require.Equal(t, []string{statusTimeout, statusNotRun}, statuses(res))
-	require.NotEmpty(t, res.Note)
+	require.Empty(t, res.Note, "the late bench already returned, so nothing keeps running")
 
 	// comfortably early: both kept, not timed out
 	res = run(limit / 4)
@@ -254,7 +273,7 @@ func TestHostCheckNoNextSchemeAfterDeadline(t *testing.T) {
 
 func TestHostCheckBenchErrorExitsNonZero(t *testing.T) {
 	failing := func(uint16) (time.Duration, time.Duration, error) { return 0, 0, pqcrypto.ErrVerifyFailed }
-	opts := cmdOptions{hostCheck: hostCheckHooks{detect: amdNoSHA, bench: failing}}
+	opts := cmdOptions{hostCheck: hostCheckHooks{detect: amdNoSHA, bench: adapt(failing)}}
 	out, _, err := runCLI(t, opts, "host-check")
 	require.ErrorIs(t, err, errHostCheckIncomplete)
 	require.Contains(t, out, "failed: ")
@@ -271,7 +290,7 @@ func TestHostCheckJSONIncompleteIsSingleEnvelope(t *testing.T) {
 	output.Format = "json"
 	t.Cleanup(func() { output.Format = orig })
 	failing := func(uint16) (time.Duration, time.Duration, error) { return 0, 0, pqcrypto.ErrVerifyFailed }
-	out, errOut, err := runCLI(t, cmdOptions{hostCheck: hostCheckHooks{detect: amdNoSHA, bench: failing}}, "host-check")
+	out, errOut, err := runCLI(t, cmdOptions{hostCheck: hostCheckHooks{detect: amdNoSHA, bench: adapt(failing)}}, "host-check")
 	require.ErrorIs(t, err, errHostCheckIncomplete)
 	require.Empty(t, errOut)
 	var env map[string]any
@@ -315,4 +334,61 @@ func TestHostCheckRealBench(t *testing.T) {
 		require.Equal(t, statusOK, tm.Status, tm.Error)
 		require.NotNil(t, tm.SignMs)
 	}
+}
+
+func TestBenchSchemeChecksBudgetBetweenPhases(t *testing.T) {
+	for failAt := 0; failAt <= 2; failAt++ { // 0 = never fail
+		calls := 0
+		env := benchEnv{now: time.Now, check: func() error {
+			calls++
+			if calls == failAt {
+				return errBudgetExhausted
+			}
+			return nil
+		}}
+		r, err := benchScheme(pqcrypto.AlgMLDSA65, env)
+		require.False(t, r.FinishedAt.IsZero(), "the return instant is always recorded")
+		switch failAt {
+		case 1: // after keygen: signing must not start
+			require.ErrorIs(t, err, errBudgetExhausted)
+			require.Zero(t, r.Sign)
+			require.Equal(t, 1, calls)
+		case 2: // after signing: verification must not start
+			require.ErrorIs(t, err, errBudgetExhausted)
+			require.Positive(t, r.Sign)
+			require.Zero(t, r.Verify)
+		default:
+			require.NoError(t, err)
+			require.Positive(t, r.Sign)
+			require.Positive(t, r.Verify)
+			require.Equal(t, 2, calls)
+		}
+	}
+}
+
+func TestHostCheckBenchStopsItselfWhenBudgetGone(t *testing.T) {
+	c := newFakeClock()
+	var started int32
+	bench := func(algID uint16, env benchEnv) (benchResult, error) {
+		atomic.AddInt32(&started, 1)
+		c.advance(2 * time.Second) // keygen overran the 1s budget
+		return benchResult{FinishedAt: env.now()}, env.check()
+	}
+	res := runHostCheck(hostCheckHooks{detect: amdNoSHA, bench: bench, now: c.now}, c.now(), time.Second)
+	require.Equal(t, []string{statusTimeout, statusNotRun}, statuses(res))
+	require.EqualValues(t, 1, atomic.LoadInt32(&started))
+	require.Empty(t, res.Note, "the bench stopped itself, nothing keeps running")
+}
+
+// The returned timestamp, not when the runner looks at the clock, decides.
+func TestHostCheckUsesBenchReturnTime(t *testing.T) {
+	c := newFakeClock()
+	start := c.now()
+	bench := func(algID uint16, env benchEnv) (benchResult, error) {
+		c.advance(5 * time.Second) // the runner's clock is long past the deadline...
+		return benchResult{Sign: time.Millisecond, Verify: time.Millisecond,
+			FinishedAt: start.Add(time.Second - time.Nanosecond)}, nil // ...but the bench returned in time
+	}
+	res := runHostCheck(hostCheckHooks{detect: amdNoSHA, bench: bench, now: c.now}, start, time.Second)
+	require.Equal(t, []string{statusOK, statusNotRun}, statuses(res))
 }
