@@ -8,6 +8,7 @@
 package pqkey
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -97,5 +98,32 @@ func TestInspectFIFOAndDeviceInputs(t *testing.T) {
 	_, _, err = runCLI(t, opts, "inspect", "/dev/null")
 	require.ErrorContains(t, err, "not a regular file")
 	_, _, err = runCLI(t, opts, "inspect", "--pubkey-file", "/dev/zero", "--scheme", v.scheme)
+	require.ErrorContains(t, err, "not a regular file")
+}
+
+func TestInspectOversizedFIFO(t *testing.T) {
+	t.Parallel()
+	opts := cmdOptions{scrypt: testScrypt}
+	v := inspectVectors[1]
+	fifo := filepath.Join(t.TempDir(), "big.fifo")
+	// The writer may be cut off once the reader stops at the limit.
+	_ = feedOnceFIFO(t, fifo, bytes.Repeat([]byte("ab"), maxPubKeyFileBytes))
+	_, _, err := runCLI(t, opts, "inspect", "--pubkey-file", fifo, "--scheme", v.scheme)
+	require.ErrorContains(t, err, "exceeds the")
+
+	keyFIFO := filepath.Join(t.TempDir(), "bigkey.fifo")
+	_ = feedOnceFIFO(t, keyFIFO, bytes.Repeat([]byte(" "), maxKeyFileBytes+1))
+	_, _, err = runCLI(t, opts, "inspect", keyFIFO)
+	require.ErrorContains(t, err, "exceeds the")
+}
+
+func TestPasswordFileDeviceRejected(t *testing.T) {
+	t.Parallel()
+	opts := cmdOptions{scrypt: testScrypt}
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "k.json")
+	_, _, err := runCLI(t, opts, "generate", "--out", keyPath, "--password-file", writePasswordFile(t, dir, "pw"))
+	require.NoError(t, err)
+	_, _, err = runCLI(t, opts, "inspect", keyPath, "--verify-private", "--password-file", "/dev/zero")
 	require.ErrorContains(t, err, "not a regular file")
 }

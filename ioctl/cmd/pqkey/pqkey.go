@@ -15,7 +15,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/spf13/cobra"
 
@@ -120,7 +122,7 @@ func resolveSchemeFlag(cmd *cobra.Command, scheme, alg string) (string, error) {
 		if sErr != nil || aErr != nil || s.Name != a.Name {
 			return "", output.NewError(
 				output.FlagError,
-				fmt.Sprintf("--scheme %q and --alg %q do not name the same scheme", scheme, alg),
+				fmt.Sprintf("--scheme %q and --alg %q do not name the same scheme", clip(scheme, 64), clip(alg, 64)),
 				nil,
 			)
 		}
@@ -283,15 +285,31 @@ type inspectResult struct {
 
 	label       string
 	description string
+	fromPubKey  bool // input was a raw public-key file, not a keyfile
+}
+
+// printablePath returns p, or its quoted form when it contains control or
+// non-printable characters that could forge terminal output.
+func printablePath(p string) string {
+	for _, r := range p {
+		if !unicode.IsPrint(r) {
+			return strconv.QuoteToASCII(p)
+		}
+	}
+	return p
 }
 
 func (m *inspectResult) String() string {
 	if output.Format != "" {
 		return output.FormatString(output.Result, m)
 	}
+	title := "Keyfile"
+	if m.fromPubKey {
+		title = "Public Key"
+	}
 	lines := []string{
-		m.label + " Keyfile",
-		fmt.Sprintf("  File:                %s", m.Path),
+		m.label + " " + title,
+		fmt.Sprintf("  File:                %s", printablePath(m.Path)),
 		fmt.Sprintf("  Scheme:              %s (NIST Category %d, %s)", m.Scheme, m.SecurityCategory, m.description),
 		fmt.Sprintf("  Algorithm ID:        %s (IIP-64)", algIDOrNone(m.AlgID)),
 		fmt.Sprintf("  Parameter Sizes:     public=%d B, private=%d B, signature=%d B",
@@ -315,6 +333,21 @@ func (m *inspectResult) String() string {
 		lines = append(lines, fmt.Sprintf("  Private Key Check:   verified=%t", *m.PrivateVerified))
 	}
 	return strings.Join(lines, "\n")
+}
+
+// describeCrypto summarises the keyfile encryption for display. Only the
+// recognised fixed names and validated scrypt cost parameters are shown; any
+// other value from the file is reported as "unrecognized" and never echoed.
+func describeCrypto(kf *KeyFile) (kdf, cipher string) {
+	kdf, cipher = "unrecognized", "unrecognized"
+	p := kf.Crypto.KDFParams
+	if kf.Crypto.KDF == kdfScrypt && validateScryptParams(p.N, p.R, p.P) == nil {
+		kdf = fmt.Sprintf("%s (N=%d, r=%d, p=%d)", kdfScrypt, p.N, p.R, p.P)
+	}
+	if kf.Crypto.Cipher == cipherAESGCM {
+		cipher = cipherAESGCM
+	}
+	return kdf, cipher
 }
 
 func algIDOrNone(id string) string {
@@ -455,9 +488,9 @@ func runInspect(
 		res.KeyHash = KeyHash(spec.AlgID, pubBytes)
 	}
 	if kf != nil {
-		res.KDF = fmt.Sprintf("%s (N=%d, r=%d, p=%d)",
-			kf.Crypto.KDF, kf.Crypto.KDFParams.N, kf.Crypto.KDFParams.R, kf.Crypto.KDFParams.P)
-		res.Cipher = kf.Crypto.Cipher
+		res.KDF, res.Cipher = describeCrypto(kf)
+	} else {
+		res.fromPubKey = true
 	}
 
 	if verifyPrivate && kf != nil {
