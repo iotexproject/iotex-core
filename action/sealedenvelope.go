@@ -189,13 +189,18 @@ func (sealed *SealedEnvelope) loadProto(pbAct *iotextypes.Action, evmID uint32) 
 		return ErrNilAction
 	}
 
+	encoding := pbAct.GetEncoding()
+	sigSize := len(pbAct.GetSignature())
+	if encoding != iotextypes.Encoding_TX_CONTAINER && sigSize != 65 {
+		return errors.Errorf("invalid signature length = %d, expecting 65", sigSize)
+	}
+
 	elp, err := protoToEnvelope(pbAct)
 	if err != nil {
 		return err
 	}
-	encoding := pbAct.GetEncoding()
 	if encoding == iotextypes.Encoding_TX_CONTAINER && elp.TxType() == FrameTxType {
-		if len(pbAct.GetSignature()) != 0 || len(pbAct.GetSenderPubKey()) != 0 {
+		if sigSize != 0 || len(pbAct.GetSenderPubKey()) != 0 {
 			return errors.Wrap(ErrInvalidAct, "frame tx must not carry outer ECDSA signature or public key")
 		}
 		if _, ok := elp.(TxContainer); !ok {
@@ -211,7 +216,6 @@ func (sealed *SealedEnvelope) loadProto(pbAct *iotextypes.Action, evmID uint32) 
 		return nil
 	}
 
-	sigSize := len(pbAct.GetSignature())
 	if sigSize != 65 {
 		return errors.Errorf("invalid signature length = %d, expecting 65", sigSize)
 	}
