@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/iotexproject/go-pkgs/cache/ttl"
+	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
@@ -94,7 +95,7 @@ func (worker *queueWorker) Handle(job workerJob) error {
 		return err
 	}
 
-	if err := worker.checkSelpWithState(act, nonce, balance); err != nil {
+	if err := worker.checkSelpWithState(ctx, act, nonce, balance); err != nil {
 		return err
 	}
 	if err := worker.putAction(ctx, sender, act, nonce, balance); err != nil {
@@ -170,7 +171,7 @@ func (worker *queueWorker) getConfirmedState(ctx context.Context, sender address
 	return nonce, balance, nil
 }
 
-func (worker *queueWorker) checkSelpWithState(act *action.SealedEnvelope, pendingNonce uint64, balance *big.Int) error {
+func (worker *queueWorker) checkSelpWithState(ctx context.Context, act *action.SealedEnvelope, pendingNonce uint64, balance *big.Int) error {
 	if act.Nonce() < pendingNonce {
 		_actpoolMtc.WithLabelValues("nonceTooSmall").Inc()
 		return action.ErrNonceTooLow
@@ -199,7 +200,65 @@ func (worker *queueWorker) checkSelpWithState(act *action.SealedEnvelope, pendin
 		}
 	}
 
-	if cost, _ := act.Cost(); balance.Cmp(cost) < 0 {
+	if act.TxType() == action.FrameTxType {
+		if !protocol.MustGetFeatureCtx(ctx).EnableHegotaPQ {
+			return errors.Wrap(action.ErrInvalidAct, "frame transaction is not enabled")
+		}
+		cost, err := act.Cost()
+		if err != nil {
+			return err
+		}
+		targets, selfAllowed, err := frameTxPaymentTargets(act)
+		if err != nil {
+			return err
+		}
+		if len(targets) == 0 {
+			return errors.Wrap(action.ErrInvalidAct, "frame tx has no ApprovePayment frame")
+		}
+		ethTx, _ := act.ToEthTx()
+		sender := ethTx.FrameSender()
+		senderAvail := new(big.Int).Sub(balance, worker.ap.externalSponsoredCost(act.SenderAddress().String()))
+		covered := selfAllowed && senderAvail.Cmp(cost) >= 0
+		if !covered {
+			var replacedHash *hash.Hash256
+			worker.mu.RLock()
+			if q := worker.accountActs.Account(act.SenderAddress().String()); q != nil {
+				if prev := q.ActionByNonce(act.Nonce()); prev != nil {
+					if ph, herr := prev.Hash(); herr == nil {
+						replacedHash = &ph
+					}
+				}
+			}
+			worker.mu.RUnlock()
+			for _, t := range targets {
+				if t == sender {
+					continue
+				}
+				payerAddr, err := address.FromBytes(t.Bytes())
+				if err != nil {
+					continue
+				}
+				acc, err := accountutil.AccountState(ctx, worker.ap.sf, payerAddr)
+				if err != nil {
+					continue
+				}
+				avail := new(big.Int).Sub(acc.Balance, worker.ap.reservedFramePayerCost(payerAddr.String(), replacedHash))
+				if avail.Cmp(cost) >= 0 {
+					covered = true
+					break
+				}
+			}
+		}
+		if !covered {
+			_actpoolMtc.WithLabelValues("insufficientBalance").Inc()
+			return action.ErrInsufficientFunds
+		}
+		return nil
+	}
+
+	if cost, err := senderFundedCost(act); err != nil {
+		return err
+	} else if new(big.Int).Sub(balance, worker.ap.externalSponsoredCost(act.SenderAddress().String())).Cmp(cost) < 0 {
 		_actpoolMtc.WithLabelValues("insufficientBalance").Inc()
 		sender := act.SenderAddress().String()
 		actHash, _ := act.Hash()
@@ -240,10 +299,18 @@ func (worker *queueWorker) putAction(ctx context.Context, sender string, act *ac
 	// sender, so its admission is serialized here. A hash stays indexed until
 	// its removal has finished (see removeInvalidAct), even when the action
 	// has already left the queue, so a resubmitted copy is refused here.
+	var replacedHash *hash.Hash256
+	if q := worker.accountActs.Account(sender); q != nil {
+		if prev := q.ActionByNonce(act.Nonce()); prev != nil {
+			if ph, herr := prev.Hash(); herr == nil {
+				replacedHash = &ph
+			}
+		}
+	}
 	if _, exists := worker.ap.allActions.Get(actHash); exists {
 		err = action.ErrExistedInPool
 		_actpoolMtc.WithLabelValues("existedAction").Inc()
-	} else {
+	} else if err = worker.ap.reserveExternalFramePayer(ctx, actHash, act, confirmedBalance, replacedHash); err == nil {
 		err = worker.accountActs.PutAction(
 			sender,
 			worker.ap,
@@ -252,6 +319,9 @@ func (worker *queueWorker) putAction(ctx context.Context, sender string, act *ac
 			worker.ap.cfg.ActionExpiry,
 			act,
 		)
+		if err != nil {
+			worker.ap.releaseFramePayer(actHash)
+		}
 	}
 	if err == nil {
 		// Track under the worker lock: Reset, PendingActions and eviction

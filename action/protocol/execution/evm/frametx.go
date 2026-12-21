@@ -1,0 +1,140 @@
+// Copyright (c) 2026 IoTeX Foundation
+// This source code is provided 'as is' and no warranties are given as to title or non-infringement, merchantability
+// or fitness for purpose and, to the extent permitted by law, all liability for your use of the code is disclaimed.
+// This source code is governed by Apache License 2.0 that can be found in the LICENSE file.
+
+package evm
+
+import (
+	"context"
+	"math/big"
+
+	"github.com/ethereum/go-ethereum/core/tracing"
+	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/holiman/uint256"
+	"github.com/iotexproject/iotex-address/address"
+	"github.com/iotexproject/iotex-proto/golang/iotextypes"
+	"github.com/pkg/errors"
+
+	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/action/protocol"
+)
+
+var (
+	_ vm.PendingDelegationStateDB = (*StateDBAdapter)(nil)
+	_ vm.PendingDelegationStateDB = (*ErigonStateDBAdapter)(nil)
+)
+
+// ExecuteFrameTx executes an EIP-8141 Type 0x06 frame transaction against the
+// EVM behind FeatureCtx.EnableHegotaPQ, settling burned and priority fees
+// through IoTeX's rewarding protocol DepositGasFunc.
+func ExecuteFrameTx(
+	ctx context.Context,
+	sm protocol.StateManager,
+	elp action.Envelope,
+) (*action.Receipt, error) {
+	fCtx := protocol.MustGetFeatureCtx(ctx)
+	if !fCtx.EnableHegotaPQ {
+		return nil, errors.Wrap(action.ErrInvalidAct, "EIP-8141 frame transaction is not active")
+	}
+	ethTx, err := elp.ToEthTx()
+	if err != nil {
+		return nil, errors.Wrap(action.ErrInvalidAct, err.Error())
+	}
+	ftx, ok := ethTx.FrameTxData()
+	if !ok {
+		return nil, errors.Wrap(action.ErrInvalidAct, "envelope does not contain a frame transaction")
+	}
+	if len(ftx.BlobVersionedHashes) > 0 {
+		return nil, errors.Wrap(action.ErrInvalidAct, "blob hashes are not allowed in frame transactions")
+	}
+
+	stateDB, err := prepareStateDB(ctx, sm)
+	if err != nil {
+		return nil, err
+	}
+	ps, err := newParams(ctx, elp)
+	if err != nil {
+		return nil, err
+	}
+	if ps.blkCtx.GasLimit > 0 && ps.gas > ps.blkCtx.GasLimit {
+		return nil, action.ErrGasLimit
+	}
+
+	evm := vm.NewEVM(ps.context, stateDB, ps.chainConfig, ps.evmConfig)
+	evm.SetTxContext(ps.txCtx)
+	scrypt := guardScrypt(ctx, evm, ps.featureCtx)
+	if scrypt == nil {
+		setPrecompiles(evm, ps.featureCtx)
+	}
+	if tc := GetTraceCanceller(ctx); tc != nil {
+		tc.register(evm.Cancel)
+	}
+
+	rules := ps.chainConfig.Rules(ps.context.BlockNumber, ps.genesis.IsSumatra(ps.blkCtx.BlockHeight), ps.context.Time)
+	res, err := vm.ExecuteFrameTx(evm, ftx, activePrecompiles(rules, ps.featureCtx), vm.FrameExecConfig{
+		SkipCoinbaseFeeCredit: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if scrypt.failsExecution() {
+		return nil, errScryptOverBudget
+	}
+	if stateDB.Error() != nil {
+		return nil, stateDB.Error()
+	}
+
+	totalFee := new(big.Int).Add(res.BurnedFee, res.PriorityFee)
+	if ps.helperCtx.DepositGasFunc != nil && totalFee.Sign() > 0 {
+		totalFeeU256, overflow := uint256.FromBig(totalFee)
+		if overflow {
+			return nil, errors.New("frame transaction total fee overflows uint256")
+		}
+		// Refund totalFee to payer on stateDB before CommitContracts so
+		// DepositGasFunc below debits the committed payer account cleanly
+		// without double-charging or stale cachedContract overwrite.
+		stateDB.AddBalance(res.Payer, totalFeeU256, tracing.BalanceIncreaseGasReturn)
+	}
+
+	stateDB.Finalise(true)
+	if err := stateDB.CommitContracts(); err != nil {
+		return nil, errors.Wrap(err, "failed to commit frame tx contracts to underlying db")
+	}
+
+	var depositLogs []*action.TransactionLog
+	if ps.helperCtx.DepositGasFunc != nil && totalFee.Sign() > 0 {
+		payerAddr, err := address.FromBytes(res.Payer.Bytes())
+		if err != nil {
+			return nil, errors.Wrap(err, "failed to convert frame payer address")
+		}
+		payerActionCtx := ps.actionCtx
+		payerActionCtx.Caller = payerAddr
+		payerCtx := protocol.WithActionCtx(ctx, payerActionCtx)
+		depositLogs, err = ps.helperCtx.DepositGasFunc(payerCtx, sm, res.BurnedFee, protocol.PriorityFeeOption(res.PriorityFee))
+		if err != nil {
+			return nil, errors.Wrap(err, "failed to deposit frame transaction gas fee")
+		}
+	}
+
+	status := uint64(iotextypes.ReceiptStatus_Failure)
+	if res.Status == 1 {
+		status = uint64(iotextypes.ReceiptStatus_Success)
+	}
+	effGasPrice := big.NewInt(0)
+	if res.UsedGas > 0 && totalFee.Sign() > 0 {
+		effGasPrice = new(big.Int).Div(totalFee, new(big.Int).SetUint64(res.UsedGas))
+	}
+
+	receipt := &action.Receipt{
+		GasConsumed:       res.UsedGas,
+		BlockHeight:       ps.blkCtx.BlockHeight,
+		ActionHash:        ps.actionCtx.ActionHash,
+		Status:            status,
+		EffectiveGasPrice: effGasPrice,
+	}
+	receipt.AddLogs(stateDB.Logs()...).AddTransactionLogs(depositLogs...)
+	receipt.AddTransactionLogs(stateDB.TransactionLogs()...)
+	stateDB.clear()
+	return receipt, nil
+}

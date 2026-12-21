@@ -118,15 +118,19 @@ func (sealed *SealedEnvelope) calcHash() (hash.Hash256, error) {
 // SrcPubkey returns the source public key
 func (sealed *SealedEnvelope) SrcPubkey() crypto.PublicKey { return sealed.srcPubkey }
 
-// SenderAddress returns address of the source public key
+// SenderAddress returns address of the source public key (or the explicit
+// EIP-8141 FrameTx sender when the envelope is a non-ECDSA frame transaction).
 func (sealed *SealedEnvelope) SenderAddress() address.Address {
 	if cached := (*address.Address)(atomic.LoadPointer((*unsafe.Pointer)(unsafe.Pointer(&sealed.srcAddress)))); cached != nil {
 		return *cached
 	}
-	if sealed.srcPubkey == nil {
-		return nil
+	var addr address.Address
+	if sealed.srcPubkey != nil {
+		addr = sealed.srcPubkey.Address()
+	} else if cnt, ok := sealed.Envelope.(*txContainer); ok && cnt.tx != nil && cnt.tx.Type() == types.FrameTxType {
+		sender := cnt.tx.FrameSender()
+		addr, _ = address.FromBytes(sender.Bytes())
 	}
-	addr := sealed.srcPubkey.Address()
 	if addr != nil {
 		atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&sealed.srcAddress)), unsafe.Pointer(&addr))
 	}
@@ -184,14 +188,32 @@ func (sealed *SealedEnvelope) loadProto(pbAct *iotextypes.Action, evmID uint32) 
 	if sealed == nil {
 		return ErrNilAction
 	}
-	sigSize := len(pbAct.GetSignature())
-	if sigSize != 65 {
-		return errors.Errorf("invalid signature length = %d, expecting 65", sigSize)
-	}
 
 	elp, err := protoToEnvelope(pbAct)
 	if err != nil {
 		return err
+	}
+	encoding := pbAct.GetEncoding()
+	if encoding == iotextypes.Encoding_TX_CONTAINER && elp.TxType() == FrameTxType {
+		if len(pbAct.GetSignature()) != 0 || len(pbAct.GetSenderPubKey()) != 0 {
+			return errors.Wrap(ErrInvalidAct, "frame tx must not carry outer ECDSA signature or public key")
+		}
+		if _, ok := elp.(TxContainer); !ok {
+			return ErrInvalidAct
+		}
+		sealed.Envelope = elp
+		sealed.srcPubkey = nil
+		sealed.signature = nil
+		sealed.encoding = encoding
+		sealed.evmNetworkID = evmID
+		atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&sealed.hash)), nil)
+		atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&sealed.srcAddress)), nil)
+		return nil
+	}
+
+	sigSize := len(pbAct.GetSignature())
+	if sigSize != 65 {
+		return errors.Errorf("invalid signature length = %d, expecting 65", sigSize)
 	}
 	// populate pubkey and signature
 	srcPub, err := crypto.BytesToPublicKey(pbAct.GetSenderPubKey())
@@ -201,7 +223,6 @@ func (sealed *SealedEnvelope) loadProto(pbAct *iotextypes.Action, evmID uint32) 
 	if srcPub == nil || len(srcPub.Hash()) == 0 || srcPub.Address() == nil {
 		return errors.Wrap(ErrInvalidSender, "invalid sender public key")
 	}
-	encoding := pbAct.GetEncoding()
 	switch encoding {
 	case iotextypes.Encoding_TX_CONTAINER:
 		// verify it is container format
@@ -270,6 +291,11 @@ func protoToEnvelope(pbAct *iotextypes.Action) (Envelope, error) {
 
 // VerifySignature verifies the action using sender's public key
 func (sealed *SealedEnvelope) VerifySignature() error {
+	if sealed.encoding == iotextypes.Encoding_TX_CONTAINER && sealed.TxType() == FrameTxType {
+		// EIP-8141 FrameTx has no outer ECDSA signature; authorization is verified
+		// inside its PROOF and VERIFY frames during execution.
+		return nil
+	}
 	if sealed.SrcPubkey() == nil {
 		return errors.New("empty public key")
 	}
@@ -294,4 +320,30 @@ func (sealed *SealedEnvelope) Protected() bool {
 	default:
 		return sealed.encoding != iotextypes.Encoding_ETHEREUM_UNPROTECTED
 	}
+}
+
+// NewFrameTxSealedEnvelope wraps an EIP-8141 Type 0x06 FrameTx into a canonical
+// Encoding_TX_CONTAINER SealedEnvelope without an outer ECDSA signature.
+func NewFrameTxSealedEnvelope(chainID, evmID uint32, tx *types.Transaction) (*SealedEnvelope, error) {
+	if tx == nil || tx.Type() != types.FrameTxType {
+		return nil, errors.Wrap(ErrInvalidAct, "expected EIP-8141 frame transaction")
+	}
+	raw, err := tx.MarshalBinary()
+	if err != nil {
+		return nil, err
+	}
+	pbAct := &iotextypes.Action{
+		Core: &iotextypes.ActionCore{
+			ChainID: chainID,
+			Action: &iotextypes.ActionCore_TxContainer{
+				TxContainer: &iotextypes.TxContainer{Raw: raw},
+			},
+		},
+		Encoding: iotextypes.Encoding_TX_CONTAINER,
+	}
+	var selp SealedEnvelope
+	if err := selp.loadProto(pbAct, evmID); err != nil {
+		return nil, err
+	}
+	return &selp, nil
 }

@@ -81,6 +81,7 @@ type (
 		accessListSnapshot         map[int]*journalRevision
 		transientStorage           transientStorage // Transient storage
 		transientStorageSnapshot   map[int]*journalRevision
+		pendingDelegations         map[common.Address]common.Address // EIP-7851 pending delegations
 		createdAccount             createdAccount
 		createdAccountSnapshot     map[int]*journalRevision
 		logsSnapshot               map[int]int // logs is an array, save len(logs) at time of snapshot suffices
@@ -724,6 +725,63 @@ func (stateDB *StateDBAdapter) Prepare(rules params.Rules, sender, coinbase comm
 	}
 	if rules.IsShanghai { // EIP-3651: warm coinbase
 		stateDB.AddAddressToAccessList(coinbase)
+	}
+	stateDB.pendingDelegations = nil
+}
+
+// ClearTransientStorage discards all EIP-1153 transient storage (used between
+// EIP-8141 frames).
+func (stateDB *StateDBAdapter) ClearTransientStorage() {
+	if stateDB.transientStorage != nil {
+		stateDB.transientStorage = newTransientStorage()
+	}
+}
+
+// GetPendingDelegation returns the pending EIP-7851 delegation target for addr,
+// or the zero address if none is scheduled.
+func (stateDB *StateDBAdapter) GetPendingDelegation(addr common.Address) common.Address {
+	return stateDB.pendingDelegations[addr]
+}
+
+// SetPendingDelegation schedules an EIP-7851 delegation for addr, journaled for revert.
+func (stateDB *StateDBAdapter) SetPendingDelegation(addr, target common.Address) {
+	prev := stateDB.pendingDelegations[addr]
+	if prev == target {
+		return
+	}
+	stateDB.snapshotJournal.append(stateDB, pendingDelegationChange(addr, prev, target))
+	stateDB.setPendingDelegationRaw(addr, target)
+}
+
+func (stateDB *StateDBAdapter) setPendingDelegationRaw(addr, target common.Address) {
+	if target == (common.Address{}) {
+		delete(stateDB.pendingDelegations, addr)
+		return
+	}
+	if stateDB.pendingDelegations == nil {
+		stateDB.pendingDelegations = make(map[common.Address]common.Address)
+	}
+	stateDB.pendingDelegations[addr] = target
+}
+
+// ApplyPendingDelegations writes all pending EIP-7851 delegations in
+// deterministic address order and clears the pending map.
+func (stateDB *StateDBAdapter) ApplyPendingDelegations() {
+	if len(stateDB.pendingDelegations) == 0 {
+		return
+	}
+	addrs := make([]common.Address, 0, len(stateDB.pendingDelegations))
+	for addr := range stateDB.pendingDelegations {
+		addrs = append(addrs, addr)
+	}
+	sortContractAddresses(addrs)
+	for _, addr := range addrs {
+		target := stateDB.pendingDelegations[addr]
+		code := types.AddressToEIP7851Delegation(target)
+		if !bytes.Equal(stateDB.GetCode(addr), code) {
+			stateDB.SetCode(addr, code)
+		}
+		stateDB.SetPendingDelegation(addr, common.Address{})
 	}
 }
 
@@ -1467,4 +1525,5 @@ func (stateDB *StateDBAdapter) clear() {
 		stateDB.createdAccount = make(createdAccount)
 		stateDB.createdAccountSnapshot = make(map[int]*journalRevision)
 	}
+	stateDB.pendingDelegations = nil
 }

@@ -177,6 +177,9 @@ func getRecipientAndContractAddrFromAction(selp *action.SealedEnvelope, receipt 
 	if err != nil {
 		return nil, nil, err
 	}
+	if ethTx.To() == nil {
+		return nil, nil, nil
+	}
 	toTmp := ethTx.To().String()
 	return &toTmp, nil, nil
 }

@@ -919,6 +919,16 @@ func (svr *web3Handler) decodeEthTx(hexedRaw string) (*iotextypes.Action, error)
 	if tx.Protected() && tx.ChainId().Uint64() != uint64(cs.EVMNetworkID()) {
 		return nil, errors.Wrapf(errInvalidEvmChainID, "expect chainID = %d, got %d", cs.EVMNetworkID(), tx.ChainId().Uint64())
 	}
+	if tx.Type() == types.FrameTxType {
+		actCore, err := action.EthRawToContainer(svr.coreService.ChainID(), hexedRaw)
+		if err != nil {
+			return nil, err
+		}
+		return &iotextypes.Action{
+			Core:     actCore,
+			Encoding: iotextypes.Encoding_TX_CONTAINER,
+		}, nil
+	}
 	encoding, sig, pubkey, err = action.ExtractTypeSigPubkey(tx)
 	if err != nil {
 		return nil, err

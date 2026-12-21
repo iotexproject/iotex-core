@@ -769,6 +769,16 @@ func getChainConfig(g genesis.Blockchain, height uint64, id uint32, getBlockTime
 		pragueTimestamp := (uint64)(pragueTime.Unix())
 		chainConfig.PragueTime = &pragueTimestamp
 	}
+	// enable Bogota (Hegota PQ: EIP-8151, EIP-7851, EIP-8141) at ToBeEnabled
+	if g.IsToBeEnabled(height) {
+		bogotaTime, err := getBlockTime(g.ToBeEnabledBlockHeight)
+		if err != nil {
+			return nil, err
+		} else if bogotaTime != nil {
+			bogotaTimestamp := (uint64)(bogotaTime.Unix())
+			chainConfig.BogotaTime = &bogotaTimestamp
+		}
+	}
 	return &chainConfig, nil
 }
 
@@ -903,12 +913,17 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 		// the account was deployed during this transaction. To handle correctly,
 		// simply wait until the final state of delegations is determined before
 		// performing the resolution and warming.
-		if addr, ok := types.ParseDelegation(stateDB.GetCode(*evmParams.contract)); ok {
+		if addr, ok := types.ParseDelegationForFork(stateDB.GetCode(*evmParams.contract), rules.IsBogota); ok {
 			stateDB.AddAddressToAccessList(addr)
 		}
 
 		// process contract
 		ret, remainingGas, evmErr = evm.Call(executor, *evmParams.contract, evmParams.data, remainingGas, amount)
+	}
+	if evmErr == nil && rules.IsBogota {
+		if pds, ok := stateDB.(vm.PendingDelegationStateDB); ok {
+			pds.ApplyPendingDelegations()
+		}
 	}
 	if scrypt.failsExecution() {
 		// in mint this producer leaves the action out of its block (other

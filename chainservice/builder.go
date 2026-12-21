@@ -343,6 +343,12 @@ func (builder *Builder) buildActionPool() error {
 				actpool.NewDelegatedSenderRejectValidator(builder.cs.factory),
 			))
 		}
+		// Admission-only EIP-8141 FrameTx PROOF/VERIFY validator: ensures
+		// unauthenticated FrameTx envelopes cannot enter queues or replace
+		// legitimate pending transactions.
+		options = append(options, actpool.WithPrivateValidator(
+			evm.NewFrameTxAdmissionValidator(builder.cs.factory, builder.cfg.Chain.EVMNetworkID),
+		))
 		ac, err := actpool.NewActPool(builder.cfg.Genesis, builder.cs.factory, builder.cfg.ActPool, options...)
 		if err != nil {
 			return errors.Wrap(err, "failed to create actpool")

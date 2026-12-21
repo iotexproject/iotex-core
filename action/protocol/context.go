@@ -179,6 +179,10 @@ type (
 		// neither the EVM precompile table nor the EIP-2929 warm set, so a call
 		// to it succeeds with empty return data and pays cold-access gas.
 		EnablePQVerifierPrecompile bool
+		// EnableHegotaPQ activates the Hegota PQ account & transaction execution
+		// layer (EIP-8151 restricted ecrecover, EIP-7851 0xef0101 permanent
+		// delegation / SETSELFDELEGATE, and EIP-8141 Type 0x06 FrameTx).
+		EnableHegotaPQ bool
 		// DisablePairingPrecompiles sunsets the BN254 (0x06-0x08, EIP-196/197) and
 		// BLS12-381 (0x0b-0x11, EIP-2537) elliptic curve precompiles (IIP-64). Each
 		// of them that is active stays a warm precompile that always fails, so
@@ -504,6 +508,7 @@ func WithFeatureCtx(ctx context.Context) context.Context {
 			EnableBlobTransaction:                   g.IsVanuatu(height) && !g.IsToBeEnabled(height),
 			DisableBlobAndKZG:                       g.IsToBeEnabled(height),
 			EnablePQVerifierPrecompile:              g.IsToBeEnabled(height),
+			EnableHegotaPQ:                          g.IsToBeEnabled(height),
 			DisablePairingPrecompiles:               g.IsToBeEnabled(height),
 			EnableCancunEVM:                         g.IsVanuatu(height),
 			CorrectValidationOrder:                  g.IsVanuatu(height),

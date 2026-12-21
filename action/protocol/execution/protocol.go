@@ -172,10 +172,13 @@ func (p *Protocol) setPreviousBlockHash(ctx context.Context, sm protocol.StateMa
 	return nil
 }
 
-// Handle handles an execution
+// Handle handles an execution or EIP-8141 frame transaction
 func (p *Protocol) Handle(ctx context.Context, elp action.Envelope, sm protocol.StateManager) (*action.Receipt, error) {
-	if _, ok := elp.Action().(*action.Execution); !ok {
-		return nil, nil
+	isFrameTx := elp.TxType() == action.FrameTxType
+	if !isFrameTx {
+		if _, ok := elp.Action().(*action.Execution); !ok {
+			return nil, nil
+		}
 	}
 	bcCtx := protocol.MustGetBlockchainCtx(ctx)
 	ctx = evm.WithHelperCtx(ctx, evm.HelperContext{
@@ -184,6 +187,13 @@ func (p *Protocol) Handle(ctx context.Context, elp action.Envelope, sm protocol.
 		DepositGasFunc: p.depositGas,
 		IsBlackListed:  p.isBlackListed,
 	})
+	if isFrameTx {
+		receipt, err := evm.ExecuteFrameTx(ctx, sm, elp)
+		if err != nil {
+			return nil, errors.Wrap(err, "failed to execute frame transaction")
+		}
+		return receipt, nil
+	}
 	_, receipt, err := evm.ExecuteContract(ctx, sm, elp)
 
 	if err != nil {
@@ -192,8 +202,15 @@ func (p *Protocol) Handle(ctx context.Context, elp action.Envelope, sm protocol.
 	return receipt, nil
 }
 
-// Validate validates an execution
+// Validate validates an execution or EIP-8141 frame transaction
 func (p *Protocol) Validate(ctx context.Context, elp action.Envelope, _ protocol.StateReader) error {
+	if elp.TxType() == action.FrameTxType {
+		fCtx := protocol.MustGetFeatureCtx(ctx)
+		if !fCtx.EnableHegotaPQ {
+			return errors.Wrapf(action.ErrInvalidAct, "FrameTxType is not allowed before Hegota PQ upgrade")
+		}
+		return nil
+	}
 	exec, ok := elp.Action().(*action.Execution)
 	if !ok {
 		return nil

@@ -51,6 +51,18 @@ func TraceStart(ctx context.Context, ws protocol.StateManager, elp action.TxData
 		if err != nil {
 			return errors.Wrap(err, "failed to convert to eth tx")
 		}
+	case action.TxContainer:
+		ethTx, err = elp.ToEthTx()
+		if err != nil {
+			return errors.Wrap(err, "failed to convert frame tx to eth tx")
+		}
+		if ethTx.Type() != types.FrameTxType {
+			return errors.New("only eth compatible action is supported for tracing")
+		}
+		if vmCtx.Tracer.OnTxStart != nil {
+			vmCtx.Tracer.OnTxStart(evm.GetVMContext(), ethTx, from)
+		}
+		return nil
 	default:
 		return errors.New("only eth compatible action is supported for tracing")
 	}

@@ -44,7 +44,7 @@ func (etx *txContainer) typeToEncoding() (iotextypes.Encoding, error) {
 			// tx has pre-EIP155 signature
 			return iotextypes.Encoding_ETHEREUM_UNPROTECTED, nil
 		}
-	case types.AccessListTxType, types.DynamicFeeTxType, types.BlobTxType, types.SetCodeTxType:
+	case types.AccessListTxType, types.DynamicFeeTxType, types.BlobTxType, types.SetCodeTxType, types.FrameTxType:
 	default:
 		return 0, ErrNotSupported
 	}
@@ -178,6 +178,22 @@ func (etx *txContainer) LoadProto(pbAct *iotextypes.ActionCore) error {
 	if err := tx.UnmarshalBinary(raw); err != nil {
 		return err
 	}
+	if tx.Type() == types.FrameTxType {
+		if len(raw) > MaxFrameTxRawSize {
+			return errors.Wrapf(ErrOversizedData, "frame tx size %d exceeds %d", len(raw), MaxFrameTxRawSize)
+		}
+		if err := tx.FrameTxValidateStatic(); err != nil {
+			return errors.Wrap(ErrInvalidAct, err.Error())
+		}
+		if len(tx.BlobHashes()) > 0 {
+			return errors.Wrap(ErrInvalidAct, "blob hashes are not allowed in frame tx")
+		}
+		etx.chainID = pbAct.GetChainID()
+		etx.raw = make([]byte, len(raw))
+		copy(etx.raw, raw)
+		etx.tx = &tx
+		return nil
+	}
 	if _, r, s := tx.RawSignatureValues(); r == nil || s == nil || r.BitLen() > 256 || s.BitLen() > 256 {
 		return errors.Wrap(ErrInvalidAct, "invalid signature R/S length")
 	}
@@ -233,6 +249,9 @@ func verifyRebuiltTx(elp Envelope, signed *types.Transaction, signer types.Signe
 }
 
 func (etx *txContainer) Unfold(selp *SealedEnvelope, ctx context.Context, checker func(context.Context, *common.Address) (bool, bool, bool, error)) error {
+	if etx.tx.Type() == types.FrameTxType {
+		return nil
+	}
 	if etx.chainID != selp.ChainID() {
 		return errors.Wrapf(ErrInvalidAct, "Unfold() expect chainID = %d, got chainID = %d", etx.chainID, selp.ChainID())
 	}
@@ -290,6 +309,12 @@ func (etx *txContainer) Unfold(selp *SealedEnvelope, ctx context.Context, checke
 }
 
 func (etx *txContainer) Cost() (*big.Int, error) {
+	if etx.tx.Type() == types.FrameTxType {
+		if mf := etx.tx.FrameMaxFee(); mf != nil {
+			return mf.ToBig(), nil
+		}
+		return big.NewInt(0), nil
+	}
 	maxExecFee := big.NewInt(0).Mul(etx.tx.GasPrice(), big.NewInt(0).SetUint64(etx.tx.Gas()))
 	cost := maxExecFee.Add(etx.tx.Value(), maxExecFee)
 	// account for blob fee, as envelope.Cost does
@@ -300,6 +325,9 @@ func (etx *txContainer) Cost() (*big.Int, error) {
 }
 
 func (etx *txContainer) IntrinsicGas() (uint64, error) {
+	if etx.tx.Type() == types.FrameTxType {
+		return types.FrameTxIntrinsicGas(etx.tx.Frames(), etx.tx.FrameSender())
+	}
 	gas, err := CalculateIntrinsicGas(ExecutionBaseIntrinsicGas, ExecutionDataGas, uint64(len(etx.tx.Data())))
 	if err != nil {
 		return gas, err
@@ -327,6 +355,15 @@ func (etx *txContainer) SetChainID(chainID uint32) {
 }
 
 func (etx *txContainer) SanityCheck() error {
+	if etx.tx.Type() == types.FrameTxType {
+		if err := etx.tx.FrameTxValidateStatic(); err != nil {
+			return errors.Wrap(ErrInvalidAct, err.Error())
+		}
+		if len(etx.tx.BlobHashes()) > 0 {
+			return errors.Wrap(ErrInvalidAct, "blob hashes are not allowed in frame tx")
+		}
+		return nil
+	}
 	var (
 		tipCap = etx.tx.GasTipCap()
 		feeCap = etx.tx.GasFeeCap()
