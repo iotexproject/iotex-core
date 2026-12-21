@@ -1,8 +1,8 @@
 # PQVerifier (`0x64000B`) Gas Calibration Report: amd64 (with and without SHA-NI) and arm64
 
 - **Report Date:** 2026-12-21 (UTC)
-- **Issue:** [#5118](https://github.com/iotexproject/iotex-core/issues/5118) (calibrate the IIP-64 §3.4 gas schedule)
-- **Evaluated Baseline:** `iotex-core` `master` at `343fe7854` (the `PQVerifier` precompile from [#5111](https://github.com/iotexproject/iotex-core/pull/5111), behind `ToBeEnabled`), plus the ns/gas benchmarks of [#5128](https://github.com/iotexproject/iotex-core/pull/5128) (not yet merged; applied locally) and the benchmarks added alongside this report
+- **Issue:** [#5118](https://github.com/iotexproject/iotex-core/issues/5118) (calibrate the IIP-64 §3.4 gas schedule). This report is **partial** with respect to that issue: see §8.1.
+- **Evaluated Baseline:** `iotex-core` `master` at `343fe7854` (the `PQVerifier` precompile from [#5111](https://github.com/iotexproject/iotex-core/pull/5111), behind `ToBeEnabled`). The benchmarks added with this report do not depend on [#5128](https://github.com/iotexproject/iotex-core/pull/5128) (still open); §2.4 and §9 say how they relate.
 - **Authoritative Mainnet Baseline:** **2.5-second block interval**; block gas limits of **25M** (Wake) and **50M** (Tsunami)
 - **Scope:** measurement and recommendation only. No consensus code, no gas constant and no on-chain behavior is changed by this report or its PR.
 
@@ -10,322 +10,440 @@
 
 ## 1. Summary
 
-- **ML-DSA is under-priced relative to `ecrecover`; SLH-DSA-SHA2 is over-priced on every CPU class measured.** Against `ecrecover` (3,000 gas, measured in the same run on the same CPU), the current ML-DSA schedule costs up to **1.35×** more time per gas (ML-DSA-87, 32 B, arm64) and up to **1.10×** on amd64. All six SLH-DSA-SHA2 variants cost at most **0.58×** `ecrecover` per gas, even on amd64 without SHA-NI.
-- **Recommended change (ML-DSA only):** `baseGas` 2,700 → **3,900** (ML-DSA-44), 4,500 → **6,300** (ML-DSA-65), 6,000 → **10,200** (ML-DSA-87); the per-word charge (6 gas per 32-byte word) stays. SLH-DSA-SHA2 `baseGas` values are **kept as they are**: they could be lowered by 1.7–5× on this data, but the no-SHA-NI row is a simulation (see §8), so lowering them should wait for a measurement on real SHA-NI-less hardware.
-- **Worst-case block time (all gas spent on verifications, single thread):** under the **current** schedule the worst case is **0.89 s at 25M gas** and **1.79 s at 50M gas** (ML-DSA-87, arm64); under the **recommended** schedule it is **0.53 s at 25M** and **1.05 s at 50M**, i.e. at most 0.8× the time that the same gas spent on `ecrecover` would take. Both are inside the 2.5-second block interval, but the current 50M worst case consumes about 72% of it before any other block work.
-- **SHA-NI matters only for SLH-DSA-SHA2**, where switching it off made verification **2.2–2.9× slower**. ML-DSA and SLH-DSA-SHAKE use Keccak and are unaffected.
-- **Malformed frames are cheap to reject** (0.15–0.5 µs, independent of payload size) and carry no DoS risk at the current 2,700-gas `PQVerifierMalformedInputGas`.
+All figures are for the single-thread, sampled-input measurements described in §2 and §8; none is a proven bound. "Time estimate" below means the precompile time of the sampled input with the highest ns/gas, scaled to a block that spends its whole gas limit on that input.
+
+- **There is no measurement on a real CPU without SHA-NI.** The "SHA-NI off" class is the same Zen 2 core with Go's SHA-NI code path disabled. The ML-DSA recommendation below is decided by the **arm64** row (an Apple M1 Pro laptop), and the SLH-DSA prices are left unchanged for that reason. Both must be re-verified on real hardware (§8.1) before final pricing.
+- **ML-DSA is under-priced relative to `ecrecover`, SLH-DSA-SHA2 is over-priced, on all three CPU classes measured.** With `ecrecover` measured at the same call boundary on the same CPU, the current ML-DSA schedule costs up to **1.09×** (amd64) and **1.33×** (arm64) as much time per gas (ML-DSA-87); every SLH-DSA-SHA2 variant stays at or below **0.60×**, even without SHA-NI.
+- **Recommended change (ML-DSA only):** `baseGas` 2,700 → **3,900** (ML-DSA-44), 4,500 → **6,100** (ML-DSA-65), 6,000 → **10,100** (ML-DSA-87); the 6-gas per-word charge stays; SLH-DSA-SHA2 `baseGas` values stay as they are. The rule behind the numbers is in §5, and the arm64 row decides all three.
+- **Time estimate at 25M / 50M gas:** under the **current** schedule 0.88 s / 1.76 s on arm64 (35.2 ns/gas, ML-DSA-87) and 0.52 s / 1.05 s on amd64 (21.0 ns/gas); under the **recommended** schedule 0.53 s / 1.05 s on arm64 and 0.33 s / 0.66 s on amd64. These are well inside the 2.5-second interval **for the sampled inputs on these CPUs**, but they say nothing about a CPU 2× slower, about the rest of block processing, or about inputs that were not sampled (§8.2).
+- **SHA-NI matters only for SLH-DSA-SHA2**: switching it off made verification **2.1–2.8× slower**; ML-DSA and SLH-DSA-SHAKE use Keccak and are unaffected.
+- **Malformed frames are cheap to reject** in the measured cases: 0.45–0.95 µs for `RequiredGas` plus `Run` on amd64 (0.24–0.53 µs on arm64), independent of payload size. A rejected call still burns the gas forwarded to it.
 
 ## 2. Hardware, Method and Scope
 
 ### 2.1 CPU classes
 
-| Class | CPU | Cores used | SHA-256 acceleration | OS / toolchain | Host state |
+| Class | CPU | Cores used | SHA-256 acceleration | OS / toolchain | Host state during the runs |
 |---|---|---|---|---|---|
-| amd64 + SHA-NI | AMD Ryzen 5 3600 (Zen 2), 6 cores / 12 threads, up to 4.2 GHz | 1 logical CPU, `GOMAXPROCS=1`, `nice -n 19` | `sha_ni` + `AVX2` | Linux, Go 1.26.12, `cgo` build | shared host, load average ≈1.3–2.7 on 12 threads (other services running) |
-| amd64, SHA-NI off | same machine, same pinned CPU | same | `GODEBUG=cpu.sha=off`: Go falls back to its `AVX2` SHA-256 path | same | same |
-| arm64 | Apple M1 Pro, 8 performance + 2 efficiency cores | `-cpu 1` (`GOMAXPROCS=1`), not pinned | ARMv8 `FEAT_SHA256` | macOS, Go 1.26.0 | developer laptop, load average ≈5 on 10 cores |
+| amd64 + SHA-NI | AMD Ryzen 5 3600 (Zen 2), 6 cores / 12 threads, up to 4.2 GHz | 1 logical CPU (a different one in each of the 2 passes), `GOMAXPROCS=1`, `nice -n 19` | `sha_ni` + `AVX2` | Linux, Go 1.26.12, `cgo` build | shared host with other services; load average 0.65–1.6 on 12 threads; the pinned CPU's SMT sibling 4–9% busy |
+| amd64, SHA-NI off | same machine, same pinned CPUs | same | `GODEBUG=cpu.sha=off`: Go falls back to its `AVX2` SHA-256 path | same | same |
+| arm64 | Apple M1 Pro, 8 performance + 2 efficiency cores | `-cpu 1` (`GOMAXPROCS=1`), not pinned | ARMv8 `FEAT_SHA256` | macOS, Go 1.26.0 | developer laptop with other work running; load average 2.6–5.0 on 10 cores |
 
-`ML-DSA` and `SLH-DSA` verification is single-threaded; the EVM executes the transactions of a block serially, so single-core timing is the relevant quantity.
+Verification of one signature is single-threaded and the EVM executes the transactions of a block serially, so single-core timing is the relevant quantity.
 
 ### 2.2 Method
 
-- Every number is the **median of 5** runs of `-benchtime=200ms` (amd64) or `-benchtime=300ms` (arm64), `-cpu=1`. Fixtures are deterministic (`pqDeterministicSign`); signing is outside the timed region.
-- `ns/gas` is `ns/op ÷ gas/op`, with `gas/op` the current `RequiredGas`. The `ecrecover` baseline is `0x01` priced at 3,000 gas, measured by the same binary in the same run, so every ratio below is taken **within one CPU class**.
-- **Invalid-signature cases.** *Wrong msg*: a well-formed frame whose last message byte was flipped; every stage of verification runs and fails at the end, which is the worst-case rejection path (it costs the same as a valid signature). *Garbage sig*: an all-`0xFF` signature of the right length; this is the fast-fail candidate. ML-DSA rejects it before the expensive part (60–70% of the full cost, independent of message length); SLH-DSA has no early exit (full cost).
-- **Malformed frames** are rejected by `Run` before any cryptography. *Length mismatch* and *wrong sig size* are the two checks performed last, after the whole frame has been walked, so they bound the parsing work; §7 lists the earlier rejections.
-- The **context string** (0 to 255 bytes): a 255-byte context changes the cost of a 32-byte verification by −3% to +6% across all 9 schemes and 3 CPU classes (e.g. ML-DSA-65 80.0 µs vs 78.3 µs, SLH-DSA-SHA2-192s 519 µs vs 500 µs on amd64 + SHA-NI), i.e. within the noise of this setup. No separate context charge is needed.
+- **Call boundary.** Every precompile-level benchmark times `RequiredGas(frame)` followed by `Run(frame)`, which is what the EVM does for each call, for `0x64000B` and for the `ecrecover` baseline (`0x01`, 3,000 gas) alike. EVM call overhead, calldata and memory gas are not included.
+- **Runs.** `-benchtime=100ms -cpu=1`. amd64: two passes of `-count=3` (6 runs per benchmark, on two different pinned CPUs, about 10 minutes apart); arm64: two passes of `-count=5` (10 runs). **Every reported number is the median of all runs of that benchmark**; pooling the passes keeps a burst of host noise in one pass from deciding a cell. The raw per-run samples are in `2026-12-pqverifier-gas-calibration-samples.csv` (§9).
+- **Samples and cells.** Valid and flipped-signature frames use **three samples** per scheme and message length (different key, message and signature each). Further cells: 32 B and 64 KiB messages under the longest (255-byte) context, valid and invalid; messages of 1, 31, 33, 1000 and 65,535 bytes, valid and invalid; wrong-message and all-`0xFF`-signature frames. In total 40 cells per scheme per CPU class. A "highest ns/gas" figure is the maximum over these cells, taken after pooling.
+- **Invalid-signature cases.** *Flipped sig*: a valid signature with one bit flipped (right length, wrong content). *Wrong msg*: the last message byte flipped. *Garbage sig*: all `0xFF` (the fast-fail candidate). All are well-formed frames, so `Run` answers 0 after the full RequiredGas price is charged.
+- **Malformed frames** are rejected by `Run` before any cryptography. Each benchmark asserts which check rejected the frame (§7), and uses a genuinely truncated fixture where the case is a truncation.
+- **ns/gas** is `ns/op ÷ gas/op` with `gas/op` the current `RequiredGas`; ratios to `ecrecover` are taken within one CPU class.
+- **Where "deterministic" holds.** The precompile-level fixtures (keys, messages, contexts, signatures) are derived from fixed seeds with the deterministic FIPS 204 / 205 signers, so they are identical in every run and on every platform. The `pkg/pqcrypto` benchmarks are different: keys come from `GenerateKey` and signatures from `Sign`, both reading `crypto/rand`, so each run uses fresh keys and signatures.
 
 ### 2.3 Is the `GODEBUG` simulation of a CPU without SHA-NI valid?
 
 Checked against the sources pinned by `go.mod` (`github.com/cloudflare/circl v1.6.5`, Go 1.26) and then measured.
 
-- circl's SLH-DSA-SHA2 does **not** carry its own SHA-2 code: `sign/slhdsa` imports the standard library `crypto/sha256` (used for `F` and `PRF` in every parameter set, and for all functions when n = 16) and `crypto/sha512` (used for `H`, `T_l`, `H_msg` when n = 24 or 32). The standard library's `crypto/internal/fips140/sha256` dispatches on amd64 as SHA-NI, else AVX2, else generic; `GODEBUG=cpu.sha=off` clears `internal/cpu.X86.HasSHA`, which selects the AVX2 path. That is the same instruction path a Xeon without SHA-NI (such as Cascade Lake, which has AVX2 and AVX-512 but no SHA extensions) takes. `crypto/sha512` has no SHA-NI path on amd64 (AVX2 only), so it is unaffected by the switch.
+- circl's SLH-DSA-SHA2 does **not** carry its own SHA-2 code: `sign/slhdsa` imports the standard library `crypto/sha256` (used for `F` and `PRF` in every parameter set, and for all functions when n = 16) and `crypto/sha512` (used for `H`, `T_l`, `H_msg` when n = 24 or 32). The standard library's `crypto/internal/fips140/sha256` dispatches on amd64 as SHA-NI, else AVX2, else generic; `GODEBUG=cpu.sha=off` clears `internal/cpu.X86.HasSHA`, which selects the AVX2 path. That is the instruction path a Xeon without SHA-NI (such as Cascade Lake, which has AVX2 and AVX-512 but no SHA extensions) takes. `crypto/sha512` has no SHA-NI path on amd64 (AVX2 only), so it is unaffected by the switch.
 - ML-DSA (circl's `internal/sha3`) and SLH-DSA-SHAKE (`golang.org/x/crypto/sha3`) use Keccak (`SHAKE256`), which no SHA-2 instruction accelerates; the switch cannot change their timing.
-- **Measured on the amd64 machine:** with the switch off, SLH-DSA-SHA2 verification became **2.16–2.87× slower** (table below) while ML-DSA changed by ≤2% (noise), and pkg/pqcrypto's SLH-DSA-SHAKE-192s verified in 1.27 ms vs 1.24 ms, i.e. no change. The simulation therefore takes effect and acts only where it should. (The binary prints `GODEBUG sys/cpu: unknown cpu feature "sha"` at start-up; that message comes from `golang.org/x/sys/cpu`, which has no such option, and is unrelated to the standard library's switch, which did apply.)
+- **Measured:** with the switch off, SLH-DSA-SHA2 verification became **2.1–2.8× slower** (table below) while ML-DSA changed by ≤1% (noise), and `pkg/pqcrypto`'s SLH-DSA-SHAKE-192s verified in 1.32 ms with the switch off and 1.35 ms with it on (no change; §4.5). The simulation takes effect and acts only where it should. (The binary prints `GODEBUG sys/cpu: unknown cpu feature "sha"` at start-up; that message comes from `golang.org/x/sys/cpu`, which has no such option, and is unrelated to the standard library's switch, which did apply.)
 
-| Algorithm (32 B, valid) | amd64 + SHA-NI (µs) | amd64, SHA-NI off (µs) | Slowdown | arm64 (µs) |
+| Algorithm (32 B, valid, worst of 3 samples) | amd64 + SHA-NI (µs) | amd64, SHA-NI off (µs) | Slowdown | arm64 (µs) |
 |---|---:|---:|---:|---:|
-| ML-DSA-44 | 47.3 | 47.5 | 1.00× | 80.6 |
-| ML-DSA-65 | 78.3 | 80.1 | 1.02× | 129.9 |
-| ML-DSA-87 | 126.1 | 127.1 | 1.01× | 214.8 |
-| SLH-DSA-SHA2-128s | 248.8 | 707.3 | 2.84× | 153.8 |
-| SLH-DSA-SHA2-128f | 760.7 | 2,185.2 | 2.87× | 466.3 |
-| SLH-DSA-SHA2-192s | 500.3 | 1,080.4 | 2.16× | 284.1 |
-| SLH-DSA-SHA2-192f | 1,270.1 | 3,116.1 | 2.45× | 755.5 |
-| SLH-DSA-SHA2-256s | 693.8 | 1,593.3 | 2.30× | 415.6 |
-| SLH-DSA-SHA2-256f | 1,287.9 | 3,257.0 | 2.53× | 781.0 |
+| ML-DSA-44 | 48.0 | 48.6 | 1.01× | 81.6 |
+| ML-DSA-65 | 78.7 | 78.6 | 1.00× | 127.1 |
+| ML-DSA-87 | 126.0 | 125.4 | 1.00× | 211.3 |
+| SLH-DSA-SHA2-128s | 261.0 | 736.1 | 2.82× | 160.0 |
+| SLH-DSA-SHA2-128f | 771.6 | 2,177.2 | 2.82× | 467.8 |
+| SLH-DSA-SHA2-192s | 516.4 | 1,105.1 | 2.14× | 291.0 |
+| SLH-DSA-SHA2-192f | 1,294.7 | 3,140.3 | 2.43× | 745.8 |
+| SLH-DSA-SHA2-256s | 698.2 | 1,585.0 | 2.27× | 409.9 |
+| SLH-DSA-SHA2-256f | 1,307.3 | 3,221.2 | 2.46× | 781.8 |
 
-### 2.4 Benchmark coverage
+It remains a simulation of the instruction set only, not of a Xeon (§8.1).
 
-[#5128](https://github.com/iotexproject/iotex-core/pull/5128) adds `pqverifier_bench_test.go` in `action/protocol/execution/evm`: the `ecrecover` baseline, and `PQVerifier` `Run` for all 9 active algorithms with a **valid** signature at **32 B** (`BenchmarkPQVerifierShortMsg`) and **64 KiB** (`BenchmarkPQVerifierMaxMsg`), both with the 16-byte test context, reporting `gas/op` and `ns/gas`. This work only fills the gaps in the issue's list; it adds files and leaves that one untouched:
+### 2.4 Benchmark coverage and relation to #5128
 
-| Issue requirement | #5128 | This work |
-|---|---|---|
-| Precompile `Run`, 9 algorithms, valid, 32 B | yes | uses it |
-| Precompile `Run`, valid, 64 KiB | yes | uses it |
-| Precompile `Run`, valid, **1 KiB** | no | `BenchmarkPQVerifierCalibValid/*/1KiB` |
-| Context string (**255 bytes**) | no | `BenchmarkPQVerifierCalibValid/*/32B-ctx255` |
-| **Invalid** signatures (worst-case rejection, fast-fail), all sizes | no | `BenchmarkPQVerifierCalibInvalid` |
-| **Malformed framing** | no | `BenchmarkPQVerifierCalibMalformed` |
-| Verifier alone (parse and `Run` overhead) | no | `BenchmarkPQVerifierCalibVerifyOnly`, `...CalibRequiredGas` |
-| `pkg/pqcrypto` `Verify` directly | no | `BenchmarkVerifyCalib` (`pkg/pqcrypto/calib_bench_test.go`) |
+[#5128](https://github.com/iotexproject/iotex-core/pull/5128) adds `pqverifier_bench_test.go`: the `ecrecover` baseline and `PQVerifier` `Run` for the active algorithms with a valid signature at 32 B and 64 KiB (16-byte context), with `gas/op` and `ns/gas`. Its benchmarks call `RequiredGas` once outside the loop and time `Run` only. This work's benchmarks (new files; nothing in #5128's file is touched, and no identifier is shared, so the two merge in either order) time `RequiredGas` + `Run` in the loop, which needed its own `ecrecover` baseline and its own valid 32 B / 64 KiB cells; they therefore repeat that part of #5128 on purpose, at a consistent call boundary.
 
-`pkg/pqcrypto` implements only ML-DSA-65, SLH-DSA-SHA2-192s and SLH-DSA-SHAKE-192s (the last one is reserved, not active, in the precompile; it is reported only as a Keccak-based SLH-DSA data point); the other six schemes call circl directly from the precompile and are covered by `...CalibVerifyOnly`. The precompile's active table is the 3 ML-DSA sets plus the 6 SLH-DSA-**SHA2** sets; the SHAKE variants named in the issue background are disallowed (`0x0020`–`0x0025`).
+| Issue requirement | Where it is covered here |
+|---|---|
+| `pkg/pqcrypto` `Verify` directly | `BenchmarkVerifyCalib` (`pkg/pqcrypto/calib_bench_test.go`): ML-DSA-65, SLH-DSA-SHA2-192s, SLH-DSA-SHAKE-192s (the last one is reserved, not active, in the precompile) |
+| Precompile `Run`, 9 active algorithms, 32 B / 1 KiB / 64 KiB, valid | `BenchmarkPQVerifierCalibValid` |
+| Context strings | `...CalibCtx255` (255 B with 32 B and 64 KiB messages); the 16-byte context is in the other cases |
+| Invalid signatures: worst-case rejection and fast-fail | `...CalibInvalid`, `...CalibCtx255`, `...CalibEdge` |
+| Short and unaligned lengths | `...CalibEdge` (1, 31, 33, 1000, 65,535 B) |
+| Malformed framing | `...CalibMalformed` |
+| Overhead around the cryptography | `...CalibVerifyOnly`, `...CalibRequiredGas` (no gas metrics) |
 
-The valid 32 B and 64 KiB cells of §4 come from #5128's benchmarks, run from a local, uncommitted copy of its file; all other cells come from this work's benchmarks.
+The precompile's active table is the 3 ML-DSA parameter sets plus the 6 SLH-DSA-**SHA2** ones; the SHAKE variants named in the issue background are disallowed (`0x0020`–`0x0025`). Of the 9 active algorithms only ML-DSA-65 and SLH-DSA-SHA2-192s go through `pkg/pqcrypto`; the other **7** call circl directly from the precompile and are covered by `...CalibVerifyOnly` and the precompile-level benchmarks.
 
 ---
 
 ## 3. `ecrecover` Baseline
 
-| CPU class | ecrecover (µs) | ns/gas (÷3,000) | 25M gas of ecrecover (s) | 50M gas of ecrecover (s) |
+| CPU class | ecrecover, RequiredGas + Run (µs) | ns/gas (÷3,000) | 25M gas of ecrecover (s) | 50M gas of ecrecover (s) |
 |---|---:|---:|---:|---:|
-| amd64 + SHA-NI | 57.5 | 19.18 | 0.48 | 0.96 |
-| amd64, SHA-NI off (`GODEBUG=cpu.sha=off`) | 58.4 | 19.48 | 0.49 | 0.97 |
-| arm64 (Apple M1 Pro) | 79.3 | 26.42 | 0.66 | 1.32 |
+| amd64 + SHA-NI | 57.7 | 19.24 | 0.48 | 0.96 |
+| amd64, SHA-NI off | 57.3 | 19.09 | 0.48 | 0.95 |
+| arm64 | 79.1 | 26.37 | 0.66 | 1.32 |
 
 At 25M gas the whole block is 8,333 `ecrecover` calls: about half a second on either amd64 class and two thirds of a second on the arm64 laptop.
 
 ## 4. Measured Latency
 
-Median of 5 runs, single core. Gas is the **current** schedule (`baseGas + 6 × ⌈msgLen/32⌉`). *Valid ns/gas* is to be compared with the `ecrecover` ns/gas of §3 for the same CPU class.
+Median of all runs, single core. Gas is the **current** schedule (`baseGas + 6 × ⌈msgLen/32⌉`). *Valid* and *flipped sig* are the slowest of the three samples; *sample spread* is (slowest − fastest) / fastest of the three valid samples. *Valid ns/gas* is to be compared with the `ecrecover` ns/gas of §3 for the same CPU class.
 
 ### 4.1 amd64 + SHA-NI (AMD Ryzen 5 3600)
 
-| Algorithm | Msg | Valid (µs) | Invalid, wrong msg (µs) | Invalid, garbage sig (µs) | Malformed, length mismatch (ns) | Malformed, wrong sig size (ns) | Gas (current) | Valid ns/gas |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| ML-DSA-44 | 32B | 47.3 | 47.0 | 28.8 | 405 | 478 | 2,706 | 17.50 |
-| ML-DSA-44 | 1KiB | 50.1 | 51.0 | 29.2 | 400 | 474 | 2,892 | 17.33 |
-| ML-DSA-44 | 64KiB | 210.3 | 210.7 | 28.4 | 409 | 475 | 14,988 | 14.03 |
-| ML-DSA-65 | 32B | 78.3 | 77.8 | 51.6 | 404 | 474 | 4,506 | 17.37 |
-| ML-DSA-65 | 1KiB | 81.7 | 79.8 | 52.2 | 406 | 474 | 4,692 | 17.42 |
-| ML-DSA-65 | 64KiB | 245.3 | 241.4 | 52.7 | 401 | 471 | 16,788 | 14.61 |
-| ML-DSA-87 | 32B | 126.1 | 126.0 | 88.1 | 401 | 470 | 6,006 | 21.00 |
-| ML-DSA-87 | 1KiB | 131.0 | 127.4 | 87.2 | 413 | 480 | 6,192 | 21.15 |
-| ML-DSA-87 | 64KiB | 291.0 | 290.0 | 86.4 | 409 | 473 | 18,288 | 15.91 |
-| SLH-DSA-SHA2-128s | 32B | 248.8 | 284.3 | 254.6 | 406 | 478 | 111,006 | 2.24 |
-| SLH-DSA-SHA2-128s | 1KiB | 258.2 | 264.9 | 264.3 | 399 | 476 | 111,192 | 2.32 |
-| SLH-DSA-SHA2-128s | 64KiB | 324.3 | 309.6 | 312.1 | 405 | 477 | 123,288 | 2.63 |
-| SLH-DSA-SHA2-128f | 32B | 760.7 | 735.8 | 754.4 | 410 | 478 | 195,006 | 3.90 |
-| SLH-DSA-SHA2-128f | 1KiB | 766.8 | 763.0 | 759.7 | 404 | 485 | 195,192 | 3.93 |
-| SLH-DSA-SHA2-128f | 64KiB | 833.3 | 792.8 | 819.7 | 406 | 483 | 207,288 | 4.02 |
-| SLH-DSA-SHA2-192s | 32B | 500.3 | 529.4 | 546.1 | 408 | 479 | 255,006 | 1.96 |
-| SLH-DSA-SHA2-192s | 1KiB | 524.7 | 521.3 | 527.9 | 407 | 480 | 255,192 | 2.06 |
-| SLH-DSA-SHA2-192s | 64KiB | 638.6 | 634.5 | 624.5 | 400 | 487 | 267,288 | 2.39 |
-| SLH-DSA-SHA2-192f | 32B | 1,270.1 | 1,293.8 | 1,314.6 | 410 | 483 | 360,006 | 3.53 |
-| SLH-DSA-SHA2-192f | 1KiB | 1,285.9 | 1,287.1 | 1,324.5 | 400 | 482 | 360,192 | 3.57 |
-| SLH-DSA-SHA2-192f | 64KiB | 1,401.0 | 1,428.5 | 1,434.2 | 409 | 478 | 372,288 | 3.76 |
-| SLH-DSA-SHA2-256s | 32B | 693.8 | 692.6 | 692.1 | 412 | 482 | 420,006 | 1.65 |
-| SLH-DSA-SHA2-256s | 1KiB | 717.4 | 692.0 | 708.5 | 406 | 481 | 420,192 | 1.71 |
-| SLH-DSA-SHA2-256s | 64KiB | 822.8 | 809.1 | 780.2 | 408 | 479 | 432,288 | 1.90 |
-| SLH-DSA-SHA2-256f | 32B | 1,287.9 | 1,304.5 | 1,295.0 | 408 | 481 | 540,006 | 2.39 |
-| SLH-DSA-SHA2-256f | 1KiB | 1,280.7 | 1,303.1 | 1,341.9 | 409 | 482 | 540,192 | 2.37 |
-| SLH-DSA-SHA2-256f | 64KiB | 1,435.5 | 1,407.1 | 1,399.8 | 402 | 480 | 552,288 | 2.60 |
+| Algorithm | Msg | Valid, worst of 3 samples (µs) | Sample spread | Flipped sig, worst of 3 (µs) | Wrong msg (µs) | Garbage sig (µs) | Malformed: length / pk size / sig size (ns) | Gas (current) | Valid ns/gas |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| ML-DSA-44 | 32B | 48.0 | 0.6% | 48.5 | 48.2 | 28.6 | 757 / 884 / 883 | 2,706 | 17.74 |
+| ML-DSA-44 | 1KiB | 50.9 | 0.6% | 50.9 | 50.4 | 28.2 | 744 / 857 / 877 | 2,892 | 17.62 |
+| ML-DSA-44 | 64KiB | 210.7 | 0.7% | 209.4 | 208.2 | 28.4 | 767 / 897 / 901 | 14,988 | 14.05 |
+| ML-DSA-65 | 32B | 78.7 | 2.0% | 77.9 | 77.1 | 51.2 | 756 / 864 / 886 | 4,506 | 17.46 |
+| ML-DSA-65 | 1KiB | 81.0 | 0.5% | 81.2 | 80.9 | 51.5 | 763 / 895 / 894 | 4,692 | 17.27 |
+| ML-DSA-65 | 64KiB | 244.1 | 0.8% | 240.0 | 240.0 | 51.1 | 769 / 891 / 896 | 16,788 | 14.54 |
+| ML-DSA-87 | 32B | 126.0 | 0.6% | 124.1 | 125.0 | 85.7 | 787 / 894 / 908 | 6,006 | 20.98 |
+| ML-DSA-87 | 1KiB | 128.5 | 0.8% | 128.8 | 125.1 | 84.2 | 762 / 862 / 882 | 6,192 | 20.76 |
+| ML-DSA-87 | 64KiB | 289.0 | 0.3% | 290.3 | 287.8 | 85.5 | 755 / 903 / 883 | 18,288 | 15.80 |
+| SLH-DSA-SHA2-128s | 32B | 261.0 | 4.2% | 266.1 | 250.6 | 252.1 | 763 / 839 / 919 | 111,006 | 2.35 |
+| SLH-DSA-SHA2-128s | 1KiB | 276.8 | 7.9% | 277.3 | 258.9 | 258.9 | 743 / 812 / 892 | 111,192 | 2.49 |
+| SLH-DSA-SHA2-128s | 64KiB | 324.5 | 6.4% | 326.6 | 310.3 | 326.8 | 741 / 799 / 898 | 123,288 | 2.63 |
+| SLH-DSA-SHA2-128f | 32B | 771.6 | 4.4% | 763.5 | 730.7 | 736.4 | 759 / 814 / 922 | 195,006 | 3.96 |
+| SLH-DSA-SHA2-128f | 1KiB | 778.3 | 5.8% | 771.4 | 742.4 | 765.0 | 766 / 824 / 904 | 195,192 | 3.99 |
+| SLH-DSA-SHA2-128f | 64KiB | 817.3 | 1.7% | 806.7 | 835.7 | 803.7 | 755 / 789 / 924 | 207,288 | 3.94 |
+| SLH-DSA-SHA2-192s | 32B | 516.4 | 1.1% | 536.1 | 490.2 | 490.1 | 745 / 820 / 879 | 255,006 | 2.03 |
+| SLH-DSA-SHA2-192s | 1KiB | 517.3 | 3.5% | 530.8 | 500.3 | 489.3 | 760 / 825 / 872 | 255,192 | 2.03 |
+| SLH-DSA-SHA2-192s | 64KiB | 619.2 | 0.4% | 625.5 | 587.3 | 596.6 | 740 / 807 / 914 | 267,288 | 2.32 |
+| SLH-DSA-SHA2-192f | 32B | 1,294.7 | 1.5% | 1,302.7 | 1,297.6 | 1,288.0 | 758 / 824 / 878 | 360,006 | 3.60 |
+| SLH-DSA-SHA2-192f | 1KiB | 1,296.4 | 2.0% | 1,307.2 | 1,302.2 | 1,292.5 | 768 / 786 / 922 | 360,192 | 3.60 |
+| SLH-DSA-SHA2-192f | 64KiB | 1,420.5 | 3.9% | 1,406.9 | 1,421.2 | 1,430.4 | 763 / 793 / 905 | 372,288 | 3.82 |
+| SLH-DSA-SHA2-256s | 32B | 698.2 | 2.5% | 692.5 | 697.4 | 672.5 | 765 / 833 / 894 | 420,006 | 1.66 |
+| SLH-DSA-SHA2-256s | 1KiB | 692.0 | 1.0% | 702.6 | 697.2 | 704.5 | 777 / 801 / 927 | 420,192 | 1.65 |
+| SLH-DSA-SHA2-256s | 64KiB | 814.6 | 2.4% | 817.8 | 786.6 | 799.8 | 744 / 803 / 906 | 432,288 | 1.88 |
+| SLH-DSA-SHA2-256f | 32B | 1,307.3 | 2.3% | 1,313.8 | 1,248.1 | 1,295.8 | 758 / 818 / 912 | 540,006 | 2.42 |
+| SLH-DSA-SHA2-256f | 1KiB | 1,336.7 | 6.6% | 1,324.6 | 1,270.2 | 1,256.1 | 760 / 836 / 912 | 540,192 | 2.47 |
+| SLH-DSA-SHA2-256f | 64KiB | 1,412.5 | 2.0% | 1,412.0 | 1,437.2 | 1,414.8 | 739 / 811 / 919 | 552,288 | 2.56 |
 
 ### 4.2 amd64, SHA-NI off (`GODEBUG=cpu.sha=off`, same CPU)
 
-| Algorithm | Msg | Valid (µs) | Invalid, wrong msg (µs) | Invalid, garbage sig (µs) | Malformed, length mismatch (ns) | Malformed, wrong sig size (ns) | Gas (current) | Valid ns/gas |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| ML-DSA-44 | 32B | 47.5 | 47.6 | 28.9 | 409 | 472 | 2,706 | 17.55 |
-| ML-DSA-44 | 1KiB | 50.3 | 50.5 | 28.8 | 402 | 484 | 2,892 | 17.38 |
-| ML-DSA-44 | 64KiB | 210.3 | 211.6 | 28.7 | 411 | 472 | 14,988 | 14.03 |
-| ML-DSA-65 | 32B | 80.1 | 78.6 | 51.8 | 403 | 485 | 4,506 | 17.78 |
-| ML-DSA-65 | 1KiB | 81.3 | 79.8 | 51.2 | 407 | 474 | 4,692 | 17.33 |
-| ML-DSA-65 | 64KiB | 242.5 | 241.2 | 52.6 | 408 | 476 | 16,788 | 14.45 |
-| ML-DSA-87 | 32B | 127.1 | 126.1 | 87.1 | 404 | 480 | 6,006 | 21.16 |
-| ML-DSA-87 | 1KiB | 130.6 | 128.5 | 87.6 | 404 | 478 | 6,192 | 21.09 |
-| ML-DSA-87 | 64KiB | 290.2 | 290.7 | 87.6 | 420 | 503 | 18,288 | 15.87 |
-| SLH-DSA-SHA2-128s | 32B | 707.3 | 793.7 | 715.8 | 412 | 482 | 111,006 | 6.37 |
-| SLH-DSA-SHA2-128s | 1KiB | 728.4 | 739.7 | 740.5 | 409 | 478 | 111,192 | 6.55 |
-| SLH-DSA-SHA2-128s | 64KiB | 911.1 | 881.3 | 884.4 | 403 | 473 | 123,288 | 7.39 |
-| SLH-DSA-SHA2-128f | 32B | 2,185.2 | 2,108.6 | 2,144.8 | 414 | 483 | 195,006 | 11.21 |
-| SLH-DSA-SHA2-128f | 1KiB | 2,182.4 | 2,164.1 | 2,137.6 | 408 | 484 | 195,192 | 11.18 |
-| SLH-DSA-SHA2-128f | 64KiB | 2,332.6 | 2,226.8 | 2,350.4 | 411 | 485 | 207,288 | 11.25 |
-| SLH-DSA-SHA2-192s | 32B | 1,080.4 | 1,145.7 | 1,173.1 | 410 | 482 | 255,006 | 4.24 |
-| SLH-DSA-SHA2-192s | 1KiB | 1,110.2 | 1,106.1 | 1,128.1 | 413 | 486 | 255,192 | 4.35 |
-| SLH-DSA-SHA2-192s | 64KiB | 1,205.6 | 1,246.5 | 1,218.2 | 413 | 482 | 267,288 | 4.51 |
-| SLH-DSA-SHA2-192f | 32B | 3,116.1 | 3,124.5 | 3,202.7 | 408 | 479 | 360,006 | 8.66 |
-| SLH-DSA-SHA2-192f | 1KiB | 3,211.9 | 3,108.8 | 3,223.1 | 419 | 496 | 360,192 | 8.92 |
-| SLH-DSA-SHA2-192f | 64KiB | 3,237.2 | 3,356.7 | 3,272.5 | 409 | 476 | 372,288 | 8.70 |
-| SLH-DSA-SHA2-256s | 32B | 1,593.3 | 1,585.6 | 1,581.8 | 411 | 482 | 420,006 | 3.79 |
-| SLH-DSA-SHA2-256s | 1KiB | 1,652.8 | 1,579.7 | 1,613.4 | 410 | 480 | 420,192 | 3.93 |
-| SLH-DSA-SHA2-256s | 64KiB | 1,729.6 | 1,689.8 | 1,621.7 | 403 | 480 | 432,288 | 4.00 |
-| SLH-DSA-SHA2-256f | 32B | 3,257.0 | 3,205.3 | 3,185.2 | 406 | 490 | 540,006 | 6.03 |
-| SLH-DSA-SHA2-256f | 1KiB | 3,177.0 | 3,199.0 | 3,391.9 | 405 | 482 | 540,192 | 5.88 |
-| SLH-DSA-SHA2-256f | 64KiB | 3,436.7 | 3,288.8 | 3,256.7 | 410 | 482 | 552,288 | 6.22 |
+| Algorithm | Msg | Valid, worst of 3 samples (µs) | Sample spread | Flipped sig, worst of 3 (µs) | Wrong msg (µs) | Garbage sig (µs) | Malformed: length / pk size / sig size (ns) | Gas (current) | Valid ns/gas |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| ML-DSA-44 | 32B | 48.6 | 1.7% | 47.4 | 47.5 | 28.7 | 758 / 874 / 905 | 2,706 | 17.95 |
+| ML-DSA-44 | 1KiB | 50.5 | 0.4% | 51.0 | 50.3 | 28.7 | 749 / 885 / 881 | 2,892 | 17.47 |
+| ML-DSA-44 | 64KiB | 210.1 | 0.2% | 209.8 | 210.3 | 28.6 | 767 / 857 / 896 | 14,988 | 14.02 |
+| ML-DSA-65 | 32B | 78.6 | 1.9% | 78.9 | 77.7 | 50.6 | 739 / 873 / 898 | 4,506 | 17.44 |
+| ML-DSA-65 | 1KiB | 81.5 | 0.7% | 80.7 | 80.6 | 50.7 | 756 / 881 / 894 | 4,692 | 17.38 |
+| ML-DSA-65 | 64KiB | 241.6 | 1.0% | 242.5 | 241.7 | 50.6 | 767 / 855 / 888 | 16,788 | 14.39 |
+| ML-DSA-87 | 32B | 125.4 | 0.3% | 125.1 | 125.3 | 84.4 | 754 / 882 / 899 | 6,006 | 20.88 |
+| ML-DSA-87 | 1KiB | 128.5 | 0.4% | 128.1 | 126.5 | 84.4 | 758 / 884 / 920 | 6,192 | 20.75 |
+| ML-DSA-87 | 64KiB | 290.7 | 1.0% | 290.2 | 289.3 | 86.3 | 762 / 881 / 877 | 18,288 | 15.89 |
+| SLH-DSA-SHA2-128s | 32B | 736.1 | 5.3% | 746.7 | 696.1 | 704.0 | 751 / 830 / 893 | 111,006 | 6.63 |
+| SLH-DSA-SHA2-128s | 1KiB | 773.1 | 9.2% | 749.6 | 725.7 | 724.5 | 736 / 827 / 877 | 111,192 | 6.95 |
+| SLH-DSA-SHA2-128s | 64KiB | 929.9 | 7.6% | 914.6 | 874.8 | 920.6 | 757 / 842 / 898 | 123,288 | 7.54 |
+| SLH-DSA-SHA2-128f | 32B | 2,177.2 | 3.7% | 2,151.4 | 2,046.0 | 2,063.4 | 761 / 832 / 910 | 195,006 | 11.16 |
+| SLH-DSA-SHA2-128f | 1KiB | 2,190.2 | 4.6% | 2,164.5 | 2,085.4 | 2,146.6 | 768 / 808 / 911 | 195,192 | 11.22 |
+| SLH-DSA-SHA2-128f | 64KiB | 2,393.7 | 3.8% | 2,273.0 | 2,363.9 | 2,279.5 | 738 / 796 / 925 | 207,288 | 11.55 |
+| SLH-DSA-SHA2-192s | 32B | 1,105.1 | 1.5% | 1,168.1 | 1,066.0 | 1,074.9 | 754 / 792 / 923 | 255,006 | 4.33 |
+| SLH-DSA-SHA2-192s | 1KiB | 1,105.6 | 4.0% | 1,129.5 | 1,091.7 | 1,062.9 | 738 / 831 / 896 | 255,192 | 4.33 |
+| SLH-DSA-SHA2-192s | 64KiB | 1,208.8 | 2.3% | 1,212.7 | 1,185.8 | 1,184.9 | 738 / 827 / 921 | 267,288 | 4.52 |
+| SLH-DSA-SHA2-192f | 32B | 3,140.3 | 2.5% | 3,133.3 | 3,100.8 | 3,086.5 | 755 / 814 / 915 | 360,006 | 8.72 |
+| SLH-DSA-SHA2-192f | 1KiB | 3,118.7 | 2.0% | 3,126.3 | 3,116.3 | 3,071.8 | 777 / 816 / 911 | 360,192 | 8.66 |
+| SLH-DSA-SHA2-192f | 64KiB | 3,201.4 | 3.1% | 3,196.8 | 3,238.8 | 3,249.4 | 763 / 842 / 887 | 372,288 | 8.60 |
+| SLH-DSA-SHA2-256s | 32B | 1,585.0 | 2.2% | 1,558.9 | 1,602.7 | 1,516.0 | 762 / 807 / 920 | 420,006 | 3.77 |
+| SLH-DSA-SHA2-256s | 1KiB | 1,566.1 | 1.6% | 1,601.7 | 1,575.8 | 1,611.3 | 744 / 837 / 905 | 420,192 | 3.73 |
+| SLH-DSA-SHA2-256s | 64KiB | 1,713.6 | 2.4% | 1,742.4 | 1,652.4 | 1,694.9 | 767 / 787 / 891 | 432,288 | 3.96 |
+| SLH-DSA-SHA2-256f | 32B | 3,221.2 | 3.5% | 3,236.9 | 3,039.2 | 3,160.1 | 763 / 814 / 900 | 540,006 | 5.97 |
+| SLH-DSA-SHA2-256f | 1KiB | 3,273.4 | 7.1% | 3,192.7 | 3,069.5 | 3,040.0 | 764 / 825 / 917 | 540,192 | 6.06 |
+| SLH-DSA-SHA2-256f | 64KiB | 3,270.7 | 2.3% | 3,290.4 | 3,304.9 | 3,308.4 | 771 / 815 / 906 | 552,288 | 5.92 |
 
 ### 4.3 arm64 (Apple M1 Pro)
 
-| Algorithm | Msg | Valid (µs) | Invalid, wrong msg (µs) | Invalid, garbage sig (µs) | Malformed, length mismatch (ns) | Malformed, wrong sig size (ns) | Gas (current) | Valid ns/gas |
-|---|---|---:|---:|---:|---:|---:|---:|---:|
-| ML-DSA-44 | 32B | 80.6 | 80.5 | 47.2 | 216 | 262 | 2,706 | 29.78 |
-| ML-DSA-44 | 1KiB | 83.2 | 85.1 | 46.6 | 225 | 268 | 2,892 | 28.75 |
-| ML-DSA-44 | 64KiB | 245.9 | 245.1 | 47.0 | 229 | 274 | 14,988 | 16.41 |
-| ML-DSA-65 | 32B | 129.9 | 130.1 | 87.0 | 221 | 265 | 4,506 | 28.82 |
-| ML-DSA-65 | 1KiB | 130.6 | 136.9 | 85.8 | 220 | 263 | 4,692 | 27.83 |
-| ML-DSA-65 | 64KiB | 293.3 | 294.0 | 83.7 | 216 | 261 | 16,788 | 17.47 |
-| ML-DSA-87 | 32B | 214.8 | 212.8 | 153.2 | 220 | 261 | 6,006 | 35.76 |
-| ML-DSA-87 | 1KiB | 215.5 | 214.7 | 151.2 | 216 | 257 | 6,192 | 34.80 |
-| ML-DSA-87 | 64KiB | 383.0 | 382.4 | 151.4 | 217 | 252 | 18,288 | 20.94 |
-| SLH-DSA-SHA2-128s | 32B | 153.8 | 172.5 | 158.0 | 217 | 274 | 111,006 | 1.39 |
-| SLH-DSA-SHA2-128s | 1KiB | 160.0 | 163.2 | 162.2 | 228 | 279 | 111,192 | 1.44 |
-| SLH-DSA-SHA2-128s | 64KiB | 208.4 | 200.6 | 203.6 | 238 | 263 | 123,288 | 1.69 |
-| SLH-DSA-SHA2-128f | 32B | 466.3 | 449.3 | 456.2 | 224 | 265 | 195,006 | 2.39 |
-| SLH-DSA-SHA2-128f | 1KiB | 470.6 | 463.8 | 474.9 | 218 | 265 | 195,192 | 2.41 |
-| SLH-DSA-SHA2-128f | 64KiB | 515.5 | 519.5 | 524.4 | 220 | 265 | 207,288 | 2.49 |
-| SLH-DSA-SHA2-192s | 32B | 284.1 | 307.2 | 306.3 | 218 | 277 | 255,006 | 1.11 |
-| SLH-DSA-SHA2-192s | 1KiB | 292.2 | 298.2 | 298.0 | 223 | 297 | 255,192 | 1.15 |
-| SLH-DSA-SHA2-192s | 64KiB | 351.3 | 358.6 | 359.0 | 236 | 263 | 267,288 | 1.31 |
-| SLH-DSA-SHA2-192f | 32B | 755.5 | 750.6 | 758.4 | 220 | 261 | 360,006 | 2.10 |
-| SLH-DSA-SHA2-192f | 1KiB | 752.9 | 758.3 | 770.7 | 220 | 268 | 360,192 | 2.09 |
-| SLH-DSA-SHA2-192f | 64KiB | 835.1 | 818.0 | 809.5 | 229 | 269 | 372,288 | 2.24 |
-| SLH-DSA-SHA2-256s | 32B | 415.6 | 403.2 | 405.8 | 224 | 297 | 420,006 | 0.99 |
-| SLH-DSA-SHA2-256s | 1KiB | 424.9 | 404.1 | 422.8 | 246 | 301 | 420,192 | 1.01 |
-| SLH-DSA-SHA2-256s | 64KiB | 482.4 | 466.7 | 458.3 | 226 | 274 | 432,288 | 1.12 |
-| SLH-DSA-SHA2-256f | 32B | 781.0 | 763.9 | 761.6 | 237 | 278 | 540,006 | 1.45 |
-| SLH-DSA-SHA2-256f | 1KiB | 850.0 | 775.3 | 816.0 | 217 | 259 | 540,192 | 1.57 |
-| SLH-DSA-SHA2-256f | 64KiB | 843.7 | 825.1 | 828.8 | 215 | 258 | 552,288 | 1.53 |
+| Algorithm | Msg | Valid, worst of 3 samples (µs) | Sample spread | Flipped sig, worst of 3 (µs) | Wrong msg (µs) | Garbage sig (µs) | Malformed: length / pk size / sig size (ns) | Gas (current) | Valid ns/gas |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| ML-DSA-44 | 32B | 81.6 | 4.5% | 77.1 | 77.1 | 45.1 | 420 / 504 / 504 | 2,706 | 30.15 |
+| ML-DSA-44 | 1KiB | 81.2 | 0.6% | 80.1 | 79.8 | 44.9 | 424 / 504 / 509 | 2,892 | 28.09 |
+| ML-DSA-44 | 64KiB | 243.1 | 0.5% | 241.5 | 240.4 | 44.8 | 427 / 504 / 501 | 14,988 | 16.22 |
+| ML-DSA-65 | 32B | 127.1 | 0.5% | 125.2 | 124.9 | 81.4 | 419 / 502 / 505 | 4,506 | 28.20 |
+| ML-DSA-65 | 1KiB | 130.0 | 0.4% | 127.7 | 127.7 | 81.5 | 417 / 500 / 503 | 4,692 | 27.70 |
+| ML-DSA-65 | 64KiB | 296.0 | 1.6% | 289.2 | 289.6 | 81.7 | 422 / 504 / 509 | 16,788 | 17.63 |
+| ML-DSA-87 | 32B | 211.3 | 0.3% | 208.5 | 207.7 | 147.4 | 417 / 505 / 503 | 6,006 | 35.19 |
+| ML-DSA-87 | 1KiB | 216.5 | 1.6% | 213.6 | 210.4 | 146.9 | 407 / 512 / 507 | 6,192 | 34.96 |
+| ML-DSA-87 | 64KiB | 375.9 | 0.5% | 371.9 | 371.9 | 147.1 | 433 / 505 / 515 | 18,288 | 20.55 |
+| SLH-DSA-SHA2-128s | 32B | 160.0 | 6.2% | 160.5 | 150.0 | 152.6 | 418 / 457 / 505 | 111,006 | 1.44 |
+| SLH-DSA-SHA2-128s | 1KiB | 168.4 | 8.5% | 163.2 | 156.1 | 155.9 | 422 / 454 / 503 | 111,192 | 1.51 |
+| SLH-DSA-SHA2-128s | 64KiB | 206.4 | 7.3% | 202.0 | 192.5 | 201.7 | 425 / 444 / 504 | 123,288 | 1.67 |
+| SLH-DSA-SHA2-128f | 32B | 467.8 | 4.4% | 463.0 | 441.8 | 443.5 | 418 / 441 / 511 | 195,006 | 2.40 |
+| SLH-DSA-SHA2-128f | 1KiB | 472.4 | 5.4% | 466.4 | 448.5 | 461.8 | 425 / 454 / 510 | 195,192 | 2.42 |
+| SLH-DSA-SHA2-128f | 64KiB | 501.1 | 1.8% | 493.9 | 510.6 | 486.9 | 426 / 458 / 515 | 207,288 | 2.42 |
+| SLH-DSA-SHA2-192s | 32B | 291.0 | 2.8% | 300.3 | 283.9 | 282.0 | 425 / 457 / 499 | 255,006 | 1.14 |
+| SLH-DSA-SHA2-192s | 1KiB | 291.1 | 3.1% | 294.2 | 285.5 | 281.3 | 425 / 455 / 510 | 255,192 | 1.14 |
+| SLH-DSA-SHA2-192s | 64KiB | 348.2 | 2.5% | 339.9 | 333.7 | 337.0 | 421 / 454 / 510 | 267,288 | 1.30 |
+| SLH-DSA-SHA2-192f | 32B | 745.8 | 1.4% | 747.1 | 733.5 | 724.7 | 424 / 449 / 516 | 360,006 | 2.07 |
+| SLH-DSA-SHA2-192f | 1KiB | 746.4 | 1.6% | 752.5 | 735.6 | 741.9 | 425 / 454 / 507 | 360,192 | 2.07 |
+| SLH-DSA-SHA2-192f | 64KiB | 799.6 | 1.5% | 804.6 | 797.5 | 800.9 | 426 / 453 / 514 | 372,288 | 2.15 |
+| SLH-DSA-SHA2-256s | 32B | 409.9 | 0.4% | 401.3 | 403.8 | 392.5 | 428 / 449 / 509 | 420,006 | 0.98 |
+| SLH-DSA-SHA2-256s | 1KiB | 407.3 | 2.2% | 410.9 | 404.6 | 410.8 | 425 / 446 / 511 | 420,192 | 0.97 |
+| SLH-DSA-SHA2-256s | 64KiB | 478.8 | 3.0% | 470.2 | 448.4 | 457.7 | 422 / 461 / 511 | 432,288 | 1.11 |
+| SLH-DSA-SHA2-256f | 32B | 781.8 | 2.6% | 777.2 | 729.8 | 755.0 | 433 / 453 / 514 | 540,006 | 1.45 |
+| SLH-DSA-SHA2-256f | 1KiB | 790.5 | 7.1% | 771.4 | 739.3 | 733.9 | 427 / 450 / 504 | 540,192 | 1.46 |
+| SLH-DSA-SHA2-256f | 64KiB | 833.7 | 3.7% | 818.0 | 820.7 | 821.3 | 430 / 454 / 513 | 552,288 | 1.51 |
 
-### 4.4 Findings from the tables
+### 4.4 Boundary cases
 
-1. **Cost is flat in message length for small messages.** From 32 B to 1 KiB every scheme moves by ≤4% on amd64 (≤9% on the noisier arm64 row); the message-dependent part only shows at 64 KiB (ML-DSA: +163–167 µs on amd64, ≈2.5 ns/byte; SLH-DSA: +70–205 µs).
-2. **Invalid signatures cost the same as valid ones, within ±14%.** The worst-case rejection path (*wrong msg*) runs the whole verification. The differences go both ways and are largest for SLH-DSA-SHA2-128s (wrong msg 12–14% slower than the valid fixture on all three CPU classes at 32 B), consistent with the digest-dependent length of the WOTS+ chain completions in SLH-DSA verification; the maximum-of-three rule of §5 absorbs it.
-3. **ML-DSA has a real fast-fail path** for malformed signature bytes (*garbage sig*: 29 µs vs 47 µs for ML-DSA-44 on amd64); an attacker who wants maximum cost per gas will use a well-formed but wrong signature, so pricing is set by the full path.
-4. **SLH-DSA has no fast-fail path**: a garbage signature costs the same as a valid one.
-5. **Malformed frames cost 0.4–0.5 µs on amd64 (0.2–0.3 µs on arm64) at every size**, including 64 KiB messages and the largest signatures; `RequiredGas` (which parses the frame as well) costs 76 ns on amd64.
-6. **Run-to-run and binary-to-binary variance is about ±5–10%**: `pkg/pqcrypto`'s ML-DSA-65 verified in 71 µs in its own (pure-Go cross-compiled) test binary versus 78 µs through the precompile in the `evm` test binary on the same pinned CPU; `...CalibVerifyOnly` and the `Run` path agree within about 5% in the same binary, so the precompile's framing overhead is negligible.
+The highest ns/gas among the cells of each group (a 255-byte context with 32 B and 64 KiB messages, valid and invalid; message lengths 1, 31, 33, 1000 and 65,535 B, valid and flipped signature), next to the highest of the main matrix above. All use the current gas schedule.
+
+| Algorithm | Platform | Matrix: highest ns/gas (32 B / 1 KiB / 64 KiB cells) | Ctx255: highest ns/gas | Edge lengths: highest ns/gas (length, kind) |
+|---|---|---:|---:|---|
+| ML-DSA-44 | amd64 + SHA-NI | 17.94 | 18.00 | 17.70 (1 B, 1B) |
+| ML-DSA-44 | amd64, SHA-NI off | 17.95 | 18.25 | 17.92 (31 B, 31B) |
+| ML-DSA-44 | arm64 | 30.15 | 28.81 | 28.53 (31 B, 31B) |
+| ML-DSA-65 | amd64 + SHA-NI | 17.46 | 17.46 | 17.64 (33 B, 33B) |
+| ML-DSA-65 | amd64, SHA-NI off | 17.51 | 17.37 | 17.38 (33 B, 33B) |
+| ML-DSA-65 | arm64 | 28.20 | 27.85 | 27.73 (1 B, 1B) |
+| ML-DSA-87 | amd64 + SHA-NI | 20.98 | 20.88 | 20.86 (1 B, 1B) |
+| ML-DSA-87 | amd64, SHA-NI off | 20.88 | 20.84 | 20.89 (33 B, 33B) |
+| ML-DSA-87 | arm64 | 35.19 | 35.03 | 34.91 (31 B, 31B) |
+| SLH-DSA-SHA2-128s | amd64 + SHA-NI | 2.65 | 2.54 | 2.60 (65535 B, 65535B) |
+| SLH-DSA-SHA2-128s | amd64, SHA-NI off | 7.54 | 7.25 | 7.50 (65535 B, 65535B) |
+| SLH-DSA-SHA2-128s | arm64 | 1.67 | 1.59 | 1.61 (65535 B, 65535B) |
+| SLH-DSA-SHA2-128f | amd64 + SHA-NI | 4.03 | 3.99 | 3.99 (31 B, 31B) |
+| SLH-DSA-SHA2-128f | amd64, SHA-NI off | 11.55 | 11.12 | 11.17 (1 B, 1B) |
+| SLH-DSA-SHA2-128f | arm64 | 2.46 | 2.45 | 2.39 (1 B, 1B) |
+| SLH-DSA-SHA2-192s | amd64 + SHA-NI | 2.34 | 2.28 | 2.28 (65535 B, 65535B) |
+| SLH-DSA-SHA2-192s | amd64, SHA-NI off | 4.58 | 5.34 | 4.63 (65535 B, 65535B) |
+| SLH-DSA-SHA2-192s | arm64 | 1.30 | 1.29 | 1.28 (65535 B, 65535B) |
+| SLH-DSA-SHA2-192f | amd64 + SHA-NI | 3.84 | 4.04 | 3.85 (65535 B, 65535B) |
+| SLH-DSA-SHA2-192f | amd64, SHA-NI off | 8.73 | 8.90 | 8.94 (1 B, 1B) |
+| SLH-DSA-SHA2-192f | arm64 | 2.16 | 2.20 | 2.13 (65535 B, 65535B) |
+| SLH-DSA-SHA2-256s | amd64 + SHA-NI | 1.89 | 1.84 | 1.91 (65535 B, 65535B) |
+| SLH-DSA-SHA2-256s | amd64, SHA-NI off | 4.03 | 3.89 | 4.04 (65535 B, 65535B) |
+| SLH-DSA-SHA2-256s | arm64 | 1.11 | 1.06 | 1.09 (65535 B, 65535B) |
+| SLH-DSA-SHA2-256f | amd64 + SHA-NI | 2.60 | 2.59 | 2.54 (1000 B, 1000B) |
+| SLH-DSA-SHA2-256f | amd64, SHA-NI off | 6.06 | 6.11 | 6.07 (1 B, 1B) |
+| SLH-DSA-SHA2-256f | arm64 | 1.51 | 1.49 | 1.45 (65535 B, 65535B) |
+
+### 4.5 `pkg/pqcrypto` `Verify` directly (µs)
+
+The three schemes this package implements, with keys and signatures generated fresh per run (§2.2); the same inputs under the precompile are in §4.1–4.3. SLH-DSA-SHAKE-192s is not active in the precompile.
+
+| Scheme | CPU class | Valid 32 B | Valid 1 KiB | Valid 64 KiB | Flipped sig 64 KiB | Wrong msg 64 KiB | Garbage sig 64 KiB | Valid 64 KiB, ctx 255 B | Wrong msg 64 KiB, ctx 255 B |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| ML-DSA-65 | amd64 + SHA-NI | 71.9 | 74.3 | 236.3 | 234.4 | 234.8 | 46.2 | 235.3 | 234.2 |
+| ML-DSA-65 | amd64, SHA-NI off | 71.6 | 74.5 | 234.6 | 233.4 | 232.4 | 46.3 | 236.7 | 236.9 |
+| ML-DSA-65 | arm64 | 123.3 | 125.4 | 286.2 | 287.4 | 288.3 | 79.8 | 287.9 | 287.6 |
+| SLH-DSA-SHA2-192s | amd64 + SHA-NI | 486.0 | 501.8 | 586.3 | 606.7 | 591.5 | 595.5 | 584.0 | 588.7 |
+| SLH-DSA-SHA2-192s | amd64, SHA-NI off | 1,093.2 | 1,061.7 | 1,151.1 | 1,156.7 | 1,219.5 | 1,205.3 | 1,199.6 | 1,158.1 |
+| SLH-DSA-SHA2-192s | arm64 | 285.3 | 284.3 | 342.9 | 340.9 | 338.4 | 339.9 | 334.5 | 331.2 |
+| SLH-DSA-SHAKE-192s | amd64 + SHA-NI | 1,353.4 | 1,306.6 | 1,478.1 | 1,509.9 | 1,544.9 | 1,529.6 | 1,490.7 | 1,484.2 |
+| SLH-DSA-SHAKE-192s | amd64, SHA-NI off | 1,324.7 | 1,320.6 | 1,458.9 | 1,461.2 | 1,475.9 | 1,483.8 | 1,479.7 | 1,504.2 |
+| SLH-DSA-SHAKE-192s | arm64 | 1,236.3 | 1,264.3 | 1,416.1 | 1,395.5 | 1,441.2 | 1,407.7 | 1,428.3 | 1,414.0 |
+
+### 4.6 Findings from the tables
+
+1. **Cost is nearly flat in message length for short messages.** From 32 B to 1 KiB the valid cost moves by −1% to +6% on amd64 (ML-DSA-44 +6.1%, SLH-DSA-SHA2-128s +6.1% with SHA-NI); the message-dependent part shows at 64 KiB (ML-DSA: about +162–169 µs on every class, ≈2.5 ns/byte; SLH-DSA: +33–217 µs).
+2. **Samples differ.** The three valid samples of one cell differ by up to **9%** for SLH-DSA (≤2% for ML-DSA on amd64, ≤4.5% on arm64), which is why the tables show the slowest sample. SLH-DSA's verification work depends on the message digest (for instance the length of the WOTS+ chain completions), so unsampled inputs can be slower than the slowest sample here.
+3. **Full-path invalid signatures cost what valid ones cost** (flipped sig and wrong msg within −6% to +6% of the valid cost).
+4. **ML-DSA has a fast-fail path, SLH-DSA has none.** An all-`0xFF` signature is rejected by ML-DSA at 55–70% of the full cost for 32 B–1 KiB messages and at 13–39% for 64 KiB (before the message is hashed); SLH-DSA-SHA2 costs 93–103% of the valid cost. Pricing is therefore set by the full path.
+5. **The 255-byte context** changes the cost by −6% to +3.5% (all schemes, 32 B and 64 KiB, all classes), within the sample spread of finding 2; it is included in every highest-ns/gas figure.
+6. **Short and unaligned lengths** (1, 31, 33, 1000, 65,535 B) cost within −6% to +3% of the matrix cell of the nearest size (1 B, 31 B and 33 B against 32 B; 1000 B against 1 KiB; 65,535 B against 64 KiB) for the same scheme.
+7. **Malformed frames** cost 0.7–0.95 µs on amd64 (0.4–0.53 µs on arm64) at the last checks and 0.45–0.78 µs (0.24–0.42 µs) at the early ones, at every message size, for `RequiredGas` plus `Run` together (each parses the frame and builds an error); §7.
+8. **Binary-to-binary variation is a few percent**: `pkg/pqcrypto`'s ML-DSA-65 verifies in 72 µs in its own test binary and 77–79 µs through the precompile (different binary, fresh keys); `...CalibVerifyOnly` and the `RequiredGas` + `Run` path agree within a few percent.
 
 ---
 
 ## 5. Gas Recommendation
 
-Rule used: for every scheme, every message length measured (32 B, 1 KiB, 64 KiB), every CPU class, and the slower of {valid, wrong msg, garbage sig}, the time per gas must be at most **0.8×** that of `ecrecover` measured on the same CPU class (25% headroom for hardware that is slower than what was measured), with the per-word charge unchanged. Solving that for `baseGas` gives:
+Rule: for every scheme, every cell measured (§2.2: 40 per scheme per CPU class, including the 255-byte context, short and unaligned lengths, and all invalid kinds), every CPU class, the time per gas must be at most **0.8×** that of `ecrecover` measured at the same call boundary on the same CPU class (25% headroom for hardware slower than what was measured), with the per-word charge unchanged. Solving it for `baseGas` from the unrounded medians gives:
 
-| Algorithm | Current `baseGas` | Min `baseGas` at ecrecover parity (worst platform) | Min `baseGas` with 25% headroom (worst platform) | Min with 25% headroom, amd64 only | Recommended `baseGas` |
-|---|---:|---:|---:|---:|---:|
-| ML-DSA-44 | 2,700 | 3,044 | 3,834 | 3,131 | 3,900 |
-| ML-DSA-65 | 4,500 | 4,989 | 6,285 | 5,134 | 6,300 |
-| ML-DSA-87 | 6,000 | 8,122 | 10,154 | 8,343 | 10,200 |
-| SLH-DSA-SHA2-128s | 111,000 | 40,742 | 50,929 | 50,929 | 111,000 (unchanged) |
-| SLH-DSA-SHA2-128f | 195,000 | 112,190 | 140,239 | 140,239 | 195,000 (unchanged) |
-| SLH-DSA-SHA2-192s | 255,000 | 60,224 | 75,282 | 75,282 | 255,000 (unchanged) |
-| SLH-DSA-SHA2-192f | 360,000 | 165,289 | 206,659 | 206,659 | 360,000 (unchanged) |
-| SLH-DSA-SHA2-256s | 420,000 | 84,666 | 105,881 | 105,881 | 420,000 (unchanged) |
-| SLH-DSA-SHA2-256f | 540,000 | 173,960 | 217,497 | 217,497 | 540,000 (unchanged) |
+| Algorithm | Current `baseGas` | Min for ecrecover parity | Min with 25% headroom | Min with 25% headroom, amd64 only | Driven by (headroom min) | Recommended `baseGas` |
+|---|---:|---:|---:|---:|---|---:|
+| ML-DSA-44 | 2,700 | 3,088 | 3,861 | 3,227 | arm64: Valid/32B/s1 | 3,900 |
+| ML-DSA-65 | 4,500 | 4,812 | 6,017 | 5,160 | arm64: Valid/32B/s0 | 6,100 |
+| ML-DSA-87 | 6,000 | 8,016 | 10,069 | 8,220 | arm64: Valid/1KiB/s2 | 10,100 |
+| SLH-DSA-SHA2-128s | 111,000 | 41,185 | 51,485 | 51,485 | amd64, SHA-NI off: Edge/33B/FlippedSig | 111,000 (unchanged) |
+| SLH-DSA-SHA2-128f | 195,000 | 114,541 | 144,449 | 144,449 | amd64, SHA-NI off: Valid/64KiB/s0 | 195,000 (unchanged) |
+| SLH-DSA-SHA2-192s | 255,000 | 62,438 | 81,120 | 81,120 | amd64, SHA-NI off: Ctx255/64KiB/WrongMsg | 255,000 (unchanged) |
+| SLH-DSA-SHA2-192f | 360,000 | 168,615 | 210,770 | 210,770 | amd64, SHA-NI off: Edge/1B/Valid | 360,000 (unchanged) |
+| SLH-DSA-SHA2-256s | 420,000 | 85,951 | 107,440 | 107,440 | amd64, SHA-NI off: Edge/31B/FlippedSig | 420,000 (unchanged) |
+| SLH-DSA-SHA2-256f | 540,000 | 172,833 | 216,043 | 216,043 | amd64, SHA-NI off: Ctx255/32B/FlippedSig | 540,000 (unchanged) |
 
-"At ecrecover parity" means the verification costs exactly as much time per gas as `ecrecover`; the 25%-headroom column is the smallest `baseGas` meeting the 0.8× rule; "amd64 only" drops the arm64 row (the arm64 ratio is what pushes the ML-DSA numbers up, because `ecrecover` is relatively cheaper there). Recommended values are the 25%-headroom minimum rounded up to the next 100.
+"Min for ecrecover parity" is the smallest `baseGas` at which the worst cell costs exactly as much time per gas as `ecrecover`; "min with 25% headroom" applies the 0.8× rule; "amd64 only" drops the arm64 row. Recommended values are the headroom minimum over the three CPU classes, rounded **up to the next 100** for the ML-DSA schemes; the SLH-DSA schemes are kept because their current `baseGas` already exceeds the headroom minimum. The arm64 row decides all three ML-DSA values (on amd64 alone the headroom minimums are 3,227 / 5,160 / 8,220), because `ecrecover` is relatively cheap on that CPU, which is why the arm64 numbers must be re-verified before they are used (§8.1).
 
-**Proposed IIP-64 §3.4 formulas** (`gas = baseGas + 6 × ⌈msgLen / 32⌉`; frame size and context length need no separate charge):
+**Proposed IIP-64 §3.4 formulas** (`gas = baseGas + 6 × ⌈msgLen / 32⌉`; no separate charge for frame size or context length: a 255-byte context changed the cost by only −6% to +3.5%, §4.6):
 
 | Algorithm | Current `baseGas` | Recommended `baseGas` |
 |---|---:|---:|
 | ML-DSA-44 | 2,700 | **3,900** |
-| ML-DSA-65 | 4,500 | **6,300** |
-| ML-DSA-87 | 6,000 | **10,200** |
-| SLH-DSA-SHA2-128s | 111,000 | 111,000 (unchanged) |
-| SLH-DSA-SHA2-128f | 195,000 | 195,000 (unchanged) |
-| SLH-DSA-SHA2-192s | 255,000 | 255,000 (unchanged) |
-| SLH-DSA-SHA2-192f | 360,000 | 360,000 (unchanged) |
-| SLH-DSA-SHA2-256s | 420,000 | 420,000 (unchanged) |
-| SLH-DSA-SHA2-256f | 540,000 | 540,000 (unchanged) |
+| ML-DSA-65 | 4,500 | **6,100** |
+| ML-DSA-87 | 6,000 | **10,100** |
+| SLH-DSA-SHA2-128s | 111,000 | **111,000** (unchanged) |
+| SLH-DSA-SHA2-128f | 195,000 | **195,000** (unchanged) |
+| SLH-DSA-SHA2-192s | 255,000 | **255,000** (unchanged) |
+| SLH-DSA-SHA2-192f | 360,000 | **360,000** (unchanged) |
+| SLH-DSA-SHA2-256s | 420,000 | **420,000** (unchanged) |
+| SLH-DSA-SHA2-256f | 540,000 | **540,000** (unchanged) |
 
-**Per-word charge (6 gas per 32-byte word).** The marginal cost of one extra message word, expressed in gas at `ecrecover` parity (gas per word, from the 32 B → 64 KiB difference), is:
+**Per-word charge (6 gas per 32-byte word).** The marginal cost of one extra message word at `ecrecover` parity, in gas per word (from the 32 B → 64 KiB difference of the slowest valid samples):
 
 | Algorithm | amd64 + SHA-NI | amd64, SHA-NI off | arm64 |
 |---|---:|---:|---:|
-| ML-DSA-44 | 4.2 | 4.1 | 3.1 |
-| ML-DSA-65 | 4.3 | 4.1 | 3.0 |
-| ML-DSA-87 | 4.2 | 4.1 | 3.1 |
-| SLH-DSA-SHA2-128s | 1.0 | 2.9 | 0.7 |
-| SLH-DSA-SHA2-128f | 1.8 | 4.1 | 1.1 |
-| SLH-DSA-SHA2-192s | 2.4 | 1.8 | 1.0 |
-| SLH-DSA-SHA2-192f | 3.0 | 3.9 | 1.4 |
-| SLH-DSA-SHA2-256s | 3.3 | 3.4 | 1.2 |
-| SLH-DSA-SHA2-256f | 3.3 | 4.5 | 1.2 |
+| ML-DSA-44 | 4.1 | 4.1 | 3.0 |
+| ML-DSA-65 | 4.2 | 4.2 | 3.1 |
+| ML-DSA-87 | 4.1 | 4.2 | 3.0 |
+| SLH-DSA-SHA2-128s | 1.6 | 5.0 | 0.9 |
+| SLH-DSA-SHA2-128f | 1.2 | 5.5 | 0.6 |
+| SLH-DSA-SHA2-192s | 2.6 | 2.7 | 1.1 |
+| SLH-DSA-SHA2-192f | 3.2 | 1.6 | 1.0 |
+| SLH-DSA-SHA2-256s | 3.0 | 3.3 | 1.3 |
+| SLH-DSA-SHA2-256f | 2.7 | 1.3 | 1.0 |
 
-It is at most 4.5 gas per word everywhere, so 6 gas per word keeps at least 1.3× headroom on the marginal cost and no change is recommended. (The tightest cell is SLH-DSA-SHA2-256f without SHA-NI at 4.5; that scheme's `baseGas` is far above its floor, so its total price is not close to the limit. If SLH-DSA `baseGas` values are ever lowered, revisit this column first.)
+It reaches 5.5 gas per word for SLH-DSA-SHA2-128f without SHA-NI, so 6 gas per word leaves only about 9% headroom on that marginal cost; the scheme's total price is nevertheless far above its floor, because its `baseGas` dominates. If SLH-DSA `baseGas` values are ever lowered, this column must be revisited first.
 
-**On lowering SLH-DSA.** The "min at parity" column shows the current SLH-DSA prices are 1.7–5.0× above the time-per-gas parity floor on this data. They are not recommended for change yet because (a) the no-SHA-NI class here is a Zen 2 core at up to 4.2 GHz with SHA-NI turned off, not a Xeon; a 2.8 GHz Cascade Lake core measured by [#5113](https://github.com/iotexproject/iotex-core/pull/5113) reports 1.48 ms for SLH-DSA-SHA2-192s verification versus 1.08 ms measured here, a 37% difference in absolute time (the ratio to `ecrecover` may absorb part of it, but that was not measured); (b) price also deters spam and bounds calldata cost, which this report does not model; (c) lowering a price is not urgent, raising one that is too low is.
+**On lowering SLH-DSA.** The current SLH-DSA prices are 1.7–4.9× above the parity minimum and 1.35–3.9× above the headroom minimum. SLH-DSA-SHA2-128f has the least slack (0.60× `ecrecover` per gas without SHA-NI). They are not recommended for change because (a) the no-SHA-NI class is a simulation on a faster core (§8.1; [#5113](https://github.com/iotexproject/iotex-core/pull/5113) reports 1.48 ms for SLH-DSA-SHA2-192s verification on a 2.8 GHz Cascade Lake core against 1.1 ms here, a 35–40% difference in absolute time, which the ratio to `ecrecover` may or may not absorb; that was not measured); (b) price also deters spam and bounds calldata cost, which this report does not model; (c) lowering a price is not urgent, whereas raising one that is too low is.
 
-## 6. Worst-Case Block Execution Time
+## 6. Time Estimate at the 25M and 50M Gas Limits
 
-The bound: a block whose entire gas limit is spent on `0x64000B` verifications of one scheme at the message length that is cheapest per gas, executed back to back on one core: `time = gasLimit × (worst ns/gas)`. It ignores the transaction intrinsic gas, calldata gas and EVM overhead of the calls (all of which make the real worst case smaller) and ignores the rest of block processing. The worst `ns/gas` is the maximum over the three message lengths and over valid, wrong-msg and garbage-sig inputs. Compare with the **2.5-second** block interval and with the same gas spent on `ecrecover` (§3: 0.48 s / 0.96 s on amd64, 0.66 s / 1.32 s on arm64).
+The estimate: a block whose entire gas limit is spent on `0x64000B` calls of **the sampled input with the highest ns/gas** for one scheme, executed back to back on one core: `time = gasLimit × (highest ns/gas)`. It is an **estimate from sampled inputs**, not an upper bound: SLH-DSA verification time depends on the input (§4.6, finding 2), only 40 cells per scheme were sampled, and an attacker controls the algorithm, key, message, context and signature. It also excludes transaction intrinsic gas, calldata gas, EVM call overhead (all of which lower the real figure) and the rest of block processing (which raises it). The highest ns/gas is taken over every cell of §2.2. Compare with the **2.5-second** block interval and with the same gas spent on `ecrecover` (§3: 0.48 s / 0.96 s on amd64, 0.66 s / 1.32 s on arm64).
 
-| Algorithm | CPU class | Current: worst ns/gas | Current: 25M (s) | Current: 50M (s) | Recommended: worst ns/gas | Recommended: 25M (s) | Recommended: 50M (s) |
-|---|---|---:|---:|---:|---:|---:|---:|
-| ML-DSA-44 | amd64 + SHA-NI | 17.63 (1KiB) | 0.44 | 0.88 | 13.02 (64KiB) | 0.33 | 0.65 |
-| ML-DSA-44 | amd64, SHA-NI off | 17.59 (32B) | 0.44 | 0.88 | 13.07 (64KiB) | 0.33 | 0.65 |
-| ML-DSA-44 | arm64 | 29.78 (32B) | 0.74 | 1.49 | 20.80 (1KiB) | 0.52 | 1.04 |
-| ML-DSA-65 | amd64 + SHA-NI | 17.42 (1KiB) | 0.44 | 0.87 | 13.20 (64KiB) | 0.33 | 0.66 |
-| ML-DSA-65 | amd64, SHA-NI off | 17.78 (32B) | 0.44 | 0.89 | 13.05 (64KiB) | 0.33 | 0.65 |
-| ML-DSA-65 | arm64 | 29.18 (1KiB) | 0.73 | 1.46 | 21.09 (1KiB) | 0.53 | 1.05 |
-| ML-DSA-87 | amd64 + SHA-NI | 21.15 (1KiB) | 0.53 | 1.06 | 12.94 (64KiB) | 0.32 | 0.65 |
-| ML-DSA-87 | amd64, SHA-NI off | 21.16 (32B) | 0.53 | 1.06 | 12.93 (64KiB) | 0.32 | 0.65 |
-| ML-DSA-87 | arm64 | 35.76 (32B) | 0.89 | 1.79 | 21.04 (32B) | 0.53 | 1.05 |
-| SLH-DSA-SHA2-128s | amd64 + SHA-NI | 2.63 (64KiB) | 0.07 | 0.13 | 2.63 (64KiB) | 0.07 | 0.13 |
-| SLH-DSA-SHA2-128s | amd64, SHA-NI off | 7.39 (64KiB) | 0.18 | 0.37 | 7.39 (64KiB) | 0.18 | 0.37 |
-| SLH-DSA-SHA2-128s | arm64 | 1.69 (64KiB) | 0.04 | 0.08 | 1.69 (64KiB) | 0.04 | 0.08 |
-| SLH-DSA-SHA2-128f | amd64 + SHA-NI | 4.02 (64KiB) | 0.10 | 0.20 | 4.02 (64KiB) | 0.10 | 0.20 |
-| SLH-DSA-SHA2-128f | amd64, SHA-NI off | 11.34 (64KiB) | 0.28 | 0.57 | 11.34 (64KiB) | 0.28 | 0.57 |
-| SLH-DSA-SHA2-128f | arm64 | 2.53 (64KiB) | 0.06 | 0.13 | 2.53 (64KiB) | 0.06 | 0.13 |
-| SLH-DSA-SHA2-192s | amd64 + SHA-NI | 2.39 (64KiB) | 0.06 | 0.12 | 2.39 (64KiB) | 0.06 | 0.12 |
-| SLH-DSA-SHA2-192s | amd64, SHA-NI off | 4.66 (64KiB) | 0.12 | 0.23 | 4.66 (64KiB) | 0.12 | 0.23 |
-| SLH-DSA-SHA2-192s | arm64 | 1.34 (64KiB) | 0.03 | 0.07 | 1.34 (64KiB) | 0.03 | 0.07 |
-| SLH-DSA-SHA2-192f | amd64 + SHA-NI | 3.85 (64KiB) | 0.10 | 0.19 | 3.85 (64KiB) | 0.10 | 0.19 |
-| SLH-DSA-SHA2-192f | amd64, SHA-NI off | 9.02 (64KiB) | 0.23 | 0.45 | 9.02 (64KiB) | 0.23 | 0.45 |
-| SLH-DSA-SHA2-192f | arm64 | 2.24 (64KiB) | 0.06 | 0.11 | 2.24 (64KiB) | 0.06 | 0.11 |
-| SLH-DSA-SHA2-256s | amd64 + SHA-NI | 1.90 (64KiB) | 0.05 | 0.10 | 1.90 (64KiB) | 0.05 | 0.10 |
-| SLH-DSA-SHA2-256s | amd64, SHA-NI off | 4.00 (64KiB) | 0.10 | 0.20 | 4.00 (64KiB) | 0.10 | 0.20 |
-| SLH-DSA-SHA2-256s | arm64 | 1.12 (64KiB) | 0.03 | 0.06 | 1.12 (64KiB) | 0.03 | 0.06 |
-| SLH-DSA-SHA2-256f | amd64 + SHA-NI | 2.60 (64KiB) | 0.06 | 0.13 | 2.60 (64KiB) | 0.06 | 0.13 |
-| SLH-DSA-SHA2-256f | amd64, SHA-NI off | 6.28 (1KiB) | 0.16 | 0.31 | 6.28 (1KiB) | 0.16 | 0.31 |
-| SLH-DSA-SHA2-256f | arm64 | 1.57 (1KiB) | 0.04 | 0.08 | 1.57 (1KiB) | 0.04 | 0.08 |
+| Algorithm | CPU class | Current: highest ns/gas (cell) | 25M (s) | 50M (s) | Recommended: highest ns/gas (cell) | 25M (s) | 50M (s) |
+|---|---|---|---:|---:|---|---:|---:|
+| ML-DSA-44 | amd64 + SHA-NI | 18.00 (Ctx255/32B/FlippedSig 32 B) | 0.45 | 0.90 | 13.06 (Ctx255/64KiB/Valid 65536 B) | 0.33 | 0.65 |
+| ML-DSA-44 | amd64, SHA-NI off | 18.25 (Ctx255/32B/Valid 32 B) | 0.46 | 0.91 | 13.01 (Edge/65535B/Valid 65535 B) | 0.33 | 0.65 |
+| ML-DSA-44 | arm64 | 30.15 (Valid/32B/s1 32 B) | 0.75 | 1.51 | 20.89 (Valid/32B/s1 32 B) | 0.52 | 1.04 |
+| ML-DSA-65 | amd64 + SHA-NI | 17.64 (Edge/33B/Valid 33 B) | 0.44 | 0.88 | 13.28 (Valid/64KiB/s2 65536 B) | 0.33 | 0.66 |
+| ML-DSA-65 | amd64, SHA-NI off | 17.51 (Invalid/32B/FlippedSig/s0 32 B) | 0.44 | 0.88 | 13.21 (Edge/65535B/FlippedSig 65535 B) | 0.33 | 0.66 |
+| ML-DSA-65 | arm64 | 28.20 (Valid/32B/s0 32 B) | 0.71 | 1.41 | 20.81 (Valid/32B/s0 32 B) | 0.52 | 1.04 |
+| ML-DSA-87 | amd64 + SHA-NI | 20.98 (Valid/32B/s0 32 B) | 0.52 | 1.05 | 13.16 (Edge/65535B/Valid 65535 B) | 0.33 | 0.66 |
+| ML-DSA-87 | amd64, SHA-NI off | 20.89 (Edge/33B/Valid 33 B) | 0.52 | 1.04 | 13.05 (Ctx255/64KiB/Valid 65536 B) | 0.33 | 0.65 |
+| ML-DSA-87 | arm64 | 35.19 (Valid/32B/s2 32 B) | 0.88 | 1.76 | 21.04 (Valid/1KiB/s2 1024 B) | 0.53 | 1.05 |
+| SLH-DSA-SHA2-128s | amd64 + SHA-NI | 2.65 (Invalid/64KiB/GarbageSig/s0 65536 B) | 0.07 | 0.13 | 2.65 (Invalid/64KiB/GarbageSig/s0 65536 B) | 0.07 | 0.13 |
+| SLH-DSA-SHA2-128s | amd64, SHA-NI off | 7.54 (Valid/64KiB/s0 65536 B) | 0.19 | 0.38 | 7.54 (Valid/64KiB/s0 65536 B) | 0.19 | 0.38 |
+| SLH-DSA-SHA2-128s | arm64 | 1.67 (Valid/64KiB/s0 65536 B) | 0.04 | 0.08 | 1.67 (Valid/64KiB/s0 65536 B) | 0.04 | 0.08 |
+| SLH-DSA-SHA2-128f | amd64 + SHA-NI | 4.03 (Invalid/64KiB/WrongMsg/s0 65536 B) | 0.10 | 0.20 | 4.03 (Invalid/64KiB/WrongMsg/s0 65536 B) | 0.10 | 0.20 |
+| SLH-DSA-SHA2-128f | amd64, SHA-NI off | 11.55 (Valid/64KiB/s0 65536 B) | 0.29 | 0.58 | 11.55 (Valid/64KiB/s0 65536 B) | 0.29 | 0.58 |
+| SLH-DSA-SHA2-128f | arm64 | 2.46 (Invalid/64KiB/WrongMsg/s0 65536 B) | 0.06 | 0.12 | 2.46 (Invalid/64KiB/WrongMsg/s0 65536 B) | 0.06 | 0.12 |
+| SLH-DSA-SHA2-192s | amd64 + SHA-NI | 2.34 (Invalid/64KiB/FlippedSig/s0 65536 B) | 0.06 | 0.12 | 2.34 (Invalid/64KiB/FlippedSig/s0 65536 B) | 0.06 | 0.12 |
+| SLH-DSA-SHA2-192s | amd64, SHA-NI off | 5.34 (Ctx255/64KiB/WrongMsg 65536 B) | 0.13 | 0.27 | 5.34 (Ctx255/64KiB/WrongMsg 65536 B) | 0.13 | 0.27 |
+| SLH-DSA-SHA2-192s | arm64 | 1.30 (Valid/64KiB/s0 65536 B) | 0.03 | 0.07 | 1.30 (Valid/64KiB/s0 65536 B) | 0.03 | 0.07 |
+| SLH-DSA-SHA2-192f | amd64 + SHA-NI | 4.04 (Ctx255/64KiB/FlippedSig 65536 B) | 0.10 | 0.20 | 4.04 (Ctx255/64KiB/FlippedSig 65536 B) | 0.10 | 0.20 |
+| SLH-DSA-SHA2-192f | amd64, SHA-NI off | 8.94 (Edge/1B/Valid 1 B) | 0.22 | 0.45 | 8.94 (Edge/1B/Valid 1 B) | 0.22 | 0.45 |
+| SLH-DSA-SHA2-192f | arm64 | 2.20 (Ctx255/64KiB/Valid 65536 B) | 0.06 | 0.11 | 2.20 (Ctx255/64KiB/Valid 65536 B) | 0.06 | 0.11 |
+| SLH-DSA-SHA2-256s | amd64 + SHA-NI | 1.91 (Edge/65535B/FlippedSig 65535 B) | 0.05 | 0.10 | 1.91 (Edge/65535B/FlippedSig 65535 B) | 0.05 | 0.10 |
+| SLH-DSA-SHA2-256s | amd64, SHA-NI off | 4.04 (Edge/65535B/FlippedSig 65535 B) | 0.10 | 0.20 | 4.04 (Edge/65535B/FlippedSig 65535 B) | 0.10 | 0.20 |
+| SLH-DSA-SHA2-256s | arm64 | 1.11 (Valid/64KiB/s2 65536 B) | 0.03 | 0.06 | 1.11 (Valid/64KiB/s2 65536 B) | 0.03 | 0.06 |
+| SLH-DSA-SHA2-256f | amd64 + SHA-NI | 2.60 (Invalid/64KiB/WrongMsg/s0 65536 B) | 0.07 | 0.13 | 2.60 (Invalid/64KiB/WrongMsg/s0 65536 B) | 0.07 | 0.13 |
+| SLH-DSA-SHA2-256f | amd64, SHA-NI off | 6.11 (Ctx255/32B/FlippedSig 32 B) | 0.15 | 0.31 | 6.11 (Ctx255/32B/FlippedSig 32 B) | 0.15 | 0.31 |
+| SLH-DSA-SHA2-256f | arm64 | 1.51 (Valid/64KiB/s0 65536 B) | 0.04 | 0.08 | 1.51 (Valid/64KiB/s0 65536 B) | 0.04 | 0.08 |
 
 Highlights:
 
-- **Current schedule:** the worst case is ML-DSA-87 on arm64 at 35.76 ns/gas: **0.89 s (25M) / 1.79 s (50M)**. On amd64 the worst case is ML-DSA-87 at 21.2 ns/gas (**0.53 s / 1.06 s**); ML-DSA-44 and ML-DSA-65 are at 17.4–17.8 ns/gas (0.44 s / 0.89 s). Every SLH-DSA-SHA2 variant stays below 0.3 s / 0.6 s on all three classes; the slowest per gas is SLH-DSA-SHA2-128f without SHA-NI at 11.3 ns/gas (0.28 s / 0.57 s).
-- **Recommended schedule:** no cell exceeds 21.1 ns/gas, i.e. **0.53 s at 25M and 1.05 s at 50M** in the worst case (arm64), at most 0.8× the same gas spent on `ecrecover`.
-- Under both schedules a block filled with verifications fits the 2.5-second interval on all three CPU classes. These are times on the CPUs measured: on a core 2× slower than the amd64 host the current ML-DSA-87 worst case at 50M (1.06 s) would be about 2.1 s, which leaves little of the 2.5-second interval, whereas the recommended schedule's 0.65 s would become about 1.3 s.
-- **Malformed frames:** the cheapest way to burn gas on a rejection is 2,700 gas per call; 25M / 2,700 ≈ 9,300 rejected calls × ≤0.5 µs ≈ **5 ms**, negligible. Rejections of an actually *signed* but invalid frame are charged the full price, as in the table.
+- **Current schedule:** the highest ns/gas is ML-DSA-87 on arm64, 35.19 ns/gas: **0.88 s / 1.76 s** (25M / 50M). On amd64 the highest is 20.98 ns/gas (**0.52 s / 1.05 s**). Every SLH-DSA-SHA2 variant stays at or below 11.55 ns/gas (0.29 s / 0.58 s); the highest is SLH-DSA-SHA2-128f without SHA-NI.
+- **Recommended schedule:** no sampled cell exceeds 21.04 ns/gas on arm64 (0.53 s / 1.05 s) or 13.28 ns/gas on amd64 (0.33 s / 0.66 s), by construction at most 0.8× the same gas spent on `ecrecover`.
+- These are times on the CPUs measured. On a core 2× slower than the amd64 host, the current worst sampled case at 50M (1.05 s) would be about 2.1 s, a large share of the 2.5-second interval, whereas the recommended schedule's 0.66 s would become about 1.3 s. The conclusion "inside the 2.5-second interval" therefore holds only under the stated assumptions: sampled inputs, the CPU classes measured, single-thread execution, and nothing else in the block.
+- **Malformed frames:** at the cheapest price a rejection can be charged (2,700 gas), 25M / 2,700 ≈ 9,300 rejected calls, at under 1 µs each, is under 10 ms. This ignores the cost of building the calldata and the calls and the memory the callers need; a rejected call also burns all the gas forwarded to it.
 
 ## 7. Malformed-Frame Rejection Costs
 
-The earlier rejections, built on a 64 KiB ML-DSA-44 frame to show that rejection cost does not depend on the payload (the late-stage *length mismatch* and *wrong sig size* rejections are in §4):
+Each case asserts which check rejected the frame. The early rejections are built on a maximum-size ML-DSA-44 frame by truncating it or editing one header field, to show that rejection cost does not depend on the payload:
 
-| Rejection | amd64 + SHA-NI (ns) | amd64, SHA-NI off (ns) | arm64 (ns) |
-|---|---:|---:|---:|
-| input shorter than the 14-byte fixed part | 345 | 347 | 181 |
-| version byte ≠ 0x02 | 381 | 379 | 198 |
-| algorithm ID not active (0x0004) | 312 | 315 | 156 |
-| ctxLen runs past the end of the frame | 397 | 399 | 215 |
-| msgLen = 0 | 369 | 369 | 191 |
-| msgLen = 65,537 | 392 | 393 | 208 |
+| Rejected frame | Check that rejects it (asserted) | amd64 + SHA-NI (ns) | amd64, SHA-NI off (ns) | arm64 (ns) |
+|---|---|---:|---:|---:|
+| input shorter than the 14-byte fixed part | `need at least` | 620 | 632 | 357 |
+| version byte ≠ 0x02 | `version` | 756 | 734 | 400 |
+| algorithm ID not active (0x0004) | `ErrPQVerifierDisallowedAlg` | 613 | 605 | 310 |
+| input ends inside the context | `truncated ctx` | 456 | 452 | 245 |
+| input ends inside the public key | `truncated public key` | 471 | 478 | 252 |
+| msgLen = 0 | `msgLen` range | 669 | 653 | 390 |
+| msgLen = 65,537 | `msgLen` range | 753 | 711 | 415 |
+| input ends inside the message | `truncated message` | 459 | 456 | 252 |
 
-`Run` returns an error for each of these, so the call fails and consumes the gas forwarded to it; `RequiredGas` returns 2,700 for them.
+The last checks, measured per scheme and message size (range over the 27 scheme/size combinations):
+
+| Rejected frame (last checks, per scheme and size) | Check (asserted) | amd64 + SHA-NI (ns) | amd64, SHA-NI off (ns) | arm64 (ns) |
+|---|---|---:|---:|---:|
+| frame one byte short of its header | `header declares` | 739–787 | 736–777 | 407–433 |
+| public key one byte short, consistent header | `public key must be` | 786–903 | 787–885 | 441–512 |
+| signature one byte short, consistent header | `signature must be` | 872–927 | 877–925 | 499–516 |
+
+`Run` returns an error for each of these, so the call fails and consumes the gas forwarded to it; `RequiredGas` returns 2,700 for them. Each figure is `RequiredGas` plus `Run`, i.e. two parses and two error constructions.
 
 ## 8. Limitations
 
-- **The "no SHA-NI" class is a simulation.** It is the same Zen 2 core with Go's SHA-NI path disabled, not an older Xeon: clock speed, cache hierarchy, AVX-512 behavior and memory subsystem all differ. The AVX2 SHA-256 code path is the one a Cascade Lake-class Xeon runs, and the 2.2–2.9× slowdown is the measured effect of the instruction set alone, but absolute microsecond figures for that CPU class should not be read from this report. A rerun on real SHA-NI-less hardware is the way to close this.
-- **Single core, single thread, no contention.** No concurrent verification, no cache pressure from a running node (state trie, p2p), no NUMA effects, no SMT contention (the pinned logical CPU's sibling was idle but the machine was running other services at load average 1.3–2.7).
-- **No WAN, no consensus, no end-to-end block execution.** The report times the precompile (parse + verify + result copy) and a hypothetical block full of it; it does not run actual blocks, p2p propagation, or other work in the 2.5-second interval.
-- **arm64 numbers come from a busy developer laptop** (load average ≈5 on 10 cores, an Apple M1 Pro, not the Graviton or newer Apple parts the issue suggests); they are medians of 5 runs and the `ecrecover` baseline was measured in the same run, but the arm64 row is the noisiest. It also determines the ML-DSA recommendation, which is why the amd64-only column is shown; on amd64 alone the ML-DSA minimums are 3,131 / 5,134 / 8,343.
-- **Toolchain differences.** The amd64 binary was built with Go 1.26.12 (in a container, since the test binary needs `cgo` and cannot be cross-compiled without a C toolchain), the arm64 one with Go 1.26.0; both default build tags (assembly enabled). #5128 additionally compares `-tags purego`; that is not repeated here.
-- **The ns/gas ratio uses `ecrecover` as the unit of value.** That makes the result relative: if `ecrecover` itself is mispriced on some CPU, so is every recommendation here. The 3,000-gas price is the mainnet constant being compared against.
+### 8.1 What this report does not establish
+
+- **No real SHA-NI-less host.** Issue #5118 asks for measurements on real `amd64` hardware without SHA-NI (nine algorithms and the `ecrecover` baseline on the same machine). None was available. The "SHA-NI off" class is the same Zen 2 core with Go's SHA-NI path disabled: it reproduces the instruction path (§2.3) but not clock speed, cache hierarchy, AVX-512 behavior or memory subsystem of a Xeon. A real run on such a host, with the same benchmarks and the `ecrecover` baseline measured there, is still required, and so this report only advances #5118 and does not complete it.
+- **The ML-DSA recommendation is decided by the arm64 row** (an Apple M1 Pro laptop, not Graviton or the Apple part the issue suggests, measured while other work was running). On amd64 alone the minimums are lower (§5). The ML-DSA values must be re-verified on real amd64 and arm64 server hardware before final pricing.
+- **The SLH-DSA recommendation (unchanged) rests on the simulation**, with only 1.35× slack for SLH-DSA-SHA2-128f against the headroom rule.
+
+### 8.2 Method limits
+
+- **Sampled inputs, not an upper bound.** 40 cells per scheme per CPU class, three keys/messages/signatures per size. SLH-DSA verification time depends on the input, and sample spread reached 9%; the 25% headroom is meant to absorb that and unmodeled hardware differences, not to prove a bound. The time estimates of §6 inherit this.
+- **Single core, single thread, no contention.** No concurrent verification, no cache pressure from a running node (state trie, p2p), no NUMA, no SMT contention beyond the idle-ish sibling.
+- **No WAN, no consensus, no end-to-end block execution.** The report times the precompile boundary (`RequiredGas` + `Run`) and a hypothetical block full of it.
+- **Noisy shared hosts.** The amd64 host runs other services, and the arm64 host is a laptop under load (§2.1); individual runs showed bursts of 15–60% that the pooled medians remove but cannot account for in general. Repeated runs shift individual figures by a few percent. Pass-to-pass differences are visible in the samples file.
+- **Toolchain differences.** The amd64 binary was built with Go 1.26.12 (in a container, since the test binary needs `cgo` on linux/amd64 and cannot be cross-compiled without a C toolchain), the arm64 one with Go 1.26.0; both default build tags (assembly enabled). #5128 additionally compares `-tags purego`; that is not repeated here.
+- **ns/gas uses `ecrecover` as the unit of value**, so the result is relative: if `ecrecover` is mispriced on some CPU, so is every recommendation. The `ecrecover` baseline is built from the same Go binary and its library, which may differ from production binaries.
 - **Gas is not only CPU time.** State growth, calldata, and the economic spam-deterrence role of price are outside the scope.
-- **Only verification is measured**, not signing, key generation or the public-key registry. Message lengths between the three measured points are interpolated linearly, which the measurements support (flat to 1 KiB, linear after).
+- **Only verification is measured**, not signing, key generation or the public-key registry.
 
 ## 9. Reproduction
 
+Commands (run from the repository root; the same for every platform):
+
 ```bash
-# precompile-level (needs cgo on linux/amd64; includes the #5128 benchmarks once merged)
-go test -run='^$' -bench=PQVerifier -benchtime=200ms -count=5 -cpu=1 ./action/protocol/execution/evm
+# precompile-level (the evm test binary needs cgo on linux/amd64)
+go test -run='^$' -bench=PQVerifierCalib -benchtime=100ms -count=3 -cpu=1 ./action/protocol/execution/evm
 # pkg/pqcrypto Verify (pure Go)
-go test -run='^$' -bench=VerifyCalib -benchtime=200ms -count=5 -cpu=1 ./pkg/pqcrypto
-# no-SHA-NI simulation on an amd64 host that has it
-GODEBUG=cpu.sha=off go test -run='^$' -bench=PQVerifier -benchtime=200ms -count=5 -cpu=1 ./action/protocol/execution/evm
-# smoke run (CI-safe, about 5 s)
-go test -run='^$' -bench=. -benchtime=1x ./action/protocol/execution/evm ./pkg/pqcrypto
+go test -run='^$' -bench=VerifyCalib -benchtime=100ms -count=3 -cpu=1 ./pkg/pqcrypto
+# no-SHA-NI simulation, on an amd64 host that has SHA-NI
+GODEBUG=cpu.sha=off go test -run='^$' -bench=PQVerifierCalib -benchtime=100ms -count=3 -cpu=1 ./action/protocol/execution/evm
 ```
 
-The `ecrecover` and valid-32 B / valid-64 KiB benchmarks (`BenchmarkPQVerifierBaselineEcrecover`, `...ShortMsg`, `...MaxMsg`) are #5128's; until it merges, the evm-package `-bench=PQVerifier` run contains only this work's `...Calib*` benchmarks and the `ns/gas` ratios need the baseline from that PR.
+- **Runs used here:** `-benchtime=100ms -cpu=1` everywhere; amd64 used `-count=3` twice (two passes, pinned with `taskset` to a different idle logical CPU each time, `nice -n 19`, `GOMAXPROCS=1`); arm64 used `-count=5` twice.
+- **Median:** per benchmark name, take all `ns/op` runs of all passes and take the median. The samples file lists every run.
+- **Smoke run:** `go test -run='^$' -bench=. -benchtime=1x ./action/protocol/execution/evm ./pkg/pqcrypto` took about 34 s of wall-clock time on an Apple M1 Pro with Go 1.26.0 (about 17 s for the `evm` package and 14 s for `pkg/pqcrypto`, nearly all of it signing the fixtures once per case; `1x` does not avoid that). CI does not run benchmarks, so these add nothing to its time; a shorter local smoke check is `-bench='PQVerifierCalibMalformed|PQVerifierCalibRequiredGas'`, which signs one fixture per scheme and size and takes about 4 s.
+- **Optional cross-check against #5128.** To compare the `Run`-only numbers of #5128 with the above, merge its head at the commit this report was written against and run its benchmarks:
+
+  ```bash
+  git fetch upstream pull/5128/head
+  git merge --no-edit 7fc7d6e1d095bfe650e3ca05f77215566b526ce8
+  go test -run='^$' -bench='BenchmarkPQVerifier(BaselineEcrecover|ShortMsg|MaxMsg)' -benchtime=100ms -count=3 -cpu=1 ./action/protocol/execution/evm
+  ```
+
+  Its numbers exclude `RequiredGas` from the loop and so run a little lower than the same cells here.
+- **Raw samples:** `2026-12-pqverifier-gas-calibration-samples.csv`, one row per platform and benchmark: `platform,benchmark,gas_per_op,ns_per_op_runs` (runs separated by `;`; `benchmark` omits the `Benchmark` prefix; `VerifyCalib/...` rows are `pkg/pqcrypto`, `PQVerifierCalib...` rows the precompile). It contains no host names, addresses or paths.
+- **Recomputing the pricing table.** The following script reads the samples file and recomputes the "min with 25% headroom" column for one scheme (here ML-DSA-87, whose current `baseGas` is 6,000), per platform, from the unrounded medians:
+
+```python
+import csv, statistics
+
+rows = {}
+with open("2026-12-pqverifier-gas-calibration-samples.csv") as f:
+    for r in csv.DictReader(f):
+        runs = [float(x) for x in r["ns_per_op_runs"].split(";")]
+        rows[(r["platform"], r["benchmark"])] = (statistics.median(runs), r["gas_per_op"])
+
+GROUPS = ("Valid", "Invalid", "Ctx255", "Edge")  # BenchmarkPQVerifierCalib<group>/<alg>/...
+
+
+def min_base_gas(platform, alg, current_base_gas, ratio):
+    """Smallest baseGas keeping every cell at or below `ratio` x ecrecover's ns/gas."""
+    ecrecover_ns_per_gas = rows[(platform, "PQVerifierCalibEcrecover")][0] / 3000
+    need = []
+    for (p, name), (ns, gas) in rows.items():
+        parts = name.split("/")
+        if p != platform or not gas or parts[0] not in ["PQVerifierCalib" + g for g in GROUPS] or parts[1] != alg:
+            continue
+        words = (float(gas) - current_base_gas) / 6  # ceil(msgLen / 32)
+        need.append(ns / (ratio * ecrecover_ns_per_gas) - 6 * words)
+    return max(need)
+
+
+for platform in ("amd64-shani", "amd64-nosha", "arm64"):
+    print(platform, round(min_base_gas(platform, "ML-DSA-87", 6000, 0.8)))
+```
+
+  It prints the unrounded ML-DSA-87 minimums: 8,182 (amd64 + SHA-NI), 8,220 (amd64, SHA-NI off), 10,069 (arm64).

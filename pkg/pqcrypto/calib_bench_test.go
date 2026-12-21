@@ -52,7 +52,13 @@ func calibCtx(n int) []byte {
 //
 //	WrongMsg    the message differs from the signed one; the whole
 //	            verification runs and fails (worst-case rejection)
+//	FlippedSig  a valid signature with one bit flipped (right length, wrong content)
 //	GarbageSig  an all-0xFF signature of the right length (fast-fail candidate)
+//
+// The longest context is also measured with a 64 KiB message, valid and with a
+// wrong message. Unlike the precompile-level benchmarks, keys come from
+// GenerateKey and signatures from Sign, which read crypto/rand, so the
+// fixtures differ from run to run.
 func BenchmarkVerifyCalib(b *testing.B) {
 	for _, info := range Schemes() {
 		b.Run(info.Name, func(b *testing.B) {
@@ -85,18 +91,33 @@ func BenchmarkVerifyCalib(b *testing.B) {
 					wrong[len(wrong)-1] ^= 1
 					run(b, wrong, ctx, sig, ErrVerifyFailed)
 				})
+				b.Run("Invalid/FlippedSig/"+size.name, func(b *testing.B) {
+					flipped := bytes.Clone(sig)
+					flipped[len(flipped)/3] ^= 1
+					run(b, msg, ctx, flipped, ErrVerifyFailed)
+				})
 				b.Run("Invalid/GarbageSig/"+size.name, func(b *testing.B) {
 					run(b, msg, ctx, bytes.Repeat([]byte{0xFF}, len(sig)), ErrVerifyFailed)
 				})
 			}
-			b.Run("Valid/32B-ctx255", func(b *testing.B) {
-				msg, ctx := calibMsg(32), calibCtx(MaxContextSize)
+			for _, size := range []struct {
+				name string
+				n    int
+			}{{"32B", 32}, {"64KiB", 65536}} {
+				msg, ctx := calibMsg(size.n), calibCtx(MaxContextSize)
 				sig, err := Sign(info.AlgID, priv, msg, ctx)
 				if err != nil {
 					b.Fatal(err)
 				}
-				run(b, msg, ctx, sig, nil)
-			})
+				b.Run("Valid/"+size.name+"-ctx255", func(b *testing.B) {
+					run(b, msg, ctx, sig, nil)
+				})
+				b.Run("Invalid/WrongMsg/"+size.name+"-ctx255", func(b *testing.B) {
+					wrong := bytes.Clone(msg)
+					wrong[len(wrong)-1] ^= 1
+					run(b, wrong, ctx, sig, ErrVerifyFailed)
+				})
+			}
 		})
 	}
 }
