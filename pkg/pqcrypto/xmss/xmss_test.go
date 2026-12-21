@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -233,7 +234,7 @@ func TestStandbyThreshold(t *testing.T) {
 			require.Zero(t, calls.Load())
 		}
 	}
-	<-fired
+	waitFor(t, fired, "the standby callback")
 	require.True(t, k.Exhausted())
 	require.EqualValues(t, 1, calls.Load(), "the callback runs once")
 }
@@ -246,27 +247,19 @@ func TestStandbyThresholdBeforeSignature(t *testing.T) {
 	fired := make(chan struct{})
 	k := newTestKey(t, p, seq72(), &Options{OnStandbyThreshold: func() { close(fired) }})
 	setNext(k, 10)
-	inSign, unblock := make(chan struct{}), make(chan struct{})
+	bar := newBarrier()
+	defer bar.open()
 	k.st().testHookBeforeRelease = func(idx uint64) {
 		if idx == 10 {
-			close(inSign)
-			<-unblock
+			bar.hold()
 		}
 	}
-	done := make(chan error)
-	go func() {
-		_, err := k.Sign([]byte("threshold leaf"))
-		done <- err
-	}()
-	<-inSign
-	select {
-	case <-fired:
-	case <-time.After(10 * time.Second):
-		t.Fatal("standby notification waited for the threshold signature")
-	}
+	done := signAsync(k, "threshold leaf")
+	waitFor(t, bar.held, "the threshold signature to reach the barrier")
+	waitFor(t, fired, "the standby notification while the threshold signature is held")
 	require.True(t, k.StandbyThresholdReached())
-	close(unblock)
-	require.NoError(t, <-done)
+	bar.open()
+	require.NoError(t, waitFor(t, done, "the threshold signature").err)
 }
 
 // TestStandbyThresholdFull checks the IIP-66 value 60,000 on the real
@@ -286,7 +279,7 @@ func TestStandbyThresholdFull(t *testing.T) {
 	sig, err := k.Sign(nil)
 	require.NoError(t, err)
 	require.True(t, k.StandbyThresholdReached())
-	<-fired
+	waitFor(t, fired, "the standby callback")
 	idx, err := LeafIndex(alg, sig)
 	require.NoError(t, err)
 	require.EqualValues(t, StandbyThreshold, idx)
@@ -522,4 +515,82 @@ func TestVerifyRejectionsDoNotAllocate(t *testing.T) {
 	}
 	require.Zero(t, testing.AllocsPerRun(50, func() { _ = Verify(0x0032, pk, nil, sig) }))
 	require.Zero(t, testing.AllocsPerRun(50, func() { _, _ = LeafIndex(alg, badIdx) }))
+}
+
+// TestNilKeyHandle calls every operation on a nil *PrivateKey: it behaves
+// like the zero PrivateKey, a destroyed key, and nothing panics in this
+// package. (encoding/gob itself panics on any nil top-level pointer before
+// calling a method; that is gob's documented behavior.)
+func TestNilKeyHandle(t *testing.T) {
+	var k *PrivateKey
+	require.NotPanics(t, func() {
+		sig, err := k.Sign([]byte("x"))
+		require.ErrorIs(t, err, ErrKeyDestroyed)
+		require.Nil(t, sig)
+		k.Zeroize()
+		require.NoError(t, k.Close())
+		require.Zero(t, k.AlgID())
+		require.Nil(t, k.PublicKey())
+		require.False(t, k.Exhausted())
+		require.False(t, k.StandbyThresholdReached())
+		require.False(t, k.MemoryLocked())
+		require.Equal(t, "<nil>", fmt.Sprintf("%v", k))
+		j, err := json.Marshal(k)
+		require.NoError(t, err)
+		require.Equal(t, "null", string(j))
+	})
+	require.PanicsWithValue(t, "gob: cannot encode nil pointer of type *xmss.PrivateKey", func() {
+		_ = gob.NewEncoder(io.Discard).Encode(k)
+	})
+
+	// The zero value, through a pointer, matches.
+	var z PrivateKey
+	_, err := z.Sign(nil)
+	require.ErrorIs(t, err, ErrKeyDestroyed)
+	require.Nil(t, z.PublicKey())
+	require.False(t, z.MemoryLocked())
+	require.NoError(t, z.Close())
+}
+
+// recordingReader stands in for a replaced crypto/rand.Reader: it fills
+// every buffer it is given with 0x5a and keeps a reference to it.
+type recordingReader struct{ bufs [][]byte }
+
+func (r *recordingReader) Read(b []byte) (int, error) {
+	for i := range b {
+		b[i] = 0x5a
+	}
+	r.bufs = append(r.bufs, b)
+	return len(b), nil
+}
+
+// TestSystemEntropyNotGivenLockedBuffer replaces crypto/rand.Reader and
+// generates a key through the production path. The reader must not be
+// handed the long-lived locked buffer: writing through every buffer it was
+// given afterwards must not change the key's seeds.
+func TestSystemEntropyNotGivenLockedBuffer(t *testing.T) {
+	rec := &recordingReader{}
+	orig := rand.Reader
+	rand.Reader = rec
+	defer func() { rand.Reader = orig }()
+
+	p := testParams(4, 10)
+	k, err := newKey(context.Background(), p, nil, nil)
+	require.NoError(t, err)
+	defer k.Zeroize()
+	rand.Reader = orig
+
+	// With a replaced Reader, Go 1.26's crypto/rand.Read reads through it.
+	require.NotEmpty(t, rec.bufs, "the replaced Reader was consulted")
+	want := newTestKey(t, p, bytes.Repeat([]byte{0x5a}, 3*n), nil)
+	require.Equal(t, want.PublicKey(), k.PublicKey(), "the key comes from the reader's bytes")
+
+	seed := bytes.Clone(k.st().sec.seed.b)
+	for _, b := range rec.bufs {
+		for i := range b {
+			b[i] = 0xa5
+		}
+	}
+	require.Equal(t, seed, k.st().sec.seed.b, "the reader never held the locked seed buffer")
+	require.Equal(t, want.PublicKey(), k.PublicKey(), "nor the public seed")
 }

@@ -48,14 +48,30 @@
 //     below about 3 MiB, which PrivateKey.MemoryLocked reports. On other
 //     platforms (Windows, wasm, ...) the memory is ordinary Go heap and
 //     locking is a no-op.
+//
 //   - Zeroize and Close wipe and release that memory, waiting for in-flight
 //     signatures; afterwards Sign returns ErrKeyDestroyed. A key dropped
 //     without Close is wiped when the garbage collector reclaims it.
+//
 //   - fmt prints a PrivateKey only as a redacted description, encoding/json
 //     and encoding/gob refuse it, and the handle keeps its state where
 //     reflection cannot reach it.
 //
+//   - Key generation reads its 72 bytes of seed material with
+//     crypto/rand.Read into a temporary buffer, copies them into the locked
+//     memory and clears the temporary buffer, so the entropy source is
+//     never handed the long-lived locked buffer.
+//
 // It cannot guarantee more, and callers must not assume more:
+//
+//   - Trust boundary: everything in the same process is trusted. If the
+//     process replaces the global crypto/rand.Reader, Go 1.26's
+//     crypto/rand.Read draws the seeds through that replacement (and keeps
+//     a copy in an uncleared heap buffer); with the default Reader it uses
+//     the system source directly. Such code, like any code in the process,
+//     could read the key memory anyway. The measures above narrow
+//     accidental exposure (copies, swap, dumps, logs); they do not isolate
+//     the key from the rest of the process.
 //
 //   - The leaf counter, the retired flag, the public key and the handle's
 //     bookkeeping are ordinary Go heap memory: not locked, and visible in
@@ -63,12 +79,14 @@
 //     (every signature carries its leaf index), but IIP-66 §4.2 also bars
 //     recoverable counters from such images; it is useless without the
 //     seeds, which are what the locked memory protects.
+//
 //   - Hashing copies key material into short-lived buffers on goroutine
 //     stacks and inside crypto/sha256 state. The package clears the
 //     buffers it owns, but the compiler may keep copies in registers or
 //     spill them, goroutine stacks are Go heap memory that the runtime may
 //     move or free without clearing, and none of it is locked. Such copies
 //     can reach swap, core dumps or hibernation images.
+//
 //   - mlock does not stop hibernation, VM snapshots or live migration, and
 //     only Linux has a per-mapping core-dump opt-out here. Deployments
 //     should disable swap or encrypt it, disable core dumps for the process

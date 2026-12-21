@@ -96,7 +96,10 @@ jobs:
     env:
       GOTOOLCHAIN: local
     steps:
+      # the job only reads the code and the cache; keep no token on disk
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Go
         uses: actions/setup-go@v7

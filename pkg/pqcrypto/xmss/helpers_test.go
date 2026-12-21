@@ -17,6 +17,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -152,3 +153,58 @@ func setNext(k *PrivateKey, v uint64) { k.st().state.Store(v) }
 
 // nextLeaf returns the key's next unreserved leaf.
 func nextLeaf(k *PrivateKey) uint64 { return k.st().state.Load() & stateCounter }
+
+// testWait bounds every wait for a goroutine a test started, so a
+// regression fails that test instead of hanging the package until the
+// go test timeout.
+const testWait = 10 * time.Second
+
+// barrier holds a Sign call inside testHookBeforeRelease (while it holds
+// the key's read lock) until open is called. open is idempotent; tests
+// defer it so that a failing test still releases the held call before its
+// cleanup zeroizes the key (Zeroize waits for the read lock).
+type barrier struct {
+	held, release      chan struct{}
+	heldOnce, openOnce sync.Once
+}
+
+func newBarrier() *barrier {
+	return &barrier{held: make(chan struct{}), release: make(chan struct{})}
+}
+
+// hold marks the call as held and blocks until open.
+func (b *barrier) hold() {
+	b.heldOnce.Do(func() { close(b.held) })
+	<-b.release
+}
+
+func (b *barrier) open() { b.openOnce.Do(func() { close(b.release) }) }
+
+// signResult is the outcome of one Sign call run in a goroutine.
+type signResult struct {
+	sig []byte
+	err error
+}
+
+// signAsync runs k.Sign(msg) in a goroutine; the result channel is
+// buffered, so the goroutine never blocks on an abandoned test.
+func signAsync(k *PrivateKey, msg string) <-chan signResult {
+	ch := make(chan signResult, 1)
+	go func() {
+		sig, err := k.Sign([]byte(msg))
+		ch <- signResult{sig, err}
+	}()
+	return ch
+}
+
+// waitFor receives from ch, failing the test after testWait.
+func waitFor[T any](t testing.TB, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(testWait):
+		t.Fatalf("timed out waiting for %s", what)
+		panic("unreachable")
+	}
+}

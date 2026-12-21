@@ -48,8 +48,15 @@ type Options struct {
 	// OnStandbyThreshold, if set, is called once, in a new goroutine, as
 	// soon as a Sign call reserves leaf StandbyThreshold (60,000): before
 	// that signature is computed and whether or not it succeeds. It runs
-	// outside every key lock and may call any PrivateKey method. Zeroize
-	// and Close do not wait for it.
+	// outside every key lock and may call any PrivateKey method.
+	//
+	// The library does not track that goroutine: Zeroize, Close and Sign do
+	// not wait for it, and it is not covered by any recover around Sign. A
+	// panic in the callback that the callback does not recover itself
+	// terminates the process, and a callback that blocks keeps whatever it
+	// captured alive. The callback must handle its own errors, panics and
+	// cancellation, or just hand the event to a goroutine the caller
+	// already manages (for example by a non-blocking channel send).
 	OnStandbyThreshold func()
 }
 
@@ -103,13 +110,20 @@ type keyState struct {
 // encoders stop at the handle. See the package documentation for what the
 // memory protection does and does not cover.
 //
-// The zero PrivateKey is a destroyed key: Sign returns ErrKeyDestroyed.
+// The zero PrivateKey and a nil *PrivateKey both behave as a destroyed
+// key: Sign returns ErrKeyDestroyed, Zeroize and Close do nothing, and the
+// queries return zero results. The operations have pointer receivers so
+// that a nil handle reaches them; the formatting and encoding hooks have
+// value receivers so that they also apply to PrivateKey values held in
+// other structs. (encoding/gob itself panics on any nil top-level pointer,
+// before calling any method; see the gob package documentation.)
 type PrivateKey struct {
 	state func() *keyState
 }
 
-func (k PrivateKey) st() *keyState {
-	if k.state == nil {
+// st returns the shared state, or nil for a nil or zero handle.
+func (k *PrivateKey) st() *keyState {
+	if k == nil || k.state == nil {
 		return nil
 	}
 	return k.state()
@@ -117,12 +131,13 @@ func (k PrivateKey) st() *keyState {
 
 // GenerateTreeParallel creates a new XMSS key of algorithm algID (only
 // pqcrypto.AlgXMSSSHA2_16_192 is implemented) from 72 bytes of fresh
-// crypto/rand entropy: SK_SEED || SK_PRF || PUB_SEED. It builds the whole
-// tree of NumLeaves leaves, using up to opts.Parallelism goroutines, and
-// keeps it in memory so that each signature only computes one WOTS+
-// signature. The private seeds and the tree (3 MiB for h = 16) live in
-// memory obtained by allocSecret: outside the Go heap and locked where the
-// platform allows (see MemoryLocked).
+// system entropy, read with crypto/rand.Read (see the package
+// documentation for the trust boundary): SK_SEED || SK_PRF || PUB_SEED.
+// It builds the whole tree of NumLeaves leaves, using up to
+// opts.Parallelism goroutines, and keeps it in memory so that each
+// signature only computes one WOTS+ signature. The private seeds and the
+// tree (3 MiB for h = 16) live in memory obtained by allocSecret: outside
+// the Go heap and locked where the platform allows (see MemoryLocked).
 //
 // Generation takes several CPU-seconds; cancelling ctx stops it and wipes
 // the partial key. opts may be nil.
@@ -131,12 +146,23 @@ func GenerateTreeParallel(ctx context.Context, algID uint16, opts *Options) (*Pr
 	if err != nil {
 		return nil, err
 	}
-	return newKey(ctx, p, rand.Reader, opts)
+	return newKey(ctx, p, nil, opts)
 }
 
-// newKey generates a key from 3n bytes read from seed. Production code
-// passes crypto/rand.Reader; tests pass fixed seeds to compare with the
-// reference implementation.
+// newKey generates a key from 3n = 72 bytes of seed material: from the
+// system entropy source (crypto/rand.Read) if seed is nil, as in
+// production, or from seed, which tests use to reproduce the reference
+// vectors.
+//
+// The seed material is read into a temporary buffer, copied into the
+// locked memory and the public key, and the temporary buffer is cleared,
+// so the entropy source is never handed the long-lived locked buffer. This
+// narrows exposure only: with Go 1.26, crypto/rand.Read draws directly
+// from the system source unless the process has replaced
+// crypto/rand.Reader, in which case it reads through the replacement (and
+// leaves a copy in an uncleared heap buffer). Code that can replace that
+// global runs in the same process and could read the key memory anyway;
+// it is inside the trust boundary.
 func newKey(ctx context.Context, p *params, seed io.Reader, opts *Options) (*PrivateKey, error) {
 	if opts == nil {
 		opts = &Options{}
@@ -152,17 +178,22 @@ func newKey(ctx context.Context, p *params, seed io.Reader, opts *Options) (*Pri
 		return nil, err
 	}
 
+	var tmp [3 * n]byte
+	defer clear(tmp[:])
+	if seed == nil {
+		// Never fails: crypto/rand.Read crashes the program if the system
+		// source does.
+		_, _ = rand.Read(tmp[:])
+	} else if _, err := io.ReadFull(seed, tmp[:]); err != nil {
+		return nil, fmt.Errorf("xmss: reading key seed: %w", err)
+	}
+
 	sec := &secret{seed: allocSecret(2 * n), tree: allocSecret(p.treeNodes() * n)}
 	s := &keyState{p: p, onStandby: opts.OnStandbyThreshold}
 	pubSeed := (*[n]byte)(s.pub[4+n:])
-	if _, err := io.ReadFull(seed, sec.seed.b); err != nil {
-		sec.free()
-		return nil, fmt.Errorf("xmss: reading key seed: %w", err)
-	}
-	if _, err := io.ReadFull(seed, pubSeed[:]); err != nil {
-		sec.free()
-		return nil, fmt.Errorf("xmss: reading key seed: %w", err)
-	}
+	copy(sec.seed.b, tmp[:2*n])
+	copy(pubSeed[:], tmp[2*n:])
+	clear(tmp[:])
 	if err := p.buildTree(ctx, sec.tree.b, sec.skSeed(), pubSeed, par); err != nil {
 		sec.free()
 		return nil, err
@@ -176,9 +207,9 @@ func newKey(ctx context.Context, p *params, seed io.Reader, opts *Options) (*Pri
 	return &PrivateKey{state: func() *keyState { return s }}, nil
 }
 
-// AlgID returns the key's algorithm identifier, or 0 for the zero
+// AlgID returns the key's algorithm identifier, or 0 for a zero or nil
 // PrivateKey.
-func (k PrivateKey) AlgID() uint16 {
+func (k *PrivateKey) AlgID() uint16 {
 	s := k.st()
 	if s == nil {
 		return 0
@@ -187,8 +218,8 @@ func (k PrivateKey) AlgID() uint16 {
 }
 
 // PublicKey returns a copy of the encoded public key (PublicKeySize bytes),
-// or nil for the zero PrivateKey. It stays available after Zeroize.
-func (k PrivateKey) PublicKey() []byte {
+// or nil for a zero or nil PrivateKey. It stays available after Zeroize.
+func (k *PrivateKey) PublicKey() []byte {
 	s := k.st()
 	if s == nil {
 		return nil
@@ -213,16 +244,19 @@ func (k PrivateKey) PublicKey() []byte {
 // Every signature is verified against the public key before it is returned
 // (IIP-66 §2). If that check fails, the signature is wiped, Sign returns
 // ErrSelfCheckFailed, and the key is retired and zeroized. Retirement and
-// reservation are steps on one atomic state word: after it, no Sign
-// reserves a leaf, and no signature still in flight is released (those
-// calls return ErrKeyRetired). Callers must still verify against the
+// reservation are steps on one atomic state word, and every signature
+// passes a final check of that word just before it is released. Once the
+// key is retired, no Sign reserves a leaf, and no signature that has not
+// yet passed its release check is released (those calls return
+// ErrKeyRetired). A call that passed its release check before the
+// retirement may still be returning its signature. Callers must still verify against the
 // transcript they rebuild themselves before release.
 //
 // Sign fails closed with ErrLeavesExhausted once all NumLeaves leaves are
 // reserved, and with ErrKeyDestroyed after Zeroize or Close. A Zeroize
 // that races with Sign either waits for the signature to finish or makes
 // Sign return ErrKeyDestroyed; it never lets Sign read wiped memory.
-func (k PrivateKey) Sign(msg []byte) ([]byte, error) {
+func (k *PrivateKey) Sign(msg []byte) ([]byte, error) {
 	s := k.st()
 	if s == nil {
 		return nil, ErrKeyDestroyed
@@ -295,22 +329,26 @@ func (s *keyState) reserve() (uint64, error) {
 // StandbyThresholdReached reports whether leaf StandbyThreshold has been
 // reserved, at which point IIP-66 §4.2 requires the signer to start
 // generating and certifying a standby tree.
-func (k PrivateKey) StandbyThresholdReached() bool {
+func (k *PrivateKey) StandbyThresholdReached() bool {
 	s := k.st()
 	return s != nil && s.state.Load()&stateCounter > s.p.standby
 }
 
 // Exhausted reports whether every leaf has been reserved, so that Sign can
 // only fail.
-func (k PrivateKey) Exhausted() bool {
+func (k *PrivateKey) Exhausted() bool {
 	s := k.st()
 	return s != nil && s.state.Load()&stateCounter >= s.p.leaves()
 }
 
-// MemoryLocked reports whether all of the key's private memory was locked
-// against swapping (mlock). It is false on platforms without mlock support,
-// when RLIMIT_MEMLOCK is too low for the tree, and after Zeroize.
-func (k PrivateKey) MemoryLocked() bool {
+// MemoryLocked reports whether the two private mappings, the seeds
+// (SK_SEED || SK_PRF) and the tree, were both locked against swapping
+// (mlock). It says nothing about the leaf counter, the retired flag, the
+// public key or the handle, which are ordinary Go heap memory and never
+// locked. It is false on platforms without mlock support, when
+// RLIMIT_MEMLOCK is too low for the tree, after Zeroize, and for a zero or
+// nil PrivateKey.
+func (k *PrivateKey) MemoryLocked() bool {
 	s := k.st()
 	if s == nil {
 		return false
@@ -324,7 +362,7 @@ func (k PrivateKey) MemoryLocked() bool {
 // their memory, for every copy of the key. It waits for in-flight Sign
 // calls to finish; every later Sign returns ErrKeyDestroyed. The public key
 // stays available. Zeroize is idempotent and safe for concurrent use.
-func (k PrivateKey) Zeroize() {
+func (k *PrivateKey) Zeroize() {
 	s := k.st()
 	if s == nil {
 		return
@@ -341,7 +379,7 @@ func (k PrivateKey) Zeroize() {
 
 // Close zeroizes the key (see Zeroize). It always returns nil, and
 // implements io.Closer.
-func (k PrivateKey) Close() error {
+func (k *PrivateKey) Close() error {
 	s := k.st()
 	if s == nil {
 		return nil

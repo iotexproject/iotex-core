@@ -26,8 +26,8 @@ type signed struct {
 }
 
 // TestConcurrentSignNoLeafReuse runs many goroutines signing until the
-// tree is exhausted, each through its own copy of the key (by value, or a
-// pointer to a value copy): every leaf is used exactly once, each goroutine
+// tree is exhausted, each through its own handle (a pointer to its own
+// value copy, or a copy of the original pointer): every leaf is used exactly once, each goroutine
 // sees strictly increasing leaves, every signature verifies, the standby
 // signal fires once, and signing then fails closed for everyone.
 func TestConcurrentSignNoLeafReuse(t *testing.T) {
@@ -45,10 +45,12 @@ func TestConcurrentSignNoLeafReuse(t *testing.T) {
 	var wg sync.WaitGroup
 	start := make(chan struct{})
 	for g := range workers {
-		kc := *k // every goroutine signs through its own copy
-		var signer interface{ Sign([]byte) ([]byte, error) } = kc
+		// Every goroutine signs through its own handle: a pointer to its
+		// own value copy, or a copy of the original pointer.
+		kc := *k
+		signer := &kc
 		if g%2 == 1 {
-			signer = &kc
+			signer = k
 		}
 		wg.Go(func() {
 			<-start
@@ -80,7 +82,7 @@ func TestConcurrentSignNoLeafReuse(t *testing.T) {
 		}
 	}
 	require.Len(t, seen, 1<<h, "every leaf used exactly once")
-	<-fired
+	waitFor(t, fired, "the standby callback")
 	require.EqualValues(t, 1, standbyCalls.Load())
 	require.True(t, k.StandbyThresholdReached())
 	require.True(t, k.Exhausted())
@@ -138,39 +140,28 @@ func TestRetireStopsConcurrentSignatures(t *testing.T) {
 	s := k.st()
 	// Leaf 0's stored node is in leaf 1's authentication path only.
 	s.sec.tree.b[0] ^= 1
-	held, release := make(chan struct{}), make(chan struct{})
+	bar := newBarrier()
+	defer bar.open()
 	s.testHookBeforeRelease = func(idx uint64) {
 		if idx == 0 {
-			close(held)
-			<-release
+			bar.hold()
 		}
 	}
-	type result struct {
-		sig []byte
-		err error
-	}
-	sign := func(msg string) <-chan result {
-		ch := make(chan result, 1)
-		go func() {
-			sig, err := k.Sign([]byte(msg))
-			ch <- result{sig, err}
-		}()
-		return ch
-	}
-	a := sign("a")
-	<-held // leaf 0 is signed and self-checked; its call holds the read lock
-	b := sign("b")
+	a := signAsync(k, "a")
+	// Leaf 0 is signed and self-checked; its call holds the read lock.
+	waitFor(t, bar.held, "leaf 0 to reach the barrier")
+	b := signAsync(k, "b")
 	require.Eventually(t, func() bool { return s.state.Load()&stateRetired != 0 },
-		10*time.Second, time.Millisecond, "leaf 1 retires the key")
-	close(release)
+		testWait, time.Millisecond, "leaf 1 retires the key")
+	bar.open()
 
-	ra := <-a
+	ra := waitFor(t, a, "the held signature")
 	require.ErrorIs(t, ra.err, ErrKeyRetired, "a held signature is not released after retirement")
 	require.Nil(t, ra.sig)
-	rb := <-b
+	rb := waitFor(t, b, "the failing signature")
 	require.ErrorIs(t, rb.err, ErrSelfCheckFailed)
 	require.Nil(t, rb.sig)
-	rc := <-sign("c")
+	rc := waitFor(t, signAsync(k, "c"), "a signature after retirement")
 	require.ErrorIs(t, rc.err, ErrKeyRetired)
 	require.EqualValues(t, 2, nextLeaf(k), "no leaf reserved after retirement")
 	require.Nil(t, s.sec, "the retired key is zeroized")
@@ -184,27 +175,19 @@ func TestZeroizeWaitsForInFlightSign(t *testing.T) {
 	k := newTestKey(t, p, nil, nil)
 	pub := k.PublicKey()
 	s := k.st()
-	held, release := make(chan struct{}), make(chan struct{})
+	bar := newBarrier()
+	defer bar.open()
 	s.testHookBeforeRelease = func(idx uint64) {
 		if idx == 3 {
-			close(held)
-			<-release
+			bar.hold()
 		}
 	}
 	for range 3 {
 		_, err := k.Sign([]byte("warm-up"))
 		require.NoError(t, err)
 	}
-	type result struct {
-		sig []byte
-		err error
-	}
-	inFlight := make(chan result, 1)
-	go func() {
-		sig, err := k.Sign([]byte("in flight"))
-		inFlight <- result{sig, err}
-	}()
-	<-held
+	inFlight := signAsync(k, "in flight")
+	waitFor(t, bar.held, "leaf 3 to reach the barrier")
 
 	zeroized := make(chan struct{})
 	go func() {
@@ -216,12 +199,12 @@ func TestZeroizeWaitsForInFlightSign(t *testing.T) {
 		t.Fatal("Zeroize did not wait for the in-flight signature")
 	case <-time.After(100 * time.Millisecond):
 	}
-	close(release)
-	r := <-inFlight
+	bar.open()
+	r := waitFor(t, inFlight, "the in-flight signature")
 	require.NoError(t, r.err)
 	require.EqualValues(t, 3, binary.BigEndian.Uint32(r.sig))
 	require.NoError(t, p.verify(pub, []byte("in flight"), r.sig))
-	<-zeroized
+	waitFor(t, zeroized, "Zeroize")
 	require.Nil(t, s.sec)
 	_, err := k.Sign([]byte("after"))
 	require.ErrorIs(t, err, ErrKeyDestroyed)
@@ -266,7 +249,7 @@ func TestZeroizeDuringSign(t *testing.T) {
 				}
 			})
 		}
-		<-wipe
+		waitFor(t, wipe, "the signers to start")
 		k.Zeroize()
 		wg.Wait()
 
