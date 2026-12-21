@@ -66,11 +66,9 @@ func NewInMemTestServer(cfg config.Config, opts ...chainservice.BuildOption) (*S
 	return newServer(cfg, true, opts...)
 }
 
-func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption) (*Server, error) {
-	// TODO: move to a separate package
-	actionDeserializer := (&action.Deserializer{}).SetEvmNetworkID(cfg.Chain.EVMNetworkID)
-	// create dispatcher instance
-	dispatcher, err := dispatcher.NewDispatcher(cfg.Dispatcher, func(msg proto.Message) (string, error) {
+func newActionBroadcastVerifier(evmNetworkID uint32, isHegotaPQ func() bool) func(proto.Message) (string, error) {
+	actionDeserializer := (&action.Deserializer{}).SetEvmNetworkID(evmNetworkID)
+	return func(msg proto.Message) (string, error) {
 		// TODO: support more types of messages
 		switch pb := msg.(type) {
 		case *iotextypes.Action:
@@ -87,18 +85,42 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 			}
 			pubkey := act.SrcPubkey()
 			if pubkey == nil {
+				if act.TxType() == action.FrameTxType {
+					if isHegotaPQ != nil && !isHegotaPQ() {
+						return "", errors.Wrap(action.ErrInvalidAct, "frame tx is not enabled before Hegota PQ upgrade")
+					}
+					sender := act.SenderAddress()
+					if sender == nil {
+						return "", errors.New("frame tx sender is nil")
+					}
+					return "frame:" + sender.String(), nil
+				}
 				return "", errors.New("public key is nil")
 			}
 			return string(pubkey.Bytes()), nil
 		default:
 			return "", nil
 		}
-	})
+	}
+}
+
+func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption) (*Server, error) {
+	// TODO: move to a separate package
+	var cs *chainservice.ChainService
+	// create dispatcher instance
+	dispatcher, err := dispatcher.NewDispatcher(cfg.Dispatcher, newActionBroadcastVerifier(
+		cfg.Chain.EVMNetworkID,
+		func() bool {
+			if cs == nil {
+				return false
+			}
+			return cfg.Genesis.IsToBeEnabled(cs.Blockchain().TipHeight() + 1)
+		},
+	))
 	if err != nil {
 		return nil, errors.Wrap(err, "fail to create dispatcher")
 	}
 
-	var cs *chainservice.ChainService
 	var p2pAgent p2p.Agent
 	switch cfg.Consensus.Scheme {
 	case config.StandaloneScheme:

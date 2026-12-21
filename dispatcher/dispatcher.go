@@ -319,6 +319,20 @@ func (d *IotxDispatcher) queueMessage(msg *message) {
 	d.updateEventAudit(msg.msgType)
 }
 
+func (d *IotxDispatcher) actionRateLimitKey(act *iotextypes.Action) (string, bool) {
+	if pubKey := act.GetSenderPubKey(); len(pubKey) > 0 {
+		return string(pubKey), true
+	}
+	if d.verificationFunc == nil {
+		return "", true
+	}
+	key, err := d.verificationFunc(act)
+	if err != nil {
+		return "", false
+	}
+	return key, true
+}
+
 // HandleBroadcast handles incoming broadcast message
 func (d *IotxDispatcher) HandleBroadcast(ctx context.Context, chainID uint32, peer string, msgProto proto.Message) {
 	if !d.IsReady() {
@@ -336,8 +350,13 @@ func (d *IotxDispatcher) HandleBroadcast(ctx context.Context, chainID uint32, pe
 			return
 		}
 		for _, act := range actions.Actions {
+			key, ok := d.actionRateLimitKey(act)
+			if !ok {
+				requestMtc.WithLabelValues("RateLimitAction", "false").Inc()
+				continue
+			}
 			// never block the pubsub delivery goroutine; drop actions over the per-sender rate
-			if !d.ratelimiter.Allow(string(act.GetSenderPubKey())) {
+			if !d.ratelimiter.Allow(key) {
 				requestMtc.WithLabelValues("RateLimitAction", "false").Inc()
 				continue
 			}
@@ -352,7 +371,8 @@ func (d *IotxDispatcher) HandleBroadcast(ctx context.Context, chainID uint32, pe
 		}
 		return
 	case *iotextypes.Action:
-		if !d.ratelimiter.Allow(string(actions.SenderPubKey)) {
+		key, ok := d.actionRateLimitKey(actions)
+		if !ok || !d.ratelimiter.Allow(key) {
 			requestMtc.WithLabelValues("RateLimitAction", "false").Inc()
 			return
 		}
