@@ -141,6 +141,7 @@ FUZZ_TARGETS := \
 	./crypto:FuzzMerkleHashTree \
 	./crypto:FuzzSort \
 	./crypto:FuzzSortCandidates \
+	./pkg/pqcrypto/xmss:FuzzXMSSVerify \
 	./action:FuzzReceiptDeserialize \
 	./action:FuzzLogDeserialize \
 	./action:FuzzActionCoreLoadProto \

@@ -47,6 +47,17 @@ const (
 	AlgSLHDSASHAKE192s uint16 = 0x0022
 )
 
+// Stateful XMSS identifiers (IIP-64 §2.2, IIP-66 §2). They are consensus-only:
+// Lookup, Verify, GenerateKey and Sign in this package reject them with
+// ErrUnsupportedAlg. The implementation lives in pkg/pqcrypto/xmss.
+const (
+	// AlgXMSSSHA2_16_192 is XMSS-SHA2_16_192 (NIST SP 800-208, OID 0x0000000E).
+	AlgXMSSSHA2_16_192 uint16 = 0x0030
+	// AlgXMSSSHAKE256_16_192 is XMSS-SHAKE256_16_192 (NIST SP 800-208, OID
+	// 0x00000014). Reserved: not implemented.
+	AlgXMSSSHAKE256_16_192 uint16 = 0x0032
+)
+
 // MaxContextSize is the maximum length in bytes of a FIPS 204 / FIPS 205
 // context string.
 const MaxContextSize = 255
