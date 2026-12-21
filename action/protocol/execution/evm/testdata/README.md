@@ -27,10 +27,10 @@ Extracted from `usnistgov/ACVP-Server` at commit
   git blob `0805107118f6d2c171f15b005e0b2bb0ec1ddcc1`,
   SHA-256 `a013fc2104f4ed4799d96d51141f65b965969b2cf10646626a021b6d456ce792`
 
-To reproduce:
+To reproduce (using the shared pinned NIST extractor in `pkg/pqcrypto/testdata/gen_acvp.go`):
 
 ```sh
 git clone https://github.com/usnistgov/ACVP-Server
 git -C ACVP-Server checkout 112690e8484dba7077709a05b1f3af58ddefdd5d
-go run gen_acvp_pqverifier.go ACVP-Server/gen-val/json-files
+(cd pkg/pqcrypto/testdata && go run gen_acvp.go -pqverifier ../../../action/protocol/execution/evm/testdata/acvp-pqverifier.json.gz /path/to/ACVP-Server/gen-val/json-files)
 ```
