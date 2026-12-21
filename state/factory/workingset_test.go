@@ -1286,7 +1286,7 @@ func TestWorkingSet_BlobSunsetActions(t *testing.T) {
 		pop, remove, receipt, err := ws.validateAndRun(ctx, nil, act, 1000000, 0, 6, true)
 		require.NoError(t, err)
 		require.True(t, pop)
-		require.True(t, remove)
+		require.False(t, remove)
 		require.Nil(t, receipt)
 		ra := (&block.RunnableActionsBuilder{}).AddActions(act).Build()
 		blk, err := block.NewBuilder(ra).SetHeight(6).SignAndBuild(identityset.PrivateKey(27))

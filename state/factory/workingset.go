@@ -1565,6 +1565,9 @@ func (ws *workingSet) handleDisabledBlob(ctx context.Context, selp *action.Seale
 }
 
 func (ws *workingSet) isActionNonceConsumed(ctx context.Context, selp *action.SealedEnvelope) bool {
+	if ws.store == nil {
+		return false
+	}
 	sender := selp.SenderAddress()
 	if sender == nil {
 		return false
