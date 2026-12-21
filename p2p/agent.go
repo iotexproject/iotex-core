@@ -786,7 +786,9 @@ func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.
 	}
 	var ignore bool
 	if p.validatorBroadcastWithPeer != nil {
-		ignore, err = p.validatorBroadcastWithPeer(pid.String(), pMsg)
+		// Attribute rate limits to the authenticated original publisher, matching
+		// broadcast delivery (msg.GetFrom()), not the forwarding relay peer (pid).
+		ignore, err = p.validatorBroadcastWithPeer(msg.GetFrom().String(), pMsg)
 	} else {
 		ignore, err = p.validatorBroadcastInbound(pMsg)
 	}
