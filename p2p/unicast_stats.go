@@ -29,17 +29,25 @@ var _unicastDropReasons = [...]struct {
 	{"read_no_ip", func(s p2p.UnicastStats) uint64 { return s.ReadRejectedNoIP }},
 	// the message was not read within the read timeout
 	{"read_timeout", func(s p2p.UnicastStats) uint64 { return s.ReadTimeouts }},
-	// the message was read but the handler queue was full or the host closing
-	{"handler_full", func(s p2p.UnicastStats) uint64 { return s.HandlerDropped }},
+	// the message was read but dropped before its callback ran: the handler
+	// queue (message count or bytes, total or per peer) was full, or the
+	// host was closing
+	{"handler_dropped", func(s p2p.UnicastStats) uint64 { return s.HandlerDropped }},
 }
 
 var (
 	_unicastDroppedDesc = prometheus.NewDesc(
 		"iotex_p2p_unicast_inbound_dropped_total",
-		"Inbound unicast streams go-p2p dropped before they reached the agent, by reason",
+		"Inbound unicast messages go-p2p dropped before they reached the agent, by reason: "+
+			"read_global, read_peer, read_ip, read_subnet, read_no_ip (a concurrent read limit was reached and the stream reset), "+
+			"read_timeout (not read within the read timeout), "+
+			"handler_dropped (read, but the handler queue was full by message count or bytes, total or per peer, or the host was closing). "+
+			"Only the go-p2p reasons listed are covered. Exported while the agent runs; drops while it stops may not be scraped",
 		[]string{"reason"}, nil,
 	)
 	// _unicastStatsHost is the host of the running agent, read on each scrape.
+	// It is set once Start can no longer fail and cleared after Stop closed
+	// the host.
 	_unicastStatsHost atomic.Pointer[p2p.Host]
 )
 

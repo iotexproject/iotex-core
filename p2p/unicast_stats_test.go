@@ -7,11 +7,15 @@ package p2p
 
 import (
 	"context"
+	"crypto/rand"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/libp2p/go-libp2p"
+	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/network"
+	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/core/protocol"
 	yamux "github.com/libp2p/go-libp2p/p2p/muxer/yamux"
 	"github.com/stretchr/testify/require"
@@ -45,7 +49,7 @@ func TestUnicastStatsCollectorFixedReasons(t *testing.T) {
 	c := unicastStatsCollector{stats: func() (p2p.UnicastStats, bool) { return stats, true }}
 	r.Equal(map[string]float64{
 		"read_global": 1, "read_peer": 2, "read_ip": 3, "read_subnet": 4,
-		"read_no_ip": 5, "read_timeout": 6, "handler_full": 7,
+		"read_no_ip": 5, "read_timeout": 6, "handler_dropped": 7,
 	}, unicastDrops(t, c))
 
 	// no running agent: nothing exported
@@ -111,4 +115,38 @@ func TestUnicastStatsOfRunningAgent(t *testing.T) {
 	r.NoError(a.Stop(ctx))
 	stopped = true
 	r.Empty(unicastDrops(t, c))
+}
+
+// A second agent that fails to start leaves the running agent as the
+// metrics source.
+func TestUnicastStatsFailedStartKeepsSource(t *testing.T) {
+	r := require.New(t)
+	ctx := context.Background()
+	newAgent := func(masterKey string, bootstrap ...string) *agent {
+		cfg := DefaultConfig
+		cfg.Host = "127.0.0.1"
+		cfg.Port = testutil.RandomPort()
+		cfg.MasterKey = masterKey
+		cfg.BootstrapNodes = bootstrap
+		return NewAgent(cfg, 1, hash.ZeroHash256, func(proto.Message) (bool, error) { return false, nil },
+			nil, nil).(*agent)
+	}
+	running := newAgent("unicast-stats-running")
+	r.NoError(running.Start(ctx))
+	defer func() { r.NoError(running.Stop(ctx)) }()
+	r.Same(running.host, _unicastStatsHost.Load())
+
+	// a bootnode nobody listens on: Start fails while connecting to it,
+	// after the host was created
+	_, pub, err := crypto.GenerateEd25519Key(rand.Reader)
+	r.NoError(err)
+	id, err := peer.IDFromPublicKey(pub)
+	r.NoError(err)
+	failing := newAgent("unicast-stats-failing",
+		"/ip4/127.0.0.1/tcp/"+strconv.Itoa(testutil.RandomPort())+"/p2p/"+id.String())
+	startCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	r.Error(failing.Start(startCtx))
+	r.Same(running.host, _unicastStatsHost.Load())
+	r.Len(unicastDrops(t, unicastStatsCollector{stats: runningHostUnicastStats}), len(_unicastDropReasons))
 }

@@ -414,7 +414,6 @@ func (p *agent) Start(ctx context.Context) (err error) {
 			if closeErr := host.Close(); closeErr != nil {
 				log.L().Warn("error when closing Agent host", zap.Error(closeErr))
 			}
-			_unicastStatsHost.CompareAndSwap(host, nil)
 			p.host = nil
 			p.bootNodeAddr = nil
 			p.reconnectTask = nil
@@ -493,8 +492,6 @@ func (p *agent) Start(ctx context.Context) (err error) {
 	}
 	host.JoinOverlay()
 	p.host = host
-	// one agent per node process; with several, the last started is exported
-	_unicastStatsHost.Store(host)
 
 	// connect to bootstrap nodes
 	if err := p.connectBootNode(ctx); err != nil {
@@ -510,7 +507,14 @@ func (p *agent) Start(ctx context.Context) (err error) {
 
 	// check network connectivity every 60 blocks, and reconnect in case of disconnection
 	p.reconnectTask = routine.NewRecurringTask(p.reconnect, p.reconnectTimeout)
-	return p.reconnectTask.Start(ctx)
+	if err := p.reconnectTask.Start(ctx); err != nil {
+		return err
+	}
+	// Published only once Start can no longer fail, so a failed start never
+	// replaces the metrics source of a running agent. One agent runs per node
+	// process; with several, the last started is exported.
+	_unicastStatsHost.Store(host)
+	return nil
 }
 
 func (p *agent) Stop(ctx context.Context) error {
@@ -523,8 +527,10 @@ func (p *agent) Stop(ctx context.Context) error {
 			return err
 		}
 	}
+	err := p.host.Close()
+	// cleared after Close, so a scrape during shutdown still sees its drops
 	_unicastStatsHost.CompareAndSwap(p.host, nil)
-	if err := p.host.Close(); err != nil {
+	if err != nil {
 		return errors.Wrap(err, "error when closing Agent host")
 	}
 	return nil

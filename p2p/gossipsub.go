@@ -26,23 +26,28 @@ const (
 	// (connections are bounded by the connection manager, 500 by default).
 	// The cap therefore bounds the steady-state fan-out, not every transient.
 	//
-	// go-libp2p-pubsub v0.18.0 also asks for IDontWantMessageThreshold
-	// (1 KiB, not configurable here) to exceed Dhi times the message ID
-	// size, or small messages could be amplified into larger IDONTWANTs to
-	// every mesh peer. A message ID is the publisher's peer ID plus an 8-byte
-	// sequence number, 46 bytes with the Ed25519 IDs go-p2p uses:
-	// 16 x 46 = 736 < 1024, while 23 x 46 = 1058 would not satisfy it.
-	// 16 is 2.7x the default D and 1.33x the default Dhi.
+	// 16 is a fan-out budget for ordinary tuning, 2.7x the default D and
+	// 1.33x the default Dhi. It does not make IDONTWANT traffic bounded or
+	// safe, and this layer cannot make it so: go-libp2p-pubsub v0.18.0 sends
+	// an IDONTWANT for every message above IDontWantMessageThreshold (1 KiB)
+	// to the current mesh before validating the message, so its size depends
+	// on the message ID that the remote publisher chose (From + Seqno, of no
+	// fixed length) and on the mesh size, which can transiently exceed Dhi.
+	// For this node's own Ed25519 messages an ID is 46 bytes, and
+	// 16 x 46 = 736 stays below the threshold as libp2p advises.
 	_maxGossipSubDegree = 16
 	// The heartbeat sets how long full messages stay in the message cache
 	// (HistoryLength x heartbeat, with no byte limit), how long a peer can
 	// fetch a message with IWANT after its last IHAVE (2 heartbeats), and
 	// how often the per-peer IHAVE and IDONTWANT quotas reset.
 	//
-	// 500ms keeps the IWANT window at 1s or more, above WAN round trips
-	// plus queuing, and at most doubles the quota reset rate. 2s keeps the
-	// cache to 10s of traffic, at most double the default 5s, and repairs
-	// the mesh within one 2.5s block interval.
+	// The bounds come from nominal budgets, counted in heartbeat ticks: at
+	// 500ms the IWANT window is about 1s and the quota reset rate at most
+	// doubles; at 2s the cache holds about 10s of traffic, at most double the
+	// default 5s, and the heartbeat that repairs the mesh runs within one
+	// 2.5s block interval. They are not guarantees: event-loop scheduling,
+	// available peers and retransmission delays are not accounted for, and
+	// neither bound has been validated on a WAN.
 	_minGossipSubHeartbeat = 500 * time.Millisecond
 	_maxGossipSubHeartbeat = 2 * time.Second
 )

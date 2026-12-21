@@ -304,8 +304,8 @@ github.com/envestcc/erigon v0.0.0-20251229032433-18f245cc374a h1:k+/OV4d1LRnuYgN
 github.com/envestcc/erigon v0.0.0-20251229032433-18f245cc374a/go.mod h1:h2tioSCsc7EL0D1YH0KN+sVz3sSzhSOWE6rHMhbtSIw=
 github.com/envestcc/erigon/erigon-lib v0.0.0-20251229032433-18f245cc374a h1:BE2G7rZPOIg3jwjZvHAYS9pWqAnshzk9oOhyI91F+Fw=
 github.com/envestcc/erigon/erigon-lib v0.0.0-20251229032433-18f245cc374a/go.mod h1:7LneN7BMglt3mEe6/ypXrq64LiXgvGcDvbJgEzZnEpI=
-github.com/envestcc/go-p2p v0.0.0-20261221081044-6a983889b464 h1:MCDi6EOh+H+IIcFbU3MJDD08bp2VmE9V1dJ3tIWIsqk=
-github.com/envestcc/go-p2p v0.0.0-20261221081044-6a983889b464/go.mod h1:cG2bNB10a0jVIIsgATaIxTZz5QmAmDCY3odmshuh/cI=
+github.com/envestcc/go-p2p v0.0.0-20261221091231-351e6e6c68b9 h1:pdrczp1608sRlzHslkeJPvVTztXY+RNEr9JYlYqivH0=
+github.com/envestcc/go-p2p v0.0.0-20261221091231-351e6e6c68b9/go.mod h1:cG2bNB10a0jVIIsgATaIxTZz5QmAmDCY3odmshuh/cI=
 github.com/envestcc/go-verkle v0.0.0-20251216081422-a9d13963495d h1:vPl7sjgea9uQFeGdUr1uhrtT2kDbtRozOC9QnhnrX5E=
 github.com/envestcc/go-verkle v0.0.0-20251216081422-a9d13963495d/go.mod h1:CFlPtIrMHxhNuguRY0fdyKPr6hvbFDfUd1q8YcOcoYE=
 github.com/envoyproxy/go-control-plane v0.9.0/go.mod h1:YTl/9mNaCwkRvm6d1a2C3ymFceY/DCBVvsKhRF0iEA4=
