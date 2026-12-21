@@ -111,33 +111,38 @@ func pqCalibStream(label string, n int, parts ...int) []byte {
 	return out
 }
 
+// pqCalibMLDSASigners sign with a key derived from a 32-byte seed.
+var pqCalibMLDSASigners = map[uint16]func(seed *[32]byte, msg, ctx []byte) (pk, sig []byte, err error){
+	0x0001: func(seed *[32]byte, msg, ctx []byte) ([]byte, []byte, error) {
+		pub, priv := mldsa44.NewKeyFromSeed(seed)
+		out := make([]byte, mldsa44.SignatureSize)
+		return pub.Bytes(), out, mldsa44.SignTo(priv, msg, ctx, false, out)
+	},
+	0x0002: func(seed *[32]byte, msg, ctx []byte) ([]byte, []byte, error) {
+		pub, priv := mldsa65.NewKeyFromSeed(seed)
+		out := make([]byte, mldsa65.SignatureSize)
+		return pub.Bytes(), out, mldsa65.SignTo(priv, msg, ctx, false, out)
+	},
+	0x0003: func(seed *[32]byte, msg, ctx []byte) ([]byte, []byte, error) {
+		pub, priv := mldsa87.NewKeyFromSeed(seed)
+		out := make([]byte, mldsa87.SignatureSize)
+		return pub.Bytes(), out, mldsa87.SignTo(priv, msg, ctx, false, out)
+	},
+}
+
 // pqCalibSign derives a key pair for (algID, sample) and signs msg with ctx,
-// deterministically.
+// deterministically (FIPS 204 with rnd = 0^32, FIPS 205 with opt_rand = PK.seed).
 func pqCalibSign(algID uint16, sample int, msg, ctx []byte) (pk, sig []byte, err error) {
 	seed := sha3.NewSHAKE256()
 	_, _ = seed.Write([]byte("IoTeX IIP-64 0x64000B calibration key"))
 	_, _ = seed.Write(binary.BigEndian.AppendUint16(nil, algID))
 	_, _ = seed.Write(binary.BigEndian.AppendUint64(nil, uint64(sample)))
-	var mldsaSeed [32]byte
-	switch algID {
-	case 0x0001, 0x0002, 0x0003:
-		if _, err := io.ReadFull(seed, mldsaSeed[:]); err != nil {
+	if sign, ok := pqCalibMLDSASigners[algID]; ok {
+		var ksi [32]byte
+		if _, err := io.ReadFull(seed, ksi[:]); err != nil {
 			return nil, nil, err
 		}
-	}
-	switch algID {
-	case 0x0001:
-		pub, priv := mldsa44.NewKeyFromSeed(&mldsaSeed)
-		sig = make([]byte, mldsa44.SignatureSize)
-		return pub.Bytes(), sig, mldsa44.SignTo(priv, msg, ctx, false, sig)
-	case 0x0002:
-		pub, priv := mldsa65.NewKeyFromSeed(&mldsaSeed)
-		sig = make([]byte, mldsa65.SignatureSize)
-		return pub.Bytes(), sig, mldsa65.SignTo(priv, msg, ctx, false, sig)
-	case 0x0003:
-		pub, priv := mldsa87.NewKeyFromSeed(&mldsaSeed)
-		sig = make([]byte, mldsa87.SignatureSize)
-		return pub.Bytes(), sig, mldsa87.SignTo(priv, msg, ctx, false, sig)
+		return sign(&ksi, msg, ctx)
 	}
 	id, ok := pqTestSLHDSAIDs[algID]
 	if !ok {
