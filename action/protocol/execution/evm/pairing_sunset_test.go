@@ -162,7 +162,7 @@ func pairingVerifier(op string, addr common.Address) []byte {
 func TestPairingPrecompileSunset(t *testing.T) {
 	const fork = 6
 	g := genesis.TestDefault()
-	g.ToBeEnabledBlockHeight = fork
+	g.AtlanticBlockHeight = fork
 	type result struct {
 		success bool
 		gasUsed uint64
@@ -272,7 +272,7 @@ func TestPairingPrecompileSunset(t *testing.T) {
 func pairingSunsetGenesis() (genesis.Genesis, uint64) {
 	g := genesis.TestDefault()
 	fork := g.YapBlockHeight + 6
-	g.ToBeEnabledBlockHeight = fork
+	g.AtlanticBlockHeight = fork
 	return g, fork
 }
 

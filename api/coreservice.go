@@ -1750,8 +1750,11 @@ func (core *coreService) committedAction(selp *action.SealedEnvelope, blkHash ha
 		return nil, errors.Wrapf(ErrNotFound, "failed to find receipt for action %x", actHash)
 	}
 
-	gas := new(big.Int)
-	gas = gas.Mul(selp.GasPrice(), big.NewInt(int64(receipt.GasConsumed)))
+	gasPrice := selp.GasPrice()
+	if selp.TxType() == action.FrameTxType && receipt.EffectiveGasPrice != nil {
+		gasPrice = receipt.EffectiveGasPrice
+	}
+	gas := new(big.Int).Mul(gasPrice, big.NewInt(int64(receipt.GasConsumed)))
 	return &iotexapi.ActionInfo{
 		Action:    selp.Proto(),
 		ActHash:   hex.EncodeToString(actHash[:]),

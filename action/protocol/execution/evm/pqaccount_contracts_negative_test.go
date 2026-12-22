@@ -46,7 +46,7 @@ func pqRecoverDigest(chainID uint64, account common.Address, curBHash, newBHash 
 func newTestPQContractEVMFromGenesis(t *testing.T, forkHeight, blockNum uint64) (*vm.EVM, *StateDBAdapter, params.Rules, protocol.FeatureCtx) {
 	t.Helper()
 	g := genesis.TestDefault()
-	g.ToBeEnabledBlockHeight = forkHeight
+	g.AtlanticBlockHeight = forkHeight
 	ctx := protocol.WithFeatureCtx(
 		protocol.WithBlockCtx(
 			genesis.WithGenesisContext(context.Background(), g),

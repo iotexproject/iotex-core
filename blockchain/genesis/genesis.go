@@ -100,6 +100,7 @@ func defaultConfig() Genesis {
 			ZanzibarBlockHeight:       53533081,
 			ZanzibarBetaBlockHeight:   53533081,
 			ZanzibarGammaBlockHeight:  53533081,
+			AtlanticBlockHeight:       math.MaxUint64,
 			// The AutoDepositRegister iotex-hub writes compound registrations to, so
 			// a preference set through the hub is the one the protocol acts on. Its
 			// runtime is byte-identical to e2etest/autodeposit_bytecode, which is what
@@ -346,6 +347,7 @@ func TestDefault() Genesis {
 	cfg.ZanzibarBlockHeight = math.MaxUint64
 	cfg.ZanzibarBetaBlockHeight = math.MaxUint64
 	cfg.ZanzibarGammaBlockHeight = math.MaxUint64
+	cfg.AtlanticBlockHeight = math.MaxUint64
 	cfg.DelegateProfileContractAddress = ""
 	cfg.AutoDepositContractAddress = ""
 	for i := 0; i < identityset.Size(); i++ {
@@ -548,6 +550,11 @@ type (
 		// proof, so on a chain where Gamma trails Zanzibar a rejected proof
 		// leaves that bucket behind until Gamma activates.
 		ZanzibarGammaBlockHeight uint64 `yaml:"zanzibarGammaHeight"`
+		// AtlanticBlockHeight is the start height of the Atlantic upgrade
+		// (IIP-64 post-quantum accounts: 0x64000B PQVerifier precompile,
+		// Hegota EIP-8141/7851/8151/8163 execution shell, EIP-4844 blob/KZG
+		// sunset, and BN254/BLS12-381 pairing precompile sunset).
+		AtlanticBlockHeight uint64 `yaml:"atlanticHeight"`
 		// ToBeEnabledBlockHeight is a fake height that acts as a gating factor for WIP features
 		// upon next release, change IsToBeEnabled() to IsNextHeight() for features to be released
 		ToBeEnabledBlockHeight uint64 `yaml:"toBeEnabledHeight"`
@@ -1233,6 +1240,12 @@ func (g *Blockchain) IsZanzibarBeta(height uint64) bool {
 // IsZanzibarGamma checks whether height is equal to or larger than zanzibar gamma height
 func (g *Blockchain) IsZanzibarGamma(height uint64) bool {
 	return g.isPost(g.ZanzibarGammaBlockHeight, height)
+}
+
+// IsAtlantic checks whether height is equal to or larger than the Atlantic
+// hardfork height (IIP-64 PQ accounts, 0x64000B, blob/KZG and pairing sunset).
+func (g *Blockchain) IsAtlantic(height uint64) bool {
+	return g.isPost(g.AtlanticBlockHeight, height)
 }
 
 // IsToBeEnabled checks whether height is equal to or larger than toBeEnabled height

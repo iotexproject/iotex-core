@@ -83,7 +83,7 @@ func (backend *contractBackend) checkPrecompileSunsets(callMsg *ethereum.CallMsg
 // bytecode are not blocked here. This is safe today because this backend only
 // targets fixed IoTeX system contracts, and none of them call 0x0a.
 func (backend *contractBackend) checkKZGSunset(callMsg *ethereum.CallMsg) error {
-	if callMsg.To != nil && *callMsg.To == kzgPrecompileAddr && backend.g.IsToBeEnabled(backend.height) {
+	if callMsg.To != nil && *callMsg.To == kzgPrecompileAddr && backend.g.IsAtlantic(backend.height) {
 		return errors.Wrapf(iotexevm.ErrKZGPrecompileDisabled, "system contract call to %x", callMsg.To.Bytes())
 	}
 	return nil
@@ -100,7 +100,7 @@ func (backend *contractBackend) checkKZGSunset(callMsg *ethereum.CallMsg) error 
 // because this backend only targets fixed IoTeX system contracts, and none of
 // them call these precompiles.
 func (backend *contractBackend) checkPairingSunset(callMsg *ethereum.CallMsg) error {
-	if callMsg.To != nil && iotexevm.IsPairingPrecompile(*callMsg.To) && backend.g.IsToBeEnabled(backend.height) {
+	if callMsg.To != nil && iotexevm.IsPairingPrecompile(*callMsg.To) && backend.g.IsAtlantic(backend.height) {
 		return errors.Wrapf(iotexevm.ErrPairingPrecompileDisabled, "system contract call to %x", callMsg.To.Bytes())
 	}
 	return nil

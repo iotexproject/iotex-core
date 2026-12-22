@@ -66,17 +66,7 @@ func (c *contractErigon) SetCode(hash hash.Hash256, code []byte) {
 	if systemcontracts.IsSystemContractAddress(libcommon.Address(c.addr)) {
 		return
 	}
-	addr := libcommon.Address(c.addr)
-	// Erigon's historical archive reader (PlainState.ReadAccountData) restores
-	// CodeHash from kv.PlainContractCode only when Incarnation > 0. An EOA
-	// upgraded in-place (e.g. EIP-7702 0xef0100 or EIP-7851 0xef0101) begins
-	// with Incarnation == 0; bump it to 1 before writing code so historical
-	// archive reads and debug_traceTransaction preserve the delegated code and
-	// storage.
-	if len(code) > 0 && c.intra.GetIncarnation(addr) == 0 {
-		c.intra.SetIncarnation(addr, 1)
-	}
-	c.intra.SetCode(addr, code)
+	c.intra.SetCode(libcommon.Address(c.addr), code)
 }
 
 func (c *contractErigon) SelfState() *state.Account {

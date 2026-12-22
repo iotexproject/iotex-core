@@ -104,6 +104,18 @@ func (p SortedActions) Less(i, j int) bool { return p[i].Nonce() < p[j].Nonce() 
 // Option sets action pool construction parameter
 type Option func(pool *actPool) error
 
+// frameTxAdmissionEvaluator runs prefix-only EIP-8141 PROOF+VERIFY checks and
+// returns the exact authenticated gas payer and maxCost escrow.
+type frameTxAdmissionEvaluator interface {
+	EvaluateFrameTx(ctx context.Context, selp *action.SealedEnvelope) (payer address.Address, maxCost *big.Int, err error)
+}
+
+type frameEvalResult struct {
+	payer    string
+	maxCost  *big.Int
+	external bool
+}
+
 // actPool implements ActPool interface
 type actPool struct {
 	cfg            Config
@@ -122,6 +134,7 @@ type actPool struct {
 	framePayerByHash     map[hash.Hash256]framePayerReservation
 	framePayerSpent      map[string]*big.Int
 	externalSponsorSpent map[string]*big.Int
+	frameEval            frameTxAdmissionEvaluator
 	isBlackListed        func(addr string, height uint64) bool
 	// actionEnvelopeValidators are the validators that are used in both actpool.Add and actpool.Validate
 	// TODO: can combine with privateValidators after NOT use actpool to call generic_validator in block validate
@@ -378,7 +391,12 @@ func (ap *actPool) add(ctx context.Context, act *action.SealedEnvelope) error {
 		return ErrGasTooHigh
 	}
 
-	return ap.enqueue(ctx, act)
+	frameRes, err := ap.evaluateFrameTxAdmission(ctx, act)
+	if err != nil {
+		return err
+	}
+
+	return ap.enqueueWithFrameRes(ctx, act, frameRes)
 }
 
 func checkSelpData(act *action.SealedEnvelope) error {
@@ -585,14 +603,14 @@ func (ap *actPool) validate(ctx context.Context, selp *action.SealedEnvelope) er
 		_actpoolMtc.WithLabelValues("blacklisted").Inc()
 		return errors.Wrap(action.ErrAddress, "action source address is blacklisted")
 	}
-	disableBlobAndKZG := ap.g.IsToBeEnabled(ap.getBlockHeight(ctx))
+	disableBlobAndKZG := ap.g.IsAtlantic(ap.getBlockHeight(ctx))
 	if fCtx, ok := protocol.GetFeatureCtx(ctx); ok {
 		disableBlobAndKZG = fCtx.DisableBlobAndKZG
 	}
 	if disableBlobAndKZG && selp.HasBlob() {
 		return errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled")
 	}
-	enableHegotaPQ := ap.g.IsToBeEnabled(ap.getBlockHeight(ctx))
+	enableHegotaPQ := ap.g.IsAtlantic(ap.getBlockHeight(ctx))
 	if fCtx, ok := protocol.GetFeatureCtx(ctx); ok {
 		enableHegotaPQ = fCtx.EnableHegotaPQ
 	}
@@ -802,48 +820,100 @@ func (ap *actPool) externalSponsoredCost(payer string) *big.Int {
 	return big.NewInt(0)
 }
 
-// reserveExternalFramePayer reserves MaxFee against the first external
-// ApprovePayment target whose confirmed balance minus all pending spending
-// (excluding replacedHash, if replacing an existing nonce) covers cost.
-func (ap *actPool) reserveExternalFramePayer(ctx context.Context, h hash.Hash256, act *action.SealedEnvelope, senderBalance *big.Int, replacedHash *hash.Hash256) error {
+func (ap *actPool) framePayerReservationByHash(h hash.Hash256) (framePayerReservation, bool) {
+	ap.gasMu.Lock()
+	defer ap.gasMu.Unlock()
+	res, ok := ap.framePayerByHash[h]
+	return res, ok
+}
+
+// senderFundedCostForAction returns the sender-side balance commitment for act,
+// using the exact authenticated payer reservation when act is a FrameTx.
+func (ap *actPool) senderFundedCostForAction(act *action.SealedEnvelope) (*big.Int, error) {
+	if act.TxType() == action.FrameTxType {
+		if h, err := act.Hash(); err == nil {
+			if res, ok := ap.framePayerReservationByHash(h); ok {
+				if res.external {
+					return big.NewInt(0), nil
+				}
+				return new(big.Int).Set(res.cost), nil
+			}
+		}
+	}
+	return senderFundedCost(act)
+}
+
+// evaluateFrameTxAdmission determines the exact authenticated gas payer and
+// maxCost for a Type 0x06 FrameTx. When a frameTxAdmissionEvaluator is wired
+// (all production nodes), it runs prefix-only PROOF+VERIFY execution once and
+// binds reservations strictly to the returned payer. Without an evaluator, only
+// unambiguous single-target ApprovePayment transactions are accepted so a
+// multi-target FrameTx cannot lock an arbitrary EOA's balance.
+func (ap *actPool) evaluateFrameTxAdmission(ctx context.Context, act *action.SealedEnvelope) (*frameEvalResult, error) {
 	if act.TxType() != action.FrameTxType {
-		return nil
+		return nil, nil
+	}
+	if !protocol.MustGetFeatureCtx(ctx).EnableHegotaPQ {
+		return nil, errors.Wrap(action.ErrInvalidAct, "frame transaction is not enabled")
+	}
+	height := ap.getBlockHeight(ctx)
+	if ap.frameEval != nil {
+		payerAddr, maxCost, err := ap.frameEval.EvaluateFrameTx(ctx, act)
+		if err != nil {
+			return nil, err
+		}
+		if payerAddr == nil || maxCost == nil {
+			return nil, errors.Wrap(action.ErrInvalidAct, "frame tx evaluator returned empty payer or cost")
+		}
+		if ap.isBlackListed(payerAddr.String(), height) {
+			_actpoolMtc.WithLabelValues("blacklisted").Inc()
+			return nil, errors.Wrap(action.ErrAddress, "frame transaction payer address is blacklisted")
+		}
+		return &frameEvalResult{
+			payer:    payerAddr.String(),
+			maxCost:  new(big.Int).Set(maxCost),
+			external: !address.Equal(payerAddr, act.SenderAddress()),
+		}, nil
+	}
+	targets, _, err := frameTxPaymentTargets(act)
+	if err != nil {
+		return nil, err
+	}
+	if len(targets) == 0 {
+		return nil, errors.Wrap(action.ErrInvalidAct, "frame tx has no ApprovePayment frame")
+	}
+	if len(targets) > 1 {
+		return nil, errors.Wrap(action.ErrInvalidAct, "ambiguous multi-target ApprovePayment requires frame tx admission evaluator")
+	}
+	payerAddr, err := address.FromBytes(targets[0].Bytes())
+	if err != nil {
+		return nil, errors.Wrap(action.ErrAddress, err.Error())
+	}
+	if ap.isBlackListed(payerAddr.String(), height) {
+		_actpoolMtc.WithLabelValues("blacklisted").Inc()
+		return nil, errors.Wrap(action.ErrAddress, "frame transaction payer address is blacklisted")
 	}
 	cost, err := act.Cost()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	targets, selfAllowed, err := frameTxPaymentTargets(act)
-	if err != nil {
-		return err
+	return &frameEvalResult{
+		payer:    payerAddr.String(),
+		maxCost:  cost,
+		external: !address.Equal(payerAddr, act.SenderAddress()),
+	}, nil
+}
+
+// reserveFramePayer reserves frameRes.maxCost strictly against the exact
+// authenticated payer returned by evaluateFrameTxAdmission.
+func (ap *actPool) reserveFramePayer(ctx context.Context, h hash.Hash256, act *action.SealedEnvelope, senderBalance *big.Int, replacedHash *hash.Hash256, frameRes *frameEvalResult) error {
+	if act.TxType() != action.FrameTxType {
+		return nil
 	}
-	if len(targets) == 0 {
-		return errors.Wrap(action.ErrInvalidAct, "frame tx has no ApprovePayment frame")
+	if frameRes == nil || frameRes.maxCost == nil {
+		return errors.Wrap(action.ErrInvalidAct, "missing frame tx admission evaluation")
 	}
-	ethTx, _ := act.ToEthTx()
-	sender := ethTx.FrameSender()
-	type candidate struct {
-		addr    string
-		balance *big.Int
-	}
-	var external []candidate
-	for _, t := range targets {
-		if t == sender {
-			continue
-		}
-		payerAddr, err := address.FromBytes(t.Bytes())
-		if err != nil {
-			continue
-		}
-		acc, err := accountutil.AccountState(ctx, ap.sf, payerAddr)
-		if err != nil {
-			continue
-		}
-		external = append(external, candidate{addr: payerAddr.String(), balance: acc.Balance})
-	}
-	senderStr := act.SenderAddress().String()
-	ap.gasMu.Lock()
-	defer ap.gasMu.Unlock()
+	cost := frameRes.maxCost
 	replacedCredit := func(payer string) *big.Int {
 		if replacedHash != nil {
 			if prev, ok := ap.framePayerByHash[*replacedHash]; ok && prev.payer == payer {
@@ -852,9 +922,10 @@ func (ap *actPool) reserveExternalFramePayer(ctx context.Context, h hash.Hash256
 		}
 		return nil
 	}
-	if len(external) == 0 {
-		// Pure self-paying FrameTx: ensure sender balance covers cost alongside any
-		// external sponsorships already backed by sender.
+	if !frameRes.external {
+		senderStr := act.SenderAddress().String()
+		ap.gasMu.Lock()
+		defer ap.gasMu.Unlock()
 		avail := new(big.Int).Set(senderBalance)
 		if ext, ok := ap.externalSponsorSpent[senderStr]; ok {
 			avail.Sub(avail, ext)
@@ -862,31 +933,31 @@ func (ap *actPool) reserveExternalFramePayer(ctx context.Context, h hash.Hash256
 		if avail.Cmp(cost) < 0 {
 			return action.ErrInsufficientFunds
 		}
+		ap.addPayerReservationLocked(h, senderStr, cost, false)
 		return nil
 	}
-	for _, c := range external {
-		avail := new(big.Int).Set(c.balance)
-		if spent, ok := ap.framePayerSpent[c.addr]; ok {
-			avail.Sub(avail, spent)
-		}
-		if credit := replacedCredit(c.addr); credit != nil {
-			avail.Add(avail, credit)
-		}
-		if avail.Cmp(cost) >= 0 {
-			ap.addPayerReservationLocked(h, c.addr, cost, true)
-			return nil
-		}
+	payerAddr, err := address.FromString(frameRes.payer)
+	if err != nil {
+		return errors.Wrap(action.ErrAddress, err.Error())
 	}
-	if selfAllowed {
-		avail := new(big.Int).Set(senderBalance)
-		if ext, ok := ap.externalSponsorSpent[senderStr]; ok {
-			avail.Sub(avail, ext)
-		}
-		if avail.Cmp(cost) >= 0 {
-			return nil
-		}
+	acc, err := accountutil.AccountState(ctx, ap.sf, payerAddr)
+	if err != nil {
+		return err
 	}
-	return action.ErrInsufficientFunds
+	ap.gasMu.Lock()
+	defer ap.gasMu.Unlock()
+	avail := new(big.Int).Set(acc.Balance)
+	if spent, ok := ap.framePayerSpent[frameRes.payer]; ok {
+		avail.Sub(avail, spent)
+	}
+	if credit := replacedCredit(frameRes.payer); credit != nil {
+		avail.Add(avail, credit)
+	}
+	if avail.Cmp(cost) < 0 {
+		return action.ErrInsufficientFunds
+	}
+	ap.addPayerReservationLocked(h, frameRes.payer, cost, true)
+	return nil
 }
 
 func (ap *actPool) context(ctx context.Context) context.Context {
@@ -906,11 +977,16 @@ func (ap *actPool) getBlockHeight(ctx context.Context) uint64 {
 }
 
 func (ap *actPool) enqueue(ctx context.Context, act *action.SealedEnvelope) error {
+	return ap.enqueueWithFrameRes(ctx, act, nil)
+}
+
+func (ap *actPool) enqueueWithFrameRes(ctx context.Context, act *action.SealedEnvelope, frameRes *frameEvalResult) error {
 	var errChan = make(chan error, 1) // unused errChan will be garbage-collected
 	ap.jobQueue[ap.allocatedWorker(act.SenderAddress())] <- workerJob{
-		ctx,
-		act,
-		errChan,
+		ctx:      ctx,
+		act:      act,
+		frameRes: frameRes,
+		err:      errChan,
 	}
 
 	for {

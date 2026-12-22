@@ -12,7 +12,6 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/tracing"
-	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-address/address"
@@ -40,58 +39,77 @@ type WorkingSetProvider interface {
 }
 
 type frameTxAdmissionValidator struct {
-	wsProvider   WorkingSetProvider
-	evmNetworkID uint32
+	wsProvider       WorkingSetProvider
+	evmNetworkID     uint32
+	canSetDelegation CanSetDelegationFunc
+}
+
+// FrameTxAdmissionOption configures a frame transaction admission validator.
+type FrameTxAdmissionOption func(*frameTxAdmissionValidator)
+
+// WithAdmissionCanSetDelegation attaches the delegation guard used during
+// prefix verification so accounts blocked from 0xef0101 delegation are rejected
+// at mempool admission rather than entering a block and reverting.
+func WithAdmissionCanSetDelegation(fn CanSetDelegationFunc) FrameTxAdmissionOption {
+	return func(v *frameTxAdmissionValidator) {
+		v.canSetDelegation = fn
+	}
 }
 
 // NewFrameTxAdmissionValidator returns an admission-only validator that runs
-// bounded EIP-8141 PROOF/VERIFY authorization on an isolated read-only working
-// set before admitting a FrameTx into actpool. This prevents unauthenticated
-// FrameTx envelopes from entering queues or replacing legitimate pending txs.
+// prefix-only EIP-8141 PROOF+VERIFY authorization (via vm.ExecuteFramePrefix,
+// never executing SENDER or DEFAULT body frames) on an isolated read-only
+// working set before admitting a FrameTx into actpool.
+//
+// It also implements EvaluateFrameTx so actpool reserves maxCost strictly
+// against the authenticated payer returned by the VERIFY prefix.
 //
 // Must be registered as a private validator (actpool.WithPrivateValidator),
 // never via AddActionEnvelopeValidators.
-func NewFrameTxAdmissionValidator(wsProvider WorkingSetProvider, evmNetworkID uint32) action.SealedEnvelopeValidator {
-	return &frameTxAdmissionValidator{
+func NewFrameTxAdmissionValidator(wsProvider WorkingSetProvider, evmNetworkID uint32, opts ...FrameTxAdmissionOption) action.SealedEnvelopeValidator {
+	v := &frameTxAdmissionValidator{
 		wsProvider:   wsProvider,
 		evmNetworkID: evmNetworkID,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(v)
+		}
+	}
+	return v
 }
 
 func (v *frameTxAdmissionValidator) Validate(ctx context.Context, selp *action.SealedEnvelope) error {
 	if selp.TxType() != action.FrameTxType {
 		return nil
 	}
+	_, _, err := v.EvaluateFrameTx(ctx, selp)
+	return err
+}
+
+// EvaluateFrameTx validates only the leading PROOF+VERIFY prefix of a FrameTx
+// and returns the exact authenticated payer address and maxCost escrow.
+func (v *frameTxAdmissionValidator) EvaluateFrameTx(ctx context.Context, selp *action.SealedEnvelope) (address.Address, *big.Int, error) {
+	if selp.TxType() != action.FrameTxType {
+		return nil, nil, nil
+	}
 	fCtx := protocol.MustGetFeatureCtx(ctx)
 	if !fCtx.EnableHegotaPQ {
-		return errors.Wrap(action.ErrInvalidAct, "EIP-8141 frame transaction is not active")
+		return nil, nil, errors.Wrap(action.ErrInvalidAct, "EIP-8141 frame transaction is not active")
 	}
 	ethTx, err := selp.ToEthTx()
 	if err != nil {
-		return errors.Wrap(action.ErrInvalidAct, err.Error())
+		return nil, nil, errors.Wrap(action.ErrInvalidAct, err.Error())
 	}
 	ftx, ok := ethTx.FrameTxData()
 	if !ok {
-		return errors.Wrap(action.ErrInvalidAct, "envelope does not contain a frame transaction")
+		return nil, nil, errors.Wrap(action.ErrInvalidAct, "envelope does not contain a frame transaction")
 	}
 	if err := ethTx.FrameTxValidateStatic(); err != nil {
-		return errors.Wrap(action.ErrInvalidAct, err.Error())
+		return nil, nil, errors.Wrap(action.ErrInvalidAct, err.Error())
 	}
 	if len(ftx.BlobVersionedHashes) > 0 {
-		return errors.Wrap(action.ErrInvalidAct, "blob hashes are not allowed in frame transactions")
-	}
-	var verifyGas uint64
-	for i := range ftx.Frames {
-		switch ftx.Frames[i].Mode {
-		case types.ModeProof, types.ModeVerify:
-			if verifyGas+ftx.Frames[i].GasLimits.Execution < verifyGas {
-				return errors.Wrap(action.ErrInvalidAct, "frame verification gas overflow")
-			}
-			verifyGas += ftx.Frames[i].GasLimits.Execution
-		}
-	}
-	if verifyGas > _maxFrameTxAdmissionVerifyGas {
-		return errors.Wrapf(action.ErrInvalidAct, "frame tx PROOF+VERIFY gas %d exceeds admission cap %d", verifyGas, _maxFrameTxAdmissionVerifyGas)
+		return nil, nil, errors.Wrap(action.ErrInvalidAct, "blob hashes are not allowed in frame transactions")
 	}
 
 	g := genesis.MustExtractGenesisContext(ctx)
@@ -108,7 +126,7 @@ func (v *frameTxAdmissionValidator) Validate(ctx context.Context, selp *action.S
 
 	selpHash, err := selp.Hash()
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	evalCtx := protocol.WithBlockCtx(ctx, blkCtx)
 	evalCtx = protocol.WithBlockchainCtx(evalCtx, protocol.BlockchainCtx{
@@ -125,18 +143,19 @@ func (v *frameTxAdmissionValidator) Validate(ctx context.Context, selp *action.S
 		GetBlockHash: func(uint64) (hash.Hash256, error) {
 			return hash.ZeroHash256, nil
 		},
+		CanSetDelegation: v.canSetDelegation,
 	})
 	evalCtx = protocol.WithFeatureCtx(evalCtx)
 
 	ws, err := v.wsProvider.WorkingSet(evalCtx)
 	if err != nil {
-		return errors.Wrap(err, "failed to open read-only working set for frame tx admission")
+		return nil, nil, errors.Wrap(err, "failed to open read-only working set for frame tx admission")
 	}
 	defer ws.Close()
 
 	stateDB, err := prepareSimulateStateDB(evalCtx, ws)
 	if err != nil {
-		return errors.Wrap(err, "failed to prepare simulation stateDB for frame tx admission")
+		return nil, nil, errors.Wrap(err, "failed to prepare simulation stateDB for frame tx admission")
 	}
 	// Allow queued consecutive nonces above the confirmed account nonce to pass
 	// authorization verification against their exact SigHash(nonce) without
@@ -147,11 +166,14 @@ func (v *frameTxAdmissionValidator) Validate(ctx context.Context, selp *action.S
 
 	ps, err := newParams(evalCtx, selp.Envelope)
 	if err != nil {
-		return errors.Wrap(err, "failed to build EVM params for frame tx admission")
+		return nil, nil, errors.Wrap(err, "failed to build EVM params for frame tx admission")
 	}
 	if ps.context.BaseFee == nil {
 		ps.context.BaseFee = big.NewInt(0)
 	}
+	rules := ps.chainConfig.Rules(ps.context.BlockNumber, ps.genesis.IsSumatra(ps.blkCtx.BlockHeight), ps.context.Time)
+	precompiles := activePrecompiles(rules, ps.featureCtx)
+	ps.context.CanSetDelegation = buildCanSetDelegationHook(evalCtx, ws, ps, precompiles)
 	evmInst := vm.NewEVM(ps.context, stateDB, ps.chainConfig, ps.evmConfig)
 	evmInst.SetTxContext(ps.txCtx)
 	setPrecompiles(evmInst, ps.featureCtx)
@@ -159,18 +181,28 @@ func (v *frameTxAdmissionValidator) Validate(ctx context.Context, selp *action.S
 	timer := time.AfterFunc(_frameTxAdmissionTimeout, evmInst.Cancel)
 	defer timer.Stop()
 
-	rules := ps.chainConfig.Rules(ps.context.BlockNumber, ps.genesis.IsSumatra(ps.blkCtx.BlockHeight), ps.context.Time)
-	res, err := vm.ExecuteFrameTx(evmInst, ftx, activePrecompiles(rules, ps.featureCtx), vm.FrameExecConfig{
+	res, err := vm.ExecuteFramePrefix(evmInst, ftx, precompiles, vm.FrameExecConfig{
 		SkipCoinbaseFeeCredit: true,
+		MaxPrefixGas:          _maxFrameTxAdmissionVerifyGas,
+		CanSetDelegation: func(sender, target common.Address) error {
+			return ps.context.CanSetDelegation(stateDB, sender, target)
+		},
 	})
 	if err != nil {
-		return errors.Wrapf(action.ErrInvalidAct, "frame tx admission verification failed: %v", err)
+		return nil, nil, errors.Wrapf(action.ErrInvalidAct, "frame tx admission prefix verification failed: %v", err)
+	}
+	if evmInst.Cancelled() {
+		return nil, nil, errors.Wrap(action.ErrInvalidAct, "frame tx admission verification timed out")
 	}
 	if stateDB.Error() != nil {
-		return errors.Wrapf(action.ErrInvalidAct, "frame tx admission state error: %v", stateDB.Error())
+		return nil, nil, errors.Wrapf(action.ErrInvalidAct, "frame tx admission state error: %v", stateDB.Error())
 	}
 	if res.Payer == (common.Address{}) {
-		return errors.Wrap(action.ErrInvalidAct, "frame tx admission produced empty payer")
+		return nil, nil, errors.Wrap(action.ErrInvalidAct, "frame tx admission produced empty payer")
 	}
-	return nil
+	payerAddr, err := address.FromBytes(res.Payer.Bytes())
+	if err != nil {
+		return nil, nil, errors.Wrap(action.ErrInvalidAct, "invalid frame tx payer address")
+	}
+	return payerAddr, res.MaxCost, nil
 }

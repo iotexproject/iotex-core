@@ -110,7 +110,7 @@ func TestHegotaPQAccountFullLifecycleE2E(t *testing.T) {
 	r := require.New(t)
 	g := genesis.TestDefault()
 	fork := g.YapBlockHeight + 10
-	g.ToBeEnabledBlockHeight = fork
+	g.AtlanticBlockHeight = fork
 	const evmChainID = uint64(4689)
 
 	sm, err := initMockStateManager(gomock.NewController(t))

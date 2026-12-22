@@ -60,7 +60,7 @@ func TestContractBackendKZGSunset(t *testing.T) {
 	g := genesis.TestDefault()
 	g.VanuatuBlockHeight = 1
 	testutil.NormalizeGenesisHeights(&g.Blockchain)
-	g.ToBeEnabledBlockHeight = 6
+	g.AtlanticBlockHeight = 6
 	from := identityset.Address(27)
 	for _, height := range []uint64{5, 6} {
 		t.Run(fmt.Sprint(height), func(t *testing.T) {
@@ -122,7 +122,7 @@ func TestContractBackendPairingSunset(t *testing.T) {
 	g := genesis.TestDefault()
 	g.VanuatuBlockHeight = 1
 	testutil.NormalizeGenesisHeights(&g.Blockchain)
-	g.ToBeEnabledBlockHeight = 6
+	g.AtlanticBlockHeight = 6
 	from := identityset.Address(27)
 	for _, height := range []uint64{5, 6} {
 		for _, v := range vectors {

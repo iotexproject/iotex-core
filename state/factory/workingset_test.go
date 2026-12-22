@@ -1222,7 +1222,7 @@ func TestWorkingSet_BlobSunsetHeaders(t *testing.T) {
 	for _, sunset := range []uint64{1, 2} {
 		t.Run(fmt.Sprint(sunset), func(t *testing.T) {
 			cfg := gasFieldTestConfig(math.MaxUint64)
-			cfg.Genesis.ToBeEnabledBlockHeight = sunset
+			cfg.Genesis.AtlanticBlockHeight = sunset
 			minter, ctx := newGasFieldTestFactory(t, cfg)
 			validator, _ := newGasFieldTestFactory(t, cfg)
 			ap := mock_actpool.NewMockActPool(gomock.NewController(t))
@@ -1256,7 +1256,7 @@ func TestWorkingSet_BlobSunsetHeaders(t *testing.T) {
 
 func TestWorkingSet_BlobSunsetActions(t *testing.T) {
 	g := genesis.TestDefault()
-	g.ToBeEnabledBlockHeight = 6
+	g.AtlanticBlockHeight = 6
 	ctx := protocol.WithFeatureCtx(protocol.WithBlockCtx(genesis.WithGenesisContext(context.Background(), g), protocol.BlockCtx{BlockHeight: 6}))
 	// Raw blob envelope without hashes still has to be rejected by type.
 	raw := action.FakeSeal(action.NewEnvelope(action.NewBlobTx(1, 0, 100000, big.NewInt(1), big.NewInt(1), nil,
@@ -1303,7 +1303,7 @@ func TestWorkingSet_BlobSunsetFoldedBlock(t *testing.T) {
 		t.Run(fmt.Sprint(sunset), func(t *testing.T) {
 			r := require.New(t)
 			cfg := gasFieldTestConfig(math.MaxUint64)
-			cfg.Genesis.ToBeEnabledBlockHeight = sunset
+			cfg.Genesis.AtlanticBlockHeight = sunset
 			validator, ctx := newGasFieldTestFactory(t, cfg)
 			evmID := cfg.Chain.EVMNetworkID
 			tx := types.MustSignNewTx(identityset.PrivateKey(28).EcdsaPrivateKey().(*ecdsa.PrivateKey), types.NewCancunSigner(new(big.Int).SetUint64(uint64(evmID))), &types.BlobTx{

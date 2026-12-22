@@ -36,6 +36,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/blockchain"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/blockchain/blockdao"
+	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/blockindex"
 	"github.com/iotexproject/iotex-core/v2/blocksync"
 	"github.com/iotexproject/iotex-core/v2/consensus"
@@ -116,6 +117,7 @@ type ChainService struct {
 	apiStats                 *nodestats.APILocalStats
 	actionsync               *actsync.ActionSync
 	minter                   *factory.Minter
+	frameTxAdmission         action.SealedEnvelopeValidator
 
 	lastReceivedBlockHeight uint64
 	paused                  atomic.Bool
@@ -630,4 +632,31 @@ func (cs *ChainService) ValidateBlockBroadcast(pbBlock *iotextypes.Block) error 
 	}
 	cs.broadcastHeaders.Add(key, struct{}{})
 	return nil
+}
+
+// ValidateFrameTxBroadcast runs prefix-only EIP-8141 PROOF+VERIFY admission
+// checks against the current state tip+1 before gossip relay approves a
+// Type 0x06 frame transaction.
+func (cs *ChainService) ValidateFrameTxBroadcast(selp *action.SealedEnvelope) error {
+	if selp == nil || selp.TxType() != action.FrameTxType {
+		return nil
+	}
+	if cs.frameTxAdmission == nil || cs.chain == nil {
+		return nil
+	}
+	if cs.actpool != nil {
+		if h, err := selp.Hash(); err == nil {
+			if _, aerr := cs.actpool.GetActionByHash(h); aerr == nil {
+				return nil
+			}
+		}
+	}
+	height := cs.chain.TipHeight() + 1
+	ctx := protocol.WithFeatureCtx(protocol.WithBlockCtx(
+		genesis.WithGenesisContext(context.Background(), cs.chain.Genesis()),
+		protocol.BlockCtx{
+			BlockHeight: height,
+		},
+	))
+	return cs.frameTxAdmission.Validate(ctx, selp)
 }

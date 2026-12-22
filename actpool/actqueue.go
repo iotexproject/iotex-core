@@ -110,13 +110,20 @@ func (q *actQueue) NumQueuedActs() int {
 	return len(q.items) - int(executable)
 }
 
+func (q *actQueue) senderCost(act *action.SealedEnvelope) (*big.Int, error) {
+	if q.ap != nil {
+		return q.ap.senderFundedCostForAction(act)
+	}
+	return senderFundedCost(act)
+}
+
 // Put inserts a new action into the map, also updating the queue's nonce index
 func (q *actQueue) Put(act *action.SealedEnvelope) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	nonce := act.Nonce()
 
-	if cost, err := senderFundedCost(act); err != nil {
+	if cost, err := q.senderCost(act); err != nil {
 		return err
 	} else if q.getPendingBalanceAtNonce(nonce).Cmp(cost) < 0 {
 		return action.ErrInsufficientFunds
@@ -191,7 +198,7 @@ func (q *actQueue) updateFromNonce(start uint64) {
 			break
 		}
 
-		cost, err := senderFundedCost(act)
+		cost, err := q.senderCost(act)
 		if err != nil || balance.Cmp(cost) < 0 {
 			break
 		}
@@ -345,7 +352,7 @@ func (q *actQueue) PendingActs(ctx context.Context) []*action.SealedEnvelope {
 			break
 		}
 
-		cost, err := senderFundedCost(act)
+		cost, err := q.senderCost(act)
 		if err != nil || balance.Cmp(cost) < 0 {
 			break
 		}

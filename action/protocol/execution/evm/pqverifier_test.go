@@ -687,7 +687,7 @@ func TestPQVerifierPrecompileFork(t *testing.T) {
 	fixtures := pqTestFixtures(t)
 	const fork = 6
 	g := genesis.TestDefault()
-	g.ToBeEnabledBlockHeight = fork
+	g.AtlanticBlockHeight = fork
 	var (
 		origin   = common.BytesToAddress([]byte{0x80})
 		contract = common.BytesToAddress([]byte{0x81})
@@ -847,7 +847,7 @@ func TestPQVerifierTraceEVM(t *testing.T) {
 	g := genesis.TestDefault()
 	g.VanuatuBlockHeight = 1
 	testutil.NormalizeGenesisHeights(&g.Blockchain)
-	g.ToBeEnabledBlockHeight = fork
+	g.AtlanticBlockHeight = fork
 	elp := (&action.EnvelopeBuilder{}).SetNonce(1).SetGasPrice(big.NewInt(10)).SetGasLimit(testutil.TestGasLimit).
 		SetAction(action.NewExecution(identityset.Address(28).String(), big.NewInt(0), nil)).Build()
 	for _, height := range []uint64{fork - 1, fork} {
@@ -884,7 +884,7 @@ func TestPQVerifierExecuteContract(t *testing.T) {
 	fx := pqTestFixtures(t)[0x0001]
 	g := genesis.TestDefault()
 	fork := g.YapBlockHeight + 10
-	g.ToBeEnabledBlockHeight = fork
+	g.AtlanticBlockHeight = fork
 	to, err := address.FromBytes(PQVerifierPrecompileAddr.Bytes())
 	require.NoError(t, err)
 	price := pqMsgGas(pqMLDSA44.baseGas, len(pqTestMsg))

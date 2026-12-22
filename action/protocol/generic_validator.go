@@ -9,7 +9,6 @@ import (
 	"context"
 	"math/big"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/pkg/errors"
 
@@ -173,15 +172,15 @@ func (v *GenericValidator) ValidateWithState(ctx context.Context, selp *action.S
 		}
 	}
 	if featureCtx.SufficentBalanceGuarantee {
-		cost, err := selp.Cost()
-		if err != nil {
-			return errors.Wrap(err, "failed to get cost of action")
-		}
 		if featureCtx.EnableHegotaPQ && selp.TxType() == action.FrameTxType {
-			if err := v.validateFrameTxPayerBalance(ctx, selp, caller, cost); err != nil {
+			if err := v.validateFrameTxHasPaymentFrame(selp); err != nil {
 				return err
 			}
 		} else {
+			cost, err := selp.Cost()
+			if err != nil {
+				return errors.Wrap(err, "failed to get cost of action")
+			}
 			// check whether the account has enough balance
 			acc, err := v.accountState(ctx, v.sr, caller)
 			if err != nil {
@@ -224,40 +223,15 @@ func (v *GenericValidator) accountHasNon7702Code(acc *state.Account) (bool, erro
 	return len(code) != 0 && !types.IsEIP7702Delegation(code), nil
 }
 
-func (v *GenericValidator) validateFrameTxPayerBalance(ctx context.Context, selp *action.SealedEnvelope, caller address.Address, cost *big.Int) error {
+func (v *GenericValidator) validateFrameTxHasPaymentFrame(selp *action.SealedEnvelope) error {
 	ethTx, err := selp.ToEthTx()
 	if err != nil {
 		return errors.Wrap(action.ErrInvalidAct, err.Error())
 	}
-	sender := ethTx.FrameSender()
-	frames := ethTx.Frames()
-	seen := make(map[common.Address]struct{})
-	var candidates []common.Address
-	for i := range frames {
-		if frames[i].Flags&types.ApprovePayment == 0 {
-			continue
-		}
-		target := frames[i].ResolvedTarget(sender)
-		if _, ok := seen[target]; !ok {
-			seen[target] = struct{}{}
-			candidates = append(candidates, target)
-		}
-	}
-	if len(candidates) == 0 {
-		return errors.Wrap(action.ErrInvalidAct, "frame tx has no frame permitted to approve payment")
-	}
-	for _, payer := range candidates {
-		payerAddr, err := address.FromBytes(payer.Bytes())
-		if err != nil {
-			continue
-		}
-		acc, err := v.accountState(ctx, v.sr, payerAddr)
-		if err != nil {
-			return errors.Wrapf(err, "invalid state of frame payer %s", payerAddr.String())
-		}
-		if acc.Balance.Cmp(cost) >= 0 {
+	for _, f := range ethTx.Frames() {
+		if f.Flags&types.ApprovePayment != 0 {
 			return nil
 		}
 	}
-	return errors.Wrapf(state.ErrNotEnoughBalance, "no frame payer for sender %s covers maxFee %s", caller.String(), cost)
+	return errors.Wrap(action.ErrInvalidAct, "frame tx has no frame permitted to approve payment")
 }

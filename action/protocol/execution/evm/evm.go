@@ -113,6 +113,7 @@ type (
 		CommitContracts() error
 		Logs() []*action.Log
 		TransactionLogs() []*action.TransactionLog
+		StateReader() protocol.StateReader
 		clear()
 		Error() error
 	}
@@ -717,6 +718,9 @@ func prepareStateDBAdapter(ctx context.Context, sm protocol.StateManager) (*Stat
 	if featureCtx.CorrectPrestateForAbsentKeys {
 		opts = append(opts, CorrectPrestateForAbsentKeysOption())
 	}
+	if featureCtx.EnableHegotaPQ {
+		opts = append(opts, EnableHegotaPQOption())
+	}
 	return NewStateDBAdapter(
 		sm,
 		blkCtx.BlockHeight,
@@ -769,9 +773,9 @@ func getChainConfig(g genesis.Blockchain, height uint64, id uint32, getBlockTime
 		pragueTimestamp := (uint64)(pragueTime.Unix())
 		chainConfig.PragueTime = &pragueTimestamp
 	}
-	// enable Bogota (Hegota PQ: EIP-8151, EIP-7851, EIP-8141) at ToBeEnabled
-	if g.IsToBeEnabled(height) {
-		bogotaTime, err := getBlockTime(g.ToBeEnabledBlockHeight)
+	// enable Bogota (Atlantic Hegota PQ: EIP-8151, EIP-7851, EIP-8141) at AtlanticBlockHeight
+	if g.IsAtlantic(height) {
+		bogotaTime, err := getBlockTime(g.AtlanticBlockHeight)
 		if err != nil {
 			return nil, err
 		} else if bogotaTime != nil {
@@ -825,6 +829,10 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 		accessList   types.AccessList
 		floorDataGas uint64
 	)
+	precompiles := activePrecompiles(rules, evmParams.featureCtx)
+	if evmParams.featureCtx.EnableHegotaPQ {
+		evmParams.context.CanSetDelegation = buildCanSetDelegationHook(ctx, stateDB.StateReader(), evmParams, precompiles)
+	}
 	evm := vm.NewEVM(evmParams.context, stateDB, chainConfig, evmParams.evmConfig)
 	evm.SetTxContext(evmParams.txCtx)
 	// bound the scrypt precompile on API simulations and on blocks this node

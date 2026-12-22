@@ -2007,7 +2007,7 @@ func TestDroppedSubscriptionsFreeConnectionSlots(t *testing.T) {
 
 func TestBlobBaseFeeSunset(t *testing.T) {
 	g := genesis.TestDefault()
-	g.ToBeEnabledBlockHeight = 6
+	g.AtlanticBlockHeight = 6
 	for _, tip := range []uint64{4, 5} {
 		t.Run(fmt.Sprint(tip), func(t *testing.T) {
 			core := NewMockCoreService(gomock.NewController(t))

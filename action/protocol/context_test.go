@@ -222,7 +222,7 @@ func TestEnablePQVerifierPrecompileFeatureCtx(t *testing.T) {
 		require.False(t, MustGetFeatureCtx(ctx).EnablePQVerifierPrecompile, height)
 	}
 	const fork = 6
-	g.ToBeEnabledBlockHeight = fork
+	g.AtlanticBlockHeight = fork
 	for _, height := range []uint64{1, fork - 1, fork, fork + 1} {
 		ctx := WithFeatureCtx(WithBlockCtx(genesis.WithGenesisContext(context.Background(), g), BlockCtx{BlockHeight: height}))
 		require.Equal(t, height >= fork, MustGetFeatureCtx(ctx).EnablePQVerifierPrecompile, height)
@@ -231,11 +231,11 @@ func TestEnablePQVerifierPrecompileFeatureCtx(t *testing.T) {
 
 func TestDisablePairingPrecompilesFeatureCtx(t *testing.T) {
 	g := genesis.TestDefault()
-	g.ToBeEnabledBlockHeight = 6
+	g.AtlanticBlockHeight = 6
 	for _, height := range []uint64{1, 5, 6, 7} {
 		f := MustGetFeatureCtx(WithFeatureCtx(WithBlockCtx(genesis.WithGenesisContext(context.Background(), g), BlockCtx{BlockHeight: height})))
 		require.Equal(t, height >= 6, f.DisablePairingPrecompiles, height)
-		require.Equal(t, g.IsToBeEnabled(height), f.DisablePairingPrecompiles, height)
+		require.Equal(t, g.IsAtlantic(height), f.DisablePairingPrecompiles, height)
 	}
 	// unscheduled, the precompiles stay enabled
 	g = genesis.TestDefault()

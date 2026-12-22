@@ -19,6 +19,7 @@ import (
 	"github.com/iotexproject/go-pkgs/crypto"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
+	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
@@ -64,6 +65,73 @@ func NewServer(cfg config.Config, opts ...chainservice.BuildOption) (*Server, er
 // NewInMemTestServer creates a test server in memory
 func NewInMemTestServer(cfg config.Config, opts ...chainservice.BuildOption) (*Server, error) { // notest
 	return newServer(cfg, true, opts...)
+}
+
+const (
+	// _frameTxGossipPeerBurst and _frameTxGossipPeerRate bound per-peer prefix
+	// verification calls in pubsub gossip validation before dropping excess
+	// FrameTxs (ValidationIgnore).
+	_frameTxGossipPeerBurst   = 8
+	_frameTxGossipPeerRate    = rate.Limit(4)
+	_frameTxGossipGlobalBurst = 32
+	_frameTxGossipGlobalRate  = rate.Limit(16)
+)
+
+type frameTxGossipValidator struct {
+	deserializer  *action.Deserializer
+	peerLimiter   *dispatcher.RateLimiter
+	globalLimiter *rate.Limiter
+	validate      func(*action.SealedEnvelope) error
+}
+
+func newFrameTxGossipValidator(evmNetworkID uint32, validate func(*action.SealedEnvelope) error) *frameTxGossipValidator {
+	return &frameTxGossipValidator{
+		deserializer:  (&action.Deserializer{}).SetEvmNetworkID(evmNetworkID),
+		peerLimiter:   dispatcher.NewRateLimiter(4096, _frameTxGossipPeerRate, _frameTxGossipPeerBurst),
+		globalLimiter: rate.NewLimiter(_frameTxGossipGlobalRate, _frameTxGossipGlobalBurst),
+		validate:      validate,
+	}
+}
+
+// shouldIgnore returns true when msg carries a FrameTx whose PROOF+VERIFY
+// admission prefix fails or exceeds the gossip verification budget, preventing
+// unauthenticated 96 KiB FrameTxs from relaying across the pubsub mesh.
+func (v *frameTxGossipValidator) shouldIgnore(peer string, msg proto.Message) bool {
+	if v == nil || v.validate == nil {
+		return false
+	}
+	var actions []*iotextypes.Action
+	switch pb := msg.(type) {
+	case *iotextypes.Action:
+		actions = []*iotextypes.Action{pb}
+	case *iotextypes.Actions:
+		actions = pb.GetActions()
+	default:
+		return false
+	}
+	for _, pb := range actions {
+		if pb.GetEncoding() != iotextypes.Encoding_TX_CONTAINER {
+			continue
+		}
+		selp, err := v.deserializer.ActionToSealedEnvelope(pb)
+		if err != nil {
+			return true
+		}
+		if selp.TxType() != action.FrameTxType {
+			continue
+		}
+		peerKey := peer
+		if peerKey == "" {
+			peerKey = "local"
+		}
+		if !v.globalLimiter.Allow() || !v.peerLimiter.Allow(peerKey) {
+			return true
+		}
+		if err := v.validate(selp); err != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func newActionBroadcastVerifier(evmNetworkID uint32, isHegotaPQ func() bool) func(proto.Message) (string, error) {
@@ -116,12 +184,18 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 			if cs == nil {
 				return false
 			}
-			return cfg.Genesis.IsToBeEnabled(cs.Blockchain().TipHeight() + 1)
+			return cfg.Genesis.IsAtlantic(cs.Blockchain().TipHeight() + 1)
 		},
 	))
 	if err != nil {
 		return nil, errors.Wrap(err, "fail to create dispatcher")
 	}
+	frameGossip := newFrameTxGossipValidator(cfg.Chain.EVMNetworkID, func(selp *action.SealedEnvelope) error {
+		if cs == nil {
+			return errors.New("chainservice not initialized")
+		}
+		return cs.ValidateFrameTxBroadcast(selp)
+	})
 
 	var p2pAgent p2p.Agent
 	switch cfg.Consensus.Scheme {
@@ -152,12 +226,24 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 					return false, err
 				}
 			}
+			var (
+				ignore bool
+				err    error
+			)
 			if pv, ok := dispatcher.(interface {
 				ValidatePeerMessage(string, proto.Message) (bool, error)
 			}); ok {
-				return pv.ValidatePeerMessage(peer, msg)
+				ignore, err = pv.ValidatePeerMessage(peer, msg)
+			} else {
+				ignore, err = dispatcher.ValidateMessage(msg)
 			}
-			return dispatcher.ValidateMessage(msg)
+			if err != nil || ignore {
+				return ignore, err
+			}
+			if frameGossip.shouldIgnore(peer, msg) {
+				return true, nil
+			}
+			return false, nil
 		}
 		p2pAgent = p2p.NewAgent(
 			cfg.Network,

@@ -40,13 +40,25 @@ var (
 	// EIP-2935 - Serve historical block hashes from state
 	HistoryStorageAddress = params.HistoryStorageAddress
 	HistoryStorageCode    = params.HistoryStorageCode
+
+	// EIP-8141 - Transaction expiry verifier deployed at AtlanticBlockHeight
+	FrameTxExpiryVerifierAddress = params.FrameTxExpiryVerifier
+	FrameTxExpiryVerifierCode    = params.FrameTxExpiryVerifierCode
 )
 
 // Protocol defines the protocol of handling executions
 type Protocol struct {
-	depositGas    protocol.DepositGas
-	addr          address.Address
-	isBlackListed evm.IsBlackListedFunc
+	depositGas       protocol.DepositGas
+	addr             address.Address
+	isBlackListed    evm.IsBlackListedFunc
+	canSetDelegation evm.CanSetDelegationFunc
+}
+
+// SetCanSetDelegation registers a host-level delegation guard checked before
+// installing an EIP-7851 permanent delegation (0xef0101).
+func (p *Protocol) SetCanSetDelegation(fn evm.CanSetDelegationFunc) *Protocol {
+	p.canSetDelegation = fn
+	return p
 }
 
 // NewProtocol instantiates the protocol of exeuction
@@ -90,8 +102,33 @@ func (p *Protocol) CreatePreStates(ctx context.Context, sm protocol.StateManager
 			return err
 		}
 	}
+	// deploy EIP-8141 expiry verifier at AtlanticBlockHeight
+	if blkCtx.BlockHeight == g.AtlanticBlockHeight {
+		if err := p.deployFrameTxExpiryVerifier(ctx, sm); err != nil {
+			return err
+		}
+	}
 	// set the block hash of previous block
 	return p.setPreviousBlockHash(ctx, sm)
+}
+
+func (p *Protocol) deployFrameTxExpiryVerifier(ctx context.Context, sm protocol.StateManager) error {
+	sctx, err := p.systemCallContext(ctx, sm)
+	if err != nil {
+		return errors.Wrap(err, "failed to create system call context")
+	}
+	contractAddr, err := address.FromBytes(FrameTxExpiryVerifierAddress.Bytes())
+	if err != nil {
+		return errors.Wrap(err, "failed to parse expiry verifier address")
+	}
+	if err := evm.DeploySystemContracts(sctx, sm,
+		[]address.Address{contractAddr},
+		[][]byte{FrameTxExpiryVerifierCode},
+	); err != nil {
+		return errors.Wrap(err, "failed to deploy EIP-8141 expiry verifier")
+	}
+	log.L().Info("Deployed EIP-8141 expiry verifier contract", zap.String("address", contractAddr.String()))
+	return nil
 }
 
 func (p *Protocol) systemCallContext(ctx context.Context, sm protocol.StateManager) (context.Context, error) {
@@ -182,10 +219,11 @@ func (p *Protocol) Handle(ctx context.Context, elp action.Envelope, sm protocol.
 	}
 	bcCtx := protocol.MustGetBlockchainCtx(ctx)
 	ctx = evm.WithHelperCtx(ctx, evm.HelperContext{
-		GetBlockHash:   bcCtx.GetBlockHash,
-		GetBlockTime:   bcCtx.GetBlockTime,
-		DepositGasFunc: p.depositGas,
-		IsBlackListed:  p.isBlackListed,
+		GetBlockHash:     bcCtx.GetBlockHash,
+		GetBlockTime:     bcCtx.GetBlockTime,
+		DepositGasFunc:   p.depositGas,
+		IsBlackListed:    p.isBlackListed,
+		CanSetDelegation: p.canSetDelegation,
 	})
 	if isFrameTx {
 		receipt, err := evm.ExecuteFrameTx(ctx, sm, elp)
@@ -207,7 +245,16 @@ func (p *Protocol) Validate(ctx context.Context, elp action.Envelope, _ protocol
 	if elp.TxType() == action.FrameTxType {
 		fCtx := protocol.MustGetFeatureCtx(ctx)
 		if !fCtx.EnableHegotaPQ {
-			return errors.Wrapf(action.ErrInvalidAct, "FrameTxType is not allowed before Hegota PQ upgrade")
+			return errors.Wrapf(action.ErrInvalidAct, "FrameTxType is not allowed before Atlantic Hegota PQ upgrade")
+		}
+		ethTx, err := elp.ToEthTx()
+		if err != nil {
+			return errors.Wrap(action.ErrInvalidAct, err.Error())
+		}
+		for i, f := range ethTx.Frames() {
+			if len(f.Data) > action.MaxFrameDataSize {
+				return errors.Wrapf(action.ErrOversizedData, "frame %d data size %d exceeds %d", i, len(f.Data), action.MaxFrameDataSize)
+			}
 		}
 		return nil
 	}

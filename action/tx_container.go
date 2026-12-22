@@ -26,6 +26,19 @@ var (
 	_ Envelope    = (*txContainer)(nil)
 )
 
+// MaxFrameDataSize is the standard per-frame data cap (48 KiB) for Type 0x06
+// frame transactions (IIP-64 §8.2).
+const MaxFrameDataSize = 48 * 1024
+
+func validateFrameDataLimits(frames []types.Frame) error {
+	for i := range frames {
+		if len(frames[i].Data) > MaxFrameDataSize {
+			return errors.Wrapf(ErrOversizedData, "frame %d data size %d exceeds %d", i, len(frames[i].Data), MaxFrameDataSize)
+		}
+	}
+	return nil
+}
+
 type txContainer struct {
 	chainID uint32
 	raw     []byte
@@ -175,6 +188,10 @@ func (etx *txContainer) LoadProto(pbAct *iotextypes.ActionCore) error {
 	if len(raw) == 0 {
 		return ErrNilProto
 	}
+	// Reject oversized Type 0x06 FrameTx before RLP decoding / allocation.
+	if raw[0] == types.FrameTxType && len(raw) > MaxFrameTxRawSize {
+		return errors.Wrapf(ErrOversizedData, "frame tx size %d exceeds %d", len(raw), MaxFrameTxRawSize)
+	}
 	if err := tx.UnmarshalBinary(raw); err != nil {
 		return err
 	}
@@ -187,6 +204,9 @@ func (etx *txContainer) LoadProto(pbAct *iotextypes.ActionCore) error {
 		}
 		if len(tx.BlobHashes()) > 0 {
 			return errors.Wrap(ErrInvalidAct, "blob hashes are not allowed in frame tx")
+		}
+		if err := validateFrameDataLimits(tx.Frames()); err != nil {
+			return err
 		}
 		etx.chainID = pbAct.GetChainID()
 		etx.raw = make([]byte, len(raw))
@@ -362,7 +382,7 @@ func (etx *txContainer) SanityCheck() error {
 		if len(etx.tx.BlobHashes()) > 0 {
 			return errors.Wrap(ErrInvalidAct, "blob hashes are not allowed in frame tx")
 		}
-		return nil
+		return validateFrameDataLimits(etx.tx.Frames())
 	}
 	var (
 		tipCap = etx.tx.GasTipCap()

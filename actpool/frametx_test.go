@@ -15,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/holiman/uint256"
 	"github.com/iotexproject/go-pkgs/hash"
+	"github.com/iotexproject/iotex-address/address"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -102,7 +103,7 @@ func TestFrameTxActPoolAdmission(t *testing.T) {
 		}).AnyTimes()
 
 		g := genesis.TestDefault()
-		g.ToBeEnabledBlockHeight = 5
+		g.AtlanticBlockHeight = 5
 		cfg := getActPoolCfg()
 		cfg.MinGasPriceStr = "0"
 		ap, err := NewActPool(g, sf, cfg, WithPrivateValidator(NewDelegatedSenderRejectValidator(sf)))
@@ -164,7 +165,7 @@ func TestFrameTxActPoolAdmission(t *testing.T) {
 		}).AnyTimes()
 
 		g := genesis.TestDefault()
-		g.ToBeEnabledBlockHeight = 5
+		g.AtlanticBlockHeight = 5
 		cfg := getActPoolCfg()
 		cfg.MinGasPriceStr = "0"
 		ap, err := NewActPool(g, sf, cfg)
@@ -218,4 +219,142 @@ func TestFrameTxActPoolAdmission(t *testing.T) {
 		r.NoError(ap.Add(context.Background(), buildTestFrameTx(t, paymasterEth, pmNonce, nil)))
 		r.Equal(action.ErrInsufficientFunds, errors.Cause(ap.Add(context.Background(), buildTestFrameTx(t, senderEth, nonce, &paymasterEth))))
 	})
+
+	t.Run("multi-target ApprovePayment EOA griefing prevented and Reset evicts stale FrameTx", func(t *testing.T) {
+		r := require.New(t)
+		ctrl := gomock.NewController(t)
+		sf := mock_chainmanager.NewMockStateReader(ctrl)
+		sf.EXPECT().Height().Return(uint64(10), nil).AnyTimes()
+		victimAddr := identityset.Address(4)
+		victimEth := common.BytesToAddress(victimAddr.Bytes())
+		blacklistedAddr := identityset.Address(6)
+		blacklistedEth := common.BytesToAddress(blacklistedAddr.Bytes())
+
+		balances := map[string]*big.Int{
+			senderAddr.String():      big.NewInt(0),
+			paymasterAddr.String():   big.NewInt(1_500_000_000_000_000),
+			victimAddr.String():      big.NewInt(1_000_000_000_000_000),
+			blacklistedAddr.String(): big.NewInt(1e18),
+		}
+		sf.EXPECT().State(gomock.Any(), gomock.Any()).DoAndReturn(func(s interface{}, opts ...protocol.StateOption) (uint64, error) {
+			acct, ok := s.(*state.Account)
+			if !ok {
+				return 0, state.ErrStateNotExist
+			}
+			cfg := &protocol.StateConfig{}
+			for _, opt := range opts {
+				opt(cfg)
+			}
+			for _, idx := range []int{1, 2, 4, 6} {
+				a := identityset.Address(idx)
+				if bytes.Equal(cfg.Key, a.Bytes()) {
+					r.NoError(acct.AddBalance(balances[a.String()]))
+					if idx == 1 {
+						acct.CodeHash = pqCodeHash[:]
+					}
+					return 10, nil
+				}
+			}
+			return 0, state.ErrStateNotExist
+		}).AnyTimes()
+
+		// Multi-target FrameTx naming victimEOA first and real paymaster second.
+		buildMultiTarget := func(nonce uint64, targets ...common.Address) *action.SealedEnvelope {
+			frames := []types.Frame{
+				{Mode: types.ModeVerify, Flags: types.ApproveExecution, Value: new(uint256.Int), GasLimits: types.Limits{Execution: 50_000}},
+			}
+			for i := range targets {
+				tgt := targets[i]
+				frames = append(frames, types.Frame{
+					Mode: types.ModeVerify, Target: &tgt, Flags: types.ApprovePayment, Value: new(uint256.Int), GasLimits: types.Limits{Execution: 50_000},
+				})
+			}
+			ethTx := types.NewTx(&types.FrameTx{
+				ChainID: uint256.NewInt(4689),
+				Nonce:   nonce,
+				Sender:  senderEth,
+				Fees: types.Fees{
+					MaxFee:               uint256.NewInt(1_000_000_000_000_000),
+					MaxPriorityFeePerGas: uint256.NewInt(1),
+				},
+				Frames: frames,
+			})
+			selp, err := action.NewFrameTxSealedEnvelope(1, 4689, ethTx)
+			r.NoError(err)
+			return selp
+		}
+
+		g := genesis.TestDefault()
+		g.AtlanticBlockHeight = 5
+		cfg := getActPoolCfg()
+		cfg.MinGasPriceStr = "0"
+		cfg.BlackList = []string{blacklistedAddr.String()}
+
+		// (1) Without an evaluator, ambiguous multi-target ApprovePayment MUST be rejected.
+		apNoEval, err := NewActPool(g, sf, cfg)
+		r.NoError(err)
+		nonce, err := apNoEval.GetPendingNonce(senderAddr.String())
+		r.NoError(err)
+		r.Equal(action.ErrInvalidAct, errors.Cause(apNoEval.Add(context.Background(), buildMultiTarget(nonce, victimEth, paymasterEth))))
+
+		// (2) With an evaluator returning the exact authenticated payer (paymaster),
+		// victimEOA's balance MUST NOT be locked — victim can still spend its full balance!
+		stubEval := &stubFrameEvaluator{
+			payer:   paymasterAddr,
+			maxCost: big.NewInt(1_000_000_000_000_000),
+		}
+		ap, err := NewActPool(g, sf, cfg, WithPrivateValidator(stubEval))
+		r.NoError(err)
+		r.NoError(ap.Add(context.Background(), buildMultiTarget(nonce, victimEth, paymasterEth)))
+		// Victim's own self-paying FrameTx succeeds because victim was NOT reserved!
+		stubEval.payer = victimAddr
+		vNonce, err := ap.GetPendingNonce(victimAddr.String())
+		r.NoError(err)
+		r.NoError(ap.Add(context.Background(), buildTestFrameTx(t, victimEth, vNonce, nil)))
+
+		// (3) Blacklisted payer returned by evaluator MUST be rejected.
+		stubEval.payer = blacklistedAddr
+		r.Equal(action.ErrAddress, errors.Cause(ap.Add(context.Background(), buildTestFrameTx(t, senderEth, nonce+1, &blacklistedEth))))
+
+		// (4) Reset revalidates queued FrameTxs and evicts stale ones when state changes.
+		stubEval.err = errors.Wrap(action.ErrInvalidAct, "key rotated")
+		ap.Reset()
+		r.Empty(ap.PendingActionMap()[senderAddr.String()])
+		r.Equal(0, ap.(*actPool).externalSponsoredCost(paymasterAddr.String()).Sign(), "payer reservation must be released on Reset eviction")
+	})
+
+	t.Run("BundlePool rejects FrameTx", func(t *testing.T) {
+		r := require.New(t)
+		g := genesis.TestDefault()
+		g.AtlanticBlockHeight = 5
+		bp := NewBundlePool(g)
+		frameSelp := buildTestFrameTx(t, senderEth, 0, nil)
+		b := action.NewBundle()
+		r.NoError(b.Add(frameSelp))
+		b.SetTargetBlockHeight(10)
+		err := bp.AddBundle(context.Background(), senderAddr, "frame-bundle-1", b)
+		r.Error(err)
+		r.Contains(err.Error(), "frame transactions are not allowed in a bundle")
+	})
+}
+
+type stubFrameEvaluator struct {
+	payer   address.Address
+	maxCost *big.Int
+	err     error
+}
+
+func (s *stubFrameEvaluator) Validate(ctx context.Context, selp *action.SealedEnvelope) error {
+	_, _, err := s.EvaluateFrameTx(ctx, selp)
+	return err
+}
+
+func (s *stubFrameEvaluator) EvaluateFrameTx(_ context.Context, selp *action.SealedEnvelope) (address.Address, *big.Int, error) {
+	if selp.TxType() != action.FrameTxType {
+		return nil, nil, nil
+	}
+	if s.err != nil {
+		return nil, nil, s.err
+	}
+	return s.payer, new(big.Int).Set(s.maxCost), nil
 }

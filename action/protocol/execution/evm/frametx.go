@@ -8,7 +8,9 @@ package evm
 import (
 	"context"
 	"math/big"
+	"slices"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/holiman/uint256"
@@ -24,6 +26,34 @@ var (
 	_ vm.PendingDelegationStateDB = (*StateDBAdapter)(nil)
 	_ vm.PendingDelegationStateDB = (*ErigonStateDBAdapter)(nil)
 )
+
+// buildCanSetDelegationHook enforces IoTeX Atlantic delegation safety rules on
+// both EIP-7851 SETSELFDELEGATE and EIP-8141 codeless default-code SET_DELEGATE:
+//   - rejects self-delegation (target == sender) and precompile targets
+//   - invokes HelperContext.CanSetDelegation to prevent accounts holding active
+//     native staking buckets, candidate roles, or unclaimed rewards from locking
+//     out native actions prior to IIP-65/66 frame dispatch channels.
+func buildCanSetDelegationHook(
+	ctx context.Context,
+	sr protocol.StateReader,
+	ps *Params,
+	precompiles []common.Address,
+) func(vm.StateDB, common.Address, common.Address) error {
+	return func(_ vm.StateDB, sender, target common.Address) error {
+		if target == sender {
+			return vm.ErrExecutionReverted
+		}
+		if slices.Contains(precompiles, target) {
+			return vm.ErrExecutionReverted
+		}
+		if ps.helperCtx.CanSetDelegation != nil && sr != nil {
+			if err := ps.helperCtx.CanSetDelegation(ctx, sr, sender, target); err != nil {
+				return vm.ErrExecutionReverted
+			}
+		}
+		return nil
+	}
+}
 
 // ExecuteFrameTx executes an EIP-8141 Type 0x06 frame transaction against the
 // EVM behind FeatureCtx.EnableHegotaPQ, settling burned and priority fees
@@ -61,6 +91,10 @@ func ExecuteFrameTx(
 		return nil, action.ErrGasLimit
 	}
 
+	rules := ps.chainConfig.Rules(ps.context.BlockNumber, ps.genesis.IsSumatra(ps.blkCtx.BlockHeight), ps.context.Time)
+	precompiles := activePrecompiles(rules, ps.featureCtx)
+	ps.context.CanSetDelegation = buildCanSetDelegationHook(ctx, sm, ps, precompiles)
+
 	evm := vm.NewEVM(ps.context, stateDB, ps.chainConfig, ps.evmConfig)
 	evm.SetTxContext(ps.txCtx)
 	scrypt := guardScrypt(ctx, evm, ps.featureCtx)
@@ -71,9 +105,11 @@ func ExecuteFrameTx(
 		tc.register(evm.Cancel)
 	}
 
-	rules := ps.chainConfig.Rules(ps.context.BlockNumber, ps.genesis.IsSumatra(ps.blkCtx.BlockHeight), ps.context.Time)
-	res, err := vm.ExecuteFrameTx(evm, ftx, activePrecompiles(rules, ps.featureCtx), vm.FrameExecConfig{
+	res, err := vm.ExecuteFrameTx(evm, ftx, precompiles, vm.FrameExecConfig{
 		SkipCoinbaseFeeCredit: true,
+		CanSetDelegation: func(sender, target common.Address) error {
+			return ps.context.CanSetDelegation(stateDB, sender, target)
+		},
 	})
 	if err != nil {
 		return nil, err

@@ -6,12 +6,15 @@
 package itx
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
+
+	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 
 	"github.com/iotexproject/iotex-core/v2/action"
 )
@@ -52,4 +55,24 @@ func TestActionBroadcastVerifier_FrameTxForkGating(t *testing.T) {
 	key, err := postForkVerifier(pb)
 	r.NoError(err)
 	r.Empty(key)
+
+	// Gossip prefix validator: accepts valid FrameTx, ignores failing VERIFY
+	// prefix (both single Action and batched Actions), and enforces per-peer budget.
+	okValidator := newFrameTxGossipValidator(4689, func(*action.SealedEnvelope) error { return nil })
+	r.False(okValidator.shouldIgnore("peer-1", pb))
+
+	failValidator := newFrameTxGossipValidator(4689, func(*action.SealedEnvelope) error {
+		return errors.New("verify prefix failed")
+	})
+	r.True(failValidator.shouldIgnore("peer-1", pb))
+	r.True(failValidator.shouldIgnore("peer-1", &iotextypes.Actions{Actions: []*iotextypes.Action{pb}}))
+
+	budgetValidator := newFrameTxGossipValidator(4689, func(*action.SealedEnvelope) error { return nil })
+	accepted := 0
+	for i := 0; i < _frameTxGossipPeerBurst+5; i++ {
+		if !budgetValidator.shouldIgnore("peer-burst", pb) {
+			accepted++
+		}
+	}
+	r.Equal(_frameTxGossipPeerBurst, accepted)
 }

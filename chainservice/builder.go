@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/iotexproject/iotex-election/committee"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
@@ -346,9 +347,13 @@ func (builder *Builder) buildActionPool() error {
 		// Admission-only EIP-8141 FrameTx PROOF/VERIFY validator: ensures
 		// unauthenticated FrameTx envelopes cannot enter queues or replace
 		// legitimate pending transactions.
-		options = append(options, actpool.WithPrivateValidator(
-			evm.NewFrameTxAdmissionValidator(builder.cs.factory, builder.cfg.Chain.EVMNetworkID),
-		))
+		frameTxValidator := evm.NewFrameTxAdmissionValidator(
+			builder.cs.factory,
+			builder.cfg.Chain.EVMNetworkID,
+			evm.WithAdmissionCanSetDelegation(builder.canSetDelegationFunc()),
+		)
+		builder.cs.frameTxAdmission = frameTxValidator
+		options = append(options, actpool.WithPrivateValidator(frameTxValidator))
 		ac, err := actpool.NewActPool(builder.cfg.Genesis, builder.cs.factory, builder.cfg.ActPool, options...)
 		if err != nil {
 			return errors.Wrap(err, "failed to create actpool")
@@ -892,12 +897,42 @@ func (builder *Builder) registerAccountProtocol() error {
 	return account.NewProtocol(rewarding.DepositGas).Register(builder.cs.registry)
 }
 
+func (builder *Builder) canSetDelegationFunc() evm.CanSetDelegationFunc {
+	return func(ctx context.Context, sr protocol.StateReader, sender, _ common.Address) error {
+		ioAddr, err := address.FromBytes(sender.Bytes())
+		if err != nil {
+			return err
+		}
+		if csr, err := staking.ConstructBaseView(sr); err == nil && csr != nil {
+			if csr.GetCandidateByOwner(ioAddr) != nil || csr.GetByIdentifier(ioAddr) != nil {
+				return errors.New("account holds consensus candidate role; cannot install 0xef0101 delegation")
+			}
+			for _, cand := range csr.AllCandidates() {
+				if address.Equal(cand.Operator, ioAddr) || address.Equal(cand.Reward, ioAddr) {
+					return errors.New("account holds consensus candidate operator/reward role; cannot install 0xef0101 delegation")
+				}
+			}
+			if bis, _, err := csr.NativeBucketIndicesByVoter(ioAddr); err == nil && bis != nil && len(*bis) > 0 {
+				return errors.New("account owns active native staking buckets; cannot install 0xef0101 delegation")
+			}
+		}
+		if rp := rewarding.FindProtocol(builder.cs.registry); rp != nil {
+			if bal, _, err := rp.UnclaimedBalance(ctx, sr, ioAddr); err == nil && bal != nil && bal.Sign() > 0 {
+				return errors.New("account holds unclaimed native rewards; claim before installing 0xef0101 delegation")
+			}
+		}
+		return nil
+	}
+}
+
 func (builder *Builder) registerExecutionProtocol() error {
 	// The EIP-7702 authority check runs in block execution, so it reads the
 	// blacklist from genesis; the actpool config only governs admission.
 	blackList, activeHeight, removal := builder.cfg.Genesis.SetCodeAuthorityBlackListParams()
 	isBlackListed := actpool.IsBlackListedFunc(blackList, activeHeight, removal, builder.cfg.Genesis.ZanzibarBlockHeight)
-	return execution.NewProtocol(nil, rewarding.DepositGas, nil, isBlackListed).Register(builder.cs.registry)
+	return execution.NewProtocol(nil, rewarding.DepositGas, nil, isBlackListed).
+		SetCanSetDelegation(builder.canSetDelegationFunc()).
+		Register(builder.cs.registry)
 }
 
 func (builder *Builder) registerRollDPoSProtocol() error {

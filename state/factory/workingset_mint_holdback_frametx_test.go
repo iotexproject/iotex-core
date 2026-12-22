@@ -28,7 +28,7 @@ import (
 func TestMintHoldBackReasonFrameTx(t *testing.T) {
 	r := require.New(t)
 	g := genesis.TestDefault()
-	g.ToBeEnabledBlockHeight = 10
+	g.AtlanticBlockHeight = 10
 
 	baseCtx := protocol.WithRegistry(genesis.WithGenesisContext(context.Background(), g), protocol.NewRegistry())
 	sf, err := NewStateDB(DefaultConfig, db.NewMemKVStore(), SkipBlockValidationStateDBOption())

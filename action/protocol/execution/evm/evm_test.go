@@ -821,7 +821,7 @@ func TestBlobTxKZGSunset(t *testing.T) {
 	badInput := append([]byte{}, input...)
 	badInput[len(badInput)-1] ^= 1
 	g := genesis.TestDefault()
-	g.ToBeEnabledBlockHeight = 6
+	g.AtlanticBlockHeight = 6
 	// Each verifier copies calldata to memory, calls 0x0a with 100000 gas and
 	// returns only the call's success flag, ignoring the return data.
 	verifiers := map[string][]byte{
@@ -839,7 +839,7 @@ func TestBlobTxKZGSunset(t *testing.T) {
 		results  = map[uint64]map[string]result{}
 	)
 	for _, height := range []uint64{5, 6} {
-		sunset := g.IsToBeEnabled(height)
+		sunset := g.IsAtlantic(height)
 		require.Equal(t, height == 6, sunset)
 		db := newAdapter(t, EnableCancunEVMOption())
 		cfg := *params.AllDevChainProtocolChanges
@@ -934,7 +934,7 @@ func TestTraceEVMKZGSunset(t *testing.T) {
 	g := genesis.TestDefault()
 	g.VanuatuBlockHeight = 1
 	testutil.NormalizeGenesisHeights(&g.Blockchain)
-	g.ToBeEnabledBlockHeight = 6
+	g.AtlanticBlockHeight = 6
 	elp := (&action.EnvelopeBuilder{}).SetNonce(1).SetGasPrice(big.NewInt(10)).SetGasLimit(testutil.TestGasLimit).
 		SetAction(action.NewExecution(identityset.Address(28).String(), big.NewInt(0), nil)).Build()
 	for _, height := range []uint64{5, 6} {

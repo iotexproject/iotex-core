@@ -87,6 +87,7 @@ type (
 		logsSnapshot               map[int]int // logs is an array, save len(logs) at time of snapshot suffices
 		txLogsSnapshot             map[int]int
 		newContract                func(addr hash.Hash160, account *state.Account) (Contract, error)
+		onSetCode                  func(addr common.Address, code []byte)
 		notFixTopicCopyBug         bool
 		asyncContractTrie          bool
 		disableSortCachedContracts bool
@@ -99,6 +100,7 @@ type (
 		zeroNonceForFreshAccount   bool
 		panicUnrecoverableError    bool
 		enableCancun               bool
+		enableHegotaPQ             bool
 		fixRevertSnapshot          bool
 		fixInContractTransferTopic bool
 		// ignoreBalanceChangeTouchAccount indicates whether to ignore balance change touch account
@@ -149,6 +151,15 @@ func AsyncContractTrieOption() StateDBAdapterOption {
 func UseConfirmedNonceOption() StateDBAdapterOption {
 	return func(adapter *StateDBAdapter) error {
 		adapter.useConfirmedNonce = true
+		return nil
+	}
+}
+
+// EnableHegotaPQOption marks the adapter as running at or after the Atlantic
+// (Hegota PQ) fork height.
+func EnableHegotaPQOption() StateDBAdapterOption {
+	return func(adapter *StateDBAdapter) error {
+		adapter.enableHegotaPQ = true
 		return nil
 	}
 }
@@ -352,6 +363,11 @@ func (stateDB *StateDBAdapter) assertError(err error, msg string, fields ...zap.
 // Error returns the first stored error during evm contract execution
 func (stateDB *StateDBAdapter) Error() error {
 	return stateDB.err
+}
+
+// StateReader returns the underlying protocol state reader backing this adapter.
+func (stateDB *StateDBAdapter) StateReader() protocol.StateReader {
+	return stateDB.sm
 }
 
 func (stateDB *StateDBAdapter) accountCreationOpts() []state.AccountCreationOption {
@@ -1299,6 +1315,9 @@ func (stateDB *StateDBAdapter) SetCode(evmAddr common.Address, code []byte) []by
 	if err != nil && !errors.Is(err, state.ErrStateNotExist) {
 		log.T(stateDB.ctx).Error("Failed to get code.", zap.Error(err), zap.String("address", evmAddr.Hex()), stateDB.actionHashField())
 		stateDB.logError(err)
+	}
+	if stateDB.onSetCode != nil {
+		stateDB.onSetCode(evmAddr, code)
 	}
 	contract.SetCode(hash.Hash256b(code), code)
 	return prev
