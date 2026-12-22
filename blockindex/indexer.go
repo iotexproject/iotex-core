@@ -338,6 +338,8 @@ func indexAction(p *pendingIndex, actHash hash.Hash256, elp *action.SealedEnvelo
 	if caller := elp.SenderAddress(); caller != nil {
 		callerAddrBytes = caller.Bytes()
 		p.addAddrAction(callerAddrBytes, actHash)
+	} else {
+		log.L().Warn("skipping sender index for action with nil sender", log.Hex("actionHash", actHash[:]))
 	}
 
 	dst, ok := elp.Destination()
