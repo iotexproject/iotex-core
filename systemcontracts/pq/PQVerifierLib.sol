@@ -31,9 +31,32 @@ library PQVerifierLib {
     error InvalidMessageLength();
     error InvalidSignatureLength();
 
+    /// @notice Returns exact FIPS 204 / FIPS 205 (pkLen, sigLen) for every
+    /// active 0x64000B algorithm ID, or (0, 0) for unsupported IDs.
+    /// Checking lengths before STATICCALL prevents wrong-length input from
+    /// burning all forwarded gas inside the precompile.
+    function expectedLengths(uint16 algID) internal pure returns (uint16 pkLen, uint32 sigLen) {
+        if (algID == ALG_ML_DSA_44) return (1312, 2420);
+        if (algID == ALG_ML_DSA_65) return (1952, 3309);
+        if (algID == ALG_ML_DSA_87) return (2592, 4627);
+        if (algID == ALG_SLH_DSA_SHA2_128s) return (32, 7856);
+        if (algID == ALG_SLH_DSA_SHA2_128f) return (32, 17088);
+        if (algID == ALG_SLH_DSA_SHA2_192s) return (48, 16224);
+        if (algID == ALG_SLH_DSA_SHA2_192f) return (48, 35664);
+        if (algID == ALG_SLH_DSA_SHA2_256s) return (64, 29792);
+        if (algID == ALG_SLH_DSA_SHA2_256f) return (64, 49856);
+        return (0, 0);
+    }
+
     /// @notice Returns true iff algID is an active IIP-64 lattice scheme (FIPS 204 ML-DSA).
     function isLatticeScheme(uint16 algID) internal pure returns (bool) {
         return algID == ALG_ML_DSA_44 || algID == ALG_ML_DSA_65 || algID == ALG_ML_DSA_87;
+    }
+
+    /// @notice Returns true iff algID is allowed as the lattice leg of a 2-of-2
+    /// hybrid bundle per IIP-64 §2.1 (ML-DSA-65 or ML-DSA-87; excludes ML-DSA-44).
+    function isHybridLatticeScheme(uint16 algID) internal pure returns (bool) {
+        return algID == ALG_ML_DSA_65 || algID == ALG_ML_DSA_87;
     }
 
     /// @notice Returns true iff algID is an active IIP-64 hash-based scheme (FIPS 205 SLH-DSA).
@@ -41,13 +64,31 @@ library PQVerifierLib {
         return algID >= ALG_SLH_DSA_SHA2_128s && algID <= ALG_SLH_DSA_SHA2_256f;
     }
 
-    /// @notice Returns true iff algID is an active IIP-64 Mainnet verification algorithm.
+    /// @notice Returns true iff algID is an active 0x64000B verification algorithm.
     function isSupportedScheme(uint16 algID) internal pure returns (bool) {
         return isLatticeScheme(algID) || isSLHDSAScheme(algID);
     }
 
-    /// @notice Returns true iff algID is an active IIP-64 Core Hash Anchor
-    /// eligible to serve as the hash-based leg of a 2-of-2 hybrid bundle.
+    /// @notice Returns true iff algID is an active IIP-64 scheme whose single-key
+    /// initialization, ERC-1271, upgrade, and rotation all fit within IoTeX's
+    /// 48 KiB (49,152 B) execution-data cap.
+    /// Excludes SLH-DSA-192f (71.8 KB rotation), 256s (60.0 KB rotation), and
+    /// 256f (50.1 KB init) so no registered account can ever become unrotatable.
+    function isRotatableAccountScheme(uint16 algID) internal pure returns (bool) {
+        return isLatticeScheme(algID) ||
+            algID == ALG_SLH_DSA_SHA2_128s ||
+            algID == ALG_SLH_DSA_SHA2_128f ||
+            algID == ALG_SLH_DSA_SHA2_192s;
+    }
+
+    /// @notice Returns true iff algID is a Core Hash Anchor eligible for
+    /// 2-of-2 hybrid accounts rotatable within IoTeX's 48 KiB execution-data cap
+    /// (SLH-DSA-SHA2-192s: max ML-DSA-87 + SLH-192s rotation = 47,748 B < 49,152 B).
+    function isRotatableHashAnchor(uint16 algID) internal pure returns (bool) {
+        return algID == ALG_SLH_DSA_SHA2_192s;
+    }
+
+    /// @notice Returns true iff algID is a Core Hash Anchor in the 0x64000B registry.
     function isCoreHashAnchor(uint16 algID) internal pure returns (bool) {
         return algID == ALG_SLH_DSA_SHA2_192s || algID == ALG_SLH_DSA_SHA2_256s;
     }
@@ -56,6 +97,12 @@ library PQVerifierLib {
     /// keccak256(uint16_be(algID) || keccak256(pk)).
     function keyHash(uint16 algID, bytes memory pk) internal pure returns (bytes32) {
         return keccak256(abi.encodePacked(algID, keccak256(pk)));
+    }
+
+    /// @notice Canonical 32-byte key identifier derived directly from stored pkHash:
+    /// keccak256(uint16_be(algID) || pkHash).
+    function keyHashFromPubKeyHash(uint16 algID, bytes32 pkHash) internal pure returns (bytes32) {
+        return keccak256(abi.encodePacked(algID, pkHash));
     }
 
     /// @notice Canonical 32-byte bundle hash binding primary and secondary keys:
@@ -99,7 +146,9 @@ library PQVerifierLib {
     }
 
     /// @notice Verifies a post-quantum signature via 0x64000B. Fail-closed:
-    /// returns true iff STATICCALL succeeds AND returns the exact 32-byte word 1.
+    /// validates exact (pkLen, sigLen) BEFORE invoking STATICCALL so malformed
+    /// inputs never burn forwarded gas, then returns true iff STATICCALL
+    /// succeeds AND returns the exact 32-byte word 1.
     function verify(
         uint16 algID,
         bytes memory ctx,
@@ -107,12 +156,14 @@ library PQVerifierLib {
         bytes memory msgBytes,
         bytes memory sig
     ) internal view returns (bool) {
+        (uint16 wantPk, uint32 wantSig) = expectedLengths(algID);
         if (
+            wantPk == 0 ||
             ctx.length > type(uint8).max ||
-            pk.length > type(uint16).max ||
+            pk.length != wantPk ||
             msgBytes.length == 0 ||
             msgBytes.length > MAX_MSG_BYTES ||
-            sig.length > type(uint32).max
+            sig.length != wantSig
         ) {
             return false;
         }
