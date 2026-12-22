@@ -176,7 +176,10 @@ func (v *frameTxAdmissionValidator) EvaluateFrameTx(ctx context.Context, selp *a
 	ps.context.CanSetDelegation = buildCanSetDelegationHook(evalCtx, ws, ps, precompiles)
 	evmInst := vm.NewEVM(ps.context, stateDB, ps.chainConfig, ps.evmConfig)
 	evmInst.SetTxContext(ps.txCtx)
-	setPrecompiles(evmInst, ps.featureCtx)
+	scrypt := installScryptGuard(evmInst, "admission", ps.featureCtx)
+	if scrypt == nil {
+		setPrecompiles(evmInst, ps.featureCtx)
+	}
 
 	timer := time.AfterFunc(_frameTxAdmissionTimeout, evmInst.Cancel)
 	defer timer.Stop()
@@ -188,6 +191,9 @@ func (v *frameTxAdmissionValidator) EvaluateFrameTx(ctx context.Context, selp *a
 			return ps.context.CanSetDelegation(stateDB, sender, target)
 		},
 	})
+	if scrypt.failsExecution() {
+		return nil, nil, errors.Wrap(action.ErrInvalidAct, errScryptOverBudget.Error())
+	}
 	if err != nil {
 		return nil, nil, errors.Wrapf(action.ErrInvalidAct, "frame tx admission prefix verification failed: %v", err)
 	}
