@@ -898,6 +898,7 @@ func (builder *Builder) registerAccountProtocol() error {
 }
 
 func (builder *Builder) canSetDelegationFunc() evm.CanSetDelegationFunc {
+	reg := builder.cs.registry
 	return func(ctx context.Context, sr protocol.StateReader, sender, _ common.Address) error {
 		ioAddr, err := address.FromBytes(sender.Bytes())
 		if err != nil {
@@ -916,9 +917,11 @@ func (builder *Builder) canSetDelegationFunc() evm.CanSetDelegationFunc {
 				return errors.New("account owns active native staking buckets; cannot install 0xef0101 delegation")
 			}
 		}
-		if rp := rewarding.FindProtocol(builder.cs.registry); rp != nil {
-			if bal, _, err := rp.UnclaimedBalance(ctx, sr, ioAddr); err == nil && bal != nil && bal.Sign() > 0 {
-				return errors.New("account holds unclaimed native rewards; claim before installing 0xef0101 delegation")
+		if reg != nil {
+			if rp := rewarding.FindProtocol(reg); rp != nil {
+				if bal, _, err := rp.UnclaimedBalance(ctx, sr, ioAddr); err == nil && bal != nil && bal.Sign() > 0 {
+					return errors.New("account holds unclaimed native rewards; claim before installing 0xef0101 delegation")
+				}
 			}
 		}
 		return nil
