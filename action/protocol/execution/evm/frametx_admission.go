@@ -27,8 +27,14 @@ const (
 	// plus paymaster verification while preventing admission CPU DoS).
 	_maxFrameTxAdmissionVerifyGas = uint64(5_000_000)
 
+	// _maxFrameTxAdmissionVerifyGasBunkerNet raises the admission prefix gas
+	// cap strictly behind EnableBunkerNet so community RV64IM arena verifiers
+	// (0x8000..0xFFFF) pass mempool admission cleanly without affecting Mainnet.
+	_maxFrameTxAdmissionVerifyGasBunkerNet = uint64(15_000_000)
+
 	// _frameTxAdmissionTimeout bounds wall-clock admission verification time.
-	_frameTxAdmissionTimeout = 250 * time.Millisecond
+	_frameTxAdmissionTimeout          = 250 * time.Millisecond
+	_frameTxAdmissionTimeoutBunkerNet = 1 * time.Second
 )
 
 // WorkingSetProvider supplies an isolated read-only working set for mempool
@@ -224,12 +230,18 @@ func (v *frameTxAdmissionValidator) EvaluateFrameTxWithSnapshot(
 	ps.context.CanSetDelegation = buildCanSetDelegationHook(evalCtx, ws, ps, precompiles)
 	evmInst := vm.NewEVM(ps.context, stateDB, ps.chainConfig, ps.evmConfig)
 	evmInst.SetTxContext(ps.txCtx)
-	scrypt := installScryptGuard(evmInst, "admission", ps.featureCtx)
+	scrypt := installScryptGuardWithCtx(evalCtx, evmInst, "admission", ps.featureCtx)
 	if scrypt == nil {
-		setPrecompiles(evmInst, ps.featureCtx)
+		setPrecompilesWithCtx(evalCtx, evmInst, ps.featureCtx)
 	}
 
-	timer := time.AfterFunc(_frameTxAdmissionTimeout, evmInst.Cancel)
+	admitTimeout := _frameTxAdmissionTimeout
+	maxPrefixGas := _maxFrameTxAdmissionVerifyGas
+	if fCtx.EnableBunkerNet {
+		admitTimeout = _frameTxAdmissionTimeoutBunkerNet
+		maxPrefixGas = _maxFrameTxAdmissionVerifyGasBunkerNet
+	}
+	timer := time.AfterFunc(admitTimeout, evmInst.Cancel)
 	defer timer.Stop()
 
 	// Pass ExpectedNonce for queued future nonces (gap >= 2) so ExecuteFramePrefix
@@ -243,7 +255,7 @@ func (v *frameTxAdmissionValidator) EvaluateFrameTxWithSnapshot(
 
 	res, err := vm.ExecuteFramePrefix(evmInst, ftx, precompiles, vm.FrameExecConfig{
 		SkipCoinbaseFeeCredit: true,
-		MaxPrefixGas:          _maxFrameTxAdmissionVerifyGas,
+		MaxPrefixGas:          maxPrefixGas,
 		ExpectedNonce:         expectedNoncePtr,
 	})
 	if scrypt.failsExecution() {

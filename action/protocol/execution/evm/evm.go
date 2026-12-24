@@ -341,15 +341,28 @@ func (disabledKZGPrecompile) Run([]byte) ([]byte, error) {
 // shared geth table is never modified. The EIP-2929 warm set must match the
 // table: callers pass activePrecompiles(rules, fCtx) to stateDB.Prepare.
 func setPrecompiles(evm *vm.EVM, fCtx protocol.FeatureCtx) {
-	if !fCtx.DisableBlobAndKZG && !fCtx.DisablePairingPrecompiles && !fCtx.EnablePQVerifierPrecompile {
+	setPrecompilesWithCtx(context.Background(), evm, fCtx)
+}
+
+func setPrecompilesWithCtx(ctx context.Context, evm *vm.EVM, fCtx protocol.FeatureCtx) {
+	if !fCtx.DisableBlobAndKZG && !fCtx.DisablePairingPrecompiles && !fCtx.EnablePQVerifierPrecompile && !fCtx.EnableBunkerNet {
 		return
 	}
 	// same rules NewEVM used to build the EVM's default precompile table
 	rules := evm.ChainConfig().Rules(evm.Context.BlockNumber, evm.Context.Random != nil, evm.Context.Time)
 	precompiles := vm.ActivePrecompiledContracts(rules)
-	if applyPrecompileOverrides(precompiles, fCtx) {
+	if applyPrecompileOverridesWithCtx(ctx, evm, precompiles, fCtx) {
 		evm.SetPrecompiles(precompiles)
 	}
+}
+
+func applyPrecompileOverridesWithCtx(ctx context.Context, evm *vm.EVM, precompiles vm.PrecompiledContracts, fCtx protocol.FeatureCtx) bool {
+	changed := applyPrecompileOverrides(precompiles, fCtx)
+	if fCtx.EnableBunkerNet {
+		installBunkerNetPrecompiles(ctx, evm, precompiles)
+		changed = true
+	}
+	return changed
 }
 
 // applyPrecompileOverrides applies the IoTeX changes to a fresh copy of the
@@ -374,12 +387,22 @@ func applyPrecompileOverrides(precompiles vm.PrecompiledContracts, fCtx protocol
 // slice geth returns, which is shared.
 func activePrecompiles(rules params.Rules, fCtx protocol.FeatureCtx) []common.Address {
 	addrs := vm.ActivePrecompiles(rules)
-	if !fCtx.EnablePQVerifierPrecompile {
+	if !fCtx.EnablePQVerifierPrecompile && !fCtx.EnableBunkerNet {
 		return addrs
 	}
-	out := make([]common.Address, 0, len(addrs)+1)
+	extra := 1
+	if fCtx.EnableBunkerNet {
+		extra += len(bunkerNetPrecompileAddrs)
+	}
+	out := make([]common.Address, 0, len(addrs)+extra)
 	out = append(out, addrs...)
-	return append(out, PQVerifierPrecompileAddr)
+	if fCtx.EnablePQVerifierPrecompile || fCtx.EnableBunkerNet {
+		out = append(out, PQVerifierPrecompileAddr)
+	}
+	if fCtx.EnableBunkerNet {
+		out = append(out, bunkerNetPrecompileAddrs...)
+	}
+	return out
 }
 
 // sunsetPrecompiles applies every precompile sunset enabled in fCtx to
@@ -421,7 +444,7 @@ func HandleSystemContractCall(ctx context.Context, sm protocol.StateManager, exe
 	}
 	evm := vm.NewEVM(params.context, stateDB, params.chainConfig, params.evmConfig)
 	evm.SetTxContext(params.txCtx)
-	setPrecompiles(evm, params.featureCtx)
+	setPrecompilesWithCtx(ctx, evm, params.featureCtx)
 	stateDB.AddAddressToAccessList(*params.contract)
 	output, _, err := evm.Call(params.txCtx.Origin, *params.contract, params.data, vm.GasBudget{ExecutionGas: params.gas}, uint256.MustFromBig(params.amount))
 	if err != nil {
@@ -850,7 +873,7 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 	// overrides (precompile sunsets, 0x64000B) to the table it installs.
 	scrypt := guardScrypt(ctx, evm, evmParams.featureCtx)
 	if scrypt == nil {
-		setPrecompiles(evm, evmParams.featureCtx)
+		setPrecompilesWithCtx(ctx, evm, evmParams.featureCtx)
 	}
 	// during a traced simulation, register this EVM so the trace-timeout
 	// watchdog can abort opcode execution (see TraceCanceller); never set on

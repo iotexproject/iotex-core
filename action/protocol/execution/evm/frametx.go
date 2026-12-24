@@ -105,7 +105,7 @@ func ExecuteFrameTx(
 	evm.SetTxContext(ps.txCtx)
 	scrypt := guardScrypt(ctx, evm, ps.featureCtx)
 	if scrypt == nil {
-		setPrecompiles(evm, ps.featureCtx)
+		setPrecompilesWithCtx(ctx, evm, ps.featureCtx)
 	}
 	if tc := GetTraceCanceller(ctx); tc != nil {
 		tc.register(evm.Cancel)

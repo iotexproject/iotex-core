@@ -222,7 +222,7 @@ func guardScrypt(ctx context.Context, evm *vm.EVM, fCtx protocol.FeatureCtx) *sc
 	default:
 		return nil
 	}
-	return installScryptGuard(evm, phase, fCtx)
+	return installScryptGuardWithCtx(ctx, evm, phase, fCtx)
 }
 
 // failsExecution reports whether a tripped guard fails the whole execution
@@ -233,6 +233,10 @@ func (g *scryptGuard) failsExecution() bool {
 }
 
 func installScryptGuard(evm *vm.EVM, phase string, fCtx protocol.FeatureCtx) *scryptGuard {
+	return installScryptGuardWithCtx(context.Background(), evm, phase, fCtx)
+}
+
+func installScryptGuardWithCtx(ctx context.Context, evm *vm.EVM, phase string, fCtx protocol.FeatureCtx) *scryptGuard {
 	rules := evm.ChainConfig().Rules(evm.Context.BlockNumber, evm.Context.Random != nil, evm.Context.Time)
 	precompiles := vm.ActivePrecompiledContracts(rules)
 	inner, ok := precompiles[_scryptAddress]
@@ -241,9 +245,9 @@ func installScryptGuard(evm *vm.EVM, phase string, fCtx protocol.FeatureCtx) *sc
 	}
 	g := &scryptGuard{inner: inner, phase: phase}
 	precompiles[_scryptAddress] = g
-	// keep the IoTeX overrides (precompile sunsets and 0x64000B, see
-	// setPrecompiles) in the table installed here
-	applyPrecompileOverrides(precompiles, fCtx)
+	// keep the IoTeX overrides (precompile sunsets, 0x64000B, and BunkerNet
+	// precompiles when enabled) in the table installed here
+	applyPrecompileOverridesWithCtx(ctx, evm, precompiles, fCtx)
 	evm.SetPrecompiles(precompiles)
 	return g
 }

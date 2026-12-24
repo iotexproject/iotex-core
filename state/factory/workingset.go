@@ -398,6 +398,9 @@ func (ws *workingSet) checkContract(ctx context.Context, to *common.Address) (bo
 	if to == nil {
 		return true, false, false, nil
 	}
+	if fCtx, ok := protocol.GetFeatureCtx(ctx); ok && fCtx.EnableBunkerNet && evm.IsBunkerNetPrecompile(*to) {
+		return true, false, false, nil
+	}
 	var (
 		addr, _ = address.FromBytes(to.Bytes())
 		ioAddr  = addr.String()

@@ -276,6 +276,9 @@ func (svr *web3Handler) checkContractAddr(to string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	if g := svr.coreService.Genesis(); g.IsBunkerNet(svr.coreService.TipHeight()) && evm.IsBunkerNetPrecompile(common.BytesToAddress(ioAddr.Bytes())) {
+		return true, nil
+	}
 	accountMeta, _, err := svr.coreService.Account(ioAddr)
 	if err != nil {
 		return false, err

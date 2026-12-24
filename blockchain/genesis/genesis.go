@@ -32,7 +32,14 @@ import (
 // _mainnetGenesisHash is Hash() of the mainnet genesis config. TestnetGrants is
 // not among the fields Hash() covers, so a mainnet file still hashes to this
 // after grants are appended to it and ValidateTestnetGrants still recognises it.
+// _mainnetGenesisHash is the genesis hash of IoTeX Mainnet.
 const _mainnetGenesisHash = "b337983730981c2d50f114eed5da9dd20b83c8c5e130beefdb3001dc858cfe8b"
+
+// BunkerNet network chain IDs (IIP-67).
+const (
+	BunkerNetEVMChainID    uint32 = 4691
+	BunkerNetNativeChainID uint32 = 3
+)
 
 // MaxBalanceBits is the width of the balance field in the Erigon secondary
 // store, which holds it as a uint256. Every other path that moves balance
@@ -101,6 +108,7 @@ func defaultConfig() Genesis {
 			ZanzibarBetaBlockHeight:   53533081,
 			ZanzibarGammaBlockHeight:  53533081,
 			AtlanticBlockHeight:       math.MaxUint64,
+			BunkerNetBlockHeight:      math.MaxUint64,
 			// The AutoDepositRegister iotex-hub writes compound registrations to, so
 			// a preference set through the hub is the one the protocol acts on. Its
 			// runtime is byte-identical to e2etest/autodeposit_bytecode, which is what
@@ -348,6 +356,7 @@ func TestDefault() Genesis {
 	cfg.ZanzibarBetaBlockHeight = math.MaxUint64
 	cfg.ZanzibarGammaBlockHeight = math.MaxUint64
 	cfg.AtlanticBlockHeight = math.MaxUint64
+	cfg.BunkerNetBlockHeight = math.MaxUint64
 	cfg.DelegateProfileContractAddress = ""
 	cfg.AutoDepositContractAddress = ""
 	for i := 0; i < identityset.Size(); i++ {
@@ -555,6 +564,14 @@ type (
 		// Hegota EIP-8141/7851/8151/8163 execution shell, EIP-4844 blob/KZG
 		// sunset, and BN254/BLS12-381 pairing precompile sunset).
 		AtlanticBlockHeight uint64 `yaml:"atlanticHeight"`
+		// BunkerNetBlockHeight activates the IIP-67 BunkerNet experimental PQAI
+		// Hub precompiles (0x670001 CipherRegistry, 0x670002 BountyVaultRegistry,
+		// 0x67000C RV64IM verifier sandbox, and 0x64000B 0x8000..0xFFFF dispatch).
+		// Defaults to math.MaxUint64 (never active on Mainnet).
+		BunkerNetBlockHeight uint64 `yaml:"bunkerNetHeight"`
+		// BunkerNetBlockGasLimit optionally overrides the block gas limit on
+		// BunkerNet once BunkerNetBlockHeight is active (0 keeps standard limits).
+		BunkerNetBlockGasLimit uint64 `yaml:"bunkerNetBlockGasLimit"`
 		// ToBeEnabledBlockHeight is a fake height that acts as a gating factor for WIP features
 		// upon next release, change IsToBeEnabled() to IsNextHeight() for features to be released
 		ToBeEnabledBlockHeight uint64 `yaml:"toBeEnabledHeight"`
@@ -1259,6 +1276,11 @@ func (g *Blockchain) IsAtlantic(height uint64) bool {
 	return g.isPost(g.AtlanticBlockHeight, height)
 }
 
+// IsBunkerNet checks whether height is equal to or larger than BunkerNetBlockHeight.
+func (g *Blockchain) IsBunkerNet(height uint64) bool {
+	return g.isPost(g.BunkerNetBlockHeight, height)
+}
+
 // IsToBeEnabled checks whether height is equal to or larger than toBeEnabled height
 func (g *Blockchain) IsToBeEnabled(height uint64) bool {
 	return g.isPost(g.ToBeEnabledBlockHeight, height)
@@ -1266,6 +1288,9 @@ func (g *Blockchain) IsToBeEnabled(height uint64) bool {
 
 // BlockGasLimitByHeight returns the block gas limit by height
 func (g *Blockchain) BlockGasLimitByHeight(height uint64) uint64 {
+	if g.IsBunkerNet(height) && g.BunkerNetBlockGasLimit > 0 {
+		return g.BunkerNetBlockGasLimit
+	}
 	if g.isPost(g.WakeBlockHeight, height) {
 		return g.WakeBlockGasLimit
 	}

@@ -183,6 +183,10 @@ type (
 		// layer (EIP-8151 restricted ecrecover, EIP-7851 0xef0101 permanent
 		// delegation / SETSELFDELEGATE, and EIP-8141 Type 0x06 FrameTx).
 		EnableHegotaPQ bool
+		// EnableBunkerNet activates the IIP-67 BunkerNet experimental PQAI Hub
+		// precompiles (0x670001 CipherRegistry, 0x670002 BountyVaultRegistry,
+		// 0x67000C RV64IM sandbox, and 0x64000B arena 0x8000..0xFFFF dispatch).
+		EnableBunkerNet bool
 		// DisablePairingPrecompiles sunsets the BN254 (0x06-0x08, EIP-196/197) and
 		// BLS12-381 (0x0b-0x11, EIP-2537) elliptic curve precompiles (IIP-64). Each
 		// of them that is active stays a warm precompile that always fails, so
@@ -507,8 +511,9 @@ func WithFeatureCtx(ctx context.Context) context.Context {
 			EnableDynamicFeeTx:                      g.IsVanuatu(height),
 			EnableBlobTransaction:                   g.IsVanuatu(height) && !g.IsAtlantic(height),
 			DisableBlobAndKZG:                       g.IsAtlantic(height),
-			EnablePQVerifierPrecompile:              g.IsAtlantic(height),
+			EnablePQVerifierPrecompile:              g.IsAtlantic(height) || g.IsBunkerNet(height),
 			EnableHegotaPQ:                          g.IsAtlantic(height),
+			EnableBunkerNet:                         g.IsBunkerNet(height),
 			DisablePairingPrecompiles:               g.IsAtlantic(height),
 			EnableCancunEVM:                         g.IsVanuatu(height),
 			CorrectValidationOrder:                  g.IsVanuatu(height),
