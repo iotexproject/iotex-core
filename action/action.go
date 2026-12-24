@@ -86,11 +86,17 @@ func Sign(act Envelope, sk crypto.PrivateKey) (*SealedEnvelope, error) {
 // FakeSeal creates a SealedActionEnvelope without signature.
 // This method should be only used in tests.
 func FakeSeal(act Envelope, pubk crypto.PublicKey) *SealedEnvelope {
-	sealed := &SealedEnvelope{
+	return FakeSealWithEncoding(act, pubk, iotextypes.Encoding_IOTEX_PROTOBUF)
+}
+
+// FakeSealWithEncoding creates a SealedEnvelope with a specific encoding without signature.
+// This method should be only used in tests.
+func FakeSealWithEncoding(act Envelope, pubk crypto.PublicKey, encoding iotextypes.Encoding) *SealedEnvelope {
+	return &SealedEnvelope{
 		Envelope:  act,
 		srcPubkey: pubk,
+		encoding:  encoding,
 	}
-	return sealed
 }
 
 // AssembleSealedEnvelope assembles a SealedEnvelope using Envelope, Sender Address and Signature.

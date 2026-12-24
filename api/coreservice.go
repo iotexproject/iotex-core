@@ -662,15 +662,8 @@ func (core *coreService) SendAction(ctx context.Context, in *iotextypes.Action) 
 		return "", err
 	}
 	// reject action if a replay tx is not whitelisted
-	var (
-		g        = core.Genesis()
-		deployer = selp.SenderAddress()
-	)
-	if !selp.Protected() && (deployer == nil || !g.IsDeployerWhitelisted(deployer)) {
-		if deployer == nil {
-			return "", status.Error(codes.InvalidArgument, "replay deployer missing")
-		}
-		return "", status.Errorf(codes.InvalidArgument, "replay deployer %v not whitelisted", deployer.Hex())
+	if err := validateReplayDeployer(core.Genesis(), selp); err != nil {
+		return "", err
 	}
 
 	// Add to local actpool
@@ -2499,9 +2492,9 @@ func (core *coreService) TraceTransaction(ctx context.Context, actHash string, c
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	caller := act.SenderAddress()
-	if caller == nil {
-		return nil, nil, nil, status.Error(codes.Internal, "failed to resolve transaction sender")
+	caller, err := resolveTraceCaller(act)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	ctx = protocol.WithActionCtx(
 		ctx,
@@ -3007,6 +3000,25 @@ func (core *coreService) traceBlock(ctx context.Context, blk *block.Block, confi
 	}
 
 	return retvals, receipts, results, nil
+}
+
+func validateReplayDeployer(g genesis.Genesis, selp *action.SealedEnvelope) error {
+	deployer := selp.SenderAddress()
+	if !selp.Protected() && (deployer == nil || !g.IsDeployerWhitelisted(deployer)) {
+		if deployer == nil {
+			return status.Error(codes.InvalidArgument, "replay deployer missing")
+		}
+		return status.Errorf(codes.InvalidArgument, "replay deployer %v not whitelisted", deployer.Hex())
+	}
+	return nil
+}
+
+func resolveTraceCaller(act *action.SealedEnvelope) (address.Address, error) {
+	caller := act.SenderAddress()
+	if caller == nil {
+		return nil, status.Error(codes.Internal, "failed to resolve transaction sender")
+	}
+	return caller, nil
 }
 
 func filterReceipts(receipts []*action.Receipt, actHash hash.Hash256) *action.Receipt {
