@@ -16,7 +16,9 @@ import (
 	"syscall"
 	"time"
 
+	lru "github.com/hashicorp/golang-lru"
 	"github.com/iotexproject/go-pkgs/crypto"
+	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
 	"golang.org/x/time/rate"
@@ -78,60 +80,112 @@ const (
 )
 
 type frameTxGossipValidator struct {
+	chainID       uint32
 	deserializer  *action.Deserializer
 	peerLimiter   *dispatcher.RateLimiter
 	globalLimiter *rate.Limiter
+	seen          *lru.Cache
 	validate      func(*action.SealedEnvelope) error
 }
 
-func newFrameTxGossipValidator(evmNetworkID uint32, validate func(*action.SealedEnvelope) error) *frameTxGossipValidator {
+func newFrameTxGossipValidator(chainID, evmNetworkID uint32, validate func(*action.SealedEnvelope) error) *frameTxGossipValidator {
+	seen, _ := lru.New(4096)
 	return &frameTxGossipValidator{
+		chainID:       chainID,
 		deserializer:  (&action.Deserializer{}).SetEvmNetworkID(evmNetworkID),
 		peerLimiter:   dispatcher.NewRateLimiter(4096, _frameTxGossipPeerRate, _frameTxGossipPeerBurst),
 		globalLimiter: rate.NewLimiter(_frameTxGossipGlobalRate, _frameTxGossipGlobalBurst),
+		seen:          seen,
 		validate:      validate,
 	}
 }
 
-// shouldIgnore returns true when msg carries a FrameTx whose PROOF+VERIFY
-// admission prefix fails or exceeds the gossip verification budget, preventing
-// unauthenticated 96 KiB FrameTxs from relaying across the pubsub mesh.
+func (v *frameTxGossipValidator) validateOneFrameTx(peer string, pb *iotextypes.Action) (txHash hash.Hash256, isFrameTx bool, ok bool) {
+	if pb.GetEncoding() != iotextypes.Encoding_TX_CONTAINER {
+		return hash.ZeroHash256, false, true
+	}
+	selp, err := v.deserializer.ActionToSealedEnvelope(pb)
+	if err != nil {
+		return hash.ZeroHash256, true, false
+	}
+	if selp.TxType() != action.FrameTxType {
+		return hash.ZeroHash256, false, true
+	}
+	if v.chainID != 0 && selp.ChainID() != v.chainID {
+		return hash.ZeroHash256, true, false
+	}
+	txHash, err = selp.Hash()
+	if err != nil {
+		return hash.ZeroHash256, true, false
+	}
+	// Deduplicate by inner transaction hash before spending any limiter or CPU.
+	if v.seen != nil && v.seen.Contains(txHash) {
+		return hash.ZeroHash256, true, false
+	}
+	peerKey := peer
+	if peerKey == "" {
+		peerKey = "local"
+	}
+	// Check per-peer quota BEFORE global quota so a single noisy peer cannot
+	// drain the global FrameTx gossip budget for honest peers.
+	if !v.peerLimiter.Allow(peerKey) {
+		return hash.ZeroHash256, true, false
+	}
+	if !v.globalLimiter.Allow() {
+		return hash.ZeroHash256, true, false
+	}
+	if err := v.validate(selp); err != nil {
+		if errors.Is(err, chainservice.ErrFrameTxAlreadySeen) && v.seen != nil {
+			v.seen.Add(txHash, struct{}{})
+		}
+		return hash.ZeroHash256, true, false
+	}
+	return txHash, true, true
+}
+
+// shouldIgnore returns true when msg should be ignored (ValidationIgnore).
+// Because libp2p pubsub relays the original raw wire message atomically on
+// ValidationAccept, any *iotextypes.Actions batch containing an invalid,
+// duplicate, or rate-limited FrameTx MUST be ignored as a whole (without
+// poisoning the dedup cache with earlier valid FrameTxs in the same batch).
 func (v *frameTxGossipValidator) shouldIgnore(peer string, msg proto.Message) bool {
 	if v == nil || v.validate == nil {
 		return false
 	}
-	var actions []*iotextypes.Action
 	switch pb := msg.(type) {
 	case *iotextypes.Action:
-		actions = []*iotextypes.Action{pb}
+		txHash, isFrameTx, ok := v.validateOneFrameTx(peer, pb)
+		if !ok {
+			return true
+		}
+		if isFrameTx && v.seen != nil {
+			v.seen.Add(txHash, struct{}{})
+		}
+		return false
 	case *iotextypes.Actions:
-		actions = pb.GetActions()
+		actions := pb.GetActions()
+		if len(actions) == 0 {
+			return false
+		}
+		var validHashes []hash.Hash256
+		for _, act := range actions {
+			txHash, isFrameTx, ok := v.validateOneFrameTx(peer, act)
+			if !ok {
+				return true
+			}
+			if isFrameTx {
+				validHashes = append(validHashes, txHash)
+			}
+		}
+		if v.seen != nil {
+			for _, h := range validHashes {
+				v.seen.Add(h, struct{}{})
+			}
+		}
+		return false
 	default:
 		return false
 	}
-	for _, pb := range actions {
-		if pb.GetEncoding() != iotextypes.Encoding_TX_CONTAINER {
-			continue
-		}
-		selp, err := v.deserializer.ActionToSealedEnvelope(pb)
-		if err != nil {
-			return true
-		}
-		if selp.TxType() != action.FrameTxType {
-			continue
-		}
-		peerKey := peer
-		if peerKey == "" {
-			peerKey = "local"
-		}
-		if !v.globalLimiter.Allow() || !v.peerLimiter.Allow(peerKey) {
-			return true
-		}
-		if err := v.validate(selp); err != nil {
-			return true
-		}
-	}
-	return false
 }
 
 func newActionBroadcastVerifier(evmNetworkID uint32, isHegotaPQ func() bool) func(proto.Message) (string, error) {
@@ -190,7 +244,7 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 	if err != nil {
 		return nil, errors.Wrap(err, "fail to create dispatcher")
 	}
-	frameGossip := newFrameTxGossipValidator(cfg.Chain.EVMNetworkID, func(selp *action.SealedEnvelope) error {
+	frameGossip := newFrameTxGossipValidator(cfg.Chain.ID, cfg.Chain.EVMNetworkID, func(selp *action.SealedEnvelope) error {
 		if cs == nil {
 			return errors.New("chainservice not initialized")
 		}

@@ -58,13 +58,19 @@ func TestFrameTxRPCTransactionMarshal(t *testing.T) {
 	r.True(ok)
 	r.Len(frames, 2)
 
-	// Receipt helper must not panic when ethTx.To() is nil (FrameTx).
+	// Receipt helper must not panic when ethTx.To() is nil (FrameTx) and must
+	// expose payer + per-frame frameReceipts on FrameTx receipts (IIP-64 / P2-11).
 	receipt := &action.Receipt{
-		Status:            1,
+		Status:            0, // overall failure while frame 0/1 succeeded
 		BlockHeight:       42,
 		TxIndex:           1,
 		GasConsumed:       45_000,
 		EffectiveGasPrice: uint256.NewInt(12).ToBig(),
+		Payer:             selp.SenderAddress().String(),
+		FrameReceipts: []*action.FrameReceipt{
+			{Status: 1, GasUsed: 20_000},
+			{Status: 0, GasUsed: 25_000},
+		},
 	}
 	to, contractAddr, err := getRecipientAndContractAddrFromAction(selp, receipt)
 	r.NoError(err)
@@ -84,4 +90,26 @@ func TestFrameTxRPCTransactionMarshal(t *testing.T) {
 	r.Equal("0x6", decodedReceipt["type"])
 	r.Nil(decodedReceipt["to"])
 	r.Equal(strings.ToLower(sender.Hex()), decodedReceipt["from"])
+	r.Equal(strings.ToLower(sender.Hex()), decodedReceipt["payer"])
+	frList, ok := decodedReceipt["frameReceipts"].([]any)
+	r.True(ok)
+	r.Len(frList, 2)
+	r.Equal("0x1", frList[0].(map[string]any)["status"])
+	r.Equal("0x4e20", frList[0].(map[string]any)["gasUsed"])
+	r.Equal("0x0", frList[1].(map[string]any)["status"])
+	r.Equal("0x61a8", frList[1].(map[string]any)["gasUsed"])
+
+	// Non-FrameTx receipt omits payer and frameReceipts completely.
+	plainReceiptJSON, err := (&getReceiptResult{
+		from:    selp.SenderAddress(),
+		receipt: &action.Receipt{Status: 1, BlockHeight: 42, GasConsumed: 21_000},
+		txType:  types.DynamicFeeTxType,
+	}).MarshalJSON()
+	r.NoError(err)
+	var decodedPlain map[string]any
+	r.NoError(json.Unmarshal(plainReceiptJSON, &decodedPlain))
+	_, hasPayer := decodedPlain["payer"]
+	_, hasFrameReceipts := decodedPlain["frameReceipts"]
+	r.False(hasPayer)
+	r.False(hasFrameReceipts)
 }

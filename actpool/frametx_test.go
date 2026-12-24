@@ -236,6 +236,7 @@ func TestFrameTxActPoolAdmission(t *testing.T) {
 			victimAddr.String():      big.NewInt(1_000_000_000_000_000),
 			blacklistedAddr.String(): big.NewInt(1e18),
 		}
+		senderRoot := hash.ZeroHash256
 		sf.EXPECT().State(gomock.Any(), gomock.Any()).DoAndReturn(func(s interface{}, opts ...protocol.StateOption) (uint64, error) {
 			acct, ok := s.(*state.Account)
 			if !ok {
@@ -251,6 +252,7 @@ func TestFrameTxActPoolAdmission(t *testing.T) {
 					r.NoError(acct.AddBalance(balances[a.String()]))
 					if idx == 1 {
 						acct.CodeHash = pqCodeHash[:]
+						acct.Root = senderRoot
 					}
 					return 10, nil
 				}
@@ -316,11 +318,30 @@ func TestFrameTxActPoolAdmission(t *testing.T) {
 		stubEval.payer = blacklistedAddr
 		r.Equal(action.ErrAddress, errors.Cause(ap.Add(context.Background(), buildTestFrameTx(t, senderEth, nonce+1, &blacklistedEth))))
 
-		// (4) Reset revalidates queued FrameTxs and evicts stale ones when state changes.
+		// (4) Reset skips EVM revalidation when watched account state is unchanged (0 calls),
+		// then revalidates and evicts stale FrameTxs when watched state changes (e.g. key rotation).
+		callsBefore := stubEval.calls
+		ap.Reset()
+		r.Equal(callsBefore, stubEval.calls, "Reset must NOT re-run evaluator when watched state is unchanged")
+		r.Len(ap.PendingActionMap()[senderAddr.String()], 1)
+
+		senderRoot = hash.Hash256b([]byte("rotated-key-storage-root"))
 		stubEval.err = errors.Wrap(action.ErrInvalidAct, "key rotated")
 		ap.Reset()
+		r.Greater(stubEval.calls, callsBefore, "Reset must revalidate when watched state changed")
 		r.Empty(ap.PendingActionMap()[senderAddr.String()])
 		r.Equal(0, ap.(*actPool).externalSponsoredCost(paymasterAddr.String()).Sign(), "payer reservation must be released on Reset eviction")
+
+		// (5) Per-account queued FrameTx cap (_maxFrameTxPerAccount) blocks unbounded future queuing.
+		stubEval.err = nil
+		stubEval.payer = paymasterAddr
+		stubEval.maxCost = big.NewInt(1)
+		balances[paymasterAddr.String()] = big.NewInt(1e18)
+		for i := 0; i < _maxFrameTxPerAccount; i++ {
+			r.NoError(ap.Add(context.Background(), buildTestFrameTx(t, senderEth, nonce+uint64(i), &paymasterEth)))
+		}
+		err = ap.Add(context.Background(), buildTestFrameTx(t, senderEth, nonce+uint64(_maxFrameTxPerAccount), &paymasterEth))
+		r.ErrorIs(err, action.ErrTxPoolOverflow)
 	})
 
 	t.Run("BundlePool rejects FrameTx", func(t *testing.T) {
@@ -342,6 +363,7 @@ type stubFrameEvaluator struct {
 	payer   address.Address
 	maxCost *big.Int
 	err     error
+	calls   int
 }
 
 func (s *stubFrameEvaluator) Validate(ctx context.Context, selp *action.SealedEnvelope) error {
@@ -353,6 +375,7 @@ func (s *stubFrameEvaluator) EvaluateFrameTx(_ context.Context, selp *action.Sea
 	if selp.TxType() != action.FrameTxType {
 		return nil, nil, nil
 	}
+	s.calls++
 	if s.err != nil {
 		return nil, nil, s.err
 	}

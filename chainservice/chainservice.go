@@ -634,6 +634,10 @@ func (cs *ChainService) ValidateBlockBroadcast(pbBlock *iotextypes.Block) error 
 	return nil
 }
 
+// ErrFrameTxAlreadySeen signals that a gossiped FrameTx is already present in
+// actpool and should be ignored rather than re-relayed.
+var ErrFrameTxAlreadySeen = errors.New("frame tx already in pool")
+
 // ValidateFrameTxBroadcast runs prefix-only EIP-8141 PROOF+VERIFY admission
 // checks against the current state tip+1 before gossip relay approves a
 // Type 0x06 frame transaction.
@@ -647,15 +651,28 @@ func (cs *ChainService) ValidateFrameTxBroadcast(selp *action.SealedEnvelope) er
 	if cs.actpool != nil {
 		if h, err := selp.Hash(); err == nil {
 			if _, aerr := cs.actpool.GetActionByHash(h); aerr == nil {
-				return nil
+				return ErrFrameTxAlreadySeen
 			}
 		}
 	}
-	height := cs.chain.TipHeight() + 1
+	g := cs.chain.Genesis()
+	tipHeight := cs.chain.TipHeight()
+	height := tipHeight + 1
+	var nextTS time.Time
+	if hdr, err := cs.chain.BlockHeaderByHeight(tipHeight); err == nil && hdr != nil {
+		nextTS = hdr.Timestamp().Add(g.BlockInterval)
+	}
 	ctx := protocol.WithFeatureCtx(protocol.WithBlockCtx(
-		genesis.WithGenesisContext(context.Background(), cs.chain.Genesis()),
+		protocol.WithBlockchainCtx(
+			genesis.WithGenesisContext(context.Background(), g),
+			protocol.BlockchainCtx{
+				ChainID:      cs.chain.ChainID(),
+				EvmNetworkID: cs.chain.EvmNetworkID(),
+			},
+		),
 		protocol.BlockCtx{
-			BlockHeight: height,
+			BlockHeight:    height,
+			BlockTimeStamp: nextTS,
 		},
 	))
 	return cs.frameTxAdmission.Validate(ctx, selp)

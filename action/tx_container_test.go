@@ -107,7 +107,6 @@ func TestTxContainerSetCodeAuthorizationChainID(t *testing.T) {
 }
 
 func TestTxContainerOversizedSignatureValues(t *testing.T) {
-	r := require.New(t)
 	to := common.HexToAddress("0x1234567890123456789012345678901234567890")
 	oversized := new(big.Int).Lsh(big.NewInt(1), 256) // 33 bytes
 	for _, c := range []struct {
@@ -129,21 +128,18 @@ func TestTxContainerOversizedSignatureValues(t *testing.T) {
 			{"S", big.NewInt(1), oversized},
 		} {
 			t.Run(c.name+" oversized "+sig.name, func(t *testing.T) {
+				req := require.New(t)
 				raw, err := types.NewTx(c.inner(sig.r, sig.s)).MarshalBinary()
-				r.NoError(err)
+				req.NoError(err)
 				tx := types.Transaction{}
-				r.NoError(tx.UnmarshalBinary(raw))
-				_, gotR, gotS := tx.RawSignatureValues()
-				r.True(gotR.BitLen() > 256 || gotS.BitLen() > 256, "RLP decoding should preserve the oversized value")
-
-				_, _, _, err = ExtractTypeSigPubkey(&tx)
-				r.ErrorIs(err, ErrNotSupported)
+				// go-ethereum v1.17+ rejects >256-bit signature values directly during decode.
+				req.Error(tx.UnmarshalBinary(raw))
 
 				err = (&txContainer{}).LoadProto(&iotextypes.ActionCore{
 					ChainID: 4689,
 					Action:  &iotextypes.ActionCore_TxContainer{TxContainer: &iotextypes.TxContainer{Raw: raw}},
 				})
-				r.ErrorIs(err, ErrInvalidAct)
+				req.Error(err)
 			})
 		}
 	}

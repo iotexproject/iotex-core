@@ -7,6 +7,8 @@ package itx
 
 import (
 	"errors"
+	"fmt"
+	"math/big"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -17,16 +19,16 @@ import (
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 
 	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/chainservice"
+	"github.com/iotexproject/iotex-core/v2/test/identityset"
 )
 
-func TestActionBroadcastVerifier_FrameTxForkGating(t *testing.T) {
-	r := require.New(t)
-	senderEth := common.HexToAddress("0x1111111111111111111111111111111111111111")
-
+func makeGossipFrameTxPB(t *testing.T, chainID uint32, sender common.Address, nonce uint64) *iotextypes.Action {
+	t.Helper()
 	ftx := types.NewTx(&types.FrameTx{
 		ChainID: uint256.NewInt(4689),
-		Nonce:   0,
-		Sender:  senderEth,
+		Nonce:   nonce,
+		Sender:  sender,
 		Fees: types.Fees{
 			MaxFee:               uint256.NewInt(1_000_000_000_000_000),
 			MaxPriorityFeePerGas: uint256.NewInt(1_000_000_000),
@@ -40,13 +42,19 @@ func TestActionBroadcastVerifier_FrameTxForkGating(t *testing.T) {
 			},
 		},
 	})
-	selp, err := action.NewFrameTxSealedEnvelope(1, 4689, ftx)
-	r.NoError(err)
-	pb := selp.Proto()
+	selp, err := action.NewFrameTxSealedEnvelope(chainID, 4689, ftx)
+	require.NoError(t, err)
+	return selp.Proto()
+}
+
+func TestActionBroadcastVerifier_FrameTxForkGating(t *testing.T) {
+	r := require.New(t)
+	senderEth := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	pb := makeGossipFrameTxPB(t, 1, senderEth, 0)
 
 	// Pre-fork: FrameTx gossip must be rejected.
 	preForkVerifier := newActionBroadcastVerifier(4689, func() bool { return false })
-	_, err = preForkVerifier(pb)
+	_, err := preForkVerifier(pb)
 	r.ErrorIs(err, action.ErrInvalidAct)
 
 	// Post-fork: FrameTx gossip is accepted and returns empty key so dispatcher
@@ -56,23 +64,96 @@ func TestActionBroadcastVerifier_FrameTxForkGating(t *testing.T) {
 	r.NoError(err)
 	r.Empty(key)
 
-	// Gossip prefix validator: accepts valid FrameTx, ignores failing VERIFY
-	// prefix (both single Action and batched Actions), and enforces per-peer budget.
-	okValidator := newFrameTxGossipValidator(4689, func(*action.SealedEnvelope) error { return nil })
+	// Gossip prefix validator: accepts valid FrameTx once, then ignores duplicate
+	// by inner tx hash without re-calling validate.
+	validateCalls := 0
+	okValidator := newFrameTxGossipValidator(1, 4689, func(*action.SealedEnvelope) error {
+		validateCalls++
+		return nil
+	})
 	r.False(okValidator.shouldIgnore("peer-1", pb))
+	r.True(okValidator.shouldIgnore("peer-2", pb), "duplicate tx hash must be ignored")
+	r.Equal(1, validateCalls)
 
-	failValidator := newFrameTxGossipValidator(4689, func(*action.SealedEnvelope) error {
+	// Already-in-pool sentinel causes ignore (no re-relay).
+	alreadySeenV := newFrameTxGossipValidator(1, 4689, func(*action.SealedEnvelope) error {
+		return chainservice.ErrFrameTxAlreadySeen
+	})
+	r.True(alreadySeenV.shouldIgnore("peer-1", pb))
+
+	// Wrong outer chainID is ignored.
+	wrongChainPB := makeGossipFrameTxPB(t, 2, senderEth, 99)
+	r.True(okValidator.shouldIgnore("peer-1", wrongChainPB))
+
+	// Failing VERIFY prefix is ignored for both single Action and FrameTx-only batch.
+	failValidator := newFrameTxGossipValidator(1, 4689, func(*action.SealedEnvelope) error {
 		return errors.New("verify prefix failed")
 	})
 	r.True(failValidator.shouldIgnore("peer-1", pb))
 	r.True(failValidator.shouldIgnore("peer-1", &iotextypes.Actions{Actions: []*iotextypes.Action{pb}}))
+}
 
-	budgetValidator := newFrameTxGossipValidator(4689, func(*action.SealedEnvelope) error { return nil })
-	accepted := 0
-	for i := 0; i < _frameTxGossipPeerBurst+5; i++ {
-		if !budgetValidator.shouldIgnore("peer-burst", pb) {
-			accepted++
+func TestFrameTxGossip_PeerIsolationAndPartialBatchPreservation(t *testing.T) {
+	r := require.New(t)
+	senderEth := common.HexToAddress("0x2222222222222222222222222222222222222222")
+
+	// 1. A single spamming peer must exhaust ONLY its own per-peer quota and NEVER
+	// drain the global limiter for honest peers (Must-fix #3).
+	v := newFrameTxGossipValidator(1, 4689, func(*action.SealedEnvelope) error { return nil })
+	attackerAccepted := 0
+	for i := 0; i < _frameTxGossipGlobalBurst*3; i++ {
+		pb := makeGossipFrameTxPB(t, 1, senderEth, uint64(i))
+		if !v.shouldIgnore("attacker-peer", pb) {
+			attackerAccepted++
 		}
 	}
-	r.Equal(_frameTxGossipPeerBurst, accepted)
+	r.Equal(_frameTxGossipPeerBurst, attackerAccepted, "attacker must be capped at peer burst")
+
+	// 20 honest peers each send a distinct valid FrameTx — all 20 must succeed!
+	honestAccepted := 0
+	for i := 0; i < 20; i++ {
+		pb := makeGossipFrameTxPB(t, 1, senderEth, uint64(10_000+i))
+		if !v.shouldIgnore(fmt.Sprintf("honest-peer-%d", i), pb) {
+			honestAccepted++
+		}
+	}
+	r.Equal(20, honestAccepted, "honest peers must not be starved by one spamming peer")
+
+	// 2. Atomic batch rejection without dedup poisoning: because libp2p relays
+	// raw wire bytes on ValidationAccept, a mixed *iotextypes.Actions batch
+	// carrying an invalid FrameTx MUST be ignored as a whole (so the invalid
+	// 96 KiB FrameTx is never relayed), AND an earlier valid FrameTx in that
+	// poisoned batch must NOT be poisoned in the dedup cache when an honest
+	// peer later broadcasts it cleanly.
+	tsf, err := action.SignedTransfer(
+		identityset.Address(2).String(),
+		identityset.PrivateKey(1),
+		1,
+		big.NewInt(100),
+		nil,
+		10_000,
+		big.NewInt(1),
+	)
+	r.NoError(err)
+	goodFrame := makeGossipFrameTxPB(t, 1, senderEth, 50_001)
+	badFrame := makeGossipFrameTxPB(t, 1, senderEth, 50_002)
+	batchValidator := newFrameTxGossipValidator(1, 4689, func(selp *action.SealedEnvelope) error {
+		if selp.Nonce() == 50_002 {
+			return errors.New("verify failed")
+		}
+		return nil
+	})
+	poisonedBatch := &iotextypes.Actions{
+		Actions: []*iotextypes.Action{tsf.Proto(), goodFrame, badFrame},
+	}
+	r.True(batchValidator.shouldIgnore("attacker-batch-peer", poisonedBatch), "batch with invalid FrameTx must be ignored so raw bytes are not relayed")
+	// The valid FrameTx from the ignored batch must still be accepted when sent cleanly.
+	r.False(batchValidator.shouldIgnore("honest-peer-after", goodFrame), "good FrameTx must not be poisoned in dedup cache by an earlier rejected batch")
+	// And a clean mixed batch (transfer + distinct valid FrameTx) is accepted.
+	goodFrame2 := makeGossipFrameTxPB(t, 1, senderEth, 50_003)
+	cleanBatch := &iotextypes.Actions{
+		Actions: []*iotextypes.Action{tsf.Proto(), goodFrame2},
+	}
+	r.False(batchValidator.shouldIgnore("honest-batch-peer", cleanBatch), "clean mixed batch must be accepted")
+	r.True(batchValidator.shouldIgnore("honest-batch-peer-2", goodFrame2), "accepted batch FrameTx must be recorded in dedup cache")
 }

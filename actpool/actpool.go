@@ -6,6 +6,7 @@
 package actpool
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"math/big"
@@ -110,10 +111,61 @@ type frameTxAdmissionEvaluator interface {
 	EvaluateFrameTx(ctx context.Context, selp *action.SealedEnvelope) (payer address.Address, maxCost *big.Int, err error)
 }
 
+// frameTxReadSetEvaluator is optionally implemented by frameTxAdmissionEvaluator
+// to also report every account whose state was read during the PROOF+VERIFY prefix.
+type frameTxReadSetEvaluator interface {
+	EvaluateFrameTxWithReads(ctx context.Context, selp *action.SealedEnvelope) (payer address.Address, maxCost *big.Int, readAccounts []address.Address, err error)
+}
+
+type accountStateFingerprint struct {
+	nonce    uint64
+	balance  *big.Int
+	root     hash.Hash256
+	codeHash []byte
+}
+
+func (f accountStateFingerprint) equal(other accountStateFingerprint) bool {
+	if f.nonce != other.nonce || f.root != other.root || !bytes.Equal(f.codeHash, other.codeHash) {
+		return false
+	}
+	if f.balance == nil && other.balance == nil {
+		return true
+	}
+	if f.balance == nil || other.balance == nil {
+		return false
+	}
+	return f.balance.Cmp(other.balance) == 0
+}
+
+func snapshotAccountFingerprint(ctx context.Context, sf protocol.StateReader, addr address.Address) (accountStateFingerprint, bool) {
+	if sf == nil || addr == nil {
+		return accountStateFingerprint{}, false
+	}
+	acc, err := accountutil.AccountState(ctx, sf, addr)
+	if err != nil || acc == nil {
+		return accountStateFingerprint{}, false
+	}
+	var bal *big.Int
+	if acc.Balance != nil {
+		bal = new(big.Int).Set(acc.Balance)
+	}
+	var ch []byte
+	if len(acc.CodeHash) > 0 {
+		ch = bytes.Clone(acc.CodeHash)
+	}
+	return accountStateFingerprint{
+		nonce:    acc.PendingNonce(),
+		balance:  bal,
+		root:     acc.Root,
+		codeHash: ch,
+	}, true
+}
+
 type frameEvalResult struct {
 	payer    string
 	maxCost  *big.Int
 	external bool
+	watched  map[string]accountStateFingerprint
 }
 
 // actPool implements ActPool interface
@@ -692,7 +744,7 @@ func (ap *actPool) trackAction(h hash.Hash256, act *action.SealedEnvelope, gas u
 	ap.allActions.Set(h, act)
 	if _, alreadyReserved := ap.framePayerByHash[h]; !alreadyReserved && act != nil && act.SenderAddress() != nil {
 		if cost, err := senderFundedCost(act); err == nil && cost != nil && cost.Sign() > 0 {
-			ap.addPayerReservationLocked(h, act.SenderAddress().String(), cost, false)
+			ap.addPayerReservationLocked(h, act.SenderAddress().String(), cost, false, nil)
 		}
 	}
 }
@@ -716,15 +768,17 @@ type framePayerReservation struct {
 	payer    string
 	cost     *big.Int
 	external bool
+	watched  map[string]accountStateFingerprint
 }
 
-func (ap *actPool) addPayerReservationLocked(h hash.Hash256, payer string, cost *big.Int, external bool) {
+func (ap *actPool) addPayerReservationLocked(h hash.Hash256, payer string, cost *big.Int, external bool, watched map[string]accountStateFingerprint) {
 	ap.releaseFramePayerLocked(h)
 	c := new(big.Int).Set(cost)
 	ap.framePayerByHash[h] = framePayerReservation{
 		payer:    payer,
 		cost:     c,
 		external: external,
+		watched:  watched,
 	}
 	if spent, ok := ap.framePayerSpent[payer]; ok {
 		spent.Add(spent, c)
@@ -820,6 +874,15 @@ func (ap *actPool) externalSponsoredCost(payer string) *big.Int {
 	return big.NewInt(0)
 }
 
+func (ap *actPool) updateFrameWatched(h hash.Hash256, watched map[string]accountStateFingerprint) {
+	ap.gasMu.Lock()
+	defer ap.gasMu.Unlock()
+	if res, ok := ap.framePayerByHash[h]; ok {
+		res.watched = watched
+		ap.framePayerByHash[h] = res
+	}
+}
+
 func (ap *actPool) framePayerReservationByHash(h hash.Hash256) (framePayerReservation, bool) {
 	ap.gasMu.Lock()
 	defer ap.gasMu.Unlock()
@@ -858,7 +921,17 @@ func (ap *actPool) evaluateFrameTxAdmission(ctx context.Context, act *action.Sea
 	}
 	height := ap.getBlockHeight(ctx)
 	if ap.frameEval != nil {
-		payerAddr, maxCost, err := ap.frameEval.EvaluateFrameTx(ctx, act)
+		var (
+			payerAddr    address.Address
+			maxCost      *big.Int
+			readAccounts []address.Address
+			err          error
+		)
+		if rse, ok := ap.frameEval.(frameTxReadSetEvaluator); ok {
+			payerAddr, maxCost, readAccounts, err = rse.EvaluateFrameTxWithReads(ctx, act)
+		} else {
+			payerAddr, maxCost, err = ap.frameEval.EvaluateFrameTx(ctx, act)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -869,10 +942,29 @@ func (ap *actPool) evaluateFrameTxAdmission(ctx context.Context, act *action.Sea
 			_actpoolMtc.WithLabelValues("blacklisted").Inc()
 			return nil, errors.Wrap(action.ErrAddress, "frame transaction payer address is blacklisted")
 		}
+		watched := make(map[string]accountStateFingerprint, len(readAccounts)+2)
+		recordAddr := func(a address.Address) {
+			if a == nil {
+				return
+			}
+			s := a.String()
+			if _, exists := watched[s]; exists {
+				return
+			}
+			if fp, ok := snapshotAccountFingerprint(ctx, ap.sf, a); ok {
+				watched[s] = fp
+			}
+		}
+		recordAddr(act.SenderAddress())
+		recordAddr(payerAddr)
+		for _, a := range readAccounts {
+			recordAddr(a)
+		}
 		return &frameEvalResult{
 			payer:    payerAddr.String(),
 			maxCost:  new(big.Int).Set(maxCost),
 			external: !address.Equal(payerAddr, act.SenderAddress()),
+			watched:  watched,
 		}, nil
 	}
 	targets, _, err := frameTxPaymentTargets(act)
@@ -933,7 +1025,7 @@ func (ap *actPool) reserveFramePayer(ctx context.Context, h hash.Hash256, act *a
 		if avail.Cmp(cost) < 0 {
 			return action.ErrInsufficientFunds
 		}
-		ap.addPayerReservationLocked(h, senderStr, cost, false)
+		ap.addPayerReservationLocked(h, senderStr, cost, false, frameRes.watched)
 		return nil
 	}
 	payerAddr, err := address.FromString(frameRes.payer)
@@ -956,7 +1048,7 @@ func (ap *actPool) reserveFramePayer(ctx context.Context, h hash.Hash256, act *a
 	if avail.Cmp(cost) < 0 {
 		return action.ErrInsufficientFunds
 	}
-	ap.addPayerReservationLocked(h, frameRes.payer, cost, true)
+	ap.addPayerReservationLocked(h, frameRes.payer, cost, true, frameRes.watched)
 	return nil
 }
 

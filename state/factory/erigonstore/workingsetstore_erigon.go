@@ -224,7 +224,7 @@ func (store *ErigonWorkingSetStore) FinalizeTx(ctx context.Context) error {
 		return err
 	}
 	chainRules := chainCfg.Rules(new(big.Int).SetUint64(blkCtx.BlockHeight), g.IsSumatra(blkCtx.BlockHeight), uint64(blkCtx.BlockTimeStamp.Unix()))
-	rules := evm.NewErigonRules(&chainRules)
+	rules := evm.NewErigonRules(chainCfg.ChainID, &chainRules)
 	intra := store.backend.intraBlockState
 	if err := intra.FinalizeTx(rules, erigonstate.NewNoopWriter()); err != nil {
 		return err
@@ -252,7 +252,7 @@ func (store *ErigonWorkingSetStore) prepareCommit(ctx context.Context, tx kv.RwT
 	}
 
 	chainRules := chainCfg.Rules(big.NewInt(int64(height)), g.IsSumatra(height), uint64(ts))
-	rules := evm.NewErigonRules(&chainRules)
+	rules := evm.NewErigonRules(chainCfg.ChainID, &chainRules)
 	tsw := erigonstate.NewPlainStateWriter(tx, tx, height)
 	log.L().Debug("intraBlockState Commit block", zap.Uint64("height", height))
 	err = store.backend.intraBlockState.CommitBlock(rules, tsw)

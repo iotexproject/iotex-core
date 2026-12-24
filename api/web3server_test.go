@@ -1562,8 +1562,8 @@ func TestDebugTraceTransaction(t *testing.T) {
 	ethTx, err := tsf.ToEthTx()
 	require.NoError(err)
 	structLogger.OnTxStart(&tracing.VMContext{}, ethTx, common.BytesToAddress(tsf.SenderAddress().Bytes()))
-	structLogger.OnExit(0, receipt.Output, 0, nil, false)
-	structLogger.OnTxEnd(evm.ToEthReceipt(receipt), nil)
+	structLogger.OnExit(0, receipt.Output, tracing.Gas{}, nil, false)
+	structLogger.OnTxEnd(evm.ToEthReceipt(receipt), nil, nil)
 	tracer := &tracers.Tracer{
 		Hooks:     structLogger.Hooks(),
 		GetResult: structLogger.GetResult,
@@ -1611,8 +1611,8 @@ func TestDebugTraceCall(t *testing.T) {
 	ethTx, err := tsf.ToEthTx()
 	require.NoError(err)
 	structLogger.OnTxStart(&tracing.VMContext{}, ethTx, common.BytesToAddress(tsf.SenderAddress().Bytes()))
-	structLogger.OnExit(0, receipt.Output, 0, nil, false)
-	structLogger.OnTxEnd(evm.ToEthReceipt(receipt), nil)
+	structLogger.OnExit(0, receipt.Output, tracing.Gas{}, nil, false)
+	structLogger.OnTxEnd(evm.ToEthReceipt(receipt), nil, nil)
 	tracer := &tracers.Tracer{
 		Hooks:     structLogger.Hooks(),
 		GetResult: structLogger.GetResult,

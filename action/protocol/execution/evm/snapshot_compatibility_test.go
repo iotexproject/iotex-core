@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/holiman/uint256"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/stretchr/testify/require"
@@ -26,7 +27,7 @@ func TestRetainedSnapshotObjects(t *testing.T) {
 	addr := common.Address{1}
 	key := common.Hash{2}
 	value := common.Hash{3}
-	s.SetCode(addr, []byte{1})
+	s.SetCode(addr, []byte{1}, tracing.CodeChangeUnspecified)
 	sn := s.Snapshot()
 	s.SetTransientState(addr, key, value)
 	s.AddSlotToAccessList(addr, key)
@@ -39,7 +40,7 @@ func TestRetainedSnapshotObjects(t *testing.T) {
 	s.SetTransientState(addr, key, value)
 	s.AddSlotToAccessList(addr, key)
 	s.AddBalance(addr, uint256.NewInt(7), 0)
-	s.SetCode(addr, []byte{2})
+	s.SetCode(addr, []byte{2}, tracing.CodeChangeUnspecified)
 	s.AddPreimage(key, []byte{4})
 	s.CreateAccount(common.Address{5})
 	s.RevertToSnapshot(sn)

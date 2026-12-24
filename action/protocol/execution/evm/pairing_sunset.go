@@ -62,6 +62,10 @@ type disabledPairingPrecompile struct {
 	inner vm.PrecompiledContract
 }
 
+func (p disabledPairingPrecompile) Name() string {
+	return "DISABLED_" + p.inner.Name()
+}
+
 func (p disabledPairingPrecompile) RequiredGas(input []byte) uint64 {
 	return p.inner.RequiredGas(input)
 }

@@ -101,6 +101,12 @@ func TestFrameTxEnvelopeCanonicalAndBounds(t *testing.T) {
 			{"non-zero nonce", func(pb *iotextypes.Action) { pb.Core.Nonce = 7 }},
 			{"non-zero gasLimit", func(pb *iotextypes.Action) { pb.Core.GasLimit = 21000 }},
 			{"non-empty gasPrice", func(pb *iotextypes.Action) { pb.Core.GasPrice = "1" }},
+			{"non-empty gasTipCap", func(pb *iotextypes.Action) { pb.Core.GasTipCap = "1" }},
+			{"non-empty gasFeeCap", func(pb *iotextypes.Action) { pb.Core.GasFeeCap = "10" }},
+			{"non-zero txType", func(pb *iotextypes.Action) { pb.Core.TxType = 6 }},
+			{"non-nil blobTxData", func(pb *iotextypes.Action) { pb.Core.BlobTxData = &iotextypes.BlobTxData{} }},
+			{"non-empty accessList", func(pb *iotextypes.Action) { pb.Core.AccessList = []*iotextypes.AccessTuple{{Address: "0x01"}} }},
+			{"non-empty setCodeAuthList", func(pb *iotextypes.Action) { pb.Core.SetCodeAuthList = []*iotextypes.SetCodeAuthorization{{Nonce: 1}} }},
 			{"non-empty senderPubKey", func(pb *iotextypes.Action) { pb.SenderPubKey = []byte{1} }},
 			{"non-empty signature", func(pb *iotextypes.Action) { pb.Signature = []byte{1} }},
 		}
@@ -129,4 +135,62 @@ func TestFrameTxEnvelopeCanonicalAndBounds(t *testing.T) {
 		r.Error(err)
 		r.Contains(err.Error(), "unknown protobuf fields")
 	})
+
+	t.Run("unknown protobuf field inside TxContainer rejected", func(t *testing.T) {
+		pb := canonicalProto(validRaw)
+		unknown := protowire.AppendTag(nil, 999, protowire.VarintType)
+		unknown = protowire.AppendVarint(unknown, 7)
+		tcBytes, err := proto.Marshal(pb.Core.GetTxContainer())
+		r.NoError(err)
+		tcBytes = append(tcBytes, unknown...)
+		var mutatedTC iotextypes.TxContainer
+		r.NoError(proto.Unmarshal(tcBytes, &mutatedTC))
+		pb.Core.Action = &iotextypes.ActionCore_TxContainer{TxContainer: &mutatedTC}
+		_, err = d.ActionToSealedEnvelope(pb)
+		r.Error(err)
+		r.Contains(err.Error(), "unknown protobuf fields")
+	})
+}
+
+func TestFrameTxReceiptAppendOnlySerialization(t *testing.T) {
+	r := require.New(t)
+	// Ordinary receipt (empty Payer and FrameReceipts): Serialize MUST equal pure proto.Marshal.
+	plain := &Receipt{
+		Status:      1,
+		BlockHeight: 100,
+		GasConsumed: 21000,
+	}
+	plainBytes, err := plain.Serialize()
+	r.NoError(err)
+	protoBytes, err := proto.Marshal(plain.ConvertToReceiptPb())
+	r.NoError(err)
+	r.Equal(protoBytes, plainBytes, "non-FrameTx receipt serialization must be byte-for-byte unchanged")
+
+	// FrameTx receipt with Payer and per-frame FrameReceipts round-trips cleanly and commits to hash.
+	frameRcpt := &Receipt{
+		Status:      0, // overall failure (e.g., frame 2 succeeded, frame 3 failed)
+		BlockHeight: 101,
+		GasConsumed: 150000,
+		Payer:       "io1qnpz47u2p6z74k6e85k6y5z6q27d2r2a3m4n5p",
+		FrameReceipts: []*FrameReceipt{
+			{Status: 1, GasUsed: 20000},
+			{Status: 1, GasUsed: 40000},
+			{Status: 1, GasUsed: 50000},
+			{Status: 0, GasUsed: 40000},
+		},
+	}
+	raw, err := frameRcpt.Serialize()
+	r.NoError(err)
+	var decoded Receipt
+	r.NoError(decoded.Deserialize(raw))
+	r.Equal(frameRcpt.Status, decoded.Status)
+	r.Equal(frameRcpt.GasConsumed, decoded.GasConsumed)
+	r.Equal(frameRcpt.Payer, decoded.Payer)
+	r.Len(decoded.FrameReceipts, 4)
+	r.Equal(uint64(1), decoded.FrameReceipts[2].Status)
+	r.Equal(uint64(50000), decoded.FrameReceipts[2].GasUsed)
+	r.Equal(uint64(0), decoded.FrameReceipts[3].Status)
+	r.Equal(uint64(40000), decoded.FrameReceipts[3].GasUsed)
+	r.Equal(frameRcpt.Hash(), decoded.Hash())
+	r.NotEqual(plain.Hash(), frameRcpt.Hash())
 }

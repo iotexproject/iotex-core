@@ -19,6 +19,7 @@ import (
 
 	erigonstate "github.com/erigontech/erigon/core/state"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -482,14 +483,10 @@ func TestConstantinople(t *testing.T) {
 		require.Equal(isVanuatu, chainRules.IsCancun)
 		require.Equal(isVanuatu, evmChainConfig.IsCancun(big.NewInt(int64(e.height)), evm.Context.Time))
 
-		// Prague and Verkle not yet enabled
+		// Prague enabled at Yap
 		isYap := g.IsYap(e.height)
 		require.Equal(isYap, chainRules.IsPrague)
 		require.Equal(isYap, evmChainConfig.IsPrague(big.NewInt(int64(e.height)), evm.Context.Time))
-
-		// Verkle not yet enabled
-		require.False(chainRules.IsVerkle)
-		require.False(evmChainConfig.IsVerkle(big.NewInt(int64(e.height)), evm.Context.Time))
 
 		// test basefee
 		require.Equal(new(big.Int), evm.Context.BaseFee)
@@ -854,38 +851,38 @@ func TestBlobTxKZGSunset(t *testing.T) {
 		require.True(t, db.AddressInAccessList(kzgPrecompileAddr))
 
 		// a transaction calling 0x0a directly
-		output, gasLeft, err := machine.Call(origin, kzgPrecompileAddr, input, 100000, new(uint256.Int))
+		output, gasLeft, err := machine.Call(origin, kzgPrecompileAddr, input, vm.GasBudget{ExecutionGas: 100000}, new(uint256.Int))
 		if !sunset {
 			require.NoError(t, err)
 			expected := common.FromHex("000000000000000000000000000000000000000000000000000000000000100073eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001")
 			require.Equal(t, expected, output)
-			require.Equal(t, uint64(50000), 100000-gasLeft)
+			require.Equal(t, uint64(50000), 100000-gasLeft.ExecutionGas)
 		} else {
 			// fails, and like any failing precompile burns all supplied gas
 			require.ErrorIs(t, err, ErrKZGPrecompileDisabled)
 			require.Empty(t, output)
-			require.Zero(t, gasLeft)
+			require.Zero(t, gasLeft.ExecutionGas)
 		}
 		// below the point evaluation price, both fail with out of gas
-		_, gasLeft, err = machine.Call(origin, kzgPrecompileAddr, input, 49999, new(uint256.Int))
+		_, gasLeft, err = machine.Call(origin, kzgPrecompileAddr, input, vm.GasBudget{ExecutionGas: 49999}, new(uint256.Int))
 		require.ErrorIs(t, err, vm.ErrOutOfGas)
-		require.Zero(t, gasLeft)
+		require.Zero(t, gasLeft.ExecutionGas)
 
 		results[height] = map[string]result{}
 		db.CreateAccount(contract)
 		for _, name := range []string{"CALL", "STATICCALL", "DELEGATECALL"} {
-			db.SetCode(contract, verifiers[name])
+			db.SetCode(contract, verifiers[name], tracing.CodeChangeUnspecified)
 			for _, in := range []struct {
 				name string
 				data []byte
 			}{{"valid", input}, {"invalid", badInput}, {"empty", nil}} {
 				db.Prepare(rules, origin, common.Address{}, &contract, vm.ActivePrecompiles(rules), nil)
-				output, gasLeft, err := machine.Call(origin, contract, in.data, 300000, new(uint256.Int))
+				output, gasLeft, err := machine.Call(origin, contract, in.data, vm.GasBudget{ExecutionGas: 300000}, new(uint256.Int))
 				require.NoError(t, err, name)
 				require.Len(t, output, 32, name)
 				results[height][name+"/"+in.name] = result{
 					success: new(big.Int).SetBytes(output).Sign() != 0,
-					gasUsed: 300000 - gasLeft,
+					gasUsed: 300000 - gasLeft.ExecutionGas,
 				}
 			}
 		}
@@ -893,9 +890,9 @@ func TestBlobTxKZGSunset(t *testing.T) {
 		// PUSH0, TSTORE/TLOAD, MCOPY, BLOBHASH, BLOBBASEFEE remain enabled.
 		// Return transient value 42 copied to memory[32], zero blob hash,
 		// and blob base fee 1 in three consecutive words.
-		db.SetCode(contract, common.FromHex("602a5f5d5f5c5f5260205f60205e5f496040524a60605260606020f3"))
+		db.SetCode(contract, common.FromHex("602a5f5d5f5c5f5260205f60205e5f496040524a60605260606020f3"), tracing.CodeChangeUnspecified)
 		db.Prepare(rules, origin, common.Address{}, &contract, vm.ActivePrecompiles(rules), nil)
-		output, _, err = machine.Call(origin, contract, nil, 100000, new(uint256.Int))
+		output, _, err = machine.Call(origin, contract, nil, vm.GasBudget{ExecutionGas: 100000}, new(uint256.Int))
 		require.NoError(t, err)
 		require.Len(t, output, 96)
 		require.Equal(t, int64(42), new(big.Int).SetBytes(output[:32]).Int64())
@@ -956,7 +953,7 @@ func TestTraceEVMKZGSunset(t *testing.T) {
 		require.NoError(t, err)
 		// empty input: the real precompile rejects the input length, the
 		// sunset placeholder rejects every call
-		_, _, err = machine.Call(common.BytesToAddress(identityset.Address(27).Bytes()), kzgPrecompileAddr, nil, 100000, new(uint256.Int))
+		_, _, err = machine.Call(common.BytesToAddress(identityset.Address(27).Bytes()), kzgPrecompileAddr, nil, vm.GasBudget{ExecutionGas: 100000}, new(uint256.Int))
 		require.Error(t, err)
 		if height < 6 {
 			require.NotErrorIs(t, err, ErrKZGPrecompileDisabled)

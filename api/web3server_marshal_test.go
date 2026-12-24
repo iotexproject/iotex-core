@@ -831,6 +831,7 @@ func TestBlobSiderCar(t *testing.T) {
 		require.JSONEq(`
 		{
 			"blobSidecar":{
+				"Version":0,
 				"Blobs":[],
 				"Commitments":[
 					"0x000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"

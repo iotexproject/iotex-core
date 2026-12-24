@@ -14,6 +14,7 @@ import (
 	erigonstate "github.com/erigontech/erigon/core/state"
 	"github.com/erigontech/erigon/core/types/accounts"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/holiman/uint256"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
@@ -46,7 +47,7 @@ func TestSnapshotJournalBranches(t *testing.T) {
 			t.Run(snapshotMode(erigon, async), func(t *testing.T) {
 				s := snapshotTestAdapter(t, erigon, async)
 				addr, key := common.Address{1}, common.Hash{2}
-				s.SetCode(addr, []byte{1})
+				s.SetCode(addr, []byte{1}, tracing.CodeChangeUnspecified)
 				a := s.Snapshot()
 				s.SetTransientState(addr, key, common.Hash{3})
 				s.AddSlotToAccessList(addr, key)
@@ -96,7 +97,7 @@ func TestSnapshotJournalAllocationAndLatency(t *testing.T) {
 			s := snapshotTestAdapter(t, erigon, true)
 			for i := 0; i < 32; i++ {
 				addr := common.Address{byte(i + 1)}
-				s.SetCode(addr, []byte{1, 2, 3})
+				s.SetCode(addr, []byte{1, 2, 3}, tracing.CodeChangeUnspecified)
 				for k := 0; k < 32; k++ {
 					s.AddSlotToAccessList(addr, common.Hash{byte(k)})
 				}
@@ -139,8 +140,8 @@ func TestSnapshotJournalAllocationAndLatency(t *testing.T) {
 func TestSnapshotCopiesOnlyChangedContracts(t *testing.T) {
 	s := snapshotTestAdapter(t, false, true)
 	a, b := common.Address{1}, common.Address{2}
-	s.SetCode(a, []byte{1})
-	s.SetCode(b, []byte{2})
+	s.SetCode(a, []byte{1}, tracing.CodeChangeUnspecified)
+	s.SetCode(b, []byte{2}, tracing.CodeChangeUnspecified)
 	first := s.Snapshot()
 	second := s.Snapshot()
 	require.Same(t, snapshotContract(s.contractSnapshot[first], a), snapshotContract(s.contractSnapshot[second], a))
@@ -203,7 +204,7 @@ func TestSnapshotFlushesOnlyPendingTries(t *testing.T) {
 			s.Snapshot()
 			require.Equal(t, 1, counters[0].calls)
 			require.Equal(t, 1, counters[1].calls)
-			s.SetCode(a, []byte{1})
+			s.SetCode(a, []byte{1}, tracing.CodeChangeUnspecified)
 			s.AddBalance(b, uint256.NewInt(1), 0)
 			s.Snapshot()
 			s.Snapshot()
@@ -244,7 +245,7 @@ func TestSnapshotJournalWarmWriteAllocation(t *testing.T) {
 			binary.BigEndian.PutUint64(addr[:8], uint64(i+1))
 			s.SetState(addr, common.Hash{1}, common.Hash{1})
 			s.CreateAccount(addr)
-			s.SelfDestruct6780(addr)
+			s.SelfDestruct(addr)
 			s.AddPreimage(common.BytesToHash(addr[:]), []byte{1})
 		}
 		s.Snapshot()
@@ -290,7 +291,7 @@ func TestSnapshotJournalNestedContractAndAccountReverts(t *testing.T) {
 				require.NoError(t, err)
 				a, b, c, key := common.Address{1}, common.Address{2}, common.Address{3}, common.Hash{1}
 				write := func(addr common.Address, v byte) {
-					s.SetCode(addr, []byte{v})
+					s.SetCode(addr, []byte{v}, tracing.CodeChangeUnspecified)
 					s.SetState(addr, key, common.Hash{v})
 					s.CreateAccount(addr)
 					s.AddPreimage(common.Hash{v}, []byte{v})
@@ -307,7 +308,7 @@ func TestSnapshotJournalNestedContractAndAccountReverts(t *testing.T) {
 				second := s.Snapshot()
 				write(a, 4)
 				write(c, 5)
-				s.SelfDestruct6780(b)
+				s.SelfDestruct(b)
 				s.AddPreimage(common.Hash{1}, []byte{99}) // first value wins
 				s.RevertToSnapshot(second)
 				check(a, 2)
@@ -319,7 +320,7 @@ func TestSnapshotJournalNestedContractAndAccountReverts(t *testing.T) {
 				// Branch from the reverted state and take a further snapshot.
 				write(a, 6)
 				write(c, 7)
-				s.SelfDestruct6780(c)
+				s.SelfDestruct(c)
 				branch := s.Snapshot()
 				write(a, 8)
 				root := s.cachedContract[a].SelfState().Root

@@ -727,8 +727,8 @@ func TestPQVerifierPrecompileFork(t *testing.T) {
 			// a transaction calling 0x64000B directly
 			const supplied = 1_000_000
 			call := func(in []byte, gas uint64) ([]byte, uint64, error) {
-				out, left, err := machine.Call(origin, PQVerifierPrecompileAddr, in, gas, new(uint256.Int))
-				return out, gas - left, err
+				out, left, err := machine.Call(origin, PQVerifierPrecompileAddr, in, vm.GasBudget{ExecutionGas: gas}, new(uint256.Int))
+				return out, gas - left.ExecutionGas, err
 			}
 			for _, s := range pqSpec {
 				fx := fixtures[s.algID]
@@ -778,9 +778,9 @@ func TestPQVerifierPrecompileFork(t *testing.T) {
 			price := pqMsgGas(pqMLDSA44.baseGas, len(pqTestMsg))
 			db.CreateAccount(contract)
 			run := func(code, in []byte) result {
-				db.SetCode(contract, code)
+				db.SetCode(contract, code, tracing.CodeChangeUnspecified)
 				prepare()
-				out, _, err := machine.Call(origin, contract, in, supplied, new(uint256.Int))
+				out, _, err := machine.Call(origin, contract, in, vm.GasBudget{ExecutionGas: supplied}, new(uint256.Int))
 				r.NoError(err)
 				r.Len(out, 96)
 				return result{out[:32], new(big.Int).SetBytes(out[32:64]).Sign() != 0, new(big.Int).SetBytes(out[64:]).Uint64()}
@@ -822,14 +822,14 @@ func TestPQVerifierScryptGuardTable(t *testing.T) {
 			CanTransfer: CanTransfer, Transfer: MakeTransfer}, db, &cfg, vm.Config{})
 		guard := installScryptGuard(machine, "simulate", protocol.FeatureCtx{DisableBlobAndKZG: true, EnablePQVerifierPrecompile: enabled})
 		r.NotNil(guard)
-		out, _, err := machine.Call(origin, PQVerifierPrecompileAddr, fx.frame(), 1_000_000, new(uint256.Int))
+		out, _, err := machine.Call(origin, PQVerifierPrecompileAddr, fx.frame(), vm.GasBudget{ExecutionGas: 1_000_000}, new(uint256.Int))
 		r.NoError(err)
 		if enabled {
 			r.Equal(pqWord(1), out)
 		} else {
 			r.Empty(out)
 		}
-		_, _, err = machine.Call(origin, kzgPrecompileAddr, nil, 100000, new(uint256.Int))
+		_, _, err = machine.Call(origin, kzgPrecompileAddr, nil, vm.GasBudget{ExecutionGas: 100000}, new(uint256.Int))
 		r.ErrorIs(err, ErrKZGPrecompileDisabled)
 	}
 }
@@ -868,7 +868,7 @@ func TestPQVerifierTraceEVM(t *testing.T) {
 		machine, err := newEVM(ctx, sm, elp)
 		require.NoError(t, err)
 		out, _, err := machine.Call(common.BytesToAddress(identityset.Address(27).Bytes()), PQVerifierPrecompileAddr,
-			fx.frame(), 1_000_000, new(uint256.Int))
+			fx.frame(), vm.GasBudget{ExecutionGas: 1_000_000}, new(uint256.Int))
 		require.NoError(t, err)
 		if height < fork {
 			require.Empty(t, out)

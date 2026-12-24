@@ -2,6 +2,7 @@ package evm
 
 import (
 	"context"
+	"math/big"
 	"time"
 
 	erigonchain "github.com/erigontech/erigon-lib/chain"
@@ -103,8 +104,8 @@ func (s *ErigonStateDBAdapter) AddBalance(evmAddr common.Address, v *uint256.Int
 }
 
 // SetCode set the code of the given address
-func (s *ErigonStateDBAdapter) SetCode(evmAddr common.Address, c []byte) []byte {
-	return s.StateDBAdapter.SetCode(evmAddr, c)
+func (s *ErigonStateDBAdapter) SetCode(evmAddr common.Address, c []byte, r tracing.CodeChangeReason) []byte {
+	return s.StateDBAdapter.SetCode(evmAddr, c, r)
 	// code updates for erigon will be done by Contract
 }
 
@@ -191,21 +192,11 @@ func (s *ErigonStateDBAdapter) SubRefund(r uint64) {
 }
 
 // SelfDestruct marks the given address for self-destruction
-func (s *ErigonStateDBAdapter) SelfDestruct(evmAddr common.Address) uint256.Int {
-	prev := s.StateDBAdapter.SelfDestruct(evmAddr)
+func (s *ErigonStateDBAdapter) SelfDestruct(evmAddr common.Address) {
+	s.StateDBAdapter.SelfDestruct(evmAddr)
 	if !systemcontracts.IsSystemContractAddress(libcommon.Address(evmAddr)) {
 		s.intra.Selfdestruct(libcommon.Address(evmAddr))
 	}
-	return prev
-}
-
-// SelfDestruct6780 marks the given address for self-destruction
-func (s *ErigonStateDBAdapter) SelfDestruct6780(evmAddr common.Address) (uint256.Int, bool) {
-	prev, ok := s.StateDBAdapter.SelfDestruct6780(evmAddr)
-	if !systemcontracts.IsSystemContractAddress(libcommon.Address(evmAddr)) {
-		s.intra.Selfdestruct6780(libcommon.Address(evmAddr))
-	}
-	return prev, ok
 }
 
 // AddAddressToAccessList adds the given address to the access list
@@ -274,9 +265,9 @@ func (stateDB *ErigonStateDBAdapterDryrun) GetCodeHash(evmAddr common.Address) c
 }
 
 // NewErigonRules creates a new Erigon rules
-func NewErigonRules(rules *params.Rules) *erigonchain.Rules {
+func NewErigonRules(chainID *big.Int, rules *params.Rules) *erigonchain.Rules {
 	return &erigonchain.Rules{
-		ChainID:            rules.ChainID,
+		ChainID:            chainID,
 		IsHomestead:        rules.IsHomestead,
 		IsTangerineWhistle: rules.IsByzantium,
 		IsSpuriousDragon:   rules.IsByzantium,

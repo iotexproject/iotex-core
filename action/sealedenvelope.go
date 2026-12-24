@@ -203,13 +203,17 @@ func (sealed *SealedEnvelope) loadProto(pbAct *iotextypes.Action, evmID uint32) 
 		if sigSize != 0 || len(pbAct.GetSenderPubKey()) != 0 {
 			return errors.Wrap(ErrInvalidAct, "frame tx must not carry outer ECDSA signature or public key")
 		}
-		// Enforce a canonical outer ActionCore so one FrameTx cannot produce
+		// Enforce a single canonical outer ActionCore so one FrameTx cannot produce
 		// multiple distinct protobuf serializations for gossip deduplication.
 		core := pbAct.GetCore()
-		if core.GetVersion() != 0 || core.GetNonce() != 0 || core.GetGasLimit() != 0 || core.GetGasPrice() != "" {
+		if core.GetVersion() != 0 || core.GetNonce() != 0 || core.GetGasLimit() != 0 || core.GetGasPrice() != "" ||
+			core.GetGasTipCap() != "" || core.GetGasFeeCap() != "" || core.GetTxType() != 0 ||
+			core.GetBlobTxData() != nil || len(core.GetAccessList()) != 0 || len(core.GetSetCodeAuthList()) != 0 {
 			return errors.Wrap(ErrInvalidAct, "frame tx outer core fields must be canonical zero/empty")
 		}
-		if len(core.ProtoReflect().GetUnknown()) != 0 || len(pbAct.ProtoReflect().GetUnknown()) != 0 {
+		if len(core.GetTxContainer().ProtoReflect().GetUnknown()) != 0 ||
+			len(core.ProtoReflect().GetUnknown()) != 0 ||
+			len(pbAct.ProtoReflect().GetUnknown()) != 0 {
 			return errors.Wrap(ErrInvalidAct, "frame tx must not carry unknown protobuf fields")
 		}
 		if _, ok := elp.(TxContainer); !ok {

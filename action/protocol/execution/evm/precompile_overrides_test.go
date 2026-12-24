@@ -37,16 +37,16 @@ func TestPairingSunsetAndPQVerifierCompose(t *testing.T) {
 
 	// check calls 0x08 and 0x64000B on the same EVM
 	check := func(r *require.Assertions, machine *vm.EVM, active bool) {
-		out, gasLeft, err := machine.Call(caller, ecPairing.addr, ecPairing.valid, 100000, new(uint256.Int))
+		out, gasLeft, err := machine.Call(caller, ecPairing.addr, ecPairing.valid, vm.GasBudget{ExecutionGas: 100000}, new(uint256.Int))
 		if active {
 			r.ErrorIs(err, ErrPairingPrecompileDisabled)
 			r.Empty(out)
-			r.Zero(gasLeft)
+			r.Zero(gasLeft.ExecutionGas)
 		} else {
 			r.NoError(err)
 			r.Equal(pairingWord(1), out)
 		}
-		out, _, err = machine.Call(caller, PQVerifierPrecompileAddr, frame, 1_000_000, new(uint256.Int))
+		out, _, err = machine.Call(caller, PQVerifierPrecompileAddr, frame, vm.GasBudget{ExecutionGas: 1_000_000}, new(uint256.Int))
 		r.NoError(err)
 		if active {
 			r.Equal(pqWord(1), out)

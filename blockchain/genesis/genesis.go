@@ -799,6 +799,17 @@ func (g *Genesis) validate() error {
 		len(g.SetCodeAuthorityBlackListRemoval) != 0) {
 		return errors.New("genesis: setCodeAuthorityBlackList* must not be set on mainnet, its blacklist is fixed in code")
 	}
+	if g.AtlanticBlockHeight != math.MaxUint64 {
+		if g.AtlanticBlockHeight < g.YapBlockHeight {
+			return errors.Errorf(
+				"genesis: atlanticHeight %d must not precede yapHeight %d",
+				g.AtlanticBlockHeight, g.YapBlockHeight,
+			)
+		}
+		if g.AtlanticBlockHeight == 0 {
+			return errors.New("genesis: atlanticHeight must be >= 1 so system contracts can be deployed")
+		}
+	}
 	// Everything below is IIP-59, which Zanzibar turns on -- it no longer
 	// shares ToBeEnabledBlockHeight with the other WIP features. Until that
 	// height is scheduled the era length and the contract addresses are never

@@ -13,6 +13,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
@@ -136,11 +137,11 @@ func TestPQProofVerifierAdapterLiveEVM(t *testing.T) {
 
 	// Post-fork: 0x64000B active.
 	machine, db, rules, fCtx := newTestPQContractEVM(t, true, 10)
-	db.SetCode(adapterAddr, pq.MustDecodeHex(pq.PQProofVerifierAdapterRuntimeBin))
+	db.SetCode(adapterAddr, pq.MustDecodeHex(pq.PQProofVerifierAdapterRuntimeBin), tracing.CodeChangeUnspecified)
 	db.Prepare(rules, origin, common.Address{}, &adapterAddr, activePrecompiles(rules, fCtx), nil)
 
 	callAdapter := func(in []byte) ([]byte, error) {
-		out, _, err := machine.StaticCall(origin, adapterAddr, in, 5_000_000)
+		out, _, err := machine.StaticCall(origin, adapterAddr, in, vm.GasBudget{ExecutionGas: 5_000_000})
 		return out, err
 	}
 
@@ -184,9 +185,9 @@ func TestPQProofVerifierAdapterLiveEVM(t *testing.T) {
 
 	// Pre-fork: 0x64000B disabled -> adapter fails closed (reverts because 0x64000B returns 0 bytes).
 	preMachine, preDB, preRules, preFCtx := newTestPQContractEVM(t, false, 9)
-	preDB.SetCode(adapterAddr, pq.MustDecodeHex(pq.PQProofVerifierAdapterRuntimeBin))
+	preDB.SetCode(adapterAddr, pq.MustDecodeHex(pq.PQProofVerifierAdapterRuntimeBin), tracing.CodeChangeUnspecified)
 	preDB.Prepare(preRules, origin, common.Address{}, &adapterAddr, activePrecompiles(preRules, preFCtx), nil)
-	_, _, err = preMachine.StaticCall(origin, adapterAddr, buildProofAdapterInput(mldsaKey, msgHash, pqcrypto.AlgMLDSA65, mldsaPK, mldsaSig), 5_000_000)
+	_, _, err = preMachine.StaticCall(origin, adapterAddr, buildProofAdapterInput(mldsaKey, msgHash, pqcrypto.AlgMLDSA65, mldsaPK, mldsaSig), vm.GasBudget{ExecutionGas: 5_000_000})
 	r.ErrorIs(err, vm.ErrExecutionReverted)
 }
 
@@ -253,13 +254,13 @@ func TestIoTeXPQAccountLifecycleLiveEVM(t *testing.T) {
 	sponsorAddr := common.BytesToAddress([]byte{0xa2})
 
 	machine, db, rules, fCtx := newTestPQContractEVM(t, true, blockNum)
-	db.SetCode(accountAddr, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin))
+	db.SetCode(accountAddr, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin), tracing.CodeChangeUnspecified)
 	db.Prepare(rules, sponsorAddr, common.Address{}, &accountAddr, activePrecompiles(rules, fCtx), nil)
 
 	callAs := func(caller common.Address, method string, args ...any) ([]byte, error) {
 		calldata, err := accountABI.Pack(method, args...)
 		r.NoError(err)
-		out, _, err := machine.Call(caller, accountAddr, calldata, 10_000_000, new(uint256.Int))
+		out, _, err := machine.Call(caller, accountAddr, calldata, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		return out, err
 	}
 
@@ -464,8 +465,8 @@ func TestIoTeXPQAccountDeploymentModesLiveEVM(t *testing.T) {
 	frameOpsAddr := common.BytesToAddress([]byte{0xc3})
 
 	machine, db, rules, fCtx := newTestPQContractEVM(t, true, blockNum)
-	db.SetCode(adapterAddr, pq.MustDecodeHex(pq.PQProofVerifierAdapterRuntimeBin))
-	db.SetCode(frameOpsAddr, pq.MustDecodeHex(pq.EIP8141FrameOpsRuntimeBin))
+	db.SetCode(adapterAddr, pq.MustDecodeHex(pq.PQProofVerifierAdapterRuntimeBin), tracing.CodeChangeUnspecified)
+	db.SetCode(frameOpsAddr, pq.MustDecodeHex(pq.EIP8141FrameOpsRuntimeBin), tracing.CodeChangeUnspecified)
 	db.Prepare(rules, deployer, common.Address{}, nil, activePrecompiles(rules, fCtx), nil)
 
 	packInitCodeWithVerifiers := func(verifier, frameOps common.Address, p, s keySpec, lock bool, dl uint64, sig1, sig2 []byte) []byte {
@@ -479,28 +480,28 @@ func TestIoTeXPQAccountDeploymentModesLiveEVM(t *testing.T) {
 
 	// 0. Half-configured frame validation constructor args must revert.
 	halfCfg1 := packInitCodeWithVerifiers(common.BytesToAddress([]byte{0x11}), common.Address{}, keySpec{}, keySpec{}, false, 0, nil, nil)
-	_, _, _, err := machine.Create(deployer, halfCfg1, 10_000_000, new(uint256.Int))
+	_, _, _, err := machine.Create(deployer, halfCfg1, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 	r.ErrorIs(err, vm.ErrExecutionReverted)
 	halfCfg2 := packInitCodeWithVerifiers(common.Address{}, common.BytesToAddress([]byte{0x12}), keySpec{}, keySpec{}, false, 0, nil, nil)
-	_, _, _, err = machine.Create(deployer, halfCfg2, 10_000_000, new(uint256.Int))
+	_, _, _, err = machine.Create(deployer, halfCfg2, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 	r.ErrorIs(err, vm.ErrExecutionReverted)
 
 	// 1. Singleton deployment via CREATE2 (all-zero constructor args) stays uninitialized.
 	singletonInit := packInitCodeWithVerifiers(common.Address{}, common.Address{}, keySpec{}, keySpec{}, false, 0, nil, nil)
-	_, singletonAddr, _, err := machine.Create2(deployer, singletonInit, 10_000_000, new(uint256.Int), uint256.NewInt(1))
+	_, singletonAddr, _, err := machine.Create2(deployer, singletonInit, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int), uint256.NewInt(1))
 	r.NoError(err)
 
 	// Verify validateFrame rejects non-EntryPoint caller and unconfigured frameOps.
 	valFrameData, err := accountABI.Pack("validateFrame", uint8(3))
 	r.NoError(err)
-	_, _, err = machine.Call(deployer, singletonAddr, valFrameData, 1_000_000, new(uint256.Int))
+	_, _, err = machine.Call(deployer, singletonAddr, valFrameData, vm.GasBudget{ExecutionGas: 1_000_000}, new(uint256.Int))
 	r.ErrorIs(err, vm.ErrExecutionReverted)
 	entryPoint := common.BytesToAddress([]byte{0xaa})
-	_, _, err = machine.StaticCall(entryPoint, singletonAddr, valFrameData, 1_000_000)
+	_, _, err = machine.StaticCall(entryPoint, singletonAddr, valFrameData, vm.GasBudget{ExecutionGas: 1_000_000})
 	r.ErrorIs(err, vm.ErrExecutionReverted)
 	initData, err := accountABI.Pack("isInitialized")
 	r.NoError(err)
-	out, _, err := machine.StaticCall(deployer, singletonAddr, initData, 1_000_000)
+	out, _, err := machine.StaticCall(deployer, singletonAddr, initData, vm.GasBudget{ExecutionGas: 1_000_000})
 	r.NoError(err)
 	vals, err := accountABI.Unpack("isInitialized", out)
 	r.NoError(err)
@@ -520,11 +521,11 @@ func TestIoTeXPQAccountDeploymentModesLiveEVM(t *testing.T) {
 		keySpec{},
 		false, deadline, mlSig, nil,
 	)
-	_, deployedAddr, _, err := machine.Create(deployer, nativeInit, 10_000_000, new(uint256.Int))
+	_, deployedAddr, _, err := machine.Create(deployer, nativeInit, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 	r.NoError(err)
 	r.Equal(counterfactualAddr, deployedAddr)
 
-	out, _, err = machine.StaticCall(deployer, deployedAddr, initData, 1_000_000)
+	out, _, err = machine.StaticCall(deployer, deployedAddr, initData, vm.GasBudget{ExecutionGas: 1_000_000})
 	r.NoError(err)
 	vals, err = accountABI.Unpack("isInitialized", out)
 	r.NoError(err)
@@ -546,7 +547,7 @@ func TestIoTeXPQAccountDeploymentModesLiveEVM(t *testing.T) {
 		keySpec{AlgID: pqcrypto.AlgSLHDSASHA2192s, PubKey: slhPK},
 		true, deadline, mlHybSig, slhHybSig,
 	)
-	_, deployedHybAddr, _, err := machine.Create(deployer, hybInit, 10_000_000, new(uint256.Int))
+	_, deployedHybAddr, _, err := machine.Create(deployer, hybInit, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 	r.NoError(err)
 	r.Equal(hybAddr, deployedHybAddr)
 
@@ -556,7 +557,7 @@ func TestIoTeXPQAccountDeploymentModesLiveEVM(t *testing.T) {
 		keySpec{AlgID: pqcrypto.AlgSLHDSASHA2192s, PubKey: slhPK},
 		true, deadline, slhHybSig, slhHybSig,
 	)
-	ret, _, _, err := machine.Create(deployer, badInit, 10_000_000, new(uint256.Int))
+	ret, _, _, err := machine.Create(deployer, badInit, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 	r.ErrorIs(err, vm.ErrExecutionReverted)
 	r.Equal(customErrorSelector(accountABI, "InvalidAlgorithm"), ret[:4])
 }
@@ -581,14 +582,14 @@ func TestIoTeXPQAccountSecurityInvariantsLiveEVM(t *testing.T) {
 	recipientAddr := common.BytesToAddress([]byte{0xd4})
 
 	machine, db, rules, fCtx := newTestPQContractEVM(t, true, blockNum)
-	db.SetCode(accountAddr, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin))
+	db.SetCode(accountAddr, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin), tracing.CodeChangeUnspecified)
 	db.AddBalance(accountAddr, uint256.NewInt(1_000_000), 0)
 	db.Prepare(rules, sponsorAddr, common.Address{}, &accountAddr, activePrecompiles(rules, fCtx), nil)
 
 	callAs := func(caller common.Address, method string, args ...any) ([]byte, error) {
 		calldata, err := accountABI.Pack(method, args...)
 		r.NoError(err)
-		out, _, err := machine.Call(caller, accountAddr, calldata, 10_000_000, new(uint256.Int))
+		out, _, err := machine.Call(caller, accountAddr, calldata, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		return out, err
 	}
 

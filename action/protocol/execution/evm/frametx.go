@@ -12,6 +12,7 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/tracing"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/holiman/uint256"
 	"github.com/iotexproject/iotex-address/address"
@@ -27,26 +28,27 @@ var (
 	_ vm.PendingDelegationStateDB = (*ErigonStateDBAdapter)(nil)
 )
 
-// buildCanSetDelegationHook enforces IoTeX Atlantic delegation safety rules on
-// both EIP-7851 SETSELFDELEGATE and EIP-8141 codeless default-code SET_DELEGATE:
-//   - rejects self-delegation (target == sender) and precompile targets
-//   - invokes HelperContext.CanSetDelegation to prevent accounts holding active
-//     native staking buckets, candidate roles, or unclaimed rewards from locking
-//     out native actions prior to IIP-65/66 frame dispatch channels.
+// buildCanSetDelegationHook enforces optional IoTeX delegation policy on both
+// EIP-7851 SETSELFDELEGATE and EIP-8141 default-code SET_DELEGATE. Note that
+// core target safety (zero, self, precompile, 0x81a1, and codeless targets) is
+// enforced in-protocol by go-ethereum before this hook runs.
 func buildCanSetDelegationHook(
 	ctx context.Context,
 	sr protocol.StateReader,
 	ps *Params,
 	precompiles []common.Address,
-) func(vm.StateDB, common.Address, common.Address) error {
-	return func(_ vm.StateDB, sender, target common.Address) error {
+) func(vm.StateDB, common.Address, common.Address, bool) error {
+	return func(db vm.StateDB, sender, target common.Address, isFirstLock bool) error {
 		if target == sender {
-			return vm.ErrExecutionReverted
+			return vm.ErrSelfDelegateInvalidTarget
 		}
 		if slices.Contains(precompiles, target) {
-			return vm.ErrExecutionReverted
+			return vm.ErrSelfDelegateInvalidTarget
 		}
-		if ps.helperCtx.CanSetDelegation != nil && sr != nil {
+		if db != nil && db.GetCodeSize(target) == 0 {
+			return vm.ErrSelfDelegateInvalidTarget
+		}
+		if isFirstLock && ps.helperCtx.CanSetDelegation != nil && sr != nil {
 			if err := ps.helperCtx.CanSetDelegation(ctx, sr, sender, target); err != nil {
 				return vm.ErrExecutionReverted
 			}
@@ -87,7 +89,11 @@ func ExecuteFrameTx(
 	if err != nil {
 		return nil, err
 	}
-	if ps.blkCtx.GasLimit > 0 && ps.gas > ps.blkCtx.GasLimit {
+	stateMaxGas, err := types.FrameTxMaxGasForState(ftx.Frames, ftx.Sender, stateDB.GetCodeHash)
+	if err != nil {
+		return nil, errors.Wrap(action.ErrInvalidAct, err.Error())
+	}
+	if ps.blkCtx.GasLimit > 0 && (ps.gas > ps.blkCtx.GasLimit || stateMaxGas > ps.blkCtx.GasLimit) {
 		return nil, action.ErrGasLimit
 	}
 
@@ -107,9 +113,6 @@ func ExecuteFrameTx(
 
 	res, err := vm.ExecuteFrameTx(evm, ftx, precompiles, vm.FrameExecConfig{
 		SkipCoinbaseFeeCredit: true,
-		CanSetDelegation: func(sender, target common.Address) error {
-			return ps.context.CanSetDelegation(stateDB, sender, target)
-		},
 	})
 	if err != nil {
 		return nil, err
@@ -133,7 +136,7 @@ func ExecuteFrameTx(
 		stateDB.AddBalance(res.Payer, totalFeeU256, tracing.BalanceIncreaseGasReturn)
 	}
 
-	stateDB.Finalise(true)
+	stateDB.Finalise(rules)
 	if err := stateDB.CommitContracts(); err != nil {
 		return nil, errors.Wrap(err, "failed to commit frame tx contracts to underlying db")
 	}
@@ -162,12 +165,25 @@ func ExecuteFrameTx(
 		effGasPrice = new(big.Int).Div(totalFee, new(big.Int).SetUint64(res.UsedGas))
 	}
 
+	payerIoAddr, err := address.FromBytes(res.Payer.Bytes())
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to convert frame payer address")
+	}
+	frameReceipts := make([]*action.FrameReceipt, len(res.FrameReceipts))
+	for i, fr := range res.FrameReceipts {
+		frameReceipts[i] = &action.FrameReceipt{
+			Status:  fr.Status,
+			GasUsed: fr.GasUsed,
+		}
+	}
 	receipt := &action.Receipt{
 		GasConsumed:       res.UsedGas,
 		BlockHeight:       ps.blkCtx.BlockHeight,
 		ActionHash:        ps.actionCtx.ActionHash,
 		Status:            status,
 		EffectiveGasPrice: effGasPrice,
+		Payer:             payerIoAddr.String(),
+		FrameReceipts:     frameReceipts,
 	}
 	receipt.AddLogs(stateDB.Logs()...).AddTransactionLogs(depositLogs...)
 	receipt.AddTransactionLogs(stateDB.TransactionLogs()...)

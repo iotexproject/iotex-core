@@ -15,6 +15,7 @@ import (
 	libcommon "github.com/erigontech/erigon-lib/common"
 	erigonstate "github.com/erigontech/erigon/core/state"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
@@ -212,7 +213,7 @@ func TestErigonIncarnationForkGateAndSnapshotRollback(t *testing.T) {
 	preBase, err := NewStateDBAdapter(preSM, 5, hash.Hash256{0x10})
 	r.NoError(err)
 	preErigon := NewErigonStateDBAdapter(preBase, preIntra)
-	preErigon.SetCode(eoa, delegation)
+	preErigon.SetCode(eoa, delegation, tracing.CodeChangeUnspecified)
 	r.Equal(uint64(0), preIntra.GetIncarnation(libcommon.Address(eoa)))
 
 	// Post-Atlantic (enableHegotaPQ = true): SetCode bumps incarnation 0 -> 1,
@@ -225,7 +226,7 @@ func TestErigonIncarnationForkGateAndSnapshotRollback(t *testing.T) {
 	postErigon := NewErigonStateDBAdapter(postBase, postIntra)
 
 	snap := postErigon.Snapshot()
-	postErigon.SetCode(eoa, delegation)
+	postErigon.SetCode(eoa, delegation, tracing.CodeChangeUnspecified)
 	r.Equal(uint64(1), postIntra.GetIncarnation(libcommon.Address(eoa)))
 	r.Equal(delegation, postErigon.GetCode(eoa))
 

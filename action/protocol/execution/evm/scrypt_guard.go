@@ -74,6 +74,8 @@ type scryptGuard struct {
 	tripped bool
 }
 
+func (g *scryptGuard) Name() string { return g.inner.Name() }
+
 func (g *scryptGuard) RequiredGas(input []byte) uint64 { return g.inner.RequiredGas(input) }
 
 func (g *scryptGuard) Run(input []byte) ([]byte, error) {

@@ -1155,15 +1155,15 @@ func newStructLogTracer(cfg *logger.Config, abort func(error)) *tracers.Tracer {
 	var (
 		// hooks run on the goroutine executing the EVM, so no synchronization
 		// is needed
-		steps     int
-		inSysCall bool
-		aborted   bool
-		onOpcode  = hooks.OnOpcode
-		sysStart  = hooks.OnSystemCallStartV2
-		sysEnd    = hooks.OnSystemCallEnd
+		steps      int
+		inSysCall  bool
+		aborted    bool
+		onOpcode   = hooks.OnOpcode
+		onOpcodeV2 = hooks.OnOpcodeV2
+		sysStart   = hooks.OnSystemCallStartV2
+		sysEnd     = hooks.OnSystemCallEnd
 	)
-	hooks.OnOpcode = func(pc uint64, op byte, gas, cost uint64, scope tracing.OpContext, rData []byte, depth int, err error) {
-		onOpcode(pc, op, gas, cost, scope, rData, depth, err)
+	recordStep := func() {
 		// the logger does not record opcodes run inside a system call
 		if inSysCall || aborted {
 			return
@@ -1171,6 +1171,18 @@ func newStructLogTracer(cfg *logger.Config, abort func(error)) *tracers.Tracer {
 		if steps++; steps > limit/minStructLogEntry {
 			aborted = true
 			abort(errors.Wrapf(errTraceOutputLimit, "limit %d bytes", limit))
+		}
+	}
+	if onOpcode != nil {
+		hooks.OnOpcode = func(pc uint64, op byte, gas, cost uint64, scope tracing.OpContext, rData []byte, depth int, err error) {
+			onOpcode(pc, op, gas, cost, scope, rData, depth, err)
+			recordStep()
+		}
+	}
+	if onOpcodeV2 != nil {
+		hooks.OnOpcodeV2 = func(pc uint64, op byte, gas tracing.Gas, cost tracing.OpCost, scope tracing.OpContext, rData []byte, depth int, err error) {
+			onOpcodeV2(pc, op, gas, cost, scope, rData, depth, err)
+			recordStep()
 		}
 	}
 	hooks.OnSystemCallStartV2 = func(env *tracing.VMContext) {
@@ -1322,57 +1334,84 @@ func wrapNativeTracerWithBudget(t *tracers.Tracer, tracerName string, config jso
 			}
 		}
 	}
+	if hook := hooks.OnTxEndV2; hook != nil {
+		hooks.OnTxEndV2 = func(receipt *types.Receipt, usage *tracing.TxGasUsage, err error) {
+			if !aborted {
+				hook(receipt, usage, err)
+			}
+		}
+	}
+	chargeEnter := func(depth int, typ byte, input []byte) bool {
+		currentDepth = depth
+		cost := 256 + depth*16 + 2*len(input)
+		if is4byte {
+			// 4byteTracer retains one counter per call-type (selector, size)
+			// key; precompile calls are dropped by the tracer, and charging
+			// them is a bounded overestimate. A new key costs a slot in the
+			// tracer's map[string]int, its key string and a slot in
+			// fourByteSeen; maps can be twice as large as their entries.
+			cost = 0
+			if op := vm.OpCode(typ); len(input) >= 4 &&
+				(op == vm.CALL || op == vm.CALLCODE || op == vm.DELEGATECALL || op == vm.STATICCALL) {
+				key := fourByteKey{[4]byte(input[:4]), len(input) - 4}
+				if _, ok := fourByteSeen[key]; !ok {
+					if !charge(128) {
+						return false
+					}
+					fourByteSeen[key] = struct{}{}
+				}
+			}
+		} else if isCall && onlyTopCall && depth != 0 {
+			cost = 0
+		} else if tracerName == "prestateTracer" {
+			// Prestate retains accounts and slots, not call input.
+			cost = 256 + depth*16
+		}
+		return charge(cost)
+	}
 	if hook := hooks.OnEnter; hook != nil {
 		hooks.OnEnter = func(depth int, typ byte, from, to common.Address, input []byte, gas uint64, value *big.Int) {
-			currentDepth = depth
-			cost := 256 + depth*16 + 2*len(input)
-			if is4byte {
-				// 4byteTracer retains one counter per call-type (selector, size)
-				// key; precompile calls are dropped by the tracer, and charging
-				// them is a bounded overestimate. A new key costs a slot in the
-				// tracer's map[string]int, its key string and a slot in
-				// fourByteSeen; maps can be twice as large as their entries.
-				cost = 0
-				if op := vm.OpCode(typ); len(input) >= 4 &&
-					(op == vm.CALL || op == vm.CALLCODE || op == vm.DELEGATECALL || op == vm.STATICCALL) {
-					key := fourByteKey{[4]byte(input[:4]), len(input) - 4}
-					if _, ok := fourByteSeen[key]; !ok {
-						if !charge(128) {
-							return
-						}
-						fourByteSeen[key] = struct{}{}
-					}
-				}
-			} else if isCall && onlyTopCall && depth != 0 {
-				cost = 0
-			} else if tracerName == "prestateTracer" {
-				// Prestate retains accounts and slots, not call input.
-				cost = 256 + depth*16
-			}
-			if charge(cost) {
+			if chargeEnter(depth, typ, input) {
 				hook(depth, typ, from, to, input, gas, value)
 			}
 		}
 	}
+	if hook := hooks.OnEnterV2; hook != nil {
+		hooks.OnEnterV2 = func(depth int, typ byte, from, to common.Address, input []byte, gas tracing.Gas, value *big.Int) {
+			if chargeEnter(depth, typ, input) {
+				hook(depth, typ, from, to, input, gas, value)
+			}
+		}
+	}
+	chargeExit := func(depth int, output []byte) bool {
+		if depth > 0 {
+			currentDepth = depth - 1
+		} else {
+			currentDepth = 0
+		}
+		cost := 2 * len(output)
+		if is4byte || (isCall && onlyTopCall && depth != 0) {
+			cost = 0
+		}
+		if depth == 0 {
+			// The top-level output replaces the previous one: charge only growth.
+			full := cost
+			cost = max(full-topExit, 0)
+			topExit = max(topExit, full)
+		}
+		return charge(cost)
+	}
 	if hook := hooks.OnExit; hook != nil {
 		hooks.OnExit = func(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
-			if depth > 0 {
-				currentDepth = depth - 1
-			} else {
-				currentDepth = 0
-			}
-			cost := 2 * len(output)
-			if is4byte || (isCall && onlyTopCall && depth != 0) {
-				cost = 0
-			}
-			if depth == 0 {
-				// The top-level output replaces the previous one: charge only growth.
-				full := cost
-				cost = max(full-topExit, 0)
-				topExit = max(topExit, full)
-			}
-			if charge(cost) {
+			if chargeExit(depth, output) {
 				hook(depth, output, gasUsed, err, reverted)
+			}
+		}
+	}
+	if hook := hooks.OnExitV2; hook != nil {
+		hooks.OnExitV2 = func(depth int, output []byte, gasLeft tracing.Gas, err error, reverted bool) {
+			if chargeExit(depth, output) {
+				hook(depth, output, gasLeft, err, reverted)
 			}
 		}
 	}
@@ -1391,6 +1430,13 @@ func wrapNativeTracerWithBudget(t *tracers.Tracer, tracerName string, config jso
 		hooks.OnCodeChange = func(addr common.Address, prevHash common.Hash, prev []byte, hash common.Hash, code []byte) {
 			if charge(0) && (disableCode || charge(2*len(code))) {
 				hook(addr, prevHash, prev, hash, code)
+			}
+		}
+	}
+	if hook := hooks.OnCodeChangeV2; hook != nil {
+		hooks.OnCodeChangeV2 = func(addr common.Address, prevHash common.Hash, prev []byte, hash common.Hash, code []byte, reason tracing.CodeChangeReason) {
+			if charge(0) && (disableCode || charge(2*len(code))) {
+				hook(addr, prevHash, prev, hash, code, reason)
 			}
 		}
 	}

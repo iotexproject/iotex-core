@@ -105,6 +105,9 @@ func (v *GenericValidator) Validate(ctx context.Context, selp *action.SealedEnve
 			if selp.HasBlob() {
 				return errors.Wrapf(action.ErrInvalidAct, "blob hashes are not allowed in FrameTxType")
 			}
+			if bcCtx, ok := GetBlockchainCtx(ctx); ok && bcCtx.ChainID != 0 && selp.ChainID() != bcCtx.ChainID {
+				return errors.Wrapf(action.ErrInvalidAct, "frame tx outer chainID %d does not match chain %d", selp.ChainID(), bcCtx.ChainID)
+			}
 		}
 		if selp.TxType() == action.SetCodeTxType {
 			if featureCtx.PrePectraEVM {

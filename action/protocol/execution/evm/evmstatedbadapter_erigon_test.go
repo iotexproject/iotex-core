@@ -9,6 +9,7 @@ import (
 	erigonstate "github.com/erigontech/erigon/core/state"
 	"github.com/erigontech/erigon/core/types/accounts"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/params"
@@ -42,8 +43,8 @@ func TestErigonSelfDestruct6780Interface(t *testing.T) {
 	var statedb vm.StateDB = adapter
 	statedb.CreateAccount(_c1)
 	intra.SetBalance(libcommon.Address(_c1), uint256.NewInt(25))
-	_, removed := statedb.SelfDestruct6780(_c1)
-	require.True(t, removed)
+	require.True(t, statedb.IsNewContract(_c1))
+	statedb.SelfDestruct(_c1)
 	require.True(t, base.HasSelfDestructed(_c1))
 	require.True(t, intra.GetBalance(libcommon.Address(_c1)).IsZero())
 	require.NoError(t, intra.Error())
@@ -87,11 +88,11 @@ func TestErigonSystemContractMutations(t *testing.T) {
 					adapter.SelfDestruct(evmAddr)
 					require.True(t, base.HasSelfDestructed(evmAddr))
 				case "SelfDestruct6780":
-					_, removed := adapter.SelfDestruct6780(evmAddr)
-					require.True(t, removed)
+					require.True(t, adapter.IsNewContract(evmAddr))
+					adapter.SelfDestruct(evmAddr)
 					require.True(t, base.HasSelfDestructed(evmAddr))
 				case "SetCode":
-					adapter.SetCode(evmAddr, newCode)
+					adapter.SetCode(evmAddr, newCode, tracing.CodeChangeUnspecified)
 					require.Equal(t, newCode, base.GetCode(evmAddr))
 				case "SetState":
 					adapter.SetState(evmAddr, common.Hash(key), newValue)
