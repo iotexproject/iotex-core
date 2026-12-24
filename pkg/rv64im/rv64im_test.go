@@ -233,8 +233,14 @@ func TestJumpsAndRegisters(t *testing.T) {
 			t.Fatalf("initial x%d: %+v", r, result)
 		}
 	}
+	// RISC-V HINT encodings (rd == x0 with non-NOP ADDI) must trap per IIP-67 §3.2(2).
 	code = codeOf(ri(0x13, 0, 0, 0, 99), st(3, 12, 0, 0), ri(0x13, 10, 0, 0, 1), 0x73)
-	if got = Execute(code, rawFrame(SelectorHash), 1000000); !got.Success || got.Output != [32]byte{} {
+	if got = Execute(code, rawFrame(SelectorHash), 1000000); got.Trap != ErrIllegalInstruction || got.Success {
+		t.Fatal(got)
+	}
+	// Canonical NOP (ADDI x0, x0, 0 = 0x00000013) remains legal and x0 stays 0.
+	code = codeOf(0x00000013, st(3, 12, 0, 0), ri(0x13, 10, 0, 0, 1), 0x73)
+	if got = Execute(code, rawFrame(SelectorHash), 1000000); !got.Success || !got.Valid || got.Output != [32]byte{} {
 		t.Fatal(got)
 	}
 }
@@ -344,11 +350,21 @@ func TestIllegalInstructions(t *testing.T) {
 			t.Fatalf("%08x: %+v", w, got)
 		}
 	}
-	// Arbitrary fence fields are ignored; FENCE.I is excluded above.
-	for _, w := range []uint32{0xf, 0xffff8f8f} {
+	// FENCE (0x0f) and non-NOP RISC-V HINT encodings (rd == 0 on ALU/LUI/AUIPC)
+	// must trap with ErrIllegalInstruction per IIP-67 §3.2(2).
+	for _, w := range []uint32{
+		0xf, 0xffff8f8f,
+		ri(0x13, 0, 0, 0, 1),     // ADDI x0, x0, 1 (HINT)
+		ri(0x13, 0, 1, 5, 1),     // SLLI x0, x5, 1 (HINT)
+		ri(0x1b, 0, 0, 5, 1),     // ADDIW x0, x5, 1 (HINT)
+		rr(0x33, 0, 0, 5, 6, 0),  // ADD x0, x5, x6 (HINT)
+		rr(0x3b, 0, 0, 5, 6, 0),  // ADDW x0, x5, x6 (HINT)
+		0x00001037,               // LUI x0, 1 (HINT)
+		0x00001017,               // AUIPC x0, 1 (HINT)
+	} {
 		code := codeOf(w, ri(0x13, 10, 0, 0, 1), 0x73)
-		if got := Execute(code, nil, 1000000); !got.Success {
-			t.Fatal(got)
+		if got := Execute(code, nil, 1000000); got.Trap != ErrIllegalInstruction || got.Success {
+			t.Fatalf("%08x: %+v", w, got)
 		}
 	}
 	code := codeOf(ri(0x13, 17, 0, 0, 1), 0x73)
@@ -447,12 +463,15 @@ func TestExit(t *testing.T) {
 				}
 				continue
 			}
-			hash := len(frame) >= 8 && binary.LittleEndian.Uint64(frame) == SelectorHash
-			if !got.Success || got.Valid != (hash || exit == 1) || got.Trap != nil {
+			// IIP-67 §3.2(3): Valid is strictly determined by a0 == 1 regardless of
+			// frame[0..8], and Output is copied from DataBaseAddr iff Valid is true.
+			// Never override Valid=true when frame[0..8] == SelectorHash.
+			wantValid := exit == 1
+			if !got.Success || got.Valid != wantValid || got.Trap != nil {
 				t.Fatal(got)
 			}
 			want := [32]byte{}
-			if hash {
+			if wantValid {
 				want[0] = 123
 			}
 			if got.Output != want {

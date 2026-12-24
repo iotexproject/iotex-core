@@ -126,6 +126,8 @@ type CallContext struct {
 	ReadOnly    bool
 	HasGasLimit bool
 	GasLimit    uint64
+	CallDepth   int
+	BreakLane   bool
 	Budget      *SandboxBudget
 	CallGuard   *SandboxCallGuard
 }
@@ -293,15 +295,73 @@ func MaxSandboxGasPerBlockForChain(chainID uint64, isBunkerNet bool) uint64 {
 	return rv64im.MaxSandboxGasPerBlockMainnet
 }
 
-// SandboxBudget deterministically enforces an aggregate per-block sandbox gas cap.
+const (
+	// GasSettleReserve is the mandatory EVM gas retained during revealBreak so a
+	// failing sandbox execution cannot cause top-level OOG rollback of the 10%
+	// failed-reveal slash and 12-block cooldown (IIP-67 §4.3).
+	GasSettleReserve           uint64 = 250000
+	FailedRevealCooldownBlocks uint64 = 12
+	// MaxPubKeyBytesPerBlock caps fresh PubKey-ID cache storage writes per block (64 KiB, IIP-67 §3.5).
+	MaxPubKeyBytesPerBlock uint64 = 65536
+)
+
+// SandboxBudget deterministically enforces an aggregate per-block sandbox gas cap
+// with an optional reserved break-evidence lane (IIP-67 §3.2(5)):
+//   - Ordinary traffic is bounded by ordinaryLimit (100M on BunkerNet) and can
+//     never consume reservedBreakLimit (50M on BunkerNet).
+//   - Break-evidence calls (revealBreak, proveHashCollision, LightClientRegistry.submitFraudProof)
+//     draw from reservedBreakLimit first and may spill into unused ordinary pool up to limit (150M).
 type SandboxBudget struct {
-	mu    sync.Mutex
-	limit uint64
-	used  uint64
+	mu                 sync.Mutex
+	limit              uint64
+	ordinaryLimit      uint64
+	reservedBreakLimit uint64
+	ordinaryUsed       uint64
+	breakUsed          uint64
+	pubKeyBytesUsed    uint64
+}
+
+// TryReservePubKeyBytes enforces the per-block 64 KiB PubKey-ID write cap (IIP-67 §3.5).
+func (b *SandboxBudget) TryReservePubKeyBytes(n uint64) bool {
+	if b == nil {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if n > MaxPubKeyBytesPerBlock || b.pubKeyBytesUsed > MaxPubKeyBytesPerBlock-n {
+		return false
+	}
+	b.pubKeyBytesUsed += n
+	return true
+}
+
+// PubKeyBytesUsed returns aggregate fresh PubKey-ID bytes stored in this block.
+func (b *SandboxBudget) PubKeyBytesUsed() uint64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.pubKeyBytesUsed
 }
 
 func NewSandboxBudget(limit uint64) *SandboxBudget {
-	return &SandboxBudget{limit: limit}
+	return &SandboxBudget{limit: limit, ordinaryLimit: limit}
+}
+
+func NewTwoLaneSandboxBudget(ordinaryLimit, reservedBreakLimit uint64) *SandboxBudget {
+	return &SandboxBudget{
+		limit:              ordinaryLimit + reservedBreakLimit,
+		ordinaryLimit:      ordinaryLimit,
+		reservedBreakLimit: reservedBreakLimit,
+	}
+}
+
+func NewBunkerNetTwoLaneSandboxBudget() *SandboxBudget {
+	return NewTwoLaneSandboxBudget(
+		rv64im.OrdinarySandboxGasPerBlockBunkerNet,
+		rv64im.ReservedBreakSandboxGasPerBlockBunkerNet,
+	)
 }
 
 func (b *SandboxBudget) Limit() uint64 {
@@ -313,25 +373,59 @@ func (b *SandboxBudget) Limit() uint64 {
 	return b.limit
 }
 
+func (b *SandboxBudget) OrdinaryLimit() uint64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.ordinaryLimit
+}
+
+func (b *SandboxBudget) ReservedBreakLimit() uint64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.reservedBreakLimit
+}
+
 func (b *SandboxBudget) Used() uint64 {
 	if b == nil {
 		return 0
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.used
+	return b.ordinaryUsed + b.breakUsed
 }
 
 func (b *SandboxBudget) Remaining() uint64 {
+	return b.RemainingFor(false)
+}
+
+func (b *SandboxBudget) RemainingFor(breakLane bool) uint64 {
 	if b == nil {
 		return 0
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.used >= b.limit {
+	total := b.ordinaryUsed + b.breakUsed
+	if total >= b.limit {
 		return 0
 	}
-	return b.limit - b.used
+	totalRem := b.limit - total
+	if breakLane {
+		return totalRem
+	}
+	if b.ordinaryUsed >= b.ordinaryLimit {
+		return 0
+	}
+	ordRem := b.ordinaryLimit - b.ordinaryUsed
+	if ordRem < totalRem {
+		return ordRem
+	}
+	return totalRem
 }
 
 func (b *SandboxBudget) Snapshot() uint64 {
@@ -347,33 +441,63 @@ func (b *SandboxBudget) Restore(used uint64) {
 	if used > b.limit {
 		used = b.limit
 	}
-	b.used = used
+	if used <= b.ordinaryLimit {
+		b.ordinaryUsed = used
+		b.breakUsed = 0
+	} else {
+		b.ordinaryUsed = b.ordinaryLimit
+		b.breakUsed = used - b.ordinaryLimit
+	}
 }
 
 func (b *SandboxBudget) TryReserve(ceiling uint64) bool {
+	return b.TryReserveLane(ceiling, false)
+}
+
+func (b *SandboxBudget) TryReserveLane(ceiling uint64, breakLane bool) bool {
 	if b == nil {
 		return true
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if ceiling > b.limit || b.used > b.limit-ceiling {
+	total := b.ordinaryUsed + b.breakUsed
+	if ceiling > b.limit || total > b.limit-ceiling {
 		return false
 	}
-	b.used += ceiling
+	if breakLane {
+		b.breakUsed += ceiling
+		return true
+	}
+	if ceiling > b.ordinaryLimit || b.ordinaryUsed > b.ordinaryLimit-ceiling {
+		return false
+	}
+	b.ordinaryUsed += ceiling
 	return true
 }
 
 func (b *SandboxBudget) Refund(unused uint64) {
+	b.RefundLane(unused, false)
+}
+
+func (b *SandboxBudget) RefundLane(unused uint64, breakLane bool) {
 	if b == nil || unused == 0 {
 		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if unused >= b.used {
-		b.used = 0
+	if breakLane {
+		if unused >= b.breakUsed {
+			b.breakUsed = 0
+		} else {
+			b.breakUsed -= unused
+		}
 		return
 	}
-	b.used -= unused
+	if unused >= b.ordinaryUsed {
+		b.ordinaryUsed = 0
+	} else {
+		b.ordinaryUsed -= unused
+	}
 }
 
 type transcriptKind uint8
@@ -405,6 +529,7 @@ type SandboxCallGuard struct {
 type execLimiter struct {
 	guard         *SandboxCallGuard
 	budget        *SandboxBudget
+	breakLane     bool
 	hasLimit      bool
 	remainingCall uint64
 	callLimit     uint64
@@ -482,7 +607,7 @@ func (l *execLimiter) consumeFixed(cost uint64) error {
 	if !l.canAffordFixed(cost) {
 		return rv64im.ErrOutOfGas
 	}
-	if l.budget != nil && !l.budget.TryReserve(cost) {
+	if l.budget != nil && !l.budget.TryReserveLane(cost, l.breakLane) {
 		l.budgetErr = ErrOutOfBudget
 		return ErrOutOfBudget
 	}
@@ -581,7 +706,7 @@ func runSandboxMetered(lim *execLimiter, code, frame []byte, naturalCap uint64, 
 	}
 	budgetCapped := false
 	if lim != nil && lim.budget != nil {
-		rem := lim.budget.Remaining()
+		rem := lim.budget.RemainingFor(lim.breakLane)
 		if rem < floorGas || rem == 0 {
 			lim.budgetErr = ErrOutOfBudget
 			res := rv64im.Result{GasUsed: floorGas, Trap: ErrOutOfBudget}
@@ -592,7 +717,7 @@ func runSandboxMetered(lim *execLimiter, code, frame []byte, naturalCap uint64, 
 			execCap = rem
 			budgetCapped = true
 		}
-		if !lim.budget.TryReserve(execCap) {
+		if !lim.budget.TryReserveLane(execCap, lim.breakLane) {
 			lim.budgetErr = ErrOutOfBudget
 			res := rv64im.Result{GasUsed: floorGas, Trap: ErrOutOfBudget}
 			lim.record(transcriptRV64IM, tKey, res)
@@ -603,7 +728,7 @@ func runSandboxMetered(lim *execLimiter, code, frame []byte, naturalCap uint64, 
 	if lim != nil && lim.budget != nil {
 		used := min(res.GasUsed, execCap)
 		if execCap > used {
-			lim.budget.Refund(execCap - used)
+			lim.budget.RefundLane(execCap-used, lim.breakLane)
 		}
 	}
 	if lim != nil && lim.hasLimit {

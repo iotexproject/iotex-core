@@ -626,13 +626,30 @@ func TestBunkerNetHubAndSubnetsLiveE2E(t *testing.T) {
 	forgedB, err := subnet.ForgeCanaryWeakQC(canaryHdrB)
 	r.NoError(err)
 
-	_, err = subnet.SubmitFraudProof(ctx, hub.client, redTeamKey, registryAddr, canaryHdrA, forgedA, canaryHdrB, forgedB)
-	r.NoError(err, "1-tx Red-Team Fraud Proof against Canary-Weak must succeed on live Hub")
+	// Front-run-proof Commit -> wait 2 Hub blocks -> Reveal Fraud Proof to claim live 50 IOTX bounty!
+	salt := sha256.Sum256([]byte("live-red-team-commit-salt"))
+	commitHash, err := subnet.ComputeFraudProofCommitHash(ctx, hub.client, registryAddr, redTeamAddr, canaryHdrA, forgedA, canaryHdrB, forgedB, salt)
+	r.NoError(err)
+	commitRcpt, err := subnet.CommitFraudProof(ctx, hub.client, redTeamKey, registryAddr, canaryID, commitHash)
+	r.NoError(err, "commitFraudProof against Canary-Weak must succeed on live Hub")
+
+	targetBlk := commitRcpt.BlockNumber.Uint64() + 2
+	for {
+		curBlk, berr := hub.client.Eth.BlockNumber(ctx)
+		r.NoError(berr)
+		if curBlk >= targetBlk {
+			break
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	_, err = subnet.RevealFraudProof(ctx, hub.client, redTeamKey, registryAddr, canaryHdrA, forgedA, canaryHdrB, forgedB, salt)
+	r.NoError(err, "revealFraudProof against Canary-Weak must succeed on live Hub")
 
 	redBalAfter, err := hub.client.Eth.BalanceAt(ctx, redTeamAddr, nil)
 	r.NoError(err)
-	// Red-teamer started with 100 IOTX and won 50 IOTX bounty (net of tiny gas fee) -> > 149 IOTX!
-	r.Greater(redBalAfter.Cmp(new(big.Int).Add(redBalBefore, unit.ConvertIotxToRau(49))), 0, "Red-teamer must receive live 50 IOTX bounty payout!")
+	// Red-teamer started with 100 IOTX and won 50 IOTX bounty (net of commit + reveal gas fees) -> > 45 IOTX net gain!
+	r.Greater(redBalAfter.Cmp(new(big.Int).Add(redBalBefore, unit.ConvertIotxToRau(45))), 0, "Red-teamer must receive live 50 IOTX bounty payout!")
 
 	// =========================================================================
 	// PART 5: PRINT LIVE ON-CHAIN CONSENSUS ARENA SCORECARD FROM HUB

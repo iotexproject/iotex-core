@@ -16,15 +16,31 @@ import (
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/holiman/uint256"
 
 	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet"
 )
 
 type (
-	delegateSnapshotCtxKey struct{}
-	governanceAuthCtxKey   struct{}
-	sandboxBudgetCtxKey    struct{}
+	delegateSnapshotCtxKey    struct{}
+	governanceAuthCtxKey      struct{}
+	sandboxBudgetCtxKey       struct{}
+	lightClientRegistryCtxKey struct{}
+)
+
+var (
+	// Break-lane fraud-proof selectors on LightClientRegistry (IIP-67 §6.4 / §3.3).
+	selSubmitFraudProof = func() [4]byte {
+		var s [4]byte
+		copy(s[:], crypto.Keccak256([]byte("submitFraudProof(uint32,uint64,uint64,bytes32,bytes32,uint64,bytes,uint64,bytes32,bytes32,uint64,bytes)"))[:4])
+		return s
+	}()
+	selRevealFraudProof = func() [4]byte {
+		var s [4]byte
+		copy(s[:], crypto.Keccak256([]byte("revealFraudProof(uint32,uint64,uint64,bytes32,bytes32,uint64,bytes,uint64,bytes32,bytes32,uint64,bytes,bytes32)"))[:4])
+		return s
+	}()
 )
 
 // DelegateSnapshotFunc provides the epoch-start 24-delegate snapshot to 0x670001.
@@ -46,6 +62,22 @@ func WithGovernanceAuth(ctx context.Context, fn GovernanceAuthFunc) context.Cont
 // WithSandboxBudget attaches a deterministic block-scoped sandbox gas budget to ctx.
 func WithSandboxBudget(ctx context.Context, budget *bunkernet.SandboxBudget) context.Context {
 	return context.WithValue(ctx, sandboxBudgetCtxKey{}, budget)
+}
+
+// WithLightClientRegistryAddr attaches the canonical LightClientRegistry contract
+// address so calls to 0x67000C during submitFraudProof/revealFraudProof draw from
+// the 50M reserved break-lane sandbox budget (IIP-67 §3.3).
+func WithLightClientRegistryAddr(ctx context.Context, addr common.Address) context.Context {
+	return context.WithValue(ctx, lightClientRegistryCtxKey{}, addr)
+}
+
+// GetLightClientRegistryAddr retrieves the canonical LightClientRegistry address from ctx.
+func GetLightClientRegistryAddr(ctx context.Context) (common.Address, bool) {
+	if ctx == nil {
+		return common.Address{}, false
+	}
+	addr, ok := ctx.Value(lightClientRegistryCtxKey{}).(common.Address)
+	return addr, ok && addr != (common.Address{})
 }
 
 // GetSandboxBudget retrieves the block-scoped sandbox gas budget from ctx, if present.
@@ -97,13 +129,16 @@ func wrapBunkerNetPrecompileResult(out []byte, err error) ([]byte, error) {
 // evmCallFrame records the active EVM call frame metadata for stateful
 // BunkerNet precompiles (0x670001 CipherRegistry, 0x670002 BountyVaultRegistry).
 type evmCallFrame struct {
-	op       vm.OpCode
-	caller   common.Address
-	to       common.Address
-	value    *big.Int
-	gas      uint64
-	readOnly bool
-	depth    int
+	op          vm.OpCode
+	caller      common.Address
+	to          common.Address
+	value       *big.Int
+	gas         uint64
+	readOnly    bool
+	depth       int
+	tracked     bool
+	hasSelector bool
+	selector    [4]byte
 }
 
 func (f evmCallFrame) isUnsupportedStatefulCall() bool {
@@ -115,7 +150,7 @@ type evmCallTracker struct {
 	origin common.Address
 }
 
-func (t *evmCallTracker) push(depth int, typ byte, from, to common.Address, gas uint64, value *big.Int) {
+func (t *evmCallTracker) push(depth int, typ byte, from, to common.Address, input []byte, gas uint64, value *big.Int) {
 	ro := vm.OpCode(typ) == vm.STATICCALL
 	if len(t.frames) > 0 && t.frames[len(t.frames)-1].readOnly {
 		ro = true
@@ -126,14 +161,22 @@ func (t *evmCallTracker) push(depth int, typ byte, from, to common.Address, gas 
 	} else {
 		val = big.NewInt(0)
 	}
+	var sel [4]byte
+	hasSel := len(input) >= 4
+	if hasSel {
+		copy(sel[:], input[:4])
+	}
 	t.frames = append(t.frames, evmCallFrame{
-		op:       vm.OpCode(typ),
-		caller:   from,
-		to:       to,
-		value:    val,
-		gas:      gas,
-		readOnly: ro,
-		depth:    depth,
+		op:          vm.OpCode(typ),
+		caller:      from,
+		to:          to,
+		value:       val,
+		gas:         gas,
+		readOnly:    ro,
+		depth:       depth,
+		tracked:     true,
+		hasSelector: hasSel,
+		selector:    sel,
 	})
 }
 
@@ -154,6 +197,19 @@ func (t *evmCallTracker) current(fallbackTo common.Address) evmCallFrame {
 	}
 }
 
+// isFraudProofBreakLane reports whether the current 0x67000C call was invoked
+// directly from LightClientRegistry's submitFraudProof or revealFraudProof.
+func (t *evmCallTracker) isFraudProofBreakLane(registryAddr common.Address) bool {
+	if registryAddr == (common.Address{}) || len(t.frames) < 2 {
+		return false
+	}
+	parent := t.frames[len(t.frames)-2]
+	if parent.to != registryAddr || !parent.hasSelector {
+		return false
+	}
+	return parent.selector == selSubmitFraudProof || parent.selector == selRevealFraudProof
+}
+
 func (t *evmCallTracker) install(evm *vm.EVM) {
 	prev := evm.Config.Tracer
 	hooks := &tracing.Hooks{}
@@ -167,7 +223,7 @@ func (t *evmCallTracker) install(evm *vm.EVM) {
 
 	hooks.OnEnter = nil
 	hooks.OnEnterV2 = func(depth int, typ byte, from, to common.Address, input []byte, gas tracing.Gas, value *big.Int) {
-		t.push(depth, typ, from, to, gas.Execution, value)
+		t.push(depth, typ, from, to, input, gas.Execution, value)
 		if origEnterV2 != nil {
 			origEnterV2(depth, typ, from, to, input, gas, value)
 		} else if origEnter != nil {
@@ -296,7 +352,8 @@ func (p *bunkerNetCipherRegistryPrecompile) engine() *bunkernet.CipherRegistry {
 			To:          f.to,
 			Value:       f.value,
 			ReadOnly:    f.readOnly,
-			HasGasLimit: f.gas > 0,
+			CallDepth:   f.depth,
+			HasGasLimit: f.tracked,
 			GasLimit:    f.gas,
 			Budget:      p.budget,
 			CallGuard:   p.guard,
@@ -337,7 +394,8 @@ func (p *bunkerNetBountyVaultPrecompile) engine() *bunkernet.BountyVaultRegistry
 			To:          f.to,
 			Value:       f.value,
 			ReadOnly:    f.readOnly,
-			HasGasLimit: f.gas > 0,
+			CallDepth:   f.depth,
+			HasGasLimit: f.tracked,
 			GasLimit:    f.gas,
 			Budget:      p.budget,
 			CallGuard:   p.guard,
@@ -357,11 +415,12 @@ func (p *bunkerNetBountyVaultPrecompile) Run(input []byte) ([]byte, error) {
 }
 
 type bunkerNetSandboxPrecompile struct {
-	backend *bunkerNetStateBackend
-	tracker *evmCallTracker
-	cache   *bunkernet.SandboxCache
-	budget  *bunkernet.SandboxBudget
-	guard   *bunkernet.SandboxCallGuard
+	backend             *bunkerNetStateBackend
+	tracker             *evmCallTracker
+	cache               *bunkernet.SandboxCache
+	budget              *bunkernet.SandboxBudget
+	guard               *bunkernet.SandboxCallGuard
+	lightClientRegistry common.Address
 }
 
 func (*bunkerNetSandboxPrecompile) Name() string { return "bunkernet-rv64im-sandbox" }
@@ -372,7 +431,8 @@ func (p *bunkerNetSandboxPrecompile) engine() *bunkernet.SandboxPrecompile {
 		MaxVerifyGas: bunkernet.MaxVerifyGasForChain(p.backend.ChainID(), true),
 		Cache:        p.cache,
 		Budget:       p.budget,
-		HasGasLimit:  f.gas > 0,
+		BreakLane:    p.tracker.isFraudProofBreakLane(p.lightClientRegistry),
+		HasGasLimit:  f.tracked,
 		GasLimit:     f.gas,
 		CallGuard:    p.guard,
 	}
@@ -412,20 +472,23 @@ func (p *bunkerNetUnifiedPQVerifier) engine() *bunkernet.PQVerifier {
 		IsBunkerNet: true,
 		Cache:       p.cache,
 		Budget:      p.budget,
-		HasGasLimit: f.gas > 0,
+		HasGasLimit: f.tracked,
 		GasLimit:    f.gas,
 		CallGuard:   p.guard,
 	}
 }
 
-// parseV2ArenaFrame parses a version 0x02 0x64000B frame targeting a BunkerNet
-// arena algorithm ID (0x8000..0xFFFF) and converts it into a bunkernet v1 frame.
+// parseV2ArenaFrame parses a version 0x02 0x64000B frame targeting any non-native
+// BunkerNet RV64IM algorithm ID (0x0100..0xFFFF) and converts it into a bunkernet v1 frame.
 func parseV2ArenaFrame(input []byte) ([]byte, bool, error) {
 	if len(input) < 3 || input[0] != PQVerifierFrameVersion {
 		return nil, false, nil
 	}
 	algID := binary.BigEndian.Uint16(input[1:3])
-	if algID < 0x8000 {
+	if algID < 0x0100 {
+		return nil, false, nil
+	}
+	if _, err := lookupPQScheme(algID); err == nil {
 		return nil, false, nil
 	}
 	if len(input) < pqVerifierFixedSize {
@@ -486,6 +549,9 @@ func (p *bunkerNetUnifiedPQVerifier) RequiredGas(input []byte) uint64 {
 	if len(input) > 0 && input[0] == 1 {
 		return p.engine().RequiredGas(input)
 	}
+	if f := p.tracker.current(PQVerifierPrecompileAddr); f.tracked && f.gas < PQVerifierMalformedInputGas {
+		return PQVerifierMalformedInputGas
+	}
 	if packed, isArena, err := parseV2ArenaFrame(input); isArena {
 		if err != nil {
 			return PQVerifierMalformedInputGas
@@ -526,12 +592,9 @@ func installBunkerNetPrecompiles(ctx context.Context, evm *vm.EVM, precompiles v
 	}
 	budget, _ := GetSandboxBudget(ctx)
 	if budget == nil {
-		var cid uint64
-		if evm.ChainConfig() != nil && evm.ChainConfig().ChainID != nil {
-			cid = evm.ChainConfig().ChainID.Uint64()
-		}
-		budget = bunkernet.NewSandboxBudget(bunkernet.MaxSandboxGasPerBlockForChain(cid, true))
+		budget = bunkernet.NewBunkerNetTwoLaneSandboxBudget()
 	}
+	lcRegistry, _ := GetLightClientRegistryAddr(ctx)
 	cache := &bunkernet.SandboxCache{}
 	guard := &bunkernet.SandboxCallGuard{}
 	tracker := &evmCallTracker{origin: evm.Origin}
@@ -554,11 +617,12 @@ func installBunkerNetPrecompiles(ctx context.Context, evm *vm.EVM, precompiles v
 		guard:   guard,
 	}
 	precompiles[bunkernet.AddrSandbox] = &bunkerNetSandboxPrecompile{
-		backend: backend,
-		tracker: tracker,
-		cache:   cache,
-		budget:  budget,
-		guard:   guard,
+		backend:             backend,
+		tracker:             tracker,
+		cache:               cache,
+		budget:              budget,
+		guard:               guard,
+		lightClientRegistry: lcRegistry,
 	}
 	precompiles[PQVerifierPrecompileAddr] = &bunkerNetUnifiedPQVerifier{
 		backend: backend,

@@ -62,7 +62,13 @@ contract SubnetInboxOutbox {
     );
 
     constructor(uint32 _subnetId, uint16 _hubAnchorAlgID, bytes memory _hubAnchorPubKey) payable {
-        require(_subnetId != 0 && _hubAnchorAlgID != 0 && _hubAnchorPubKey.length > 0, "invalid init");
+        require(
+            _subnetId != 0 &&
+            _hubAnchorAlgID != 0 &&
+            _hubAnchorPubKey.length > 0 &&
+            _hubAnchorPubKey.length <= type(uint16).max,
+            "invalid init"
+        );
         subnetId = _subnetId;
         hubAnchorAlgID = _hubAnchorAlgID;
         hubAnchorPubKey = _hubAnchorPubKey;
@@ -176,7 +182,7 @@ contract SubnetInboxOutbox {
         bytes32[] calldata proof,
         bytes32 root
     ) internal pure returns (bool) {
-        if (proof.length != MERKLE_DEPTH) return false;
+        if (proof.length != MERKLE_DEPTH || leafIndex >= (uint64(1) << MERKLE_DEPTH)) return false;
         bytes32 cur = leaf;
         uint64 idx = leafIndex;
         for (uint256 level = 0; level < MERKLE_DEPTH; level++) {

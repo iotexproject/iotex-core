@@ -804,9 +804,13 @@ func getChainConfig(g genesis.Blockchain, height uint64, id uint32, getBlockTime
 		pragueTimestamp := (uint64)(pragueTime.Unix())
 		chainConfig.PragueTime = &pragueTimestamp
 	}
-	// enable Bogota (Atlantic Hegota PQ: EIP-8151, EIP-7851, EIP-8141) at AtlanticBlockHeight
-	if g.IsAtlantic(height) {
-		bogotaTime, err := getBlockTime(g.AtlanticBlockHeight)
+	// enable Bogota (Atlantic / BunkerNet Hegota PQ: EIP-8151, EIP-7851, EIP-8141)
+	if g.IsAtlantic(height) || g.IsBunkerNet(height) {
+		bogotaHeight := g.AtlanticBlockHeight
+		if g.IsBunkerNet(height) && (!g.IsAtlantic(height) || g.BunkerNetBlockHeight < bogotaHeight) {
+			bogotaHeight = g.BunkerNetBlockHeight
+		}
+		bogotaTime, err := getBlockTime(bogotaHeight)
 		if err != nil {
 			return nil, err
 		} else if bogotaTime != nil {

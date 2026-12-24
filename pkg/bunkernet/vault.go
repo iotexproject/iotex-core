@@ -176,6 +176,19 @@ func (p *BountyVaultRegistry) RequiredGas(input []byte) uint64 {
 			}
 		}
 	case "submitAttackTicket", "revealBreak":
+		if m.Name == "revealBreak" {
+			if p.Context.CallDepth != 0 {
+				break
+			}
+			if p.Context.HasGasLimit && p.Context.GasLimit < gas+GasSettleReserve {
+				gas += GasSettleReserve
+				break
+			}
+			lim.breakLane = true
+			if lim.hasLimit && lim.remainingCall >= GasSettleReserve {
+				lim.remainingCall -= GasSettleReserve
+			}
+		}
 		if m.Name == "submitAttackTicket" && value(p.Context).Cmp(MinAttackTicketFee) < 0 {
 			break
 		}
@@ -205,7 +218,7 @@ func (p *BountyVaultRegistry) RequiredGas(input []byte) uint64 {
 		_, gUsed, _ := tr.proofWithGas(v, proof)
 		gas += gUsed
 	}
-	if lim.callExhausted {
+	if lim.callExhausted && m.Name != "revealBreak" {
 		gas = p.Context.GasLimit + 1
 	}
 	g.endRequiredGas(lim, gas)
@@ -392,14 +405,27 @@ func (p *BountyVaultRegistry) Run(input []byte) ([]byte, error) {
 			}
 			out = []any{valid}
 		case "commitBreak":
+			if p.Context.CallDepth != 0 {
+				return nil, ErrUnauthorized
+			}
 			id, err := t.commitBreak(v, a[1].([32]byte))
 			e = err
 			out = []any{id}
 		case "revealBreak":
+			if p.Context.CallDepth != 0 {
+				return nil, ErrUnauthorized
+			}
 			if v.Record.Status != Active {
 				return nil, ErrInvalidInput
 			}
-			c, _ := findCommit(&v.Slots, a[1].(uint64))
+			if p.Context.HasGasLimit && p.Context.GasLimit < baseGas+GasSettleReserve {
+				return nil, rv64im.ErrOutOfGas
+			}
+			lim.breakLane = true
+			if lim.hasLimit && lim.remainingCall >= GasSettleReserve {
+				lim.remainingCall -= GasSettleReserve
+			}
+			c, cIdx := findCommit(&v.Slots, a[1].(uint64))
 			now := p.Backend.BlockNumber()
 			if c == nil || c.Owner != p.Context.Caller || now < c.Block || now-c.Block < MinRevealBlocks || now-c.Block > MaxRevealBlocks ||
 				c.Hash != CommitHash(p.Backend.ChainID(), v.Record, p.Context.Caller, a[2].([32]byte), a[3].([]byte)) {
@@ -410,9 +436,13 @@ func (p *BountyVaultRegistry) Run(input []byte) ([]byte, error) {
 				return nil, pErr
 			}
 			if !ok {
-				return nil, ErrInvalidInput
+				// IIP-67 §4.3: non-reverting 10% failed-reveal slash + 12-block cooldown.
+				if e = t.slashFailedReveal(v, c, cIdx); e != nil {
+					return nil, e
+				}
+			} else {
+				e = t.breakVault(v, c.Id)
 			}
-			e = t.breakVault(v, c.Id)
 		case "slashExpiredCommit":
 			c, i := findCommit(&v.Slots, a[1].(uint64))
 			if c == nil || !expired(c, p.Backend.BlockNumber()) || v.Record.Status != Active {
@@ -650,7 +680,7 @@ func (t *transition) createVault(id uint16, mode ChallengeMode, lock, anchor uin
 		if z.Trap == ErrOutOfBudget {
 			return 0, ErrOutOfBudget
 		}
-		if !x.Success || !y.Success || !z.Success || x.Output != y.Output || x.Output == z.Output {
+		if !x.Success || !x.Valid || !y.Success || !y.Valid || !z.Success || !z.Valid || x.Output != y.Output || x.Output == z.Output {
 			return 0, ErrInvalidInput
 		}
 		v.Record.TargetHash = x.Output
@@ -754,9 +784,42 @@ func (t *transition) prune(v *vaultState) error {
 	return nil
 }
 
+func keyRevealCooldown(owner common.Address) common.Hash {
+	return SlotKey([]byte("bn:cooldown:"), owner[:])
+}
+
+func (t *transition) slashFailedReveal(v *vaultState, c *bondCommit, slotIdx int) error {
+	slashAmt := new(big.Int).Div(c.Bond, big.NewInt(10))
+	refundAmt := new(big.Int).Sub(c.Bond, slashAmt)
+	t.markTotalsDirty()
+	t.totals.U.Sub(t.totals.U, c.Bond)
+	v.Record.BountyBalance.Add(v.Record.BountyBalance, slashAmt)
+	t.totals.B.Add(t.totals.B, slashAmt)
+	if refundAmt.Sign() > 0 {
+		if e := t.award(c.Owner, refundAmt, 0); e != nil {
+			return e
+		}
+	}
+	v.Slots[slotIdx] = nil
+	v.Record.ActiveUnrevealedCommits--
+	t.dirtyVaults[v.Record.VaultId] = true
+	cooldownUntil, err := addHeight(t.s.BlockNumber(), FailedRevealCooldownBlocks)
+	if err != nil {
+		return err
+	}
+	t.s.SetState(AddrBountyVault, keyRevealCooldown(c.Owner), EncodeUint64(cooldownUntil))
+	t.event(AddrBountyVault, "BreakRevealFailed(uint64,uint64,address,uint256)",
+		[]common.Hash{EncodeUint64(v.Record.VaultId), EncodeUint64(c.Id), EncodeAddress(c.Owner)},
+		arguments("uint256"), slashAmt)
+	return nil
+}
+
 func (t *transition) commitBreak(v *vaultState, h [32]byte) (uint64, error) {
 	if v.Record.Status != Active || t.s.BlockNumber() >= v.Record.LockUntilBlock {
 		return 0, ErrInvalidInput
+	}
+	if cooldownUntil := DecodeUint64(t.s.GetState(AddrBountyVault, keyRevealCooldown(t.ctx.Caller))); cooldownUntil != 0 && t.s.BlockNumber() < cooldownUntil {
+		return 0, ErrUnauthorized
 	}
 	if _, e := addHeight(t.s.BlockNumber(), MaxRevealBlocks); e != nil {
 		return 0, e
@@ -837,7 +900,7 @@ func (t *transition) proofWithGas(v *vaultState, proof []byte) (bool, uint64, er
 		if r2.Trap == ErrOutOfBudget {
 			return false, r1.GasUsed + r2.GasUsed, ErrOutOfBudget
 		}
-		return r1.Success && r2.Success && r1.Output == r2.Output, r1.GasUsed + r2.GasUsed, nil
+		return r1.Success && r1.Valid && r2.Success && r2.Valid && r1.Output == r2.Output, r1.GasUsed + r2.GasUsed, nil
 	case HashSecondPreimage, CanonicalPreimage:
 		if len(proof) < 1 || len(proof) > 4096 || crypto.Keccak256Hash(proof) == v.Record.SeedInputHash {
 			return false, 0, nil
@@ -850,7 +913,7 @@ func (t *transition) proofWithGas(v *vaultState, proof []byte) (bool, uint64, er
 		if t.limiter != nil && t.limiter.callExhausted {
 			return false, gas, nil
 		}
-		if !r.Success || r.Output != v.Record.TargetHash {
+		if !r.Success || !r.Valid || r.Output != v.Record.TargetHash {
 			return false, gas, nil
 		}
 		if v.Record.Mode == CanonicalPreimage {
@@ -862,7 +925,7 @@ func (t *transition) proofWithGas(v *vaultState, proof []byte) (bool, uint64, er
 			if r2.Trap == ErrOutOfBudget {
 				return false, gas + r2.GasUsed, ErrOutOfBudget
 			}
-			return r2.Success && r2.Output == v.Record.TargetHash, gas + r2.GasUsed, nil
+			return r2.Success && r2.Valid && r2.Output == v.Record.TargetHash, gas + r2.GasUsed, nil
 		}
 		return true, gas, nil
 	}

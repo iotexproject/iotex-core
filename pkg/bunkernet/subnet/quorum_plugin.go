@@ -15,34 +15,49 @@ import (
 	"github.com/iotexproject/iotex-core/v2/pkg/rv64im"
 )
 
-const wotsChains = 67
+const (
+	wotsChains        = 67
+	defaultXMSSHeight = 8 // 256 one-time WOTS-w16 leaves per validator (leaf index = hdr.Height)
+)
 
-// WOTSQuorumPlugin implements a hash-based WOTS-w16 + Committee Merkle Proof QC
-// scheme verified inside pure RV64IM (verify_qc_quorum.bin). Used by community
-// subnets such as Alice Subnet (#0x9002) and Bob Subnet (#0x9003).
+// WOTSQuorumPlugin implements a stateful hash-based XMSS-w16 + Committee Merkle
+// Proof QC scheme verified inside pure RV64IM (verify_qc_quorum.bin).
+//
+// Each validator owns an independent XMSS tree of 2^XMSSHeight one-time WOTS-w16
+// keys; checkpoint height binds 1-to-1 to the WOTS leaf index so a one-time WOTS
+// key is NEVER reused across checkpoints.
 type WOTSQuorumPlugin struct {
 	Name          string
 	ThresholdNum  uint16
 	ThresholdDen  uint16
 	TargetBlockMs uint32
+	XMSSHeight    uint8
 }
 
 func NewWOTSQuorumPlugin(name string, thresholdNum, thresholdDen uint16) *WOTSQuorumPlugin {
 	if name == "" {
-		name = "WOTS-Quorum"
+		name = "XMSS-Quorum"
 	}
 	return &WOTSQuorumPlugin{
 		Name:          name,
 		ThresholdNum:  thresholdNum,
 		ThresholdDen:  thresholdDen,
 		TargetBlockMs: 2000,
+		XMSSHeight:    defaultXMSSHeight,
 	}
+}
+
+func (p *WOTSQuorumPlugin) xmssHeight() uint8 {
+	if p.XMSSHeight == 0 {
+		return defaultXMSSHeight
+	}
+	return p.XMSSHeight
 }
 
 func (p *WOTSQuorumPlugin) Info() PluginInfo {
 	return PluginInfo{
 		Name:          p.Name,
-		AlgFamily:     "WOTS-w16-Merkle-Quorum",
+		AlgFamily:     "XMSS-w16-Merkle-Quorum",
 		ThresholdNum:  p.ThresholdNum,
 		ThresholdDen:  p.ThresholdDen,
 		TargetBlockMs: p.TargetBlockMs,
@@ -51,33 +66,46 @@ func (p *WOTSQuorumPlugin) Info() PluginInfo {
 	}
 }
 
-func wotsChainStep(chainIdx, step byte, node [32]byte) [32]byte {
+func xmssWotsChainStep(valIdx uint16, leafIdx uint32, chainIdx, step byte, node [32]byte) [32]byte {
+	var hdr [8]byte
+	binary.BigEndian.PutUint16(hdr[0:2], valIdx)
+	binary.BigEndian.PutUint32(hdr[2:6], leafIdx)
+	hdr[6] = chainIdx
+	hdr[7] = step
 	h := sha256.New()
-	h.Write([]byte("BN-WOTS16-CH"))
-	h.Write([]byte{chainIdx, step})
+	h.Write([]byte("BN-XMSS-CH"))
+	h.Write(hdr[:])
 	h.Write(node[:])
 	var out [32]byte
 	copy(out[:], h.Sum(nil))
 	return out
 }
 
-func wotsSecretLeaf(secret []byte, chainIdx byte) [32]byte {
+func xmssWotsSecretLeaf(valSeed []byte, valIdx uint16, leafIdx uint32, chainIdx byte) [32]byte {
+	var hdr [7]byte
+	binary.BigEndian.PutUint16(hdr[0:2], valIdx)
+	binary.BigEndian.PutUint32(hdr[2:6], leafIdx)
+	hdr[6] = chainIdx
 	h := sha256.New()
-	h.Write([]byte("BN-WOTS16-SK"))
-	h.Write([]byte{chainIdx})
-	h.Write(secret)
+	h.Write([]byte("BN-XMSS-SK"))
+	h.Write(hdr[:])
+	h.Write(valSeed)
 	var out [32]byte
 	copy(out[:], h.Sum(nil))
 	return out
 }
 
-func wotsPubKey(secret []byte) [32]byte {
+func xmssWotsPubKey(valSeed []byte, valIdx uint16, leafIdx uint32) [32]byte {
+	var hdr [6]byte
+	binary.BigEndian.PutUint16(hdr[0:2], valIdx)
+	binary.BigEndian.PutUint32(hdr[2:6], leafIdx)
 	pkH := sha256.New()
-	pkH.Write([]byte("BN-WOTS16-PK"))
+	pkH.Write([]byte("BN-XMSS-PK"))
+	pkH.Write(hdr[:])
 	for i := 0; i < wotsChains; i++ {
-		node := wotsSecretLeaf(secret, byte(i))
+		node := xmssWotsSecretLeaf(valSeed, valIdx, leafIdx, byte(i))
 		for step := 0; step < 15; step++ {
-			node = wotsChainStep(byte(i), byte(step), node)
+			node = xmssWotsChainStep(valIdx, leafIdx, byte(i), byte(step), node)
 		}
 		pkH.Write(node[:])
 	}
@@ -86,7 +114,20 @@ func wotsPubKey(secret []byte) [32]byte {
 	return out
 }
 
-func wotsSign(secret []byte, msg [32]byte) []byte {
+func xmssLeafHash(valIdx uint16, leafIdx uint32, wotsPK [32]byte) [32]byte {
+	var hdr [6]byte
+	binary.BigEndian.PutUint16(hdr[0:2], valIdx)
+	binary.BigEndian.PutUint32(hdr[2:6], leafIdx)
+	h := sha256.New()
+	h.Write([]byte("BN-XMSS-LEAF"))
+	h.Write(hdr[:])
+	h.Write(wotsPK[:])
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+func xmssWotsSign(valSeed []byte, valIdx uint16, leafIdx uint32, msg [32]byte) []byte {
 	var digits [wotsChains]byte
 	var csum uint32
 	for i := 0; i < 32; i++ {
@@ -102,9 +143,9 @@ func wotsSign(secret []byte, msg [32]byte) []byte {
 
 	sig := make([]byte, wotsChains*32)
 	for i := 0; i < wotsChains; i++ {
-		node := wotsSecretLeaf(secret, byte(i))
+		node := xmssWotsSecretLeaf(valSeed, valIdx, leafIdx, byte(i))
 		for step := byte(0); step < digits[i]; step++ {
-			node = wotsChainStep(byte(i), step, node)
+			node = xmssWotsChainStep(valIdx, leafIdx, byte(i), step, node)
 		}
 		copy(sig[i*32:(i+1)*32], node[:])
 	}
@@ -121,15 +162,16 @@ func quorumNodeHash(a, b [32]byte) [32]byte {
 	return out
 }
 
-func quorumValLeaf(threshold, n, idx uint16, pk [32]byte) [32]byte {
-	var buf [6]byte
+func xmssValLeaf(threshold, n, idx uint16, xmssH uint8, xmssRoot [32]byte) [32]byte {
+	var buf [7]byte
 	binary.BigEndian.PutUint16(buf[0:2], threshold)
 	binary.BigEndian.PutUint16(buf[2:4], n)
 	binary.BigEndian.PutUint16(buf[4:6], idx)
+	buf[6] = xmssH
 	h := sha256.New()
-	h.Write([]byte("BN-VAL-LEAF"))
+	h.Write([]byte("BN-XMSS-VAL"))
 	h.Write(buf[:])
-	h.Write(pk[:])
+	h.Write(xmssRoot[:])
 	var out [32]byte
 	copy(out[:], h.Sum(nil))
 	return out
@@ -162,46 +204,54 @@ func buildQuorumTree(leaves [][32]byte) ([32]byte, [][][32]byte, int) {
 }
 
 // quorumFrameSize returns the exact RV64IM VerifyQC input frame length (128-byte
-// LightClientRegistry header + qcBytes) for numSigs signers at Merkle depth.
-func quorumFrameSize(numSigs uint16, depth int) int {
-	return 128 + 7 + int(numSigs)*(2+32+depth*32+wotsChains*32)
+// LightClientRegistry header + qcBytes) for numSigs signers.
+func quorumFrameSize(numSigs uint16, commDepth int, xmssH uint8) int {
+	return 128 + 8 + int(numSigs)*(2+int(xmssH)*32+commDepth*32+wotsChains*32)
 }
 
-// AggregatorKey layout for WOTSQuorumPlugin:
+// AggregatorKey layout for WOTSQuorumPlugin (PUBLIC Merkle leaves only; holds NO secrets!):
 //
-//	threshold(2) || n(2) || depth(1) || pk[0..n](32*n)
+//	threshold(2) || n(2) || commDepth(1) || xmssHeight(1) || xmssLeaves[n * (1<<xmssHeight) * 32]
 func (p *WOTSQuorumPlugin) KeyGen(seed []byte) (CommitteeKeys, error) {
-	if p.ThresholdNum == 0 || p.ThresholdDen == 0 || p.ThresholdNum > p.ThresholdDen || p.ThresholdDen > 64 {
-		return CommitteeKeys{}, errors.New("invalid WOTS quorum threshold parameters")
+	xmssH := p.xmssHeight()
+	if p.ThresholdNum == 0 || p.ThresholdDen == 0 || p.ThresholdNum > p.ThresholdDen || p.ThresholdDen > 64 || xmssH == 0 || xmssH > 16 {
+		return CommitteeKeys{}, errors.New("invalid XMSS quorum threshold parameters")
 	}
-	_, depth := nextPow2(int(p.ThresholdDen))
-	if frameSize := quorumFrameSize(p.ThresholdNum, depth); frameSize > rv64im.MaxSandboxInputBytes {
-		return CommitteeKeys{}, fmt.Errorf("WOTS quorum threshold=%d (depth=%d) frame size %d exceeds RV64IM sandbox MaxInputBytes (%d); use CompactMQ for larger committees",
-			p.ThresholdNum, depth, frameSize, rv64im.MaxSandboxInputBytes)
+	_, commDepth := nextPow2(int(p.ThresholdDen))
+	if frameSize := quorumFrameSize(p.ThresholdNum, commDepth, xmssH); frameSize > rv64im.MaxSandboxInputBytes {
+		return CommitteeKeys{}, fmt.Errorf("XMSS quorum threshold=%d (depth=%d, xmssH=%d) frame size %d exceeds RV64IM sandbox MaxInputBytes (%d); use CompactMQ for larger committees",
+			p.ThresholdNum, commDepth, xmssH, frameSize, rv64im.MaxSandboxInputBytes)
 	}
+	numLeaves := 1 << xmssH
 	valKeys := make([][]byte, p.ThresholdDen)
-	pks := make([][32]byte, p.ThresholdDen)
-	leaves := make([][32]byte, p.ThresholdDen)
+	valLeaves := make([][32]byte, p.ThresholdDen)
+	aggKey := make([]byte, 0, 6+int(p.ThresholdDen)*numLeaves*32)
+	var hdr6 [6]byte
+	binary.BigEndian.PutUint16(hdr6[0:2], p.ThresholdNum)
+	binary.BigEndian.PutUint16(hdr6[2:4], p.ThresholdDen)
+	hdr6[4] = byte(commDepth)
+	hdr6[5] = xmssH
+	aggKey = append(aggKey, hdr6[:]...)
+
 	for i := uint16(0); i < p.ThresholdDen; i++ {
 		h := sha256.New()
-		h.Write([]byte("BN-WOTS-QUORUM-SK:"))
+		h.Write([]byte("BN-XMSS-QUORUM-SK:"))
 		h.Write(seed)
 		var ibuf [2]byte
 		binary.BigEndian.PutUint16(ibuf[:], i)
 		h.Write(ibuf[:])
 		valKeys[i] = h.Sum(nil)
-		pks[i] = wotsPubKey(valKeys[i])
-		leaves[i] = quorumValLeaf(p.ThresholdNum, p.ThresholdDen, i, pks[i])
-	}
-	root, _, depth := buildQuorumTree(leaves)
 
-	aggKey := make([]byte, 5+int(p.ThresholdDen)*32)
-	binary.BigEndian.PutUint16(aggKey[0:2], p.ThresholdNum)
-	binary.BigEndian.PutUint16(aggKey[2:4], p.ThresholdDen)
-	aggKey[4] = byte(depth)
-	for i := 0; i < int(p.ThresholdDen); i++ {
-		copy(aggKey[5+i*32:5+(i+1)*32], pks[i][:])
+		xmssLeaves := make([][32]byte, numLeaves)
+		for l := uint32(0); l < uint32(numLeaves); l++ {
+			wotsPK := xmssWotsPubKey(valKeys[i], i, l)
+			xmssLeaves[l] = xmssLeafHash(i, l, wotsPK)
+			aggKey = append(aggKey, xmssLeaves[l][:]...)
+		}
+		xmssRoot, _, _ := buildQuorumTree(xmssLeaves)
+		valLeaves[i] = xmssValLeaf(p.ThresholdNum, p.ThresholdDen, i, xmssH, xmssRoot)
 	}
+	root, _, _ := buildQuorumTree(valLeaves)
 
 	return CommitteeKeys{
 		CommitteeRoot: root,
@@ -211,60 +261,85 @@ func (p *WOTSQuorumPlugin) KeyGen(seed []byte) (CommitteeKeys, error) {
 }
 
 func (p *WOTSQuorumPlugin) SignVote(valIdx uint16, hdr CheckpointHeader, key []byte) ([]byte, error) {
+	xmssH := p.xmssHeight()
 	if valIdx >= p.ThresholdDen || len(key) == 0 {
 		return nil, errors.New("invalid validator index or key")
 	}
+	maxLeaves := uint64(1) << xmssH
+	if hdr.Height >= maxLeaves {
+		return nil, fmt.Errorf("checkpoint height %d exceeds XMSS leaf capacity %d", hdr.Height, maxLeaves)
+	}
+	leafIdx := uint32(hdr.Height)
 	vd := VoteDigest(hdr)
-	var ibuf [2]byte
-	binary.BigEndian.PutUint16(ibuf[:], valIdx)
+	var ibuf [6]byte
+	binary.BigEndian.PutUint16(ibuf[0:2], valIdx)
+	binary.BigEndian.PutUint32(ibuf[2:6], leafIdx)
 	h := sha256.New()
-	h.Write([]byte("BN-QUORUM-VOTE"))
+	h.Write([]byte("BN-XMSS-VOTE"))
 	h.Write(ibuf[:])
 	h.Write(vd[:])
 	var valMsg [32]byte
 	copy(valMsg[:], h.Sum(nil))
-	return wotsSign(key, valMsg), nil
+	return xmssWotsSign(key, valIdx, leafIdx, valMsg), nil
 }
 
 func (p *WOTSQuorumPlugin) AggregateQC(hdr CheckpointHeader, votes map[uint16][]byte, aggregatorKey []byte) ([]byte, error) {
-	if len(aggregatorKey) < 5 {
-		return nil, errors.New("invalid quorum aggregator key")
+	if len(aggregatorKey) < 6 {
+		return nil, errors.New("invalid XMSS quorum aggregator key")
 	}
 	threshold := binary.BigEndian.Uint16(aggregatorKey[0:2])
 	committeeN := binary.BigEndian.Uint16(aggregatorKey[2:4])
-	depth := int(aggregatorKey[4])
-	if len(aggregatorKey) != 5+int(committeeN)*32 {
-		return nil, errors.New("quorum aggregator key length mismatch")
+	commDepth := int(aggregatorKey[4])
+	xmssH := aggregatorKey[5]
+	if xmssH == 0 || xmssH > 16 {
+		return nil, errors.New("invalid XMSS height in aggregator key")
 	}
+	numLeaves := 1 << xmssH
+	expectedLen := 6 + int(committeeN)*numLeaves*32
+	if len(aggregatorKey) != expectedLen {
+		return nil, fmt.Errorf("XMSS aggregator key length mismatch: got %d want %d", len(aggregatorKey), expectedLen)
+	}
+	if hdr.Height >= uint64(numLeaves) {
+		return nil, fmt.Errorf("checkpoint height %d exceeds XMSS leaf capacity %d", hdr.Height, numLeaves)
+	}
+	leafIdx := int(hdr.Height)
 
 	numSigs := uint16(bits.OnesCount64(hdr.Bitmap))
 	if numSigs < threshold {
 		return nil, fmt.Errorf("insufficient quorum: %d < %d", numSigs, threshold)
 	}
-	if frameSize := quorumFrameSize(numSigs, depth); frameSize > rv64im.MaxSandboxInputBytes {
-		return nil, fmt.Errorf("WOTS quorum frame size %d for %d signers exceeds RV64IM MaxInputBytes (%d)",
+	if frameSize := quorumFrameSize(numSigs, commDepth, xmssH); frameSize > rv64im.MaxSandboxInputBytes {
+		return nil, fmt.Errorf("XMSS quorum frame size %d for %d signers exceeds RV64IM MaxInputBytes (%d)",
 			frameSize, numSigs, rv64im.MaxSandboxInputBytes)
 	}
 
-	pks := make([][32]byte, committeeN)
-	leaves := make([][32]byte, committeeN)
+	valXMSSLevels := make([][][][32]byte, committeeN)
+	valLeaves := make([][32]byte, committeeN)
+	pos := 6
 	for i := uint16(0); i < committeeN; i++ {
-		copy(pks[i][:], aggregatorKey[5+int(i)*32:5+(int(i)+1)*32])
-		leaves[i] = quorumValLeaf(threshold, committeeN, i, pks[i])
+		leaves := make([][32]byte, numLeaves)
+		for l := 0; l < numLeaves; l++ {
+			copy(leaves[l][:], aggregatorKey[pos:pos+32])
+			pos += 32
+		}
+		xmssRoot, levels, _ := buildQuorumTree(leaves)
+		valXMSSLevels[i] = levels
+		valLeaves[i] = xmssValLeaf(threshold, committeeN, i, xmssH, xmssRoot)
 	}
-	_, levels, gotDepth := buildQuorumTree(leaves)
-	if gotDepth != depth {
+	_, commLevels, gotDepth := buildQuorumTree(valLeaves)
+	if gotDepth != commDepth {
 		return nil, errors.New("quorum tree depth mismatch")
 	}
 
-	entrySize := 2 + 32 + depth*32 + wotsChains*32
-	qc := make([]byte, 0, 7+int(numSigs)*entrySize)
-	var hdr7 [7]byte
-	binary.BigEndian.PutUint16(hdr7[0:2], threshold)
-	binary.BigEndian.PutUint16(hdr7[2:4], committeeN)
-	binary.BigEndian.PutUint16(hdr7[4:6], numSigs)
-	hdr7[6] = byte(depth)
-	qc = append(qc, hdr7[:]...)
+	entrySize := 2 + int(xmssH)*32 + commDepth*32 + wotsChains*32
+	qc := make([]byte, 0, 8+int(numSigs)*entrySize)
+	var hdr8 [8]byte
+	binary.BigEndian.PutUint16(hdr8[0:2], threshold)
+	binary.BigEndian.PutUint16(hdr8[2:4], committeeN)
+	binary.BigEndian.PutUint16(hdr8[4:6], numSigs)
+	hdr8[6] = byte(commDepth)
+	hdr8[7] = xmssH
+	qc = append(qc, hdr8[:]...)
 
 	for idx := uint16(0); idx < committeeN; idx++ {
 		if (hdr.Bitmap & (1 << idx)) == 0 {
@@ -277,13 +352,19 @@ func (p *WOTSQuorumPlugin) AggregateQC(hdr CheckpointHeader, votes map[uint16][]
 		var ibuf [2]byte
 		binary.BigEndian.PutUint16(ibuf[:], idx)
 		qc = append(qc, ibuf[:]...)
-		qc = append(qc, pks[idx][:]...)
 
-		curIdx := int(idx)
-		for d := 0; d < depth; d++ {
-			sibIdx := curIdx ^ 1
-			qc = append(qc, levels[d][sibIdx][:]...)
-			curIdx >>= 1
+		curLeaf := leafIdx
+		for d := 0; d < int(xmssH); d++ {
+			sib := curLeaf ^ 1
+			qc = append(qc, valXMSSLevels[idx][d][sib][:]...)
+			curLeaf >>= 1
+		}
+
+		curVal := int(idx)
+		for d := 0; d < commDepth; d++ {
+			sib := curVal ^ 1
+			qc = append(qc, commLevels[d][sib][:]...)
+			curVal >>= 1
 		}
 		qc = append(qc, sig...)
 	}

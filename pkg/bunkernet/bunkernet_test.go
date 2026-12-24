@@ -726,16 +726,19 @@ func TestOverflowRollbackAndCanonicalEncoding(t *testing.T) {
 	require.Equal(t, before.State, m.State)
 	require.Equal(t, before.Logs, m.Logs)
 	m.FailTransfer = false
-	// An otherwise valid collision with trailing ABI bytes is not evidence.
+	// An otherwise valid collision with trailing ABI bytes is not evidence:
+	// per IIP-67 §4.3, revealBreak does NOT revert on failed proof — it slashes 10%
+	// of the commit bond into bounty and leaves the vault Active (not broken).
 	proof := append(collisionProof(t), make([]byte, 32)...)
 	v := getVault(t, m, vid)
 	salt := [32]byte{3}
 	mustCall(t, m, AddrBountyVault, attacker, ClaimBond, "commitBreak", vid, CommitHash(m.Chain, v, attacker, salt, proof))
 	m.advance(24)
-	before = m.clone()
-	_, e = call(m, AddrBountyVault, attacker, nil, "revealBreak", vid, uint64(2), salt, proof)
-	require.Error(t, e)
-	require.Equal(t, before.State, m.State)
+	bountyPre := new(big.Int).Set(getVault(t, m, vid).BountyBalance)
+	mustCall(t, m, AddrBountyVault, attacker, nil, "revealBreak", vid, uint64(2), salt, proof)
+	vPost := getVault(t, m, vid)
+	require.Equal(t, Active, vPost.Status)
+	require.Equal(t, new(big.Int).Add(bountyPre, new(big.Int).Div(ClaimBond, big.NewInt(10))), vPost.BountyBalance)
 	m.Height = ^uint64(0) - 10
 	_, e = call(m, AddrBountyVault, creator, nil, "reserveChallenge", [32]byte{1})
 	require.ErrorIs(t, e, ErrOverflow)
@@ -795,13 +798,21 @@ func TestVerifierBoundsAndMessageHash(t *testing.T) {
 	m := newMemory()
 	id := register(t, m, "wots_sha256", Signature)
 	message := []byte("not thirty-two bytes")
-	d := sha256.Sum256(message)
+	rawHash := sha256.Sum256(message)
+	d := digest([]byte("IoTeX-BunkerNet-V2-Raw:"), message)
 	sk, pk := wotsKeygen(d)
 	sig := wotsSign(sk, d)
 	p := &PQVerifier{Backend: m}
 	input, _ := PackPQInput(id, pk[:], message, sig)
 	out, _ := p.Run(input)
 	require.Equal(t, byte(1), out[31])
+	// Domain separation check: signing raw sha256(message) without the prefix must NOT verify.
+	skRaw, pkRaw := wotsKeygen(rawHash)
+	sigRaw := wotsSign(skRaw, rawHash)
+	rawIn, _ := PackPQInput(id, pkRaw[:], message, sigRaw)
+	rawOut, rawErr := p.Run(rawIn)
+	require.NoError(t, rawErr)
+	require.Equal(t, byte(0), rawOut[31])
 	for _, v := range []struct {
 		id           uint16
 		pk, msg, sig []byte

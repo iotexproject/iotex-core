@@ -491,9 +491,10 @@ func TestBunkerNetHubCrossCipherFrameTxE2E(t *testing.T) {
 	r.NoError(err)
 	r.Equal(uint64(iotextypes.ReceiptStatus_Success), rcpt.Status, "Alice in-place rotation 0x8000 -> SLH-DSA-192s must succeed")
 
-	// Verify ERC-1271 on Alice's new SLH-DSA-192s key!
+	// Verify ERC-1271 on Alice's new SLH-DSA-192s key (domain-separated per [P0-5])!
 	ercDigest := sha256.Sum256([]byte("bunkernet-erc1271-check"))
-	ercSig, err := pqcrypto.Sign(pqcrypto.AlgSLHDSASHA2192s, aliceSlhSK, ercDigest[:], nil)
+	ercWrapped := bnc.AccountERC1271Digest(big.NewInt(int64(genesis.BunkerNetEVMChainID)), aliceEth, ercDigest)
+	ercSig, err := pqcrypto.Sign(pqcrypto.AlgSLHDSASHA2192s, aliceSlhSK, ercWrapped[:], nil)
 	r.NoError(err)
 	abiBytesArgs := bnc.BunkerNetPQAccountABI().Methods["initialize"].Inputs[1:3] // (bytes, bytes)
 	packedERC, err := abiBytesArgs.Pack(aliceSlhPK, ercSig)
@@ -502,7 +503,18 @@ func TestBunkerNetHubCrossCipherFrameTxE2E(t *testing.T) {
 	r.NoError(err)
 	ercOut, ercRcpt := execCallContract(t, postCtx, sm, deployer, aliceEth, nil, 5_000_000, ercCall)
 	r.Equal(uint64(iotextypes.ReceiptStatus_Success), ercRcpt.Status)
-	r.Equal([4]byte{0x16, 0x26, 0xba, 0x7e}, [4]byte(ercOut[:4]), "ERC-1271 must return magic value")
+	r.Equal([4]byte{0x16, 0x26, 0xba, 0x7e}, [4]byte(ercOut[:4]), "ERC-1271 must return magic value for domain-separated digest")
+
+	// Cross-domain replay check [P0-5]: raw digest signature (e.g. from Type 0x06 sigHash) must fail closed!
+	rawDigestSig, err := pqcrypto.Sign(pqcrypto.AlgSLHDSASHA2192s, aliceSlhSK, ercDigest[:], nil)
+	r.NoError(err)
+	packedRawERC, err := abiBytesArgs.Pack(aliceSlhPK, rawDigestSig)
+	r.NoError(err)
+	rawErcCall, err := acctABI.Pack("isValidSignature", ercDigest, packedRawERC)
+	r.NoError(err)
+	rawErcOut, rawErcRcpt := execCallContract(t, postCtx, sm, deployer, aliceEth, nil, 5_000_000, rawErcCall)
+	r.Equal(uint64(iotextypes.ReceiptStatus_Success), rawErcRcpt.Status)
+	r.Equal([4]byte{0xff, 0xff, 0xff, 0xff}, [4]byte(rawErcOut[:4]), "ERC-1271 MUST reject raw non-domain-separated digest signature")
 
 	// Tampered ERC-1271 signature must fail closed (0xffffffff).
 	badSig := append([]byte(nil), ercSig...)
@@ -680,21 +692,53 @@ func TestBunkerNetHubLightClientAndEscrowFirewallE2E(t *testing.T) {
 	r.NoError(err)
 	r.Equal(big.NewInt(300_000), bobAccount.Balance, "Bob must receive exact 300,000 cross-subnet transfer!")
 
-	// 8. 1-tx Red-Team Fraud Proof -> immediate QUARANTINED + full bounty payout + routing freeze!
+	// 8. Front-run-proof Red-Team Fraud Proof (commitFraudProof + 2 blocks + revealFraudProof)
+	//    -> immediate QUARANTINED + full bounty payout + routing freeze!
 	redAccBefore, err := accountutil.LoadAccount(sm, redTeamer)
 	r.NoError(err)
 	redBefore := new(big.Int).Set(redAccBefore.Balance)
 
-	fraudData, err := regABI.Pack(
-		"submitFraudProof",
-		aliceSubnetID,
-		uint64(11),
-		uint64(0), sha256.Sum256([]byte("fork-A")), common.Hash{}, uint64(0b0111), goodQC,
-		uint64(1), sha256.Sum256([]byte("fork-B")), common.Hash{}, uint64(0b1110), goodQC,
+	forkA := sha256.Sum256([]byte("fork-A"))
+	forkB := sha256.Sum256([]byte("fork-B"))
+	salt := sha256.Sum256([]byte("red-team-commit-salt"))
+	redEth := common.BytesToAddress(redTeamer.Bytes())
+
+	cHashCall, err := regABI.Pack(
+		"fraudProofCommitHash",
+		aliceSubnetID, redEth, uint64(11),
+		uint64(0), forkA, common.Hash{}, uint64(0b0111), crypto.Keccak256Hash(goodQC),
+		uint64(1), forkB, common.Hash{}, uint64(0b1110), crypto.Keccak256Hash(goodQC),
+		salt,
 	)
 	r.NoError(err)
-	_, rcpt = execCallContract(t, ctx, sm, redTeamer, registryAddr, nil, 15_000_000, fraudData)
-	r.Equal(uint64(iotextypes.ReceiptStatus_Success), rcpt.Status, "1-tx Fraud Proof must succeed")
+	cHashOut, rcpt := execCallContract(t, ctx, sm, redTeamer, registryAddr, nil, 1_000_000, cHashCall)
+	r.Equal(uint64(iotextypes.ReceiptStatus_Success), rcpt.Status)
+	cHashRes, err := regABI.Unpack("fraudProofCommitHash", cHashOut)
+	r.NoError(err)
+	commitHash := cHashRes[0].([32]byte)
+
+	commitData, err := regABI.Pack("commitFraudProof", aliceSubnetID, commitHash)
+	r.NoError(err)
+	_, rcpt = execCallContract(t, ctx, sm, redTeamer, registryAddr, nil, 2_000_000, commitData)
+	r.Equal(uint64(iotextypes.ReceiptStatus_Success), rcpt.Status, "commitFraudProof must succeed")
+
+	// Premature reveal before 2-block delay MUST revert!
+	revealData, err := regABI.Pack(
+		"revealFraudProof",
+		aliceSubnetID,
+		uint64(11),
+		uint64(0), forkA, common.Hash{}, uint64(0b0111), goodQC,
+		uint64(1), forkB, common.Hash{}, uint64(0b1110), goodQC,
+		salt,
+	)
+	r.NoError(err)
+	_, rcpt = execCallContract(t, ctx, sm, redTeamer, registryAddr, nil, 15_000_000, revealData)
+	r.Equal(uint64(iotextypes.ReceiptStatus_ErrExecutionReverted), rcpt.Status, "premature revealFraudProof must revert")
+
+	// Advance 2 blocks and reveal -> quarantine + full bounty payout!
+	ctxLater := buildBunkerNetTestCtx(g, fork+2, identityset.Address(27), big.NewInt(1), depositGas)
+	_, rcpt = execCallContract(t, ctxLater, sm, redTeamer, registryAddr, nil, 15_000_000, revealData)
+	r.Equal(uint64(iotextypes.ReceiptStatus_Success), rcpt.Status, "matured revealFraudProof must succeed")
 
 	// Confirm red-teamer received the 5,000,000 bounty (net of small gas fee).
 	redAccAfter, err := accountutil.LoadAccount(sm, redTeamer)
@@ -704,7 +748,7 @@ func TestBunkerNetHubLightClientAndEscrowFirewallE2E(t *testing.T) {
 	// Confirm Alice Subnet is now QUARANTINED (isActive == false) and cannot submit checkpoints!
 	isActiveData, err := regABI.Pack("isActive", aliceSubnetID)
 	r.NoError(err)
-	activeOut, rcpt := execCallContract(t, ctx, sm, deployer, registryAddr, nil, 1_000_000, isActiveData)
+	activeOut, rcpt := execCallContract(t, ctxLater, sm, deployer, registryAddr, nil, 1_000_000, isActiveData)
 	r.Equal(uint64(iotextypes.ReceiptStatus_Success), rcpt.Status)
 	activeRes, err := regABI.Unpack("isActive", activeOut)
 	r.NoError(err)
@@ -712,10 +756,32 @@ func TestBunkerNetHubLightClientAndEscrowFirewallE2E(t *testing.T) {
 
 	cp12Data, err := regABI.Pack("submitCheckpoint", aliceSubnetID, uint64(12), uint64(0), sha256.Sum256([]byte("blk12")), common.Hash{}, uint64(0b0111), goodQC)
 	r.NoError(err)
-	_, rcpt = execCallContract(t, ctx, sm, deployer, registryAddr, nil, 10_000_000, cp12Data)
+	_, rcpt = execCallContract(t, ctxLater, sm, deployer, registryAddr, nil, 10_000_000, cp12Data)
 	r.Equal(uint64(iotextypes.ReceiptStatus_ErrExecutionReverted), rcpt.Status, "Quarantined subnet must be frozen from new checkpoints")
 
-	t.Log("MVP 3 PASS: LightClientRegistry (0x67000C), SubnetEscrowRouter Firewall, Hub SLH-DSA-192s Anchor -> Bob Subnet, and 1-tx Fraud Proof Bounty verified!")
+	// 9. Bounce recovery [P1-5]: Bob (ACTIVE) sent 100,000 to Alice (now QUARANTINED).
+	//    routeCrossSubnetTransfer reverts, while bounceTransfer emits a refund packet back to Bob!
+	bobSendData, err := inboxABI.Pack("sendToSubnet", aliceSubnetID, aliceAddr)
+	r.NoError(err)
+	_, rcpt = execCallContract(t, ctxLater, sm, deployer, bobBoxAddr, big.NewInt(100_000), 5_000_000, bobSendData)
+	r.Equal(uint64(iotextypes.ReceiptStatus_Success), rcpt.Status)
+	bobLeaf := bnc.PacketLeafHash(bobSubnetID, aliceSubnetID, 1, deployerEth, aliceAddr, big.NewInt(100_000))
+	bobOutboxRoot := bnc.ComputeSortedMerkleRoot([]common.Hash{bobLeaf})
+	bobCpData, err := regABI.Pack("submitCheckpoint", bobSubnetID, uint64(10), uint64(0), sha256.Sum256([]byte("bob-blk10")), bobOutboxRoot, uint64(0b0111), goodQC)
+	r.NoError(err)
+	_, rcpt = execCallContract(t, ctxLater, sm, deployer, registryAddr, nil, 10_000_000, bobCpData)
+	r.Equal(uint64(iotextypes.ReceiptStatus_Success), rcpt.Status)
+
+	bobProof := bnc.ComputeSortedMerkleProof([]common.Hash{bobLeaf}, 0)
+	bounceData, err := routerABI.Pack("bounceTransfer", bobSubnetID, aliceSubnetID, uint64(10), uint64(1), deployerEth, aliceAddr, big.NewInt(100_000), bobProof)
+	r.NoError(err)
+	bounceOut, rcpt := execCallContract(t, ctxLater, sm, deployer, routerAddr, nil, 5_000_000, bounceData)
+	r.Equal(uint64(iotextypes.ReceiptStatus_Success), rcpt.Status, "bounceTransfer must refund sender when dstSubnetId is quarantined")
+	bounceRes, err := routerABI.Unpack("bounceTransfer", bounceOut)
+	r.NoError(err)
+	r.Equal(uint64(3), bounceRes[0].(uint64), "bounceTransfer must emit return hubSeq 3")
+
+	t.Log("MVP 3 PASS: LightClientRegistry (0x67000C), SubnetEscrowRouter Firewall + Bounce, Hub SLH-DSA-192s Anchor -> Bob Subnet, and Commit-Reveal Fraud Proof Bounty verified!")
 }
 
 // TestBunkerNetIsolationWhenAtlanticActive proves that Mainnet Atlantic behavior

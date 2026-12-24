@@ -30,12 +30,15 @@ const (
 	GasMemOp                              = 2
 	GasMul                                = 1
 	GasDivRem                             = 8
-	MaxVerifyGasMainnet                   = 5000000
-	MaxVerifyGasBunkerNet                 = 25000000
-	MaxSandboxGasPerBlockMainnet          = 5000000
-	MaxSandboxGasPerBlockBunkerNet        = 80000000
-	SelectorVerify                 uint64 = 1
-	SelectorHash                   uint64 = 2
+	MaxVerifyGasMainnet                         = 5000000
+	MaxVerifyGasBunkerNet                       = 25000000
+	MaxSandboxGasPerBlockMainnet                = 5000000
+	OrdinarySandboxGasPerBlockBunkerNet         = 100000000
+	ReservedBreakSandboxGasPerBlockBunkerNet    = 50000000
+	MaxSandboxGasPerBlockBunkerNet              = 150000000
+	MaxModuleBytesSingleTx                      = 40960
+	SelectorVerify                       uint64 = 1
+	SelectorHash                         uint64 = 2
 )
 
 // Validation and execution errors. Execution faults also match ErrTrap with errors.Is.
@@ -158,10 +161,6 @@ func Execute(code, frame []byte, gasLimit uint64) Result {
 	for i := range program {
 		program[i] = decode(binary.LittleEndian.Uint32(code[i*4:]))
 	}
-	selector := SelectorVerify
-	if len(frame) >= 8 {
-		selector = binary.LittleEndian.Uint64(frame)
-	}
 	v := machine{mem: mem, pc: CodeBaseAddr, result: Result{GasUsed: setup}}
 	v.reg[2] = InitialSP
 	v.reg[10] = InputBaseAddr
@@ -196,9 +195,8 @@ func Execute(code, frame []byte, gasLimit uint64) Result {
 			}
 			v.result.Success = true
 			v.result.Valid = v.reg[10] == 1
-			if selector == SelectorHash {
+			if v.result.Valid {
 				copy(v.result.Output[:], mem[DataBaseAddr:DataBaseAddr+32])
-				v.result.Valid = true
 			}
 			return v.result
 		}

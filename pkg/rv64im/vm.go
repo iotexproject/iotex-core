@@ -139,7 +139,6 @@ func (v *machine) step(d instruction) (bool, error) {
 				out = sext32(out)
 			}
 		}
-	case 0x0f:
 	case 0x73:
 		if v.reg[17] != 0 {
 			return false, ErrTrap
@@ -148,8 +147,8 @@ func (v *machine) step(d instruction) (bool, error) {
 	default:
 		return false, ErrIllegalInstruction
 	}
-	// Branches, stores and fences have no destination register.
-	if d.op != 0x63 && d.op != 0x23 && d.op != 0x0f && d.rd != 0 {
+	// Branches and stores have no destination register.
+	if d.op != 0x63 && d.op != 0x23 && d.rd != 0 {
 		v.reg[d.rd] = out
 	}
 	v.pc = next

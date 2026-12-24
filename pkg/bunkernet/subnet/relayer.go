@@ -199,7 +199,7 @@ func RegisterSubnet(
 	if err != nil {
 		return 0, nil, err
 	}
-	rcpt, err := hub.SendTx(ctx, privKey, &registryAddr, bountyWei, 25_000_000, data)
+	rcpt, err := hub.SendTx(ctx, privKey, &registryAddr, bountyWei, 45_000_000, data)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -239,7 +239,7 @@ func SubmitCheckpoint(
 	if err != nil {
 		return 0, nil, err
 	}
-	rcpt, err := hub.SendTx(ctx, privKey, &registryAddr, nil, 25_000_000, data)
+	rcpt, err := hub.SendTx(ctx, privKey, &registryAddr, nil, 32_000_000, data)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -261,7 +261,8 @@ func SubmitCheckpoint(
 }
 
 // SubmitFraudProof submits two conflicting valid QCs at the same (subnetId, height)
-// to quarantine the subnet immediately and claim its bounty.
+// for 1-tx emergency quarantine (burns bounty to prevent MEV front-running).
+// Red-teamers claiming the bounty should use CommitFraudProof + RevealFraudProof.
 func SubmitFraudProof(
 	ctx context.Context,
 	hub *RPCClient,
@@ -291,12 +292,124 @@ func SubmitFraudProof(
 	if err != nil {
 		return nil, err
 	}
-	rcpt, err := hub.SendTx(ctx, privKey, &registryAddr, nil, 25_000_000, data)
+	rcpt, err := hub.SendTx(ctx, privKey, &registryAddr, nil, 60_000_000, data)
 	if err != nil {
 		return nil, err
 	}
 	if rcpt.Status != types.ReceiptStatusSuccessful {
 		return rcpt, fmt.Errorf("submitFraudProof reverted: tx %s", rcpt.TxHash.Hex())
+	}
+	return rcpt, nil
+}
+
+// ComputeFraudProofCommitHash calls LightClientRegistry.fraudProofCommitHash
+// to derive the exact front-run-proof commitment hash bound to prover + salt.
+func ComputeFraudProofCommitHash(
+	ctx context.Context,
+	hub *RPCClient,
+	registryAddr common.Address,
+	prover common.Address,
+	hdrA CheckpointHeader,
+	qcA []byte,
+	hdrB CheckpointHeader,
+	qcB []byte,
+	salt [32]byte,
+) (common.Hash, error) {
+	regABI := bnc.LightClientRegistryABI()
+	callData, err := regABI.Pack(
+		"fraudProofCommitHash",
+		hdrA.SubnetID,
+		prover,
+		hdrA.Height,
+		hdrA.Round,
+		hdrA.BlockHash,
+		hdrA.OutboxRoot,
+		hdrA.Bitmap,
+		crypto.Keccak256Hash(qcA),
+		hdrB.Round,
+		hdrB.BlockHash,
+		hdrB.OutboxRoot,
+		hdrB.Bitmap,
+		crypto.Keccak256Hash(qcB),
+		salt,
+	)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	out, err := hub.CallContract(ctx, registryAddr, callData)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	vals, err := regABI.Unpack("fraudProofCommitHash", out)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	return common.Hash(vals[0].([32]byte)), nil
+}
+
+// CommitFraudProof submits Phase 1 of a front-run-proof fraud proof bounty claim.
+func CommitFraudProof(
+	ctx context.Context,
+	hub *RPCClient,
+	privKey *ecdsa.PrivateKey,
+	registryAddr common.Address,
+	subnetID uint32,
+	commitHash common.Hash,
+) (*types.Receipt, error) {
+	regABI := bnc.LightClientRegistryABI()
+	data, err := regABI.Pack("commitFraudProof", subnetID, commitHash)
+	if err != nil {
+		return nil, err
+	}
+	rcpt, err := hub.SendTx(ctx, privKey, &registryAddr, nil, 5_000_000, data)
+	if err != nil {
+		return nil, err
+	}
+	if rcpt.Status != types.ReceiptStatusSuccessful {
+		return rcpt, fmt.Errorf("commitFraudProof reverted: tx %s", rcpt.TxHash.Hex())
+	}
+	return rcpt, nil
+}
+
+// RevealFraudProof submits Phase 2 of a front-run-proof fraud proof bounty claim,
+// quarantining the broken subnet and transferring its full bountyBalance to prover.
+func RevealFraudProof(
+	ctx context.Context,
+	hub *RPCClient,
+	privKey *ecdsa.PrivateKey,
+	registryAddr common.Address,
+	hdrA CheckpointHeader,
+	qcA []byte,
+	hdrB CheckpointHeader,
+	qcB []byte,
+	salt [32]byte,
+) (*types.Receipt, error) {
+	regABI := bnc.LightClientRegistryABI()
+	data, err := regABI.Pack(
+		"revealFraudProof",
+		hdrA.SubnetID,
+		hdrA.Height,
+		hdrA.Round,
+		hdrA.BlockHash,
+		hdrA.OutboxRoot,
+		hdrA.Bitmap,
+		qcA,
+		hdrB.Round,
+		hdrB.BlockHash,
+		hdrB.OutboxRoot,
+		hdrB.Bitmap,
+		qcB,
+		salt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	rcpt, err := hub.SendTx(ctx, privKey, &registryAddr, nil, 60_000_000, data)
+	if err != nil {
+		return nil, err
+	}
+	if rcpt.Status != types.ReceiptStatusSuccessful {
+		return rcpt, fmt.Errorf("revealFraudProof reverted: tx %s", rcpt.TxHash.Hex())
 	}
 	return rcpt, nil
 }

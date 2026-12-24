@@ -54,20 +54,28 @@ func TestCompactMQPluginRV64IMParity(t *testing.T) {
 
 	qc, err := plugin.AggregateQC(hdr, votes, keys.AggregatorKey)
 	r.NoError(err)
-	r.Equal(cmqQCLen, len(qc))
+	r.Equal(cmqQCSize(3, 2), len(qc))
 
 	valid, gasUsed, err := plugin.VerifyQC(hdr, qc)
 	r.NoError(err)
 	r.True(valid, "CompactMQ QC must verify inside pure RV64IM")
 	r.Less(gasUsed, plugin.Info().MaxVerifyGas)
-	t.Logf("CompactMQ (0x9001): qcBytes=%d B, RV64IM verifyGas=%d", len(qc), gasUsed)
+	t.Logf("CompactMQ v2 (0x9001, V=%d O=%d M=%d): qcBytes=%d B, RV64IM verifyGas=%d", cmqV, cmqO, cmqM, len(qc), gasUsed)
 
-	// Negative 1: bit-flip s0 -> must fail!
+	// Negative 1: bit-flip validator 2's signature -> must fail!
 	badQC := append([]byte(nil), qc...)
 	badQC[len(badQC)-1] ^= 0x01
 	validBad, _, err := plugin.VerifyQC(hdr, badQC)
 	r.NoError(err)
 	r.False(validBad, "tampered CompactMQ vector must fail")
+
+	// Negative 1b: swapping validator 0's signature into validator 1's slot must fail (per-validator key binding!).
+	swapVotes := map[uint16][]byte{0: votes[0], 1: votes[0], 2: votes[2]}
+	swapQC, err := plugin.AggregateQC(hdr, swapVotes, keys.AggregatorKey)
+	r.NoError(err)
+	validSwap, _, err := plugin.VerifyQC(hdr, swapQC)
+	r.NoError(err)
+	r.False(validSwap, "cross-validator signature substitution must fail")
 
 	// Negative 2: wrong blockHash -> must fail!
 	badHdr := hdr
@@ -120,12 +128,31 @@ func TestWOTSQuorumPluginRV64IMParity(t *testing.T) {
 	badQC[len(badQC)-10] ^= 0x80
 	validBad, _, err := plugin.VerifyQC(hdr, badQC)
 	r.NoError(err)
-	r.False(validBad, "tampered WOTS quorum signature must fail")
+	r.False(validBad, "tampered XMSS quorum signature must fail")
 
-	// Oversized WOTS quorum (> 5 signers exceeds RV64IM 12 KiB input frame) must be rejected at KeyGen.
-	oversized := NewWOTSQuorumPlugin("TooBig-WOTS", 6, 8)
+	// Multi-height non-reuse test: height 18 uses a distinct one-time WOTS leaf and cannot be replayed on height 17.
+	hdrNext := hdr
+	hdrNext.Height = 18
+	hdrNext.BlockHash = sha256.Sum256([]byte("alice-block-18"))
+	votesNext := make(map[uint16][]byte)
+	for _, idx := range []uint16{0, 1, 3} {
+		v, err := plugin.SignVote(idx, hdrNext, keys.ValidatorKeys[idx])
+		r.NoError(err)
+		votesNext[idx] = v
+	}
+	qcNext, err := plugin.AggregateQC(hdrNext, votesNext, keys.AggregatorKey)
+	r.NoError(err)
+	validNext, _, err := plugin.VerifyQC(hdrNext, qcNext)
+	r.NoError(err)
+	r.True(validNext, "second checkpoint on distinct XMSS leaf must verify")
+	validReplay, _, err := plugin.VerifyQC(hdr, qcNext)
+	r.NoError(err)
+	r.False(validReplay, "XMSS leaf 18 QC must not verify for height 17")
+
+	// Oversized XMSS quorum (> 4 signers exceeds RV64IM 12 KiB input frame) must be rejected at KeyGen.
+	oversized := NewWOTSQuorumPlugin("TooBig-XMSS", 6, 8)
 	_, err = oversized.KeyGen([]byte("oversized-seed"))
-	r.Error(err, "WOTS quorum exceeding RV64IM MaxInputBytes must fail explicitly")
+	r.Error(err, "XMSS quorum exceeding RV64IM MaxInputBytes must fail explicitly")
 }
 
 func TestCanaryWeakRedTeamForgeryInRV64IM(t *testing.T) {
@@ -182,8 +209,19 @@ func TestSidecarUnixSocketIPC(t *testing.T) {
 	info, err := client.Info(ctx)
 	r.NoError(err)
 	r.Equal("CompactMQ-Sidecar-Test", info.Name)
-	r.Equal("CompactMQ-GF256", info.AlgFamily)
+	r.Equal("CompactMQ-UOV-GF256", info.AlgFamily)
 	r.Equal(len(VerifyQCCompactMQBin), len(info.VerifyQCBin))
+
+	// Security regression [P1-6]: socket permissions must be 0600 and non-socket paths must never be unlinked.
+	fi, err := os.Lstat(sockPath)
+	r.NoError(err)
+	r.Equal(os.FileMode(0o600), fi.Mode().Perm(), "sidecar unix socket must be mode 0600")
+	regularFile := filepath.Join(tmpDir, "do-not-delete.txt")
+	r.NoError(os.WriteFile(regularFile, []byte("keep"), 0o600))
+	_, err = StartSidecarServer(regularFile, plugin, keys)
+	r.Error(err, "StartSidecarServer must refuse to unlink a non-socket regular file")
+	_, statErr := os.Stat(regularFile)
+	r.NoError(statErr, "regular file must still exist after refused StartSidecarServer")
 
 	hdr := CheckpointHeader{
 		CommitteeRoot: keys.CommitteeRoot,

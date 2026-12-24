@@ -1288,8 +1288,11 @@ func (g *Blockchain) IsToBeEnabled(height uint64) bool {
 
 // BlockGasLimitByHeight returns the block gas limit by height
 func (g *Blockchain) BlockGasLimitByHeight(height uint64) uint64 {
-	if g.IsBunkerNet(height) && g.BunkerNetBlockGasLimit > 0 {
-		return g.BunkerNetBlockGasLimit
+	if g.IsBunkerNet(height) {
+		if g.BunkerNetBlockGasLimit > 0 {
+			return g.BunkerNetBlockGasLimit
+		}
+		return 200_000_000
 	}
 	if g.isPost(g.WakeBlockHeight, height) {
 		return g.WakeBlockGasLimit

@@ -160,7 +160,7 @@ func verifySignatureMetered(lim *execLimiter, r SchemeRecord, code, pk, msg, sig
 		return rv64im.Result{GasUsed: max(minSetup, uint64(rv64im.GasBase)), Trap: rv64im.ErrOutOfGas}
 	}
 	if len(msg) != 32 {
-		msg32 = digest(msg)
+		msg32 = digest([]byte("IoTeX-BunkerNet-V2-Raw:"), msg)
 		msg = msg32[:]
 	}
 	frame, e := rv64im.EncodeInputFrame(rv64im.SelectorVerify, pk, msg, sig)

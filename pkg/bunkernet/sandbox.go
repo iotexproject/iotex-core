@@ -18,6 +18,7 @@ type SandboxPrecompile struct {
 	MaxVerifyGas uint64
 	Cache        *SandboxCache
 	Budget       *SandboxBudget
+	BreakLane    bool
 	HasGasLimit  bool
 	GasLimit     uint64
 	CallGuard    *SandboxCallGuard
@@ -125,6 +126,7 @@ func (p *SandboxPrecompile) RequiredGas(input []byte) uint64 {
 	}
 	g := p.guard()
 	lim := g.beginRequiredGas(p.Budget, input, p.HasGasLimit, p.GasLimit, 0)
+	lim.breakLane = p.BreakLane
 	r, e := p.executeParsed(lim, code, frame, gas)
 	var outGas uint64
 	switch {
@@ -154,6 +156,7 @@ func (p *SandboxPrecompile) Run(input []byte) ([]byte, error) {
 	if preErr != nil {
 		return nil, preErr
 	}
+	lim.breakLane = p.BreakLane
 	r, e := p.executeParsed(lim, code, frame, gas)
 	if e != nil {
 		return nil, e

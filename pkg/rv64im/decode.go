@@ -17,6 +17,7 @@ func decode(w uint32) instruction {
 	valid := true
 	switch d.op {
 	case 0x37, 0x17:
+		valid = d.rd != 0
 		d.imm = uint64(int64(int32(w & 0xfffff000)))
 	case 0x6f:
 		imm := w>>31<<20 | (w>>12&255)<<12 | (w>>20&1)<<11 | (w>>21&1023)<<1
@@ -35,42 +36,43 @@ func decode(w uint32) instruction {
 		valid = d.f3 <= 3
 		d.imm = uint64(int64(int32((w>>25<<5|w>>7&31)<<20) >> 20))
 	case 0x13:
+		valid = d.rd != 0 || w == 0x00000013
 		if d.f3 == 1 {
-			valid = w>>26 == 0
+			valid = valid && w>>26 == 0
 			d.imm = uint64(w >> 20 & 63)
 		}
 		if d.f3 == 5 {
-			valid = w>>26 == 0 || w>>26 == 16
+			valid = valid && (w>>26 == 0 || w>>26 == 16)
 			d.imm = uint64(w >> 20 & 63)
 		}
 	case 0x1b:
+		valid = d.rd != 0
 		switch d.f3 {
 		case 0:
 		case 1:
-			valid = d.f7 == 0
+			valid = valid && d.f7 == 0
 			d.imm = uint64(d.rs2)
 		case 5:
-			valid = d.f7 == 0 || d.f7 == 32
+			valid = valid && (d.f7 == 0 || d.f7 == 32)
 			d.imm = uint64(d.rs2)
 		default:
 			valid = false
 		}
 	case 0x33, 0x3b:
+		valid = d.rd != 0
 		if d.f7 == 1 {
 			if d.f3 >= 4 {
 				d.gas = GasDivRem
 			} else {
 				d.gas = GasMul
 			}
-			valid = d.op == 0x33 || d.f3 == 0 || d.f3 >= 4
+			valid = valid && (d.op == 0x33 || d.f3 == 0 || d.f3 >= 4)
 		} else {
-			valid = d.f7 == 0 || (d.f7 == 32 && (d.f3 == 0 || d.f3 == 5))
+			valid = valid && (d.f7 == 0 || (d.f7 == 32 && (d.f3 == 0 || d.f3 == 5)))
 			if d.op == 0x3b {
 				valid = valid && (d.f3 == 0 || d.f3 == 1 || d.f3 == 5)
 			}
 		}
-	case 0x0f:
-		valid = d.f3 == 0
 	case 0x73:
 		valid = w == 0x00000073
 	default:

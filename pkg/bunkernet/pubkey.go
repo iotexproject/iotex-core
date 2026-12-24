@@ -189,6 +189,9 @@ func (t *transition) registerPubKey(schemeId uint16, pk []byte) (common.Hash, er
 		}
 		return id, nil
 	}
+	if t.ctx.Budget != nil && !t.ctx.Budget.TryReservePubKeyBytes(uint64(len(pk))) {
+		return common.Hash{}, ErrOutOfBudget
+	}
 	rec = PubKeyRecord{SchemeId: schemeId, Length: uint32(len(pk)), RegisteredBlock: t.s.BlockNumber()}
 	t.pubKeys = append(t.pubKeys, pendingPubKey{id: id, rec: rec, key: bytes.Clone(pk)})
 	t.event(AddrCipherRegistry, "PubKeyRegistered(bytes32,uint16,address,uint32)",

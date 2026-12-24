@@ -18,9 +18,14 @@ interface IRV64IMSandbox {
 ///         red-team bounty payouts.
 contract LightClientRegistry {
     address public constant RV64IM_SANDBOX = address(0x67000C);
+    address public constant BURN_ADDRESS = address(0x000000000000000000000000000000000000dEaD);
     uint32 public constant FIRST_SUBNET_ID = 0x9001;
-    uint256 public constant MAX_VERIFIER_CODE_BYTES = 65536;
+    uint256 public constant MAX_VERIFIER_CODE_BYTES = 40_960;
+    uint64 public constant MAX_VERIFY_GAS_CAP = 25_000_000;
     uint64 public constant DEFAULT_MAX_VERIFY_GAS = 20_000_000;
+    uint64 public constant MIN_SETUP_GAS_BASE = 133_572;
+    uint64 public constant FRAUD_COMMIT_MIN_DELAY = 2;
+    uint64 public constant FRAUD_COMMIT_EXPIRY = 128;
 
     enum SubnetStatus {
         NONE,
@@ -61,6 +66,7 @@ contract LightClientRegistry {
     mapping(uint32 => bytes) private _verifierCode;
     mapping(uint32 => mapping(uint64 => bytes32)) public verifiedBlockHash;
     mapping(uint32 => mapping(uint64 => bytes32)) public verifiedOutboxRoot;
+    mapping(uint32 => mapping(address => mapping(bytes32 => uint64))) public fraudCommits;
     uint32[] public subnetIds;
 
     error InvalidParams();
@@ -69,7 +75,12 @@ contract LightClientRegistry {
     error InsufficientQuorum(uint256 signers, uint16 thresholdNum, uint16 thresholdDen);
     error InvalidQCProof();
     error NotConflictingHeaders();
+    error InvalidFraudCommit();
+    error FraudCommitTooEarly(uint64 readyBlock, uint64 currentBlock);
+    error FraudCommitExpired(uint64 expiryBlock, uint64 currentBlock);
     error PayoutFailed();
+
+    event FraudProofCommitted(uint32 indexed subnetId, address indexed prover, bytes32 indexed commitHash, uint64 blockNumber);
 
     event SubnetRegistered(
         uint32 indexed subnetId,
@@ -123,6 +134,10 @@ contract LightClientRegistry {
         }
         if (maxVerifyGas == 0) {
             maxVerifyGas = DEFAULT_MAX_VERIFY_GAS;
+        }
+        uint64 minSetupGas = MIN_SETUP_GAS_BASE + uint64((rv64imVerifyQC.length + 128 + 31) / 32);
+        if (maxVerifyGas < minSetupGas || maxVerifyGas > MAX_VERIFY_GAS_CAP) {
+            revert InvalidParams();
         }
         subnetId = nextSubnetId++;
         bytes32 codeHash = keccak256(rv64imVerifyQC);
@@ -213,10 +228,131 @@ contract LightClientRegistry {
         emit CheckpointVerified(subnetId, height, round, blockHash, outboxRoot, qcLen, verifyGas);
     }
 
-    /// @notice 1-tx cryptographic Fraud Proof: if any red-teamer produces two valid QCs
-    ///         for conflicting headers (blockHashA != blockHashB or outboxRootA != outboxRootB)
-    ///         at the same (subnetId, height), the subnet is IMMEDIATELY quarantined and its
-    ///         entire bounty balance is transferred to msg.sender.
+    /// @notice Computes the canonical front-run-proof fraud proof commitment hash
+    ///         bound to (subnetId, prover, conflicting headers, QC hashes, salt).
+    function fraudProofCommitHash(
+        uint32 subnetId,
+        address prover,
+        uint64 height,
+        uint64 roundA,
+        bytes32 blockHashA,
+        bytes32 outboxRootA,
+        uint64 bitmapA,
+        bytes32 qcHashA,
+        uint64 roundB,
+        bytes32 blockHashB,
+        bytes32 outboxRootB,
+        uint64 bitmapB,
+        bytes32 qcHashB,
+        bytes32 salt
+    ) public pure returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                "IOTEX_BUNKERNET_FRAUD_COMMIT_V1",
+                subnetId,
+                prover,
+                height,
+                roundA,
+                blockHashA,
+                outboxRootA,
+                bitmapA,
+                qcHashA,
+                roundB,
+                blockHashB,
+                outboxRootB,
+                bitmapB,
+                qcHashB,
+                salt
+            )
+        );
+    }
+
+    /// @notice Phase 1 of front-run-proof fraud proof bounty claim: commits the prover's
+    ///         fraud proof hash at least FRAUD_COMMIT_MIN_DELAY blocks before reveal.
+    function commitFraudProof(uint32 subnetId, bytes32 commitHash) external {
+        SubnetInfo storage info = subnets[subnetId];
+        if (info.status != SubnetStatus.ACTIVE) revert SubnetNotActive(subnetId);
+        if (commitHash == bytes32(0) || fraudCommits[subnetId][msg.sender][commitHash] != 0) {
+            revert InvalidFraudCommit();
+        }
+        fraudCommits[subnetId][msg.sender][commitHash] = uint64(block.number);
+        emit FraudProofCommitted(subnetId, msg.sender, commitHash, uint64(block.number));
+    }
+
+    /// @notice Phase 2 of front-run-proof fraud proof: reveals two conflicting valid QCs
+    ///         matching a matured commitment for msg.sender, quarantines the subnet, and
+    ///         pays out the full bountyBalance to msg.sender.
+    function revealFraudProof(
+        uint32 subnetId,
+        uint64 height,
+        uint64 roundA,
+        bytes32 blockHashA,
+        bytes32 outboxRootA,
+        uint64 bitmapA,
+        bytes calldata qcA,
+        uint64 roundB,
+        bytes32 blockHashB,
+        bytes32 outboxRootB,
+        uint64 bitmapB,
+        bytes calldata qcB,
+        bytes32 salt
+    ) external {
+        SubnetInfo storage info = subnets[subnetId];
+        if (info.status != SubnetStatus.ACTIVE) revert SubnetNotActive(subnetId);
+
+        bytes32 cHash = fraudProofCommitHash(
+            subnetId,
+            msg.sender,
+            height,
+            roundA,
+            blockHashA,
+            outboxRootA,
+            bitmapA,
+            keccak256(qcA),
+            roundB,
+            blockHashB,
+            outboxRootB,
+            bitmapB,
+            keccak256(qcB),
+            salt
+        );
+        uint64 commitBlock = fraudCommits[subnetId][msg.sender][cHash];
+        if (commitBlock == 0) revert InvalidFraudCommit();
+        uint64 readyBlock = commitBlock + FRAUD_COMMIT_MIN_DELAY;
+        if (uint64(block.number) < readyBlock) {
+            revert FraudCommitTooEarly(readyBlock, uint64(block.number));
+        }
+        uint64 expiryBlock = commitBlock + FRAUD_COMMIT_EXPIRY;
+        if (uint64(block.number) > expiryBlock) {
+            revert FraudCommitExpired(expiryBlock, uint64(block.number));
+        }
+        delete fraudCommits[subnetId][msg.sender][cHash];
+
+        _verifyConflictingQCs(
+            info, subnetId, height,
+            roundA, blockHashA, outboxRootA, bitmapA, qcA,
+            roundB, blockHashB, outboxRootB, bitmapB, qcB
+        );
+
+        // CEI: quarantine and zero bounty BEFORE external transfer.
+        info.status = SubnetStatus.QUARANTINED;
+        info.quarantinedHeight = height;
+        info.fraudProver = msg.sender;
+        uint256 payout = info.bountyBalance;
+        info.bountyBalance = 0;
+
+        emit SubnetQuarantined(subnetId, height, msg.sender, payout);
+        if (payout > 0) {
+            (bool ok, ) = msg.sender.call{value: payout}("");
+            if (!ok) revert PayoutFailed();
+        }
+    }
+
+    /// @notice 1-tx emergency cryptographic Fraud Proof: immediately quarantines a broken
+    ///         subnet without waiting for commit delay. To prevent mempool/MEV bounty
+    ///         front-running, uncommitted 1-tx submissions burn the bounty to BURN_ADDRESS
+    ///         instead of paying msg.sender; red-teamers claiming the bounty must use
+    ///         commitFraudProof + revealFraudProof.
     function submitFraudProof(
         uint32 subnetId,
         uint64 height,
@@ -233,6 +369,43 @@ contract LightClientRegistry {
     ) external {
         SubnetInfo storage info = subnets[subnetId];
         if (info.status != SubnetStatus.ACTIVE) revert SubnetNotActive(subnetId);
+
+        _verifyConflictingQCs(
+            info, subnetId, height,
+            roundA, blockHashA, outboxRootA, bitmapA, qcA,
+            roundB, blockHashB, outboxRootB, bitmapB, qcB
+        );
+
+        // CEI: quarantine and burn bounty BEFORE external transfer so MEV bots
+        // copying a prover's calldata cannot profit from front-running.
+        info.status = SubnetStatus.QUARANTINED;
+        info.quarantinedHeight = height;
+        info.fraudProver = msg.sender;
+        uint256 burned = info.bountyBalance;
+        info.bountyBalance = 0;
+
+        emit SubnetQuarantined(subnetId, height, msg.sender, 0);
+        if (burned > 0) {
+            (bool ok, ) = BURN_ADDRESS.call{value: burned}("");
+            if (!ok) revert PayoutFailed();
+        }
+    }
+
+    function _verifyConflictingQCs(
+        SubnetInfo storage info,
+        uint32 subnetId,
+        uint64 height,
+        uint64 roundA,
+        bytes32 blockHashA,
+        bytes32 outboxRootA,
+        uint64 bitmapA,
+        bytes calldata qcA,
+        uint64 roundB,
+        bytes32 blockHashB,
+        bytes32 outboxRootB,
+        uint64 bitmapB,
+        bytes calldata qcB
+    ) internal view {
         if (height == 0 || (blockHashA == blockHashB && outboxRootA == outboxRootB)) revert NotConflictingHeaders();
 
         if (
@@ -248,19 +421,6 @@ contract LightClientRegistry {
         if (!validA) revert InvalidQCProof();
         (bool validB, ) = _runVerifyQC(info, subnetId, height, roundB, blockHashB, outboxRootB, bitmapB, qcB);
         if (!validB) revert InvalidQCProof();
-
-        // CEI: quarantine and zero bounty BEFORE external transfer.
-        info.status = SubnetStatus.QUARANTINED;
-        info.quarantinedHeight = height;
-        info.fraudProver = msg.sender;
-        uint256 payout = info.bountyBalance;
-        info.bountyBalance = 0;
-
-        emit SubnetQuarantined(subnetId, height, msg.sender, payout);
-        if (payout > 0) {
-            (bool ok, ) = msg.sender.call{value: payout}("");
-            if (!ok) revert PayoutFailed();
-        }
     }
 
     /// @notice Encodes the canonical VerifyQC input frame for RV64IM 0x67000C:

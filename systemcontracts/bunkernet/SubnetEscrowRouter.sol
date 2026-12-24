@@ -32,6 +32,7 @@ contract SubnetEscrowRouter {
     error ZeroAmount();
     error InvalidSubnet(uint32 subnetId);
     error SubnetQuarantinedOrInactive(uint32 subnetId);
+    error DestinationSubnetStillActive(uint32 subnetId);
     error MissingVerifiedOutboxRoot(uint32 subnetId, uint64 height);
     error InvalidMerkleProof();
     error MerkleTreeFull();
@@ -55,6 +56,17 @@ contract SubnetEscrowRouter {
         uint64 srcSeq,
         address sender,
         address recipient,
+        uint256 amount,
+        bytes32 packetLeaf,
+        bytes32 newHubPacketRoot
+    );
+    event CrossSubnetBounced(
+        uint64 indexed hubSeq,
+        uint32 indexed srcSubnetId,
+        uint32 indexed dstSubnetId,
+        uint64 srcSeq,
+        address sender,
+        address originalRecipient,
         uint256 amount,
         bytes32 packetLeaf,
         bytes32 newHubPacketRoot
@@ -147,6 +159,50 @@ contract SubnetEscrowRouter {
         emit CrossSubnetRouted(hubSeq, srcSubnetId, dstSubnetId, srcSeq, sender, recipient, amount, hubLeaf, newRoot);
     }
 
+    /// @notice Bounces an in-flight outbound transfer back to the original sender on
+    ///         srcSubnetId when dstSubnetId is quarantined or unregistered. Prevents
+    ///         permanent fund lockup on the healthy source subnet while preserving
+    ///         the zero-inflation escrow invariant.
+    function bounceTransfer(
+        uint32 srcSubnetId,
+        uint32 dstSubnetId,
+        uint64 srcHeight,
+        uint64 srcSeq,
+        address sender,
+        address recipient,
+        uint256 amount,
+        bytes32[] calldata merkleProof
+    ) external returns (uint64 hubSeq) {
+        if (amount == 0) revert ZeroAmount();
+        if (srcSeq == 0) revert InvalidMerkleProof();
+        if (srcSubnetId == 0 || dstSubnetId == 0 || srcSubnetId == dstSubnetId) {
+            revert InvalidSubnet(dstSubnetId);
+        }
+        if (!registry.isActive(srcSubnetId)) revert SubnetQuarantinedOrInactive(srcSubnetId);
+        if (registry.isActive(dstSubnetId)) revert DestinationSubnetStillActive(dstSubnetId);
+
+        bytes32 outboxRoot = registry.verifiedOutboxRoot(srcSubnetId, srcHeight);
+        if (outboxRoot == bytes32(0)) revert MissingVerifiedOutboxRoot(srcSubnetId, srcHeight);
+
+        bytes32 srcLeaf = packetLeafHash(srcSubnetId, dstSubnetId, srcSeq, sender, recipient, amount);
+        if (!_verifyMerkleProof(srcLeaf, srcSeq - 1, merkleProof, outboxRoot)) revert InvalidMerkleProof();
+
+        bytes32 packetId = keccak256(abi.encodePacked(srcSubnetId, srcSeq));
+        if (processedSrcPacket[packetId]) revert PacketAlreadyProcessed(packetId);
+        processedSrcPacket[packetId] = true;
+
+        // Escrow remains with srcSubnetId (never moved to dstSubnetId). Emit a Hub
+        // return packet addressed to srcSubnetId crediting the original sender so
+        // SubnetInboxOutbox.claimInbound unlocks the locked funds back to sender.
+        if (escrowBalance[srcSubnetId] < amount) {
+            revert EscrowFirewallExceeded(srcSubnetId, escrowBalance[srcSubnetId], amount);
+        }
+        hubSeq = nextHubSeq++;
+        bytes32 bounceLeaf = packetLeafHash(dstSubnetId, srcSubnetId, hubSeq, sender, sender, amount);
+        bytes32 newRoot = _appendHubLeaf(bounceLeaf);
+        emit CrossSubnetBounced(hubSeq, srcSubnetId, dstSubnetId, srcSeq, sender, recipient, amount, bounceLeaf, newRoot);
+    }
+
     /// @notice Withdraws escrowed Hub-IOTX from a verified subnet back to a Hub address.
     function withdrawToHub(
         uint32 srcSubnetId,
@@ -207,7 +263,7 @@ contract SubnetEscrowRouter {
         bytes32[] calldata proof,
         bytes32 root
     ) internal pure returns (bool) {
-        if (proof.length != MERKLE_DEPTH) return false;
+        if (proof.length != MERKLE_DEPTH || leafIndex >= (uint64(1) << MERKLE_DEPTH)) return false;
         bytes32 cur = leaf;
         uint64 idx = leafIndex;
         for (uint256 level = 0; level < MERKLE_DEPTH; level++) {

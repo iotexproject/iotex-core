@@ -206,11 +206,8 @@ fn sha256_pair(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
     h.finalize()
 }
 
-// WOTS-w16 (67 chains x 32 bytes = 2144 bytes) verification matching pkg/bunkernet/account/abc.bin.
-fn verify_wots16(pk: &[u8], msg: &[u8; 32], sig: &[u8]) -> bool {
-    if pk.len() != 32 || sig.len() != 67 * 32 {
-        return false;
-    }
+// Recover WOTS-w16 leaf public key for (val_idx, leaf_idx) directly from (msg, sig).
+fn recover_xmss_wots16_pk(val_idx: u16, leaf_idx: u32, msg: &[u8; 32], sig: &[u8]) -> [u8; 32] {
     let mut digits = [0u8; 67];
     let mut csum: u32 = 0;
     let mut i = 0usize;
@@ -226,8 +223,14 @@ fn verify_wots16(pk: &[u8], msg: &[u8; 32], sig: &[u8]) -> bool {
     digits[65] = ((csum >> 4) & 0x0f) as u8;
     digits[66] = (csum & 0x0f) as u8;
 
+    let val_be = val_idx.to_be_bytes();
+    let leaf_be = leaf_idx.to_be_bytes();
+
     let mut pk_hasher = Sha256::new();
-    pk_hasher.update(b"BN-WOTS16-PK");
+    pk_hasher.update(b"BN-XMSS-PK");
+    pk_hasher.update(&val_be);
+    pk_hasher.update(&leaf_be);
+
     i = 0;
     while i < 67 {
         let mut node = [0u8; 32];
@@ -237,11 +240,12 @@ fn verify_wots16(pk: &[u8], msg: &[u8; 32], sig: &[u8]) -> bool {
             node[k] = sig[off + k];
             k += 1;
         }
-        let d = digits[i] as usize;
-        let mut step = d;
+        let mut step = digits[i] as usize;
         while step < 15 {
             let mut h = Sha256::new();
-            h.update(b"BN-WOTS16-CH");
+            h.update(b"BN-XMSS-CH");
+            h.update(&val_be);
+            h.update(&leaf_be);
             h.update(&[i as u8, step as u8]);
             h.update(&node);
             node = h.finalize();
@@ -250,27 +254,24 @@ fn verify_wots16(pk: &[u8], msg: &[u8; 32], sig: &[u8]) -> bool {
         pk_hasher.update(&node);
         i += 1;
     }
-    let got_pk = pk_hasher.finalize();
-    let mut diff: u8 = 0;
-    let mut k = 0usize;
-    while k < 32 {
-        diff |= got_pk[k] ^ pk[k];
-        k += 1;
-    }
-    diff == 0
+    pk_hasher.finalize()
 }
 
-// Hash-based Committee Quorum VerifyQC (WOTS-w16 + Merkle inclusion against committeeRoot).
+// Stateful Hash-Based Committee Quorum VerifyQC (Per-Validator XMSS-w16 + Committee Merkle Proof).
+// Each checkpoint height maps 1-to-1 to a unique WOTS leaf index (leaf_idx = height),
+// ensuring one-time WOTS keys are NEVER reused across checkpoints.
+//
 // qcBytes wire layout:
-//   [0..2)   threshold (u16_be)
-//   [2..4)   committeeN (u16_be)
-//   [4..6)   numSigs (u16_be)
-//   [6..7)   merkleDepth (u8)
+//   [0..2)   threshold   (u16_be)
+//   [2..4)   committeeN  (u16_be)
+//   [4..6)   numSigs     (u16_be)
+//   [6..7)   commDepth   (u8, <= 6)
+//   [7..8)   xmssHeight  (u8, 1..16)
 //   followed by numSigs entries (strictly ascending valIdx matching bitmap):
-//     valIdx (u16_be)
-//     pk (32 bytes)
-//     merkleProof (merkleDepth * 32 bytes)
-//     wotsSig (67 * 32 = 2144 bytes)
+//     valIdx       (u16_be)
+//     xmssAuthPath (xmssHeight * 32 bytes)
+//     commAuthPath (commDepth * 32 bytes)
+//     wotsSig      (67 * 32 = 2144 bytes)
 #[no_mangle]
 pub extern "C" fn rust_main(input_ptr: usize, input_len: usize) -> usize {
     if input_len < 128 || input_len > 65536 {
@@ -279,9 +280,10 @@ pub extern "C" fn rust_main(input_ptr: usize, input_len: usize) -> usize {
     let frame = unsafe { core::slice::from_raw_parts(input_ptr as *const u8, input_len) };
 
     let committee_root = &frame[0..32];
+    let height = u64_be(frame, 36);
     let bitmap = u64_be(frame, 116);
     let qc_len = u32_be(frame, 124) as usize;
-    if qc_len < 7 || 128 + qc_len != input_len {
+    if qc_len < 8 || 128 + qc_len != input_len {
         return 0;
     }
     let qc = &frame[128..128 + qc_len];
@@ -289,10 +291,23 @@ pub extern "C" fn rust_main(input_ptr: usize, input_len: usize) -> usize {
     let threshold = u16_be(qc, 0);
     let committee_n = u16_be(qc, 2);
     let num_sigs = u16_be(qc, 4);
-    let depth = qc[6] as usize;
-    if threshold == 0 || committee_n == 0 || committee_n > 64 || threshold > committee_n || depth > 6 {
+    let comm_depth = qc[6] as usize;
+    let xmss_height = qc[7] as usize;
+    if threshold == 0
+        || committee_n == 0
+        || committee_n > 64
+        || threshold > committee_n
+        || comm_depth > 6
+        || xmss_height == 0
+        || xmss_height > 16
+    {
         return 0;
     }
+    if height >= (1u64 << (xmss_height as u32)) {
+        return 0;
+    }
+    let leaf_idx = height as u32;
+
     if (num_sigs as u32) < (threshold as u32) || (num_sigs as u32) != bitmap.count_ones() {
         return 0;
     }
@@ -300,8 +315,8 @@ pub extern "C" fn rust_main(input_ptr: usize, input_len: usize) -> usize {
         return 0;
     }
 
-    let entry_size = 2 + 32 + depth * 32 + 67 * 32;
-    if 7 + (num_sigs as usize) * entry_size != qc_len {
+    let entry_size = 2 + xmss_height * 32 + comm_depth * 32 + 67 * 32;
+    if 8 + (num_sigs as usize) * entry_size != qc_len {
         return 0;
     }
 
@@ -313,7 +328,7 @@ pub extern "C" fn rust_main(input_ptr: usize, input_len: usize) -> usize {
 
     let mut seen_mask: u64 = 0;
     let mut prev_idx: i32 = -1;
-    let mut pos = 7usize;
+    let mut pos = 8usize;
     let mut s = 0usize;
     while s < num_sigs as usize {
         let val_idx = u16_be(qc, pos);
@@ -328,28 +343,69 @@ pub extern "C" fn rust_main(input_ptr: usize, input_len: usize) -> usize {
         }
         seen_mask |= bit;
 
-        let pk = &qc[pos..pos + 32];
-        pos += 32;
+        let xmss_path = &qc[pos..pos + xmss_height * 32];
+        pos += xmss_height * 32;
+        let comm_path = &qc[pos..pos + comm_depth * 32];
+        pos += comm_depth * 32;
+        let sig = &qc[pos..pos + 67 * 32];
+        pos += 67 * 32;
 
-        // Verify validator Merkle inclusion proof against committeeRoot
-        let mut lh = Sha256::new();
-        lh.update(b"BN-VAL-LEAF");
-        lh.update(&threshold.to_be_bytes());
-        lh.update(&committee_n.to_be_bytes());
-        lh.update(&val_idx.to_be_bytes());
-        lh.update(pk);
-        let mut cur = lh.finalize();
+        // 1. Recover one-time WOTS-w16 leaf PK bound to (val_idx, leaf_idx, vote_digest).
+        let mut mvh = Sha256::new();
+        mvh.update(b"BN-XMSS-VOTE");
+        mvh.update(&val_idx.to_be_bytes());
+        mvh.update(&leaf_idx.to_be_bytes());
+        mvh.update(&vote_digest);
+        let val_msg = mvh.finalize();
+        let wots_pk = recover_xmss_wots16_pk(val_idx, leaf_idx, &val_msg, sig);
 
-        let mut idx_cur = val_idx as usize;
+        // 2. Climb per-validator XMSS tree to compute xmss_root.
+        let mut xlh = Sha256::new();
+        xlh.update(b"BN-XMSS-LEAF");
+        xlh.update(&val_idx.to_be_bytes());
+        xlh.update(&leaf_idx.to_be_bytes());
+        xlh.update(&wots_pk);
+        let mut xmss_cur = xlh.finalize();
+
+        let mut l_cur = leaf_idx as usize;
         let mut d = 0usize;
-        while d < depth {
+        while d < xmss_height {
             let mut sib = [0u8; 32];
+            let off = d * 32;
             let mut k = 0usize;
             while k < 32 {
-                sib[k] = qc[pos + k];
+                sib[k] = xmss_path[off + k];
                 k += 1;
             }
-            pos += 32;
+            if (l_cur & 1) == 0 {
+                xmss_cur = sha256_pair(&xmss_cur, &sib);
+            } else {
+                xmss_cur = sha256_pair(&sib, &xmss_cur);
+            }
+            l_cur >>= 1;
+            d += 1;
+        }
+
+        // 3. Climb committee Merkle tree against committee_root.
+        let mut vlh = Sha256::new();
+        vlh.update(b"BN-XMSS-VAL");
+        vlh.update(&threshold.to_be_bytes());
+        vlh.update(&committee_n.to_be_bytes());
+        vlh.update(&val_idx.to_be_bytes());
+        vlh.update(&[xmss_height as u8]);
+        vlh.update(&xmss_cur);
+        let mut cur = vlh.finalize();
+
+        let mut idx_cur = val_idx as usize;
+        d = 0;
+        while d < comm_depth {
+            let mut sib = [0u8; 32];
+            let off = d * 32;
+            let mut k = 0usize;
+            while k < 32 {
+                sib[k] = comm_path[off + k];
+                k += 1;
+            }
             if (idx_cur & 1) == 0 {
                 cur = sha256_pair(&cur, &sib);
             } else {
@@ -369,18 +425,6 @@ pub extern "C" fn rust_main(input_ptr: usize, input_len: usize) -> usize {
             return 0;
         }
 
-        // Verify WOTS-w16 signature over per-validator domain-separated vote digest
-        let mut mvh = Sha256::new();
-        mvh.update(b"BN-QUORUM-VOTE");
-        mvh.update(&val_idx.to_be_bytes());
-        mvh.update(&vote_digest);
-        let val_msg = mvh.finalize();
-
-        let sig = &qc[pos..pos + 67 * 32];
-        pos += 67 * 32;
-        if !verify_wots16(pk, &val_msg, sig) {
-            return 0;
-        }
         s += 1;
     }
 

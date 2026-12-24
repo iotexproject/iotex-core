@@ -29,8 +29,9 @@ const (
 
 	// _maxFrameTxAdmissionVerifyGasBunkerNet raises the admission prefix gas
 	// cap strictly behind EnableBunkerNet so community RV64IM arena verifiers
-	// (0x8000..0xFFFF) pass mempool admission cleanly without affecting Mainnet.
-	_maxFrameTxAdmissionVerifyGasBunkerNet = uint64(15_000_000)
+	// (up to 25M gas per IIP-67 §3.3) pass mempool admission cleanly without
+	// bricking locked 0xef0101 accounts or affecting Mainnet.
+	_maxFrameTxAdmissionVerifyGasBunkerNet = uint64(25_500_000)
 
 	// _frameTxAdmissionTimeout bounds wall-clock admission verification time.
 	_frameTxAdmissionTimeout          = 250 * time.Millisecond

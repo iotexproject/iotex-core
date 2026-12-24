@@ -174,23 +174,50 @@ impl Sha256 {
     }
 }
 
-#[inline(always)]
-fn gf256_mul(mut a: u8, mut b: u8) -> u8 {
-    let mut p: u8 = 0;
-    let mut i = 0;
-    while i < 8 {
-        if (b & 1) != 0 {
-            p ^= a;
+fn sha256_pair(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"BN-NODE");
+    h.update(a);
+    h.update(b);
+    h.finalize()
+}
+
+struct GF256Tables {
+    exp: [u8; 512],
+    log: [u8; 256],
+}
+
+impl GF256Tables {
+    fn init() -> Self {
+        let mut exp = [0u8; 512];
+        let mut log = [0u8; 256];
+        // Generator g = 0x03 in GF(2)[x]/(x^8 + x^4 + x^3 + x + 1) has order 255.
+        let mut x: u8 = 1;
+        let mut i = 0usize;
+        while i < 255 {
+            exp[i] = x;
+            exp[i + 255] = x;
+            log[x as usize] = i as u8;
+            // x = x * 3 = x ^ (x * 2)
+            let hi = x & 0x80;
+            let mut x2 = x << 1;
+            if hi != 0 {
+                x2 ^= 0x1b;
+            }
+            x ^= x2;
+            i += 1;
         }
-        let hi = a & 0x80;
-        a <<= 1;
-        if hi != 0 {
-            a ^= 0x1b;
-        }
-        b >>= 1;
-        i += 1;
+        Self { exp, log }
     }
-    p
+
+    #[inline(always)]
+    fn mul(&self, a: u8, b: u8) -> u8 {
+        if a == 0 || b == 0 {
+            return 0;
+        }
+        let idx = (self.log[a as usize] as usize) + (self.log[b as usize] as usize);
+        self.exp[idx]
+    }
 }
 
 #[inline(always)]
@@ -217,67 +244,59 @@ fn u64_be(b: &[u8], off: usize) -> u64 {
     ])
 }
 
-// CompactMQ compact 1-round threshold multivariate quadratic QC verifier over GF(256).
-// Parameters: M = 16 equations, V = 16 vinegar vars, O = 16 oil vars (N = 32 bytes/vector).
-// Two independent vectors (s0, s1) evaluate to the 32-byte (256-bit) Fiat-Shamir target!
+// CompactMQ v2: Unbalanced Multi-Key UOV over GF(256) (V = 30, O = 10, M = 10, V = 3*O).
+// Every participating validator in bitmap has an independent P3_i committed in committeeRoot
+// and signs a validator-bound 240-bit target across 3 independent vectors (120 bytes/signer).
 //
-// qcBytes wire layout (exact 2,340 bytes):
-//   [0..2)       threshold (u16_be)
-//   [2..4)       committeeN (u16_be)
-//   [4..36)      seedP (32 bytes, expands P1 & P2)
-//   [36..2212)   P3 upper-triangular oil block (M * O*(O+1)/2 = 16 * 136 = 2176 bytes)
-//   [2212..2244) salt (32 bytes)
-//   [2244..2276) s0 (32 bytes = v0[16] || o0[16])
-//   [2276..2308) s1 (32 bytes = v1[16] || o1[16])
-//   [2308..2340) aggShareTag (32 bytes binding committeeRoot + bitmap + salt + s0 + s1)
-//
-// Actually, to prevent trivial forging of aggShareTag, security relies purely on
-// solving the multivariate quadratic system P(s0) == target[0..16] and P(s1) == target[16..32]
-// where P = (P1, P2, P3) is committed by committeeRoot = SHA256("CompactMQ-v1" || threshold || n || seedP || P3)!
-// Total qcBytes = 2308 bytes (compact 1-round threshold QC regardless of committee size!).
-const M: usize = 16;
-const V: usize = 16;
-const O: usize = 16;
-const P3_PER_EQ: usize = (O * (O + 1)) / 2; // 136
-const P3_LEN: usize = M * P3_PER_EQ; // 2176
-const QC_EXACT_LEN: usize = 4 + 32 + P3_LEN + 32 + 32 + 32; // 2308
+// qcBytes wire layout:
+//   [0..2)   threshold   (u16_be)
+//   [2..4)   committeeN  (u16_be)
+//   [4..6)   numSigs     (u16_be)
+//   [6..7)   commDepth   (u8, <= 6)
+//   [7..39)  seedP       (32 bytes, shared random P1 & P2)
+//   followed by numSigs entries (strictly ascending valIdx matching bitmap):
+//     valIdx       (u16_be)
+//     P3_i         (550 bytes)
+//     commAuthPath (commDepth * 32 bytes)
+//     sig_i        (3 * 40 = 120 bytes)
+const M: usize = 10;
+const O: usize = 10;
+const V: usize = 30;
+const N: usize = V + O; // 40
+const VECS: usize = 3;
+const SIG_LEN: usize = VECS * N; // 120
+const P3_PER_EQ: usize = (O * (O + 1)) / 2; // 55
+const P3_LEN: usize = M * P3_PER_EQ; // 550
+const HDR_LEN: usize = 39;
+const STREAM_BLKS: usize = 24;
+const MAX_SIGNERS: usize = 16;
 
-fn eval_equation(seed_p: &[u8], eq_idx: usize, p3_eq: &[u8], s: &[u8]) -> u8 {
+fn eval_vector_eq(
+    gf: &GF256Tables,
+    stream: &[u8; STREAM_BLKS * 32],
+    p3_eq: &[u8],
+    s: &[u8],
+) -> u8 {
     let v = &s[0..V];
-    let o = &s[V..V + O];
-
-    // Precompute upper-triangular vinegar products v[i]*v[j] (136 terms) and cross products v[i]*o[j] (256 terms)
+    let o = &s[V..N];
     let mut acc: u8 = 0;
-
-    // 1. P1(v, v) + P2(v, o): stream 16-byte blocks from SHA256("CMQ-P12" || seedP || eq_idx || ctr)
-    //    P1 has 136 coeffs (upper-triangular i<=j); P2 has 256 coeffs (i in 0..16, j in 0..16).
-    //    Total 392 coeffs = 13 SHA-256 blocks (416 bytes).
-    let mut stream = [0u8; 416];
-    let mut blk_idx = 0usize;
-    while blk_idx < 13 {
-        let mut h = Sha256::new();
-        h.update(b"CMQ-P12");
-        h.update(seed_p);
-        h.update(&[eq_idx as u8, blk_idx as u8]);
-        let d = h.finalize();
-        let mut k = 0usize;
-        while k < 32 {
-            stream[blk_idx * 32 + k] = d[k];
-            k += 1;
-        }
-        blk_idx += 1;
-    }
 
     let mut pos = 0usize;
     let mut i = 0usize;
     while i < V {
         let vi = v[i];
+        if vi == 0 {
+            pos += V - i;
+            i += 1;
+            continue;
+        }
         let mut j = i;
         while j < V {
             let c = stream[pos];
             pos += 1;
-            if c != 0 && vi != 0 && v[j] != 0 {
-                acc ^= gf256_mul(c, gf256_mul(vi, v[j]));
+            let vj = v[j];
+            if c != 0 && vj != 0 {
+                acc ^= gf.mul(c, gf.mul(vi, vj));
             }
             j += 1;
         }
@@ -287,29 +306,40 @@ fn eval_equation(seed_p: &[u8], eq_idx: usize, p3_eq: &[u8], s: &[u8]) -> u8 {
     i = 0;
     while i < V {
         let vi = v[i];
+        if vi == 0 {
+            pos += O;
+            i += 1;
+            continue;
+        }
         let mut j = 0usize;
         while j < O {
             let c = stream[pos];
             pos += 1;
-            if c != 0 && vi != 0 && o[j] != 0 {
-                acc ^= gf256_mul(c, gf256_mul(vi, o[j]));
+            let oj = o[j];
+            if c != 0 && oj != 0 {
+                acc ^= gf.mul(c, gf.mul(vi, oj));
             }
             j += 1;
         }
         i += 1;
     }
 
-    // 2. P3(o, o): 136 upper-triangular coeffs from committed P3
     pos = 0;
     i = 0;
     while i < O {
         let oi = o[i];
+        if oi == 0 {
+            pos += O - i;
+            i += 1;
+            continue;
+        }
         let mut j = i;
         while j < O {
             let c = p3_eq[pos];
             pos += 1;
-            if c != 0 && oi != 0 && o[j] != 0 {
-                acc ^= gf256_mul(c, gf256_mul(oi, o[j]));
+            let oj = o[j];
+            if c != 0 && oj != 0 {
+                acc ^= gf.mul(c, gf.mul(oi, oj));
             }
             j += 1;
         }
@@ -329,67 +359,164 @@ pub extern "C" fn rust_main(input_ptr: usize, input_len: usize) -> usize {
     let committee_root = &frame[0..32];
     let bitmap = u64_be(frame, 116);
     let qc_len = u32_be(frame, 124) as usize;
-    if qc_len != QC_EXACT_LEN || 128 + qc_len != input_len {
+    if qc_len < HDR_LEN || 128 + qc_len != input_len {
         return 0;
     }
     let qc = &frame[128..128 + qc_len];
 
     let threshold = u16_be(qc, 0);
     let committee_n = u16_be(qc, 2);
-    if threshold == 0 || committee_n == 0 || committee_n > 64 || threshold > committee_n {
+    let num_sigs = u16_be(qc, 4) as usize;
+    let comm_depth = qc[6] as usize;
+    if threshold == 0
+        || committee_n == 0
+        || committee_n > 64
+        || threshold > committee_n
+        || comm_depth > 6
+        || num_sigs == 0
+        || num_sigs > MAX_SIGNERS
+    {
+        return 0;
+    }
+    if (num_sigs as u32) < (threshold as u32) || (num_sigs as u32) != bitmap.count_ones() {
         return 0;
     }
     if committee_n < 64 && (bitmap >> committee_n) != 0 {
         return 0;
     }
-    if bitmap.count_ones() < (threshold as u32) {
+
+    let entry_size = 2 + P3_LEN + comm_depth * 32 + SIG_LEN;
+    if HDR_LEN + num_sigs * entry_size != qc_len {
         return 0;
     }
+    let seed_p = &qc[7..39];
 
-    let seed_p = &qc[4..36];
-    let p3 = &qc[36..36 + P3_LEN];
-    let salt = &qc[36 + P3_LEN..36 + P3_LEN + 32];
-    let s0 = &qc[36 + P3_LEN + 32..36 + P3_LEN + 64];
-    let s1 = &qc[36 + P3_LEN + 64..36 + P3_LEN + 96];
-
-    // 1. Verify committeeRoot binds (threshold, committeeN, seedP, P3).
-    let mut ch = Sha256::new();
-    ch.update(b"CompactMQ-v1");
-    ch.update(&qc[0..4]);
-    ch.update(seed_p);
-    ch.update(p3);
-    let got_root = ch.finalize();
-    let mut diff: u8 = 0;
-    let mut k = 0usize;
-    while k < 32 {
-        diff |= got_root[k] ^ committee_root[k];
-        k += 1;
-    }
-    if diff != 0 {
-        return 0;
-    }
-
-    // 2. Compute canonical voteDigest and 256-bit Fiat-Shamir target = (t0[16] || t1[16]).
+    // 1. Compute canonical voteDigest.
     let mut vh = Sha256::new();
     vh.update(b"BunkerNet-QC-v1");
     vh.update(&frame[0..124]);
     let vote_digest = vh.finalize();
 
-    let mut th = Sha256::new();
-    th.update(b"CMQ-Target-v1");
-    th.update(&vote_digest);
-    th.update(salt);
-    let target = th.finalize();
+    // 2. Verify every participating validator's P3_i Merkle inclusion against committeeRoot
+    //    and precompute each validator's 240-bit target digest.
+    let mut targets = [[0u8; 32]; MAX_SIGNERS];
+    let mut p3_offsets = [0usize; MAX_SIGNERS];
+    let mut sig_offsets = [0usize; MAX_SIGNERS];
 
-    // 3. Evaluate P(s0) == target[0..16] and P(s1) == target[16..32] over GF(256).
-    let mut eq = 0usize;
-    while eq < M {
-        let p3_eq = &p3[eq * P3_PER_EQ..(eq + 1) * P3_PER_EQ];
-        if eval_equation(seed_p, eq, p3_eq, s0) != target[eq] {
+    let mut seen_mask: u64 = 0;
+    let mut prev_idx: i32 = -1;
+    let mut pos = HDR_LEN;
+    let mut s = 0usize;
+    while s < num_sigs {
+        let val_idx = u16_be(qc, pos);
+        pos += 2;
+        if (val_idx as i32) <= prev_idx || val_idx >= committee_n {
             return 0;
         }
-        if eval_equation(seed_p, eq, p3_eq, s1) != target[M + eq] {
+        prev_idx = val_idx as i32;
+        let bit = 1u64 << (val_idx as u64);
+        if (bitmap & bit) == 0 {
             return 0;
+        }
+        seen_mask |= bit;
+
+        let p3_off = pos;
+        let p3 = &qc[p3_off..p3_off + P3_LEN];
+        pos += P3_LEN;
+        let comm_path = &qc[pos..pos + comm_depth * 32];
+        pos += comm_depth * 32;
+        let sig_off = pos;
+        pos += SIG_LEN;
+
+        p3_offsets[s] = p3_off;
+        sig_offsets[s] = sig_off;
+
+        // Verify committee Merkle leaf for (threshold, committee_n, val_idx, seed_p, P3_i)
+        let mut lh = Sha256::new();
+        lh.update(b"CMQ2-VAL-LEAF");
+        lh.update(&threshold.to_be_bytes());
+        lh.update(&committee_n.to_be_bytes());
+        lh.update(&val_idx.to_be_bytes());
+        lh.update(seed_p);
+        lh.update(p3);
+        let mut cur = lh.finalize();
+
+        let mut idx_cur = val_idx as usize;
+        let mut d = 0usize;
+        while d < comm_depth {
+            let mut sib = [0u8; 32];
+            let off = d * 32;
+            let mut k = 0usize;
+            while k < 32 {
+                sib[k] = comm_path[off + k];
+                k += 1;
+            }
+            if (idx_cur & 1) == 0 {
+                cur = sha256_pair(&cur, &sib);
+            } else {
+                cur = sha256_pair(&sib, &cur);
+            }
+            idx_cur >>= 1;
+            d += 1;
+        }
+
+        let mut diff: u8 = 0;
+        let mut k = 0usize;
+        while k < 32 {
+            diff |= cur[k] ^ committee_root[k];
+            k += 1;
+        }
+        if diff != 0 {
+            return 0;
+        }
+
+        // Compute validator-bound target digest.
+        let mut th = Sha256::new();
+        th.update(b"CMQ2-ValTarget");
+        th.update(&val_idx.to_be_bytes());
+        th.update(&vote_digest);
+        targets[s] = th.finalize();
+
+        s += 1;
+    }
+    if seen_mask != bitmap {
+        return 0;
+    }
+
+    // 3. Expand shared (P1, P2) ONCE per equation and verify all signers x 3 vectors.
+    let gf = GF256Tables::init();
+    let mut eq = 0usize;
+    while eq < M {
+        let mut stream = [0u8; STREAM_BLKS * 32];
+        let mut blk = 0usize;
+        while blk < STREAM_BLKS {
+            let mut h = Sha256::new();
+            h.update(b"CMQ2-P12");
+            h.update(seed_p);
+            h.update(&[eq as u8, blk as u8]);
+            let d = h.finalize();
+            let mut k = 0usize;
+            while k < 32 {
+                stream[blk * 32 + k] = d[k];
+                k += 1;
+            }
+            blk += 1;
+        }
+
+        s = 0;
+        while s < num_sigs {
+            let p3_eq_off = p3_offsets[s] + eq * P3_PER_EQ;
+            let p3_eq = &qc[p3_eq_off..p3_eq_off + P3_PER_EQ];
+            let sig_base = sig_offsets[s];
+            let mut v_idx = 0usize;
+            while v_idx < VECS {
+                let s_vec = &qc[sig_base + v_idx * N..sig_base + (v_idx + 1) * N];
+                if eval_vector_eq(&gf, &stream, p3_eq, s_vec) != targets[s][v_idx * M + eq] {
+                    return 0;
+                }
+                v_idx += 1;
+            }
+            s += 1;
         }
         eq += 1;
     }

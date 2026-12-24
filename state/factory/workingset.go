@@ -44,6 +44,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/db"
+	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 	"github.com/iotexproject/iotex-core/v2/state"
 	"github.com/iotexproject/iotex-core/v2/state/factory/erigonstore"
@@ -818,6 +819,11 @@ func (ws *workingSet) process(ctx context.Context, actions []*action.SealedEnvel
 	if err := ws.validate(ctx); err != nil {
 		return err
 	}
+	if protocol.MustGetFeatureCtx(ctx).EnableBunkerNet {
+		if _, hasBudget := evm.GetSandboxBudget(ctx); !hasBudget {
+			ctx = evm.WithSandboxBudget(ctx, bunkernet.NewBunkerNetTwoLaneSandboxBudget())
+		}
+	}
 	userActions, systemActions := ws.splitActions(actions)
 	// due to archive states only support for account and contract, this may cause
 	// validation failure for PutPollResult system action
@@ -1048,6 +1054,11 @@ func (ws *workingSet) pickAndRunActions(
 	err := ws.validate(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if protocol.MustGetFeatureCtx(ctx).EnableBunkerNet {
+		if _, hasBudget := evm.GetSandboxBudget(ctx); !hasBudget {
+			ctx = evm.WithSandboxBudget(ctx, bunkernet.NewBunkerNetTwoLaneSandboxBudget())
+		}
 	}
 	receipts := make([]*action.Receipt, 0)
 	executedActions := make([]*action.SealedEnvelope, 0)

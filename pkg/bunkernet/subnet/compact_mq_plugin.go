@@ -11,19 +11,32 @@ import (
 	"errors"
 	"fmt"
 	"math/bits"
+
+	"github.com/iotexproject/iotex-core/v2/pkg/rv64im"
 )
 
+// Unbalanced Oil & Vinegar parameters over GF(256) with V = 3*O (defeats
+// Kipnis-Shamir balanced-OV recovery) and per-validator independent secret oil
+// matrices O_i committed into committeeRoot (zero single-aggregator trust!).
+// Each validator signs a 240-bit Fiat-Shamir target via 3 independent vectors
+// (s0, s1, s2) of N = V + O = 40 bytes each (120 bytes per validator vote).
 const (
-	cmqM      = 16
-	cmqV      = 16
-	cmqO      = 16
-	cmqP3PerE = (cmqO * (cmqO + 1)) / 2 // 136
-	cmqP3Len  = cmqM * cmqP3PerE        // 2176
-	cmqQCLen  = 4 + 32 + cmqP3Len + 32 + 32 + 32
+	cmqM          = 10
+	cmqO          = 10
+	cmqV          = 30 // V = 3*O (strictly unbalanced)
+	cmqN          = cmqV + cmqO
+	cmqVecs       = 3
+	cmqSigLen     = cmqVecs * cmqN          // 120 bytes per validator vote
+	cmqP3PerE     = (cmqO * (cmqO + 1)) / 2 // 55 bytes
+	cmqP3Len      = cmqM * cmqP3PerE        // 550 bytes per validator
+	cmqValKeyLen  = 32 + cmqV*cmqO          // seedP(32) || O_i(300) = 332 bytes
+	cmqHeaderLen  = 2 + 2 + 2 + 1 + 32      // threshold(2)||n(2)||numSigs(2)||commDepth(1)||seedP(32) = 39
+	cmqStreamBlks = 24                      // 24*32 = 768 >= 465(P1) + 300(P2) = 765 coeffs/eq
 )
 
-// CompactMQPlugin implements BunkerNet Flagship Subnet #1 (CompactMQ compact
-// 1-round threshold multivariate quadratic QC over GF(256), verified inside pure RV64IM).
+// CompactMQPlugin implements BunkerNet Flagship Subnet #1: Unbalanced Multi-Key
+// Multivariate Quadratic QC over GF(256) (V=30, O=10, M=10), verified inside
+// pure RV64IM (verify_qc_compact_mq.bin) with per-validator cryptographic binding.
 type CompactMQPlugin struct {
 	Name          string
 	ThresholdNum  uint16
@@ -46,7 +59,7 @@ func NewCompactMQPlugin(name string, thresholdNum, thresholdDen uint16) *Compact
 func (p *CompactMQPlugin) Info() PluginInfo {
 	return PluginInfo{
 		Name:          p.Name,
-		AlgFamily:     "CompactMQ-GF256",
+		AlgFamily:     "CompactMQ-UOV-GF256",
 		ThresholdNum:  p.ThresholdNum,
 		ThresholdDen:  p.ThresholdDen,
 		TargetBlockMs: p.TargetBlockMs,
@@ -75,7 +88,6 @@ func gf256Inv(a byte) byte {
 	if a == 0 {
 		return 0
 	}
-	// a^254 in GF(256)
 	res := byte(1)
 	base := a
 	exp := 254
@@ -90,10 +102,10 @@ func gf256Inv(a byte) byte {
 }
 
 func expandCompactMQP12(seedP []byte, eq int) (p1 [cmqV][cmqV]byte, p2 [cmqV][cmqO]byte) {
-	var stream [416]byte
-	for blk := 0; blk < 13; blk++ {
+	var stream [cmqStreamBlks * 32]byte
+	for blk := 0; blk < cmqStreamBlks; blk++ {
 		h := sha256.New()
-		h.Write([]byte("CMQ-P12"))
+		h.Write([]byte("CMQ2-P12"))
 		h.Write(seedP)
 		h.Write([]byte{byte(eq), byte(blk)})
 		copy(stream[blk*32:(blk+1)*32], h.Sum(nil))
@@ -114,125 +126,135 @@ func expandCompactMQP12(seedP []byte, eq int) (p1 [cmqV][cmqV]byte, p2 [cmqV][cm
 	return p1, p2
 }
 
-// cmqAggSecret encodes: threshold(2) || n(2) || seedP(32) || O(256) || P3(2176)
-const cmqAggSecretLen = 4 + 32 + cmqV*cmqO + cmqP3Len
+func cmqValLeaf(threshold, n, idx uint16, seedP []byte, p3 []byte) [32]byte {
+	var hdr [6]byte
+	binary.BigEndian.PutUint16(hdr[0:2], threshold)
+	binary.BigEndian.PutUint16(hdr[2:4], n)
+	binary.BigEndian.PutUint16(hdr[4:6], idx)
+	h := sha256.New()
+	h.Write([]byte("CMQ2-VAL-LEAF"))
+	h.Write(hdr[:])
+	h.Write(seedP)
+	h.Write(p3)
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
 
+func cmqFrameSize(numSigs uint16, commDepth int) int {
+	return 128 + cmqHeaderLen + int(numSigs)*(2+cmqP3Len+commDepth*32+cmqSigLen)
+}
+
+func cmqQCSize(numSigs uint16, commDepth int) int {
+	return cmqHeaderLen + int(numSigs)*(2+cmqP3Len+commDepth*32+cmqSigLen)
+}
+
+// AggregatorKey layout for CompactMQPlugin (PUBLIC P3 keys only; holds ZERO secrets!):
+//
+//	threshold(2) || n(2) || commDepth(1) || seedP(32) || P3[0..n](cmqP3Len * n)
 func (p *CompactMQPlugin) KeyGen(seed []byte) (CommitteeKeys, error) {
 	if p.ThresholdNum == 0 || p.ThresholdDen == 0 || p.ThresholdNum > p.ThresholdDen || p.ThresholdDen > 64 {
 		return CommitteeKeys{}, errors.New("invalid CompactMQ threshold parameters")
 	}
-	seedH := sha256.Sum256(append([]byte("CMQ-SeedP:"), seed...))
+	_, commDepth := nextPow2(int(p.ThresholdDen))
+	if fs := cmqFrameSize(p.ThresholdNum, commDepth); fs > rv64im.MaxSandboxInputBytes {
+		return CommitteeKeys{}, fmt.Errorf("CompactMQ threshold=%d (depth=%d) frame size %d exceeds RV64IM MaxInputBytes (%d)",
+			p.ThresholdNum, commDepth, fs, rv64im.MaxSandboxInputBytes)
+	}
+
+	seedH := sha256.Sum256(append([]byte("CMQ2-SeedP:"), seed...))
 	seedP := seedH[:]
 
-	// Derive secret oil subspace matrix O (V x O = 16x16 bytes)
-	var oilMat [cmqV][cmqO]byte
-	for row := 0; row < cmqV; row++ {
-		h := sha256.New()
-		h.Write([]byte("CMQ-OilRow:"))
-		h.Write(seed)
-		h.Write([]byte{byte(row)})
-		sum := h.Sum(nil)
-		copy(oilMat[row][:], sum[:cmqO])
+	var p1s [cmqM][cmqV][cmqV]byte
+	var p2s [cmqM][cmqV][cmqO]byte
+	for eq := 0; eq < cmqM; eq++ {
+		p1s[eq], p2s[eq] = expandCompactMQP12(seedP, eq)
 	}
 
-	// Compute public P3 upper-triangular oil block for each equation so quadratic oil terms cancel:
-	// P3_e(o, o) = P1_e(O*o, O*o) + P2_e(O*o, o) in char 2.
-	p3 := make([]byte, cmqP3Len)
-	for eq := 0; eq < cmqM; eq++ {
-		p1, p2 := expandCompactMQP12(seedP, eq)
-		var quad [cmqO][cmqO]byte
-		for i := 0; i < cmqV; i++ {
-			for j := i; j < cmqV; j++ {
-				c := p1[i][j]
-				if c == 0 {
-					continue
-				}
-				for k := 0; k < cmqO; k++ {
-					oik := oilMat[i][k]
-					if oik == 0 {
+	valKeys := make([][]byte, p.ThresholdDen)
+	valLeaves := make([][32]byte, p.ThresholdDen)
+	aggKey := make([]byte, 0, 5+32+int(p.ThresholdDen)*cmqP3Len)
+	var hdr5 [5]byte
+	binary.BigEndian.PutUint16(hdr5[0:2], p.ThresholdNum)
+	binary.BigEndian.PutUint16(hdr5[2:4], p.ThresholdDen)
+	hdr5[4] = byte(commDepth)
+	aggKey = append(aggKey, hdr5[:]...)
+	aggKey = append(aggKey, seedP...)
+
+	for valIdx := uint16(0); valIdx < p.ThresholdDen; valIdx++ {
+		var oilMat [cmqV][cmqO]byte
+		var ibuf [2]byte
+		binary.BigEndian.PutUint16(ibuf[:], valIdx)
+		for row := 0; row < cmqV; row++ {
+			h := sha256.New()
+			h.Write([]byte("CMQ2-OilRow:"))
+			h.Write(seed)
+			h.Write(ibuf[:])
+			h.Write([]byte{byte(row)})
+			copy(oilMat[row][:], h.Sum(nil)[:cmqO])
+		}
+
+		// Compute validator's public P3_i so P_i(O_i*o, o) == 0 in char 2.
+		p3 := make([]byte, cmqP3Len)
+		for eq := 0; eq < cmqM; eq++ {
+			var quad [cmqO][cmqO]byte
+			for i := 0; i < cmqV; i++ {
+				for j := i; j < cmqV; j++ {
+					c := p1s[eq][i][j]
+					if c == 0 {
 						continue
 					}
-					co := gf256Mul(c, oik)
-					for l := 0; l < cmqO; l++ {
-						quad[k][l] ^= gf256Mul(co, oilMat[j][l])
+					for k := 0; k < cmqO; k++ {
+						oik := oilMat[i][k]
+						if oik == 0 {
+							continue
+						}
+						co := gf256Mul(c, oik)
+						for l := 0; l < cmqO; l++ {
+							quad[k][l] ^= gf256Mul(co, oilMat[j][l])
+						}
 					}
 				}
 			}
-		}
-		for i := 0; i < cmqV; i++ {
-			for l := 0; l < cmqO; l++ {
-				c := p2[i][l]
-				if c == 0 {
-					continue
-				}
-				for k := 0; k < cmqO; k++ {
-					quad[k][l] ^= gf256Mul(c, oilMat[i][k])
+			for i := 0; i < cmqV; i++ {
+				for l := 0; l < cmqO; l++ {
+					c := p2s[eq][i][l]
+					if c == 0 {
+						continue
+					}
+					for k := 0; k < cmqO; k++ {
+						quad[k][l] ^= gf256Mul(c, oilMat[i][k])
+					}
 				}
 			}
-		}
-		pos := eq * cmqP3PerE
-		for k := 0; k < cmqO; k++ {
-			p3[pos] = quad[k][k]
-			pos++
-			for l := k + 1; l < cmqO; l++ {
-				p3[pos] = quad[k][l] ^ quad[l][k]
+			pos := eq * cmqP3PerE
+			for k := 0; k < cmqO; k++ {
+				p3[pos] = quad[k][k]
 				pos++
+				for l := k + 1; l < cmqO; l++ {
+					p3[pos] = quad[k][l] ^ quad[l][k]
+					pos++
+				}
 			}
 		}
+
+		// Validator secret key = seedP(32) || O_i(300)
+		vk := make([]byte, 0, cmqValKeyLen)
+		vk = append(vk, seedP...)
+		for i := 0; i < cmqV; i++ {
+			vk = append(vk, oilMat[i][:]...)
+		}
+		valKeys[valIdx] = vk
+		valLeaves[valIdx] = cmqValLeaf(p.ThresholdNum, p.ThresholdDen, valIdx, seedP, p3)
+		aggKey = append(aggKey, p3...)
 	}
 
-	var hdr4 [4]byte
-	binary.BigEndian.PutUint16(hdr4[0:2], p.ThresholdNum)
-	binary.BigEndian.PutUint16(hdr4[2:4], p.ThresholdDen)
-
-	ch := sha256.New()
-	ch.Write([]byte("CompactMQ-v1"))
-	ch.Write(hdr4[:])
-	ch.Write(seedP)
-	ch.Write(p3)
-	var committeeRoot [32]byte
-	copy(committeeRoot[:], ch.Sum(nil))
-
-	aggKey := make([]byte, 0, cmqAggSecretLen)
-	aggKey = append(aggKey, hdr4[:]...)
-	aggKey = append(aggKey, seedP...)
-	for i := 0; i < cmqV; i++ {
-		aggKey = append(aggKey, oilMat[i][:]...)
-	}
-	aggKey = append(aggKey, p3...)
-
-	// Per-validator secret shares (used to sign authenticated partial votes into the aggregator)
-	valKeys := make([][]byte, p.ThresholdDen)
-	for i := uint16(0); i < p.ThresholdDen; i++ {
-		vh := sha256.New()
-		vh.Write([]byte("CompactMQ-ValShare:"))
-		vh.Write(seed)
-		var ibuf [2]byte
-		binary.BigEndian.PutUint16(ibuf[:], i)
-		vh.Write(ibuf[:])
-		valKeys[i] = vh.Sum(nil)
-	}
-
+	root, _, _ := buildQuorumTree(valLeaves)
 	return CommitteeKeys{
-		CommitteeRoot: committeeRoot,
+		CommitteeRoot: root,
 		ValidatorKeys: valKeys,
 		AggregatorKey: aggKey,
 	}, nil
-}
-
-func (p *CompactMQPlugin) SignVote(valIdx uint16, hdr CheckpointHeader, key []byte) ([]byte, error) {
-	if valIdx >= p.ThresholdDen || len(key) == 0 {
-		return nil, errors.New("invalid validator index or key")
-	}
-	vd := VoteDigest(hdr)
-	h := sha256.New()
-	h.Write([]byte("CMQ-PartialVote-v1"))
-	var ibuf [2]byte
-	binary.BigEndian.PutUint16(ibuf[:], valIdx)
-	h.Write(ibuf[:])
-	h.Write(key)
-	h.Write(vd[:])
-	return h.Sum(nil), nil
 }
 
 func solveLinearGF256(a [cmqM][cmqO]byte, rhs [cmqM]byte) ([cmqO]byte, bool) {
@@ -282,11 +304,11 @@ func solveCompactMQVector(
 	oilMat *[cmqV][cmqO]byte,
 	target []byte,
 	seed []byte,
-) ([32]byte, error) {
+) ([cmqN]byte, error) {
 	for attempt := uint32(0); attempt < 256; attempt++ {
 		var vp [cmqV]byte
 		h := sha256.New()
-		h.Write([]byte("CMQ-Vinegar:"))
+		h.Write([]byte("CMQ2-Vinegar:"))
 		h.Write(seed)
 		var abuf [4]byte
 		binary.BigEndian.PutUint32(abuf[:], attempt)
@@ -296,7 +318,6 @@ func solveCompactMQVector(
 		var lin [cmqM][cmqO]byte
 		var rhs [cmqM]byte
 		for eq := 0; eq < cmqM; eq++ {
-			// Constant term P1(vp, vp)
 			var cTerm byte
 			for i := 0; i < cmqV; i++ {
 				vi := vp[i]
@@ -312,7 +333,6 @@ func solveCompactMQVector(
 			}
 			rhs[eq] = target[eq] ^ cTerm
 
-			// Linear term L_{eq, k}(vp)
 			for i := 0; i < cmqV; i++ {
 				for j := i + 1; j < cmqV; j++ {
 					c := p1s[eq][i][j]
@@ -343,8 +363,7 @@ func solveCompactMQVector(
 		if !ok {
 			continue
 		}
-		var out [32]byte
-		// v = vp XOR (O * oSol)
+		var out [cmqN]byte
 		for i := 0; i < cmqV; i++ {
 			vi := vp[i]
 			for k := 0; k < cmqO; k++ {
@@ -355,51 +374,20 @@ func solveCompactMQVector(
 		copy(out[cmqV:], oSol[:])
 		return out, nil
 	}
-	return [32]byte{}, errors.New("CompactMQ linear system solve exhausted attempts")
+	return [cmqN]byte{}, errors.New("CompactMQ linear system solve exhausted attempts")
 }
 
-func (p *CompactMQPlugin) AggregateQC(hdr CheckpointHeader, votes map[uint16][]byte, aggregatorKey []byte) ([]byte, error) {
-	if len(aggregatorKey) != cmqAggSecretLen {
-		return nil, fmt.Errorf("invalid CompactMQ aggregator key length: got %d want %d", len(aggregatorKey), cmqAggSecretLen)
+// SignVote signs the validator-bound 240-bit checkpoint target using ONLY the
+// validator's own secret oil subspace O_idx (no trusted aggregator required).
+func (p *CompactMQPlugin) SignVote(valIdx uint16, hdr CheckpointHeader, key []byte) ([]byte, error) {
+	if valIdx >= p.ThresholdDen || len(key) != cmqValKeyLen {
+		return nil, errors.New("invalid validator index or CompactMQ secret key")
 	}
-	threshold := binary.BigEndian.Uint16(aggregatorKey[0:2])
-	committeeN := binary.BigEndian.Uint16(aggregatorKey[2:4])
-	if bits.OnesCount64(hdr.Bitmap) < int(threshold) {
-		return nil, fmt.Errorf("insufficient quorum in bitmap: %d < %d", bits.OnesCount64(hdr.Bitmap), threshold)
-	}
-	if len(votes) < int(threshold) {
-		return nil, fmt.Errorf("insufficient partial votes: %d < %d", len(votes), threshold)
-	}
-	for idx := uint16(0); idx < committeeN; idx++ {
-		if (hdr.Bitmap&(1<<idx)) != 0 && len(votes[idx]) == 0 {
-			return nil, fmt.Errorf("missing partial vote for validator %d in bitmap", idx)
-		}
-	}
-
-	seedP := aggregatorKey[4:36]
+	seedP := key[0:32]
 	var oilMat [cmqV][cmqO]byte
 	for i := 0; i < cmqV; i++ {
-		copy(oilMat[i][:], aggregatorKey[36+i*cmqO:36+(i+1)*cmqO])
+		copy(oilMat[i][:], key[32+i*cmqO:32+(i+1)*cmqO])
 	}
-	p3 := aggregatorKey[36+cmqV*cmqO:]
-
-	// Bind deterministic salt from voteDigest + sorted partial votes
-	vd := VoteDigest(hdr)
-	sh := sha256.New()
-	sh.Write([]byte("CMQ-Salt-v1"))
-	sh.Write(vd[:])
-	for idx := uint16(0); idx < committeeN; idx++ {
-		if v, ok := votes[idx]; ok {
-			sh.Write(v)
-		}
-	}
-	salt := sh.Sum(nil)
-
-	th := sha256.New()
-	th.Write([]byte("CMQ-Target-v1"))
-	th.Write(vd[:])
-	th.Write(salt)
-	target := th.Sum(nil)
 
 	var p1s [cmqM][cmqV][cmqV]byte
 	var p2s [cmqM][cmqV][cmqO]byte
@@ -407,22 +395,101 @@ func (p *CompactMQPlugin) AggregateQC(hdr CheckpointHeader, votes map[uint16][]b
 		p1s[eq], p2s[eq] = expandCompactMQP12(seedP, eq)
 	}
 
-	s0, err := solveCompactMQVector(&p1s, &p2s, &oilMat, target[0:16], append([]byte("s0"), salt...))
-	if err != nil {
-		return nil, err
+	vd := VoteDigest(hdr)
+	var ibuf [2]byte
+	binary.BigEndian.PutUint16(ibuf[:], valIdx)
+	th := sha256.New()
+	th.Write([]byte("CMQ2-ValTarget"))
+	th.Write(ibuf[:])
+	th.Write(vd[:])
+	target := th.Sum(nil) // 32 bytes; first 30 bytes = 3 vectors * 10 equations = 240 bits
+
+	// Derive deterministic signing seed from secret key + target (RFC 6979 style)
+	seedH := sha256.New()
+	seedH.Write([]byte("CMQ2-SignSeed"))
+	seedH.Write(key)
+	seedH.Write(target)
+	signSeed := seedH.Sum(nil)
+
+	sig := make([]byte, 0, cmqSigLen)
+	for vec := 0; vec < cmqVecs; vec++ {
+		vSeed := append([]byte{byte(vec)}, signSeed...)
+		sVec, err := solveCompactMQVector(&p1s, &p2s, &oilMat, target[vec*cmqM:(vec+1)*cmqM], vSeed)
+		if err != nil {
+			return nil, err
+		}
+		sig = append(sig, sVec[:]...)
 	}
-	s1, err := solveCompactMQVector(&p1s, &p2s, &oilMat, target[16:32], append([]byte("s1"), salt...))
-	if err != nil {
-		return nil, err
+	return sig, nil
+}
+
+// AggregateQC assembles the verified per-validator CompactMQ signatures and
+// committee Merkle inclusion proofs using ONLY public committee keys.
+func (p *CompactMQPlugin) AggregateQC(hdr CheckpointHeader, votes map[uint16][]byte, aggregatorKey []byte) ([]byte, error) {
+	if len(aggregatorKey) < 5+32 {
+		return nil, errors.New("invalid CompactMQ aggregator key")
+	}
+	threshold := binary.BigEndian.Uint16(aggregatorKey[0:2])
+	committeeN := binary.BigEndian.Uint16(aggregatorKey[2:4])
+	commDepth := int(aggregatorKey[4])
+	expectedLen := 5 + 32 + int(committeeN)*cmqP3Len
+	if len(aggregatorKey) != expectedLen {
+		return nil, fmt.Errorf("CompactMQ aggregator key length mismatch: got %d want %d", len(aggregatorKey), expectedLen)
+	}
+	seedP := aggregatorKey[5:37]
+
+	numSigs := uint16(bits.OnesCount64(hdr.Bitmap))
+	if numSigs < threshold {
+		return nil, fmt.Errorf("insufficient quorum in bitmap: %d < %d", numSigs, threshold)
+	}
+	if fs := cmqFrameSize(numSigs, commDepth); fs > rv64im.MaxSandboxInputBytes {
+		return nil, fmt.Errorf("CompactMQ frame size %d for %d signers exceeds RV64IM MaxInputBytes (%d)",
+			fs, numSigs, rv64im.MaxSandboxInputBytes)
 	}
 
-	qc := make([]byte, 0, cmqQCLen)
-	qc = append(qc, aggregatorKey[0:4]...)
+	p3s := make([][]byte, committeeN)
+	valLeaves := make([][32]byte, committeeN)
+	pos := 37
+	for i := uint16(0); i < committeeN; i++ {
+		p3s[i] = aggregatorKey[pos : pos+cmqP3Len]
+		pos += cmqP3Len
+		valLeaves[i] = cmqValLeaf(threshold, committeeN, i, seedP, p3s[i])
+	}
+	_, commLevels, gotDepth := buildQuorumTree(valLeaves)
+	if gotDepth != commDepth {
+		return nil, errors.New("CompactMQ committee tree depth mismatch")
+	}
+
+	qc := make([]byte, 0, cmqQCSize(numSigs, commDepth))
+	var hdr7 [7]byte
+	binary.BigEndian.PutUint16(hdr7[0:2], threshold)
+	binary.BigEndian.PutUint16(hdr7[2:4], committeeN)
+	binary.BigEndian.PutUint16(hdr7[4:6], numSigs)
+	hdr7[6] = byte(commDepth)
+	qc = append(qc, hdr7[:]...)
 	qc = append(qc, seedP...)
-	qc = append(qc, p3...)
-	qc = append(qc, salt...)
-	qc = append(qc, s0[:]...)
-	qc = append(qc, s1[:]...)
+
+	for idx := uint16(0); idx < committeeN; idx++ {
+		if (hdr.Bitmap & (1 << idx)) == 0 {
+			continue
+		}
+		sig := votes[idx]
+		if len(sig) != cmqSigLen {
+			return nil, fmt.Errorf("missing or invalid CompactMQ vote for validator %d (len=%d)", idx, len(sig))
+		}
+		var ibuf [2]byte
+		binary.BigEndian.PutUint16(ibuf[:], idx)
+		qc = append(qc, ibuf[:]...)
+		qc = append(qc, p3s[idx]...)
+
+		curIdx := int(idx)
+		for d := 0; d < commDepth; d++ {
+			sib := curIdx ^ 1
+			qc = append(qc, commLevels[d][sib][:]...)
+			curIdx >>= 1
+		}
+		qc = append(qc, sig...)
+	}
 	return qc, nil
 }
 

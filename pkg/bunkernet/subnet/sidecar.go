@@ -14,6 +14,12 @@ import (
 	"net"
 	"os"
 	"sync"
+	"time"
+)
+
+const (
+	maxSidecarConns       = 16
+	sidecarConnIOTimeout  = 30 * time.Second
 )
 
 // SidecarRequest / SidecarResponse define the lightweight line-delimited JSON-RPC
@@ -63,12 +69,27 @@ type SidecarServer struct {
 	wg       sync.WaitGroup
 }
 
-// StartSidecarServer binds a Unix domain socket at sockPath and serves plugin RPCs.
+// StartSidecarServer binds a Unix domain socket at sockPath (mode 0600) and serves plugin RPCs.
+// Refuses to unlink an existing non-socket path to prevent accidental deletion of arbitrary files.
 func StartSidecarServer(sockPath string, plugin ConsensusCryptoPlugin, keys CommitteeKeys) (*SidecarServer, error) {
-	_ = os.Remove(sockPath)
+	if fi, err := os.Lstat(sockPath); err == nil {
+		if fi.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("refusing to unlink non-socket path %s", sockPath)
+		}
+		if err := os.Remove(sockPath); err != nil {
+			return nil, fmt.Errorf("remove stale socket %s: %w", sockPath, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("lstat %s: %w", sockPath, err)
+	}
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		return nil, fmt.Errorf("listen unix %s: %w", sockPath, err)
+	}
+	if err := os.Chmod(sockPath, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+		return nil, fmt.Errorf("chmod 0600 %s: %w", sockPath, err)
 	}
 	s := &SidecarServer{
 		plugin:   plugin,
@@ -89,10 +110,13 @@ func (s *SidecarServer) acceptLoop() {
 			return
 		}
 		s.mu.Lock()
-		if s.closed {
+		if s.closed || len(s.conns) >= maxSidecarConns {
 			s.mu.Unlock()
 			_ = conn.Close()
-			return
+			if s.closed {
+				return
+			}
+			continue
 		}
 		s.conns[conn] = struct{}{}
 		s.mu.Unlock()
@@ -115,13 +139,19 @@ func (s *SidecarServer) handleConn(c net.Conn) {
 	scanner := bufio.NewScanner(c)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	enc := json.NewEncoder(c)
-	for scanner.Scan() {
+	for {
+		_ = c.SetReadDeadline(time.Now().Add(sidecarConnIOTimeout))
+		if !scanner.Scan() {
+			return
+		}
 		var req SidecarRequest
 		if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
+			_ = c.SetWriteDeadline(time.Now().Add(sidecarConnIOTimeout))
 			_ = enc.Encode(SidecarResponse{Error: "malformed json: " + err.Error()})
 			continue
 		}
 		resp := s.dispatch(req)
+		_ = c.SetWriteDeadline(time.Now().Add(sidecarConnIOTimeout))
 		if err := enc.Encode(resp); err != nil {
 			return
 		}

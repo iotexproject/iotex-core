@@ -222,6 +222,10 @@ func (p *CipherRegistry) RequiredGas(input []byte) uint64 {
 	}
 	switch m.Name {
 	case "proveHashCollision":
+		if p.Context.CallDepth != 0 {
+			break
+		}
+		lim.breakLane = true
 		id := a[0].(uint16)
 		m1, m2 := a[1].([]byte), a[2].([]byte)
 		if len(m1) < 1 || len(m1) > 4096 || len(m2) < 1 || len(m2) > 4096 || crypto.Keccak256Hash(m1) == crypto.Keccak256Hash(m2) {
@@ -486,6 +490,10 @@ func (p *CipherRegistry) Run(input []byte) ([]byte, error) {
 		if p.Backend.ChainID() == MainnetEVMChainID || (!p.IsBunkerNet && p.Backend.ChainID() != BunkerNetEVMChainID) || next > 65535 {
 			return nil, ErrUnauthorized
 		}
+		code := a[1].([]byte)
+		if len(code) > rv64im.MaxModuleBytesSingleTx {
+			return nil, ErrInvalidInput
+		}
 		rec := SchemeRecord{
 			SchemeId:         uint16(next),
 			Kind:             SchemeKind(a[0].(uint8)),
@@ -499,7 +507,7 @@ func (p *CipherRegistry) Run(input []byte) ([]byte, error) {
 			TierUpdatedBlock: p.Backend.BlockNumber(),
 			MetadataURI:      a[6].(string),
 		}
-		if e = t.register(rec, a[1].([]byte), p.IsBunkerNet); e != nil {
+		if e = t.register(rec, code, p.IsBunkerNet); e != nil {
 			return nil, e
 		}
 		t.regNext = next + 1
@@ -566,6 +574,10 @@ func (p *CipherRegistry) Run(input []byte) ([]byte, error) {
 		t.dirtyGovDigests[d] = true
 		e = t.enactScheme(rec, code, p.IsBunkerNet)
 	case "proveHashCollision":
+		if p.Context.CallDepth != 0 {
+			return nil, ErrUnauthorized
+		}
+		lim.breakLane = true
 		id := a[0].(uint16)
 		s, err := t.findScheme(id)
 		if err != nil || s == nil || s.Record.Kind != Hash {
@@ -784,7 +796,7 @@ func collisionMetered(lim *execLimiter, r SchemeRecord, code, m1, m2 []byte, cha
 	if b.Trap == ErrOutOfBudget {
 		return false, ErrOutOfBudget
 	}
-	return a.Success && b.Success && a.Output == b.Output, nil
+	return a.Success && a.Valid && b.Success && b.Valid && a.Output == b.Output, nil
 }
 
 func parseAnchorRolesFromMetadata(uri string) uint8 {

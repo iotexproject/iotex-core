@@ -87,7 +87,9 @@ contract BunkerNetPQAccount {
     function _initialize(uint16 algID, bytes calldata pubKey, bytes calldata popSig) internal {
         AccountStorage storage s = _store();
         if (s.initialized) revert AlreadyInitialized();
-        if (algID == 0 || pubKey.length == 0 || popSig.length == 0) revert InvalidAlgorithm();
+        if (algID == 0 || pubKey.length == 0 || pubKey.length > type(uint16).max || popSig.length == 0) {
+            revert InvalidAlgorithm();
+        }
 
         bytes32 pkHash = keccak256(pubKey);
         bytes32 digest = sha256(abi.encodePacked("IoTeX-BunkerNet-Init-v2", block.chainid, address(this), algID, pkHash));
@@ -120,7 +122,9 @@ contract BunkerNetPQAccount {
         if (msg.sender != address(this)) revert OnlySelf();
         AccountStorage storage s = _store();
         if (!s.initialized) revert NotInitialized();
-        if (newAlgID == 0 || newPubKey.length == 0 || popSig.length == 0) revert InvalidAlgorithm();
+        if (newAlgID == 0 || newPubKey.length == 0 || newPubKey.length > type(uint16).max || popSig.length == 0) {
+            revert InvalidAlgorithm();
+        }
 
         bytes32 newPKHash = keccak256(newPubKey);
         bytes32 digest = sha256(abi.encodePacked("IoTeX-BunkerNet-Rotate-v2", block.chainid, address(this), newAlgID, newPKHash));
@@ -159,12 +163,18 @@ contract BunkerNetPQAccount {
 
     /// @notice ERC-1271 cross-cipher signature verification for dApps / permits.
     ///         Signature encoding: abi.encode(bytes pubKey, bytes sig).
+    ///         Domain-separated from EIP-8141 Type 0x06 tx.sigHash so an ERC-1271
+    ///         signature can never be replayed to authorize a transaction.
     function isValidSignature(bytes32 digest, bytes calldata signature) external view returns (bytes4) {
         AccountStorage storage s = _store();
         if (!s.initialized || signature.length < 64) return 0xffffffff;
         (bytes memory pubKey, bytes memory sig) = abi.decode(signature, (bytes, bytes));
+        if (pubKey.length == 0 || pubKey.length > type(uint16).max) return 0xffffffff;
         if (keccak256(pubKey) != s.pubKeyHash) return 0xffffffff;
-        if (_verify0x64000B(s.algID, pubKey, digest, sig)) {
+        bytes32 domainDigest = sha256(
+            abi.encodePacked("IOTEX_BUNKERNET_ERC1271_V1", block.chainid, address(this), digest)
+        );
+        if (_verify0x64000B(s.algID, pubKey, domainDigest, sig)) {
             return ERC1271_MAGIC;
         }
         return 0xffffffff;
@@ -206,6 +216,7 @@ contract BunkerNetPQAccount {
         bytes32 digest,
         bytes memory sig
     ) internal view returns (bool) {
+        if (pubKey.length == 0 || pubKey.length > type(uint16).max) return false;
         bytes memory frame = abi.encodePacked(
             uint8(0x02),
             algID,

@@ -182,7 +182,7 @@ fn read_u64_le(b: &[u8]) -> u64 {
 #[no_mangle]
 pub extern "C" fn rust_main(frame_ptr: *const u8, frame_len: usize, out_ptr: *mut u8) -> u64 {
     if frame_len < 32 || frame_len > 12288 {
-        return 1;
+        return 0;
     }
     let frame = unsafe { core::slice::from_raw_parts(frame_ptr, frame_len) };
     let selector = read_u64_le(&frame[0..8]);
@@ -192,10 +192,10 @@ pub extern "C" fn rust_main(frame_ptr: *const u8, frame_len: usize, out_ptr: *mu
 
     // HASH selector = 2, empty pubKey and aux, 1..4128 byte input.
     if selector != 2 || pk_len != 0 || aux_len != 0 || in_len == 0 || in_len > 4128 {
-        return 1;
+        return 0;
     }
     if 32 + in_len != frame_len {
-        return 1;
+        return 0;
     }
 
     let input = &frame[32..32 + in_len];
@@ -217,5 +217,5 @@ pub extern "C" fn rust_main(frame_ptr: *const u8, frame_len: usize, out_ptr: *mu
         out[k] = digest[k];
         k += 1;
     }
-    0
+    1
 }
