@@ -460,7 +460,12 @@ func TestIoTeXPQAccountDeploymentModesLiveEVM(t *testing.T) {
 	creationBin := pq.MustDecodeHex(pq.IoTeXPQAccountBin)
 	deployer := common.BytesToAddress([]byte{0xc1})
 
+	adapterAddr := common.BytesToAddress([]byte{0xc2})
+	frameOpsAddr := common.BytesToAddress([]byte{0xc3})
+
 	machine, db, rules, fCtx := newTestPQContractEVM(t, true, blockNum)
+	db.SetCode(adapterAddr, pq.MustDecodeHex(pq.PQProofVerifierAdapterRuntimeBin))
+	db.SetCode(frameOpsAddr, pq.MustDecodeHex(pq.EIP8141FrameOpsRuntimeBin))
 	db.Prepare(rules, deployer, common.Address{}, nil, activePrecompiles(rules, fCtx), nil)
 
 	packInitCodeWithVerifiers := func(verifier, frameOps common.Address, p, s keySpec, lock bool, dl uint64, sig1, sig2 []byte) []byte {
@@ -469,7 +474,7 @@ func TestIoTeXPQAccountDeploymentModesLiveEVM(t *testing.T) {
 		return append(append([]byte(nil), creationBin...), args...)
 	}
 	packInitCode := func(p, s keySpec, lock bool, dl uint64, sig1, sig2 []byte) []byte {
-		return packInitCodeWithVerifiers(common.Address{}, common.Address{}, p, s, lock, dl, sig1, sig2)
+		return packInitCodeWithVerifiers(adapterAddr, frameOpsAddr, p, s, lock, dl, sig1, sig2)
 	}
 
 	// 0. Half-configured frame validation constructor args must revert.
@@ -481,7 +486,7 @@ func TestIoTeXPQAccountDeploymentModesLiveEVM(t *testing.T) {
 	r.ErrorIs(err, vm.ErrExecutionReverted)
 
 	// 1. Singleton deployment via CREATE2 (all-zero constructor args) stays uninitialized.
-	singletonInit := packInitCode(keySpec{}, keySpec{}, false, 0, nil, nil)
+	singletonInit := packInitCodeWithVerifiers(common.Address{}, common.Address{}, keySpec{}, keySpec{}, false, 0, nil, nil)
 	_, singletonAddr, _, err := machine.Create2(deployer, singletonInit, 10_000_000, new(uint256.Int), uint256.NewInt(1))
 	r.NoError(err)
 

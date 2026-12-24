@@ -141,14 +141,86 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "InvalidFrameOpsCodeHash"), ret[:4])
 
-		// Canonical CREATE2 deployment with constant initCode (zero circularity!)
-		constInit := packCtor(adapterAddr, frameOpsAddr)
-		bHash := pqBundleHash(pqcrypto.AlgMLDSA65, ml65PK, 0, nil)
-		salt := crypto.Keccak256Hash(bHash.Bytes(), []byte{0x00}, common.HexToHash("0x1234").Bytes())
-		predicted := crypto.CreateAddress2(factory, salt, crypto.Keccak256(constInit))
+		// Standalone native account with keys MUST have non-zero proofVerifier & frameOps -> InvalidConstructorArgs
+		zeroDepsWithKeyArgs, err := accountABI.Pack("", common.Address{}, common.Address{},
+			keySpec{AlgID: pqcrypto.AlgMLDSA65, PubKey: ml65PK}, keySpec{}, false, deadline, []byte{1}, []byte{})
+		r.NoError(err)
+		ret, _, _, err = machine.Create(factory, append(append([]byte(nil), creationBin...), zeroDepsWithKeyArgs...), 10_000_000, new(uint256.Int))
+		r.ErrorIs(err, vm.ErrExecutionReverted)
+		r.Equal(customErrorSelector(accountABI, "InvalidConstructorArgs"), ret[:4])
 
-		// Sign PoP for predicted address BEFORE deploying!
-		digest := pqInitDigest(chainID, predicted, bHash, false, 0, deadline)
+		// Real IoTeXPQAccountFactory: key-bound counterfactual CREATE2 deployment (single + hybrid)
+		factoryABI := pq.IoTeXPQAccountFactoryABI()
+		factoryArgs, err := factoryABI.Pack("", adapterAddr, frameOpsAddr)
+		r.NoError(err)
+		factoryInit := append(pq.MustDecodeHex(pq.IoTeXPQAccountFactoryBin), factoryArgs...)
+		_, factoryAddr, _, err := machine.Create(factory, factoryInit, 10_000_000, new(uint256.Int))
+		r.NoError(err)
+
+		userSalt := common.HexToHash("0x1234")
+		compCD, err := factoryABI.Pack("computeSingleAddress", pqcrypto.AlgMLDSA65, ml65PK, userSalt)
+		r.NoError(err)
+		compOut, _, err := machine.StaticCall(stranger, factoryAddr, compCD, 5_000_000)
+		r.NoError(err)
+		compVals, err := factoryABI.Unpack("computeSingleAddress", compOut)
+		r.NoError(err)
+		predictedSingle := compVals[0].(common.Address)
+
+		// Attacker with different key + same userSalt gets a DIFFERENT counterfactual address (no front-run/hijack)
+		atkCompCD, err := factoryABI.Pack("computeSingleAddress", pqcrypto.AlgMLDSA65, atkPK, userSalt)
+		r.NoError(err)
+		atkCompOut, _, err := machine.StaticCall(stranger, factoryAddr, atkCompCD, 5_000_000)
+		r.NoError(err)
+		atkCompVals, err := factoryABI.Unpack("computeSingleAddress", atkCompOut)
+		r.NoError(err)
+		r.NotEqual(predictedSingle, atkCompVals[0].(common.Address), "different key must yield different CREATE2 address")
+
+		// Victim signs PoP for predictedSingle BEFORE deployment, and any relayer deploys + initializes atomically!
+		bHashSingle := pqBundleHash(pqcrypto.AlgMLDSA65, ml65PK, 0, nil)
+		digestSingle := pqInitDigest(chainID, predictedSingle, bHashSingle, false, 0, deadline)
+		popSingle, err := pqcrypto.Sign(pqcrypto.AlgMLDSA65, ml65SK, digestSingle.Bytes(), []byte("IoTeX-PQ-Init-v1"))
+		r.NoError(err)
+		deploySingleCD, err := factoryABI.Pack("deploySingle", pqcrypto.AlgMLDSA65, ml65PK, deadline, popSingle, userSalt)
+		r.NoError(err)
+		depOut, _, err := machine.Call(stranger, factoryAddr, deploySingleCD, 10_000_000, new(uint256.Int))
+		r.NoError(err)
+		depVals, err := factoryABI.Unpack("deploySingle", depOut)
+		r.NoError(err)
+		r.Equal(predictedSingle, depVals[0].(common.Address))
+
+		// Verify 2-slot storage compaction on factory-deployed single-key account
+		baseSlot := common.HexToHash("0x1537ef3affa891b578dbc0960e8f3ff67da9cb60ba7be5d1bc23452a6047e100")
+		slot2 := common.BigToHash(new(big.Int).Add(baseSlot.Big(), big.NewInt(2)))
+		r.Equal(common.Hash{}, db.GetState(predictedSingle, slot2), "single-key account must leave slot+2 zero (2 slots total)")
+
+		// Hybrid factory counterfactual deployment
+		compHybCD, err := factoryABI.Pack("computeHybridAddress", pqcrypto.AlgMLDSA65, ml65PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK, true, userSalt)
+		r.NoError(err)
+		compHybOut, _, err := machine.StaticCall(stranger, factoryAddr, compHybCD, 5_000_000)
+		r.NoError(err)
+		compHybVals, err := factoryABI.Unpack("computeHybridAddress", compHybOut)
+		r.NoError(err)
+		predictedHyb := compHybVals[0].(common.Address)
+
+		bHashHyb := pqBundleHash(pqcrypto.AlgMLDSA65, ml65PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK)
+		digestHyb := pqInitDigest(chainID, predictedHyb, bHashHyb, true, 0, deadline)
+		popHybML, err := pqcrypto.Sign(pqcrypto.AlgMLDSA65, ml65SK, digestHyb.Bytes(), []byte("IoTeX-PQ-Init-v1"))
+		r.NoError(err)
+		popHybSLH, err := pqcrypto.Sign(pqcrypto.AlgSLHDSASHA2192s, slh1SK, digestHyb.Bytes(), []byte("IoTeX-PQ-Init-v1"))
+		r.NoError(err)
+		deployHybCD, err := factoryABI.Pack("deployHybrid", pqcrypto.AlgMLDSA65, ml65PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK, true, deadline, popHybML, popHybSLH, userSalt)
+		r.NoError(err)
+		depHybOut, _, err := machine.Call(stranger, factoryAddr, deployHybCD, 15_000_000, new(uint256.Int))
+		r.NoError(err)
+		depHybVals, err := factoryABI.Unpack("deployHybrid", depHybOut)
+		r.NoError(err)
+		r.Equal(predictedHyb, depHybVals[0].(common.Address))
+
+		// Direct CREATE2 check for OnlyFactory isolation on delegated EOAs
+		constInit := packCtor(adapterAddr, frameOpsAddr)
+		salt := crypto.Keccak256Hash(bHashSingle.Bytes(), []byte{0x00}, common.HexToHash("0x5678").Bytes())
+		predicted := crypto.CreateAddress2(factory, salt, crypto.Keccak256(constInit))
+		digest := pqInitDigest(chainID, predicted, bHashSingle, false, 0, deadline)
 		popSig, err := pqcrypto.Sign(pqcrypto.AlgMLDSA65, ml65SK, digest.Bytes(), []byte("IoTeX-PQ-Init-v1"))
 		r.NoError(err)
 
@@ -167,17 +239,111 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		_, _, err = machine.Call(factory, deployed, calldata, 10_000_000, new(uint256.Int))
 		r.NoError(err)
 
-		// Verify 2-slot storage compaction: slot+2 (secondaryPubKeyHash) MUST be zero!
-		baseSlot := common.HexToHash("0x1537ef3affa891b578dbc0960e8f3ff67da9cb60ba7be5d1bc23452a6047e100")
-		slot2 := common.BigToHash(new(big.Int).Add(baseSlot.Big(), big.NewInt(2)))
-		r.Equal(common.Hash{}, db.GetState(deployed, slot2), "single-key account must leave slot+2 zero (2 slots total)")
-
 		// On a delegated EOA copy (address(this) != SELF), even factory reverts OnlyFactory!
 		eoaAddr := common.BytesToAddress([]byte{0xea})
 		db.SetCode(eoaAddr, db.GetCode(deployed))
 		ret, _, err = machine.Call(factory, eoaAddr, calldata, 10_000_000, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "OnlyFactory"), ret[:4])
+	})
+
+	t.Run("initializeAndLock_and_lock_always_target_SELF", func(t *testing.T) {
+		machine, db, rules, fCtx := newTestPQContractEVM(t, true, blockNum)
+		deployer := common.BytesToAddress([]byte{0xd1})
+		adapterAddr := common.BytesToAddress([]byte{0xd2})
+		frameOpsAddr := common.BytesToAddress([]byte{0xd3})
+		stranger := common.BytesToAddress([]byte{0xd4})
+
+		db.SetCode(adapterAddr, pq.MustDecodeHex(pq.PQProofVerifierAdapterRuntimeBin))
+		db.SetCode(frameOpsAddr, pq.MustDecodeHex(pq.EIP8141FrameOpsRuntimeBin))
+		db.Prepare(rules, deployer, common.Address{}, nil, activePrecompiles(rules, fCtx), nil)
+
+		// Deploy canonical singleton via constructor so immutables SELF and frameOps are bound.
+		ctorArgs, err := accountABI.Pack("", adapterAddr, frameOpsAddr, keySpec{}, keySpec{}, false, uint64(0), []byte{}, []byte{})
+		r.NoError(err)
+		_, singletonAddr, _, err := machine.Create(deployer, append(append([]byte(nil), creationBin...), ctorArgs...), 10_000_000, new(uint256.Int))
+		r.NoError(err)
+		singletonRuntime := db.GetCode(singletonAddr)
+
+		// Replace frameOps with a spy contract that requires calldata == 0x04 || 20-byte addr,
+		// stores the 21-byte word in slot 0xbeef of address(this) via DELEGATECALL, and returns.
+		// Bytecode:
+		//   CALLDATASIZE PUSH1 0x15 EQ PUSH1 0x0a JUMPI PUSH0 PUSH0 REVERT
+		//   JUMPDEST PUSH0 CALLDATALOAD PUSH2 0xbeef SSTORE STOP
+		spySlot := common.BigToHash(big.NewInt(0xbeef))
+		spyCode := []byte{
+			byte(vm.CALLDATASIZE), byte(vm.PUSH1), 0x15, byte(vm.EQ), byte(vm.PUSH1), 0x0a, byte(vm.JUMPI),
+			byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT),
+			byte(vm.JUMPDEST), byte(vm.PUSH0), byte(vm.CALLDATALOAD), byte(vm.PUSH2), 0xbe, 0xef, byte(vm.SSTORE), byte(vm.STOP),
+		}
+		db.SetCode(frameOpsAddr, spyCode)
+
+		expectedSpyWord := make([]byte, 32)
+		expectedSpyWord[0] = 0x04
+		copy(expectedSpyWord[1:21], singletonAddr.Bytes())
+
+		// 1. initializeSingleAndLock: non-self rejected, self initializes AND locks strictly to SELF!
+		eoa1 := common.BytesToAddress([]byte{0xe1})
+		db.SetCode(eoa1, singletonRuntime)
+		bHash1 := pqBundleHash(pqcrypto.AlgMLDSA65, ml65PK, 0, nil)
+		d1 := pqInitDigest(chainID, eoa1, bHash1, false, 0, deadline)
+		s1, err := pqcrypto.Sign(pqcrypto.AlgMLDSA65, ml65SK, d1.Bytes(), []byte("IoTeX-PQ-Init-v1"))
+		r.NoError(err)
+		cdSingleLock, err := accountABI.Pack("initializeSingleAndLock", pqcrypto.AlgMLDSA65, ml65PK, deadline, s1)
+		r.NoError(err)
+		ret, _, err := machine.Call(stranger, eoa1, cdSingleLock, 10_000_000, new(uint256.Int))
+		r.ErrorIs(err, vm.ErrExecutionReverted)
+		r.Equal(customErrorSelector(accountABI, "OnlySelf"), ret[:4])
+
+		_, _, err = machine.Call(eoa1, eoa1, cdSingleLock, 10_000_000, new(uint256.Int))
+		r.NoError(err)
+		r.Equal(common.BytesToHash(expectedSpyWord), db.GetState(eoa1, spySlot), "initializeSingleAndLock must lock strictly to SELF")
+
+		// 2. initializeHybridAndLock: non-self rejected, self initializes hybrid AND locks strictly to SELF!
+		eoa2 := common.BytesToAddress([]byte{0xe2})
+		db.SetCode(eoa2, singletonRuntime)
+		bHash2 := pqBundleHash(pqcrypto.AlgMLDSA65, ml65PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK)
+		d2 := pqInitDigest(chainID, eoa2, bHash2, true, 0, deadline)
+		s2ML, err := pqcrypto.Sign(pqcrypto.AlgMLDSA65, ml65SK, d2.Bytes(), []byte("IoTeX-PQ-Init-v1"))
+		r.NoError(err)
+		s2SLH, err := pqcrypto.Sign(pqcrypto.AlgSLHDSASHA2192s, slh1SK, d2.Bytes(), []byte("IoTeX-PQ-Init-v1"))
+		r.NoError(err)
+		cdHybLock, err := accountABI.Pack("initializeHybridAndLock", pqcrypto.AlgMLDSA65, ml65PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK, true, deadline, s2ML, s2SLH)
+		r.NoError(err)
+		ret, _, err = machine.Call(stranger, eoa2, cdHybLock, 10_000_000, new(uint256.Int))
+		r.ErrorIs(err, vm.ErrExecutionReverted)
+		r.Equal(customErrorSelector(accountABI, "OnlySelf"), ret[:4])
+
+		_, _, err = machine.Call(eoa2, eoa2, cdHybLock, 10_000_000, new(uint256.Int))
+		r.NoError(err)
+		r.Equal(common.BytesToHash(expectedSpyWord), db.GetState(eoa2, spySlot), "initializeHybridAndLock must lock strictly to SELF")
+
+		// 3. lock(): uninitialized reverts NotInitialized, non-self reverts OnlySelf, initialized self locks to SELF!
+		eoa3 := common.BytesToAddress([]byte{0xe3})
+		db.SetCode(eoa3, singletonRuntime)
+		cdLock, err := accountABI.Pack("lock")
+		r.NoError(err)
+		ret, _, err = machine.Call(stranger, eoa3, cdLock, 5_000_000, new(uint256.Int))
+		r.ErrorIs(err, vm.ErrExecutionReverted)
+		r.Equal(customErrorSelector(accountABI, "OnlySelf"), ret[:4])
+
+		ret, _, err = machine.Call(eoa3, eoa3, cdLock, 5_000_000, new(uint256.Int))
+		r.ErrorIs(err, vm.ErrExecutionReverted)
+		r.Equal(customErrorSelector(accountABI, "NotInitialized"), ret[:4])
+
+		// Initialize eoa3 without locking first, then call lock()
+		d3 := pqInitDigest(chainID, eoa3, bHash1, false, 0, deadline)
+		s3, err := pqcrypto.Sign(pqcrypto.AlgMLDSA65, ml65SK, d3.Bytes(), []byte("IoTeX-PQ-Init-v1"))
+		r.NoError(err)
+		cdInit3, err := accountABI.Pack("initializeSingle", pqcrypto.AlgMLDSA65, ml65PK, deadline, s3)
+		r.NoError(err)
+		_, _, err = machine.Call(eoa3, eoa3, cdInit3, 10_000_000, new(uint256.Int))
+		r.NoError(err)
+		r.Equal(common.Hash{}, db.GetState(eoa3, spySlot))
+
+		_, _, err = machine.Call(eoa3, eoa3, cdLock, 5_000_000, new(uint256.Int))
+		r.NoError(err)
+		r.Equal(common.BytesToHash(expectedSpyWord), db.GetState(eoa3, spySlot), "lock() must lock initialized EOA to SELF")
 	})
 
 	t.Run("rotatability_limits_and_wrong_length_gas_bound", func(t *testing.T) {
@@ -320,15 +486,51 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "InvalidSignature"), ret[:4])
 
-		// Upgrade to UNLOCKED hybrid (isHybridRequired = false, nonce 2 -> 3)
+		// Attacker tries upgradeToHybridBundle with attacker's OWN valid key + valid sigs -> PublicKeyMismatch!
 		hybBHash := pqBundleHash(pqcrypto.AlgMLDSA65, ml65PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK)
 		dUpg := pqRotateDigest(chainID, acct, bHash1, hybBHash, false, 2, deadline)
 		sUpgML, err := pqcrypto.Sign(pqcrypto.AlgMLDSA65, ml65SK, dUpg.Bytes(), []byte("IoTeX-PQ-Rotate-v1"))
 		r.NoError(err)
 		sUpgSLH, err := pqcrypto.Sign(pqcrypto.AlgSLHDSASHA2192s, slh1SK, dUpg.Bytes(), []byte("IoTeX-PQ-Rotate-v1"))
 		r.NoError(err)
+		sUpgAtkML, err := pqcrypto.Sign(pqcrypto.AlgMLDSA65, atkSK, dUpg.Bytes(), []byte("IoTeX-PQ-Rotate-v1"))
+		r.NoError(err)
+		ret, err = callAs(sponsor, "upgradeToHybridBundle", pqcrypto.AlgMLDSA65, ml65PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK, false, deadline, atkPK, sUpgAtkML, sUpgML, sUpgSLH)
+		r.ErrorIs(err, vm.ErrExecutionReverted)
+		r.Equal(customErrorSelector(accountABI, "PublicKeyMismatch"), ret[:4])
+
+		// Upgrade to UNLOCKED hybrid (isHybridRequired = false, nonce 2 -> 3)
 		_, err = callAs(sponsor, "upgradeToHybridBundle", pqcrypto.AlgMLDSA65, ml65PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK, false, deadline, ml65PK, sUpgML, sUpgML, sUpgSLH)
 		r.NoError(err)
+
+		// Hybrid ERC-1271 negative checks: second key hash & second signature MUST both be enforced!
+		hybridSigArgs := abi.Arguments{{Type: bytesType}, {Type: bytesType}, {Type: bytesType}, {Type: bytesType}}
+		sErcML, err := pqcrypto.Sign(pqcrypto.AlgMLDSA65, ml65SK, ercDigest.Bytes(), []byte("IoTeX-PQ-ERC1271-v1"))
+		r.NoError(err)
+		sErcSLH, err := pqcrypto.Sign(pqcrypto.AlgSLHDSASHA2192s, slh1SK, ercDigest.Bytes(), []byte("IoTeX-PQ-ERC1271-v1"))
+		r.NoError(err)
+		sErcAtkSLH, err := pqcrypto.Sign(pqcrypto.AlgSLHDSASHA2192s, atkSlhSK, ercDigest.Bytes(), []byte("IoTeX-PQ-ERC1271-v1"))
+		r.NoError(err)
+		// Valid 2-of-2 ERC-1271 returns ERC1271_MAGICVALUE (0x1626ba7e)
+		validHybErc, err := hybridSigArgs.Pack(ml65PK, sErcML, slh1PK, sErcSLH)
+		r.NoError(err)
+		out, err = callAs(sponsor, "isValidSignature", appHash, validHybErc)
+		r.NoError(err)
+		r.Equal([4]byte{0x16, 0x26, 0xba, 0x7e}, [4]byte(out[:4]))
+		// Valid primary + attacker's OWN valid secondary key & sig -> 0xffffffff (second key hash check)
+		badKey2Erc, err := hybridSigArgs.Pack(ml65PK, sErcML, atkSlhPK, sErcAtkSLH)
+		r.NoError(err)
+		out, err = callAs(sponsor, "isValidSignature", appHash, badKey2Erc)
+		r.NoError(err)
+		r.Equal([4]byte{0xff, 0xff, 0xff, 0xff}, [4]byte(out[:4]))
+		// Valid primary + real secondary key + corrupted secondary sig -> 0xffffffff (second sig check)
+		corruptSLH := append([]byte(nil), sErcSLH...)
+		corruptSLH[0] ^= 0xff
+		badSig2Erc, err := hybridSigArgs.Pack(ml65PK, sErcML, slh1PK, corruptSLH)
+		r.NoError(err)
+		out, err = callAs(sponsor, "isValidSignature", appHash, badSig2Erc)
+		r.NoError(err)
+		r.Equal([4]byte{0xff, 0xff, 0xff, 0xff}, [4]byte(out[:4]))
 
 		// Hybrid attacker mutations: valid attacker primary + valid victim secondary -> PublicKeyMismatch!
 		hyb2BHash := pqBundleHash(algMLDSA87, ml87PK, pqcrypto.AlgSLHDSASHA2192s, slh2PK)
@@ -359,12 +561,19 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "PublicKeyMismatch"), ret[:4])
 
-		// Unlocked hybrid CAN downgrade to single key with BOTH valid signatures (nonce 3 -> 4)!
+		// Unlocked hybrid downgrade with valid lattice sig but corrupted anchor sig -> InvalidSignature!
 		dDown := pqRotateDigest(chainID, acct, hybBHash, bHash1, false, 3, deadline)
 		sDownML, err := pqcrypto.Sign(pqcrypto.AlgMLDSA65, ml65SK, dDown.Bytes(), []byte("IoTeX-PQ-Rotate-v1"))
 		r.NoError(err)
 		sDownSLH, err := pqcrypto.Sign(pqcrypto.AlgSLHDSASHA2192s, slh1SK, dDown.Bytes(), []byte("IoTeX-PQ-Rotate-v1"))
 		r.NoError(err)
+		badDownSLH := append([]byte(nil), sDownSLH...)
+		badDownSLH[0] ^= 0xff
+		ret, err = callAs(sponsor, "downgradeToSingleKey", pqcrypto.AlgMLDSA65, ml65PK, deadline, ml65PK, slh1PK, sDownML, badDownSLH, sDownML)
+		r.ErrorIs(err, vm.ErrExecutionReverted)
+		r.Equal(customErrorSelector(accountABI, "InvalidSignature"), ret[:4])
+
+		// Unlocked hybrid CAN downgrade to single key with BOTH valid signatures (nonce 3 -> 4)!
 		_, err = callAs(sponsor, "downgradeToSingleKey", pqcrypto.AlgMLDSA65, ml65PK, deadline, ml65PK, slh1PK, sDownML, sDownSLH, sDownML)
 		r.NoError(err)
 
@@ -427,6 +636,25 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "PublicKeyMismatch"), ret[:4])
 
+		// Corrupted anchor signature with everything else valid -> InvalidSignature!
+		badRecAnchor := append([]byte(nil), sRecAnchor...)
+		badRecAnchor[0] ^= 0xff
+		ret, err = callAs(sponsor, "recoverDisabledLattice",
+			keySpec{AlgID: algMLDSA87, PubKey: ml87PK},
+			keySpec{AlgID: pqcrypto.AlgSLHDSASHA2192s, PubKey: slh2PK},
+			false, deadline, slh1PK, badRecAnchor, sRecNewML, sRecNewSLH)
+		r.ErrorIs(err, vm.ErrExecutionReverted)
+		r.Equal(customErrorSelector(accountABI, "InvalidSignature"), ret[:4])
+
+		// Hardened oracle decode: oracle returning non-0/1 uint256 word (2) for ML-DSA-65 must NOT revert!
+		db.SetCode(oracleAddr, []byte{
+			byte(vm.PUSH1), 4, byte(vm.CALLDATALOAD),
+			byte(vm.PUSH1), 2, byte(vm.EQ),
+			byte(vm.PUSH1), 2, byte(vm.MUL), // returns 2 for ML-DSA-65, 0 otherwise
+			byte(vm.PUSH0), byte(vm.MSTORE),
+			byte(vm.PUSH1), 32, byte(vm.PUSH0), byte(vm.RETURN),
+		})
+
 		// Legitimate anchor-only recovery ML-DSA-65+SLH1 -> ML-DSA-87+SLH2 succeeds (nonce 5 -> 6)!
 		_, err = callAs(sponsor, "recoverDisabledLattice",
 			keySpec{AlgID: algMLDSA87, PubKey: ml87PK},
@@ -443,7 +671,7 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		r.True(cfgVals[2].(bool), "isHybridRequired preserved on hybrid recovery")
 		r.Equal(uint64(6), cfgVals[3].(uint64))
 
-		// Now oracle disables ML-DSA-87 (0x0003) too -> emergency fallback to single-key Core Hash Anchor!
+		// Single-key anchor fallback MUST fail when ONLY ML-DSA-87 is disabled (ML-DSA-65 still active)!
 		db.SetCode(oracleAddr, []byte{
 			byte(vm.PUSH1), 4, byte(vm.CALLDATALOAD),
 			byte(vm.PUSH1), 3, byte(vm.EQ),
@@ -456,6 +684,23 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		r.NoError(err)
 		sNewAnchor1, err := pqcrypto.Sign(pqcrypto.AlgSLHDSASHA2192s, slh1SK, dRecAnchor.Bytes(), []byte("IoTeX-PQ-Recover-v1"))
 		r.NoError(err)
+		ret, err = callAs(sponsor, "recoverDisabledLattice",
+			keySpec{AlgID: pqcrypto.AlgSLHDSASHA2192s, PubKey: slh1PK},
+			keySpec{PubKey: []byte{}},
+			false, deadline, slh2PK, sCurAnchor2, sNewAnchor1, []byte{})
+		r.ErrorIs(err, vm.ErrExecutionReverted)
+		r.Equal(customErrorSelector(accountABI, "AlgorithmNotDisabled"), ret[:4])
+
+		// Now oracle disables BOTH ML-DSA-65 (2) AND ML-DSA-87 (3) -> single-key Core Hash Anchor fallback succeeds!
+		// Bytecode: arg := CALLDATALOAD(4); res := (arg == 2) | (arg == 3); MSTORE(0, res); RETURN(0, 32)
+		db.SetCode(oracleAddr, []byte{
+			byte(vm.PUSH1), 4, byte(vm.CALLDATALOAD),
+			byte(vm.DUP1), byte(vm.PUSH1), 2, byte(vm.EQ),
+			byte(vm.SWAP1), byte(vm.PUSH1), 3, byte(vm.EQ),
+			byte(vm.OR),
+			byte(vm.PUSH0), byte(vm.MSTORE),
+			byte(vm.PUSH1), 32, byte(vm.PUSH0), byte(vm.RETURN),
+		})
 		_, err = callAs(sponsor, "recoverDisabledLattice",
 			keySpec{AlgID: pqcrypto.AlgSLHDSASHA2192s, PubKey: slh1PK},
 			keySpec{PubKey: []byte{}},
