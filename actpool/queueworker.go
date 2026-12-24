@@ -388,6 +388,7 @@ func (worker *queueWorker) removeEmptyAccounts() {
 func (worker *queueWorker) Reset(ctx context.Context) {
 	// Range reorders the account priority queue and the callback updates
 	// account queues, so this needs the write lock.
+	height := worker.ap.getBlockHeight(ctx)
 	type dirtyFrameCandidate struct {
 		sender string
 		act    *action.SealedEnvelope
@@ -457,7 +458,7 @@ func (worker *queueWorker) Reset(ctx context.Context) {
 				if herr != nil {
 					continue
 				}
-				if frameWatchedStateChanged(worker.ap, h, currentFP) {
+				if frameWatchedStateChanged(worker.ap, h, height, currentFP) {
 					dirtyFrames = append(dirtyFrames, dirtyFrameCandidate{
 						sender: from,
 						act:    act,
@@ -475,13 +476,21 @@ func (worker *queueWorker) Reset(ctx context.Context) {
 
 	// Revalidate affected FrameTxs OUTSIDE worker.mu under a strict per-block
 	// count and wall-clock budget so block minting is never stalled.
-	evictFromNonce := make(map[string]uint64)
-	refreshedWatched := make(map[hash.Hash256]map[string]accountStateFingerprint)
+	type evictTarget struct {
+		nonce uint64
+		hash  hash.Hash256
+	}
+	type refreshedState struct {
+		watched  map[string]accountStateFingerprint
+		blockDep bool
+		height   uint64
+	}
+	evictTargets := make(map[string]evictTarget)
+	refreshedWatched := make(map[hash.Hash256]refreshedState)
 	start := time.Now()
-	height := worker.ap.getBlockHeight(ctx)
 	revalidated := 0
 	for _, cand := range dirtyFrames {
-		if minN, alreadyEvicting := evictFromNonce[cand.sender]; alreadyEvicting && cand.act.Nonce() >= minN {
+		if prev, alreadyEvicting := evictTargets[cand.sender]; alreadyEvicting && cand.act.Nonce() >= prev.nonce {
 			continue
 		}
 		overBudget := revalidated >= _maxFrameTxRevalidatePerBlock || time.Since(start) >= _maxFrameTxRevalidateBudget
@@ -504,30 +513,42 @@ func (worker *queueWorker) Reset(ctx context.Context) {
 				}
 			}
 			if !invalid {
-				refreshedWatched[cand.hash] = frameRes.watched
+				refreshedWatched[cand.hash] = refreshedState{
+					watched:  frameRes.watched,
+					blockDep: frameRes.blockDep,
+					height:   frameRes.validatedHeight,
+				}
 			}
 		}
 		if invalid {
-			if prev, exists := evictFromNonce[cand.sender]; !exists || cand.act.Nonce() < prev {
-				evictFromNonce[cand.sender] = cand.act.Nonce()
+			if prev, exists := evictTargets[cand.sender]; !exists || cand.act.Nonce() < prev.nonce {
+				evictTargets[cand.sender] = evictTarget{
+					nonce: cand.act.Nonce(),
+					hash:  cand.hash,
+				}
 			}
 		}
 	}
 
-	if len(refreshedWatched) == 0 && len(evictFromNonce) == 0 {
+	if len(refreshedWatched) == 0 && len(evictTargets) == 0 {
 		return
 	}
 	worker.mu.Lock()
 	defer worker.mu.Unlock()
-	for h, w := range refreshedWatched {
-		worker.ap.updateFrameWatched(h, w)
+	for h, rs := range refreshedWatched {
+		worker.ap.updateFrameWatched(h, rs.watched, rs.blockDep, rs.height)
 	}
-	for sender, minNonce := range evictFromNonce {
+	for sender, target := range evictTargets {
 		queue := worker.accountActs.Account(sender)
 		if queue == nil || queue.Empty() {
 			continue
 		}
-		evicted := evictFromNonceUp(queue, minNonce)
+		// Only evict if the failed candidate's exact hash still occupies target.nonce;
+		// a concurrent valid replacement at the same nonce must not be evicted.
+		if !queueHasActionHashAtNonce(queue, target.nonce, target.hash) {
+			continue
+		}
+		evicted := evictFromNonceUp(queue, target.nonce)
 		acts2 := queue.UpdateQueue()
 		worker.ap.removeInvalidActs(append(evicted, acts2...))
 		if queue.Empty() {
@@ -570,9 +591,12 @@ func evictBlobActs(queue ActQueue) []*action.SealedEnvelope {
 	return evicted
 }
 
-func frameWatchedStateChanged(ap *actPool, h hash.Hash256, currentFP func(string) (accountStateFingerprint, bool)) bool {
+func frameWatchedStateChanged(ap *actPool, h hash.Hash256, height uint64, currentFP func(string) (accountStateFingerprint, bool)) bool {
 	res, ok := ap.framePayerReservationByHash(h)
 	if !ok || len(res.watched) == 0 {
+		return true
+	}
+	if res.blockDep && height > res.validatedHeight {
 		return true
 	}
 	for addrStr, prev := range res.watched {
@@ -580,6 +604,17 @@ func frameWatchedStateChanged(ap *actPool, h hash.Hash256, currentFP func(string
 		if !ok || !prev.equal(cur) {
 			return true
 		}
+	}
+	return false
+}
+
+func queueHasActionHashAtNonce(queue ActQueue, nonce uint64, targetHash hash.Hash256) bool {
+	for _, act := range queue.AllActs() {
+		if act.Nonce() != nonce {
+			continue
+		}
+		h, err := act.Hash()
+		return err == nil && h == targetHash
 	}
 	return false
 }

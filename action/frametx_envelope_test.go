@@ -193,4 +193,26 @@ func TestFrameTxReceiptAppendOnlySerialization(t *testing.T) {
 	r.Equal(uint64(40000), decoded.FrameReceipts[3].GasUsed)
 	r.Equal(frameRcpt.Hash(), decoded.Hash())
 	r.NotEqual(plain.Hash(), frameRcpt.Hash())
+
+	// Production persistence path: ReceiptIndexer.PutBlock uses CloneFixed().ConvertToReceiptPb(),
+	// and blockdao stores/loads via ConvertToReceiptPb() / ConvertFromReceiptPb().
+	cloned := frameRcpt.CloneFixed()
+	r.Equal(frameRcpt.Payer, cloned.Payer)
+	r.Len(cloned.FrameReceipts, 4)
+	// Mutating original must not mutate cloned FrameReceipts.
+	frameRcpt.FrameReceipts[0].GasUsed = 99999
+	r.Equal(uint64(20000), cloned.FrameReceipts[0].GasUsed)
+
+	pbBytes, err := proto.Marshal(cloned.ConvertToReceiptPb())
+	r.NoError(err)
+	var restoredPb iotextypes.Receipt
+	r.NoError(proto.Unmarshal(pbBytes, &restoredPb))
+	var restored Receipt
+	restored.ConvertFromReceiptPb(&restoredPb)
+	r.Equal(cloned.Payer, restored.Payer)
+	r.Len(restored.FrameReceipts, 4)
+	r.Equal(uint64(20000), restored.FrameReceipts[0].GasUsed)
+	r.Equal(uint64(0), restored.FrameReceipts[3].Status)
+	r.Equal(uint64(40000), restored.FrameReceipts[3].GasUsed)
+	r.Equal(cloned.Hash(), restored.Hash())
 }

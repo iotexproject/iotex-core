@@ -109,26 +109,44 @@ func (v *frameTxAdmissionValidator) EvaluateFrameTx(ctx context.Context, selp *a
 // FrameTx and returns the authenticated payer, maxCost escrow, and every
 // account whose state was read during the prefix.
 func (v *frameTxAdmissionValidator) EvaluateFrameTxWithReads(ctx context.Context, selp *action.SealedEnvelope) (address.Address, *big.Int, []address.Address, error) {
+	var readAccounts []address.Address
+	payer, maxCost, err := v.EvaluateFrameTxWithSnapshot(ctx, selp, func(_ protocol.StateReader, _ address.Address, reads []address.Address, _ bool) {
+		readAccounts = reads
+	})
+	return payer, maxCost, readAccounts, err
+}
+
+// EvaluateFrameTxWithSnapshot validates only the leading PROOF+VERIFY prefix of
+// a FrameTx and invokes onSnapshot against the exact read-only WorkingSet used
+// for prefix execution before closing it. blockDep is true when any contract
+// read in the prefix contains block-environment opcodes (TIMESTAMP, NUMBER,
+// BLOCKHASH, COINBASE, PREVRANDAO, GASLIMIT, BASEFEE, BLOBBASEFEE, CREATE/2)
+// or invoked BLOCKHASH, telling actpool to revalidate on new block heights.
+func (v *frameTxAdmissionValidator) EvaluateFrameTxWithSnapshot(
+	ctx context.Context,
+	selp *action.SealedEnvelope,
+	onSnapshot func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, blockDep bool),
+) (address.Address, *big.Int, error) {
 	if selp.TxType() != action.FrameTxType {
-		return nil, nil, nil, nil
+		return nil, nil, nil
 	}
 	fCtx := protocol.MustGetFeatureCtx(ctx)
 	if !fCtx.EnableHegotaPQ {
-		return nil, nil, nil, errors.Wrap(action.ErrInvalidAct, "EIP-8141 frame transaction is not active")
+		return nil, nil, errors.Wrap(action.ErrInvalidAct, "EIP-8141 frame transaction is not active")
 	}
 	ethTx, err := selp.ToEthTx()
 	if err != nil {
-		return nil, nil, nil, errors.Wrap(action.ErrInvalidAct, err.Error())
+		return nil, nil, errors.Wrap(action.ErrInvalidAct, err.Error())
 	}
 	ftx, ok := ethTx.FrameTxData()
 	if !ok {
-		return nil, nil, nil, errors.Wrap(action.ErrInvalidAct, "envelope does not contain a frame transaction")
+		return nil, nil, errors.Wrap(action.ErrInvalidAct, "envelope does not contain a frame transaction")
 	}
 	if err := ethTx.FrameTxValidateStatic(); err != nil {
-		return nil, nil, nil, errors.Wrap(action.ErrInvalidAct, err.Error())
+		return nil, nil, errors.Wrap(action.ErrInvalidAct, err.Error())
 	}
 	if len(ftx.BlobVersionedHashes) > 0 {
-		return nil, nil, nil, errors.Wrap(action.ErrInvalidAct, "blob hashes are not allowed in frame transactions")
+		return nil, nil, errors.Wrap(action.ErrInvalidAct, "blob hashes are not allowed in frame transactions")
 	}
 
 	g := genesis.MustExtractGenesisContext(ctx)
@@ -150,16 +168,21 @@ func (v *frameTxAdmissionValidator) EvaluateFrameTxWithReads(ctx context.Context
 		blkCtx.GasLimit = g.BlockGasLimitByHeight(blkCtx.BlockHeight)
 	}
 
-	getBlockHash := v.getBlockHash
-	if getBlockHash == nil {
-		getBlockHash = func(uint64) (hash.Hash256, error) {
+	blockDep := false
+	baseGetBlockHash := v.getBlockHash
+	if baseGetBlockHash == nil {
+		baseGetBlockHash = func(uint64) (hash.Hash256, error) {
 			return hash.ZeroHash256, nil
 		}
+	}
+	getBlockHash := func(height uint64) (hash.Hash256, error) {
+		blockDep = true
+		return baseGetBlockHash(height)
 	}
 
 	selpHash, err := selp.Hash()
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, err
 	}
 	evalCtx := protocol.WithBlockCtx(ctx, blkCtx)
 	evalCtx = protocol.WithBlockchainCtx(evalCtx, protocol.BlockchainCtx{
@@ -180,18 +203,18 @@ func (v *frameTxAdmissionValidator) EvaluateFrameTxWithReads(ctx context.Context
 
 	ws, err := v.wsProvider.WorkingSet(evalCtx)
 	if err != nil {
-		return nil, nil, nil, errors.Wrap(err, "failed to open read-only working set for frame tx admission")
+		return nil, nil, errors.Wrap(err, "failed to open read-only working set for frame tx admission")
 	}
 	defer ws.Close()
 
 	stateDB, err := prepareSimulateStateDB(evalCtx, ws)
 	if err != nil {
-		return nil, nil, nil, errors.Wrap(err, "failed to prepare simulation stateDB for frame tx admission")
+		return nil, nil, errors.Wrap(err, "failed to prepare simulation stateDB for frame tx admission")
 	}
 
 	ps, err := newParams(evalCtx, selp.Envelope)
 	if err != nil {
-		return nil, nil, nil, errors.Wrap(err, "failed to build EVM params for frame tx admission")
+		return nil, nil, errors.Wrap(err, "failed to build EVM params for frame tx admission")
 	}
 	if ps.context.BaseFee == nil {
 		ps.context.BaseFee = big.NewInt(0)
@@ -224,35 +247,62 @@ func (v *frameTxAdmissionValidator) EvaluateFrameTxWithReads(ctx context.Context
 		ExpectedNonce:         expectedNoncePtr,
 	})
 	if scrypt.failsExecution() {
-		return nil, nil, nil, errors.Wrap(action.ErrInvalidAct, errScryptOverBudget.Error())
+		return nil, nil, errors.Wrap(action.ErrInvalidAct, errScryptOverBudget.Error())
 	}
 	if err != nil {
 		if errors.Is(err, vm.ErrFrameTxCancelled) {
-			return nil, nil, nil, errors.Wrap(action.ErrInvalidAct, "frame tx admission verification timed out")
+			return nil, nil, errors.Wrap(action.ErrInvalidAct, "frame tx admission verification timed out")
 		}
-		return nil, nil, nil, errors.Wrapf(action.ErrInvalidAct, "frame tx admission prefix verification failed: %v", err)
+		return nil, nil, errors.Wrapf(action.ErrInvalidAct, "frame tx admission prefix verification failed: %v", err)
 	}
 	if evmInst.Cancelled() {
-		return nil, nil, nil, errors.Wrap(action.ErrInvalidAct, "frame tx admission verification timed out")
+		return nil, nil, errors.Wrap(action.ErrInvalidAct, "frame tx admission verification timed out")
 	}
 	if stateDB.Error() != nil {
-		return nil, nil, nil, errors.Wrapf(action.ErrInvalidAct, "frame tx admission state error: %v", stateDB.Error())
+		return nil, nil, errors.Wrapf(action.ErrInvalidAct, "frame tx admission state error: %v", stateDB.Error())
 	}
 	if res.Payer == (common.Address{}) {
-		return nil, nil, nil, errors.Wrap(action.ErrInvalidAct, "frame tx admission produced empty payer")
+		return nil, nil, errors.Wrap(action.ErrInvalidAct, "frame tx admission produced empty payer")
 	}
 	if blkCtx.GasLimit > 0 && res.MaxGas > blkCtx.GasLimit {
-		return nil, nil, nil, action.ErrGasLimit
+		return nil, nil, action.ErrGasLimit
 	}
 	payerAddr, err := address.FromBytes(res.Payer.Bytes())
 	if err != nil {
-		return nil, nil, nil, errors.Wrap(action.ErrInvalidAct, "invalid frame tx payer address")
+		return nil, nil, errors.Wrap(action.ErrInvalidAct, "invalid frame tx payer address")
 	}
 	readAccounts := make([]address.Address, 0, len(res.ReadAccounts))
 	for _, a := range res.ReadAccounts {
+		if !blockDep && bytecodeHasBlockDepOpcode(stateDB.GetCode(a)) {
+			blockDep = true
+		}
 		if ioAddr, aerr := address.FromBytes(a.Bytes()); aerr == nil {
 			readAccounts = append(readAccounts, ioAddr)
 		}
 	}
-	return payerAddr, res.MaxCost, readAccounts, nil
+	if onSnapshot != nil {
+		onSnapshot(ws, payerAddr, readAccounts, blockDep)
+	}
+	return payerAddr, res.MaxCost, nil
+}
+
+// bytecodeHasBlockDepOpcode reports whether deployed EVM bytecode contains any
+// block-environment opcode (BLOCKHASH, COINBASE, TIMESTAMP, NUMBER, PREVRANDAO,
+// GASLIMIT, BASEFEE, BLOBBASEFEE) or dynamic code creation (CREATE/CREATE2),
+// skipping PUSH1..PUSH32 immediate operands.
+func bytecodeHasBlockDepOpcode(code []byte) bool {
+	for i := 0; i < len(code); i++ {
+		op := vm.OpCode(code[i])
+		if op >= vm.PUSH1 && op <= vm.PUSH32 {
+			i += int(op - vm.PUSH1 + 1)
+			continue
+		}
+		switch op {
+		case vm.BLOCKHASH, vm.COINBASE, vm.TIMESTAMP, vm.NUMBER,
+			vm.DIFFICULTY, vm.GASLIMIT, vm.BASEFEE, vm.BLOBBASEFEE,
+			vm.CREATE, vm.CREATE2:
+			return true
+		}
+	}
+	return false
 }

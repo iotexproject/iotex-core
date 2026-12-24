@@ -357,6 +357,143 @@ func TestFrameTxActPoolAdmission(t *testing.T) {
 		r.Error(err)
 		r.Contains(err.Error(), "frame transactions are not allowed in a bundle")
 	})
+
+	t.Run("block-dependent FrameTx revalidates on new height and Reset does not evict concurrent replacement", func(t *testing.T) {
+		r := require.New(t)
+		ctrl := gomock.NewController(t)
+		sf := mock_chainmanager.NewMockStateReader(ctrl)
+		curHeight := uint64(10)
+		sf.EXPECT().Height().DoAndReturn(func() (uint64, error) {
+			return curHeight, nil
+		}).AnyTimes()
+		sf.EXPECT().State(gomock.Any(), gomock.Any()).DoAndReturn(func(s interface{}, opts ...protocol.StateOption) (uint64, error) {
+			acct, ok := s.(*state.Account)
+			if !ok {
+				return 0, state.ErrStateNotExist
+			}
+			cfg := &protocol.StateConfig{}
+			for _, opt := range opts {
+				opt(cfg)
+			}
+			if bytes.Equal(cfg.Key, senderAddr.Bytes()) {
+				r.NoError(acct.AddBalance(big.NewInt(1e18)))
+				acct.CodeHash = pqCodeHash[:]
+				return curHeight, nil
+			}
+			return 0, state.ErrStateNotExist
+		}).AnyTimes()
+
+		g := genesis.TestDefault()
+		g.AtlanticBlockHeight = 5
+		cfg := getActPoolCfg()
+		cfg.MinGasPriceStr = "0"
+
+		var (
+			ap             ActPool
+			replaceOnce    bool
+			replacementSel *action.SealedEnvelope
+		)
+		eval := &snapshotStubEvaluator{
+			sr:       sf,
+			payer:    senderAddr,
+			maxCost:  big.NewInt(1_000_000_000_000_000),
+			blockDep: true,
+			onEval: func(ctx context.Context, selp *action.SealedEnvelope) error {
+				if replaceOnce && replacementSel != nil {
+					h1, _ := selp.Hash()
+					h2, _ := replacementSel.Hash()
+					if h1 != h2 {
+						replaceOnce = false
+						// Simulate concurrent valid replacement at the same nonce while
+						// Reset is running off-lock against the older tx.
+						r.NoError(ap.Add(context.Background(), replacementSel))
+						return errors.Wrap(action.ErrInvalidAct, "old tx expired")
+					}
+					return nil
+				}
+				if curHeight >= 12 {
+					return errors.Wrap(action.ErrInvalidAct, "expired at height 12")
+				}
+				return nil
+			},
+		}
+		var err error
+		ap, err = NewActPool(g, sf, cfg, WithPrivateValidator(eval))
+		r.NoError(err)
+
+		nonce, err := ap.GetPendingNonce(senderAddr.String())
+		r.NoError(err)
+		txOld := buildTestFrameTx(t, senderEth, nonce, nil)
+		r.NoError(ap.Add(context.Background(), txOld))
+		r.Len(ap.PendingActionMap()[senderAddr.String()], 1)
+
+		// Build higher-priced replacement at the same nonce.
+		repEthTx := types.NewTx(&types.FrameTx{
+			ChainID: uint256.NewInt(4689),
+			Nonce:   nonce,
+			Sender:  senderEth,
+			Fees: types.Fees{
+				MaxFee:               uint256.NewInt(2_000_000_000_000_000),
+				MaxPriorityFeePerGas: uint256.NewInt(2),
+			},
+			Frames: []types.Frame{
+				{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, Value: new(uint256.Int), GasLimits: types.Limits{Execution: 50_000}},
+			},
+		})
+		replacementSel, err = action.NewFrameTxSealedEnvelope(1, 4689, repEthTx)
+		r.NoError(err)
+
+		// Advance height to 11 with NO watched-account changes: blockDep=true forces
+		// Reset to revalidate txOld. During txOld's off-lock evaluation, replacementSel
+		// concurrently replaces nonce 0; Reset must NOT evict replacementSel!
+		curHeight = 11
+		replaceOnce = true
+		ap.Reset()
+		pending := ap.PendingActionMap()[senderAddr.String()]
+		r.Len(pending, 1, "concurrent valid replacement must not be evicted by Reset")
+		gotHash, _ := pending[0].Hash()
+		wantHash, _ := replacementSel.Hash()
+		r.Equal(wantHash, gotHash)
+
+		// Advance height to 12 with NO watched-account changes: blockDep=true forces
+		// Reset to revalidate replacementSel, which now expires and is evicted.
+		curHeight = 12
+		ap.Reset()
+		r.Empty(ap.PendingActionMap()[senderAddr.String()], "expired block-dependent FrameTx must be evicted on height advance")
+	})
+}
+
+type snapshotStubEvaluator struct {
+	sr       protocol.StateReader
+	payer    address.Address
+	maxCost  *big.Int
+	blockDep bool
+	onEval   func(context.Context, *action.SealedEnvelope) error
+}
+
+func (s *snapshotStubEvaluator) Validate(ctx context.Context, selp *action.SealedEnvelope) error {
+	_, _, err := s.EvaluateFrameTx(ctx, selp)
+	return err
+}
+
+func (s *snapshotStubEvaluator) EvaluateFrameTx(ctx context.Context, selp *action.SealedEnvelope) (address.Address, *big.Int, error) {
+	return s.EvaluateFrameTxWithSnapshot(ctx, selp, nil)
+}
+
+func (s *snapshotStubEvaluator) EvaluateFrameTxWithSnapshot(
+	ctx context.Context,
+	selp *action.SealedEnvelope,
+	onSnapshot func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, blockDep bool),
+) (address.Address, *big.Int, error) {
+	if s.onEval != nil {
+		if err := s.onEval(ctx, selp); err != nil {
+			return nil, nil, err
+		}
+	}
+	if onSnapshot != nil {
+		onSnapshot(s.sr, s.payer, []address.Address{selp.SenderAddress()}, s.blockDep)
+	}
+	return s.payer, new(big.Int).Set(s.maxCost), nil
 }
 
 type stubFrameEvaluator struct {

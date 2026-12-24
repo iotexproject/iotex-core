@@ -10,6 +10,9 @@ import (
 	"math/big"
 	"testing"
 
+	libcommon "github.com/erigontech/erigon-lib/common"
+	erigonstate "github.com/erigontech/erigon/core/state"
+	"github.com/erigontech/erigon/core/types/accounts"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/stretchr/testify/require"
@@ -114,4 +117,45 @@ func TestNativeTransferToEIP7851PQAccount(t *testing.T) {
 	// Post-Atlantic: regular contracts and 0xef0100 EIP-7702 contracts still fail native Transfer!
 	r.Equal(uint64(iotextypes.ReceiptStatus_Failure), runTransfer(postSM, fork, 1, eip7702.String(), 500).Status)
 	r.Equal(uint64(iotextypes.ReceiptStatus_Failure), runTransfer(postSM, fork, 2, plainContract.String(), 500).Status)
+
+	// Post-Atlantic Erigon archive replay parity: ErigonWorkingSetStore does not
+	// register CodeKVNameSpace (sm.State leaves code empty), so handleTransfer must
+	// read code from Erigon's IntraBlockState when Erigon is primary.
+	erigonBase := setupSM(t)
+	// Wipe CodeKVNameSpace entry to reproduce ErigonWorkingSetStore.GetObject returning nil with empty code.
+	pqAcct, err := accountutil.LoadAccount(erigonBase, pq7851)
+	r.NoError(err)
+	_, err = erigonBase.DelState(protocol.NamespaceOption(state.CodeKVNameSpace), protocol.KeyOption(pqAcct.CodeHash[:]))
+	r.NoError(err)
+	intra := erigonstate.New(emptyErigonReader{})
+	impl := identityset.Address(27).Bytes()
+	intra.CreateAccount(libcommon.BytesToAddress(pq7851.Bytes()), true)
+	intra.SetCode(libcommon.BytesToAddress(pq7851.Bytes()), append([]byte{0xef, 0x01, 0x01}, impl...))
+	erigonReplaySM := erigonPrimarySM{StateManager: erigonBase, intra: intra}
+	erigonRcpt := runTransfer(erigonReplaySM, fork, 0, pq7851.String(), 777)
+	r.Equal(uint64(iotextypes.ReceiptStatus_Success), erigonRcpt.Status)
+	erigonGot, err := accountutil.LoadAccount(erigonReplaySM, pq7851)
+	r.NoError(err)
+	r.Equal("777", erigonGot.Balance.String())
+}
+
+type emptyErigonReader struct {
+	erigonstate.StateReader
+}
+
+func (emptyErigonReader) ReadAccountData(libcommon.Address) (*accounts.Account, error) {
+	return nil, nil
+}
+
+func (emptyErigonReader) ReadAccountIncarnation(libcommon.Address) (uint64, error) {
+	return 0, nil
+}
+
+type erigonPrimarySM struct {
+	protocol.StateManager
+	intra *erigonstate.IntraBlockState
+}
+
+func (e erigonPrimarySM) Erigon() (*erigonstate.IntraBlockState, bool) {
+	return e.intra, true
 }

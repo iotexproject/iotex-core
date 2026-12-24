@@ -9,6 +9,8 @@ import (
 	"context"
 	"math/big"
 
+	libcommon "github.com/erigontech/erigon-lib/common"
+	erigonstate "github.com/erigontech/erigon/core/state"
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/pkg/errors"
 
@@ -100,8 +102,17 @@ func (p *Protocol) handleTransfer(ctx context.Context, elp action.Envelope, sm p
 		allowDirectCredit := false
 		if fCtx.EnableHegotaPQ && len(recipientAcct.CodeHash) > 0 {
 			var code protocol.SerializableBytes
-			if _, err := sm.State(&code, protocol.NamespaceOption(state.CodeKVNameSpace), protocol.KeyOption(recipientAcct.CodeHash[:])); err == nil &&
-				len(code) == 23 && code[0] == 0xef && code[1] == 0x01 && code[2] == 0x01 {
+			if erigonSM, ok := sm.(interface {
+				Erigon() (*erigonstate.IntraBlockState, bool)
+			}); ok {
+				if intra, isErigonPrimary := erigonSM.Erigon(); isErigonPrimary && intra != nil {
+					code = intra.GetCode(libcommon.BytesToAddress(recipientAddr.Bytes()))
+				}
+			}
+			if len(code) == 0 {
+				_, _ = sm.State(&code, protocol.NamespaceOption(state.CodeKVNameSpace), protocol.KeyOption(recipientAcct.CodeHash[:]))
+			}
+			if len(code) == 23 && code[0] == 0xef && code[1] == 0x01 && code[2] == 0x01 {
 				allowDirectCredit = true
 			}
 		}

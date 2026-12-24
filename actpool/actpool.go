@@ -117,6 +117,17 @@ type frameTxReadSetEvaluator interface {
 	EvaluateFrameTxWithReads(ctx context.Context, selp *action.SealedEnvelope) (payer address.Address, maxCost *big.Int, readAccounts []address.Address, err error)
 }
 
+// frameTxSnapshotEvaluator is optionally implemented by frameTxAdmissionEvaluator
+// to capture watched-account fingerprints from the exact same read-only WorkingSet
+// used to execute the PROOF+VERIFY prefix, along with block-dependency metadata.
+type frameTxSnapshotEvaluator interface {
+	EvaluateFrameTxWithSnapshot(
+		ctx context.Context,
+		selp *action.SealedEnvelope,
+		onSnapshot func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, blockDep bool),
+	) (payer address.Address, maxCost *big.Int, err error)
+}
+
 type accountStateFingerprint struct {
 	nonce    uint64
 	balance  *big.Int
@@ -162,10 +173,12 @@ func snapshotAccountFingerprint(ctx context.Context, sf protocol.StateReader, ad
 }
 
 type frameEvalResult struct {
-	payer    string
-	maxCost  *big.Int
-	external bool
-	watched  map[string]accountStateFingerprint
+	payer           string
+	maxCost         *big.Int
+	external        bool
+	watched         map[string]accountStateFingerprint
+	blockDep        bool
+	validatedHeight uint64
 }
 
 // actPool implements ActPool interface
@@ -744,7 +757,7 @@ func (ap *actPool) trackAction(h hash.Hash256, act *action.SealedEnvelope, gas u
 	ap.allActions.Set(h, act)
 	if _, alreadyReserved := ap.framePayerByHash[h]; !alreadyReserved && act != nil && act.SenderAddress() != nil {
 		if cost, err := senderFundedCost(act); err == nil && cost != nil && cost.Sign() > 0 {
-			ap.addPayerReservationLocked(h, act.SenderAddress().String(), cost, false, nil)
+			ap.addPayerReservationLocked(h, act.SenderAddress().String(), cost, false, nil, false, 0)
 		}
 	}
 }
@@ -765,20 +778,24 @@ func (ap *actPool) untrackAction(h hash.Hash256) (uint64, bool) {
 }
 
 type framePayerReservation struct {
-	payer    string
-	cost     *big.Int
-	external bool
-	watched  map[string]accountStateFingerprint
+	payer           string
+	cost            *big.Int
+	external        bool
+	watched         map[string]accountStateFingerprint
+	blockDep        bool
+	validatedHeight uint64
 }
 
-func (ap *actPool) addPayerReservationLocked(h hash.Hash256, payer string, cost *big.Int, external bool, watched map[string]accountStateFingerprint) {
+func (ap *actPool) addPayerReservationLocked(h hash.Hash256, payer string, cost *big.Int, external bool, watched map[string]accountStateFingerprint, blockDep bool, validatedHeight uint64) {
 	ap.releaseFramePayerLocked(h)
 	c := new(big.Int).Set(cost)
 	ap.framePayerByHash[h] = framePayerReservation{
-		payer:    payer,
-		cost:     c,
-		external: external,
-		watched:  watched,
+		payer:           payer,
+		cost:            c,
+		external:        external,
+		watched:         watched,
+		blockDep:        blockDep,
+		validatedHeight: validatedHeight,
 	}
 	if spent, ok := ap.framePayerSpent[payer]; ok {
 		spent.Add(spent, c)
@@ -874,11 +891,16 @@ func (ap *actPool) externalSponsoredCost(payer string) *big.Int {
 	return big.NewInt(0)
 }
 
-func (ap *actPool) updateFrameWatched(h hash.Hash256, watched map[string]accountStateFingerprint) {
+func (ap *actPool) updateFrameWatched(h hash.Hash256, watched map[string]accountStateFingerprint, blockDep bool, validatedHeight uint64) {
 	ap.gasMu.Lock()
 	defer ap.gasMu.Unlock()
+	if _, stillTracked := ap.allActions.Get(h); !stillTracked {
+		return
+	}
 	if res, ok := ap.framePayerByHash[h]; ok {
 		res.watched = watched
+		res.blockDep = blockDep
+		res.validatedHeight = validatedHeight
 		ap.framePayerByHash[h] = res
 	}
 }
@@ -925,9 +947,37 @@ func (ap *actPool) evaluateFrameTxAdmission(ctx context.Context, act *action.Sea
 			payerAddr    address.Address
 			maxCost      *big.Int
 			readAccounts []address.Address
+			watched      map[string]accountStateFingerprint
+			blockDep     bool
 			err          error
 		)
-		if rse, ok := ap.frameEval.(frameTxReadSetEvaluator); ok {
+		captureWatched := func(sr protocol.StateReader, payer address.Address, reads []address.Address) map[string]accountStateFingerprint {
+			w := make(map[string]accountStateFingerprint, len(reads)+2)
+			recordAddr := func(a address.Address) {
+				if a == nil {
+					return
+				}
+				s := a.String()
+				if _, exists := w[s]; exists {
+					return
+				}
+				if fp, ok := snapshotAccountFingerprint(ctx, sr, a); ok {
+					w[s] = fp
+				}
+			}
+			recordAddr(act.SenderAddress())
+			recordAddr(payer)
+			for _, a := range reads {
+				recordAddr(a)
+			}
+			return w
+		}
+		if sse, ok := ap.frameEval.(frameTxSnapshotEvaluator); ok {
+			payerAddr, maxCost, err = sse.EvaluateFrameTxWithSnapshot(ctx, act, func(sr protocol.StateReader, payer address.Address, reads []address.Address, bdep bool) {
+				blockDep = bdep
+				watched = captureWatched(sr, payer, reads)
+			})
+		} else if rse, ok := ap.frameEval.(frameTxReadSetEvaluator); ok {
 			payerAddr, maxCost, readAccounts, err = rse.EvaluateFrameTxWithReads(ctx, act)
 		} else {
 			payerAddr, maxCost, err = ap.frameEval.EvaluateFrameTx(ctx, act)
@@ -942,29 +992,16 @@ func (ap *actPool) evaluateFrameTxAdmission(ctx context.Context, act *action.Sea
 			_actpoolMtc.WithLabelValues("blacklisted").Inc()
 			return nil, errors.Wrap(action.ErrAddress, "frame transaction payer address is blacklisted")
 		}
-		watched := make(map[string]accountStateFingerprint, len(readAccounts)+2)
-		recordAddr := func(a address.Address) {
-			if a == nil {
-				return
-			}
-			s := a.String()
-			if _, exists := watched[s]; exists {
-				return
-			}
-			if fp, ok := snapshotAccountFingerprint(ctx, ap.sf, a); ok {
-				watched[s] = fp
-			}
-		}
-		recordAddr(act.SenderAddress())
-		recordAddr(payerAddr)
-		for _, a := range readAccounts {
-			recordAddr(a)
+		if watched == nil {
+			watched = captureWatched(ap.sf, payerAddr, readAccounts)
 		}
 		return &frameEvalResult{
-			payer:    payerAddr.String(),
-			maxCost:  new(big.Int).Set(maxCost),
-			external: !address.Equal(payerAddr, act.SenderAddress()),
-			watched:  watched,
+			payer:           payerAddr.String(),
+			maxCost:         new(big.Int).Set(maxCost),
+			external:        !address.Equal(payerAddr, act.SenderAddress()),
+			watched:         watched,
+			blockDep:        blockDep,
+			validatedHeight: height,
 		}, nil
 	}
 	targets, _, err := frameTxPaymentTargets(act)
@@ -1025,7 +1062,7 @@ func (ap *actPool) reserveFramePayer(ctx context.Context, h hash.Hash256, act *a
 		if avail.Cmp(cost) < 0 {
 			return action.ErrInsufficientFunds
 		}
-		ap.addPayerReservationLocked(h, senderStr, cost, false, frameRes.watched)
+		ap.addPayerReservationLocked(h, senderStr, cost, false, frameRes.watched, frameRes.blockDep, frameRes.validatedHeight)
 		return nil
 	}
 	payerAddr, err := address.FromString(frameRes.payer)
@@ -1048,7 +1085,7 @@ func (ap *actPool) reserveFramePayer(ctx context.Context, h hash.Hash256, act *a
 	if avail.Cmp(cost) < 0 {
 		return action.ErrInsufficientFunds
 	}
-	ap.addPayerReservationLocked(h, frameRes.payer, cost, true, frameRes.watched)
+	ap.addPayerReservationLocked(h, frameRes.payer, cost, true, frameRes.watched, frameRes.blockDep, frameRes.validatedHeight)
 	return nil
 }
 

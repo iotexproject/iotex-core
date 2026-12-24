@@ -99,6 +99,9 @@ func (receipt *Receipt) ConvertToReceiptPb() *iotextypes.Receipt {
 	if receipt.EffectiveGasPrice != nil {
 		r.EffectiveGasPrice = receipt.EffectiveGasPrice.String()
 	}
+	if extra := encodeReceiptExtraFields(receipt.Payer, receipt.FrameReceipts); len(extra) > 0 {
+		r.ProtoReflect().SetUnknown(extra)
+	}
 	return r
 }
 
@@ -129,6 +132,14 @@ func (receipt *Receipt) ConvertFromReceiptPb(pbReceipt *iotextypes.Receipt) {
 		if price, ok := new(big.Int).SetString(pbReceipt.GetEffectiveGasPrice(), 10); ok {
 			receipt.EffectiveGasPrice = price
 		}
+	}
+	payer, frameReceipts, err := decodeReceiptExtraFields(pbReceipt)
+	if err == nil {
+		receipt.Payer = payer
+		receipt.FrameReceipts = frameReceipts
+	} else {
+		receipt.Payer = ""
+		receipt.FrameReceipts = nil
 	}
 }
 
@@ -186,24 +197,70 @@ func unmarshalFrameReceiptWire(b []byte) (*FrameReceipt, error) {
 	return fr, nil
 }
 
-// Serialize returns a serialized byte stream for the Receipt
-func (receipt *Receipt) Serialize() ([]byte, error) {
-	b, err := proto.Marshal(receipt.ConvertToReceiptPb())
-	if err != nil {
-		return nil, err
+func encodeReceiptExtraFields(payer string, frameReceipts []*FrameReceipt) []byte {
+	if payer == "" && len(frameReceipts) == 0 {
+		return nil
 	}
-	if receipt.Payer != "" {
+	var b []byte
+	if payer != "" {
 		b = protowire.AppendTag(b, receiptFieldPayer, protowire.BytesType)
-		b = protowire.AppendString(b, receipt.Payer)
+		b = protowire.AppendString(b, payer)
 	}
-	for _, fr := range receipt.FrameReceipts {
+	for _, fr := range frameReceipts {
 		if fr == nil {
 			continue
 		}
 		b = protowire.AppendTag(b, receiptFieldFrameReceipts, protowire.BytesType)
 		b = protowire.AppendBytes(b, marshalFrameReceiptWire(fr))
 	}
-	return b, nil
+	return b
+}
+
+func decodeReceiptExtraFields(pbReceipt *iotextypes.Receipt) (string, []*FrameReceipt, error) {
+	var (
+		payer         string
+		frameReceipts []*FrameReceipt
+	)
+	unknown := pbReceipt.ProtoReflect().GetUnknown()
+	for len(unknown) > 0 {
+		num, typ, n := protowire.ConsumeTag(unknown)
+		if n < 0 {
+			return "", nil, protowire.ParseError(n)
+		}
+		unknown = unknown[n:]
+		switch {
+		case num == receiptFieldPayer && typ == protowire.BytesType:
+			s, m := protowire.ConsumeString(unknown)
+			if m < 0 {
+				return "", nil, protowire.ParseError(m)
+			}
+			payer = s
+			unknown = unknown[m:]
+		case num == receiptFieldFrameReceipts && typ == protowire.BytesType:
+			raw, m := protowire.ConsumeBytes(unknown)
+			if m < 0 {
+				return "", nil, protowire.ParseError(m)
+			}
+			fr, err := unmarshalFrameReceiptWire(raw)
+			if err != nil {
+				return "", nil, err
+			}
+			frameReceipts = append(frameReceipts, fr)
+			unknown = unknown[m:]
+		default:
+			m := protowire.ConsumeFieldValue(num, typ, unknown)
+			if m < 0 {
+				return "", nil, protowire.ParseError(m)
+			}
+			unknown = unknown[m:]
+		}
+	}
+	return payer, frameReceipts, nil
+}
+
+// Serialize returns a serialized byte stream for the Receipt
+func (receipt *Receipt) Serialize() ([]byte, error) {
+	return proto.Marshal(receipt.ConvertToReceiptPb())
 }
 
 // Deserialize parse the byte stream into Receipt
@@ -212,43 +269,13 @@ func (receipt *Receipt) Deserialize(buf []byte) error {
 	if err := proto.Unmarshal(buf, pbReceipt); err != nil {
 		return err
 	}
-	receipt.ConvertFromReceiptPb(pbReceipt)
-	receipt.Payer = ""
-	receipt.FrameReceipts = nil
-	unknown := pbReceipt.ProtoReflect().GetUnknown()
-	for len(unknown) > 0 {
-		num, typ, n := protowire.ConsumeTag(unknown)
-		if n < 0 {
-			return protowire.ParseError(n)
-		}
-		unknown = unknown[n:]
-		switch {
-		case num == receiptFieldPayer && typ == protowire.BytesType:
-			s, m := protowire.ConsumeString(unknown)
-			if m < 0 {
-				return protowire.ParseError(m)
-			}
-			receipt.Payer = s
-			unknown = unknown[m:]
-		case num == receiptFieldFrameReceipts && typ == protowire.BytesType:
-			raw, m := protowire.ConsumeBytes(unknown)
-			if m < 0 {
-				return protowire.ParseError(m)
-			}
-			fr, err := unmarshalFrameReceiptWire(raw)
-			if err != nil {
-				return err
-			}
-			receipt.FrameReceipts = append(receipt.FrameReceipts, fr)
-			unknown = unknown[m:]
-		default:
-			m := protowire.ConsumeFieldValue(num, typ, unknown)
-			if m < 0 {
-				return protowire.ParseError(m)
-			}
-			unknown = unknown[m:]
-		}
+	payer, frameReceipts, err := decodeReceiptExtraFields(pbReceipt)
+	if err != nil {
+		return err
 	}
+	receipt.ConvertFromReceiptPb(pbReceipt)
+	receipt.Payer = payer
+	receipt.FrameReceipts = frameReceipts
 	return nil
 }
 
@@ -384,6 +411,18 @@ func (receipt *Receipt) CloneFixed() *Receipt {
 	if receipt.EffectiveGasPrice != nil {
 		effectiveGasPrice = new(big.Int).Set(receipt.EffectiveGasPrice)
 	}
+	var cfrs []*FrameReceipt
+	if receipt.FrameReceipts != nil {
+		cfrs = make([]*FrameReceipt, len(receipt.FrameReceipts))
+		for i, fr := range receipt.FrameReceipts {
+			if fr != nil {
+				cfrs[i] = &FrameReceipt{
+					Status:  fr.Status,
+					GasUsed: fr.GasUsed,
+				}
+			}
+		}
+	}
 	return &Receipt{
 		Status:             receipt.Status,
 		BlockHeight:        receipt.BlockHeight,
@@ -394,6 +433,8 @@ func (receipt *Receipt) CloneFixed() *Receipt {
 		ContractAddress:    receipt.ContractAddress,
 		TxIndex:            receipt.TxIndex,
 		EffectiveGasPrice:  effectiveGasPrice,
+		Payer:              receipt.Payer,
+		FrameReceipts:      cfrs,
 		logs:               cls,
 		transactionLogs:    ctls,
 		executionRevertMsg: receipt.executionRevertMsg,
