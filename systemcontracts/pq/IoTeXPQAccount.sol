@@ -204,6 +204,11 @@ contract IoTeXPQAccount {
             }
             return;
         }
+        // Standalone native accounts initialized with keys MUST have both
+        // canonical dependencies configured so validateFrame cannot be stranded.
+        if (_proofVerifier == address(0)) {
+            revert InvalidConstructorArgs();
+        }
         if (secondary.algID == 0) {
             if (
                 lockHybridPolicy ||
@@ -238,17 +243,23 @@ contract IoTeXPQAccount {
         return s.secondaryAlgID == 0 ? EMPTY_BYTES_HASH : s.secondaryPubKeyHash;
     }
 
+    uint256 internal constant ORACLE_STATICCALL_GAS = 50_000;
+
     function _isAlgorithmDisabled(uint16 algID) internal view returns (bool) {
         if (DISABLED_ALG_ORACLE.code.length == 0) {
             return false;
         }
-        (bool ok, bytes memory ret) = DISABLED_ALG_ORACLE.staticcall(
+        (bool ok, bytes memory ret) = DISABLED_ALG_ORACLE.staticcall{gas: ORACLE_STATICCALL_GAS}(
             abi.encodeWithSelector(IPQAlgorithmOracle.isAlgorithmDisabled.selector, algID)
         );
         if (!ok || ret.length != 32) {
             return false;
         }
-        return abi.decode(ret, (bool));
+        uint256 word;
+        assembly ("memory-safe") {
+            word := mload(add(ret, 32))
+        }
+        return word != 0;
     }
 
     // -------------------------------------------------------------------------
@@ -340,21 +351,19 @@ contract IoTeXPQAccount {
     }
 
     /// @notice Atomically initializes an EOA with a single PQ key AND permanently
-    /// locks its code via EIP-7851 `SETSELFDELEGATE` (`0xef0101 || targetImpl`).
-    /// If `targetImpl == address(0)`, locks to this singleton (`SELF`).
+    /// locks its code via EIP-7851 `SETSELFDELEGATE` (`0xef0101 || SELF`).
     function initializeSingleAndLock(
         uint16 algID,
         bytes calldata pk,
         uint64 deadlineBlock,
-        bytes calldata popSig,
-        address targetImpl
+        bytes calldata popSig
     ) external onlySelf {
         _initializeSingle(algID, pk, deadlineBlock, popSig);
-        _setSelfDelegate(targetImpl == address(0) ? SELF : targetImpl);
+        _setSelfDelegate(SELF);
     }
 
     /// @notice Atomically initializes an EOA with a 2-of-2 hybrid bundle AND
-    /// permanently locks its code via EIP-7851 `SETSELFDELEGATE` (`0xef0101`).
+    /// permanently locks its code via EIP-7851 `SETSELFDELEGATE` (`0xef0101 || SELF`).
     function initializeHybridAndLock(
         uint16 primaryAlgID,
         bytes calldata primaryPk,
@@ -363,8 +372,7 @@ contract IoTeXPQAccount {
         bool lockHybridPolicy,
         uint64 deadlineBlock,
         bytes calldata primaryPopSig,
-        bytes calldata secondaryPopSig,
-        address targetImpl
+        bytes calldata secondaryPopSig
     ) external onlySelf {
         _initializeHybrid(
             primaryAlgID,
@@ -376,7 +384,14 @@ contract IoTeXPQAccount {
             primaryPopSig,
             secondaryPopSig
         );
-        _setSelfDelegate(targetImpl == address(0) ? SELF : targetImpl);
+        _setSelfDelegate(SELF);
+    }
+
+    /// @notice Permanently locks an already-initialized delegated EOA to this
+    /// canonical singleton (`0xef0101 || SELF`) via EIP-7851 `SETSELFDELEGATE`.
+    function lock() external onlySelf {
+        if (_storage().primaryAlgID == 0) revert NotInitialized();
+        _setSelfDelegate(SELF);
     }
 
     /// @notice Non-circular CREATE2 factory initialization for standalone native
@@ -759,7 +774,15 @@ contract IoTeXPQAccount {
         bool effectiveLock;
 
         if (newSecondary.algID == 0) {
-            // Emergency fallback to hash-anchor-only single key.
+            // Emergency fallback to hash-anchor-only single key (IIP-64 §5.3):
+            // permitted ONLY when ALL hybrid lattice schemes (ML-DSA-65 and ML-DSA-87)
+            // have been disabled by governance.
+            if (
+                !_isAlgorithmDisabled(PQVerifierLib.ALG_ML_DSA_65) ||
+                !_isAlgorithmDisabled(PQVerifierLib.ALG_ML_DSA_87)
+            ) {
+                revert AlgorithmNotDisabled();
+            }
             if (!PQVerifierLib.isRotatableHashAnchor(newPrimary.algID)) revert AnchorRequired();
             if (lockHybridPolicy || newSecondary.pubKey.length != 0 || newSecondaryPopSig.length != 0) {
                 revert InvalidAlgorithm();
