@@ -1273,8 +1273,8 @@ def main() -> int:
     print(f"commitSalt:  {commit_salt}")
     print("============================================================\n")
 
-    print("# === OPTION A (RECOMMENDED): Front-Run-Proof Bounty Claim (wins %s BPQ + %s trophy) ===" % (bounty_bpq, trophy))
-    print("# Set PRIVATE_KEY to a funded BunkerNet Hub key (get 50 free BPQ from POST %s/api/faucet)" % "%s")
+    print(f"# === OPTION A (RECOMMENDED): Front-Run-Proof Bounty Claim (wins {bounty_bpq} BPQ + {trophy} trophy) ===")
+    print("# Set PRIVATE_KEY to a funded BunkerNet Hub key (get 50 free BPQ from POST %s/api/faucet)")
     print('export PROVER_ADDR=$(cast wallet address --private-key "$PRIVATE_KEY")')
     print(
         f'export COMMIT_HASH=$(cast call {registry_addr} '
