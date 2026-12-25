@@ -892,6 +892,11 @@ func (core *coreService) EstimateGasForAction(ctx context.Context, in *iotextype
 	if err != nil {
 		return 0, status.Error(codes.Internal, err.Error())
 	}
+	// the next block refuses a blob-carrying tx once the blob sunset is
+	// active, whatever its payload, so there is no gas to estimate for it
+	if selp.HasBlob() && core.blobDisabledForNextBlock(ctx) {
+		return 0, status.Error(codes.InvalidArgument, errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled").Error())
+	}
 	if _, ok := selp.Action().(*action.Execution); !ok {
 		gas, err := selp.IntrinsicGas()
 		if err != nil {
@@ -908,6 +913,13 @@ func (core *coreService) EstimateGasForAction(ctx context.Context, in *iotextype
 		return 0, status.Error(codes.Internal, err.Error())
 	}
 	return receipt.GasConsumed, nil
+}
+
+// blobDisabledForNextBlock reports whether the blob sunset is active for the
+// block that follows the tip
+func (core *coreService) blobDisabledForNextBlock(ctx context.Context) bool {
+	ctx = protocol.WithBlockCtx(genesis.WithGenesisContext(ctx, core.bc.Genesis()), protocol.BlockCtx{BlockHeight: core.bc.TipHeight() + 1})
+	return protocol.MustGetFeatureCtx(protocol.WithFeatureCtx(ctx)).DisableBlobAndKZG
 }
 
 // EpochMeta gets epoch metadata

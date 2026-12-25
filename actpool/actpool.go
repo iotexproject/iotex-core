@@ -599,7 +599,9 @@ func (ap *actPool) GetActionByHash(hash hash.Hash256) (*action.SealedEnvelope, e
 		act, err := ap.store.Get(hash)
 		switch errors.Cause(err) {
 		case nil:
-			if !ap.cfg.RejectBlobTx || !act.HasBlob() {
+			// a blob left in the store, e.g. by a failed delete when it was
+			// evicted, is not served once policy or the sunset refuses it
+			if !act.HasBlob() || (!ap.cfg.RejectBlobTx && !ap.blobDisabledForNextBlock()) {
 				return act, nil
 			}
 		case errBlobNotFound:
@@ -1095,6 +1097,13 @@ func (ap *actPool) context(ctx context.Context) context.Context {
 		genesis.WithGenesisContext(ctx, ap.g), protocol.BlockCtx{
 			BlockHeight: height + 1,
 		}))
+}
+
+// blobDisabledForNextBlock reports whether the blob sunset is active for the
+// block that follows the current tip
+func (ap *actPool) blobDisabledForNextBlock() bool {
+	height, _ := ap.sf.Height()
+	return ap.g.IsAtlantic(height + 1)
 }
 
 func (ap *actPool) getBlockHeight(ctx context.Context) uint64 {

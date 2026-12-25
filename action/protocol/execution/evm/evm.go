@@ -233,8 +233,9 @@ func newParams(
 		Origin:   executorAddr,
 		GasPrice: gasPriceU256,
 	}
-	if g.IsVanuatu(blkCtx.BlockHeight) {
-		// enable BLOBHASH opcode
+	// enable BLOBHASH opcode; after the blob sunset no tx carries blobs, so
+	// BLOBHASH reads zero even for one a simulation is handed
+	if g.IsVanuatu(blkCtx.BlockHeight) && !featureCtx.DisableBlobAndKZG {
 		vmTxCtx.BlobHashes = execution.BlobHashes()
 	}
 	return &Params{
@@ -1128,15 +1129,6 @@ func SimulateExecution(
 	if err != nil {
 		return nil, nil, err
 	}
-	cfg := &protocol.SimulateOptionConfig{}
-	for _, opt := range opts {
-		opt(cfg)
-	}
-	if cfg.PreOpt != nil {
-		if err := cfg.PreOpt(sm); err != nil {
-			return nil, nil, err
-		}
-	}
 	ctx = protocol.WithFeatureCtx(protocol.WithBlockCtx(
 		ctx,
 		protocol.BlockCtx{
@@ -1148,6 +1140,20 @@ func SimulateExecution(
 			ExcessBlobGas:  protocol.CalcExcessBlobGasForHeight(g.Blockchain, bcCtx.Tip.Height+1, bcCtx.Tip.ExcessBlobGas, bcCtx.Tip.BlobGasUsed),
 		},
 	))
+	// a simulation runs the tx as the next block would, which refuses a
+	// blob-carrying tx once the blob sunset is active
+	if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && txDataHasBlob(ex) {
+		return nil, nil, errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled")
+	}
+	cfg := &protocol.SimulateOptionConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
+	if cfg.PreOpt != nil {
+		if err := cfg.PreOpt(sm); err != nil {
+			return nil, nil, err
+		}
+	}
 	var (
 		retval  []byte
 		receipt *action.Receipt
@@ -1166,6 +1172,16 @@ func SimulateExecution(
 	}()
 	retval, receipt, err = ExecuteContract(ctx, sm, ex)
 	return retval, receipt, err
+}
+
+// txDataHasBlob is action.SealedEnvelope.HasBlob for the tx data a
+// simulation is handed: a blob tx type, blob hashes or a sidecar
+func txDataHasBlob(tx action.TxData) bool {
+	if len(tx.BlobHashes()) > 0 || tx.BlobTxSidecar() != nil {
+		return true
+	}
+	typed, ok := tx.(interface{ TxType() uint32 })
+	return ok && typed.TxType() == action.BlobTxType
 }
 
 // ExtractRevertMessage extracts the revert message from the return value.

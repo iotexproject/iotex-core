@@ -290,6 +290,17 @@ func (worker *queueWorker) putActionWithFrame(ctx context.Context, sender string
 		return err
 	}
 	worker.mu.Lock()
+	// Admission validated act against the block that followed the tip when
+	// Add was called. A block committed since may have crossed the blob
+	// sunset, and Reset, which evicts blobs from the fork on, may already
+	// have run on this queue; it takes the same lock, so checking the gate
+	// for the block that follows the tip now keeps a blob validated just
+	// before the fork from slipping in behind it.
+	if act.HasBlob() && worker.ap.blobDisabledForNextBlock() {
+		worker.mu.Unlock()
+		_actpoolMtc.WithLabelValues("blobTxDisabled").Inc()
+		return errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled")
+	}
 	// Lock order is worker -> admission -> validator. Hold admission through
 	// OnAdded so different shards cannot spend the same available blob slots.
 	// Removals and non-blob additions can only release budget, so they

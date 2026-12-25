@@ -1361,8 +1361,7 @@ func (ws *workingSet) validateAndRun(
 	revertAllSnapshots bool,
 ) (bool, bool, *action.Receipt, error) {
 	if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && nextAction.HasBlob() {
-		countMintSkip("blob_disabled", nextAction)
-		return true, true, nil, nil
+		return ws.skipSunsetBlob(ctx, nextAction), false, nil, nil
 	}
 	if nextAction.TxType() == action.FrameTxType && !protocol.MustGetFeatureCtx(ctx).EnableHegotaPQ {
 		countMintSkip("frametx_disabled", nextAction)
@@ -1406,9 +1405,9 @@ func (ws *workingSet) validateAndRun(
 			return true, true, nil, nil
 		}
 	}
+	// checked again on the unfolded action, as the sanity checks above are
 	if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && nextAction.HasBlob() {
-		countMintSkip("blob_disabled", nextAction)
-		return true, true, nil, nil
+		return ws.skipSunsetBlob(ctx, nextAction), false, nil, nil
 	}
 	// a sender held back by the candidate cap below waits for the next block
 	if sender := nextAction.SenderAddress(); sender != nil && ws.mintDeferred[sender.String()] {
@@ -1522,6 +1521,44 @@ func (ws *workingSet) validateAndRun(
 	}
 	countMintSkip(reason, nextAction)
 	return true, true, nil, nil
+}
+
+// skipSunsetBlob leaves selp, a blob-carrying action, out of a draft block
+// once DisableBlobAndKZG is active, and returns whether the rest of its
+// sender's actions have to be left out too. It never asks the caller to
+// evict anything from the actpool: the pool's Reset evicts blobs against
+// committed state, while evicting here would also drop the sender's valid
+// later actions.
+//
+// At the fork boundary a proposer can mint H before H-1 is committed, so the
+// pool can still hold a blob whose nonce H-1 already consumed. Such a blob is
+// skipped on its own, as an action whose nonce is too low is, so that the
+// sender's next action can still go into H. Any other blob holds back the
+// rest of its sender's actions for this block, since none of them can run
+// before it.
+func (ws *workingSet) skipSunsetBlob(ctx context.Context, selp *action.SealedEnvelope) bool {
+	sender := selp.SenderAddress()
+	if sender == nil {
+		countMintSkip("blob_disabled", selp)
+		return true
+	}
+	acc, err := accountutil.AccountState(ctx, ws, sender)
+	if err != nil {
+		// cannot tell whether the nonce is consumed: hold the sender back
+		log.L().Warn("failed to read the sender of a blob action during mint", zap.Uint64("height", ws.height), zap.Stringer("sender", sender), zap.Error(err))
+		countMintSkip("blob_disabled", selp)
+		return true
+	}
+	pendingNonce := acc.PendingNonce()
+	if protocol.MustGetFeatureCtx(ctx).UseZeroNonceForFreshAccount {
+		pendingNonce = acc.PendingNonceConsideringFreshAccount()
+	}
+	if selp.Nonce() < pendingNonce {
+		countMintSkip("blob_disabled_consumed", selp)
+		return false
+	}
+	countMintSkip("blob_disabled", selp)
+	return true
 }
 
 // _emptyCodeHash is the code hash an account keeps once its code is removed
