@@ -131,7 +131,7 @@ func TestNewXrc20TransferFromCmd(t *testing.T) {
 			"WrongContractDataRsp",
 			[]string{dftOwner, dftRecipient, dftAmount},
 			newcmd(dftContract, wrongContractData, dftOwner, dftBalance),
-			fmt.Sprintf("failed to parse amount: failed to convert string into int64: strconv.ParseInt: parsing \"%s\": invalid syntax", wrongContractData),
+			fmt.Sprintf("failed to parse amount: failed to convert string into uint8: strconv.ParseUint: parsing \"%s\": invalid syntax", wrongContractData),
 		}, {
 			"BalanceNotEnough",
 			[]string{dftOwner, dftRecipient, dftAmount},
