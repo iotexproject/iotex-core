@@ -267,16 +267,23 @@ func mldsaGenerateKey(rand io.Reader) (pub, priv []byte, err error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("pqcrypto: ML-DSA-65 key generation: %w", err)
 	}
+	defer func() {
+		*sk = mldsa65.PrivateKey{}
+	}()
 	return pk.Bytes(), sk.Bytes(), nil
 }
 
 func mldsaSign(priv, msg, ctx []byte) ([]byte, error) {
 	var sk mldsa65.PrivateKey
+	defer func() {
+		sk = mldsa65.PrivateKey{}
+	}()
 	if err := sk.UnmarshalBinary(priv); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidPrivateKey, err)
 	}
 	sig := make([]byte, mldsa65.SignatureSize)
 	if err := mldsa65.SignTo(&sk, msg, ctx, true, sig); err != nil {
+		clear(sig)
 		return nil, fmt.Errorf("pqcrypto: ML-DSA-65 signing: %w", err)
 	}
 	return sig, nil
@@ -311,6 +318,9 @@ func newSLHDSA192sScheme(algID uint16, name string, id slhdsa.ID) *scheme {
 
 func slhGenerateKey(id slhdsa.ID, name string, rand io.Reader) (pub, priv []byte, err error) {
 	pk, sk, err := slhdsa.GenerateKey(rand, id)
+	defer func() {
+		sk = slhdsa.PrivateKey{}
+	}()
 	if err == nil {
 		pub, err = pk.MarshalBinary()
 	}
@@ -318,6 +328,7 @@ func slhGenerateKey(id slhdsa.ID, name string, rand io.Reader) (pub, priv []byte
 		priv, err = sk.MarshalBinary()
 	}
 	if err != nil {
+		clear(priv)
 		return nil, nil, fmt.Errorf("pqcrypto: %s key generation: %w", name, err)
 	}
 	return pub, priv, nil
@@ -325,11 +336,15 @@ func slhGenerateKey(id slhdsa.ID, name string, rand io.Reader) (pub, priv []byte
 
 func slhSign(id slhdsa.ID, name string, priv, msg, ctx []byte) ([]byte, error) {
 	sk := slhdsa.PrivateKey{ID: id}
+	defer func() {
+		sk = slhdsa.PrivateKey{}
+	}()
 	if err := sk.UnmarshalBinary(priv); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidPrivateKey, err)
 	}
 	sig, err := slhdsa.SignRandomized(&sk, cryptorand.Reader, slhdsa.NewMessage(msg), ctx)
 	if err != nil {
+		clear(sig)
 		return nil, fmt.Errorf("pqcrypto: %s signing: %w", name, err)
 	}
 	return sig, nil

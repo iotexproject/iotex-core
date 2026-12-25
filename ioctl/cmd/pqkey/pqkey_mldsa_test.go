@@ -425,6 +425,20 @@ func TestSignVerifyBeforeRelease(t *testing.T) {
 	require.ErrorIs(t, err, errSignatureWithheld)
 	require.ErrorIs(t, err, pqcrypto.ErrVerifyFailed)
 	require.Nil(t, sig)
+
+	// A withheld signature's backing buffer must be zeroized before returning
+	// (IIP-64 §9 / IIP-65 §12.3).
+	var leaked []byte
+	captureBad := func(spec SchemeSpec, priv, msg, ctx []byte, det bool) ([]byte, error) {
+		s, err := otherKey(spec, priv, msg, ctx, det)
+		leaked = s
+		return s, err
+	}
+	sig, err = signAndVerify(captureBad, spec, priv, pub, msg, ctx, false)
+	require.ErrorIs(t, err, errSignatureWithheld)
+	require.Nil(t, sig)
+	require.NotEmpty(t, leaked)
+	require.Equal(t, make([]byte, len(leaked)), leaked, "withheld signature buffer must be zeroized")
 }
 
 // Fixtures in testdata/legacy-* were produced by the original `ioctl pqkey`

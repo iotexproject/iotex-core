@@ -184,6 +184,9 @@ func (s SchemeSpec) GenerateKeyPair() (pub, priv []byte, err error) {
 		return pqcrypto.GenerateKey(s.AlgID, rand.Reader)
 	}
 	pk, sk, err := slhdsa.GenerateKey(rand.Reader, s.slhID)
+	defer func() {
+		sk = slhdsa.PrivateKey{}
+	}()
 	if err == nil {
 		pub, err = pk.MarshalBinary()
 	}
@@ -191,6 +194,7 @@ func (s SchemeSpec) GenerateKeyPair() (pub, priv []byte, err error) {
 		priv, err = sk.MarshalBinary()
 	}
 	if err != nil {
+		clear(priv)
 		return nil, nil, fmt.Errorf("%s key generation: %w", s.Name, err)
 	}
 	return pub, priv, nil
@@ -217,16 +221,23 @@ func (s SchemeSpec) Sign(priv, msg, ctx []byte, deterministic bool) ([]byte, err
 	}
 	if s.Family == FamilyMLDSA {
 		var sk mldsa65.PrivateKey
+		defer func() {
+			sk = mldsa65.PrivateKey{}
+		}()
 		if err := sk.UnmarshalBinary(priv); err != nil {
 			return nil, fmt.Errorf("%w: %v", pqcrypto.ErrInvalidPrivateKey, err)
 		}
 		sig := make([]byte, mldsa65.SignatureSize)
 		if err := mldsa65.SignTo(&sk, msg, ctx, !deterministic, sig); err != nil {
+			clear(sig)
 			return nil, fmt.Errorf("%s signing: %w", s.Name, err)
 		}
 		return sig, nil
 	}
 	sk := slhdsa.PrivateKey{ID: s.slhID}
+	defer func() {
+		sk = slhdsa.PrivateKey{}
+	}()
 	if err := sk.UnmarshalBinary(priv); err != nil {
 		return nil, fmt.Errorf("%w: %v", pqcrypto.ErrInvalidPrivateKey, err)
 	}
@@ -240,6 +251,7 @@ func (s SchemeSpec) Sign(priv, msg, ctx []byte, deterministic bool) ([]byte, err
 		sig, err = slhdsa.SignRandomized(&sk, rand.Reader, slhdsa.NewMessage(msg), ctx)
 	}
 	if err != nil {
+		clear(sig)
 		return nil, fmt.Errorf("%s signing: %w", s.Name, err)
 	}
 	return sig, nil
@@ -296,6 +308,9 @@ func (s SchemeSpec) PublicKeyFromPrivate(priv []byte) ([]byte, error) {
 	}
 	if s.Family == FamilyMLDSA {
 		var sk mldsa65.PrivateKey
+		defer func() {
+			sk = mldsa65.PrivateKey{}
+		}()
 		if err := sk.UnmarshalBinary(priv); err != nil {
 			return nil, err
 		}
@@ -306,6 +321,9 @@ func (s SchemeSpec) PublicKeyFromPrivate(priv []byte) ([]byte, error) {
 		return pk.Bytes(), nil
 	}
 	sk := slhdsa.PrivateKey{ID: s.slhID}
+	defer func() {
+		sk = slhdsa.PrivateKey{}
+	}()
 	if err := sk.UnmarshalBinary(priv); err != nil {
 		return nil, err
 	}

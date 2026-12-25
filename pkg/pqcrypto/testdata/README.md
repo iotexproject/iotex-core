@@ -44,3 +44,13 @@ git clone https://github.com/usnistgov/ACVP-Server
 git -C ACVP-Server checkout 112690e8484dba7077709a05b1f3af58ddefdd5d
 go run gen_acvp.go ACVP-Server/gen-val/json-files
 ```
+
+## Independent Lean-4-checked vectors (`standards-lean-vectors.json`)
+
+`standards-lean-vectors.json` holds compact `ML-DSA-65` (`FIPS 204`) and
+`SLH-DSA-SHA2-192s` (`FIPS 205`) key-generation and verification cross-vectors
+extracted from `anthropics/crypto-notes` at commit
+`a9d52cd52f439085d5bcb306a8c318cd258878e9` (`notes/000014-standards`, dual
+MIT / CC0-1.0), where every vector is checked against an independent executable
+Lean 4 specification of the NIST standards. `TestStandardsLeanCrossVectors`
+verifies `GenerateKey` and `Verify` against this fixture.
