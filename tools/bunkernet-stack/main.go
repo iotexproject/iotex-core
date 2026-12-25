@@ -71,7 +71,8 @@ type bunkerStack struct {
 	faucetTxMu sync.Mutex
 	relayTxMu  sync.Mutex
 
-	api *apiServer
+	cipherBench *cipherBenchCache
+	api         *apiServer
 }
 
 func envString(key, def string) string {
@@ -248,6 +249,7 @@ func run(cfg stackConfig) error {
 		cmqSidecar:   subnet.DialSidecar(cmqSock),
 		aliceSrv:     aliceSrv,
 		aliceSidecar: subnet.DialSidecar(aliceSock),
+		cipherBench:  newCipherBenchCache(),
 	}
 
 	// Start API server immediately so /api/health responds even during first-boot bootstrap.

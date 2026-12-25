@@ -26,8 +26,8 @@
   const BLOCK_SEC = BPQ.blockIntervalSec || 2.5;
   const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 
-  const FALLBACK_NAME_BY_CODEHASH = new Map(
-    BPQ.suites.map((s) => [s.codeHash.toLowerCase(), { name: s.name, family: s.family }]),
+  const FALLBACK_SUITE_BY_CODEHASH = new Map(
+    BPQ.suites.map((s) => [s.codeHash.toLowerCase(), s]),
   );
 
   const FALLBACK_SUBNET_BY_ID = new Map(
@@ -73,7 +73,7 @@
       if (/^\d+(\.\d+)?$/.test(trimmed)) {
         return `${Number(trimmed).toLocaleString('en-US')} BPQ`;
       }
-      return trimmed;
+      return trimmed.replace(/test-IOTX/gi, 'BPQ').replace(/\bIOTX\b/g, 'BPQ');
     }
     if (typeof val === 'number' && Number.isFinite(val)) {
       return `${val.toLocaleString('en-US')} BPQ`;
@@ -107,11 +107,12 @@
     const h = currentHeight();
     const t0 = Date.now();
     const samples = [
-      { kind: 'checkpoint', scheme: '0x9001', cipherName: 'CompactMQ-GF256', to: ADDR.REGISTRY, value: '0', offset: 0, summary: 'Chain 0x9001 checkpoint anchored on Hub' },
-      { kind: 'pqicm', scheme: '0x9002', cipherName: 'PQ-ICM Escrow', to: ADDR.VAULT, value: '25.00', offset: 1, summary: 'Cross-chain transfer 0x9001 -> 0x9002 via Hub Escrow' },
-      { kind: 'crossCipher', scheme: '0x8003', cipherName: 'ABC-WOTS-w16', to: '0x000000000000000000000000000000000000bEEF', value: '12.50', offset: 2, summary: 'Cross-cipher account transfer verified in RV64IM sandbox' },
-      { kind: 'verify', scheme: '0x0012', cipherName: 'SLH-DSA-SHA2-192s', to: ADDR.PQ_VERIFIER, value: '0', offset: 3, summary: 'Anchor hash-based signature verification' },
-      { kind: 'registerScheme', scheme: '0x8001', cipherName: 'XMSS-SHA2_10_192', to: ADDR.REGISTRY, value: '0', offset: 5, summary: 'Registered stateful hash-based account verifier' },
+      { kind: 'checkpoint', scheme: '0x9001', cipherName: 'CompactMQ-GF256', to: ADDR.REGISTRY, value: '0', offset: 0, summary: 'Chain 0x9001 checkpoint anchored on Hub (5.36M gas)' },
+      { kind: 'pqicm', scheme: '0x9002', cipherName: 'PQ-ICM Escrow', to: ADDR.VAULT, value: '25.00', offset: 1, summary: 'Cross-chain transfer 0x9001 -> 0x9002 via Hub Escrow Firewall' },
+      { kind: 'crossCipher', scheme: '0x8000', cipherName: 'ABC-WOTS-w16', to: '0x000000000000000000000000000000000000bEEF', value: '12.50', offset: 2, summary: 'Cross-cipher account transfer verified in RV64IM sandbox' },
+      { kind: 'bountyVault', scheme: '0x8004', cipherName: 'Canary-Rung1-Trunc20', to: ADDR.VAULT, value: '0', offset: 3, summary: 'Red-team challenge vault armed for Trophy BPQ-16' },
+      { kind: 'verify', scheme: '0x0012', cipherName: 'SLH-DSA-SHA2-192s', to: ADDR.PQ_VERIFIER, value: '0', offset: 4, summary: 'Anchor hash-based signature verification' },
+      { kind: 'registerScheme', scheme: '0x8001', cipherName: 'ML-DSA-44', to: ADDR.REGISTRY, value: '0', offset: 5, summary: 'Registered lattice account verifier in CipherRegistry' },
     ];
     return samples.map((s, idx) => {
       const suite = suites.find((x) => x.id === s.scheme);
@@ -142,6 +143,12 @@
           parsed.tokens ||= {};
           parsed.commits ||= [];
           parsed.nonces ||= {};
+          // Upgrade stored suites cleanly with any newly added BPQ trophy/metadata defaults
+          parsed.suites = parsed.suites.map((s) => {
+            const fb = FALLBACK_SUITE_BY_CODEHASH.get(String(s.codeHash || '').toLowerCase())
+              || BPQ.suites.find((x) => x.id.toLowerCase() === String(s.id || '').toLowerCase());
+            return fb ? { ...fb, ...s, trophyToken: s.trophyToken || fb.trophyToken, sponsor: s.sponsor || fb.sponsor, offchainGrant: s.offchainGrant || fb.offchainGrant, rung: s.rung || fb.rung, isRedTeamTarget: s.isRedTeamTarget ?? fb.isRedTeamTarget, measuredGas: s.measuredGas || s.gas || fb.measuredGas, verifierBinBytes: s.verifierBinBytes ?? fb.verifierBinBytes, witnessSpec: s.witnessSpec || fb.witnessSpec } : s;
+          });
           return parsed;
         }
       }
@@ -199,7 +206,7 @@
       blockNumber,
       timestamp: Date.now(),
       status: 'Finalized',
-      gasUsed: suite ? suite.gas : 320000,
+      gasUsed: suite ? (suite.measuredGas || suite.gas) : 320000,
       source: 'OFFLINE SANDBOX',
       ...extra,
     };
@@ -282,7 +289,7 @@
         const ledger = kind === 'transfer' ? state.balances : state.tokens;
         const have = BigInt(ledger[addr] || '0');
         if (have < amt) {
-          throw new Error('Insufficient balance.');
+          throw new Error('Insufficient balance. Click "Request 50 BPQ" first.');
         }
         ledger[addr] = (have - amt).toString();
         ledger[to] = (BigInt(ledger[to] || '0') + amt).toString();
@@ -298,7 +305,7 @@
       });
     },
 
-    register({ name, family, kind = 1, codeHash, pkMin = 32, pkMax = 64, sigMax = 2144, maxGas = 350000, metadataURI = '' }) {
+    register({ name, family, kind = 1, codeHash, pkMin = 32, pkMax = 64, sigMax = 2144, maxGas = 350000, measuredGas = null, verifierBinBytes = 4096, metadataURI = '' }) {
       const cleanName = String(name || '').trim();
       if (!/^[\w .-]{3,40}$/.test(cleanName)) {
         throw new Error('Use a 3-40 character cipher name (alphanumeric, space, dot, dash).');
@@ -310,6 +317,7 @@
       const schemeId = maxSchemeId + 1;
       const id = '0x' + schemeId.toString(16).padStart(4, '0');
       const nextVaultId = state.suites.reduce((m, s) => Math.max(m, Number(s.vaultId || 0)), 9) + 1;
+      const trophyNum = 20 + state.suites.length;
 
       const entry = {
         id,
@@ -321,7 +329,17 @@
         tierCode: 1,
         tier: 'Canary',
         gas: Number(maxGas) || 350000,
+        measuredGas: Number(measuredGas || maxGas) || 350000,
+        maxVerifyGas: Number(maxGas) || 5000000,
+        verifierBinBytes: Number(verifierBinBytes) || 4096,
         bounty: 10000,
+        bountyBpq: 10000,
+        trophyToken: `BPQ-${trophyNum}`,
+        sponsor: 'Community Challenger',
+        offchainGrant: `BPQ-${trophyNum} Trophy · Open Challenge`,
+        redeemUrl: 'https://github.com/iotexproject/iotex-core/tree/pqai',
+        isRedTeamTarget: true,
+        rung: 'Custom · Sandbox',
         status: 'Active',
         pubKeyMinBytes: Number(pkMin) || 0,
         pubKeyMaxBytes: Number(pkMax) || 0,
@@ -332,6 +350,9 @@
         shieldPool: 100,
         swordPool: 100,
         survivedBlocks: 0,
+        witnessSpec: Number(kind) === 2
+          ? 'Collision witness: uint32(lenA) || inputA || uint32(lenB) || inputB where H(A)==H(B), A!=B.'
+          : 'EUF-CMA witness: uint32(msgLen) || msgBytes || uint32(sigLen) || sigBytes.',
       };
       state.suites.push(entry);
       recordTx(ADDR.REGISTRY, 'registerArenaScheme', id, ADDR.REGISTRY, '0', { codeHash: entry.codeHash });
@@ -398,6 +419,7 @@
         suite.tier = 'Quarantined';
         suite.tierCode = 5;
         suite.bounty = 0;
+        suite.claimedBy = c.caller;
       }
       recordTx(c.caller, 'revealBreak', c.scheme, ADDR.VAULT, '0', { commitment: c.id });
       return c;
@@ -417,6 +439,7 @@
   let requestSeq = 0;
   let networkMeta = null;
   let liveSnapshot = null;
+  let liveBenchmarks = null;
   let rpcOnline = false;
   let syncInFlight = null;
 
@@ -437,6 +460,8 @@
       subnet9001Rpc: `${base}/rpc/subnet-9001`,
       subnet9002Rpc: `${base}/rpc/subnet-9002`,
       network: `${base}/api/network`,
+      targets: `${base}/api/targets`,
+      benchmarks: `${base}/api/benchmarks`,
       faucet: `${base}/api/faucet`,
       relay: `${base}/api/relay-cipher-tx`,
     };
@@ -511,6 +536,7 @@
     rpcOnline = false;
     reason = errMsg || 'Live node unreachable · running local simulation';
     liveSnapshot = null;
+    liveBenchmarks = null;
     if (changed && typeof globalThis.dispatchEvent === 'function' && typeof Event === 'function') {
       globalThis.dispatchEvent(new Event('networkchange'));
     }
@@ -567,16 +593,16 @@
       const checkpoints = Number(
         item.checkpoints ?? item.checkpointCount ?? item.totalCheckpoints ?? item.submittedCheckpoints ?? fb?.checkpoints ?? 0,
       );
-      const verifyGas = Number(
-        item.verifyGas ?? item.lastVerifyGas ?? item.verifyQCGas ?? item.gas ?? fb?.verifyGas ?? 0,
+      const measuredGas = Number(
+        item.measuredGas ?? item.verifyGas ?? item.lastVerifyGas ?? item.verifyQCGas ?? item.gas ?? fb?.measuredGas ?? fb?.verifyGas ?? 0,
       );
       const qcBytes = Number(
-        item.qcBytes ?? item.proofBytes ?? item.qcSize ?? fb?.qcBytes ?? 0,
+        item.qcBytes ?? item.sigOrQcBytes ?? item.proofBytes ?? item.qcSize ?? fb?.qcBytes ?? 0,
       );
-      const verifyQCBinBytes = Number(
-        item.verifyQCBinBytes ?? item.binBytes ?? fb?.verifyQCBinBytes ?? 0,
+      const verifierBinBytes = Number(
+        item.verifierBinBytes ?? item.verifyQCBinBytes ?? item.binBytes ?? fb?.verifierBinBytes ?? fb?.verifyQCBinBytes ?? 0,
       );
-      const rawEscrow = item.escrowBalanceIotx ?? item.escrowBalance ?? item.escrow ?? item.escrowIOTX ?? item.escrowAmount;
+      const rawEscrow = item.escrowBalanceBpq ?? item.escrowBalanceIotx ?? item.escrowBalance ?? item.escrow ?? item.escrowAmount;
       const escrowBalance = rawEscrow !== undefined && rawEscrow !== null && rawEscrow !== ''
         ? formatEscrowValue(rawEscrow)
         : (fb?.escrowBalance || '—');
@@ -595,24 +621,45 @@
         ? '/rpc/subnet-9001'
         : (id.toLowerCase() === '0x9002' ? '/rpc/subnet-9002' : (fb?.rpcPath || ''));
 
+      const isRedTeamTarget = item.isRedTeamTarget !== undefined
+        ? Boolean(item.isRedTeamTarget)
+        : Boolean(fb?.isRedTeamTarget || /canary|redteam/i.test(String(item.name || item.track || '')));
+
+      const bountyBpq = Number(item.bountyBpq ?? item.bounty ?? fb?.bountyBpq ?? fb?.bounty ?? 0);
+      const trophyToken = item.trophyToken || fb?.trophyToken || `BPQ-${Math.max(0, subnetId - 0x9001)}`;
+
       return {
         id,
         subnetId,
         name: item.name || fb?.name || `Chain ${id}`,
         algFamily: item.algFamily || item.algorithm || item.consensus || item.scheme || fb?.algFamily || 'Post-Quantum Consensus',
         status,
-        track: item.track || fb?.track || 'Track A · Live',
-        verifyQCBinBytes,
+        track: item.track || fb?.track || (isRedTeamTarget ? 'Red-Team Canary' : 'Track A · Live'),
+        trophyToken,
+        sponsor: item.sponsor || fb?.sponsor || 'BunkerNet Research Foundation',
+        offchainGrant: item.offchainGrant || fb?.offchainGrant || `${trophyToken} Trophy · Sponsor Grant`,
+        redeemUrl: item.redeemUrl || fb?.redeemUrl || 'https://github.com/iotexproject/iotex-core/tree/pqai',
+        isRedTeamTarget,
+        rung: item.rung || fb?.rung || (isRedTeamTarget ? 'Rung 0 · CPU (~1s)' : 'Flagship'),
+        verifyQCBinBytes: verifierBinBytes,
+        verifierBinBytes,
+        pubKeyBytes: Number(item.pubKeyBytes ?? fb?.pubKeyBytes ?? 32),
         qcBytes,
-        verifyGas,
+        verifyGas: measuredGas,
+        measuredGas,
         finalizedHeight,
         liveHeight,
         checkpoints,
         quorum: item.quorum || fb?.quorum || '4 / 4',
-        bounty: Number(item.bounty ?? fb?.bounty ?? 0),
+        bounty: bountyBpq,
+        bountyBpq,
         escrowBalance,
+        escrowBalanceBpq: Number(item.escrowBalanceBpq ?? fb?.escrowBalanceBpq ?? 0),
         escrowStatus,
         txHash,
+        claimedBy: item.claimedBy || item.winner || null,
+        claimedTxHash: item.claimedTxHash || item.fraudProofTxHash || null,
+        survivedBlocks: Number(item.survivedBlocks ?? fb?.survivedBlocks ?? checkpoints * 100),
         rpcPath: item.rpcPath || item.rpc || defaultRpc,
         description: String(item.description || fb?.description || 'Live consensus chain anchored to the BunkerNet Hub.')
           .replace(/test-IOTX/gi, 'BPQ')
@@ -634,7 +681,7 @@
       const id = m.id && String(m.id).startsWith('0x')
         ? String(m.id)
         : '0x' + sid.toString(16).padStart(4, '0');
-      const fallback = FALLBACK_NAME_BY_CODEHASH.get(String(m.codeHash || '').toLowerCase())
+      const fallback = FALLBACK_SUITE_BY_CODEHASH.get(String(m.codeHash || '').toLowerCase())
         || BPQ.suites.find((s) => s.schemeId === sid);
       const tierCode = Number(m.tierCode ?? (typeof m.tier === 'number' ? m.tier : (fallback?.tierCode ?? 3)));
       const tier = typeof m.tier === 'string' && m.tier
@@ -643,6 +690,14 @@
       const status = m.status
         ? String(m.status)
         : (tierCode === 5 || tier.toLowerCase() === 'quarantined' ? 'Quarantined' : 'Active');
+
+      const maxVerifyGas = Number(m.maxVerifyGas ?? m.gas ?? fallback?.maxVerifyGas ?? fallback?.gas ?? 1000000);
+      const measuredGas = Number(m.measuredGas ?? m.verifyGas ?? m.gas ?? fallback?.measuredGas ?? maxVerifyGas);
+      const bountyBpq = Number(m.bountyBpq ?? m.bounty ?? fallback?.bountyBpq ?? fallback?.bounty ?? 0);
+      const isRedTeamTarget = m.isRedTeamTarget !== undefined
+        ? Boolean(m.isRedTeamTarget)
+        : Boolean(fallback?.isRedTeamTarget || (tier.toLowerCase() === 'canary' && status === 'Active'));
+      const trophyToken = m.trophyToken || fallback?.trophyToken || `BPQ-${10 + Math.max(0, sid - 0x8000)}`;
 
       return {
         id,
@@ -653,19 +708,32 @@
         kindLabel: m.kindLabel || KIND_LABELS[Number(m.kind ?? fallback?.kind ?? 1)] || 'Signature',
         tierCode,
         tier,
-        gas: Number(m.gas ?? m.verifyGas ?? m.maxVerifyGas ?? fallback?.gas ?? 1000000),
-        bounty: Number(m.bounty ?? fallback?.bounty ?? 0),
+        gas: measuredGas,
+        measuredGas,
+        maxVerifyGas,
+        verifierBinBytes: Number(m.verifierBinBytes ?? m.binBytes ?? fallback?.verifierBinBytes ?? 0),
+        bounty: bountyBpq,
+        bountyBpq,
         bountyRau: 0n,
+        trophyToken,
+        sponsor: m.sponsor || fallback?.sponsor || 'BunkerNet Research Foundation',
+        offchainGrant: m.offchainGrant || fallback?.offchainGrant || `${trophyToken} Trophy · Sponsor Grant`,
+        redeemUrl: m.redeemUrl || fallback?.redeemUrl || 'https://github.com/iotexproject/iotex-core/tree/pqai',
+        isRedTeamTarget,
+        rung: m.rung || fallback?.rung || (isRedTeamTarget ? 'Canary · Red-Team' : tier),
         status,
         pubKeyMinBytes: Number(m.pubKeyMinBytes ?? fallback?.pubKeyMinBytes ?? 32),
         pubKeyMaxBytes: Number(m.pubKeyMaxBytes ?? fallback?.pubKeyMaxBytes ?? 64),
-        sigMaxBytes: Number(m.sigMaxBytes ?? fallback?.sigMaxBytes ?? 2144),
+        sigMaxBytes: Number(m.sigMaxBytes ?? m.sigOrQcBytes ?? fallback?.sigMaxBytes ?? 2144),
         codeHash: m.codeHash || fallback?.codeHash || ZERO_BYTES32,
         metadataURI: m.metadataURI || fallback?.metadataURI || '',
         survivedBlocks: Number(m.survivedBlocks ?? fallback?.survivedBlocks ?? 0),
         vaultId: m.vaultId ?? fallback?.vaultId ?? null,
         shieldPool: Number(m.shieldPool ?? fallback?.shieldPool ?? 0),
         swordPool: Number(m.swordPool ?? fallback?.swordPool ?? 0),
+        witnessSpec: m.witnessSpec || fallback?.witnessSpec || 'EUF-CMA witness: uint32(msgLen) || msgBytes || uint32(sigLen) || sigBytes.',
+        claimedBy: m.claimedBy || m.winner || null,
+        claimedTxHash: m.claimedTxHash || null,
         txHash: m.txHash || null,
       };
     });
@@ -715,7 +783,7 @@
   function normalizeSchemeNameAndFamily(scheme, metaSchemes = []) {
     const sid = Number(scheme.schemeId);
     const fromMeta = metaSchemes.find((m) => Number(m.schemeId) === sid);
-    const byCode = FALLBACK_NAME_BY_CODEHASH.get(String(scheme.codeHash || '').toLowerCase());
+    const byCode = FALLBACK_SUITE_BY_CODEHASH.get(String(scheme.codeHash || '').toLowerCase());
     const uri = String(scheme.metadataURI || '');
     const uriNameMatch = uri.match(/name=([^\s;#]+)/i);
     let name = fromMeta?.name || byCode?.name || (uriNameMatch ? uriNameMatch[1] : '');
@@ -778,6 +846,13 @@
       }
       const { name, family } = normalizeSchemeNameAndFamily(rec, metaSchemes);
       const tierCode = Number(rec.tier);
+      const fb = FALLBACK_SUITE_BY_CODEHASH.get(String(rec.codeHash || '').toLowerCase())
+        || BPQ.suites.find((s) => s.schemeId === Number(rec.schemeId));
+      const tier = UI_TIER_LABELS[tierCode] || 'Active';
+      const status = tierCode === 5 ? 'Quarantined' : 'Active';
+      const maxVerifyGas = Number(rec.maxVerifyGas);
+      const trophyToken = fb?.trophyToken || `BPQ-${10 + Math.max(0, Number(rec.schemeId) - 0x8000)}`;
+      const isRedTeamTarget = Boolean(fb?.isRedTeamTarget || (tier === 'Canary' && status === 'Active'));
       return {
         id: '0x' + Number(rec.schemeId).toString(16).padStart(4, '0'),
         schemeId: Number(rec.schemeId),
@@ -786,11 +861,21 @@
         kind: Number(rec.kind),
         kindLabel: KIND_LABELS[rec.kind] || 'Signature',
         tierCode,
-        tier: UI_TIER_LABELS[tierCode] || 'Active',
-        gas: Number(rec.maxVerifyGas),
+        tier,
+        gas: fb?.measuredGas || maxVerifyGas,
+        measuredGas: fb?.measuredGas || maxVerifyGas,
+        maxVerifyGas,
+        verifierBinBytes: fb?.verifierBinBytes ?? 0,
         bounty: 0,
+        bountyBpq: 0,
         bountyRau: 0n,
-        status: tierCode === 5 ? 'Quarantined' : 'Active',
+        trophyToken,
+        sponsor: fb?.sponsor || 'BunkerNet Research Foundation',
+        offchainGrant: fb?.offchainGrant || `${trophyToken} Trophy · Sponsor Grant`,
+        redeemUrl: fb?.redeemUrl || 'https://github.com/iotexproject/iotex-core/tree/pqai',
+        isRedTeamTarget,
+        rung: fb?.rung || (isRedTeamTarget ? 'Canary · Red-Team' : tier),
+        status,
         pubKeyMinBytes: Number(rec.pubKeyMinBytes),
         pubKeyMaxBytes: Number(rec.pubKeyMaxBytes),
         sigMaxBytes: Number(rec.sigMaxBytes),
@@ -803,6 +888,7 @@
         vaultId: null,
         shieldPool: 0,
         swordPool: 0,
+        witnessSpec: fb?.witnessSpec || 'EUF-CMA witness: uint32(msgLen) || msgBytes || uint32(sigLen) || sigBytes.',
       };
     }
 
@@ -864,15 +950,18 @@
 
     syncInFlight = (async () => {
       try {
-        // Always refresh /api/network on every poll so subnet heights, escrow, suites, and activity stay 100% live.
-        const [metaRes, heightRes] = await Promise.allSettled([
+        const [metaRes, heightRes, benchRes] = await Promise.allSettled([
           fetchJson(endpoints.network, { method: 'GET' }, TIMEOUT_META_MS),
           rpcPost('eth_blockNumber', [], endpoints.rpc, TIMEOUT_RPC_MS),
+          fetchJson(endpoints.benchmarks, { method: 'GET' }, TIMEOUT_META_MS),
         ]);
 
         const freshMeta = metaRes.status === 'fulfilled' && metaRes.value ? metaRes.value : null;
         if (freshMeta) {
           networkMeta = freshMeta;
+        }
+        if (benchRes.status === 'fulfilled' && benchRes.value && Array.isArray(benchRes.value.items)) {
+          liveBenchmarks = benchRes.value;
         }
 
         let height = null;
@@ -899,7 +988,6 @@
         const metaVaults = networkMeta?.vaults || networkMeta?.seeded?.vaults || [];
         const pre = currentPrecompiles();
 
-        // Discover on-chain schemes/vaults when /rpc is online, otherwise rely directly on /api/network suites.
         let schemes = metaSuites;
         let vaults = [];
         let totals = null;
@@ -915,11 +1003,27 @@
 
           const onChainSchemes = schemesRes.status === 'fulfilled' ? schemesRes.value : [];
           if (onChainSchemes.length > 0) {
-            // Merge any enriched fields from /api/network suites onto on-chain discovered schemes.
             const byId = new Map(metaSuites.map((s) => [s.schemeId, s]));
             schemes = onChainSchemes.map((oc) => {
               const m = byId.get(oc.schemeId);
-              return m ? { ...m, ...oc, bounty: oc.bounty || m.bounty, name: oc.name || m.name, family: oc.family || m.family } : oc;
+              if (!m) return oc;
+              return {
+                ...oc,
+                ...m,
+                // Keep authoritative on-chain codeHash, bounds, survivedBlocks, status
+                codeHash: oc.codeHash || m.codeHash,
+                pubKeyMinBytes: oc.pubKeyMinBytes ?? m.pubKeyMinBytes,
+                pubKeyMaxBytes: oc.pubKeyMaxBytes ?? m.pubKeyMaxBytes,
+                sigMaxBytes: oc.sigMaxBytes || m.sigMaxBytes,
+                maxVerifyGas: oc.maxVerifyGas || m.maxVerifyGas,
+                measuredGas: m.measuredGas || oc.measuredGas,
+                gas: m.measuredGas || oc.measuredGas || oc.gas,
+                survivedBlocks: Math.max(Number(oc.survivedBlocks || 0), Number(m.survivedBlocks || 0)),
+                status: oc.status === 'Quarantined' ? 'Quarantined' : (m.status || oc.status),
+                tier: oc.tier === 'Quarantined' ? 'Quarantined' : (m.tier || oc.tier),
+                bounty: oc.bounty || m.bounty,
+                bountyBpq: oc.bountyBpq || m.bountyBpq || m.bounty,
+              };
             });
             for (const m of metaSuites) {
               if (!schemes.some((s) => s.schemeId === m.schemeId)) {
@@ -935,6 +1039,7 @@
             const bRau = BigInt(v.bountyBalance || 0n);
             suite.bountyRau = (suite.bountyRau || 0n) + bRau;
             suite.bounty = Math.round(Number(suite.bountyRau / 10n ** 18n));
+            suite.bountyBpq = suite.bounty;
             if (suite.vaultId === null) suite.vaultId = Number(v.vaultId);
             suite.vault = {
               vaultId: Number(v.vaultId),
@@ -945,6 +1050,9 @@
               activeUnrevealedCommits: Number(v.activeUnrevealedCommits),
               corpusURI: v.corpusURI,
             };
+            if (v.winner && v.winner !== '0x0000000000000000000000000000000000000000') {
+              suite.claimedBy = v.winner;
+            }
             if (Number(v.status) === 2 && suite.status !== 'Quarantined') {
               suite.status = 'Broken';
             }
@@ -977,7 +1085,6 @@
           schemes = BPQ.suites.map((s) => ({ ...s }));
         }
 
-        // Fetch recent Hub blocks when /rpc is online.
         const blocks = [];
         const rpcTxs = [];
         if (rpcOnline && height >= 0) {
@@ -1027,7 +1134,6 @@
           }
         }
 
-        // Deduplicate & merge recent activity + RPC block transactions.
         const seenHash = new Set();
         const mergedTxs = [];
         for (const item of [...metaActivity, ...rpcTxs]) {
@@ -1056,7 +1162,7 @@
           vaults,
           blocks,
           txs: mergedTxs,
-          activity: metaActivity.length ? metaActivity : mergedTxs.slice(0, 15),
+          activity: metaActivity.length ? metaActivity : mergedTxs.slice(0, 20),
           totals,
           totalBountyPool,
           activeSchemesCount: schemes.filter((s) => s.status === 'Active').length,
@@ -1076,6 +1182,49 @@
     })();
 
     return syncInFlight;
+  }
+
+  function buildFallbackBenchmarks() {
+    const ecdsa = BPQ.ecdsaBaseline;
+    const items = [];
+    for (const sub of networkController.getSubnets()) {
+      const isCanary = Boolean(sub.isRedTeamTarget || /canary/i.test(sub.name));
+      items.push({
+        id: sub.id,
+        name: sub.name,
+        family: sub.algFamily,
+        category: isCanary ? 'canary' : 'chain',
+        categoryLabel: isCanary ? 'Canary Target' : 'Consensus Chain',
+        pkBytes: Number(sub.pubKeyBytes || 32),
+        sigOrQcBytes: Number(sub.qcBytes || 0),
+        verifierBinBytes: Number(sub.verifierBinBytes || sub.verifyQCBinBytes || 0),
+        measuredGas: Number(sub.measuredGas || sub.verifyGas || 0),
+        survivedBlocks: Number(sub.survivedBlocks || sub.checkpoints || 0),
+        trophyToken: sub.trophyToken || '—',
+        status: sub.status,
+        isChain: true,
+      });
+    }
+    for (const s of networkController.getSuites()) {
+      if (Number(s.sigMaxBytes || 0) <= 0 && s.kind === 2) continue;
+      const isCanary = Boolean(s.isRedTeamTarget || s.tier === 'Canary' || s.tier === 'Quarantined');
+      items.push({
+        id: s.id,
+        name: s.name,
+        family: s.family,
+        category: isCanary ? 'canary' : 'cipher',
+        categoryLabel: isCanary ? 'Canary Target' : 'Account Cipher',
+        pkBytes: Number(s.pubKeyMaxBytes || s.pubKeyMinBytes || 32),
+        sigOrQcBytes: Number(s.sigMaxBytes || 64),
+        verifierBinBytes: Number(s.verifierBinBytes || 0),
+        measuredGas: Number(s.measuredGas || s.gas || 0),
+        survivedBlocks: Number(s.survivedBlocks || 0),
+        trophyToken: s.trophyToken || '—',
+        status: s.status,
+        isChain: false,
+      });
+    }
+    return { ecdsaBaseline: ecdsa, items };
   }
 
   const networkController = {
@@ -1111,6 +1260,109 @@
     },
     get snapshot() {
       return liveSnapshot;
+    },
+
+    getTargetBundleUrl(id) {
+      return `${endpoints.api}/api/targets/${encodeURIComponent(String(id))}/bundle.json`;
+    },
+
+    getTargetVerifierUrl(id) {
+      return `${endpoints.api}/api/targets/${encodeURIComponent(String(id))}/verifier.bin`;
+    },
+
+    getAttackScriptUrl(id) {
+      return `${endpoints.api}/api/targets/${encodeURIComponent(String(id))}/attack.py`;
+    },
+
+    async fetchTargetBundle(id) {
+      const targetId = String(id || '').trim();
+      if (mode === 'live') {
+        try {
+          const data = await fetchJson(this.getTargetBundleUrl(targetId), { method: 'GET' }, TIMEOUT_META_MS);
+          if (data && typeof data === 'object') return data;
+        } catch {
+          // Graceful fallback to locally synthesized bundle below.
+        }
+      }
+      const sub = this.getSubnets().find((x) => x.id.toLowerCase() === targetId.toLowerCase());
+      if (sub) {
+        return {
+          targetId: sub.id,
+          type: 'consensus-chain',
+          name: sub.name,
+          trophyToken: sub.trophyToken,
+          sponsor: sub.sponsor,
+          offchainGrant: sub.offchainGrant,
+          rung: sub.rung,
+          algFamily: sub.algFamily,
+          status: sub.status,
+          qcBytes: sub.qcBytes,
+          measuredGas: sub.measuredGas || sub.verifyGas,
+          verifierBinUrl: this.getTargetVerifierUrl(sub.id),
+          attackStarterUrl: sub.id.toLowerCase() === '0x9004' ? this.getAttackScriptUrl('0x9004') : null,
+          hubRpc: endpoints.rpc,
+          lightClientRegistry: networkMeta?.contracts?.lightClientRegistry || networkMeta?.lightClientRegistry || '<LIGHT_CLIENT_REGISTRY>',
+          submissionMethod: 'submitFraudProof(uint32 subnetId, bytes headerA, bytes qcA, bytes headerB, bytes qcB)',
+          witnessSpec: 'Two conflicting 128-byte CheckpointHeaders at identical (subnetId, height) with distinct blockHash values, both passing RV64IM VerifyQC.',
+        };
+      }
+      const suite = this.getSuiteById(targetId);
+      if (suite) {
+        return {
+          targetId: suite.id,
+          type: 'account-cipher',
+          name: suite.name,
+          trophyToken: suite.trophyToken,
+          sponsor: suite.sponsor,
+          offchainGrant: suite.offchainGrant,
+          rung: suite.rung,
+          family: suite.family,
+          status: suite.status,
+          pubKeyBytes: suite.pubKeyMaxBytes,
+          sigMaxBytes: suite.sigMaxBytes,
+          measuredGas: suite.measuredGas || suite.gas,
+          maxVerifyGas: suite.maxVerifyGas || suite.gas,
+          codeHash: suite.codeHash,
+          verifierBinUrl: this.getTargetVerifierUrl(suite.id),
+          hubRpc: endpoints.rpc,
+          bountyVault: currentPrecompiles().bountyVault,
+          cipherRegistry: currentPrecompiles().cipherRegistry,
+          sandboxPrecompile: currentPrecompiles().sandbox,
+          submissionMethod: 'Commit-Reveal on BountyVault 0x670002 (commitBreak -> wait 24 blocks -> revealBreak)',
+          witnessSpec: suite.witnessSpec,
+        };
+      }
+      throw new Error(`Target ${targetId} not found.`);
+    },
+
+    getBenchmarks() {
+      if (mode === 'live' && liveBenchmarks && Array.isArray(liveBenchmarks.items) && liveBenchmarks.items.length > 0) {
+        return {
+          ecdsaBaseline: liveBenchmarks.ecdsaBaseline || BPQ.ecdsaBaseline,
+          items: liveBenchmarks.items.map((item) => {
+            const catRaw = String(item.category || item.type || '').toLowerCase();
+            const isCanary = catRaw.includes('canary') || catRaw.includes('red') || Boolean(item.isRedTeamTarget);
+            const isChain = catRaw.includes('chain') || catRaw.includes('subnet') || String(item.id || '').toLowerCase().startsWith('0x9');
+            const category = isCanary ? 'canary' : (isChain ? 'chain' : 'cipher');
+            return {
+              id: item.id,
+              name: item.name,
+              family: item.family || item.algFamily || '',
+              category,
+              categoryLabel: category === 'canary' ? 'Canary Target' : (category === 'chain' ? 'Consensus Chain' : 'Account Cipher'),
+              pkBytes: Number(item.pkBytes ?? item.pubKeyBytes ?? 32),
+              sigOrQcBytes: Number(item.sigOrQcBytes ?? item.qcBytes ?? item.sigBytes ?? 0),
+              verifierBinBytes: Number(item.verifierBinBytes ?? item.binBytes ?? 0),
+              measuredGas: Number(item.measuredGas ?? item.verifyGas ?? item.gas ?? 0),
+              survivedBlocks: Number(item.survivedBlocks ?? 0),
+              trophyToken: item.trophyToken || '—',
+              status: item.status || 'Active',
+              isChain,
+            };
+          }),
+        };
+      }
+      return buildFallbackBenchmarks();
     },
 
     async connect(customUrl) {
@@ -1168,6 +1420,7 @@
       mode = 'sandbox';
       rpcOnline = false;
       liveSnapshot = null;
+      liveBenchmarks = null;
       reason = 'Local deterministic simulation';
       if (typeof globalThis.dispatchEvent === 'function' && typeof Event === 'function') {
         globalThis.dispatchEvent(new Event('networkchange'));
@@ -1189,7 +1442,7 @@
         const tx = recordTx(
           '0x000000000000000000000000000000000000F0C7',
           'faucet',
-          cleanTarget === 'hub' ? '0x0012' : cleanTarget,
+          cleanTarget === 'hub' ? '0x8000' : cleanTarget,
           cleanAddr,
           '50',
           { summary: `Sandbox faucet sent 50 BPQ on ${cleanTarget}` },
@@ -1203,6 +1456,7 @@
           target: cleanTarget,
           amount: '50 BPQ',
           txHash: tx.hash,
+          blockNumber: tx.blockNumber,
           message: 'Sandbox faucet credited 50 BPQ locally.',
         };
       }
@@ -1238,6 +1492,7 @@
         target: res?.chain || res?.network || cleanTarget,
         amount: displayAmount,
         txHash,
+        blockNumber: Number(res?.blockNumber || liveSnapshot?.height || 0),
         message: res?.message
           ? String(res.message).replace(/test-IOTX/gi, 'BPQ').replace(/\bIOTX\b/g, 'BPQ')
           : `Sent ${displayAmount} to ${cleanAddr}.`,
@@ -1323,6 +1578,7 @@
           success: decoded.success,
           valid: decoded.valid,
           gasUsed: Number(decoded.gasUsed),
+          binBytes: codeBytes.length,
           output: decoded.output,
           negativeCheck,
           codeHash: bytesToHex(keccak256(codeBytes), true),
@@ -1332,13 +1588,14 @@
 
       const codeHash = bytesToHex(keccak256(codeBytes), true);
       const codeSha = bytesToHex(sha256(codeBytes), false);
-      const simulatedGas = Math.min(Number(maxGas), 120000 + codeBytes.length * 12);
+      const simulatedGas = Math.min(Number(maxGas), 145000 + codeBytes.length * 14 + sigBytes.length * 48);
       return {
         mode: 'OFFLINE SANDBOX',
         precompile: pre.sandbox,
         success: true,
         valid: true,
         gasUsed: simulatedGas,
+        binBytes: codeBytes.length,
         output: bytesToHex(sha256(frame), true),
         negativeCheck: Number(kind) === 1 ? 'PASS (simulated 1-bit flip rejected)' : 'PASS (simulated digest divergence)',
         codeHash,
@@ -1364,7 +1621,7 @@
       if (mode === 'live' && liveSnapshot?.activity) {
         return liveSnapshot.activity;
       }
-      return state.txs.slice(0, 12);
+      return state.txs.slice(0, 20);
     },
 
     getSuiteById(id) {

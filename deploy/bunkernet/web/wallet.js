@@ -1,7 +1,6 @@
 'use strict';
 (() => {
   const {
-    ADDR,
     ZERO_BYTES32,
     Factory,
     Account,
@@ -75,6 +74,20 @@
     }
   }
 
+  function isBrowserSignable(suite) {
+    return Boolean(detectWotsVariant(suite));
+  }
+
+  function getDefaultBrowserSuite() {
+    const active = Network.getSuites().filter((s) => s.kind === 1 && s.status === 'Active');
+    return (
+      active.find((s) => detectWotsVariant(s) === 'abc') ||
+      active.find((s) => Boolean(detectWotsVariant(s))) ||
+      active[0] ||
+      null
+    );
+  }
+
   async function deriveKeyMaterial(suite) {
     const secretHex = randomHex32();
     const secretBytes = hexToBytes(secretHex);
@@ -105,20 +118,25 @@
       const normDigest = digestHex.toLowerCase();
       if (prior && prior.digest !== normDigest) {
         throw new Error(
-          `WOTS one-time key already bound to ${prior.digest.slice(0, 12)}... Rotate keypair in Signer Lab before signing a new intent.`,
+          `WOTS one-time key already bound to ${prior.digest.slice(0, 12)}... Click "Rotate OTS Key" before signing a new intent.`,
         );
       }
       setOtsRecord(variant, acct.pubKeyHex, normDigest);
       const { sigBytes, sigHex } = await wotsSignDigest(acct.secretHex, digestHex, variant);
       return { sigBytes, sigHex, signerKind: `${variant.toUpperCase()} WOTS-SHA256 (67 chains)` };
     }
-    // Non-WOTS scheme local witness for sandbox execution demonstration.
+    if (Network.mode === 'live') {
+      throw new Error(
+        `${suite?.name || acct.scheme} uses a CLI / SDK signer (no browser JS signer yet). Switch to ABC-WOTS-w16 for live browser signing or use the CLI command shown in Signer Lab.`,
+      );
+    }
+    // Offline Sandbox simulation for non-WOTS schemes.
     const witnessSeed = sha256(`${acct.secretHex}:${digestHex}:${acct.scheme}`);
     const sigHex = bytesToHex(witnessSeed, true) + bytesToHex(keccak256(witnessSeed), false);
     return {
       sigBytes: hexToBytes(sigHex),
       sigHex,
-      signerKind: `${suite?.name || acct.scheme} simulated PQ witness`,
+      signerKind: `${suite?.name || acct.scheme} sandbox witness`,
     };
   }
 
@@ -127,11 +145,14 @@
       return account;
     },
 
+    isBrowserSignable,
+    getDefaultBrowserSuite,
+
     getOtsStatus() {
       if (!account) return 'No account';
       const suite = Network.getSuiteById(account.scheme);
       if (!detectWotsVariant(suite)) {
-        return `Multi-use (${suite?.name || account.scheme})`;
+        return `CLI / SDK Signer (${suite?.name || account.scheme})`;
       }
       const rec = getOtsRecord(account.variant || 'abc', account.pubKeyHex);
       return rec ? `Consumed (${rec.digest.slice(0, 10)}...)` : 'Ready · Unused OTS';
@@ -155,10 +176,16 @@
       if (account) {
         throw new Error('A smart account already exists in this browser.');
       }
-      const suite = Network.getSuiteById(schemeIdOrHex) || Network.getSuites().find((s) => s.kind === 1 && s.status === 'Active');
+      const suite = Network.getSuiteById(schemeIdOrHex) || getDefaultBrowserSuite();
       if (!suite) {
         throw new Error('No active signature suite available.');
       }
+      if (Network.mode === 'live' && !isBrowserSignable(suite)) {
+        throw new Error(
+          `${suite.name} (${suite.id}) requires the CLI / SDK signer on Live Testnet. Select ABC-WOTS-w16 for instant browser deployment & signing.`,
+        );
+      }
+
       const km = await deriveKeyMaterial(suite);
       const saltHex = randomHex32();
       const factoryAddr = Network.factoryAddress || SANDBOX_FACTORY;
@@ -224,7 +251,10 @@
         tx = Sandbox.execute(account, 'deploy', { scheme: suite.id });
         account.deployed = true;
         save();
-        return { tx, trace: this.trace(tx, { pubKeyHex: km.pubKeyHex, signerKind: km.isWots ? 'WOTS-SHA256 Keygen' : suite.name }) };
+        return {
+          tx,
+          trace: this.trace(tx, { pubKeyHex: km.pubKeyHex, signerKind: km.isWots ? 'WOTS-SHA256 Keygen' : suite.name }),
+        };
       }
 
       account = {
@@ -241,7 +271,10 @@
         type: 'EIP-1167 PluggableCipherAccount',
       };
       save();
-      return { tx, trace: this.trace(tx, { pubKeyHex: km.pubKeyHex, signerKind: km.isWots ? 'WOTS-SHA256 Keygen' : suite.name }) };
+      return {
+        tx,
+        trace: this.trace(tx, { pubKeyHex: km.pubKeyHex, signerKind: km.isWots ? 'WOTS-SHA256 Keygen' : suite.name }),
+      };
     },
 
     reset() {
@@ -261,37 +294,33 @@
 
       if (Network.mode === 'live') {
         if (kind === 'faucet') {
-          throw new Error('On Live Testnet, test gas is sponsored by the relayer automatically (zero monetary value). Explicit test-gas requests apply only to Offline Sandbox.');
+          throw new Error('Use Network.requestFaucet for live testnet gas.');
         }
         if (kind === 'switch') {
           await this.rotateKeypair(data.scheme);
-          return {
-            tx: {
-              hash: '0x' + '00'.repeat(32),
-              from: account.address,
-              to: account.address,
-              kind: 'switch',
-              scheme: suite.id,
-              cipherName: suite.name,
-              value: '0',
-              blockNumber: Network.snapshot?.height || 0,
-              timestamp: Date.now(),
-              status: 'Local Signer Updated',
-              gasUsed: 0,
-              source: 'LIVE TESTNET',
-            },
-            trace: this.trace(
-              {
-                hash: '0x' + '00'.repeat(32),
-                kind: 'switch',
-                scheme: suite.id,
-                blockNumber: Network.snapshot?.height || 0,
-                gasUsed: 0,
-                source: 'LIVE TESTNET',
-              },
-              { pubKeyHex: account.pubKeyHex, signerKind: `${suite.name} signer bound locally` },
-            ),
+          const switchTx = {
+            hash: '0x' + '00'.repeat(32),
+            from: account.address,
+            to: account.address,
+            kind: 'switch',
+            scheme: suite.id,
+            cipherName: suite.name,
+            value: '0',
+            blockNumber: Network.snapshot?.height || 0,
+            timestamp: Date.now(),
+            status: 'Local Signer Updated',
+            gasUsed: 0,
+            source: 'LIVE TESTNET',
           };
+          return {
+            tx: switchTx,
+            trace: this.trace(switchTx, { pubKeyHex: account.pubKeyHex, signerKind: `${suite.name} signer bound locally` }),
+          };
+        }
+        if (!isBrowserSignable(suite)) {
+          throw new Error(
+            `${suite.name} (${suite.id}) requires the CLI / SDK signer on Live Testnet. Switch to ABC-WOTS-w16 for live browser signing or use the CLI command shown below.`,
+          );
         }
         if (!Network.relayerEnabled) {
           throw new Error('Live relayer is disabled on this node; switch to Offline Sandbox to simulate execution.');
@@ -375,7 +404,7 @@
       const pre = Network.precompiles;
       const digestStr = meta.digest && meta.digest !== ZERO_BYTES32
         ? `${meta.digest.slice(0, 18)}...${meta.digest.slice(-8)}`
-        : 'CREATE2 counterfactual initialization';
+        : (tx.kind === 'faucet' ? 'Test gas faucet transfer (50 BPQ)' : 'CREATE2 counterfactual initialization');
       const sigSummary = meta.sigBytesLen
         ? `${meta.signerKind || suite?.name} · ${meta.sigBytesLen.toLocaleString('en-US')} bytes`
         : (meta.signerKind || `${suite?.name || tx.scheme} initialized`);
@@ -391,9 +420,11 @@
         ],
         [
           '03 · Dispatch Route',
-          isLive
-            ? `POST ${Network.endpoints.relay} -> PluggableCipherAccount.executeWithCipher`
-            : `Offline Sandbox simulation -> PluggableCipherAccount.executeWithCipher`,
+          tx.kind === 'faucet'
+            ? `POST ${Network.endpoints.faucet} -> 50 BPQ test fuel credit`
+            : (isLive
+              ? `POST ${Network.endpoints.relay} -> PluggableCipherAccount.executeWithCipher`
+              : `Offline Sandbox simulation -> PluggableCipherAccount.executeWithCipher`),
         ],
         [
           '04 · Registry & Verifier Binding',

@@ -10,7 +10,6 @@
   } = globalThis.BPQAbi;
 
   const GAS_UNIT = 'BPQ';
-  const ESCROW_UNIT = 'test units';
   const opLabel = (kind) => (BPQ.opLabels && BPQ.opLabels[kind]) || kind;
 
   const $ = (id) => document.getElementById(id);
@@ -34,6 +33,21 @@
     return Number(v || 0).toLocaleString('en-US');
   }
 
+  function fmtBytes(b) {
+    const n = Number(b || 0);
+    if (n <= 0) return '—';
+    if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${n} B`;
+  }
+
+  function fmtGasShort(g) {
+    const n = Number(g || 0);
+    if (n <= 0) return '—';
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(0)}K`;
+    return String(n);
+  }
+
   function txExplorerHref(txHash) {
     return BPQ.explorerTxUrl(txHash, Network.meta?.explorerUrl);
   }
@@ -42,22 +56,43 @@
     return BPQ.explorerBlockUrl(blockNum, Network.meta?.explorerUrl);
   }
 
+  const QUICK_TERM_COMMANDS = {
+    redteam: 'curl -sL https://bunkerpq.ai/api/targets/0x9004/attack.py | python3',
+    benchmarks: "curl -s https://bunkerpq.ai/api/benchmarks | jq '.items[] | {id, name, bytes:.sigOrQcBytes, gas:.measuredGas, trophy:.trophyToken}'",
+    connect: 'bunkernet-cli init --name my-chain --alg MyScheme && bunkernet-cli test',
+  };
+
   let toastTimer = null;
   let activeTierTab = 'all';
   let activeSubnetTab = 'all';
+  let activeActivityFilter = 'all';
+  let activeBenchFilter = 'all';
+  let benchSortKey = 'measuredGas';
+  let benchSortDir = 'asc';
+  let activeTermTab = 'redteam';
   let activeCommit = null;
   let refreshInFlight = null;
   let refreshQueued = false;
   let lastBlocks = [];
   let lastTxs = [];
+  let walletSessionTxs = [];
   let selectedWalletCipher = '';
+  let candidateBenchmark = null;
 
   function toast(message) {
     const el = $('toast');
+    if (!el) return;
     el.textContent = message;
     el.classList.add('show');
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => el.classList.remove('show'), 5000);
+  }
+
+  async function copyText(txt, okMsg = 'Copied to clipboard.') {
+    if (globalThis.navigator?.clipboard?.writeText) {
+      await globalThis.navigator.clipboard.writeText(txt);
+    }
+    toast(okMsg);
   }
 
   async function guard(fn, btn) {
@@ -95,8 +130,10 @@
       return;
     }
 
-    const mapped = raw === 'overview' || raw === 'subnets' || raw === '' ? 'arena' : raw;
-    const valid = ['arena', 'ciphers', 'wallet', 'explorer', 'developers'].includes(mapped) ? mapped : 'arena';
+    let mapped = raw;
+    if (raw === 'overview' || raw === 'subnets' || raw === '') mapped = 'arena';
+    else if (raw === 'redteam' || raw === 'red-team') mapped = 'ciphers';
+    const valid = ['arena', 'ciphers', 'benchmarks', 'wallet', 'explorer', 'developers'].includes(mapped) ? mapped : 'arena';
 
     document.querySelectorAll('.view').forEach((section) => {
       section.hidden = section.id !== `view-${valid}`;
@@ -104,12 +141,13 @@
     document.querySelectorAll('nav a[data-route]').forEach((link) => {
       const isActive = link.dataset.route === valid;
       link.classList.toggle('active', isActive);
-      if (isActive) {
-        link.setAttribute('aria-current', 'page');
-      } else {
-        link.removeAttribute('aria-current');
-      }
+      if (isActive) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
     });
+
+    if (valid === 'benchmarks') {
+      renderBenchmarks();
+    }
   }
 
   function updateDynamicLinksAndDocs() {
@@ -118,6 +156,8 @@
     const s9001Rpc = Network.endpoints.subnet9001Rpc || `${base}/rpc/subnet-9001`;
     const s9002Rpc = Network.endpoints.subnet9002Rpc || `${base}/rpc/subnet-9002`;
     const networkApi = Network.endpoints.network || `${base}/api/network`;
+    const targetsApi = Network.endpoints.targets || `${base}/api/targets`;
+    const benchmarksApi = Network.endpoints.benchmarks || `${base}/api/benchmarks`;
     const explorerBase = Network.explorerBaseUrl || BPQ.getExplorerBaseUrl();
 
     const navEx = $('nav-block-explorer');
@@ -141,6 +181,8 @@
     setTxt('doc-s9001-rpc', s9001Rpc);
     setTxt('doc-s9002-rpc', s9002Rpc);
     setTxt('doc-network-api', networkApi);
+    setTxt('doc-targets-api', targetsApi);
+    setTxt('doc-benchmarks-api', benchmarksApi);
     setTxt('doc-explorer-url', explorerBase);
 
     const registryAddr = Network.meta?.contracts?.lightClientRegistry
@@ -166,6 +208,11 @@ cd iotex-core && go build -o bunkernet-cli ./tools/bunkernet-cli
       nativeCurrency: { name: 'BPQ', symbol: 'BPQ', decimals: 18 },
       rpcUrls: [hubRpc],
       blockExplorerUrls: [explorerBase],
+      apis: {
+        network: networkApi,
+        targets: targetsApi,
+        benchmarks: benchmarksApi,
+      },
       subnets: {
         '0x9001': s9001Rpc,
         '0x9002': s9002Rpc,
@@ -190,23 +237,129 @@ export const bunkernet = defineChain({
 const client = createPublicClient({ chain: bunkernet, transport: http() });`);
   }
 
-  function setSelectOptions(id, selectedValue) {
-    const el = $(id);
+  function renderQuickTerminal() {
+    const cmd = QUICK_TERM_COMMANDS[activeTermTab] || QUICK_TERM_COMMANDS.redteam;
+    const cmdEl = $('quick-term-cmd');
+    if (cmdEl) cmdEl.textContent = cmd;
+    document.querySelectorAll('[data-term-tab]').forEach((btn) => {
+      const active = btn.dataset.termTab === activeTermTab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+  }
+
+  function setWalletCipherOptions(preferredId) {
+    const el = $('wallet-cipher');
     if (!el) return;
-    const prev = selectedValue || el.value;
-    const suites = Network.getSuites().filter((s) => s.kind === 1 || id === 'break-scheme');
-    el.innerHTML = suites
-      .map((s) => `<option value="${esc(s.id)}">${esc(s.name)} (${esc(s.id)})</option>`)
+    const suites = Network.getSuites().filter((s) => s.kind === 1 && s.status === 'Active');
+    // Put browser-signable WOTS schemes FIRST (default #1 = ABC-WOTS-w16)
+    const sorted = [...suites].sort((a, b) => {
+      const aW = Wallet.isBrowserSignable(a) ? 0 : 1;
+      const bW = Wallet.isBrowserSignable(b) ? 0 : 1;
+      if (aW !== bW) return aW - bW;
+      return Number(a.schemeId) - Number(b.schemeId);
+    });
+
+    el.innerHTML = sorted.map((s) => {
+      const browserReady = Wallet.isBrowserSignable(s);
+      const label = browserReady
+        ? `${s.name} (${s.id}) · Browser Signer`
+        : `${s.name} (${s.id}) [CLI / SDK Signer]`;
+      return `<option value="${esc(s.id)}">${esc(label)}</option>`;
+    }).join('');
+
+    const defaultSuite = Wallet.getDefaultBrowserSuite();
+    const targetVal = preferredId || selectedWalletCipher || Wallet.account?.scheme || defaultSuite?.id || sorted[0]?.id || '';
+    if ([...el.options].some((opt) => opt.value === targetVal)) {
+      el.value = targetVal;
+    } else if (defaultSuite && [...el.options].some((opt) => opt.value === defaultSuite.id)) {
+      el.value = defaultSuite.id;
+    }
+    updateCliSignerCard();
+  }
+
+  function setBreakSchemeOptions(preferredId) {
+    const el = $('break-scheme');
+    if (!el) return;
+    const prev = preferredId || el.value;
+    const suites = Network.getSuites();
+    // Put open canary targets first for fast red-team ergonomics
+    const sorted = [...suites].sort((a, b) => {
+      const aR = a.isRedTeamTarget && a.status === 'Active' ? 0 : 1;
+      const bR = b.isRedTeamTarget && b.status === 'Active' ? 0 : 1;
+      if (aR !== bR) return aR - bR;
+      return Number(a.schemeId) - Number(b.schemeId);
+    });
+    el.innerHTML = sorted
+      .map((s) => `<option value="${esc(s.id)}">${esc(s.name)} (${esc(s.id)}) · ${esc(s.trophyToken || 'BPQ')}</option>`)
       .join('');
     if ([...el.options].some((opt) => opt.value === prev)) {
       el.value = prev;
+    }
+    updateBreakWitnessSpec();
+  }
+
+  function updateBreakWitnessSpec() {
+    const box = $('break-witness-spec');
+    const sel = $('break-scheme');
+    if (!box || !sel) return;
+    const suite = Network.getSuiteById(sel.value);
+    if (!suite) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    box.innerHTML = `
+      <div class="witness-spec-title">Witness Byte Encoding Spec · ${esc(suite.name)} (${esc(suite.trophyToken || 'BPQ')})</div>
+      <div>${esc(suite.witnessSpec || 'EUF-CMA witness: uint32(msgLen) || msgBytes || uint32(sigLen) || sigBytes.')}</div>
+    `;
+  }
+
+  function updateCliSignerCard() {
+    const card = $('cli-signer-card');
+    const sel = $('wallet-cipher');
+    if (!card || !sel) return;
+    const suite = Network.getSuiteById(sel.value);
+    const isBrowser = Wallet.isBrowserSignable(suite);
+    card.hidden = !suite || isBrowser;
+
+    const isLive = Network.mode === 'live';
+    const transferBtn = $('transfer-submit-btn');
+    const createBtn = $('create-account');
+
+    if (suite && !isBrowser) {
+      const titleEl = $('cli-signer-title');
+      const cmdEl = $('cli-signer-cmd');
+      if (titleEl) titleEl.textContent = `${suite.name} (${suite.id}) · CLI / SDK Signer`;
+      if (cmdEl) {
+        cmdEl.textContent = `# Sign & dispatch off-browser with ${suite.name} (${suite.id})
+bunkernet-cli account create --scheme ${suite.id} --rpc ${Network.endpoints.rpc}
+bunkernet-cli account call --scheme ${suite.id} \\
+  --to 0x000000000000000000000000000000000000bEEF \\
+  --value 1 --rpc ${Network.endpoints.rpc}`;
+      }
+      if (transferBtn) {
+        transferBtn.disabled = isLive;
+        transferBtn.title = isLive ? 'Use CLI / SDK Signer or switch to ABC-WOTS-w16 for live browser signing' : '';
+      }
+      if (createBtn && !Wallet.account) {
+        createBtn.disabled = isLive;
+      }
+    } else {
+      if (transferBtn) {
+        transferBtn.disabled = false;
+        transferBtn.title = '';
+      }
+      if (createBtn && !Wallet.account) {
+        createBtn.disabled = false;
+      }
     }
   }
 
   function tierTagClass(tier) {
     const t = String(tier || '').toLowerCase();
     if (t === 'anchor') return 'tier-tag anchor';
-    if (t === 'canary') return 'tier-tag canary';
+    if (t === 'canary' || t.includes('rung')) return 'tier-tag canary';
     if (t === 'quarantined' || t === 'broken') return 'tier-tag quarantined';
     return 'tier-tag';
   }
@@ -218,86 +371,246 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
     return 'status-dot';
   }
 
+  function getOpenRedTeamTargets() {
+    const subTargets = Network.getSubnets()
+      .filter((s) => s.isRedTeamTarget && s.status === 'Active')
+      .map((s) => ({
+        id: s.id,
+        name: s.name,
+        trophyToken: s.trophyToken || 'BPQ-3',
+        rung: s.rung || 'Rung 0 · CPU',
+        isChain: true,
+        item: s,
+      }));
+    const suiteTargets = Network.getSuites()
+      .filter((s) => s.isRedTeamTarget && s.status === 'Active')
+      .map((s) => ({
+        id: s.id,
+        name: s.name,
+        trophyToken: s.trophyToken || 'BPQ-16',
+        rung: s.rung || 'Canary',
+        isChain: false,
+        item: s,
+      }));
+    return [...subTargets, ...suiteTargets];
+  }
+
+  function getClaimedRedTeamKills() {
+    const subKills = Network.getSubnets()
+      .filter((s) => s.isRedTeamTarget && (s.status === 'Quarantined' || s.claimedBy))
+      .map((s) => ({ id: s.id, name: s.name, trophyToken: s.trophyToken, claimedBy: s.claimedBy, txHash: s.claimedTxHash || s.txHash, isChain: true }));
+    const suiteKills = Network.getSuites()
+      .filter((s) => s.claimedBy && (s.status === 'Quarantined' || s.status === 'Broken'))
+      .map((s) => ({ id: s.id, name: s.name, trophyToken: s.trophyToken, claimedBy: s.claimedBy, txHash: s.claimedTxHash || s.txHash, isChain: false }));
+    return [...subKills, ...suiteKills];
+  }
+
+  function renderKillFeed() {
+    const el = $('kill-feed-bar');
+    if (!el) return;
+    const open = getOpenRedTeamTargets();
+    const claimed = getClaimedRedTeamKills();
+
+    const openHtml = open.length
+      ? open.map((t) => `
+          <button type="button" class="kill-feed-pill" data-${t.isChain ? 'subnet-row' : 'scheme'}="${esc(t.id)}" title="${esc(t.name)} (${esc(t.rung)})">
+            🏆 ${esc(t.trophyToken)} · ${esc(t.id)}
+          </button>
+        `).join('')
+      : '<span class="mono-meta">All canary rungs claimed!</span>';
+
+    const claimedHtml = claimed.length
+      ? `<span class="kill-feed-claimed">${claimed.length} Claimed: ${claimed.map((c) => `${esc(c.trophyToken)} (${esc(shortHex(c.claimedBy))})`).join(', ')}</span>`
+      : '<span class="kill-feed-claimed">0 Claimed — First Blood Open!</span>';
+
+    el.innerHTML = `
+      <div class="kill-feed-group">
+        <span class="kill-feed-label">${open.length} Open Red-Team Rungs:</span>
+        ${openHtml}
+      </div>
+      <div class="kill-feed-group">
+        <span class="kill-feed-label">Kill Feed:</span>
+        ${claimedHtml}
+      </div>
+    `;
+  }
+
+  function renderMiniBenchmarkPreview() {
+    const el = $('bench-preview-summary');
+    if (!el) return;
+    const { items } = Network.getBenchmarks();
+    const compact = items.find((i) => i.id.toLowerCase() === '0x9001');
+    const wotsQ = items.find((i) => i.id.toLowerCase() === '0x9002');
+    const abc = items.find((i) => /abc-wots/i.test(i.name));
+    if (compact && wotsQ) {
+      const parts = [
+        `<strong>${esc(compact.name)} ${esc(fmtBytes(compact.sigOrQcBytes))} (${esc(fmtGasShort(compact.measuredGas))} gas)</strong>`,
+        `<strong>${esc(wotsQ.name)} ${esc(fmtBytes(wotsQ.sigOrQcBytes))} (${esc(fmtGasShort(wotsQ.measuredGas))} gas)</strong>`,
+      ];
+      if (abc) {
+        parts.push(`<strong>${esc(abc.name)} ${esc(fmtBytes(abc.sigOrQcBytes))} (${esc(fmtGasShort(abc.measuredGas))} gas)</strong>`);
+      }
+      el.innerHTML = `Compare PQ Chains &amp; Ciphers: ${parts.join(' vs ')} — metered live on RV64IM vs. ECDSA (65 B · 3,000 gas).`;
+    }
+  }
+
   function renderLedger() {
+    renderKillFeed();
     const suites = Network.getSuites();
-    const filtered = suites.filter((s) => {
+    const redTeamChains = Network.getSubnets()
+      .filter((s) => s.isRedTeamTarget)
+      .map((s) => ({
+        id: s.id,
+        schemeId: s.subnetId,
+        name: s.name,
+        family: `${s.algFamily} · Consensus Chain`,
+        tier: s.status === 'Quarantined' ? 'Quarantined' : 'Canary',
+        rung: s.rung || 'Rung 0 · CPU (~1s)',
+        isRedTeamTarget: s.isRedTeamTarget,
+        isChain: true,
+        pubKeyMinBytes: s.pubKeyBytes || 32,
+        pubKeyMaxBytes: s.pubKeyBytes || 32,
+        sigMaxBytes: s.qcBytes || 96,
+        measuredGas: s.measuredGas || s.verifyGas || 184200,
+        maxVerifyGas: s.measuredGas || s.verifyGas || 184200,
+        survivedBlocks: s.survivedBlocks || s.checkpoints || 0,
+        trophyToken: s.trophyToken || 'BPQ-3',
+        sponsor: s.sponsor || 'BunkerNet Red-Team Fund',
+        offchainGrant: s.offchainGrant || 'BPQ-3 Trophy · First-Blood Grant',
+        redeemUrl: s.redeemUrl || 'https://github.com/iotexproject/iotex-core/tree/pqai',
+        status: s.status,
+      }));
+
+    const combined = [...redTeamChains, ...suites.map((s) => ({ ...s, isChain: false }))];
+
+    const filtered = combined.filter((s) => {
       if (activeTierTab === 'all') return true;
+      if (activeTierTab === 'RedTeam') return Boolean(s.isRedTeamTarget && s.status === 'Active');
       if (activeTierTab === 'Anchor') return s.tier === 'Anchor';
-      if (activeTierTab === 'Active') return s.tier === 'Active' || s.tier === 'Combiner';
-      if (activeTierTab === 'Canary') return s.tier === 'Canary' || s.tier === 'Quarantined' || s.status === 'Quarantined' || s.status === 'Broken';
+      if (activeTierTab === 'Active') return !s.isRedTeamTarget && (s.tier === 'Active' || s.tier === 'Combiner');
+      if (activeTierTab === 'Canary') return s.isRedTeamTarget || s.tier === 'Canary' || s.tier === 'Quarantined' || s.status === 'Quarantined' || s.status === 'Broken';
       return true;
     });
 
     const activeCount = suites.filter((s) => s.status === 'Active').length;
-    const totalBounty = Network.mode === 'live' && Network.snapshot
-      ? Network.snapshot.totalBountyPool
-      : suites.reduce((sum, s) => sum + Number(s.bounty || 0), 0);
+    const openRungs = getOpenRedTeamTargets();
 
     const kpiSuites = $('kpi-suites');
     if (kpiSuites) kpiSuites.textContent = num(activeCount);
     const kpiBounty = $('kpi-bounty');
-    if (kpiBounty) kpiBounty.textContent = `${num(totalBounty)} ${ESCROW_UNIT}`;
+    if (kpiBounty) {
+      kpiBounty.textContent = openRungs.length
+        ? `${openRungs.length} open (${openRungs.map((r) => r.trophyToken).join(', ')})`
+        : 'All claimed';
+    }
 
+    const tableEl = $('registry-table');
+    if (!tableEl) return;
     if (!filtered.length) {
-      $('registry-table').innerHTML = '<div class="empty-cell">No cipher suites match this filter.</div>';
+      tableEl.innerHTML = '<div class="empty-cell">No targets match this filter.</div>';
       return;
     }
 
-    $('registry-table').innerHTML = `
+    tableEl.innerHTML = `
       <table>
         <thead>
           <tr>
-            <th>ID</th>
-            <th>Cipher Suite</th>
-            <th>Family</th>
-            <th>Tier</th>
-            <th class="num-col">Verification Gas</th>
-            <th class="num-col">Challenge Escrow</th>
-            <th>Status</th>
+            <th>ID &amp; Trophy</th>
+            <th>Target / Algorithm</th>
+            <th class="num-col">PubKey (B)</th>
+            <th class="num-col">Sig / QC (B)</th>
+            <th class="num-col">Measured Gas</th>
+            <th class="num-col">Survived</th>
+            <th class="num-col">Bounty / Grant</th>
             <th>Action</th>
           </tr>
         </thead>
         <tbody>
-          ${filtered.map((s) => `
-            <tr class="clickable-row" data-scheme-row="${esc(s.id)}">
-              <td class="mono">${esc(s.id)}</td>
-              <td>
-                <div class="suite-cell">
-                  <span class="suite-name">${esc(s.name)}</span>
-                  <span class="suite-sub">${esc(shortHex(s.codeHash))}</span>
-                </div>
-              </td>
-              <td>${esc(s.family || s.kindLabel)}</td>
-              <td><span class="${tierTagClass(s.tier)}">${esc(s.tier)}</span></td>
-              <td class="num-col">${num(s.gas)}</td>
-              <td class="num-col">
-                <div class="escrow-cell">
-                  <span>${Number(s.bounty || 0) > 0 ? num(s.bounty) : '—'}</span>
-                  <span class="suite-sub">${Number(s.bounty || 0) > 0 && s.status === 'Active' ? 'Open challenge · 0-value' : 'No open challenge'}</span>
-                </div>
-              </td>
-              <td>
-                <span class="status-cell">
-                  <span class="${statusDotClass(s.status)}"></span>
-                  <span>${esc(s.status)}</span>
-                </span>
-              </td>
-              <td>
-                <button type="button" class="link-btn" data-scheme="${esc(s.id)}">Inspect</button>
-              </td>
-            </tr>
-          `).join('')}
+          ${filtered.map((s) => {
+            const isOpenTarget = Boolean(s.isRedTeamTarget && s.status === 'Active');
+            const isHalted = s.status === 'Quarantined' || s.status === 'Broken';
+            const trophyCls = isHalted ? 'trophy-pill is-claimed' : (isOpenTarget ? 'trophy-pill is-open' : 'trophy-pill');
+            const rungBadge = isOpenTarget
+              ? `<span class="rung-pill is-target">🎯 ${esc(s.rung || 'CANARY')}</span>`
+              : `<span class="${tierTagClass(s.tier)}">${esc(s.tier)}</span>`;
+            const mGas = Number(s.measuredGas || s.gas || 0);
+            const maxGas = Number(s.maxVerifyGas || 0);
+            const rowAttr = s.isChain ? `data-subnet-row="${esc(s.id)}"` : `data-scheme-row="${esc(s.id)}"`;
+            const btnAttr = s.isChain ? `data-subnet-row="${esc(s.id)}"` : `data-scheme="${esc(s.id)}"`;
+            const grantLabel = s.offchainGrant || `${s.trophyToken || 'BPQ'} Trophy · Sponsor Grant`;
+            return `
+              <tr class="clickable-row" ${rowAttr}>
+                <td>
+                  <div class="id-trophy-cell">
+                    <span class="mono">${esc(s.id)}</span>
+                    <span class="${trophyCls}">🏆 ${esc(s.trophyToken || 'BPQ')}</span>
+                  </div>
+                </td>
+                <td>
+                  <div class="suite-cell">
+                    <div class="target-title-row">
+                      <span class="suite-name">${esc(s.name)}</span>
+                      ${rungBadge}
+                    </div>
+                    <span class="suite-sub">${esc(s.family || s.kindLabel)}</span>
+                  </div>
+                </td>
+                <td class="num-col">${s.pubKeyMaxBytes ? num(s.pubKeyMaxBytes) : '—'}</td>
+                <td class="num-col">${s.sigMaxBytes ? num(s.sigMaxBytes) : '—'}</td>
+                <td class="num-col">
+                  <div class="escrow-cell">
+                    <span>${mGas ? num(mGas) : '—'}</span>
+                    ${maxGas && maxGas !== mGas ? `<span class="suite-sub">Max: ${esc(fmtGasShort(maxGas))}</span>` : ''}
+                  </div>
+                </td>
+                <td class="num-col">${num(s.survivedBlocks || 0)} blk</td>
+                <td class="num-col">
+                  <div class="bounty-grant-cell">
+                    <a class="grant-link inline-ext" href="${esc(s.redeemUrl || '#')}" target="_blank" rel="noopener">${esc(grantLabel)} ↗</a>
+                    <span class="suite-sub">${esc(s.sponsor || 'BunkerNet Research')}</span>
+                  </div>
+                </td>
+                <td>
+                  <button type="button" class="${isOpenTarget ? 'btn-primary' : 'link-btn'}" ${btnAttr}>${isOpenTarget ? 'Attack Kit' : 'Inspect'}</button>
+                </td>
+              </tr>
+            `;
+          }).join('')}
         </tbody>
       </table>
     `;
   }
 
+  function matchesActivityFilter(item, filter) {
+    if (filter === 'all') return true;
+    const kind = String(item.kind || '').toLowerCase();
+    const hay = `${kind} ${item.label || ''} ${item.summary || ''} ${item.cipherName || ''}`.toLowerCase();
+    if (filter === 'checkpoints') {
+      return kind.includes('checkpoint') || /checkpoint|anchored/.test(hay);
+    }
+    if (filter === 'cross-cipher') {
+      return kind.includes('crosscipher') || kind.includes('cipher') || kind.includes('account') || kind.includes('verify') || kind.includes('register') || /cross-cipher|wots|slh-dsa|ml-dsa|xmss/.test(hay);
+    }
+    if (filter === 'pq-icm') {
+      return kind.includes('pqicm') || kind.includes('icm') || /pq-icm|cross-chain|escrow firewall/.test(hay);
+    }
+    if (filter === 'vaults') {
+      return kind.includes('vault') || kind.includes('bounty') || kind.includes('commit') || kind.includes('reveal') || kind.includes('break') || kind.includes('fraud') || /vault|bounty|trophy|red-team|quarantine|fraud/.test(hay);
+    }
+    return true;
+  }
+
   function renderActivityFeed() {
     const container = $('live-activity-table');
     if (!container) return;
-    const items = Network.getActivity();
-    if (!items || !items.length) {
-      container.innerHTML = '<div class="empty-cell">Waiting for live on-chain checkpoints, cross-cipher transfers, or PQ-ICM messages…</div>';
+    const allItems = Network.getActivity() || [];
+    const items = allItems.filter((item) => matchesActivityFilter(item, activeActivityFilter));
+
+    if (!items.length) {
+      const msg = allItems.length
+        ? `No recent ${activeActivityFilter} events in the latest window. Switch to "All" to inspect all on-chain events.`
+        : 'Waiting for live on-chain checkpoints, cross-cipher transfers, or PQ-ICM messages…';
+      container.innerHTML = `<div class="empty-cell">${esc(msg)}</div>`;
       return;
     }
 
@@ -313,10 +626,10 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
           </tr>
         </thead>
         <tbody>
-          ${items.slice(0, 12).map((item) => {
+          ${items.slice(0, 14).map((item) => {
             const href = txExplorerHref(item.hash);
             const txCell = href
-              ? `<a class="link-btn" href="${esc(href)}" target="_blank" rel="noopener">${esc(shortHex(item.hash))} ↗</a>`
+              ? `<a class="link-btn inline-ext" href="${esc(href)}" target="_blank" rel="noopener">${esc(shortHex(item.hash))} ↗</a>`
               : (item.hash ? `<button type="button" class="link-btn" data-tx="${esc(item.hash)}">${esc(shortHex(item.hash))}</button>` : '—');
             return `
               <tr>
@@ -357,12 +670,13 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
             return `
               <tr class="clickable-row" data-tx-row="${esc(t.hash)}">
                 <td>
-                  <button type="button" class="link-btn" data-tx="${esc(t.hash)}">${esc(shortHex(t.hash))}</button>
-                  ${href ? `<a class="inline-ext" href="${esc(href)}" target="_blank" rel="noopener" title="Open in Blockscout">↗</a>` : ''}
+                  ${href
+                    ? `<a class="link-btn inline-ext" href="${esc(href)}" target="_blank" rel="noopener" title="Open in Blockscout">${esc(shortHex(t.hash))} ↗</a>`
+                    : `<button type="button" class="link-btn" data-tx="${esc(t.hash)}">${esc(shortHex(t.hash))}</button>`}
                 </td>
                 <td class="mono">${esc(opLabel(t.kind))}</td>
                 <td><span class="tier-tag">${esc(t.cipherName || t.scheme)}</span></td>
-                <td class="num-col">${num(t.blockNumber)}</td>
+                <td class="num-col">${t.blockNumber ? `#${num(t.blockNumber)}` : '—'}</td>
                 <td>
                   <span class="status-cell">
                     <span class="${statusDotClass(t.status)}"></span>
@@ -400,9 +714,9 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
 
   async function renderWallet() {
     const acct = Wallet.account;
-    const preferredCipher = selectedWalletCipher || $('wallet-cipher')?.value || acct?.scheme;
-    setSelectOptions('wallet-cipher', preferredCipher);
-    setSelectOptions('break-scheme');
+    const preferredCipher = selectedWalletCipher || acct?.scheme || $('wallet-cipher')?.value;
+    setWalletCipherOptions(preferredCipher);
+    setBreakSchemeOptions();
 
     const useWalletBtn = $('faucet-use-wallet');
     if (useWalletBtn) {
@@ -434,11 +748,26 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
       $('wallet-nonce').textContent = '0';
       $('wallet-ots').textContent = 'No account';
       $('token-balance').textContent = 'slot: 0.0000';
-      renderTransactionsTable('wallet-history', [], 'Create a smart account to record verifiable cipher transactions.');
+      renderTransactionsTable('wallet-history', [], 'Create a smart account with ABC-WOTS-w16 to record verifiable cipher transactions.');
       return;
     }
 
     $('wallet-ots').textContent = Wallet.getOtsStatus();
+
+    const mergeAccountTxs = (baseTxs) => {
+      const seen = new Set();
+      const out = [];
+      for (const tx of [...walletSessionTxs, ...baseTxs]) {
+        const matchAddr = String(tx.from || '').toLowerCase() === acct.address.toLowerCase()
+          || String(tx.to || '').toLowerCase() === acct.address.toLowerCase();
+        if (!matchAddr) continue;
+        const k = String(tx.hash || '').toLowerCase();
+        if (k && seen.has(k)) continue;
+        if (k) seen.add(k);
+        out.push(tx);
+      }
+      return out;
+    };
 
     if (isLive) {
       try {
@@ -453,13 +782,13 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
       } catch {
         $('wallet-nonce').textContent = '0';
       }
-      const acctTxs = lastTxs.filter((t) => String(t.from || '').toLowerCase() === acct.address.toLowerCase());
-      renderTransactionsTable('wallet-history', acctTxs, 'Submit an authenticated call via Signer Lab to trace live transactions.');
+      const acctTxs = mergeAccountTxs(lastTxs);
+      renderTransactionsTable('wallet-history', acctTxs, 'Request 50 BPQ or submit an authenticated call to trace live Blockscout transactions.');
     } else {
       $('wallet-balance').textContent = Sandbox.format(Sandbox.balance(acct.address));
       $('wallet-nonce').textContent = String(Sandbox.nonce(acct.address));
       $('token-balance').textContent = `slot: ${Sandbox.format(Sandbox.tokenBalance(acct.address))}`;
-      const acctTxs = Sandbox.state.txs.filter((t) => t.from.toLowerCase() === acct.address.toLowerCase());
+      const acctTxs = mergeAccountTxs(Sandbox.state.txs);
       renderTransactionsTable('wallet-history', acctTxs, 'No local calls yet. Request 50 BPQ, then verify an authenticated call.');
     }
   }
@@ -484,6 +813,12 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
       exBadge.className = isLive ? 'mode-tag is-live' : 'mode-tag';
     }
 
+    const benchTag = $('benchmarks-source-tag');
+    if (benchTag) {
+      benchTag.textContent = isLive ? 'LIVE /api/benchmarks · RV64IM METERED' : 'OFFLINE SANDBOX · REFERENCE BENCHMARKS';
+      benchTag.className = isLive ? 'mode-tag is-live' : 'mode-tag';
+    }
+
     updateDynamicLinksAndDocs();
 
     const meta = Network.meta;
@@ -492,6 +827,7 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
       <div class="kv-item"><span class="kv-label">Mode</span><span class="mono-meta">${isLive ? 'LIVE TESTNET' : 'OFFLINE SANDBOX'}</span></div>
       <div class="kv-item"><span class="kv-label">Hub JSON-RPC</span><span class="mono-meta">${esc(Network.endpoints.rpc)}</span></div>
       <div class="kv-item"><span class="kv-label">Network API</span><span class="mono-meta">${esc(Network.endpoints.network)}</span></div>
+      <div class="kv-item"><span class="kv-label">Benchmarks API</span><span class="mono-meta">${esc(Network.endpoints.benchmarks)}</span></div>
       <div class="kv-item"><span class="kv-label">Block Explorer</span><span class="mono-meta">${esc(Network.explorerBaseUrl)}</span></div>
       <div class="kv-item"><span class="kv-label">CipherRegistry</span><span class="mono-meta">${esc(shortHex(pre.cipherRegistry))}</span></div>
       <div class="kv-item"><span class="kv-label">BountyVault</span><span class="mono-meta">${esc(shortHex(pre.bountyVault))}</span></div>
@@ -527,57 +863,338 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
     if (!el) return;
     const filtered = all.filter((s) => activeSubnetTab === 'all' || s.status === activeSubnetTab);
     if (!filtered.length) {
-      el.innerHTML = '<div class="empty-cell">No connected chains match this filter.</div>';
+      if (activeSubnetTab === 'Quarantined') {
+        el.innerHTML = `
+          <div class="empty-callout">
+            <p>No chain has been quarantined yet. Break <code>0x9004 Canary-Trunc16-RedTeam</code> (~65,536 hashes, &lt;1s on CPU) and submit a Fraud Proof to claim Trophy <code>BPQ-3</code> and trigger the first live 1-tx quarantine.</p>
+            <button type="button" class="btn-primary" data-subnet-row="0x9004">Open 0x9004 Attack Kit →</button>
+          </div>
+        `;
+      } else {
+        el.innerHTML = '<div class="empty-cell">No connected chains match this filter.</div>';
+      }
       return;
     }
 
     el.innerHTML = filtered.map((s) => {
       const isHalted = s.status === 'Quarantined';
+      const isTarget = Boolean(s.isRedTeamTarget && !isHalted);
       const txUrl = txExplorerHref(s.txHash);
+      const cardCls = isHalted ? 'is-halted' : (isTarget ? 'is-redteam' : '');
+      const trophyCls = isHalted ? 'trophy-pill is-claimed' : (isTarget ? 'trophy-pill is-open' : 'trophy-pill');
+
       return `
-        <article class="subnet-card ${isHalted ? 'is-halted' : ''}" data-subnet-row="${esc(s.id)}" tabindex="0" role="button">
+        <article class="subnet-card ${cardCls}" data-subnet-row="${esc(s.id)}" tabindex="0" role="button">
           <div class="subnet-card-head">
             <div>
               <div class="subnet-card-meta">
                 <span class="mono">${esc(s.id)}</span>
                 <span>·</span>
-                <span>${esc(s.track)}</span>
+                <span>${esc(s.algFamily)}</span>
               </div>
               <h3>${esc(s.name)}</h3>
             </div>
             <span class="status-pill ${isHalted ? 'is-halted' : 'is-active'}">
               <span class="${statusDotClass(s.status)}"></span>
-              <span>${esc(isHalted ? 'Halted' : 'Active')}</span>
+              <span>${esc(isHalted ? 'Quarantined' : 'Active')}</span>
             </span>
           </div>
+          <div class="subnet-card-badges">
+            ${isTarget
+              ? `<span class="rung-pill is-target">🎯 OPEN TARGET · ${esc((s.rung || 'RUNG 0').toUpperCase())}</span>`
+              : `<span class="rung-pill is-flagship">${esc(isHalted ? 'HALTED · FRAUD PROOF' : s.track)}</span>`}
+            <span class="${trophyCls}">🏆 ${esc(s.trophyToken || 'BPQ')}</span>
+          </div>
           <p class="subnet-card-desc">${esc(s.description)}</p>
-          <div class="subnet-card-stats">
+          <div class="subnet-card-stats stats-5">
             <div>
-              <span class="stat-k">Consensus Scheme</span>
-              <span class="stat-v">${esc(s.algFamily)}</span>
+              <span class="stat-k">Live Block / Ckpts</span>
+              <span class="stat-v mono">#${num(s.liveHeight || s.finalizedHeight)} · ${num(s.checkpoints)}</span>
             </div>
             <div>
-              <span class="stat-k">Finalized / Ckpts</span>
-              <span class="stat-v mono">#${num(s.finalizedHeight)} · ${num(s.checkpoints)}</span>
+              <span class="stat-k">QC Bytes</span>
+              <span class="stat-v mono">${num(s.qcBytes)} B</span>
             </div>
             <div>
-              <span class="stat-k">Proof / Gas</span>
-              <span class="stat-v mono">${num(s.qcBytes)} B · ${num(s.verifyGas)}</span>
+              <span class="stat-k">RV64IM Gas</span>
+              <span class="stat-v mono">${num(s.measuredGas || s.verifyGas)}</span>
             </div>
             <div>
-              <span class="stat-k">Escrow Balance</span>
-              <span class="stat-v mono">${esc(s.escrowBalance || '—')}</span>
+              <span class="stat-k">Trophy / Escrow</span>
+              <span class="stat-v mono">${esc(s.trophyToken || '—')} · ${esc(s.escrowBalance || '—')}</span>
             </div>
           </div>
-          ${txUrl ? `
-            <div class="subnet-card-foot">
-              <span class="mono-meta">Latest Checkpoint Tx</span>
-              <a class="link-btn subnet-tx-link" href="${esc(txUrl)}" target="_blank" rel="noopener">${esc(shortHex(s.txHash))} ↗</a>
-            </div>
-          ` : ''}
+          <div class="subnet-card-foot">
+            <span class="mono-meta">${isTarget ? 'AI/GPU Attack Kit Ready · <1s CPU' : (txUrl ? 'Latest Checkpoint Tx' : esc(s.escrowStatus))}</span>
+            ${txUrl
+              ? `<a class="link-btn subnet-tx-link" href="${esc(txUrl)}" target="_blank" rel="noopener">${esc(shortHex(s.txHash))} ↗</a>`
+              : `<span class="link-btn">${isTarget ? 'Open Attack Kit →' : 'Inspect →'}</span>`}
+          </div>
         </article>
       `;
     }).join('');
+  }
+
+  // --- BENCHMARKS VIEW (RV64IM WIND TUNNEL) ---
+
+  function computeParetoFrontier(points) {
+    const valid = points.filter((p) => p.sigOrQcBytes > 0 && p.measuredGas > 0 && p.category !== 'canary');
+    const sorted = [...valid].sort((a, b) => a.sigOrQcBytes - b.sigOrQcBytes || a.measuredGas - b.measuredGas);
+    const frontier = [];
+    let bestGas = Infinity;
+    for (const pt of sorted) {
+      if (pt.measuredGas < bestGas) {
+        frontier.push(pt);
+        bestGas = pt.measuredGas;
+      }
+    }
+    return frontier;
+  }
+
+  function renderParetoChart(ecdsa, items) {
+    const host = $('pareto-svg-host');
+    const tooltip = $('pareto-tooltip');
+    if (!host) return;
+
+    const W = 920;
+    const H = 430;
+    const pad = { top: 28, right: 34, bottom: 54, left: 74 };
+    const plotW = W - pad.left - pad.right;
+    const plotH = H - pad.top - pad.bottom;
+
+    const xMin = Math.log10(40);
+    const xMax = Math.log10(25000);
+    const yMin = Math.log10(2000);
+    const yMax = Math.log10(25000000);
+
+    const xPos = (bytes) => {
+      const clamped = Math.max(40, Math.min(25000, Number(bytes || 40)));
+      return pad.left + ((Math.log10(clamped) - xMin) / (xMax - xMin)) * plotW;
+    };
+    const yPos = (gas) => {
+      const clamped = Math.max(2000, Math.min(25000000, Number(gas || 2000)));
+      return pad.top + plotH - ((Math.log10(clamped) - yMin) / (yMax - yMin)) * plotH;
+    };
+
+    const xTicks = [
+      [50, '50 B'], [100, '100 B'], [500, '500 B'], [1024, '1 KB'],
+      [2560, '2.5 KB'], [5120, '5 KB'], [10240, '10 KB'], [20480, '20 KB'],
+    ];
+    const yTicks = [
+      [3000, '3K'], [10000, '10K'], [50000, '50K'], [200000, '200K'],
+      [1000000, '1M'], [5000000, '5M'], [20000000, '20M'],
+    ];
+
+    const gridLines = [
+      ...xTicks.map(([val, lbl]) => {
+        const x = xPos(val).toFixed(1);
+        return `
+          <line x1="${x}" y1="${pad.top}" x2="${x}" y2="${pad.top + plotH}" stroke="#DEDAD0" stroke-width="1" />
+          <text x="${x}" y="${pad.top + plotH + 18}" text-anchor="middle" fill="#767A84" font-family="IBM Plex Mono, monospace" font-size="10.5">${lbl}</text>
+        `;
+      }),
+      ...yTicks.map(([val, lbl]) => {
+        const y = yPos(val).toFixed(1);
+        return `
+          <line x1="${pad.left}" y1="${y}" x2="${pad.left + plotW}" y2="${y}" stroke="#DEDAD0" stroke-width="1" />
+          <text x="${pad.left - 10}" y="${(Number(y) + 4).toFixed(1)}" text-anchor="end" fill="#767A84" font-family="IBM Plex Mono, monospace" font-size="10.5">${lbl}</text>
+        `;
+      }),
+    ].join('');
+
+    // ECDSA Baseline reference crosshair
+    const eX = xPos(ecdsa.sigBytes || 65).toFixed(1);
+    const eY = yPos(ecdsa.verifyGas || 3000).toFixed(1);
+    const ecdsaGuide = `
+      <line x1="${eX}" y1="${pad.top}" x2="${eX}" y2="${pad.top + plotH}" stroke="#767A84" stroke-dasharray="4 4" stroke-width="1" opacity="0.65" />
+      <line x1="${pad.left}" y1="${eY}" x2="${pad.left + plotW}" y2="${eY}" stroke="#767A84" stroke-dasharray="4 4" stroke-width="1" opacity="0.65" />
+      <circle cx="${eX}" cy="${eY}" r="5" fill="#4A4E57" stroke="#FFFFFF" stroke-width="1.5" />
+      <text x="${(Number(eX) + 9).toFixed(1)}" y="${(Number(eY) - 6).toFixed(1)}" fill="#4A4E57" font-family="IBM Plex Mono, monospace" font-size="10.5" font-weight="600">ECDSA (65 B · 3K gas)</text>
+    `;
+
+    // Pareto frontier polyline across active non-canary PQ schemes
+    const frontier = computeParetoFrontier(items);
+    const frontierPath = frontier.length >= 2
+      ? `<polyline fill="none" stroke="#0047FF" stroke-width="1.5" stroke-dasharray="5 4" opacity="0.55" points="${frontier.map((p) => `${xPos(p.sigOrQcBytes).toFixed(1)},${yPos(p.measuredGas).toFixed(1)}`).join(' ')}" />`
+      : '';
+
+    const plotItems = items.filter((p) => p.sigOrQcBytes > 0 && p.measuredGas > 0);
+    const allPoints = candidateBenchmark ? [...plotItems, candidateBenchmark] : plotItems;
+
+    const pointSvg = allPoints.map((pt, idx) => {
+      const cx = xPos(pt.sigOrQcBytes);
+      const cy = yPos(pt.measuredGas);
+      const isRightEdge = cx > W - 160;
+      const labelX = isRightEdge ? cx - 12 : cx + 11;
+      const anchor = isRightEdge ? 'end' : 'start';
+      const labelY = cy + (idx % 2 === 0 ? -7 : 13);
+
+      let marker;
+      if (pt.isCandidate) {
+        marker = `<text x="${cx.toFixed(1)}" y="${(cy + 6).toFixed(1)}" text-anchor="middle" fill="#B91C1C" font-size="19" font-weight="700">★</text>`;
+      } else if (pt.category === 'chain') {
+        marker = `<rect x="${(cx - 6).toFixed(1)}" y="${(cy - 6).toFixed(1)}" width="12" height="12" fill="#0047FF" stroke="#FFFFFF" stroke-width="1.5" />`;
+      } else if (pt.category === 'canary') {
+        marker = `<polygon points="${cx.toFixed(1)},${(cy - 7).toFixed(1)} ${(cx + 7).toFixed(1)},${cy.toFixed(1)} ${cx.toFixed(1)},${(cy + 7).toFixed(1)} ${(cx - 7).toFixed(1)},${cy.toFixed(1)}" fill="#FDF3E3" stroke="#A15C07" stroke-width="2" />`;
+      } else {
+        marker = `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="6" fill="#0F6E43" stroke="#FFFFFF" stroke-width="1.5" />`;
+      }
+
+      const shortLabel = pt.isCandidate ? `★ ${pt.name}` : pt.name.replace('Canary-', '');
+      const labelColor = pt.isCandidate ? '#B91C1C' : (pt.category === 'canary' ? '#854A04' : '#111111');
+
+      return `
+        <g class="pareto-point" data-pareto-idx="${idx}" tabindex="0" role="button" aria-label="${esc(pt.name)}: ${num(pt.sigOrQcBytes)} bytes, ${num(pt.measuredGas)} gas">
+          ${marker}
+          <text x="${labelX.toFixed(1)}" y="${labelY.toFixed(1)}" text-anchor="${anchor}" fill="${labelColor}" font-family="IBM Plex Mono, monospace" font-size="10.5" font-weight="${pt.isCandidate ? '600' : '500'}">${esc(shortLabel)}</text>
+        </g>
+      `;
+    }).join('');
+
+    host.innerHTML = `
+      <svg id="pareto-svg" class="pareto-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Pareto scatter chart of Proof/Signature Bytes versus RV64IM Verification Gas">
+        <rect x="${pad.left}" y="${pad.top}" width="${plotW}" height="${plotH}" fill="#FFFFFF" stroke="#111111" stroke-width="1" />
+        ${gridLines}
+        ${ecdsaGuide}
+        ${frontierPath}
+        ${pointSvg}
+        <text x="${(pad.left + plotW / 2).toFixed(1)}" y="${H - 12}" text-anchor="middle" fill="#4A4E57" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="600">PROOF / SIGNATURE SIZE (BYTES · LOG SCALE)</text>
+        <text x="18" y="${(pad.top + plotH / 2).toFixed(1)}" text-anchor="middle" transform="rotate(-90 18 ${(pad.top + plotH / 2).toFixed(1)})" fill="#4A4E57" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="600">MEASURED RV64IM GAS (LOG SCALE)</text>
+      </svg>
+    `;
+
+    // Bind hover & click handlers cleanly
+    const wrap = $('pareto-chart-wrap');
+    host.querySelectorAll('.pareto-point').forEach((g) => {
+      const idx = Number(g.dataset.paretoIdx);
+      const pt = allPoints[idx];
+      if (!pt) return;
+
+      const showTip = (evt) => {
+        if (!tooltip || !wrap) return;
+        const gasMult = (pt.measuredGas / (ecdsa.verifyGas || 3000)).toFixed(0);
+        const sizeMult = (pt.sigOrQcBytes / (ecdsa.sigBytes || 65)).toFixed(1);
+        tooltip.hidden = false;
+        tooltip.innerHTML = `
+          <div class="pareto-tooltip-title">${pt.isCandidate ? '★ ' : ''}${esc(pt.name)} <span style="color:#A8A69E">(${esc(pt.id)})</span></div>
+          <div class="pareto-tooltip-grid">
+            <span>Category</span><span>${esc(pt.categoryLabel)}</span>
+            <span>PubKey</span><span>${num(pt.pkBytes)} B</span>
+            <span>Sig / QC</span><span>${num(pt.sigOrQcBytes)} B</span>
+            <span>Verifier Bin</span><span>${pt.verifierBinBytes ? num(pt.verifierBinBytes) + ' B' : 'Native'}</span>
+            <span>Measured Gas</span><span>${num(pt.measuredGas)}</span>
+            <span>vs. ECDSA</span><span>${num(gasMult)}× gas · ${sizeMult}× B</span>
+            <span>Trophy</span><span>🏆 ${esc(pt.trophyToken || '—')}</span>
+          </div>
+        `;
+        const rect = wrap.getBoundingClientRect();
+        const ptRect = g.getBoundingClientRect();
+        const relX = (evt?.clientX ? evt.clientX - rect.left : ptRect.left - rect.left) + 14;
+        const relY = (evt?.clientY ? evt.clientY - rect.top : ptRect.top - rect.top) - 12;
+        tooltip.style.left = `${Math.max(8, Math.min(rect.width - 260, relX))}px`;
+        tooltip.style.top = `${Math.max(8, Math.min(rect.height - 150, relY))}px`;
+      };
+
+      g.addEventListener('mouseenter', showTip);
+      g.addEventListener('mousemove', showTip);
+      g.addEventListener('focus', () => showTip(null));
+      g.addEventListener('mouseleave', () => { if (tooltip) tooltip.hidden = true; });
+      g.addEventListener('blur', () => { if (tooltip) tooltip.hidden = true; });
+      g.addEventListener('click', () => {
+        if (pt.isCandidate) {
+          toast(`★ ${pt.name}: ${num(pt.measuredGas)} gas · ${num(pt.sigOrQcBytes)} B`);
+          return;
+        }
+        if (pt.isChain) guard(() => showSubnetDrawer(pt.id));
+        else guard(() => showSchemeDrawer(pt.id));
+      });
+    });
+  }
+
+  function renderBenchmarks() {
+    const { ecdsaBaseline, items } = Network.getBenchmarks();
+    renderMiniBenchmarkPreview();
+    renderParetoChart(ecdsaBaseline, items);
+
+    const tableEl = $('benchmark-table');
+    if (!tableEl) return;
+
+    const allRows = candidateBenchmark ? [candidateBenchmark, ...items] : [...items];
+    const filtered = allRows.filter((item) => {
+      if (activeBenchFilter === 'all') return true;
+      if (item.isCandidate) return true;
+      return item.category === activeBenchFilter;
+    });
+
+    const dir = benchSortDir === 'asc' ? 1 : -1;
+    const sorted = [...filtered].sort((a, b) => {
+      const av = benchSortKey === 'vsEcdsa' ? a.measuredGas / (ecdsaBaseline.verifyGas || 3000) : a[benchSortKey];
+      const bv = benchSortKey === 'vsEcdsa' ? b.measuredGas / (ecdsaBaseline.verifyGas || 3000) : b[benchSortKey];
+      if (typeof av === 'string' || typeof bv === 'string') {
+        return String(av || '').localeCompare(String(bv || '')) * dir;
+      }
+      return (Number(av || 0) - Number(bv || 0)) * dir;
+    });
+
+    const arrow = (key) => (benchSortKey === key ? (benchSortDir === 'asc' ? ' ▲' : ' ▼') : '');
+    const thCls = (key, isNum = true) => `sort-th${isNum ? ' num-col' : ''}${benchSortKey === key ? ' is-sorted' : ''}`;
+
+    tableEl.innerHTML = `
+      <table>
+        <thead>
+          <tr>
+            <th class="${thCls('name', false)}" data-bench-sort="name">Scheme / Chain${arrow('name')}</th>
+            <th>Category</th>
+            <th class="${thCls('pkBytes')}" data-bench-sort="pkBytes">PubKey (B)${arrow('pkBytes')}</th>
+            <th class="${thCls('sigOrQcBytes')}" data-bench-sort="sigOrQcBytes">Sig / QC (B)${arrow('sigOrQcBytes')}</th>
+            <th class="${thCls('verifierBinBytes')}" data-bench-sort="verifierBinBytes">Verifier Bin (B)${arrow('verifierBinBytes')}</th>
+            <th class="${thCls('measuredGas')}" data-bench-sort="measuredGas">Measured Gas${arrow('measuredGas')}</th>
+            <th class="${thCls('vsEcdsa')}" data-bench-sort="vsEcdsa">vs. ECDSA${arrow('vsEcdsa')}</th>
+            <th class="${thCls('survivedBlocks')}" data-bench-sort="survivedBlocks">Survived${arrow('survivedBlocks')}</th>
+            <th class="${thCls('trophyToken', false)}" data-bench-sort="trophyToken">Trophy${arrow('trophyToken')}</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${sorted.map((r) => {
+            const gasMult = (Number(r.measuredGas || 0) / (ecdsaBaseline.verifyGas || 3000)).toFixed(0);
+            const sizeMult = (Number(r.sigOrQcBytes || 0) / (ecdsaBaseline.sigBytes || 65)).toFixed(1);
+            const rowAttr = r.isCandidate
+              ? ''
+              : (r.isChain ? `data-subnet-row="${esc(r.id)}"` : `data-scheme-row="${esc(r.id)}"`);
+            const catTag = r.isCandidate
+              ? '<span class="rung-pill is-target">★ Candidate</span>'
+              : (r.category === 'canary'
+                ? '<span class="tier-tag canary">Canary Target</span>'
+                : (r.category === 'chain'
+                  ? '<span class="tier-tag anchor">Consensus Chain</span>'
+                  : '<span class="tier-tag">Account Cipher</span>'));
+            return `
+              <tr class="${r.isCandidate ? '' : 'clickable-row'}" ${rowAttr}>
+                <td>
+                  <div class="suite-cell">
+                    <span class="suite-name">${r.isCandidate ? '★ ' : ''}${esc(r.name)}</span>
+                    <span class="suite-sub">${esc(r.id)} · ${esc(r.family || r.categoryLabel)}</span>
+                  </div>
+                </td>
+                <td>${catTag}</td>
+                <td class="num-col">${num(r.pkBytes)}</td>
+                <td class="num-col">${num(r.sigOrQcBytes)}</td>
+                <td class="num-col">${r.verifierBinBytes ? num(r.verifierBinBytes) : 'Native'}</td>
+                <td class="num-col">${num(r.measuredGas)}</td>
+                <td class="num-col">
+                  <div class="escrow-cell">
+                    <span>${num(gasMult)}× gas</span>
+                    <span class="suite-sub">${sizeMult}× sig size</span>
+                  </div>
+                </td>
+                <td class="num-col">${num(r.survivedBlocks)} blk</td>
+                <td><span class="trophy-pill ${r.category === 'canary' ? 'is-open' : ''}">🏆 ${esc(r.trophyToken || '—')}</span></td>
+              </tr>
+            `;
+          }).join('')}
+        </tbody>
+      </table>
+    `;
   }
 
   async function refresh() {
@@ -614,6 +1231,7 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
           renderSubnets();
           renderActivityFeed();
           renderLedger();
+          renderBenchmarks();
           renderBlocksList(lastBlocks);
           renderTransactionsTable(
             'recent-transactions',
@@ -631,10 +1249,102 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
     return refreshInFlight;
   }
 
-  function showDrawer(kicker, title, rows, extraHtml = '') {
+  // --- AI AGENT PROMPT BUILDER & TARGET INSPECTOR DRAWER ---
+
+  async function buildAndCopyAiAgentPrompt(targetId) {
+    const bundle = await Network.fetchTargetBundle(targetId);
+    const isChain = bundle.type === 'consensus-chain' || String(targetId).toLowerCase().startsWith('0x9');
+    const prompt = [
+      `# BunkerNet Red-Team Target Mission: ${bundle.name} (${bundle.targetId})`,
+      `- Trophy Token: ${bundle.trophyToken || 'BPQ-N'} (verifiable on-chain proof-of-kill; sponsor: ${bundle.sponsor || 'BunkerNet Red-Team Fund'})`,
+      `- Target Type: ${isChain ? 'Consensus Chain (1-tx Fraud Proof on LightClientRegistry)' : 'Account Cipher (Commit-Reveal on BountyVault 0x670002)'}`,
+      `- Hub RPC: ${bundle.hubRpc || Network.endpoints.rpc} (Chain ID 4691)`,
+      `- Target Bundle JSON: ${Network.getTargetBundleUrl(bundle.targetId)}`,
+      `- Verifier RV64IM Binary: ${bundle.verifierBinUrl || Network.getTargetVerifierUrl(bundle.targetId)}`,
+      bundle.attackStarterUrl ? `- Starter Python Script: ${bundle.attackStarterUrl}` : null,
+      '',
+      '## Objective',
+      isChain
+        ? `Forge two conflicting 128-byte CheckpointHeaders at the same (subnetId=${bundle.targetId}, height) with different blockHash values such that both pass VerifyQC on the RV64IM verifier.`
+        : `Find a valid EUF-CMA forgery (or collision) against ${bundle.name} (${bundle.targetId}) that passes RV64IM Sandbox 0x67000C verification.`,
+      '',
+      '## Witness Encoding Specification',
+      bundle.witnessSpec || 'Fetch bundle.json for exact byte offsets and verification vectors.',
+      '',
+      '## Step-by-Step Instructions for Your Autonomous Agent',
+      `1. Fetch the full target bundle: curl -sL ${Network.getTargetBundleUrl(bundle.targetId)} > bundle.json`,
+      `2. Download verifier bytecode: curl -sL ${Network.getTargetVerifierUrl(bundle.targetId)} -o verifier.bin`,
+      isChain && String(bundle.targetId).toLowerCase() === '0x9004'
+        ? `3. Run the 30-second starter script: curl -sL ${Network.getAttackScriptUrl('0x9004')} | python3`
+        : '3. Analyze the verifier / parameters, recover the forgery witness locally, and verify via eth_call against Sandbox 0x67000C.',
+      `4. Submit on-chain via ${bundle.submissionMethod || 'BunkerNet Hub'} to claim Trophy ${bundle.trophyToken || 'BPQ-N'}.`,
+    ].filter((line) => line !== null).join('\n');
+
+    await copyText(prompt, `Copied AI Agent Prompt for ${bundle.name} (${bundle.trophyToken || bundle.targetId})!`);
+  }
+
+  function showFraudProofModal(subnetId) {
+    const s = Network.getSubnets().find((x) => x.id.toLowerCase() === String(subnetId || '').toLowerCase());
+    if (!s) throw new Error('Connected chain not found.');
+    const registryAddr = Network.meta?.contracts?.lightClientRegistry || Network.meta?.lightClientRegistry || '<LIGHT_CLIENT_REGISTRY_ADDR>';
+    const hubRpc = Network.endpoints.rpc;
+    const starterCmd = `curl -sL ${Network.getAttackScriptUrl(s.id)} | python3`;
+    const castCmd = `cast send ${registryAddr} \\
+  "submitFraudProof(uint32,bytes,bytes,bytes,bytes)" \\
+  ${s.subnetId} $HEADER_A_HEX $QC_A_HEX $HEADER_B_HEX $QC_B_HEX \\
+  --rpc-url ${hubRpc} --private-key $SOLVER_PRIVATE_KEY`;
+
+    $('fp-kicker').textContent = `1-TX FRAUD PROOF · ${s.id} · TROPHY ${s.trophyToken || 'BPQ-3'}`;
+    $('fp-title').textContent = `Quarantine ${s.name}`;
+    $('fp-body').innerHTML = `
+      <div class="drawer-trophy-hero">
+        <div class="drawer-trophy-top">
+          <span class="trophy-pill is-open">🏆 ${esc(s.trophyToken || 'BPQ-3')} PROOF-OF-KILL</span>
+          <span class="mono-meta">${esc(s.offchainGrant || 'Sponsor Grant')}</span>
+        </div>
+        <div class="drawer-trophy-sub">Submitting two conflicting 128-byte checkpoint headers at the same height with valid QCs halts <code>${esc(s.id)}</code> in 1 transaction and transfers <code>${esc(s.trophyToken || 'BPQ-3')}</code> to your solver address.</div>
+      </div>
+
+      <div>
+        <div class="panel-head">
+          <h2>1. Run 30-Second Starter Script (CPU / AI)</h2>
+          <button type="button" class="btn-ghost-sm" data-copy="fp-starter-cmd">Copy</button>
+        </div>
+        <pre id="fp-starter-cmd">${esc(starterCmd)}</pre>
+      </div>
+
+      <div>
+        <div class="panel-head">
+          <h2>2. Conflicting-Header Witness Layout</h2>
+        </div>
+        <div class="witness-spec-box">
+          <div class="witness-spec-title">CheckpointHeader (128 bytes) · HeaderA vs HeaderB</div>
+          <div>[0..32) committeeRoot | [32..36) subnetId (${esc(s.id)}) | [36..44) height (IDENTICAL) | [44..52) round | [52..84) blockHash (DISTINCT: A != B) | [84..116) outboxRoot | [116..124) bitmap | [124..128) qcLen || qcBytes</div>
+        </div>
+      </div>
+
+      <div>
+        <div class="panel-head">
+          <h2>3. Submit 1-Tx Fraud Proof via Foundry</h2>
+          <button type="button" class="btn-ghost-sm" data-copy="fp-cast-cmd">Copy cast</button>
+        </div>
+        <pre id="fp-cast-cmd">${esc(castCmd)}</pre>
+      </div>
+
+      <div class="btn-row">
+        <a class="btn-secondary" href="${esc(Network.getTargetBundleUrl(s.id))}" target="_blank" rel="noopener">⬇ Target Bundle (.json)</a>
+        <a class="btn-secondary" href="${esc(Network.getTargetVerifierUrl(s.id))}" target="_blank" rel="noopener">⬇ Verifier (.bin)</a>
+        <button type="button" class="btn-primary" data-ai-prompt="${esc(s.id)}">🤖 Copy AI Agent Prompt</button>
+      </div>
+    `;
+    openDialog('fraud-proof-modal');
+  }
+
+  function showDrawer(kicker, title, rows, topHtml = '', extraHtml = '') {
     $('detail-kicker').textContent = kicker;
     $('detail-title').textContent = title;
     $('detail-content').innerHTML = `
+      ${topHtml}
       <dl class="drawer-dl">
         ${rows.map(([k, v]) => `
           <div class="drawer-row">
@@ -655,16 +1365,32 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
     const rpcDisplay = s.rpcPath
       ? (/^https?:\/\//i.test(s.rpcPath) ? s.rpcPath : `${Network.endpoints.api}${s.rpcPath}`)
       : '—';
+
+    const topHtml = `
+      <div class="drawer-trophy-hero">
+        <div class="drawer-trophy-top">
+          <span class="trophy-pill ${s.isRedTeamTarget ? 'is-open' : ''}">🏆 Trophy: ${esc(s.trophyToken || 'BPQ-0')}</span>
+          <a class="link-btn" href="${esc(s.redeemUrl || '#')}" target="_blank" rel="noopener">Sponsor Redemption ↗</a>
+        </div>
+        <div class="drawer-trophy-sub"><strong>${esc(s.sponsor || 'BunkerNet Research')}</strong> · ${esc(s.offchainGrant || 'Off-chain sponsor grant upon verified break')}</div>
+      </div>
+      <div class="drawer-kit-bar">
+        <a class="btn-ghost-sm" href="${esc(Network.getTargetBundleUrl(s.id))}" target="_blank" rel="noopener">⬇ Target Bundle (.json)</a>
+        <a class="btn-ghost-sm" href="${esc(Network.getTargetVerifierUrl(s.id))}" target="_blank" rel="noopener">⬇ Verifier (.bin)</a>
+        <button type="button" class="btn-secondary" data-ai-prompt="${esc(s.id)}">🤖 Copy AI Agent Prompt</button>
+        <button type="button" class="btn-primary" data-fraud-proof="${esc(s.id)}">⚔ Submit Fraud Proof</button>
+      </div>
+    `;
+
     const rows = [
       ['Chain ID', `${s.id} (${s.subnetId})`],
-      ['Name', s.name],
+      ['Trophy Token', `${s.trophyToken || '—'} (${s.rung || s.track})`],
       ['Algorithm Family', s.algFamily],
       ['Status', s.status],
-      ['Participation Track', s.track],
       ['Live / Finalized Height', `#${num(s.liveHeight || s.finalizedHeight)} / #${num(s.finalizedHeight)} (${num(s.checkpoints)} checkpoints)`],
-      ['RV64IM VerifyQC Binary', s.verifyQCBinBytes ? `${num(s.verifyQCBinBytes)} bytes` : '—'],
+      ['RV64IM VerifyQC Binary', s.verifierBinBytes ? `${num(s.verifierBinBytes)} bytes` : '—'],
       ['Measured QC Size', `${num(s.qcBytes)} bytes`],
-      ['Measured Verify Gas', `${num(s.verifyGas)} gas`],
+      ['Measured Verify Gas', `${num(s.measuredGas || s.verifyGas)} gas`],
       ['Committee Quorum', s.quorum],
       ['Escrow Balance', s.escrowBalance || '—'],
       ['Escrow Firewall', s.escrowStatus],
@@ -675,7 +1401,7 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
     const extraHtml = txUrl
       ? `<div class="btn-row"><a class="btn-primary" href="${esc(txUrl)}" target="_blank" rel="noopener">Open Latest Tx in Blockscout ↗</a></div>`
       : '';
-    showDrawer('CONNECTED CHAIN INSPECTOR', s.name, rows, extraHtml);
+    showDrawer('CONNECTED CHAIN & TARGET KIT', s.name, rows, topHtml, extraHtml);
   }
 
   function showSchemeDrawer(id) {
@@ -683,31 +1409,47 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
     if (!s) throw new Error('Cipher suite not found.');
     const pre = Network.precompiles;
     const txUrl = txExplorerHref(s.txHash);
+
+    const topHtml = `
+      <div class="drawer-trophy-hero">
+        <div class="drawer-trophy-top">
+          <span class="trophy-pill ${s.isRedTeamTarget ? 'is-open' : ''}">🏆 Trophy: ${esc(s.trophyToken || 'BPQ')}</span>
+          <a class="link-btn" href="${esc(s.redeemUrl || '#')}" target="_blank" rel="noopener">Sponsor Redemption ↗</a>
+        </div>
+        <div class="drawer-trophy-sub"><strong>${esc(s.sponsor || 'BunkerNet Research')}</strong> · ${esc(s.offchainGrant || 'Off-chain sponsor grant upon verified proof-of-kill')}</div>
+      </div>
+      <div class="drawer-kit-bar">
+        <a class="btn-ghost-sm" href="${esc(Network.getTargetBundleUrl(s.id))}" target="_blank" rel="noopener">⬇ Target Bundle (.json)</a>
+        <a class="btn-ghost-sm" href="${esc(Network.getTargetVerifierUrl(s.id))}" target="_blank" rel="noopener">⬇ Verifier (.bin)</a>
+        <button type="button" class="btn-secondary" data-ai-prompt="${esc(s.id)}">🤖 Copy AI Agent Prompt</button>
+        <button type="button" class="btn-primary" data-hunt="${esc(s.id)}">⚔ Submit Break Proof</button>
+      </div>
+    `;
+
     const rows = [
       ['Scheme ID', `${s.id} (${s.schemeId})`],
+      ['Trophy / Rung', `${s.trophyToken || '—'} · ${s.rung || s.tier}`],
       ['Family', s.family || s.kindLabel],
-      ['Tier', s.tier],
       ['Status', s.status],
-      ['Verification Gas Limit', `${num(s.gas)} gas`],
-      ['Challenge Escrow', s.vaultId ? `Vault #${s.vaultId} · ${num(s.bounty)} ${ESCROW_UNIT} (zero value)` : `${num(s.bounty)} ${ESCROW_UNIT} (zero value)`],
-      ...(s.shieldPool || s.swordPool ? [['Shield / Sword Escrow', `${num(s.shieldPool || 0)} / ${num(s.swordPool || 0)} ${ESCROW_UNIT}`]] : []),
+      ['Measured Verify Gas', `${num(s.measuredGas || s.gas)} gas (Max limit: ${num(s.maxVerifyGas || s.gas)})`],
+      ['Verifier Binary', s.verifierBinBytes ? `${num(s.verifierBinBytes)} bytes` : 'Native precompile'],
+      ['Key / Sig Bounds', `pk ${s.pubKeyMinBytes}..${s.pubKeyMaxBytes} B · sig <= ${num(s.sigMaxBytes)} B`],
+      ['Survived Blocks', `${num(s.survivedBlocks || 0)} blocks`],
+      ['Witness Encoding', s.witnessSpec || 'EUF-CMA standard witness'],
       ['CodeHash', s.codeHash],
-      ['Key / Sig Bounds', `pk ${s.pubKeyMinBytes}..${s.pubKeyMaxBytes}B · sig <= ${s.sigMaxBytes}B`],
       ['CipherRegistry', pre.cipherRegistry],
       ['BountyVault', pre.bountyVault],
-      ['Survived Blocks', num(s.survivedBlocks || 0)],
       ['Metadata URI', s.metadataURI || '—'],
-      ['Settlement Note', BPQ.escrowFootnote],
+      ['Trophy Settlement', BPQ.escrowFootnote],
     ];
 
     const actionsHtml = `
       <div class="btn-row">
-        <button type="button" class="btn-primary" data-test-drive="${esc(s.id)}">Test-Drive in Signer Lab</button>
-        <button type="button" class="btn-secondary" data-hunt="${esc(s.id)}">Challenge via Commit-Reveal</button>
+        <button type="button" class="btn-secondary" data-test-drive="${esc(s.id)}">Test-Drive in Signer Lab</button>
         ${txUrl ? `<a class="btn-ghost-sm" href="${esc(txUrl)}" target="_blank" rel="noopener">Blockscout Tx ↗</a>` : ''}
       </div>
     `;
-    showDrawer('CIPHER & CHALLENGE INSPECTOR', s.name, rows, actionsHtml);
+    showDrawer('RED-TEAM TARGET & CIPHER INSPECTOR', s.name, rows, topHtml, actionsHtml);
   }
 
   async function showBlockDrawer(n) {
@@ -752,11 +1494,12 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
       ['Consensus', blk.consensus],
       ['XMSS Epoch / Leaf', `Epoch ${num(blk.xmssEpoch)} · Leaf ${num(blk.xmssLeaf)}`],
       ['Transactions', String(blk.txCount)],
-    ], extraHtml);
+    ], '', extraHtml);
   }
 
   async function showTxDrawer(hash) {
-    let tx = lastTxs.find((t) => String(t.hash || '').toLowerCase() === String(hash).toLowerCase())
+    let tx = walletSessionTxs.find((t) => String(t.hash || '').toLowerCase() === String(hash).toLowerCase())
+      || lastTxs.find((t) => String(t.hash || '').toLowerCase() === String(hash).toLowerCase())
       || Network.getActivity().find((t) => String(t.hash || '').toLowerCase() === String(hash).toLowerCase());
     if (!tx && Network.mode === 'live' && Network.rpcOnline) {
       const raw = await Network.rpc('eth_getTransactionByHash', [hash]);
@@ -793,10 +1536,31 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
       ['Block', `#${num(tx.blockNumber)}`],
       ['Gas Used', num(tx.gasUsed || 0)],
       ['Status', tx.status || 'Finalized'],
-    ], extraHtml);
+    ], '', extraHtml);
   }
 
-  function renderTrace(steps) {
+  function renderTrace(steps, tx = null) {
+    const banner = $('trace-tx-banner');
+    if (banner) {
+      const txHash = tx?.hash || '';
+      const validHash = /^0x[0-9a-fA-F]{64}$/.test(txHash) && txHash !== '0x' + '00'.repeat(32);
+      const href = validHash ? txExplorerHref(txHash) : '';
+      if (validHash) {
+        banner.hidden = false;
+        banner.innerHTML = `
+          <div>
+            <strong>Confirmed ${esc(opLabel(tx.kind))}</strong>
+            <span class="mono-meta"> · Block #${num(tx.blockNumber || 0)}</span>
+          </div>
+          ${href
+            ? `<a class="link-btn" href="${esc(href)}" target="_blank" rel="noopener">${esc(shortHex(txHash))} ↗</a>`
+            : `<span class="mono-meta">${esc(shortHex(txHash))}</span>`}
+        `;
+      } else {
+        banner.hidden = true;
+      }
+    }
+
     $('execution-trace').innerHTML = steps.map(([title, detail]) => `
       <li class="trace-step">
         <div class="trace-title">${esc(title)}</div>
@@ -809,6 +1573,22 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
     await guard(async () => {
       if (kind === 'faucet' && Network.mode === 'live' && Wallet.account) {
         const res = await Network.requestFaucet(Wallet.account.address, 'hub');
+        const faucetTx = {
+          hash: res.txHash || '',
+          from: '0x000000000000000000000000000000000000F0C7',
+          to: Wallet.account.address,
+          kind: 'faucet',
+          scheme: Wallet.account.scheme,
+          cipherName: 'BPQ Faucet',
+          value: '50',
+          blockNumber: res.blockNumber || Network.snapshot?.height || 0,
+          timestamp: Date.now(),
+          status: 'Finalized',
+          gasUsed: 21000,
+          source: 'LIVE TESTNET',
+        };
+        if (faucetTx.hash) walletSessionTxs.unshift(faucetTx);
+        renderTrace(Wallet.trace(faucetTx, { pubKeyHex: Wallet.account.pubKeyHex, signerKind: 'Faucet Relayer (50 BPQ)' }), faucetTx);
         await refresh();
         toast(res.message || 'Sent 50 BPQ to your smart account.');
         return;
@@ -816,7 +1596,10 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
       const result = kind === 'deploy'
         ? await Wallet.create($('wallet-cipher').value)
         : await Wallet.execute(kind, data);
-      renderTrace(result.trace);
+      if (result.tx && result.tx.hash && result.tx.hash !== '0x' + '00'.repeat(32)) {
+        walletSessionTxs.unshift(result.tx);
+      }
+      renderTrace(result.trace, result.tx);
       await refresh();
       toast(Network.mode === 'live' ? 'Transaction confirmed on Live Testnet.' : 'Operation finalized in Offline Sandbox.');
     }, btn);
@@ -854,11 +1637,81 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
       }
       return bytes;
     }
-    const base = new TextEncoder().encode(`RV64IM:${name || 'cipher'}`);
-    const padLen = Math.max(32, Math.ceil(base.length / 4) * 4);
+    const base = new TextEncoder().encode(`RV64IM:${name || 'cipher'}:bunkernet-wind-tunnel`);
+    const padLen = Math.max(4096, Math.ceil(base.length / 4) * 4);
     const out = new Uint8Array(padLen);
     out.set(base);
     return out;
+  }
+
+  async function runCandidateBenchmark(useSample = false) {
+    const name = useSample ? 'Sample-LatticeMQ-v1' : ($('bench-cand-name').value.trim() || 'My-PQ-Scheme-v1');
+    const pkBytes = useSample ? 64 : Math.max(0, Number($('bench-cand-pk').value || 64));
+    const sigBytes = useSample ? 1152 : Math.max(16, Number($('bench-cand-sig').value || 1280));
+    if (useSample) {
+      if ($('bench-cand-name')) $('bench-cand-name').value = name;
+      if ($('bench-cand-pk')) $('bench-cand-pk').value = String(pkBytes);
+      if ($('bench-cand-sig')) $('bench-cand-sig').value = String(sigBytes);
+    }
+
+    const code = useSample
+      ? await readBinaryOrSample(null, name)
+      : await readBinaryOrSample($('bench-cand-file'), name);
+
+    const res = await Network.probeSandbox({
+      codeBytes: code,
+      kind: 1,
+      pkBytes: new Uint8Array(Math.min(pkBytes, 512)).fill(0xaa),
+      inputBytes: new TextEncoder().encode('bunkerpq-wind-tunnel-probe'),
+      sigBytes: new Uint8Array(Math.min(sigBytes, 512)).fill(0x55),
+      maxGas: 15000000n,
+    });
+
+    const { ecdsaBaseline, items } = Network.getBenchmarks();
+    const measuredGas = Number(res.gasUsed || 260000);
+    candidateBenchmark = {
+      id: 'CANDIDATE',
+      name,
+      family: `Custom RV64IM (${res.mode})`,
+      category: 'cipher',
+      categoryLabel: 'Your Candidate',
+      pkBytes,
+      sigOrQcBytes: sigBytes,
+      verifierBinBytes: code.length,
+      measuredGas,
+      survivedBlocks: 0,
+      trophyToken: 'NEW BPQ-N',
+      status: 'Probed',
+      isChain: false,
+      isCandidate: true,
+    };
+
+    const totalCount = items.length + 1;
+    const gasRank = items.filter((i) => Number(i.measuredGas || Infinity) < measuredGas).length + 1;
+    const sizeRank = items.filter((i) => Number(i.sigOrQcBytes || Infinity) < sigBytes).length + 1;
+    const gasMult = (measuredGas / (ecdsaBaseline.verifyGas || 3000)).toFixed(0);
+
+    const box = $('bench-cand-result');
+    if (box) {
+      box.hidden = false;
+      box.innerHTML = `
+        <div class="bench-cand-metrics">
+          <div>
+            <strong>★ ${esc(name)} plotted on Pareto Chart</strong>
+            <span class="rank-badge">Gas Rank #${gasRank} / ${totalCount}</span>
+            <span class="rank-badge">Size Rank #${sizeRank} / ${totalCount}</span>
+          </div>
+          <div class="mono-meta">
+            [${esc(res.mode)}] Measured Gas: <strong>${num(measuredGas)}</strong> (${num(gasMult)}× ECDSA) ·
+            Sig: <strong>${num(sigBytes)} B</strong> · Bin: <strong>${num(code.length)} B</strong> · ${esc(res.negativeCheck)}
+          </div>
+        </div>
+        <button type="button" id="bench-register-cand" class="btn-primary">Register &amp; Mint BPQ-N Trophy →</button>
+      `;
+    }
+
+    renderBenchmarks();
+    toast(`Plotted ★ ${name} (${num(measuredGas)} gas · Rank #${gasRank}/${totalCount}) on Pareto chart!`);
   }
 
   function wireEvents() {
@@ -869,13 +1722,83 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
     });
 
     document.addEventListener('click', (e) => {
-      if (e.target.closest('a.subnet-tx-link') || e.target.closest('a.inline-ext')) {
+      if (e.target.closest('a.subnet-tx-link') || e.target.closest('a.inline-ext') || e.target.closest('a.grant-link')) {
         return;
       }
 
       const closeBtn = e.target.closest('[data-close]');
       if (closeBtn) {
         closeBtn.closest('dialog')?.close();
+        return;
+      }
+
+      const termTab = e.target.closest('[data-term-tab]');
+      if (termTab) {
+        activeTermTab = termTab.dataset.termTab;
+        renderQuickTerminal();
+        return;
+      }
+
+      const actFilter = e.target.closest('[data-activity-filter]');
+      if (actFilter) {
+        activeActivityFilter = actFilter.dataset.activityFilter;
+        document.querySelectorAll('[data-activity-filter]').forEach((b) => {
+          const active = b === actFilter;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        renderActivityFeed();
+        return;
+      }
+
+      const benchFilter = e.target.closest('[data-bench-filter]');
+      if (benchFilter) {
+        activeBenchFilter = benchFilter.dataset.benchFilter;
+        document.querySelectorAll('[data-bench-filter]').forEach((b) => {
+          const active = b === benchFilter;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-selected', active ? 'true' : 'false');
+        });
+        renderBenchmarks();
+        return;
+      }
+
+      const benchSort = e.target.closest('[data-bench-sort]');
+      if (benchSort) {
+        const key = benchSort.dataset.benchSort;
+        if (benchSortKey === key) {
+          benchSortDir = benchSortDir === 'asc' ? 'desc' : 'asc';
+        } else {
+          benchSortKey = key;
+          benchSortDir = 'asc';
+        }
+        renderBenchmarks();
+        return;
+      }
+
+      if (e.target.closest('#bench-register-cand')) {
+        if (candidateBenchmark) {
+          $('cipher-name').value = candidateBenchmark.name;
+          $('cipher-pk-bytes').value = String(candidateBenchmark.pkBytes);
+          $('cipher-sig-bytes').value = String(candidateBenchmark.sigOrQcBytes);
+          $('cipher-max-gas').value = String(Math.max(500000, candidateBenchmark.measuredGas * 2));
+        }
+        $('sandbox-probe-result').hidden = true;
+        openDialog('register-modal');
+        return;
+      }
+
+      const aiPromptBtn = e.target.closest('[data-ai-prompt]');
+      if (aiPromptBtn) {
+        guard(() => buildAndCopyAiAgentPrompt(aiPromptBtn.dataset.aiPrompt), aiPromptBtn);
+        return;
+      }
+
+      const fraudProofBtn = e.target.closest('[data-fraud-proof]');
+      if (fraudProofBtn) {
+        const sid = fraudProofBtn.dataset.fraudProof;
+        $('detail-drawer')?.close();
+        guard(() => showFraudProofModal(sid));
         return;
       }
 
@@ -908,7 +1831,7 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
         const sid = testDriveBtn.dataset.testDrive;
         selectedWalletCipher = sid;
         $('detail-drawer').close();
-        setSelectOptions('wallet-cipher', sid);
+        setWalletCipherOptions(sid);
         if (globalThis.location) globalThis.location.hash = '#wallet';
         route();
         toast(`Selected ${sid} in Signer Lab.`);
@@ -919,7 +1842,7 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
       if (huntBtn) {
         const sid = huntBtn.dataset.hunt;
         $('detail-drawer').close();
-        setSelectOptions('break-scheme', sid);
+        setBreakSchemeOptions(sid);
         openDialog('break-modal');
         return;
       }
@@ -928,10 +1851,7 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
       if (copyBtn) {
         guard(async () => {
           const txt = $(copyBtn.dataset.copy)?.textContent || '';
-          if (globalThis.navigator?.clipboard?.writeText) {
-            await globalThis.navigator.clipboard.writeText(txt);
-          }
-          toast('Copied to clipboard.');
+          await copyText(txt);
         });
         return;
       }
@@ -961,6 +1881,49 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
         guard(() => showTxDrawer(hash));
       }
     });
+
+    // Hero Quick-Try Terminal Copy
+    const qtCopy = $('quick-term-copy');
+    if (qtCopy) {
+      qtCopy.onclick = () => guard(async () => {
+        const txt = $('quick-term-cmd')?.textContent || '';
+        await copyText(txt, 'Command copied to clipboard.');
+        qtCopy.textContent = 'Copied!';
+        setTimeout(() => { qtCopy.textContent = 'Copy'; }, 1800);
+      });
+    }
+
+    // Benchmarks 5-Second Candidate Sandbox
+    const benchForm = $('bench-candidate-form');
+    if (benchForm) {
+      benchForm.onsubmit = (e) => {
+        e.preventDefault();
+        guard(() => runCandidateBenchmark(false), $('bench-probe-submit'));
+      };
+    }
+    const benchSampleBtn = $('bench-sample-btn');
+    if (benchSampleBtn) {
+      benchSampleBtn.onclick = () => guard(() => runCandidateBenchmark(true), benchSampleBtn);
+    }
+
+    // Break modal scheme change updates Witness Encoding Spec
+    const breakSchemeSel = $('break-scheme');
+    if (breakSchemeSel) {
+      breakSchemeSel.onchange = () => updateBreakWitnessSpec();
+    }
+
+    // Signer Lab CLI card quick-switch back to ABC-WOTS-w16
+    const cliSwitchBtn = $('cli-switch-wots');
+    if (cliSwitchBtn) {
+      cliSwitchBtn.onclick = () => {
+        const def = Wallet.getDefaultBrowserSuite();
+        if (def) {
+          selectedWalletCipher = def.id;
+          setWalletCipherOptions(def.id);
+          toast(`Selected ${def.name} (${def.id}) for in-browser signing.`);
+        }
+      };
+    }
 
     // Home Test Gas Faucet
     const faucetUseBtn = $('faucet-use-wallet');
@@ -1035,7 +1998,10 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
       $('sandbox-probe-result').hidden = true;
       openDialog('register-modal');
     };
-    $('open-break').onclick = () => openDialog('break-modal');
+    $('open-break').onclick = () => {
+      setBreakSchemeOptions();
+      openDialog('break-modal');
+    };
 
     $('probe-sandbox-btn').onclick = (e) => guard(async () => {
       const code = await readBinaryOrSample($('cipher-file'), $('cipher-name').value.trim());
@@ -1046,7 +2012,7 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
       const res = await Network.probeSandbox({
         codeBytes: code,
         kind,
-        pkBytes: new Uint8Array(pkLen).fill(0xaa),
+        pkBytes: new Uint8Array(Math.min(pkLen, 512)).fill(0xaa),
         inputBytes: new TextEncoder().encode('bunkerpq-sandbox-probe'),
         sigBytes: new Uint8Array(Math.min(sigLen, 256)).fill(0x55),
         maxGas,
@@ -1068,7 +2034,7 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
         const codeHash = bytesToHex(keccak256(bytes), true);
 
         if (Network.mode === 'live') {
-          throw new Error('Live 0x670001 registration requires a wallet signer (MetaMask). Switch to Offline Sandbox to test instant registration.');
+          throw new Error('Live 0x670001 registration requires a wallet signer (MetaMask or bunkernet-cli). Switch to Offline Sandbox to test instant registration.');
         }
         const entry = Sandbox.register({
           name,
@@ -1078,11 +2044,13 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
           pkMax: pkBytes,
           sigMax: sigBytes,
           maxGas,
+          measuredGas: candidateBenchmark?.name === name ? candidateBenchmark.measuredGas : maxGas,
+          verifierBinBytes: bytes.length,
           metadataURI: `name=${name}`,
         });
         $('register-modal').close();
         await refresh();
-        toast(`Registered ${entry.name} (${entry.id}). Available in Signer Lab.`);
+        toast(`Registered ${entry.name} (${entry.id} · ${entry.trophyToken}). Available in Red-Team Arena & Benchmarks.`);
       }, e.submitter);
     };
 
@@ -1100,7 +2068,7 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
       e.preventDefault();
       guard(async () => {
         if (Network.mode === 'live') {
-          throw new Error('Live 0x670002 commitBreak requires a wallet transaction. Switch to Offline Sandbox to test commit-reveal locally.');
+          throw new Error('Live 0x670002 commitBreak requires a wallet transaction (cast send or bunkernet-cli). Switch to Offline Sandbox to test commit-reveal locally.');
         }
         const proofBytes = parseProofInput($('break-proof').value);
         const saltHex = normalizeSaltHex($('break-salt').value);
@@ -1118,15 +2086,16 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
       const proofBytes = parseProofInput($('break-proof').value);
       const saltHex = normalizeSaltHex($('break-salt').value);
       const revealed = Sandbox.reveal(activeCommit.id, proofBytes, saltHex);
-      $('commit-status').textContent = `Revealed ${shortHex(revealed.id)}. Vault state updated in sandbox.`;
+      $('commit-status').textContent = `Revealed ${shortHex(revealed.id)}. Trophy transferred & vault state updated in sandbox.`;
       activeCommit = null;
       $('reveal-button').disabled = true;
       await refresh();
-      toast('Break proof revealed.');
+      toast('Break proof revealed — Trophy claimed!');
     }, e.currentTarget);
 
     $('wallet-cipher').onchange = (e) => {
       selectedWalletCipher = e.target.value;
+      updateCliSignerCard();
     };
     $('create-account').onclick = (e) => runWalletAction('deploy', {}, e.currentTarget);
     $('faucet').onclick = (e) => runWalletAction('faucet', {}, e.currentTarget);
@@ -1142,16 +2111,14 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
     }, e.currentTarget);
     $('reset-account').onclick = () => {
       selectedWalletCipher = '';
+      walletSessionTxs = [];
       Wallet.reset();
       renderWallet();
       toast('Cleared local smart account.');
     };
     $('copy-address').onclick = () => guard(async () => {
       if (!Wallet.account) throw new Error('Create an account first.');
-      if (globalThis.navigator?.clipboard?.writeText) {
-        await globalThis.navigator.clipboard.writeText(Wallet.account.address);
-      }
-      toast('Address copied.');
+      await copyText(Wallet.account.address, 'Address copied.');
     });
 
     $('transfer-form').onsubmit = (e) => {
@@ -1175,6 +2142,7 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
       guard(async () => {
         const q = $('search-input').value.trim();
         if (/^\d+$/.test(q)) return showBlockDrawer(Number(q));
+        if (/^0x9[\da-f]{3}$/i.test(q)) return showSubnetDrawer(q);
         if (/^0x[\da-f]{4}$/i.test(q)) return showSchemeDrawer(q);
         if (/^0x[\da-f]{64}$/i.test(q)) return showTxDrawer(q);
         if (/^0x[\da-f]{40}$/i.test(q)) {
@@ -1187,19 +2155,19 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
             ['Address', q],
             ['Test Gas Balance', `${formatTestGas(BigInt(balHex || '0x0'), 4)} ${GAS_UNIT} (zero value)`],
             ['Mode', Network.mode === 'live' ? 'LIVE TESTNET' : 'OFFLINE SANDBOX'],
-          ], extra);
+          ], '', extra);
         }
-        throw new Error('Enter a block height, 0x tx hash, 0x address, or 4-digit scheme ID.');
+        throw new Error('Enter a block height, 0x tx hash, 0x address, or 4-digit chain/scheme ID.');
       }, e.submitter);
     };
   }
 
   async function bootstrap() {
     wireEvents();
+    renderQuickTerminal();
     updateDynamicLinksAndDocs();
     route();
     await refresh();
-    // Auto-connect to live /api/network and /rpc on load; falls back to Offline Sandbox only if unreachable.
     await Network.connect(BPQ.endpoints.rpc);
     await refresh();
     setInterval(() => {

@@ -58,6 +58,9 @@ func newAPIServer(stack *bunkerStack) *apiServer {
 	mux.HandleFunc("/", a.withCORS(a.handleRoot))
 	mux.HandleFunc("/api/health", a.withCORS(a.handleHealth))
 	mux.HandleFunc("/api/network", a.withCORS(a.handleNetwork))
+	mux.HandleFunc("/api/targets", a.withCORS(a.handleTargets))
+	mux.HandleFunc("/api/targets/", a.withCORS(a.handleTargetSubroute))
+	mux.HandleFunc("/api/benchmarks", a.withCORS(a.handleBenchmarks))
 	mux.HandleFunc("/api/faucet", a.withCORS(a.handleFaucet))
 	mux.HandleFunc("/api/relay-cipher-tx", a.withCORS(a.handleRelayCipherTx))
 	mux.HandleFunc("/rpc", a.withCORS(a.makeRPCProxy(func() string { return a.stack.hub.rpcURL })))
@@ -164,41 +167,52 @@ func (a *apiServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 type liveSuitePayload struct {
-	ID              string `json:"id"`
-	SchemeID        uint16 `json:"schemeId"`
-	Name            string `json:"name"`
-	Family          string `json:"family"`
-	Kind            uint8  `json:"kind"`
-	KindLabel       string `json:"kindLabel"`
-	TierCode        uint8  `json:"tierCode"`
-	Tier            string `json:"tier"`
-	Gas             uint64 `json:"gas"`
-	MaxVerifyGas    uint64 `json:"maxVerifyGas"`
-	Bounty          uint64 `json:"bounty"`
-	BountyRau       string `json:"bountyRau"`
-	Status          string `json:"status"`
-	PubKeyMinBytes  uint32 `json:"pubKeyMinBytes"`
-	PubKeyMaxBytes  uint32 `json:"pubKeyMaxBytes"`
-	SigMaxBytes     uint32 `json:"sigMaxBytes"`
-	CodeHash        string `json:"codeHash"`
-	MetadataURI     string `json:"metadataURI"`
-	RegisteredBlock uint64 `json:"registeredBlock"`
-	SurvivedBlocks  uint64 `json:"survivedBlocks"`
-	VaultID         uint64 `json:"vaultId,omitempty"`
+	ID               string `json:"id"`
+	SchemeID         uint16 `json:"schemeId"`
+	Name             string `json:"name"`
+	Family           string `json:"family"`
+	Kind             uint8  `json:"kind"`
+	KindLabel        string `json:"kindLabel"`
+	TierCode         uint8  `json:"tierCode"`
+	Tier             string `json:"tier"`
+	Gas              uint64 `json:"gas"`
+	MeasuredGas      uint64 `json:"measuredGas"`
+	MaxVerifyGas     uint64 `json:"maxVerifyGas"`
+	VerifierBinBytes int    `json:"verifierBinBytes"`
+	Bounty           uint64 `json:"bounty"`
+	BountyBpq        uint64 `json:"bountyBpq"`
+	BountyRau        string `json:"bountyRau"`
+	Status           string `json:"status"`
+	PubKeyMinBytes   uint32 `json:"pubKeyMinBytes"`
+	PubKeyMaxBytes   uint32 `json:"pubKeyMaxBytes"`
+	SigMaxBytes      uint32 `json:"sigMaxBytes"`
+	CodeHash         string `json:"codeHash"`
+	MetadataURI      string `json:"metadataURI"`
+	RegisteredBlock  uint64 `json:"registeredBlock"`
+	SurvivedBlocks   uint64 `json:"survivedBlocks"`
+	VaultID          uint64 `json:"vaultId,omitempty"`
+	TrophyToken      string `json:"trophyToken"`
+	Sponsor          string `json:"sponsor"`
+	OffchainGrant    string `json:"offchainGrant"`
+	RedeemURL        string `json:"redeemUrl"`
+	IsRedTeamTarget  bool   `json:"isRedTeamTarget"`
+	Rung             string `json:"rung"`
 }
 
 type liveVaultPayload struct {
-	VaultID        uint64 `json:"vaultId"`
-	SchemeID       uint16 `json:"schemeId"`
-	Mode           uint8  `json:"mode"`
-	Status         uint8  `json:"status"`
-	StatusLabel    string `json:"statusLabel"`
-	BountyBalance  string `json:"bountyBalance"`
-	BountyIotx     uint64 `json:"bountyIotx"`
-	CreatedBlock   uint64 `json:"createdBlock"`
-	LockUntilBlock uint64 `json:"lockUntilBlock"`
-	Winner         string `json:"winner"`
-	CorpusURI      string `json:"corpusURI"`
+	VaultID         uint64 `json:"vaultId"`
+	SchemeID        uint16 `json:"schemeId"`
+	Mode            uint8  `json:"mode"`
+	Status          uint8  `json:"status"`
+	StatusLabel     string `json:"statusLabel"`
+	BountyBalance   string `json:"bountyBalance"`
+	BountyIotx      uint64 `json:"bountyIotx"`
+	BountyBpq       uint64 `json:"bountyBpq"`
+	CreatedBlock    uint64 `json:"createdBlock"`
+	LockUntilBlock  uint64 `json:"lockUntilBlock"`
+	Winner          string `json:"winner"`
+	ChallengePubKey string `json:"challengePubKey,omitempty"`
+	CorpusURI       string `json:"corpusURI"`
 }
 
 type liveSubnetPayload struct {
@@ -214,22 +228,50 @@ type liveSubnetPayload struct {
 	ThresholdDen           uint16 `json:"thresholdDen"`
 	TargetBlockMs          uint32 `json:"targetBlockMs"`
 	FinalizedHeight        uint64 `json:"finalizedHeight"`
+	LiveHeight             uint64 `json:"liveHeight"`
+	CheckpointSeq          uint64 `json:"checkpointSeq"`
 	Checkpoints            uint64 `json:"checkpoints"`
+	SurvivedBlocks         uint64 `json:"survivedBlocks"`
 	LastVerifyGas          uint64 `json:"lastVerifyGas"`
+	MeasuredGas            uint64 `json:"measuredGas"`
+	MaxVerifyGas           uint64 `json:"maxVerifyGas"`
 	VerifyGas              uint64 `json:"verifyGas"`
 	QCBytes                uint32 `json:"qcBytes"`
 	AvgQCBytes             uint64 `json:"avgQCBytes"`
 	VerifyQCBinBytes       int    `json:"verifyQCBinBytes"`
+	VerifierBinBytes       int    `json:"verifierBinBytes"`
 	Bounty                 uint64 `json:"bounty"`
+	BountyBpq              uint64 `json:"bountyBpq"`
 	BountyRau              string `json:"bountyRau"`
 	EscrowBalance          string `json:"escrowBalance"`
 	EscrowBalanceIotx      string `json:"escrowBalanceIotx"`
+	EscrowBalanceBpq       string `json:"escrowBalanceBpq"`
 	LatestCheckpointTxHash string `json:"latestCheckpointTxHash"`
 	RegisterTxHash         string `json:"registerTxHash"`
 	VerifierCodeHash       string `json:"verifierCodeHash"`
 	CommitteeRoot          string `json:"committeeRoot"`
 	LastCheckpointTime     uint64 `json:"lastCheckpointTime"`
 	FraudProver            string `json:"fraudProver"`
+	TrophyToken            string `json:"trophyToken"`
+	Sponsor                string `json:"sponsor"`
+	OffchainGrant          string `json:"offchainGrant"`
+	RedeemURL              string `json:"redeemUrl"`
+	IsRedTeamTarget        bool   `json:"isRedTeamTarget"`
+	Rung                   string `json:"rung"`
+}
+
+type networkSnapshot struct {
+	HubHeight        uint64
+	Subnet9001Height uint64
+	Subnet9002Height uint64
+	Bootstrapped     bool
+	Contracts        DeployedContracts
+	Actors           PublicActors
+	Suites           []liveSuitePayload
+	Vaults           []liveVaultPayload
+	Subnets          []liveSubnetPayload
+	BootstrapTxs     map[string]string
+	RecentActivity   []ActivityItem
 }
 
 func (a *apiServer) handleNetwork(w http.ResponseWriter, r *http.Request) {
@@ -321,7 +363,7 @@ func formatIotx(rau *big.Int) string {
 	return whole.String() + "." + frac
 }
 
-func (a *apiServer) buildNetworkPayload(ctx context.Context, r *http.Request) (map[string]any, error) {
+func (a *apiServer) collectNetworkSnapshot(ctx context.Context, _ *http.Request) (*networkSnapshot, error) {
 	hub := a.stack.hub.client
 	snap := a.stack.state.Snapshot()
 
@@ -384,18 +426,24 @@ func (a *apiServer) buildNetworkPayload(ctx context.Context, r *http.Request) (m
 			bStr = vr.BountyBalance.String()
 			bIotx = new(big.Int).Div(vr.BountyBalance, unit.ConvertIotxToRau(1)).Uint64()
 		}
+		pkHex := ""
+		if len(vr.ChallengePubKey) > 0 {
+			pkHex = "0x" + hex.EncodeToString(vr.ChallengePubKey)
+		}
 		vp := liveVaultPayload{
-			VaultID:        vr.VaultId,
-			SchemeID:       vr.SchemeId,
-			Mode:           vr.Mode,
-			Status:         vr.Status,
-			StatusLabel:    vaultStatusLabel(vr.Status),
-			BountyBalance:  bStr,
-			BountyIotx:     bIotx,
-			CreatedBlock:   vr.CreatedBlock,
-			LockUntilBlock: vr.LockUntilBlock,
-			Winner:         vr.Winner.Hex(),
-			CorpusURI:      vr.CorpusURI,
+			VaultID:         vr.VaultId,
+			SchemeID:        vr.SchemeId,
+			Mode:            vr.Mode,
+			Status:          vr.Status,
+			StatusLabel:     vaultStatusLabel(vr.Status),
+			BountyBalance:   bStr,
+			BountyIotx:      bIotx,
+			BountyBpq:       bIotx,
+			CreatedBlock:    vr.CreatedBlock,
+			LockUntilBlock:  vr.LockUntilBlock,
+			Winner:          vr.Winner.Hex(),
+			ChallengePubKey: pkHex,
+			CorpusURI:       vr.CorpusURI,
 		}
 		vaults = append(vaults, vp)
 		if _, exists := vaultByScheme[vr.SchemeId]; !exists {
@@ -477,28 +525,55 @@ func (a *apiServer) buildNetworkPayload(ctx context.Context, r *http.Request) (m
 				status = "Broken"
 			}
 		}
+		// Fix survivedBlocks for active schemes when registeredBlock == 0 or vault isn't tracking exposure.
+		if status == "Active" && survived == 0 {
+			survived = hubH
+		}
+
+		var measuredGas uint64
+		var binBytes int
+		if a.stack.cipherBench != nil {
+			if entry, ok := a.stack.cipherBench.byScheme[sr.SchemeId]; ok {
+				measuredGas = entry.MeasuredGas
+				binBytes = entry.VerifierBinBytes
+			}
+		}
+		if measuredGas == 0 {
+			measuredGas = sr.MaxVerifyGas
+		}
+		tm := suiteTrophyMeta(sr.SchemeId)
+
 		return liveSuitePayload{
-			ID:              fmt.Sprintf("0x%04x", sr.SchemeId),
-			SchemeID:        sr.SchemeId,
-			Name:            name,
-			Family:          family,
-			Kind:            sr.Kind,
-			KindLabel:       kindLabel,
-			TierCode:        sr.Tier,
-			Tier:            tierLabel(sr.Tier),
-			Gas:             sr.MaxVerifyGas,
-			MaxVerifyGas:    sr.MaxVerifyGas,
-			Bounty:          bountyIotx,
-			BountyRau:       bountyRau,
-			Status:          status,
-			PubKeyMinBytes:  sr.PubKeyMinBytes,
-			PubKeyMaxBytes:  sr.PubKeyMaxBytes,
-			SigMaxBytes:     sr.SigMaxBytes,
-			CodeHash:        common.Hash(sr.CodeHash).Hex(),
-			MetadataURI:     sr.MetadataURI,
-			RegisteredBlock: sr.RegisteredBlock,
-			SurvivedBlocks:  survived,
-			VaultID:         vaultID,
+			ID:               fmt.Sprintf("0x%04x", sr.SchemeId),
+			SchemeID:         sr.SchemeId,
+			Name:             name,
+			Family:           family,
+			Kind:             sr.Kind,
+			KindLabel:        kindLabel,
+			TierCode:         sr.Tier,
+			Tier:             tierLabel(sr.Tier),
+			Gas:              sr.MaxVerifyGas,
+			MeasuredGas:      measuredGas,
+			MaxVerifyGas:     sr.MaxVerifyGas,
+			VerifierBinBytes: binBytes,
+			Bounty:           bountyIotx,
+			BountyBpq:        bountyIotx,
+			BountyRau:        bountyRau,
+			Status:           status,
+			PubKeyMinBytes:   sr.PubKeyMinBytes,
+			PubKeyMaxBytes:   sr.PubKeyMaxBytes,
+			SigMaxBytes:      sr.SigMaxBytes,
+			CodeHash:         common.Hash(sr.CodeHash).Hex(),
+			MetadataURI:      sr.MetadataURI,
+			RegisteredBlock:  sr.RegisteredBlock,
+			SurvivedBlocks:   survived,
+			VaultID:          vaultID,
+			TrophyToken:      tm.TrophyToken,
+			Sponsor:          tm.Sponsor,
+			OffchainGrant:    tm.OffchainGrant,
+			RedeemURL:        tm.RedeemURL,
+			IsRedTeamTarget:  tm.IsRedTeamTarget,
+			Rung:             tm.Rung,
 		}, true
 	}
 
@@ -507,25 +582,37 @@ func (a *apiServer) buildNetworkPayload(ctx context.Context, r *http.Request) (m
 		suites = append(suites, s0012)
 	}
 	// Native FIPS-204 ML-DSA-65 (0x0002) available via 0x64000B precompile
+	tm0002 := suiteTrophyMeta(0x0002)
 	suites = append(suites, liveSuitePayload{
-		ID:             "0x0002",
-		SchemeID:       0x0002,
-		Name:           "ML-DSA-65",
-		Family:         "Module-Lattice (FIPS 204 Native 0x64000B)",
-		Kind:           1,
-		KindLabel:      "Signature",
-		TierCode:       4,
-		Tier:           "Anchor",
-		Gas:            150000,
-		MaxVerifyGas:   150000,
-		Bounty:         0,
-		BountyRau:      "0",
-		Status:         "Active",
-		PubKeyMinBytes: 1952,
-		PubKeyMaxBytes: 1952,
-		SigMaxBytes:    3309,
-		CodeHash:       common.Hash{}.Hex(),
-		MetadataURI:    "native:ML-DSA-65#fips204",
+		ID:               "0x0002",
+		SchemeID:         0x0002,
+		Name:             "ML-DSA-65",
+		Family:           "Module-Lattice (FIPS 204 Native 0x64000B)",
+		Kind:             1,
+		KindLabel:        "Signature",
+		TierCode:         4,
+		Tier:             "Anchor",
+		Gas:              150000,
+		MeasuredGas:      150000,
+		MaxVerifyGas:     150000,
+		VerifierBinBytes: 0,
+		Bounty:           0,
+		BountyBpq:        0,
+		BountyRau:        "0",
+		Status:           "Active",
+		PubKeyMinBytes:   1952,
+		PubKeyMaxBytes:   1952,
+		SigMaxBytes:      3309,
+		CodeHash:         common.Hash{}.Hex(),
+		MetadataURI:      "native:ML-DSA-65#fips204",
+		RegisteredBlock:  0,
+		SurvivedBlocks:   hubH,
+		TrophyToken:      tm0002.TrophyToken,
+		Sponsor:          tm0002.Sponsor,
+		OffchainGrant:    tm0002.OffchainGrant,
+		RedeemURL:        tm0002.RedeemURL,
+		IsRedTeamTarget:  tm0002.IsRedTeamTarget,
+		Rung:             tm0002.Rung,
 	})
 	// Community RV64IM Arena schemes (0x8000+)
 	for sid := uint16(0x8000); sid <= 0x8050; sid++ {
@@ -562,19 +649,72 @@ func (a *apiServer) buildNetworkPayload(ctx context.Context, r *http.Request) (m
 				}
 				var track, desc, regTx, latestTx string
 				var binBytes int
+				var verifiedBlk uint64
 				if sm, ok := snap.Subnets[e.SubnetID]; ok {
 					track = sm.Track
 					desc = sm.Description
 					regTx = sm.RegisterTxHash
 					latestTx = sm.LatestCheckpointTxHash
 					binBytes = sm.VerifyQCBinBytes
+					verifiedBlk = sm.VerifiedBlockHeight
 				}
+				if binBytes == 0 {
+					switch e.SubnetID {
+					case 0x9001:
+						binBytes = len(a.stack.cmqPlugin.Info().VerifyQCBin)
+					case 0x9002:
+						binBytes = len(a.stack.alicePlugin.Info().VerifyQCBin)
+					case 0x9003:
+						binBytes = len(a.stack.bobPlugin.Info().VerifyQCBin)
+					case 0x9004:
+						binBytes = len(a.stack.canaryPlugin.Info().VerifyQCBin)
+					}
+				}
+				var maxVerifyGas uint64 = 20_000_000
+				switch e.SubnetID {
+				case 0x9001:
+					maxVerifyGas = a.stack.cmqPlugin.Info().MaxVerifyGas
+				case 0x9002:
+					maxVerifyGas = a.stack.alicePlugin.Info().MaxVerifyGas
+				case 0x9003:
+					maxVerifyGas = a.stack.bobPlugin.Info().MaxVerifyGas
+				case 0x9004:
+					maxVerifyGas = a.stack.canaryPlugin.Info().MaxVerifyGas
+				}
+
+				// Consistently report actual verified chain block height as finalizedHeight
+				// and live chain tip as liveHeight for both 0x9001 and 0x9002.
+				finalizedH := e.FinalizedHeight
+				liveH := e.FinalizedHeight
+				checkpointSeq := e.TotalCheckpoints
+				switch e.SubnetID {
+				case 0x9001:
+					liveH = s9001H
+				case 0x9002:
+					liveH = s9002H
+					checkpointSeq = e.FinalizedHeight // on-chain LightClientRegistry height is the XMSS leaf seq
+					if verifiedBlk == 0 {
+						verifiedBlk = parseSubnetBlkFromActivity(snap.RecentActivity, "0x9002")
+					}
+					if verifiedBlk > 0 {
+						finalizedH = verifiedBlk
+					}
+				}
+
+				survived := hubH
+				if statusUI == "Quarantined" {
+					survived = e.QuarantinedHeight
+				}
+
 				bountyIotx := uint64(0)
 				bountyRau := "0"
 				if e.BountyBalance != nil {
 					bountyRau = e.BountyBalance.String()
 					bountyIotx = new(big.Int).Div(e.BountyBalance, unit.ConvertIotxToRau(1)).Uint64()
 				}
+				escrowFmt := formatIotx(escrow)
+				tm := subnetTrophyMeta(e.SubnetID)
+
 				subnets = append(subnets, liveSubnetPayload{
 					ID:                     fmt.Sprintf("0x%04x", e.SubnetID),
 					SubnetID:               e.SubnetID,
@@ -587,26 +727,61 @@ func (a *apiServer) buildNetworkPayload(ctx context.Context, r *http.Request) (m
 					ThresholdNum:           e.ThresholdNum,
 					ThresholdDen:           e.ThresholdDen,
 					TargetBlockMs:          e.TargetBlockMs,
-					FinalizedHeight:        e.FinalizedHeight,
+					FinalizedHeight:        finalizedH,
+					LiveHeight:             liveH,
+					CheckpointSeq:          checkpointSeq,
 					Checkpoints:            e.TotalCheckpoints,
+					SurvivedBlocks:         survived,
 					LastVerifyGas:          e.LastVerifyGas,
+					MeasuredGas:            e.LastVerifyGas,
+					MaxVerifyGas:           maxVerifyGas,
 					VerifyGas:              e.LastVerifyGas,
 					QCBytes:                e.LastQCBytes,
 					AvgQCBytes:             e.AvgQCBytes,
 					VerifyQCBinBytes:       binBytes,
+					VerifierBinBytes:       binBytes,
 					Bounty:                 bountyIotx,
+					BountyBpq:              bountyIotx,
 					BountyRau:              bountyRau,
 					EscrowBalance:          escrow.String(),
-					EscrowBalanceIotx:      formatIotx(escrow),
+					EscrowBalanceIotx:      escrowFmt,
+					EscrowBalanceBpq:       escrowFmt,
 					LatestCheckpointTxHash: latestTx,
 					RegisterTxHash:         regTx,
 					VerifierCodeHash:       e.VerifierCodeHash.Hex(),
 					CommitteeRoot:          e.CommitteeRoot.Hex(),
 					LastCheckpointTime:     e.LastCheckpointTime,
 					FraudProver:            e.FraudProver.Hex(),
+					TrophyToken:            tm.TrophyToken,
+					Sponsor:                tm.Sponsor,
+					OffchainGrant:          tm.OffchainGrant,
+					RedeemURL:              tm.RedeemURL,
+					IsRedTeamTarget:        tm.IsRedTeamTarget,
+					Rung:                   tm.Rung,
 				})
 			}
 		}
+	}
+
+	return &networkSnapshot{
+		HubHeight:        hubH,
+		Subnet9001Height: s9001H,
+		Subnet9002Height: s9002H,
+		Bootstrapped:     snap.Bootstrapped,
+		Contracts:        snap.Contracts,
+		Actors:           snap.Actors,
+		Suites:           suites,
+		Vaults:           vaults,
+		Subnets:          subnets,
+		BootstrapTxs:     snap.BootstrapTxs,
+		RecentActivity:   snap.RecentActivity,
+	}, nil
+}
+
+func (a *apiServer) buildNetworkPayload(ctx context.Context, r *http.Request) (map[string]any, error) {
+	ns, err := a.collectNetworkSnapshot(ctx, r)
+	if err != nil {
+		return nil, err
 	}
 
 	host := a.stack.cfg.PublicHost
@@ -640,15 +815,15 @@ func (a *apiServer) buildNetworkPayload(ctx context.Context, r *http.Request) (m
 		"chainId":               4691,
 		"evmChainId":            4691,
 		"nativeChainId":         3,
-		"hubHeight":             hubH,
-		"subnet9001Height":      s9001H,
-		"subnet9002Height":      s9002H,
+		"hubHeight":             ns.HubHeight,
+		"subnet9001Height":      ns.Subnet9001Height,
+		"subnet9002Height":      ns.Subnet9002Height,
 		"blockIntervalSec":      a.stack.cfg.BlockInterval.Seconds(),
 		"checkpointIntervalSec": a.stack.cfg.CheckpointInterval.Seconds(),
 		"uptimeSec":             int64(time.Since(a.stack.startedAt).Seconds()),
-		"bootstrapped":          snap.Bootstrapped,
+		"bootstrapped":          ns.Bootstrapped,
 		"relayerEnabled":        true,
-		"cipherAccountFactory":  snap.Contracts.CipherAccountFactory,
+		"cipherAccountFactory":  ns.Contracts.CipherAccountFactory,
 		"rpcUrls":               rpcURLs,
 		"precompiles": map[string]string{
 			"cipherRegistry": bunkernet.AddrCipherRegistry.Hex(),
@@ -657,14 +832,14 @@ func (a *apiServer) buildNetworkPayload(ctx context.Context, r *http.Request) (m
 			"pqVerifier":     bunkernet.AddrPQVerifier.Hex(),
 			"burnSink":       bunkernet.AddrBurnSink.Hex(),
 		},
-		"contracts":      snap.Contracts,
-		"actors":         snap.Actors,
-		"suites":         suites,
-		"schemes":        suites,
-		"vaults":         vaults,
-		"subnets":        subnets,
-		"bootstrapTxs":   snap.BootstrapTxs,
-		"recentActivity": snap.RecentActivity,
+		"contracts":      ns.Contracts,
+		"actors":         ns.Actors,
+		"suites":         ns.Suites,
+		"schemes":        ns.Suites,
+		"vaults":         ns.Vaults,
+		"subnets":        ns.Subnets,
+		"bootstrapTxs":   ns.BootstrapTxs,
+		"recentActivity": ns.RecentActivity,
 	}, nil
 }
 

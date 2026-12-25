@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#F7F6F2">
-  <meta name="description" content="BunkerNet — Independent zero-value post-quantum hub where any chain can connect in with pluggable consensus and open cryptanalysis.">
-  <title>bunkerpq — Post-Quantum Hub &amp; Connected Chains</title>
+  <meta name="description" content="BunkerNet — Post-quantum developer hub, AI/GPU red-team arena with BPQ-N proof-of-kill trophies, and RV64IM verifier benchmark wind tunnel.">
+  <title>bunkerpq — Post-Quantum Hub, Red-Team Arena &amp; RV64IM Benchmarks</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet">
@@ -28,10 +28,11 @@
 
       <nav class="nav" aria-label="Primary navigation">
         <a href="#arena" data-route="arena">Hub &amp; Chains</a>
-        <a href="#ciphers" data-route="ciphers">Account Ciphers</a>
+        <a href="#ciphers" data-route="ciphers">Red-Team Arena</a>
+        <a href="#benchmarks" data-route="benchmarks">Benchmarks</a>
         <a href="#wallet" data-route="wallet">Signer Lab</a>
         <a href="#developers" data-route="developers">Developers</a>
-        <a id="nav-block-explorer" href="/explorer/" target="_blank" rel="noopener">Block Explorer ↗</a>
+        <a id="nav-block-explorer" href="https://explorer.bunkerpq.ai" target="_blank" rel="noopener">Explorer ↗</a>
       </nav>
 
       <button id="network-button" class="ticker-btn" type="button" title="Configure RPC / Network Mode">
@@ -45,17 +46,51 @@
   </header>
 
   <main id="main">
-    <!-- HUB & CHAINS (DEFAULT HOME VIEW) -->
+    <!-- 01. HUB & CHAINS (DEFAULT HOME VIEW) -->
     <section id="view-arena" class="view">
       <div class="editorial-header">
         <div class="editorial-copy">
-          <div class="kicker">01 / POST-QUANTUM HUB &amp; PEER CHAINS · CHAIN 4691</div>
+          <div class="kicker">01 / POST-QUANTUM HUB · RED-TEAM ARENA · RV64IM WIND TUNNEL · CHAIN 4691</div>
           <h1>A post-quantum hub where any chain can connect in</h1>
-          <p class="lead">BunkerNet is an independent, zero-value post-quantum R&amp;D network. Teams bring their own chains and consensus signatures, connect to one shared Hub without a hard fork, and isolate failures behind an escrow firewall.</p>
+          <p class="lead">BunkerNet is an independent, zero-value post-quantum R&amp;D network. Teams connect consensus chains without a hard fork, verify signatures inside a deterministic RV64IM sandbox, and put their schemes on the line for verifiable <code>BPQ-N</code> proof-of-kill trophies.</p>
+
+          <!-- 3-PILLAR DEVELOPER STRIP -->
+          <div class="pillar-strip" aria-label="Core developer workflows">
+            <a class="pillar-pill" href="#developers">
+              <span class="pillar-num">01</span>
+              <span>Connect Your Chain</span>
+            </a>
+            <a class="pillar-pill is-redteam" href="#ciphers">
+              <span class="pillar-num">02</span>
+              <span>Hunt BPQ-N Trophies (AI/GPU)</span>
+            </a>
+            <a class="pillar-pill" href="#benchmarks">
+              <span class="pillar-num">03</span>
+              <span>Benchmark RV64IM Verifiers</span>
+            </a>
+          </div>
+
+          <!-- INSTANT QUICK-TRY TERMINAL -->
+          <div class="quick-terminal" aria-label="Instant Quick-Try CLI">
+            <div class="qt-header">
+              <div class="qt-tabs" role="tablist" aria-label="Quick-try commands">
+                <button type="button" class="qt-tab active" role="tab" aria-selected="true" data-term-tab="redteam">🎯 30s Red-Team (CPU/AI)</button>
+                <button type="button" class="qt-tab" role="tab" aria-selected="false" data-term-tab="benchmarks">📊 Live Benchmarks (CLI)</button>
+                <button type="button" class="qt-tab" role="tab" aria-selected="false" data-term-tab="connect">🔌 Connect a Chain</button>
+              </div>
+              <button type="button" id="quick-term-copy" class="qt-copy-btn">Copy</button>
+            </div>
+            <div class="qt-body">
+              <span class="qt-prompt" aria-hidden="true">$</span>
+              <code id="quick-term-cmd">curl -sL https://bunkerpq.ai/api/targets/0x9004/attack.py | python3</code>
+            </div>
+          </div>
+
           <div class="hero-links">
-            <a class="btn-primary" href="#developers">Connect Your Chain →</a>
-            <a class="btn-secondary" href="#faucet-panel" id="jump-faucet">Test Gas Faucet</a>
-            <a class="btn-ghost-sm" href="https://github.com/iotexproject/iips/blob/master/iip-67.md" target="_blank" rel="noopener">Specification (IIP-67) ↗</a>
+            <a class="btn-primary" href="#ciphers">Enter Red-Team Arena →</a>
+            <a class="btn-secondary" href="#benchmarks">Open Wind Tunnel</a>
+            <a class="btn-ghost-sm" href="#faucet-panel" id="jump-faucet">50 BPQ Faucet</a>
+            <a class="btn-ghost-sm" href="https://github.com/iotexproject/iips/blob/master/iip-67.md" target="_blank" rel="noopener">IIP-67 Spec ↗</a>
           </div>
         </div>
 
@@ -85,15 +120,15 @@
             <span class="rail-val" id="kpi-suites">—</span>
           </div>
           <div class="rail-row">
-            <span class="rail-key">Challenge Escrow</span>
+            <span class="rail-key">Open Trophies</span>
             <span class="rail-val" id="kpi-bounty">—</span>
           </div>
-          <p class="rail-note">Zero-value test fuel (BPQ) · isolated from production chains</p>
+          <p class="rail-note">Zero-value BPQ test fuel · verifiable BPQ-N proof-of-kill trophies</p>
         </aside>
       </div>
 
-      <!-- CONNECTED CHAINS DIRECTORY (THE MAIN STAGE) -->
-      <section class="ledger-section" aria-label="Connected Chains">
+      <!-- 2. CONNECTED CHAINS DIRECTORY -->
+      <section class="ledger-section" id="connected-chains-section" aria-label="Connected Chains">
         <div class="section-bar">
           <h2>Connected Chains</h2>
           <span class="mono-meta" id="subnets-live-meta">LIVE HUB REGISTRY · POLLING EVERY 10S</span>
@@ -106,24 +141,111 @@
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-subnet-tab="Quarantined">Halted / Quarantined</button>
           </div>
           <div class="toolbar-actions">
+            <a class="btn-secondary" href="#ciphers">Red-Team Trophies</a>
             <a class="btn-primary" href="#developers">+ Connect a Chain</a>
           </div>
         </div>
 
         <div id="subnets-cards" class="subnet-directory"></div>
-        <p class="ledger-footnote"><sup>†</sup> Live chain heights, checkpoint counts, verification gas, and escrow balances hydrated from <code>/api/network</code>. Click any chain card to inspect full parameters or open its latest checkpoint transaction in Blockscout.</p>
+        <p class="ledger-footnote"><sup>†</sup> Live heights, checkpoints, QC sizes, RV64IM gas, and <code>BPQ-N</code> trophies hydrated from <code>/api/network</code>. Click any chain card to inspect its verifier bundle, download bytecode, or launch an AI/GPU red-team prompt.</p>
       </section>
 
-      <!-- LIVE RECENT ON-CHAIN ACTIVITY -->
-      <section class="concepts-section" id="live-activity-section" aria-label="Recent On-Chain Activity">
-        <div class="section-bar">
-          <h2>Recent On-Chain Activity</h2>
-          <span class="mono-meta">CHECKPOINTS · CROSS-CIPHER · PQ-ICM TRANSFERS</span>
+      <!-- 3. MINI BENCHMARK PREVIEW BANNER -->
+      <section class="bench-preview-banner" aria-label="RV64IM Benchmark Preview">
+        <div class="bench-preview-copy">
+          <div class="kicker">RV64IM PERFORMANCE WIND TUNNEL · LIVE METERED GAS VS. PROOF SIZE</div>
+          <p id="bench-preview-summary">Compare PQ Chains &amp; Ciphers: <strong>CompactMQ 2.3 KB (5.36M gas)</strong> vs <strong>WOTS-Quorum 6.7 KB (10.85M gas)</strong> vs <strong>ABC-WOTS 2.1 KB (342K gas)</strong> against the ECDSA baseline (65 B · 3,000 gas).</p>
         </div>
-        <div id="live-activity-table" class="table-frame"></div>
+        <a class="btn-primary" href="#benchmarks">Open Full Pareto Wind Tunnel →</a>
       </section>
 
-      <!-- TEST GAS FAUCET -->
+      <!-- 4. HOW THE HUB & ESCROW FIREWALL WORK -->
+      <section class="concepts-section" id="architecture-section" aria-label="How Hub and Connected Chains interoperate">
+        <div class="section-bar">
+          <h2>How the Hub &amp; Escrow Firewall Work</h2>
+          <span class="mono-meta">STAR TOPOLOGY · ZERO PAIRWISE BRIDGES</span>
+        </div>
+        <div class="topology-strip">
+          <div class="topo-col">
+            <div class="topo-label">1. SOVEREIGN PEER CHAINS</div>
+            <div class="topo-note-card">
+              <strong>Bring your own consensus</strong>
+              <p>Each team runs its own validators and experimental post-quantum signature scheme — no shared committee bottleneck.</p>
+            </div>
+            <div class="topo-note-card">
+              <strong>Isolated sidecar process</strong>
+              <p>Experimental cryptography runs over a local Unix socket, never linked inside core node binaries.</p>
+            </div>
+          </div>
+
+          <div class="topo-connector" aria-hidden="true">
+            <span class="topo-flow">Checkpoints →</span>
+            <span class="topo-line"></span>
+            <span class="topo-flow">← Hub Anchor</span>
+          </div>
+
+          <div class="topo-hub">
+            <div class="topo-label">2. CENTRAL ANCHOR · CHAIN 4691</div>
+            <h3>BunkerNet Hub</h3>
+            <p>Conservative hash-based consensus chain. Verifies every connected chain's proof inside a deterministic RV64IM sandbox.</p>
+            <ul class="topo-pillars">
+              <li><strong>Light Client Registry</strong> — permissionless onboarding &amp; live scorecard</li>
+              <li><strong>Escrow Firewall</strong> — a chain can never move more than its escrowed balance</li>
+              <li><strong>Cross-Cipher Accounts</strong> — different wallet schemes share one address format</li>
+            </ul>
+          </div>
+
+          <div class="topo-connector" aria-hidden="true">
+            <span class="topo-flow">Safe Routing →</span>
+            <span class="topo-line"></span>
+            <span class="topo-flow">Zero Contagion</span>
+          </div>
+
+          <div class="topo-col">
+            <div class="topo-label">3. SAFETY &amp; GRADUATION</div>
+            <div class="topo-note-card">
+              <strong>1-tx fraud-proof quarantine</strong>
+              <p>Conflicting chain headers halt that chain's bridge immediately and mint the <code>BPQ-N</code> trophy to the solver — other chains stay untouched.</p>
+            </div>
+            <div class="topo-note-card">
+              <strong>Two proving tracks</strong>
+              <p>Start on Track A (your own nodes), graduate to Track B (24-node wind tunnel), then external audit before any production L1 deployment.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- CROSS-CHAIN TRANSFER WALKTHROUGH -->
+      <section class="concepts-section" aria-label="Cross-Chain Transfer Walkthrough">
+        <div class="section-bar">
+          <h2>Cross-Chain Transfer in Four Steps</h2>
+          <span class="mono-meta">ALICE CHAIN → HUB ESCROW FIREWALL → BOB CHAIN</span>
+        </div>
+        <ol class="flow-rail">
+          <li>
+            <div class="concept-num">01 / LOCK</div>
+            <h3>Lock on Alice's Chain</h3>
+            <p>Alice sends tokens on her chain. The outbox locks funds and commits the transfer to its Merkle tree.</p>
+          </li>
+          <li>
+            <div class="concept-num">02 / VERIFY</div>
+            <h3>Hub Checks Proof</h3>
+            <p>A relayer posts Alice Chain's checkpoint. The Hub runs Alice's verifier inside the RV64IM sandbox and saves the root.</p>
+          </li>
+          <li>
+            <div class="concept-num">03 / ROUTE</div>
+            <h3>Escrow Firewall Routes</h3>
+            <p>The Hub confirms sufficient escrow balance, transfers escrow from Alice's chain to Bob's, and records the packet.</p>
+          </li>
+          <li>
+            <div class="concept-num">04 / CLAIM</div>
+            <h3>Bob Receives Directly</h3>
+            <p>Bob's chain verifies the Hub's hash-based checkpoint and credits Bob — regardless of Bob's account cipher.</p>
+          </li>
+        </ol>
+      </section>
+
+      <!-- 5. TEST GAS FAUCET -->
       <section class="concepts-section" id="faucet-panel" aria-label="Test Gas Faucet">
         <div class="section-bar">
           <h2>Test Gas Faucet</h2>
@@ -155,131 +277,153 @@
         </div>
       </section>
 
-      <!-- HOW IT WORKS: CLEAN 3-COLUMN TOPOLOGY STRIP -->
-      <section class="concepts-section" aria-label="How Hub and Connected Chains interoperate">
-        <div class="section-bar">
-          <h2>How the Hub &amp; Escrow Firewall Work</h2>
-          <span class="mono-meta">STAR TOPOLOGY · ZERO PAIRWISE BRIDGES</span>
-        </div>
-        <div class="topology-strip">
-          <div class="topo-col">
-            <div class="topo-label">1. SOVEREIGN PEER CHAINS</div>
-            <div class="topo-note-card">
-              <strong>Bring your own consensus</strong>
-              <p>Each team runs its own validators and experimental post-quantum signature scheme — no shared committee bottleneck.</p>
-            </div>
-            <div class="topo-note-card">
-              <strong>Isolated sidecar process</strong>
-              <p>Experimental cryptography runs over a local Unix socket, never linked inside core node binaries.</p>
-            </div>
-          </div>
-
-          <div class="topo-connector" aria-hidden="true">
-            <span class="topo-flow">Checkpoints →</span>
-            <span class="topo-line"></span>
-            <span class="topo-flow">← Hub Anchor</span>
-          </div>
-
-          <div class="topo-hub">
-            <div class="topo-label">2. CENTRAL ANCHOR · CHAIN 4691</div>
-            <h3>BunkerNet Hub</h3>
-            <p>Conservative hash-based consensus chain. Verifies every connected chain's proof inside a deterministic sandbox.</p>
-            <ul class="topo-pillars">
-              <li><strong>Light Client Registry</strong> — permissionless onboarding &amp; live scorecard</li>
-              <li><strong>Escrow Firewall</strong> — a chain can never move more than its escrowed balance</li>
-              <li><strong>Cross-Cipher Accounts</strong> — different wallet schemes share one address format</li>
-            </ul>
-          </div>
-
-          <div class="topo-connector" aria-hidden="true">
-            <span class="topo-flow">Safe Routing →</span>
-            <span class="topo-line"></span>
-            <span class="topo-flow">Zero Contagion</span>
-          </div>
-
-          <div class="topo-col">
-            <div class="topo-label">3. SAFETY &amp; GRADUATION</div>
-            <div class="topo-note-card">
-              <strong>1-tx fraud-proof quarantine</strong>
-              <p>Conflicting chain headers halt that chain's bridge immediately and pay the red-team bounty — other chains stay untouched.</p>
-            </div>
-            <div class="topo-note-card">
-              <strong>Two proving tracks</strong>
-              <p>Start on Track A (your own nodes), graduate to Track B (24-node wind tunnel), then external audit before any production L1 deployment.</p>
-            </div>
+      <!-- 6. LIVE RECENT ON-CHAIN ACTIVITY WITH CLICKABLE FILTER PILLS -->
+      <section class="concepts-section" id="live-activity-section" aria-label="Recent On-Chain Activity">
+        <div class="section-bar activity-bar">
+          <h2>Recent On-Chain Activity</h2>
+          <div class="filter-pills" role="tablist" aria-label="Filter recent activity">
+            <button type="button" class="filter-pill active" role="tab" aria-selected="true" data-activity-filter="all">All</button>
+            <button type="button" class="filter-pill" role="tab" aria-selected="false" data-activity-filter="checkpoints">Checkpoints</button>
+            <button type="button" class="filter-pill" role="tab" aria-selected="false" data-activity-filter="cross-cipher">Cross-Cipher</button>
+            <button type="button" class="filter-pill" role="tab" aria-selected="false" data-activity-filter="pq-icm">PQ-ICM</button>
+            <button type="button" class="filter-pill" role="tab" aria-selected="false" data-activity-filter="vaults">Vaults</button>
           </div>
         </div>
-      </section>
-
-      <!-- CROSS-CHAIN TRANSFER WALKTHROUGH -->
-      <section class="concepts-section" aria-label="Cross-Chain Transfer Walkthrough">
-        <div class="section-bar">
-          <h2>Cross-Chain Transfer in Four Steps</h2>
-          <span class="mono-meta">ALICE CHAIN → HUB ESCROW FIREWALL → BOB CHAIN</span>
-        </div>
-        <ol class="flow-rail">
-          <li>
-            <div class="concept-num">01 / LOCK</div>
-            <h3>Lock on Alice's Chain</h3>
-            <p>Alice sends tokens on her chain. The outbox locks funds and commits the transfer to its Merkle tree.</p>
-          </li>
-          <li>
-            <div class="concept-num">02 / VERIFY</div>
-            <h3>Hub Checks Proof</h3>
-            <p>A relayer posts Alice Chain's checkpoint. The Hub runs Alice's verifier inside the sandbox and saves the root.</p>
-          </li>
-          <li>
-            <div class="concept-num">03 / ROUTE</div>
-            <h3>Escrow Firewall Routes</h3>
-            <p>The Hub confirms sufficient escrow balance, transfers escrow from Alice's chain to Bob's, and records the packet.</p>
-          </li>
-          <li>
-            <div class="concept-num">04 / CLAIM</div>
-            <h3>Bob Receives Directly</h3>
-            <p>Bob's chain verifies the Hub's hash-based checkpoint and credits Bob — regardless of Bob's account cipher.</p>
-          </li>
-        </ol>
+        <div id="live-activity-table" class="table-frame"></div>
       </section>
     </section>
 
-    <!-- ACCOUNT CIPHERS (DEDICATED VIEW FOR ACCOUNT-LEVEL VERIFIERS & BOUNTIES) -->
+    <!-- 02. RED-TEAM ARENA (#ciphers preserved!) -->
     <section id="view-ciphers" class="view" hidden>
       <div class="subpage-header">
         <div>
-          <div class="kicker">02 / ACCOUNT CIPHER ARENA</div>
-          <h1 class="subpage-title">Account Ciphers</h1>
-          <p class="subpage-desc">Separate from connected consensus chains, researchers can register standalone post-quantum signature verifiers for user accounts and open cryptanalysis bounties against them. Test any active cipher in Signer Lab or submit a verifiable break proof.</p>
+          <div class="kicker">02 / AI &amp; GPU CRYPTANALYSIS · BPQ-N PROOF-OF-KILL TROPHIES</div>
+          <h1 class="subpage-title">Red-Team Arena</h1>
+          <p class="subpage-desc">Permissionless cryptanalysis arena for post-quantum consensus chains and account verifiers. Download any target bundle and RV64IM bytecode, aim your CPU/GPU or AI coding agent at an open rung, and submit a verifiable break proof on-chain.</p>
         </div>
-        <div class="mode-tag">SANDBOXED ACCOUNT VERIFIERS</div>
+        <div class="mode-tag is-redteam">LIVE RED-TEAM BOUNTIES</div>
       </div>
 
-      <section class="ledger-section" aria-label="Account Cipher and Research Challenge Ledger">
+      <!-- BPQ-N TROPHY CALLOUT BAR -->
+      <div class="trophy-callout" role="note">
+        <div class="trophy-callout-badge">🏆 BPQ-N PROOF-OF-KILL</div>
+        <p><strong>Zero-Value Hub, Real Proof-of-Kill:</strong> <code>BPQ</code> fuel has zero monetary value. Breaking Target #N atomically transfers unique on-chain Trophy Token <code>BPQ-N</code> to the solver's wallet — verifiable proof-of-kill redeemable directly with the target's sponsor.</p>
+      </div>
+
+      <!-- KILL FEED / HALL OF FAME COMPACT BAR -->
+      <div id="kill-feed-bar" class="kill-feed-bar" aria-label="Red-Team Kill Feed and Open Targets"></div>
+
+      <section class="ledger-section" aria-label="Red-Team Targets and Account Ciphers Ledger">
         <div class="ledger-toolbar">
-          <div class="tab-strip" role="tablist" aria-label="Filter cipher suites by tier">
-            <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tier-tab="all">All</button>
+          <div class="tab-strip" role="tablist" aria-label="Filter targets by rung or tier">
+            <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tier-tab="all">All Targets</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tier-tab="RedTeam">🎯 Open Red-Team</button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tier-tab="Anchor">Anchor</button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tier-tab="Active">Active</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tier-tab="Active">Hardened Active</button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tier-tab="Canary">Canary / Quarantined</button>
           </div>
 
           <div class="toolbar-actions">
-            <button id="open-break" type="button" class="btn-secondary">Submit Break</button>
+            <button id="open-break" type="button" class="btn-secondary">⚔ Submit Break</button>
             <button id="open-register" type="button" class="btn-primary">+ Plug In Cipher</button>
           </div>
         </div>
 
         <div id="registry-table" class="table-frame"></div>
-        <p class="ledger-footnote"><sup>†</sup> On-chain vaults adjudicate break proofs using zero-value test units; sponsored research grants settle off-chain. Verification Gas is the metered sandbox cost of a single signature check.</p>
+        <p class="ledger-footnote"><sup>†</sup> Every target exposes machine-readable <code>/api/targets/{id}/bundle.json</code> and raw <code>verifier.bin</code> bytecode for autonomous AI/GPU red-team agents. Click any row to open its Attack Kit, download files, or copy a ready-to-run AI Agent Prompt.</p>
       </section>
     </section>
 
-    <!-- SIGNER LAB (route #wallet kept for compatibility) -->
+    <!-- 03. BENCHMARKS — RV64IM PERFORMANCE WIND TUNNEL (#benchmarks) -->
+    <section id="view-benchmarks" class="view" hidden>
+      <div class="subpage-header">
+        <div>
+          <div class="kicker">03 / RV64IM PERFORMANCE WIND TUNNEL · PARETO FRONTIER</div>
+          <h1 class="subpage-title">Benchmarks</h1>
+          <p class="subpage-desc">Deterministic verification gas vs. signature/QC byte footprint measured inside the BunkerNet RV64IM precompile (<code>0x67000C</code>) and compared directly against the ECDSA baseline (<code>65 B · 3,000 gas</code>).</p>
+        </div>
+        <div class="mode-tag" id="benchmarks-source-tag">LIVE METERED RV64IM TELEMETRY</div>
+      </div>
+
+      <!-- INTERACTIVE SVG PARETO SCATTER CHART -->
+      <section class="panel pareto-panel" aria-label="Pareto Frontier Scatter Chart">
+        <div class="panel-head pareto-head">
+          <div>
+            <h2>Pareto Frontier: Proof / Signature Size vs. Verification Gas (Log-Log)</h2>
+            <p class="field-hint">Closer to bottom-left = smaller proofs &amp; cheaper on-chain verification. Hover any point for exact metrics; click to inspect target.</p>
+          </div>
+          <div class="pareto-legend" aria-label="Chart legend">
+            <span class="legend-item"><span class="legend-swatch swatch-chain"></span>Consensus Chains</span>
+            <span class="legend-item"><span class="legend-swatch swatch-cipher"></span>Hardened Ciphers</span>
+            <span class="legend-item"><span class="legend-swatch swatch-canary"></span>Canary Targets</span>
+            <span class="legend-item"><span class="legend-swatch swatch-ecdsa"></span>ECDSA Baseline</span>
+            <span class="legend-item"><span class="legend-swatch swatch-candidate">★</span>Your Candidate</span>
+          </div>
+        </div>
+        <div id="pareto-chart-wrap" class="pareto-chart-wrap">
+          <div id="pareto-svg-host"></div>
+          <div id="pareto-tooltip" class="pareto-tooltip" hidden></div>
+        </div>
+      </section>
+
+      <!-- SORTABLE BENCHMARK LEADERBOARD TABLE -->
+      <section class="ledger-section" aria-label="Sortable Benchmark Leaderboard">
+        <div class="section-bar activity-bar">
+          <h2>RV64IM Benchmark Leaderboard</h2>
+          <div class="filter-pills" role="tablist" aria-label="Filter benchmark rows">
+            <button type="button" class="filter-pill active" role="tab" aria-selected="true" data-bench-filter="all">All</button>
+            <button type="button" class="filter-pill" role="tab" aria-selected="false" data-bench-filter="chain">Consensus Chains</button>
+            <button type="button" class="filter-pill" role="tab" aria-selected="false" data-bench-filter="cipher">Account Ciphers</button>
+            <button type="button" class="filter-pill" role="tab" aria-selected="false" data-bench-filter="canary">Canary Targets</button>
+          </div>
+        </div>
+        <div id="benchmark-table" class="table-frame"></div>
+      </section>
+
+      <!-- 5-SECOND LIVE SANDBOX BENCHMARKER -->
+      <section class="concepts-section" id="bench-sandbox-panel" aria-label="Benchmark Your Verifier Binary">
+        <div class="section-bar">
+          <h2>Benchmark Your <code>.bin</code> in 5 Seconds</h2>
+          <span class="mono-meta">LIVE 0x67000C ETH_CALL PROBE · PLOTS DIRECTLY ON PARETO CHART</span>
+        </div>
+        <div class="panel bench-sandbox-card">
+          <p class="field-hint faucet-intro">Upload any 4-byte-aligned <code>riscv64im</code> verifier binary (or run our built-in sample) to probe <code>0x67000C</code> via <code>eth_call</code>, measure exact verification gas, rank against live schemes, and plot <strong>★ Your Candidate</strong> onto the Pareto chart above.</p>
+          <form id="bench-candidate-form" class="bench-form">
+            <div class="field-row">
+              <div class="field-block">
+                <label for="bench-cand-name">Candidate Name</label>
+                <input id="bench-cand-name" type="text" value="My-PQ-Scheme-v1" required minlength="2" maxlength="40">
+              </div>
+              <div class="field-block">
+                <label for="bench-cand-pk">PubKey Size (Bytes)</label>
+                <input id="bench-cand-pk" type="number" value="64" min="0" max="65535" required>
+              </div>
+              <div class="field-block">
+                <label for="bench-cand-sig">Sig / QC Size (Bytes)</label>
+                <input id="bench-cand-sig" type="number" value="1280" min="16" max="65535" required>
+              </div>
+              <div class="field-block">
+                <label for="bench-cand-file">RV64IM Binary (.bin, optional)</label>
+                <input id="bench-cand-file" type="file" accept=".bin">
+              </div>
+            </div>
+            <div class="btn-row">
+              <button id="bench-probe-submit" type="submit" class="btn-primary">Probe 0x67000C &amp; Plot ★</button>
+              <button id="bench-sample-btn" type="button" class="btn-secondary">Run Built-in Sample Benchmark</button>
+            </div>
+          </form>
+          <div id="bench-cand-result" class="bench-cand-result" hidden></div>
+        </div>
+      </section>
+    </section>
+
+    <!-- 04. SIGNER LAB (route #wallet kept for compatibility) -->
     <section id="view-wallet" class="view" hidden>
       <div class="subpage-header">
         <div>
-          <div class="kicker">03 / CROSS-CIPHER ACCOUNTS</div>
+          <div class="kicker">04 / CROSS-CIPHER SMART ACCOUNTS · REAL BROWSER WOTS SIGNING</div>
           <h1 class="subpage-title">Signer Lab</h1>
-          <p class="subpage-desc">Create a post-quantum smart account in your browser, sign transactions with different algorithms, and inspect verification gas step by step. Accounts on different ciphers share the same address format and transfer seamlessly.</p>
+          <p class="subpage-desc">Deploy an EIP-1167 post-quantum smart account in your browser, sign transactions with real <code>ABC-WOTS-w16</code> Winternitz signatures verified on-chain inside <code>0x67000C</code>, and inspect every Blockscout transaction receipt live.</p>
         </div>
         <div class="mode-tag" id="wallet-mode-banner">OFFLINE SANDBOX · LOCAL DETERMINISTIC</div>
       </div>
@@ -323,7 +467,20 @@
                 <select id="wallet-cipher"></select>
                 <button id="switch-cipher" type="button" class="btn-secondary" disabled>Switch Cipher</button>
               </div>
-              <p class="field-hint">Built-in and newly plugged-in RV64IM verifiers appear here automatically.</p>
+              <p class="field-hint"><code>ABC-WOTS-w16</code> signs directly in your browser and passes live on-chain <code>0x67000C</code> verification. Schemes labeled <code>[CLI / SDK Signer]</code> sign off-browser via <code>bunkernet-cli</code>.</p>
+            </div>
+
+            <!-- INLINE CLI SIGNER INFO CARD FOR NON-BROWSER SCHEMES -->
+            <div id="cli-signer-card" class="cli-signer-card" hidden>
+              <div class="cli-signer-head">
+                <strong id="cli-signer-title">CLI / SDK Signer Required</strong>
+                <button type="button" class="btn-ghost-sm" data-copy="cli-signer-cmd">Copy CLI</button>
+              </div>
+              <p id="cli-signer-desc" class="field-hint">This scheme does not have a browser JS signer yet. Sign off-browser with <code>bunkernet-cli</code> to avoid an invalid-signature on-chain revert, or switch to <code>ABC-WOTS-w16</code> for instant browser signing.</p>
+              <pre id="cli-signer-cmd"></pre>
+              <div class="btn-row">
+                <button type="button" id="cli-switch-wots" class="btn-primary">Switch to ABC-WOTS-w16 (Browser Signer)</button>
+              </div>
             </div>
           </div>
 
@@ -336,13 +493,13 @@
             <form id="transfer-form" class="stack-form">
               <div class="field-block">
                 <label for="transfer-to">Call Target</label>
-                <input id="transfer-to" placeholder="0x000000000000000000000000000000000000bEEF" required pattern="0x[a-fA-F0-9]{40}">
+                <input id="transfer-to" value="0x000000000000000000000000000000000000bEEF" placeholder="0x000000000000000000000000000000000000bEEF" required pattern="0x[a-fA-F0-9]{40}">
               </div>
               <div class="field-block">
                 <label for="transfer-amount">Call Value (BPQ · zero-value test fuel)</label>
-                <input id="transfer-amount" placeholder="1" inputmode="decimal" required>
+                <input id="transfer-amount" value="1" placeholder="1" inputmode="decimal" required>
               </div>
-              <button class="btn-primary" type="submit">Sign &amp; Verify Call</button>
+              <button id="transfer-submit-btn" class="btn-primary" type="submit">Sign &amp; Verify Call</button>
             </form>
           </div>
 
@@ -358,13 +515,13 @@
             <form id="token-form" class="stack-form">
               <div class="field-block">
                 <label for="token-to">Argument: address</label>
-                <input id="token-to" placeholder="0x000000000000000000000000000000000000bEEF" required pattern="0x[a-fA-F0-9]{40}">
+                <input id="token-to" value="0x000000000000000000000000000000000000bEEF" placeholder="0x000000000000000000000000000000000000bEEF" required pattern="0x[a-fA-F0-9]{40}">
               </div>
               <div class="field-block">
                 <label for="token-amount">Argument: uint256</label>
-                <input id="token-amount" placeholder="25.00" inputmode="decimal" required>
+                <input id="token-amount" value="25" placeholder="25.00" inputmode="decimal" required>
               </div>
-              <button class="btn-secondary" type="submit">Invoke Standard EVM Call</button>
+              <button id="token-submit-btn" class="btn-secondary" type="submit">Invoke Standard EVM Call</button>
             </form>
           </div>
         </div>
@@ -376,10 +533,11 @@
               <span class="mono-meta">0x67000C · RV64IM</span>
             </div>
             <p class="field-hint">End-to-end verification path from intent digest to Pure-Hash XMSS finality.</p>
+            <div id="trace-tx-banner" class="trace-tx-banner" hidden></div>
             <ol id="execution-trace" class="trace-rail">
               <li class="trace-step">
                 <div class="trace-title">Awaiting operation</div>
-                <div class="trace-detail">Create a smart account or dispatch a transaction to inspect the live cryptographic proof trace.</div>
+                <div class="trace-detail">Click "Create Smart Account" with ABC-WOTS-w16, request 50 BPQ, and dispatch a signed call to inspect the live cryptographic proof trace and Blockscout link.</div>
               </li>
             </ol>
           </div>
@@ -395,22 +553,22 @@
       </div>
     </section>
 
-    <!-- IN-APP INSPECTOR (kept accessible via #explorer) -->
+    <!-- IN-APP INSPECTOR (accessible via #explorer) -->
     <section id="view-explorer" class="view" hidden>
       <div class="subpage-header">
         <div>
-          <div class="kicker">04 / LIVE INSPECTOR</div>
+          <div class="kicker">LIVE INSPECTOR</div>
           <h1 class="subpage-title">Chain Inspector</h1>
           <p class="subpage-desc">Quick lookup for recent Hub blocks and transactions, or open the full self-hosted Blockscout explorer.</p>
         </div>
         <div class="toolbar-actions">
-          <a id="open-full-blockscout" class="btn-primary" href="/explorer/" target="_blank" rel="noopener">Open Blockscout Explorer ↗</a>
+          <a id="open-full-blockscout" class="btn-primary" href="https://explorer.bunkerpq.ai" target="_blank" rel="noopener">Open Blockscout Explorer ↗</a>
           <div class="mode-tag" id="explorer-source">OFFLINE SANDBOX · 2.5s BLOCKS</div>
         </div>
       </div>
 
       <form id="search-form" class="search-bar">
-        <input id="search-input" aria-label="Search network" placeholder="Search block height, 0x tx hash, 0x address, or scheme ID (e.g. 0x0012)" required>
+        <input id="search-input" aria-label="Search network" placeholder="Search block height, 0x tx hash, 0x address, or scheme ID (e.g. 0x8000)" required>
         <button class="btn-primary" type="submit">Inspect</button>
       </form>
 
@@ -433,13 +591,13 @@
       </div>
     </section>
 
-    <!-- DEVELOPERS -->
+    <!-- 05. DEVELOPERS -->
     <section id="view-developers" class="view" hidden>
       <div class="subpage-header">
         <div>
-          <div class="kicker">04 / DEVELOPER DOCS</div>
+          <div class="kicker">05 / DEVELOPER DOCS · API &amp; SDK</div>
           <h1 class="subpage-title">Developers</h1>
-          <p class="subpage-desc">Connect your post-quantum chain to the Hub, query live Hub and Peer Chain RPC endpoints, or deploy an account verifier.</p>
+          <p class="subpage-desc">Connect your post-quantum chain to the Hub, download machine-readable AI/GPU red-team target bundles, query live benchmark APIs, or compile a custom RV64IM account verifier.</p>
         </div>
       </div>
 
@@ -505,16 +663,16 @@ cd iotex-core &amp;&amp; go build -o bunkernet-cli ./tools/bunkernet-cli
       </section>
 
       <!-- PART 2: LIVE ENDPOINTS & REFERENCE -->
-      <section class="concepts-section" aria-label="Network Reference and Account Ciphers">
+      <section class="concepts-section" aria-label="Network Reference and APIs">
         <div class="section-bar">
-          <h2>Live Endpoints &amp; Reference</h2>
-          <span class="mono-meta">HUB · PEER CHAINS · FAUCET · EXPLORER</span>
+          <h2>Live Endpoints &amp; Agent APIs</h2>
+          <span class="mono-meta">HUB · PEER CHAINS · TARGET BUNDLES · BENCHMARKS</span>
         </div>
 
         <div class="docs-grid">
           <article class="doc-section">
             <div class="panel-head">
-              <h2>Network Endpoints</h2>
+              <h2>Network &amp; Red-Team APIs</h2>
               <button type="button" class="btn-ghost-sm" data-copy="network-code">Copy JSON</button>
             </div>
             <div class="kv-list">
@@ -523,7 +681,9 @@ cd iotex-core &amp;&amp; go build -o bunkernet-cli ./tools/bunkernet-cli
               <div class="kv-item"><span class="kv-label">Chain 0x9001 RPC</span><span class="mono-meta" id="doc-s9001-rpc">/rpc/subnet-9001</span></div>
               <div class="kv-item"><span class="kv-label">Chain 0x9002 RPC</span><span class="mono-meta" id="doc-s9002-rpc">/rpc/subnet-9002</span></div>
               <div class="kv-item"><span class="kv-label">Network API</span><span class="mono-meta" id="doc-network-api">/api/network</span></div>
-              <div class="kv-item"><span class="kv-label">Block Explorer</span><span class="mono-meta" id="doc-explorer-url">/explorer/</span></div>
+              <div class="kv-item"><span class="kv-label">Targets &amp; Bundles</span><span class="mono-meta" id="doc-targets-api">/api/targets</span></div>
+              <div class="kv-item"><span class="kv-label">Benchmarks API</span><span class="mono-meta" id="doc-benchmarks-api">/api/benchmarks</span></div>
+              <div class="kv-item"><span class="kv-label">Block Explorer</span><span class="mono-meta" id="doc-explorer-url">https://explorer.bunkerpq.ai</span></div>
             </div>
             <pre id="network-code">{
   "chainId": "0x1253",
@@ -561,12 +721,12 @@ cd iotex-core &amp;&amp; go build -o bunkernet-cli ./tools/bunkernet-cli
                   <tr>
                     <td>Bounty Vaults</td>
                     <td class="mono">0x0000...670002</td>
-                    <td>Holds challenge escrow &amp; break proofs</td>
+                    <td>Adjudicates break proofs &amp; BPQ-N trophies</td>
                   </tr>
                   <tr>
                     <td>RISC-V Sandbox</td>
                     <td class="mono">0x0000...67000C</td>
-                    <td>Deterministic verifier execution</td>
+                    <td>Deterministic RV64IM verifier execution</td>
                   </tr>
                 </tbody>
               </table>
@@ -651,9 +811,11 @@ fn panic(_: &amp;core::panic::PanicInfo) -&gt; ! { loop {} }</pre>
       </div>
       <div class="footer-right">
         <a href="#arena">Hub &amp; Chains</a>
-        <a href="#ciphers">Account Ciphers</a>
+        <a href="#ciphers">Red-Team Arena</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#wallet">Signer Lab</a>
         <a href="#developers">Developers</a>
-        <a id="footer-block-explorer" href="/explorer/" target="_blank" rel="noopener">Block Explorer ↗</a>
+        <a id="footer-block-explorer" href="https://explorer.bunkerpq.ai" target="_blank" rel="noopener">Explorer ↗</a>
         <a href="/api/network" target="_blank" rel="noopener">Network API ↗</a>
         <a href="https://github.com/iotexproject/iotex-core/tree/pqai" target="_blank" rel="noopener">GitHub ↗</a>
       </div>
@@ -688,7 +850,7 @@ fn panic(_: &amp;core::panic::PanicInfo) -&gt; ! { loop {} }</pre>
   <dialog id="register-modal" class="modal">
     <div class="modal-head">
       <div>
-        <div class="kicker">0x670001 · CIPHER REGISTRY</div>
+        <div class="kicker">0x670001 · CIPHER REGISTRY &amp; BPQ-N TROPHY</div>
         <h2>Plug In Cipher</h2>
       </div>
       <button type="button" class="icon-close" data-close aria-label="Close">×</button>
@@ -728,16 +890,16 @@ fn panic(_: &amp;core::panic::PanicInfo) -&gt; ! { loop {} }</pre>
       <div id="sandbox-probe-result" class="probe-box" hidden></div>
       <div class="btn-row">
         <button id="probe-sandbox-btn" type="button" class="btn-secondary">Test on 0x67000C Sandbox</button>
-        <button class="btn-primary" type="submit">Register Cipher</button>
+        <button class="btn-primary" type="submit">Register &amp; Mint BPQ-N Trophy</button>
       </div>
     </form>
   </dialog>
 
-  <!-- SUBMIT BREAK MODAL -->
+  <!-- SUBMIT BREAK MODAL (ACCOUNT CIPHERS) -->
   <dialog id="break-modal" class="modal">
     <div class="modal-head">
       <div>
-        <div class="kicker">0x670002 · COMMIT-REVEAL CHALLENGE</div>
+        <div class="kicker">0x670002 · COMMIT-REVEAL BREAK CHALLENGE</div>
         <h2>Submit Cryptanalysis Break</h2>
       </div>
       <button type="button" class="icon-close" data-close aria-label="Close">×</button>
@@ -747,23 +909,36 @@ fn panic(_: &amp;core::panic::PanicInfo) -&gt; ! { loop {} }</pre>
         <label for="break-scheme">Target Cipher Suite</label>
         <select id="break-scheme"></select>
       </div>
+      <div id="break-witness-spec" class="witness-spec-box"></div>
       <div class="field-block">
         <label for="break-proof">Break Proof (UTF-8 or 0x hex witness)</label>
         <textarea id="break-proof" required placeholder="0x... or collision / forgery witness"></textarea>
       </div>
       <div class="field-block">
-        <label for="break-salt">Secret Salt (32-byte 0x hex or >=8 char passphrase)</label>
+        <label for="break-salt">Secret Salt (32-byte 0x hex or &gt;=8 char passphrase)</label>
         <div class="input-split">
           <input id="break-salt" required minlength="8" placeholder="At least 8 characters or 0x...">
           <button id="gen-break-salt" type="button" class="btn-ghost-sm">Random 32B</button>
         </div>
       </div>
-      <p id="commit-status" class="field-hint">Step 1 computes canonical Keccak-256 commitHash. Wait one block before revealing the matching proof and salt.</p>
+      <p id="commit-status" class="field-hint">Step 1 computes canonical Keccak-256 commitHash. Wait one block before revealing the matching proof and salt to claim the target's BPQ-N trophy.</p>
       <div class="btn-row">
         <button id="commit-button" class="btn-primary" type="submit">1. Commit Proof</button>
         <button id="reveal-button" class="btn-secondary" type="button" disabled>2. Reveal Proof</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- SUBMIT FRAUD PROOF MODAL (CONSENSUS CHAINS E.G. 0x9004) -->
+  <dialog id="fraud-proof-modal" class="modal modal-wide">
+    <div class="modal-head">
+      <div>
+        <div class="kicker" id="fp-kicker">LIGHT CLIENT REGISTRY · 1-TX FRAUD PROOF</div>
+        <h2 id="fp-title">Submit Consensus Fraud Proof</h2>
+      </div>
+      <button type="button" class="icon-close" data-close aria-label="Close">×</button>
+    </div>
+    <div id="fp-body" class="drawer-body"></div>
   </dialog>
 
   <!-- RIGHT-SIDE FROSTED INSPECTOR DRAWER -->

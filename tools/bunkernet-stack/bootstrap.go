@@ -688,6 +688,7 @@ func (s *bunkerStack) bootstrapIfNeeded(ctx context.Context) error {
 	}
 	bootstrapTxs["initialCheckpoint9002"] = aliceCpRcpt.TxHash.Hex()
 	subnetsMeta[aliceSubID].LatestCheckpointTxHash = aliceCpRcpt.TxHash.Hex()
+	subnetsMeta[aliceSubID].VerifiedBlockHeight = s9002Blk
 	recordActivity("hub", "checkpointVerified", fmt.Sprintf("0x9002 Alice-WOTS-Quorum checkpoint #1 verified (%d B, %d RV64 gas)", len(aliceQC), aliceGas), aliceCpRcpt.TxHash.Hex(), aliceCpRcpt.BlockNumber.Uint64(), aliceGas, "0x9002", "")
 
 	// 5d. Route 25 test-IOTX cross-subnet transfer through Hub Escrow Firewall (0x9002 -> 0x9003)
@@ -732,6 +733,7 @@ func (s *bunkerStack) bootstrapIfNeeded(ctx context.Context) error {
 	}
 	bootstrapTxs["initialCheckpoint9001"] = cmqCpRcpt.TxHash.Hex()
 	subnetsMeta[cmqID].LatestCheckpointTxHash = cmqCpRcpt.TxHash.Hex()
+	subnetsMeta[cmqID].VerifiedBlockHeight = s9001Blk
 	recordActivity("hub", "checkpointVerified", fmt.Sprintf("0x9001 CompactMQ-GF256 checkpoint #%d verified (%d B, %d RV64 gas)", s9001Blk, len(cmqQC), cmqGas), cmqCpRcpt.TxHash.Hex(), cmqCpRcpt.BlockNumber.Uint64(), cmqGas, "0x9001", "")
 
 	// 5f. Submit initial checkpoint for 0x9003 (Bob-WOTS-Quorum)
@@ -762,6 +764,7 @@ func (s *bunkerStack) bootstrapIfNeeded(ctx context.Context) error {
 	}
 	bootstrapTxs["initialCheckpoint9003"] = bobCpRcpt.TxHash.Hex()
 	subnetsMeta[bobSubID].LatestCheckpointTxHash = bobCpRcpt.TxHash.Hex()
+	subnetsMeta[bobSubID].VerifiedBlockHeight = 1
 	recordActivity("hub", "checkpointVerified", fmt.Sprintf("0x9003 Bob-WOTS-Quorum checkpoint #1 verified (%d B, %d RV64 gas)", len(bobQC), bobGas), bobCpRcpt.TxHash.Hex(), bobCpRcpt.BlockNumber.Uint64(), bobGas, "0x9003", "")
 
 	// 5g. Submit initial checkpoint for 0x9004 (Canary-Trunc16-RedTeam) — stays ACTIVE with open 50 IOTX bounty!
@@ -784,6 +787,7 @@ func (s *bunkerStack) bootstrapIfNeeded(ctx context.Context) error {
 	}
 	bootstrapTxs["initialCheckpoint9004"] = canaryCpRcpt.TxHash.Hex()
 	subnetsMeta[canaryID].LatestCheckpointTxHash = canaryCpRcpt.TxHash.Hex()
+	subnetsMeta[canaryID].VerifiedBlockHeight = 1
 	recordActivity("hub", "checkpointVerified", fmt.Sprintf("0x9004 Canary-Trunc16-RedTeam checkpoint #1 verified (50 BPQ open bounty, %d B, %d gas)", len(canaryQC), canaryGas), canaryCpRcpt.TxHash.Hex(), canaryCpRcpt.BlockNumber.Uint64(), canaryGas, "0x9004", "")
 
 	// =========================================================================

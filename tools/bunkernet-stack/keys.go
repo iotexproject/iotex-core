@@ -262,6 +262,7 @@ type SubnetMeta struct {
 	CommitteeRoot          string `json:"committeeRoot"`
 	RegisterTxHash         string `json:"registerTxHash"`
 	LatestCheckpointTxHash string `json:"latestCheckpointTxHash"`
+	VerifiedBlockHeight    uint64 `json:"verifiedBlockHeight,omitempty"`
 }
 
 // ActivityItem represents a real on-chain transaction recorded in the live ring buffer.
@@ -357,13 +358,20 @@ func (s *StateStore) AddActivity(item ActivityItem) {
 	_ = s.persistLocked()
 }
 
-func (s *StateStore) SetSubnetCheckpointTx(subnetID uint32, txHash string) {
+func (s *StateStore) SetSubnetCheckpoint(subnetID uint32, txHash string, verifiedBlockHeight uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if sm, ok := s.data.Subnets[subnetID]; ok {
 		sm.LatestCheckpointTxHash = txHash
+		if verifiedBlockHeight > sm.VerifiedBlockHeight {
+			sm.VerifiedBlockHeight = verifiedBlockHeight
+		}
 	}
 	_ = s.persistLocked()
+}
+
+func (s *StateStore) SetSubnetCheckpointTx(subnetID uint32, txHash string) {
+	s.SetSubnetCheckpoint(subnetID, txHash, 0)
 }
 
 func (s *StateStore) persistLocked() error {

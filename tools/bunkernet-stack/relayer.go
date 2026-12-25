@@ -116,7 +116,7 @@ func (s *bunkerStack) anchorCompactMQCheckpoint(
 		return err
 	}
 
-	s.state.SetSubnetCheckpointTx(0x9001, rcpt.TxHash.Hex())
+	s.state.SetSubnetCheckpoint(0x9001, rcpt.TxHash.Hex(), tip)
 	s.state.AddActivity(ActivityItem{
 		Timestamp:   time.Now().UnixMilli(),
 		Chain:       "hub",
@@ -179,7 +179,7 @@ func (s *bunkerStack) anchorAliceWOTSCheckpoint(
 		return err
 	}
 
-	s.state.SetSubnetCheckpointTx(0x9002, rcpt.TxHash.Hex())
+	s.state.SetSubnetCheckpoint(0x9002, rcpt.TxHash.Hex(), tip)
 	s.state.AddActivity(ActivityItem{
 		Timestamp:   time.Now().UnixMilli(),
 		Chain:       "hub",
