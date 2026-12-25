@@ -558,6 +558,7 @@ func (p *agent) BroadcastOutbound(ctx context.Context, msg proto.Message) (err e
 		return
 	}
 	p.qosMetrics.updateSendBroadcast(t, true)
+	recordTraffic(trafficBroadcast, trafficOut, msgType, len(data))
 	return
 }
 
@@ -633,6 +634,7 @@ func (p *agent) UnicastOutbound(ctx context.Context, peer peer.AddrInfo, msg pro
 		return
 	}
 	p.qosMetrics.updateSendUnicast(peerName, t, true)
+	recordTraffic(trafficUnicast, trafficOut, msgType, len(data))
 	return
 }
 
@@ -724,20 +726,37 @@ func validEnvelopeSize(envelope proto.Message, timestamp *timestamppb.Timestamp,
 
 // validateBroadcast attributes bans to the authenticated publisher, not the forwarding peer.
 func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.Message, selfID string, allowType func(iotexrpc.MessageType) bool) (res pubsub.ValidationResult) {
+	var (
+		broadcast iotexrpc.BroadcastMsg
+		// Inbound traffic is counted here, before it is validated, so that
+		// rejected traffic shows up too. This node's own messages, which
+		// pubsub validates as well, are counted as outbound instead.
+		fromSelf = pid.String() == selfID
+		// set only once the whole envelope has decoded: a failed Unmarshal
+		// may already have filled broadcast.MsgType
+		meteredType = iotexrpc.MessageType_UNKNOWN
+	)
 	defer func() {
 		if r := recover(); r != nil {
 			log.L().Error("panic recovered in broadcast validator", zap.Any("panic", r), zap.String("peer", pid.String()), zap.Stack("stack"))
 			res = pubsub.ValidationReject
 		}
+		if !fromSelf {
+			size := 0
+			if msg != nil {
+				size = len(msg.GetData()) // nil-safe, unlike msg.Data
+			}
+			recordTraffic(trafficBroadcast, trafficIn, meteredType, size)
+		}
 	}()
 	if p.isPeerBlocked(msg.GetFrom().String()) {
 		return pubsub.ValidationReject
 	}
-	var broadcast iotexrpc.BroadcastMsg
 	if err := proto.Unmarshal(msg.Data, &broadcast); err != nil {
 		log.L().Debug("error when unmarshaling broadcast message", zap.Error(err))
 		return pubsub.ValidationReject
 	}
+	meteredType = broadcast.MsgType
 	if !validEnvelopeSize(&broadcast, broadcast.Timestamp, len(msg.Data), len(broadcast.MsgBody)) {
 		return pubsub.ValidationReject
 	}
@@ -758,7 +777,7 @@ func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.
 			return pubsub.ValidationReject
 		}
 	}
-	if pid.String() == selfID {
+	if fromSelf {
 		return pubsub.ValidationAccept
 	}
 	pMsg, err := goproto.TypifyRPCMsg(broadcast.MsgType, broadcast.MsgBody)
@@ -805,6 +824,9 @@ func (p *agent) handleUnicastInbound(ctx context.Context, peerInfo peer.AddrInfo
 		unicast iotexrpc.UnicastMsg
 		peerID  = peerInfo.ID.String()
 		latency int64
+		// set only once the whole envelope has decoded: a failed Unmarshal
+		// may already have filled unicast.MsgType
+		meteredType = iotexrpc.MessageType_UNKNOWN
 	)
 	defer func() {
 		status := _successStr
@@ -814,6 +836,9 @@ func (p *agent) handleUnicastInbound(ctx context.Context, peerInfo peer.AddrInfo
 		// unicast.MsgType is still unvalidated on the error paths below
 		label := msgTypeLabel(unicast.MsgType)
 		_p2pMsgCounter.WithLabelValues("unicast", label, "in", status).Inc()
+		// counted before validation, like inbound broadcasts; "other" if
+		// the message was dropped before its envelope decoded
+		recordTraffic(trafficUnicast, trafficIn, meteredType, len(data))
 		_p2pMsgLatency.WithLabelValues("unicast", label, status).Observe(float64(latency))
 	}()
 	if p.isPeerBlocked(peerID) {
@@ -828,6 +853,7 @@ func (p *agent) handleUnicastInbound(ctx context.Context, peerInfo peer.AddrInfo
 		err = errors.Wrap(err, "error when marshaling unicast message")
 		return
 	}
+	meteredType = unicast.MsgType
 	if !validEnvelopeSize(&unicast, unicast.Timestamp, len(data), len(unicast.MsgBody)) {
 		return errors.New("unicast envelope exceeds size limits")
 	}
