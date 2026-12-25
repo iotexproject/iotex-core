@@ -537,7 +537,9 @@ bunkernet-cli account call --scheme ${suite.id} \\
             const maxGas = Number(s.maxVerifyGas || 0);
             const rowAttr = s.isChain ? `data-subnet-row="${esc(s.id)}"` : `data-scheme-row="${esc(s.id)}"`;
             const btnAttr = s.isChain ? `data-subnet-row="${esc(s.id)}"` : `data-scheme="${esc(s.id)}"`;
-            const grantLabel = s.offchainGrant || `${s.trophyToken || 'BPQ'} Trophy · Sponsor Grant`;
+            const rawGrant = s.offchainGrant || `${s.trophyToken || 'BPQ'} Trophy · Sponsor Grant`;
+            const grantLabel = rawGrant.replace(/\s*\(Off-Chain[^)]*\)/i, '').trim() || rawGrant;
+            const redeemAttrs = `data-redeem-info="1" data-redeem-trophy="${esc(s.trophyToken || 'BPQ')}" data-redeem-sponsor="${esc(s.sponsor || 'BunkerNet Research')}" data-redeem-grant="${esc(rawGrant)}" data-redeem-url="${esc(s.redeemUrl || '')}"`;
             return `
               <tr class="clickable-row" ${rowAttr}>
                 <td>
@@ -566,7 +568,7 @@ bunkernet-cli account call --scheme ${suite.id} \\
                 <td class="num-col">${num(s.survivedBlocks || 0)} blk</td>
                 <td class="num-col">
                   <div class="bounty-grant-cell">
-                    <a class="grant-link inline-ext" href="${esc(s.redeemUrl || '#')}" target="_blank" rel="noopener">${esc(grantLabel)} ↗</a>
+                    <button type="button" class="grant-link inline-ext" ${redeemAttrs}>${esc(grantLabel)} ↗</button>
                     <span class="suite-sub">${esc(s.sponsor || 'BunkerNet Research')}</span>
                   </div>
                 </td>
@@ -600,10 +602,39 @@ bunkernet-cli account call --scheme ${suite.id} \\
     return true;
   }
 
+  function buildBootstrapMilestoneActivity() {
+    const btx = Network.meta?.bootstrapTxs;
+    if (!btx || typeof btx !== 'object') return [];
+    const defs = [
+      ['crossCipherAliceToBob', 'crossCipher', 'cross-cipher-transfer', 'Alice (0x8000 RV64IM) -> Bob (0x0002 ML-DSA-65): 7 BPQ', '0x8000'],
+      ['crossCipherBobToCarol', 'crossCipher', 'cross-cipher-transfer', 'Bob (0x0002 ML-DSA-65) -> Carol (ECDSA): 3 BPQ', '0x0002'],
+      ['crossCipherCarolToAlice', 'crossCipher', 'cross-cipher-transfer', 'Carol (ECDSA) -> Alice (0x8000 RV64IM): 1 BPQ', 'ECDSA'],
+      ['pqicmHubRoute', 'pqicm', 'cross-chain-transfer', 'Hub Escrow routed 25 BPQ: 0x9002 (Alice) -> 0x9003 (Bob)', '0x9002 -> 0x9003'],
+      ['escrowDeposit9002', 'pqicm', 'pq-icm-escrow', 'Deposited 100 BPQ into 0x9002 Hub Escrow Firewall', '0x9002'],
+      ['vault_0x8004', 'bountyVault', 'challenge-vault', 'Opened BountyVault for 0x8004 Canary-Rung1-Trunc20 (Trophy BPQ-16)', '0x8004'],
+      ['vault_0x8005', 'bountyVault', 'challenge-vault', 'Opened BountyVault for 0x8005 Canary-Rung2-TinyLWE-q97 (Trophy BPQ-17)', '0x8005'],
+      ['vault_0x8006', 'bountyVault', 'challenge-vault', 'Opened BountyVault for 0x8006 Canary-Rung3-AffineLeak (Trophy BPQ-18)', '0x8006'],
+      ['vault_0x0012', 'bountyVault', 'challenge-vault', 'Opened BountyVault for 0x0012 SLH-DSA-SHA2-192s (Trophy BPQ-10)', '0x0012'],
+    ];
+    return defs
+      .filter(([key]) => btx[key])
+      .map(([key, kind, label, summary, cipherName]) => ({
+        hash: btx[key],
+        kind,
+        label,
+        summary,
+        cipherName,
+        blockNumber: null,
+      }));
+  }
+
   function renderActivityFeed() {
     const container = $('live-activity-table');
     if (!container) return;
-    const allItems = Network.getActivity() || [];
+    const liveItems = Network.getActivity() || [];
+    const seen = new Set(liveItems.map((it) => String(it.hash || '').toLowerCase()).filter(Boolean));
+    const milestones = buildBootstrapMilestoneActivity().filter((it) => !seen.has(String(it.hash || '').toLowerCase()));
+    const allItems = [...liveItems, ...milestones];
     const items = allItems.filter((item) => matchesActivityFilter(item, activeActivityFilter));
 
     if (!items.length) {
@@ -962,22 +993,22 @@ bunkernet-cli account call --scheme ${suite.id} \\
     const plotW = W - pad.left - pad.right;
     const plotH = H - pad.top - pad.bottom;
 
-    const xMin = Math.log10(40);
-    const xMax = Math.log10(25000);
+    const xMin = Math.log10(18);
+    const xMax = Math.log10(26000);
     const yMin = Math.log10(2000);
-    const yMax = Math.log10(25000000);
+    const yMax = Math.log10(28000000);
 
     const xPos = (bytes) => {
-      const clamped = Math.max(40, Math.min(25000, Number(bytes || 40)));
+      const clamped = Math.max(18, Math.min(26000, Number(bytes || 18)));
       return pad.left + ((Math.log10(clamped) - xMin) / (xMax - xMin)) * plotW;
     };
     const yPos = (gas) => {
-      const clamped = Math.max(2000, Math.min(25000000, Number(gas || 2000)));
+      const clamped = Math.max(2000, Math.min(28000000, Number(gas || 2000)));
       return pad.top + plotH - ((Math.log10(clamped) - yMin) / (yMax - yMin)) * plotH;
     };
 
     const xTicks = [
-      [50, '50 B'], [100, '100 B'], [500, '500 B'], [1024, '1 KB'],
+      [25, '25 B'], [50, '50 B'], [100, '100 B'], [500, '500 B'], [1024, '1 KB'],
       [2560, '2.5 KB'], [5120, '5 KB'], [10240, '10 KB'], [20480, '20 KB'],
     ];
     const yTicks = [
@@ -1021,13 +1052,53 @@ bunkernet-cli account call --scheme ${suite.id} \\
     const plotItems = items.filter((p) => p.sigOrQcBytes > 0 && p.measuredGas > 0);
     const allPoints = candidateBenchmark ? [...plotItems, candidateBenchmark] : plotItems;
 
+    // Smart per-scheme label placement + pairwise collision avoidance so no two SVG labels overlap
+    const labelOffsets = {
+      '0x9004': { dx: 10, dy: -11, anchor: 'start' },
+      '0x8005': { dx: 10, dy: 15, anchor: 'start' },
+      '0x8006': { dx: 10, dy: -10, anchor: 'start' },
+      '0x8004': { dx: 10, dy: 15, anchor: 'start' },
+      '0x8003': { dx: 10, dy: -10, anchor: 'start' },
+      '0x8000': { dx: 11, dy: 15, anchor: 'start' },
+      '0x8001': { dx: 11, dy: -9, anchor: 'start' },
+      '0x9001': { dx: -11, dy: -10, anchor: 'end' },
+      '0x9002': { dx: -11, dy: -9, anchor: 'end' },
+      '0x9003': { dx: -11, dy: 15, anchor: 'end' },
+      '0x8002': { dx: -11, dy: -9, anchor: 'end' },
+      '0x0002': { dx: 11, dy: 4, anchor: 'start' },
+      '0x0012': { dx: -11, dy: -8, anchor: 'end' },
+    };
+
+    const placedBoxes = [];
     const pointSvg = allPoints.map((pt, idx) => {
       const cx = xPos(pt.sigOrQcBytes);
       const cy = yPos(pt.measuredGas);
-      const isRightEdge = cx > W - 160;
-      const labelX = isRightEdge ? cx - 12 : cx + 11;
-      const anchor = isRightEdge ? 'end' : 'start';
-      const labelY = cy + (idx % 2 === 0 ? -7 : 13);
+      const idKey = String(pt.id || '').toLowerCase();
+      const shortLabel = pt.isCandidate ? `★ ${pt.name}` : pt.name.replace('Canary-', '');
+      const approxW = shortLabel.length * 6.5 + 8;
+      const preset = labelOffsets[idKey];
+      const isRightEdge = cx > W - 175;
+
+      let anchor = preset ? preset.anchor : (isRightEdge ? 'end' : 'start');
+      let labelX = preset ? cx + preset.dx : (anchor === 'end' ? cx - 12 : cx + 11);
+      let labelY = preset ? cy + preset.dy : cy + (idx % 2 === 0 ? -9 : 14);
+
+      // Keep inside plot bounds
+      labelY = Math.max(pad.top + 13, Math.min(pad.top + plotH - 6, labelY));
+
+      // Pairwise bounding-box nudge if any overlap remains
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const bx1 = anchor === 'end' ? labelX - approxW : labelX;
+        const bx2 = anchor === 'end' ? labelX : labelX + approxW;
+        const by1 = labelY - 12;
+        const by2 = labelY + 3;
+        const hit = placedBoxes.find((b) => bx1 < b.x2 && bx2 > b.x1 && by1 < b.y2 && by2 > b.y1);
+        if (!hit) {
+          placedBoxes.push({ x1: bx1, x2: bx2, y1: by1, y2: by2 });
+          break;
+        }
+        labelY = hit.y2 + 14 <= pad.top + plotH - 6 ? hit.y2 + 14 : Math.max(pad.top + 13, hit.y1 - 6);
+      }
 
       let marker;
       if (pt.isCandidate) {
@@ -1040,7 +1111,6 @@ bunkernet-cli account call --scheme ${suite.id} \\
         marker = `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="6" fill="#0F6E43" stroke="#FFFFFF" stroke-width="1.5" />`;
       }
 
-      const shortLabel = pt.isCandidate ? `★ ${pt.name}` : pt.name.replace('Canary-', '');
       const labelColor = pt.isCandidate ? '#B91C1C' : (pt.category === 'canary' ? '#854A04' : '#111111');
 
       return `
@@ -1253,34 +1323,83 @@ bunkernet-cli account call --scheme ${suite.id} \\
 
   async function buildAndCopyAiAgentPrompt(targetId) {
     const bundle = await Network.fetchTargetBundle(targetId);
-    const isChain = bundle.type === 'consensus-chain' || String(targetId).toLowerCase().startsWith('0x9');
-    const prompt = [
-      `# BunkerNet Red-Team Target Mission: ${bundle.name} (${bundle.targetId})`,
-      `- Trophy Token: ${bundle.trophyToken || 'BPQ-N'} (verifiable on-chain proof-of-kill; sponsor: ${bundle.sponsor || 'BunkerNet Red-Team Fund'})`,
-      `- Target Type: ${isChain ? 'Consensus Chain (1-tx Fraud Proof on LightClientRegistry)' : 'Account Cipher (Commit-Reveal on BountyVault 0x670002)'}`,
-      `- Hub RPC: ${bundle.hubRpc || Network.endpoints.rpc} (Chain ID 4691)`,
-      `- Target Bundle JSON: ${Network.getTargetBundleUrl(bundle.targetId)}`,
-      `- Verifier RV64IM Binary: ${bundle.verifierBinUrl || Network.getTargetVerifierUrl(bundle.targetId)}`,
-      bundle.attackStarterUrl ? `- Starter Python Script: ${bundle.attackStarterUrl}` : null,
-      '',
-      '## Objective',
-      isChain
-        ? `Forge two conflicting 128-byte CheckpointHeaders at the same (subnetId=${bundle.targetId}, height) with different blockHash values such that both pass VerifyQC on the RV64IM verifier.`
-        : `Find a valid EUF-CMA forgery (or collision) against ${bundle.name} (${bundle.targetId}) that passes RV64IM Sandbox 0x67000C verification.`,
-      '',
-      '## Witness Encoding Specification',
-      bundle.witnessSpec || 'Fetch bundle.json for exact byte offsets and verification vectors.',
-      '',
-      '## Step-by-Step Instructions for Your Autonomous Agent',
-      `1. Fetch the full target bundle: curl -sL ${Network.getTargetBundleUrl(bundle.targetId)} > bundle.json`,
-      `2. Download verifier bytecode: curl -sL ${Network.getTargetVerifierUrl(bundle.targetId)} -o verifier.bin`,
-      isChain && String(bundle.targetId).toLowerCase() === '0x9004'
-        ? `3. Run the 30-second starter script: curl -sL ${Network.getAttackScriptUrl('0x9004')} | python3`
-        : '3. Analyze the verifier / parameters, recover the forgery witness locally, and verify via eth_call against Sandbox 0x67000C.',
-      `4. Submit on-chain via ${bundle.submissionMethod || 'BunkerNet Hub'} to claim Trophy ${bundle.trophyToken || 'BPQ-N'}.`,
-    ].filter((line) => line !== null).join('\n');
+    const tid = bundle.id || bundle.targetId || targetId;
+    const isChain = bundle.targetKind === 'consensus' || bundle.type === 'consensus-chain' || String(tid).toLowerCase().startsWith('0x9');
+    const bundleUrl = Network.getTargetBundleUrl(tid);
+    const binUrl = bundle.verifierBinUrl || Network.getTargetVerifierUrl(tid);
+    const attackUrl = bundle.attackScriptUrl || bundle.attackStarterUrl || (String(tid).toLowerCase() === '0x9004' ? Network.getAttackScriptUrl('0x9004') : '');
 
-    await copyText(prompt, `Copied AI Agent Prompt for ${bundle.name} (${bundle.trophyToken || bundle.targetId})!`);
+    let prompt;
+    if (bundle.aiAgentPrompt && String(bundle.aiAgentPrompt).trim().length > 40) {
+      const stepsBlock = Array.isArray(bundle.submitSteps) && bundle.submitSteps.length
+        ? '\n\n## Exact On-Chain Submission Commands\n' + bundle.submitSteps.map((st, i) => `${i + 1}. ${st.title || st.step || 'Step'}:\n${st.command || st.description || ''}`).join('\n\n')
+        : '';
+      prompt = `${String(bundle.aiAgentPrompt).trim()}${stepsBlock}`;
+    } else {
+      const witnessDesc = typeof bundle.witnessEncodingSpec === 'object' && bundle.witnessEncodingSpec
+        ? JSON.stringify(bundle.witnessEncodingSpec, null, 2)
+        : (bundle.witnessSpec || 'Fetch bundle.json for exact byte offsets and verification vectors.');
+      prompt = [
+        `# BunkerNet Red-Team Target Mission: ${bundle.name || tid} (${tid})`,
+        `- Trophy Token: ${bundle.trophyToken || 'BPQ-N'} (verifiable on-chain proof-of-kill; sponsor: ${bundle.sponsor || 'BunkerNet Red-Team Fund'})`,
+        `- Target Type: ${isChain ? 'Consensus Chain (Commit-Reveal Fraud Proof on LightClientRegistry)' : 'Account Cipher (Commit-Reveal Break Proof on BountyVault 0x670002)'}`,
+        `- Hub RPC: ${bundle.rpcUrl || bundle.hubRpc || Network.endpoints.rpc} (Chain ID 4691)`,
+        `- Target Bundle JSON: ${bundleUrl}`,
+        `- Verifier RV64IM Binary: ${binUrl}`,
+        attackUrl ? `- Starter Python Script: ${attackUrl}` : null,
+        '',
+        '## Objective',
+        isChain
+          ? `Forge two conflicting 128-byte CheckpointHeaders at the same (subnetId=${tid}, height) with different blockHash values such that both pass VerifyQC on the RV64IM verifier.`
+          : `Find a valid EUF-CMA forgery (or collision) against ${bundle.name || tid} (${tid}) that passes RV64IM Sandbox 0x67000C verification.`,
+        '',
+        '## Witness Encoding Specification',
+        witnessDesc,
+        '',
+        '## Step-by-Step Instructions for Your Autonomous Agent',
+        `1. Fetch the full target bundle: curl -sL ${bundleUrl} > bundle.json`,
+        `2. Download verifier bytecode: curl -sL ${binUrl} -o verifier.bin`,
+        attackUrl
+          ? `3. Run the 30-second starter script: curl -sL ${attackUrl} | python3`
+          : '3. Analyze the verifier / parameters, recover the forgery witness locally, and verify via eth_call against Sandbox 0x67000C.',
+        `4. Submit on-chain to claim Trophy ${bundle.trophyToken || 'BPQ-N'}.`,
+      ].filter((line) => line !== null).join('\n');
+    }
+
+    await copyText(prompt, `Copied AI Agent Prompt for ${bundle.name || tid} (${bundle.trophyToken || tid})!`);
+  }
+
+  function showRedeemModal({ trophy, sponsor, grant, url }) {
+    const cleanTrophy = trophy || 'BPQ-N';
+    const cleanSponsor = sponsor || 'BunkerNet Research';
+    const cleanGrant = grant || 'Sponsor Research Grant (Off-Chain Redeem)';
+    const externalUrl = url && /^https?:\/\//i.test(url) && !/bunkerpq\.ai\/?#redeem/i.test(url) ? url : '';
+
+    $('redeem-kicker').textContent = `ZERO-VALUE HUB · TROPHY ${cleanTrophy} REDEMPTION`;
+    $('redeem-title').textContent = `How ${cleanTrophy} Off-Chain Redemption Works`;
+    $('redeem-body').innerHTML = `
+      <div class="drawer-trophy-hero">
+        <div class="drawer-trophy-top">
+          <span class="trophy-pill is-open">🏆 ${esc(cleanTrophy)}</span>
+          <span class="mono-meta">${esc(cleanSponsor)}</span>
+        </div>
+        <div class="drawer-trophy-sub">${esc(cleanGrant)}</div>
+      </div>
+
+      <ol class="doc-list">
+        <li><strong>Zero-Value Hub Isolation:</strong> Native <code>BPQ</code> gas on Chain 4691 has zero monetary value. BunkerNet never custodies USD, USDC, or production tokens.</li>
+        <li><strong>Atomic On-Chain Proof-of-Kill:</strong> When you (or your AI Agent / GPU cluster) submit a valid Commit-Reveal BreakProof or FraudProof, the Hub deterministically verifies it inside the RV64IM sandbox and atomically awards unique Trophy <code>${esc(cleanTrophy)}</code> to your solver address.</li>
+        <li><strong>Sponsor Portal Settlement:</strong> Sign a standard EIP-191 ownership message with the address holding <code>${esc(cleanTrophy)}</code> (plus the winning Hub tx hash) on the target sponsor's grant portal to claim the sponsor's off-chain USD/USDC or token grant.</li>
+        <li><strong>For External Teams Connecting a Chain:</strong> Register your verifier on the Hub to receive your own numbered trophy (e.g. <code>BPQ-19</code>) and attach your custom <code>redeemUrl</code> + grant terms.</li>
+      </ol>
+
+      <div class="btn-row">
+        ${externalUrl ? `<a class="btn-primary" href="${esc(externalUrl)}" target="_blank" rel="noopener">Open Sponsor Portal ↗</a>` : ''}
+        <a class="btn-secondary" href="${esc(BPQ.getExplorerBaseUrl())}" target="_blank" rel="noopener">Verify On-Chain in Explorer ↗</a>
+        <button type="button" class="btn-ghost-sm" data-close>Close</button>
+      </div>
+    `;
+    openDialog('redeem-modal');
   }
 
   function showFraudProofModal(subnetId) {
@@ -1289,12 +1408,23 @@ bunkernet-cli account call --scheme ${suite.id} \\
     const registryAddr = Network.meta?.contracts?.lightClientRegistry || Network.meta?.lightClientRegistry || '<LIGHT_CLIENT_REGISTRY_ADDR>';
     const hubRpc = Network.endpoints.rpc;
     const starterCmd = `curl -sL ${Network.getAttackScriptUrl(s.id)} | python3`;
-    const castCmd = `cast send ${registryAddr} \\
-  "submitFraudProof(uint32,bytes,bytes,bytes,bytes)" \\
-  ${s.subnetId} $HEADER_A_HEX $QC_A_HEX $HEADER_B_HEX $QC_B_HEX \\
-  --rpc-url ${hubRpc} --private-key $SOLVER_PRIVATE_KEY`;
+    const castCmd = `# Option A (Recommended — Front-Run-Proof: claims 50 BPQ + Trophy ${s.trophyToken || 'BPQ-3'})
+# Run Step 1 above; attack.py computes exact COMMIT_HASH and prints ready-to-run commands:
+cast send ${registryAddr} "commitFraudProof(uint32,bytes32)" ${s.id} "$COMMIT_HASH" \\
+  --rpc-url ${hubRpc} --private-key "$PRIVATE_KEY"
+sleep 6  # wait >= 2 Hub blocks (~5s)
+cast send ${registryAddr} \\
+  "revealFraudProof(uint32,uint64,uint64,bytes32,bytes32,uint64,bytes,uint64,bytes32,bytes32,uint64,bytes,bytes32)" \\
+  ${s.id} $HEIGHT 0 $BLOCK_HASH_A $OUTBOX_A 7 $QC_A 0 $BLOCK_HASH_B $OUTBOX_B 7 $QC_B $SALT \\
+  --rpc-url ${hubRpc} --private-key "$PRIVATE_KEY"
 
-    $('fp-kicker').textContent = `1-TX FRAUD PROOF · ${s.id} · TROPHY ${s.trophyToken || 'BPQ-3'}`;
+# Option B (1-Tx Emergency Quarantine — halts immediately; burns bounty to 0xdead)
+cast send ${registryAddr} \\
+  "submitFraudProof(uint32,uint64,uint64,bytes32,bytes32,uint64,bytes,uint64,bytes32,bytes32,uint64,bytes)" \\
+  ${s.id} $HEIGHT 0 $BLOCK_HASH_A $OUTBOX_A 7 $QC_A 0 $BLOCK_HASH_B $OUTBOX_B 7 $QC_B \\
+  --rpc-url ${hubRpc} --private-key "$PRIVATE_KEY"`;
+
+    $('fp-kicker').textContent = `CONSENSUS FRAUD PROOF · ${s.id} · TROPHY ${s.trophyToken || 'BPQ-3'}`;
     $('fp-title').textContent = `Quarantine ${s.name}`;
     $('fp-body').innerHTML = `
       <div class="drawer-trophy-hero">
@@ -1302,12 +1432,12 @@ bunkernet-cli account call --scheme ${suite.id} \\
           <span class="trophy-pill is-open">🏆 ${esc(s.trophyToken || 'BPQ-3')} PROOF-OF-KILL</span>
           <span class="mono-meta">${esc(s.offchainGrant || 'Sponsor Grant')}</span>
         </div>
-        <div class="drawer-trophy-sub">Submitting two conflicting 128-byte checkpoint headers at the same height with valid QCs halts <code>${esc(s.id)}</code> in 1 transaction and transfers <code>${esc(s.trophyToken || 'BPQ-3')}</code> to your solver address.</div>
+        <div class="drawer-trophy-sub">Submitting two conflicting 128-byte checkpoint headers at the same height with valid QCs quarantines <code>${esc(s.id)}</code>. Use <strong>Option A (Commit → Reveal)</strong> to claim <code>50 BPQ + ${esc(s.trophyToken || 'BPQ-3')}</code> front-run-proof, or <strong>Option B</strong> for immediate 1-tx emergency halt (burns bounty to <code>0xdead</code>).</div>
       </div>
 
       <div>
         <div class="panel-head">
-          <h2>1. Run 30-Second Starter Script (CPU / AI)</h2>
+          <h2>1. Run 30-Second Starter Script (Prints Ready-to-Run Foundry Commands)</h2>
           <button type="button" class="btn-ghost-sm" data-copy="fp-starter-cmd">Copy</button>
         </div>
         <pre id="fp-starter-cmd">${esc(starterCmd)}</pre>
@@ -1325,7 +1455,7 @@ bunkernet-cli account call --scheme ${suite.id} \\
 
       <div>
         <div class="panel-head">
-          <h2>3. Submit 1-Tx Fraud Proof via Foundry</h2>
+          <h2>3. Submit Fraud Proof via Foundry (Exact LightClientRegistry ABI)</h2>
           <button type="button" class="btn-ghost-sm" data-copy="fp-cast-cmd">Copy cast</button>
         </div>
         <pre id="fp-cast-cmd">${esc(castCmd)}</pre>
@@ -1370,7 +1500,7 @@ bunkernet-cli account call --scheme ${suite.id} \\
       <div class="drawer-trophy-hero">
         <div class="drawer-trophy-top">
           <span class="trophy-pill ${s.isRedTeamTarget ? 'is-open' : ''}">🏆 Trophy: ${esc(s.trophyToken || 'BPQ-0')}</span>
-          <a class="link-btn" href="${esc(s.redeemUrl || '#')}" target="_blank" rel="noopener">Sponsor Redemption ↗</a>
+          <button type="button" class="link-btn" data-redeem-info="1" data-redeem-trophy="${esc(s.trophyToken || 'BPQ-0')}" data-redeem-sponsor="${esc(s.sponsor || 'BunkerNet Research')}" data-redeem-grant="${esc(s.offchainGrant || 'Off-chain sponsor grant upon verified break')}" data-redeem-url="${esc(s.redeemUrl || '')}">Sponsor Redemption ↗</button>
         </div>
         <div class="drawer-trophy-sub"><strong>${esc(s.sponsor || 'BunkerNet Research')}</strong> · ${esc(s.offchainGrant || 'Off-chain sponsor grant upon verified break')}</div>
       </div>
@@ -1414,7 +1544,7 @@ bunkernet-cli account call --scheme ${suite.id} \\
       <div class="drawer-trophy-hero">
         <div class="drawer-trophy-top">
           <span class="trophy-pill ${s.isRedTeamTarget ? 'is-open' : ''}">🏆 Trophy: ${esc(s.trophyToken || 'BPQ')}</span>
-          <a class="link-btn" href="${esc(s.redeemUrl || '#')}" target="_blank" rel="noopener">Sponsor Redemption ↗</a>
+          <button type="button" class="link-btn" data-redeem-info="1" data-redeem-trophy="${esc(s.trophyToken || 'BPQ-0')}" data-redeem-sponsor="${esc(s.sponsor || 'BunkerNet Research')}" data-redeem-grant="${esc(s.offchainGrant || 'Off-chain sponsor grant upon verified break')}" data-redeem-url="${esc(s.redeemUrl || '')}">Sponsor Redemption ↗</button>
         </div>
         <div class="drawer-trophy-sub"><strong>${esc(s.sponsor || 'BunkerNet Research')}</strong> · ${esc(s.offchainGrant || 'Off-chain sponsor grant upon verified proof-of-kill')}</div>
       </div>
@@ -1872,6 +2002,18 @@ bunkernet-cli account call --scheme ${suite.id} \\
       const blockBtn = e.target.closest('[data-block]');
       if (blockBtn) {
         guard(() => showBlockDrawer(Number(blockBtn.dataset.block)));
+        return;
+      }
+
+      const redeemBtn = e.target.closest('[data-redeem-info]');
+      if (redeemBtn) {
+        e.stopPropagation();
+        showRedeemModal({
+          trophy: redeemBtn.dataset.redeemTrophy,
+          sponsor: redeemBtn.dataset.redeemSponsor,
+          grant: redeemBtn.dataset.redeemGrant,
+          url: redeemBtn.dataset.redeemUrl,
+        });
         return;
       }
 

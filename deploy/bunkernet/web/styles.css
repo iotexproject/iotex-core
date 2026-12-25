@@ -260,6 +260,12 @@ main {
   align-items: end;
 }
 
+.editorial-header > *,
+.editorial-copy {
+  min-width: 0;
+  max-width: 100%;
+}
+
 .kicker {
   font-family: var(--mono);
   font-size: 11px;
@@ -1878,7 +1884,9 @@ section[id],
   border: 1px solid #141413;
   border-radius: var(--radius);
   overflow: hidden;
+  width: 100%;
   max-width: 740px;
+  min-width: 0;
   box-shadow: 0 10px 28px rgba(17, 17, 17, 0.10);
 }
 
@@ -2554,6 +2562,31 @@ section[id],
 }
 
 @media (max-width: 760px) {
+  html, body {
+    overflow-x: hidden;
+  }
+  main {
+    padding: 0 16px 56px;
+  }
+  .topbar-inner {
+    padding: 0 14px;
+    gap: 10px;
+  }
+  .nav {
+    mask-image: linear-gradient(to right, #000 88%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to right, #000 88%, transparent 100%);
+    padding-right: 18px;
+  }
+  .editorial-copy h1 {
+    font-size: 36px;
+  }
+  .qt-header {
+    padding: 0 8px 0 4px;
+  }
+  .qt-body {
+    padding: 11px 12px;
+    font-size: 11.5px;
+  }
   .subnet-card-stats.stats-5 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -2565,4 +2598,44 @@ section[id],
     flex-direction: column;
     align-items: flex-start;
   }
+}
+
+/* Desktop zero-clipping dense layout for Red-Team Arena & Benchmarks tables */
+#registry-table th,
+#registry-table td,
+#benchmark-table th,
+#benchmark-table td {
+  padding: 10px 9px;
+  font-size: 12.5px;
+}
+
+#registry-table .bounty-grant-cell {
+  max-width: 195px;
+  white-space: normal;
+  text-align: right;
+  margin-left: auto;
+}
+
+#registry-table .grant-link {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  font-weight: 500;
+  color: var(--accent);
+  cursor: pointer;
+  white-space: normal;
+  text-align: right;
+  line-height: 1.3;
+}
+
+#registry-table .grant-link:hover {
+  text-decoration: underline;
+}
+
+#registry-table .suite-sub,
+#benchmark-table .suite-sub {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }

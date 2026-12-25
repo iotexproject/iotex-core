@@ -921,7 +921,7 @@ fn panic(_: &amp;core::panic::PanicInfo) -&gt; ! { loop {} }</pre>
           <button id="gen-break-salt" type="button" class="btn-ghost-sm">Random 32B</button>
         </div>
       </div>
-      <p id="commit-status" class="field-hint">Step 1 computes canonical Keccak-256 commitHash. Wait one block before revealing the matching proof and salt to claim the target's BPQ-N trophy.</p>
+      <p id="commit-status" class="field-hint">Step 1 computes canonical Keccak-256 commitHash. Wait 24 Hub blocks (~60s) before revealing the matching proof and salt (100 BPQ anti-spam bond returned on valid reveal) to claim the target's BPQ-N trophy.</p>
       <div class="btn-row">
         <button id="commit-button" class="btn-primary" type="submit">1. Commit Proof</button>
         <button id="reveal-button" class="btn-secondary" type="button" disabled>2. Reveal Proof</button>
@@ -939,6 +939,18 @@ fn panic(_: &amp;core::panic::PanicInfo) -&gt; ! { loop {} }</pre>
       <button type="button" class="icon-close" data-close aria-label="Close">×</button>
     </div>
     <div id="fp-body" class="drawer-body"></div>
+  </dialog>
+
+  <!-- BPQ-N OFF-CHAIN SPONSOR REDEMPTION PROTOCOL MODAL -->
+  <dialog id="redeem-modal" class="modal">
+    <div class="modal-head">
+      <div>
+        <div class="kicker" id="redeem-kicker">ZERO-VALUE HUB · OFF-CHAIN SPONSOR SETTLEMENT</div>
+        <h2 id="redeem-title">BPQ-N Trophy Redemption</h2>
+      </div>
+      <button type="button" class="icon-close" data-close aria-label="Close">×</button>
+    </div>
+    <div id="redeem-body" class="drawer-body"></div>
   </dialog>
 
   <!-- RIGHT-SIDE FROSTED INSPECTOR DRAWER -->
