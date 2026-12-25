@@ -97,6 +97,7 @@ var (
 		ValidateAPI,
 		ValidateActPool,
 		ValidateForkHeights,
+		ValidateNetwork,
 	}
 )
 
@@ -167,6 +168,9 @@ func New(configPaths []string, _plugins []string, validates ...Validate) (Config
 	if err := yaml.Get(uconfig.Root).Populate(&cfg); err != nil {
 		return Config{}, errors.Wrap(err, "failed to unmarshal YAML config to struct")
 	}
+	if err := checkGossipSubYAML(yaml.Get("network.gossipSub")); err != nil {
+		return Config{}, errors.Wrap(ErrInvalidCfg, err.Error())
+	}
 
 	if err := cfg.Chain.SetProducerPrivKey(); err != nil {
 		return Config{}, errors.Wrap(err, "failed to set producer private key")
@@ -228,6 +232,9 @@ func NewSub(configPaths []string, validates ...Validate) (Config, error) {
 	if err := yaml.Get(uconfig.Root).Populate(&cfg); err != nil {
 		return Config{}, errors.Wrap(err, "failed to unmarshal YAML config to struct")
 	}
+	if err := checkGossipSubYAML(yaml.Get("network.gossipSub")); err != nil {
+		return Config{}, errors.Wrap(ErrInvalidCfg, err.Error())
+	}
 
 	// By default, the config needs to pass all the validation
 	if len(validates) == 0 {
@@ -262,6 +269,33 @@ func ValidateRollDPoS(cfg Config) error {
 	fsm := rollDPoS.FSM
 	if fsm.EventChanSize <= 0 {
 		return errors.Wrap(ErrInvalidCfg, "roll-DPoS event chan size should be greater than 0")
+	}
+	return nil
+}
+
+// checkGossipSubYAML rejects network.gossipSub values that decoding would
+// silently convert: a fractional degree is truncated (32.9 becomes 32) and a
+// bare number as heartbeatInterval is read as nanoseconds.
+func checkGossipSubYAML(v uconfig.Value) error {
+	for _, k := range []string{"d", "dlo", "dhi", "dout", "dlazy"} {
+		switch raw := v.Get(k).Value(); raw.(type) {
+		case nil, int, int64, uint64:
+		default:
+			return errors.Errorf("network.gossipSub.%s must be an integer, got %v", k, raw)
+		}
+	}
+	switch raw := v.Get("heartbeatInterval").Value(); raw.(type) {
+	case nil, string:
+	default:
+		return errors.Errorf("network.gossipSub.heartbeatInterval must be a duration with a unit such as \"1s\", got %v", raw)
+	}
+	return nil
+}
+
+// ValidateNetwork validates the p2p network configs
+func ValidateNetwork(cfg Config) error {
+	if err := p2p.ValidateGossipSub(cfg.Network); err != nil {
+		return errors.Wrap(ErrInvalidCfg, err.Error())
 	}
 	return nil
 }
