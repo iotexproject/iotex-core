@@ -1120,3 +1120,23 @@ func getActionWithPayload() (act *iotextypes.Action) {
 	}
 	return
 }
+
+func TestActionsInBlockNilSender(t *testing.T) {
+	req := require.New(t)
+	tx := action.NewTransfer(big.NewInt(1), identityset.Address(29).String(), nil)
+	elp := (&action.EnvelopeBuilder{}).SetNonce(1).SetGasLimit(21000).SetGasPrice(big.NewInt(1)).SetAction(tx).Build()
+	selp := &action.SealedEnvelope{Envelope: elp}
+	req.Nil(selp.SenderAddress())
+
+	blk := &block.Block{
+		Body: block.Body{
+			Actions: []*action.SealedEnvelope{selp},
+		},
+	}
+	receipts := []*action.Receipt{{GasConsumed: 21000}}
+
+	acts, err := actionsInBlock(context.Background(), blk, receipts, 0, 1)
+	req.NoError(err)
+	req.Len(acts, 1)
+	req.Empty(acts[0].Sender)
+}
