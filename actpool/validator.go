@@ -8,6 +8,7 @@ import (
 	"github.com/pkg/errors"
 
 	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/action/protocol"
 )
 
 type blobEntry struct {
@@ -35,6 +36,9 @@ func newBlobValidator(blobCntLimitPerAcc, blobCntLimitPerPool uint64) *blobValid
 }
 
 func (v *blobValidator) Validate(ctx context.Context, act *action.SealedEnvelope) error {
+	if fCtx, ok := protocol.GetFeatureCtx(ctx); ok && fCtx.DisableBlobAndKZG && act.HasBlob() {
+		return errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled")
+	}
 	count := uint64(len(act.BlobHashes()))
 	if count == 0 {
 		return nil

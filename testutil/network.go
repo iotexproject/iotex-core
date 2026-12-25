@@ -13,9 +13,13 @@ import (
 	"time"
 )
 
+// The range ends below the kernel's ephemeral port range (Linux 32768-60999,
+// macOS 49152-65535). A port inside that range can be taken as the local port
+// of an outgoing connection between RandomPort and the server binding it,
+// and the server then fails with "address already in use".
 const (
-	minRandomPort = 30000
-	maxRandomPort = 50000
+	minRandomPort = 20000
+	maxRandomPort = 32768
 )
 
 var (
@@ -24,17 +28,19 @@ var (
 	claimedRandomPorts = make(map[int]struct{})
 )
 
-func checkPortIsOpen(port int) bool {
-	timeout := time.Millisecond * 10
-	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), timeout)
+// checkPortIsInUse reports whether port cannot be bound. Binding, unlike
+// dialing, also detects a port held by a socket that is not listening, such as
+// the local end of a connection.
+func checkPortIsInUse(port int) bool {
+	l, err := net.Listen("tcp", ":"+strconv.Itoa(port))
 	if err != nil {
-		return false
+		return true
 	}
-	defer conn.Close()
-	return true
+	l.Close()
+	return false
 }
 
-// RandomPort returns an available port number between 30000 and 50000. Ports
+// RandomPort returns an available port number between 20000 and 32767. Ports
 // already handed out in this process are skipped even if their server has not
 // started listening yet.
 func RandomPort() int {
@@ -50,11 +56,11 @@ func RandomPort() int {
 		if _, claimed := claimedRandomPorts[port]; claimed {
 			continue
 		}
-		if checkPortIsOpen(port) {
+		if checkPortIsInUse(port) {
 			continue
 		}
 		claimedRandomPorts[port] = struct{}{}
 		return port
 	}
-	panic("no available test port between 30000 and 50000")
+	panic("no available test port between 20000 and 32767")
 }
