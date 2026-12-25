@@ -271,6 +271,11 @@ func (p *Protocol) setFoundationBonusExtension(ctx context.Context, sm protocol.
 
 // CreatePostSystemActions creates a list of system actions to be appended to block actions
 func (p *Protocol) CreatePostSystemActions(ctx context.Context, sr protocol.StateReader) ([]action.Envelope, error) {
+	// BunkerNet (IIP-67) is a zero-value R&D network; skip mainnet block/epoch
+	// reward system actions so blocks do not emit spurious failed GrantReward txs.
+	if protocol.MustGetFeatureCtx(ctx).EnableBunkerNet {
+		return nil, nil
+	}
 	blkCtx := protocol.MustGetBlockCtx(ctx)
 	grants := []action.Envelope{createGrantRewardAction(action.BlockReward, blkCtx.BlockHeight)}
 	rp := rolldpos.FindProtocol(protocol.MustGetRegistry(ctx))

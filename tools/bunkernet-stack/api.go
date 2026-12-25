@@ -762,7 +762,7 @@ func (a *apiServer) handleFaucet(w http.ResponseWriter, r *http.Request) {
 		Timestamp:   time.Now().UnixMilli(),
 		Chain:       chainLabel,
 		Kind:        "faucet",
-		Summary:     fmt.Sprintf("Faucet sent 50 test-IOTX to %s on %s", targetAddr.Hex(), chainLabel),
+		Summary:     fmt.Sprintf("Faucet sent 50 BPQ to %s on %s", targetAddr.Hex(), chainLabel),
 		TxHash:      rcpt.TxHash.Hex(),
 		BlockNumber: rcpt.BlockNumber.Uint64(),
 		GasUsed:     rcpt.GasUsed,

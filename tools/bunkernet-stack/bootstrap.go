@@ -484,7 +484,7 @@ func (s *bunkerStack) bootstrapIfNeeded(ctx context.Context) error {
 		return fmt.Errorf("Alice->Bob FrameTx failed: err=%v", err)
 	}
 	bootstrapTxs["crossCipherAliceToBob"] = rcpt.TxHash.Hex()
-	recordActivity("hub", "crossCipherFrameTx", "Alice (0x8000 RV64IM) -> Bob (0x0002 ML-DSA-65): 7 IOTX", rcpt.TxHash.Hex(), rcpt.BlockNumber.Uint64(), rcpt.GasUsed, "", "0x8000")
+	recordActivity("hub", "crossCipherFrameTx", "Alice (0x8000 RV64IM) -> Bob (0x0002 ML-DSA-65): 7 BPQ", rcpt.TxHash.Hex(), rcpt.BlockNumber.Uint64(), rcpt.GasUsed, "", "0x8000")
 
 	mlInfo, err := pqcrypto.Lookup(pqcrypto.AlgMLDSA65)
 	if err != nil {
@@ -515,14 +515,14 @@ func (s *bunkerStack) bootstrapIfNeeded(ctx context.Context) error {
 		return fmt.Errorf("Bob->Carol FrameTx failed: err=%v", err)
 	}
 	bootstrapTxs["crossCipherBobToCarol"] = rcpt.TxHash.Hex()
-	recordActivity("hub", "crossCipherFrameTx", "Bob (0x0002 ML-DSA-65) -> Carol (ECDSA): 3 IOTX", rcpt.TxHash.Hex(), rcpt.BlockNumber.Uint64(), rcpt.GasUsed, "", "0x0002")
+	recordActivity("hub", "crossCipherFrameTx", "Bob (0x0002 ML-DSA-65) -> Carol (ECDSA): 3 BPQ", rcpt.TxHash.Hex(), rcpt.BlockNumber.Uint64(), rcpt.GasUsed, "", "0x0002")
 
 	rcpt, err = hub.SendTx(ctx, rk.Carol, &rk.AliceAddr, unit.ConvertIotxToRau(1), 100_000, nil)
 	if err != nil || rcpt.Status != types.ReceiptStatusSuccessful {
 		return fmt.Errorf("Carol->Alice transfer failed: err=%v", err)
 	}
 	bootstrapTxs["crossCipherCarolToAlice"] = rcpt.TxHash.Hex()
-	recordActivity("hub", "crossCipherTransfer", "Carol (ECDSA) -> Alice (0x8000 RV64IM): 1 IOTX", rcpt.TxHash.Hex(), rcpt.BlockNumber.Uint64(), rcpt.GasUsed, "", "ECDSA")
+	recordActivity("hub", "crossCipherTransfer", "Carol (ECDSA) -> Alice (0x8000 RV64IM): 1 BPQ", rcpt.TxHash.Hex(), rcpt.BlockNumber.Uint64(), rcpt.GasUsed, "", "ECDSA")
 	log.Printf("[bootstrap] cross-cipher ring complete: Alice->Bob=%s Bob->Carol=%s Carol->Alice=%s",
 		bootstrapTxs["crossCipherAliceToBob"], bootstrapTxs["crossCipherBobToCarol"], bootstrapTxs["crossCipherCarolToAlice"])
 
@@ -546,7 +546,7 @@ func (s *bunkerStack) bootstrapIfNeeded(ctx context.Context) error {
 		CommitteeRoot:    s.sidecarKeys.CMQ.CommitteeRoot.Hex(),
 		RegisterTxHash:   cmqRegRcpt.TxHash.Hex(),
 	}
-	recordActivity("hub", "registerSubnet", "Registered Subnet 0x9001 CompactMQ-GF256 (100 IOTX bounty)", cmqRegRcpt.TxHash.Hex(), cmqRegRcpt.BlockNumber.Uint64(), cmqRegRcpt.GasUsed, "0x9001", "")
+	recordActivity("hub", "registerSubnet", "Connected Chain 0x9001 CompactMQ-GF256 (100 BPQ bounty)", cmqRegRcpt.TxHash.Hex(), cmqRegRcpt.BlockNumber.Uint64(), cmqRegRcpt.GasUsed, "0x9001", "")
 
 	aliceSubID, aliceRegRcpt, err := subnet.RegisterSubnet(ctx, hub, rk.Deployer, registryAddr, s.alicePlugin.Info(), s.sidecarKeys.Alice.CommitteeRoot, unit.ConvertIotxToRau(20))
 	if err != nil || aliceSubID != 0x9002 {
@@ -565,7 +565,7 @@ func (s *bunkerStack) bootstrapIfNeeded(ctx context.Context) error {
 		CommitteeRoot:    s.sidecarKeys.Alice.CommitteeRoot.Hex(),
 		RegisterTxHash:   aliceRegRcpt.TxHash.Hex(),
 	}
-	recordActivity("hub", "registerSubnet", "Registered Subnet 0x9002 Alice-WOTS-Quorum (20 IOTX bounty)", aliceRegRcpt.TxHash.Hex(), aliceRegRcpt.BlockNumber.Uint64(), aliceRegRcpt.GasUsed, "0x9002", "")
+	recordActivity("hub", "registerSubnet", "Connected Chain 0x9002 Alice-WOTS-Quorum (20 BPQ bounty)", aliceRegRcpt.TxHash.Hex(), aliceRegRcpt.BlockNumber.Uint64(), aliceRegRcpt.GasUsed, "0x9002", "")
 
 	bobSubID, bobRegRcpt, err := subnet.RegisterSubnet(ctx, hub, rk.Deployer, registryAddr, s.bobPlugin.Info(), s.sidecarKeys.Bob.CommitteeRoot, unit.ConvertIotxToRau(20))
 	if err != nil || bobSubID != 0x9003 {
@@ -584,7 +584,7 @@ func (s *bunkerStack) bootstrapIfNeeded(ctx context.Context) error {
 		CommitteeRoot:    s.sidecarKeys.Bob.CommitteeRoot.Hex(),
 		RegisterTxHash:   bobRegRcpt.TxHash.Hex(),
 	}
-	recordActivity("hub", "registerSubnet", "Registered Subnet 0x9003 Bob-WOTS-Quorum (20 IOTX bounty)", bobRegRcpt.TxHash.Hex(), bobRegRcpt.BlockNumber.Uint64(), bobRegRcpt.GasUsed, "0x9003", "")
+	recordActivity("hub", "registerSubnet", "Connected Chain 0x9003 Bob-WOTS-Quorum (20 BPQ bounty)", bobRegRcpt.TxHash.Hex(), bobRegRcpt.BlockNumber.Uint64(), bobRegRcpt.GasUsed, "0x9003", "")
 
 	canaryID, canaryRegRcpt, err := subnet.RegisterSubnet(ctx, hub, rk.Deployer, registryAddr, s.canaryPlugin.Info(), s.sidecarKeys.Can.CommitteeRoot, unit.ConvertIotxToRau(50))
 	if err != nil || canaryID != 0x9004 {
@@ -597,13 +597,13 @@ func (s *bunkerStack) bootstrapIfNeeded(ctx context.Context) error {
 		Name:             s.canaryPlugin.Info().Name,
 		AlgFamily:        s.canaryPlugin.Info().AlgFamily,
 		Track:            "Red-Team Canary · Open Bounty",
-		Description:      "Intentionally weak 16-bit truncated digest consensus target with an open 50 test-IOTX red-team fraud proof bounty on Hub.",
+		Description:      "Intentionally weak 16-bit truncated digest consensus target with an open 50 BPQ red-team fraud proof bounty on Hub.",
 		Quorum:           "3 / 4",
 		VerifyQCBinBytes: len(s.canaryPlugin.Info().VerifyQCBin),
 		CommitteeRoot:    s.sidecarKeys.Can.CommitteeRoot.Hex(),
 		RegisterTxHash:   canaryRegRcpt.TxHash.Hex(),
 	}
-	recordActivity("hub", "registerSubnet", "Registered Subnet 0x9004 Canary-Trunc16-RedTeam (50 IOTX open bounty)", canaryRegRcpt.TxHash.Hex(), canaryRegRcpt.BlockNumber.Uint64(), canaryRegRcpt.GasUsed, "0x9004", "")
+	recordActivity("hub", "registerSubnet", "Connected Chain 0x9004 Canary-Trunc16-RedTeam (50 BPQ open bounty)", canaryRegRcpt.TxHash.Hex(), canaryRegRcpt.BlockNumber.Uint64(), canaryRegRcpt.GasUsed, "0x9004", "")
 
 	// =========================================================================
 	// STEP 5: DEPLOY SUBNET INBOX/OUTBOX & EXECUTE INITIAL PQ-ICM + CHECKPOINTS
@@ -641,7 +641,7 @@ func (s *bunkerStack) bootstrapIfNeeded(ctx context.Context) error {
 		return fmt.Errorf("depositToSubnet(0x9002) failed: %v", err)
 	}
 	bootstrapTxs["escrowDeposit9002"] = rcpt.TxHash.Hex()
-	recordActivity("hub", "escrowDeposit", "Deposited 100 test-IOTX into 0x9002 Hub Escrow", rcpt.TxHash.Hex(), rcpt.BlockNumber.Uint64(), rcpt.GasUsed, "0x9002", "")
+	recordActivity("hub", "escrowDeposit", "Deposited 100 BPQ into 0x9002 Hub Escrow", rcpt.TxHash.Hex(), rcpt.BlockNumber.Uint64(), rcpt.GasUsed, "0x9002", "")
 
 	// 5b. On live Subnet 0x9002, Alice sends 25 test-IOTX to Bob on 0x9003 via SubnetInboxOutbox
 	transfer25 := unit.ConvertIotxToRau(25)
@@ -654,7 +654,7 @@ func (s *bunkerStack) bootstrapIfNeeded(ctx context.Context) error {
 		return fmt.Errorf("Alice sendToSubnet(0x9003, 25 IOTX) on 0x9002 failed: %v", err)
 	}
 	bootstrapTxs["pqicmAliceSendOn9002"] = rcpt.TxHash.Hex()
-	recordActivity("subnet-9002", "pqicmSend", "Alice sent 25 test-IOTX on 0x9002 -> Bob on 0x9003", rcpt.TxHash.Hex(), rcpt.BlockNumber.Uint64(), rcpt.GasUsed, "0x9002", "")
+	recordActivity("subnet-9002", "pqicmSend", "Alice sent 25 BPQ on 0x9002 -> Bob on 0x9003", rcpt.TxHash.Hex(), rcpt.BlockNumber.Uint64(), rcpt.GasUsed, "0x9002", "")
 
 	// 5c. Fetch 0x9002 outbox leaves + root, anchor height=1 via Alice Sidecar -> Hub LightClientRegistry
 	aliceLeaves, aliceOutboxRoot, err := subnet.FetchOutboxLeaves(ctx, s9002, s9002BoxAddr)
@@ -701,7 +701,7 @@ func (s *bunkerStack) bootstrapIfNeeded(ctx context.Context) error {
 		return fmt.Errorf("routeCrossSubnetTransfer failed: %v", err)
 	}
 	bootstrapTxs["pqicmHubRoute"] = rcpt.TxHash.Hex()
-	recordActivity("hub", "pqicmRoute", "Hub Escrow routed 25 test-IOTX: 0x9002 (Alice) -> 0x9003 (Bob)", rcpt.TxHash.Hex(), rcpt.BlockNumber.Uint64(), rcpt.GasUsed, "0x9002", "")
+	recordActivity("hub", "pqicmRoute", "Hub Escrow routed 25 BPQ: 0x9002 (Alice) -> 0x9003 (Bob)", rcpt.TxHash.Hex(), rcpt.BlockNumber.Uint64(), rcpt.GasUsed, "0x9002", "")
 
 	// 5e. Submit initial checkpoint for 0x9001 (CompactMQ-GF256) via Sidecar
 	s9001Blk, err := s9001.Eth.BlockNumber(ctx)
@@ -784,7 +784,7 @@ func (s *bunkerStack) bootstrapIfNeeded(ctx context.Context) error {
 	}
 	bootstrapTxs["initialCheckpoint9004"] = canaryCpRcpt.TxHash.Hex()
 	subnetsMeta[canaryID].LatestCheckpointTxHash = canaryCpRcpt.TxHash.Hex()
-	recordActivity("hub", "checkpointVerified", fmt.Sprintf("0x9004 Canary-Trunc16-RedTeam checkpoint #1 verified (50 IOTX open bounty, %d B, %d gas)", len(canaryQC), canaryGas), canaryCpRcpt.TxHash.Hex(), canaryCpRcpt.BlockNumber.Uint64(), canaryGas, "0x9004", "")
+	recordActivity("hub", "checkpointVerified", fmt.Sprintf("0x9004 Canary-Trunc16-RedTeam checkpoint #1 verified (50 BPQ open bounty, %d B, %d gas)", len(canaryQC), canaryGas), canaryCpRcpt.TxHash.Hex(), canaryCpRcpt.BlockNumber.Uint64(), canaryGas, "0x9004", "")
 
 	// =========================================================================
 	// STEP 6: FINALIZE BOUNTY VAULT CHALLENGES ON 0x670002 ONCE ANCHOR MATURES
@@ -853,7 +853,7 @@ func (s *bunkerStack) bootstrapIfNeeded(ctx context.Context) error {
 				}
 			}
 			bootstrapTxs[fmt.Sprintf("vault_0x%04x", pv.schemeID)] = vRcpt.TxHash.Hex()
-			recordActivity("hub", "createSignatureVault", fmt.Sprintf("Opened BountyVault #%d for 0x%04x %s (10,000 test-IOTX)", vaultIdx, pv.schemeID, pv.name), vRcpt.TxHash.Hex(), vRcpt.BlockNumber.Uint64(), vRcpt.GasUsed, "", fmt.Sprintf("0x%04x", pv.schemeID))
+			recordActivity("hub", "createSignatureVault", fmt.Sprintf("Opened BountyVault #%d for 0x%04x %s (10,000 BPQ)", vaultIdx, pv.schemeID, pv.name), vRcpt.TxHash.Hex(), vRcpt.BlockNumber.Uint64(), vRcpt.GasUsed, "", fmt.Sprintf("0x%04x", pv.schemeID))
 			log.Printf("[bootstrap] opened BountyVault #%d for 0x%04x %s tx=%s", vaultIdx, pv.schemeID, pv.name, vRcpt.TxHash.Hex())
 		}
 	}
