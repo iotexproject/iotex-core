@@ -7,6 +7,7 @@ package chainservice
 
 import (
 	"context"
+	"math/big"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,6 +37,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/blockchain"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/blockchain/blockdao"
+	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/blockindex"
 	"github.com/iotexproject/iotex-core/v2/blocksync"
 	"github.com/iotexproject/iotex-core/v2/consensus"
@@ -116,6 +118,7 @@ type ChainService struct {
 	apiStats                 *nodestats.APILocalStats
 	actionsync               *actsync.ActionSync
 	minter                   *factory.Minter
+	frameTxAdmission         action.SealedEnvelopeValidator
 
 	lastReceivedBlockHeight uint64
 	paused                  atomic.Bool
@@ -630,4 +633,73 @@ func (cs *ChainService) ValidateBlockBroadcast(pbBlock *iotextypes.Block) error 
 	}
 	cs.broadcastHeaders.Add(key, struct{}{})
 	return nil
+}
+
+// ErrFrameTxAlreadySeen signals that a gossiped FrameTx is already present in
+// actpool and should be ignored rather than re-relayed.
+var ErrFrameTxAlreadySeen = errors.New("frame tx already in pool")
+
+// nextBlockBaseFee computes the EIP-1559 base fee for the block following the
+// current chain tip using the same CalcBaseFee rule as block minting.
+func (cs *ChainService) nextBlockBaseFee() *big.Int {
+	if cs == nil || cs.chain == nil {
+		return nil
+	}
+	g := cs.chain.Genesis()
+	tipHeight := cs.chain.TipHeight()
+	if tipHeight+1 < g.VanuatuBlockHeight {
+		return nil
+	}
+	if tipHeight+1 == g.VanuatuBlockHeight {
+		return new(big.Int).SetUint64(action.InitialBaseFee)
+	}
+	if hdr, err := cs.chain.BlockHeaderByHeight(tipHeight); err == nil && hdr != nil && hdr.BaseFee() != nil {
+		return protocol.CalcBaseFee(g.Blockchain, &protocol.TipInfo{
+			Height:  tipHeight,
+			GasUsed: hdr.GasUsed(),
+			BaseFee: hdr.BaseFee(),
+		})
+	}
+	return new(big.Int).SetUint64(action.InitialBaseFee)
+}
+
+// ValidateFrameTxBroadcast runs prefix-only EIP-8141 PROOF+VERIFY admission
+// checks against the current state tip+1 before gossip relay approves a
+// Type 0x06 frame transaction.
+func (cs *ChainService) ValidateFrameTxBroadcast(selp *action.SealedEnvelope) error {
+	if selp == nil || selp.TxType() != action.FrameTxType {
+		return nil
+	}
+	if cs.frameTxAdmission == nil || cs.chain == nil {
+		return nil
+	}
+	if cs.actpool != nil {
+		if h, err := selp.Hash(); err == nil {
+			if _, aerr := cs.actpool.GetActionByHash(h); aerr == nil {
+				return ErrFrameTxAlreadySeen
+			}
+		}
+	}
+	g := cs.chain.Genesis()
+	tipHeight := cs.chain.TipHeight()
+	height := tipHeight + 1
+	var nextTS time.Time
+	if hdr, err := cs.chain.BlockHeaderByHeight(tipHeight); err == nil && hdr != nil {
+		nextTS = hdr.Timestamp().Add(g.BlockInterval)
+	}
+	ctx := protocol.WithFeatureCtx(protocol.WithBlockCtx(
+		protocol.WithBlockchainCtx(
+			genesis.WithGenesisContext(context.Background(), g),
+			protocol.BlockchainCtx{
+				ChainID:      cs.chain.ChainID(),
+				EvmNetworkID: cs.chain.EvmNetworkID(),
+			},
+		),
+		protocol.BlockCtx{
+			BlockHeight:    height,
+			BlockTimeStamp: nextTS,
+			BaseFee:        cs.nextBlockBaseFee(),
+		},
+	))
+	return cs.frameTxAdmission.Validate(ctx, selp)
 }

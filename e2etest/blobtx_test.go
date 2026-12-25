@@ -223,7 +223,7 @@ func TestBlobTxAndKZGSunset(t *testing.T) {
 	cfg.Chain.BlobStoreRetentionDays = 1
 	cfg.Genesis.VanuatuBlockHeight = 2
 	testutil.NormalizeGenesisHeights(&cfg.Genesis.Blockchain)
-	cfg.Genesis.ToBeEnabledBlockHeight = 6
+	cfg.Genesis.AtlanticBlockHeight = 6
 	test := newE2ETest(t, cfg)
 	defer test.teardown()
 	bc, ap := test.cs.Blockchain(), test.cs.ActionPool()

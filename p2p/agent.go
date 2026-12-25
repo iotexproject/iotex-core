@@ -116,6 +116,15 @@ type (
 	// ValidateBroadcastInbound validates the inbound broadcast message
 	ValidateBroadcastInbound func(proto.Message) (bool, error)
 
+	// ValidateBroadcastInboundWithPeer validates the inbound broadcast message
+	// with the authenticated libp2p publisher peer ID.
+	ValidateBroadcastInboundWithPeer func(string, proto.Message) (bool, error)
+
+	// ValidateBroadcastInboundWithPeers validates the inbound broadcast message
+	// with both the authenticated libp2p publisher peer ID (msg.GetFrom()) and
+	// the direct forwarding relay peer ID (pid / msg.ReceivedFrom).
+	ValidateBroadcastInboundWithPeers func(publisher, forwardingPeer string, msg proto.Message) (bool, error)
+
 	// HandleBroadcastInbound handles broadcast message when agent listens it from the network
 	HandleBroadcastInbound func(context.Context, uint32, string, proto.Message)
 
@@ -172,27 +181,29 @@ type (
 	dummyAgent struct{}
 
 	agent struct {
-		cfg                        Config
-		chainID                    uint32
-		topicSuffix                string
-		validatorBroadcastInbound  ValidateBroadcastInbound
-		caches                     *rpcCache
-		dedup                      cache.LRUCache
-		broadcastInboundHandler    HandleBroadcastInbound
-		unicastInboundAsyncHandler HandleUnicastInboundAsync
-		host                       *p2p.Host
-		bootNodeAddr               []multiaddr.Multiaddr
-		reconnectTimeout           time.Duration
-		reconnectTask              *routine.RecurringTask
-		qosMetrics                 *Qos
-		unifiedTopic               atomic.Bool
-		isUnifiedTopic             func(height uint64) bool
-		enableBundleTopic          bool
-		blockedPeersMu             sync.Mutex
-		blockedPeers               map[string]time.Time
-		unicastLimiterMu           sync.Mutex
-		unicastPeerLimiters        cache.LRUCache
-		unicastGlobalLimiter       *rate.Limiter
+		cfg                         Config
+		chainID                     uint32
+		topicSuffix                 string
+		validatorBroadcastInbound   ValidateBroadcastInbound
+		validatorBroadcastWithPeer  ValidateBroadcastInboundWithPeer
+		validatorBroadcastWithPeers ValidateBroadcastInboundWithPeers
+		caches                      *rpcCache
+		dedup                       cache.LRUCache
+		broadcastInboundHandler     HandleBroadcastInbound
+		unicastInboundAsyncHandler  HandleUnicastInboundAsync
+		host                        *p2p.Host
+		bootNodeAddr                []multiaddr.Multiaddr
+		reconnectTimeout            time.Duration
+		reconnectTask               *routine.RecurringTask
+		qosMetrics                  *Qos
+		unifiedTopic                atomic.Bool
+		isUnifiedTopic              func(height uint64) bool
+		enableBundleTopic           bool
+		blockedPeersMu              sync.Mutex
+		blockedPeers                map[string]time.Time
+		unicastLimiterMu            sync.Mutex
+		unicastPeerLimiters         cache.LRUCache
+		unicastGlobalLimiter        *rate.Limiter
 		// syncCredits holds, per peer, how many unicast messages may still
 		// skip the rate limit because this node asked that peer for blocks.
 		// Guarded by unicastLimiterMu.
@@ -223,6 +234,23 @@ var WithUnifiedTopicHelper = func(isUnifiedTopic func(height uint64) bool) Optio
 var WithBundleEnabledOption = func() Option {
 	return func(a *agent) {
 		a.enableBundleTopic = true
+	}
+}
+
+// WithPeerBroadcastValidator configures a broadcast validator that receives the
+// authenticated libp2p publisher peer ID alongside the decoded message.
+func WithPeerBroadcastValidator(fn ValidateBroadcastInboundWithPeer) Option {
+	return func(a *agent) {
+		a.validatorBroadcastWithPeer = fn
+	}
+}
+
+// WithForwardingPeerBroadcastValidator configures a broadcast validator that
+// receives both the authenticated publisher peer ID and the direct forwarding
+// relay peer ID alongside the decoded message.
+func WithForwardingPeerBroadcastValidator(fn ValidateBroadcastInboundWithPeers) Option {
+	return func(a *agent) {
+		a.validatorBroadcastWithPeers = fn
 	}
 }
 
@@ -771,7 +799,16 @@ func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.
 		log.L().Debug("duplicate msg", zap.Int("type", int(broadcast.MsgType)))
 		return pubsub.ValidationIgnore
 	}
-	ignore, err := p.validatorBroadcastInbound(pMsg)
+	var ignore bool
+	if p.validatorBroadcastWithPeers != nil {
+		ignore, err = p.validatorBroadcastWithPeers(msg.GetFrom().String(), pid.String(), pMsg)
+	} else if p.validatorBroadcastWithPeer != nil {
+		// Attribute rate limits to the authenticated original publisher, matching
+		// broadcast delivery (msg.GetFrom()), not the forwarding relay peer (pid).
+		ignore, err = p.validatorBroadcastWithPeer(msg.GetFrom().String(), pMsg)
+	} else {
+		ignore, err = p.validatorBroadcastInbound(pMsg)
+	}
 	if errors.Is(err, scheme.ErrDuplicateConsensusBroadcast) {
 		return pubsub.ValidationIgnore
 	}

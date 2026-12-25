@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
@@ -33,7 +34,7 @@ func blobSunsetGenesis() genesis.Genesis {
 	g := genesis.TestDefault()
 	g.VanuatuBlockHeight = 1
 	testutil.NormalizeGenesisHeights(&g.Blockchain)
-	g.ToBeEnabledBlockHeight = 6
+	g.AtlanticBlockHeight = 6
 	return g
 }
 
@@ -65,7 +66,7 @@ func TestNewParamsBlobSunset(t *testing.T) {
 		code = common.FromHex("5f495f5260205ff3")
 		elp  = blobExecution(t, contract, blobHash)
 	)
-	for _, height := range []uint64{g.ToBeEnabledBlockHeight - 1, g.ToBeEnabledBlockHeight} {
+	for _, height := range []uint64{g.AtlanticBlockHeight - 1, g.AtlanticBlockHeight} {
 		ctx := protocol.WithActionCtx(context.Background(), protocol.ActionCtx{Caller: identityset.Address(27)})
 		ctx = protocol.WithBlockCtx(ctx, protocol.BlockCtx{
 			BlockHeight:    height,
@@ -81,16 +82,14 @@ func TestNewParamsBlobSunset(t *testing.T) {
 			GetBlockTime: func(uint64) (time.Time, error) { return time.Time{}, nil },
 		})
 		sunset := protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG
-		require.Equal(t, height == g.ToBeEnabledBlockHeight, sunset)
+		require.Equal(t, height == g.AtlanticBlockHeight, sunset)
 
 		ps, err := newParams(ctx, elp)
 		require.NoError(t, err)
 		if sunset {
 			require.Empty(t, ps.txCtx.BlobHashes)
-			require.Nil(t, ps.txCtx.BlobFeeCap)
 		} else {
 			require.Equal(t, []common.Hash{blobHash}, ps.txCtx.BlobHashes)
-			require.Equal(t, big.NewInt(7), ps.txCtx.BlobFeeCap)
 		}
 
 		// run BLOBHASH under the tx context newParams built
@@ -103,8 +102,8 @@ func TestNewParamsBlobSunset(t *testing.T) {
 		rules := cfg.Rules(blockCtx.BlockNumber, true, blockCtx.Time)
 		db.Prepare(rules, origin, common.Address{}, &contract, vm.ActivePrecompiles(rules), nil)
 		db.CreateAccount(contract)
-		db.SetCode(contract, code)
-		output, _, err := machine.Call(origin, contract, nil, 100000, new(uint256.Int))
+		db.SetCode(contract, code, tracing.CodeChangeUnspecified)
+		output, _, err := machine.Call(origin, contract, nil, vm.GasBudget{ExecutionGas: 100000}, new(uint256.Int))
 		require.NoError(t, err)
 		require.Len(t, output, 32)
 		if sunset {
@@ -128,8 +127,8 @@ func TestSimulateExecutionBlobSunset(t *testing.T) {
 	blob := blobExecution(t, contract, common.Hash{0x01})
 	require.True(t, txDataHasBlob(blob))
 	require.False(t, txDataHasBlob(plain))
-	for _, tip := range []uint64{g.ToBeEnabledBlockHeight - 2, g.ToBeEnabledBlockHeight - 1} {
-		postFork := tip+1 == g.ToBeEnabledBlockHeight
+	for _, tip := range []uint64{g.AtlanticBlockHeight - 2, g.AtlanticBlockHeight - 1} {
+		postFork := tip+1 == g.AtlanticBlockHeight
 		ctx := genesis.WithGenesisContext(context.Background(), g)
 		ctx = protocol.WithBlockchainCtx(ctx, protocol.BlockchainCtx{ChainID: 1, EvmNetworkID: 100, Tip: protocol.TipInfo{
 			Height:    tip,

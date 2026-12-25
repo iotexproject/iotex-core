@@ -117,7 +117,7 @@ func TestWorkingSet_BlobSunsetMintConsumedBlob(t *testing.T) {
 	r := require.New(t)
 	const sunset = uint64(2)
 	cfg := gasFieldTestConfig(math.MaxUint64)
-	cfg.Genesis.ToBeEnabledBlockHeight = sunset
+	cfg.Genesis.AtlanticBlockHeight = sunset
 	f, _ := newGasFieldTestFactory(t, cfg)
 	sender := identityset.Address(28).String()
 
@@ -150,7 +150,7 @@ func TestWorkingSet_BlobSunsetMintConsumedBlob(t *testing.T) {
 func TestWorkingSet_BlobSunsetMintUnconfirmedBlob(t *testing.T) {
 	r := require.New(t)
 	cfg := gasFieldTestConfig(math.MaxUint64)
-	cfg.Genesis.ToBeEnabledBlockHeight = 1
+	cfg.Genesis.AtlanticBlockHeight = 1
 	f, _ := newGasFieldTestFactory(t, cfg)
 	sender := identityset.Address(28).String()
 
@@ -178,7 +178,7 @@ func TestWorkingSet_BlobSunsetValidateAndRun(t *testing.T) {
 	r := require.New(t)
 	const sunset = uint64(2)
 	cfg := gasFieldTestConfig(math.MaxUint64)
-	cfg.Genesis.ToBeEnabledBlockHeight = sunset
+	cfg.Genesis.AtlanticBlockHeight = sunset
 	f, _ := newGasFieldTestFactory(t, cfg)
 	_, tip := commitGasFieldBlock(t, f, cfg, protocol.TipInfo{}, map[string][]*action.SealedEnvelope{
 		identityset.Address(28).String(): {makeGasFieldTransferAction(t, 0)},

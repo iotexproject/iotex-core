@@ -1755,8 +1755,11 @@ func (core *coreService) committedAction(selp *action.SealedEnvelope, blkHash ha
 		return nil, errors.Wrapf(ErrNotFound, "failed to find receipt for action %x", actHash)
 	}
 
-	gas := new(big.Int)
-	gas = gas.Mul(selp.GasPrice(), big.NewInt(int64(receipt.GasConsumed)))
+	gasPrice := selp.GasPrice()
+	if selp.TxType() == action.FrameTxType && receipt.EffectiveGasPrice != nil {
+		gasPrice = receipt.EffectiveGasPrice
+	}
+	gas := new(big.Int).Mul(gasPrice, big.NewInt(int64(receipt.GasConsumed)))
 	return &iotexapi.ActionInfo{
 		Action:    selp.Proto(),
 		ActHash:   hex.EncodeToString(actHash[:]),
@@ -2443,7 +2446,7 @@ func (core *coreService) TraceTransaction(ctx context.Context, actHash string, c
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if _, ok := act.Action().(*action.Execution); !ok {
+	if _, ok := act.Action().(*action.Execution); !ok && act.TxType() != action.FrameTxType {
 		return nil, nil, nil, errors.New("the type of action is not supported")
 	}
 	blk, err := core.dao.GetBlockByHeight(actInfo.BlkHeight)
@@ -2526,7 +2529,16 @@ func (core *coreService) TraceTransaction(ctx context.Context, actHash string, c
 		if tErr != nil {
 			log.L().Warn("failed to start trace", zap.Error(tErr))
 		}
-		retval, receipt, err := evm.ExecuteContract(ctx, ws, act)
+		var (
+			retval  []byte
+			receipt *action.Receipt
+			err     error
+		)
+		if act.TxType() == action.FrameTxType {
+			receipt, err = evm.ExecuteFrameTx(ctx, ws, act.Envelope)
+		} else {
+			retval, receipt, err = evm.ExecuteContract(ctx, ws, act)
+		}
 		if tErr == nil {
 			evm.TraceEnd(ctx, receipt)
 		}

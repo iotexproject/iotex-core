@@ -37,6 +37,7 @@ type ActQueue interface {
 	Empty() bool
 	PendingActs(context.Context) []*action.SealedEnvelope
 	AllActs() []*action.SealedEnvelope
+	ActionByNonce(uint64) *action.SealedEnvelope
 	PopActionWithLargestNonce() *action.SealedEnvelope
 	Reset()
 }
@@ -109,13 +110,22 @@ func (q *actQueue) NumQueuedActs() int {
 	return len(q.items) - int(executable)
 }
 
+func (q *actQueue) senderCost(act *action.SealedEnvelope) (*big.Int, error) {
+	if q.ap != nil {
+		return q.ap.senderFundedCostForAction(act)
+	}
+	return senderFundedCost(act)
+}
+
 // Put inserts a new action into the map, also updating the queue's nonce index
 func (q *actQueue) Put(act *action.SealedEnvelope) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	nonce := act.Nonce()
 
-	if cost, _ := act.Cost(); q.getPendingBalanceAtNonce(nonce).Cmp(cost) < 0 {
+	if cost, err := q.senderCost(act); err != nil {
+		return err
+	} else if q.getPendingBalanceAtNonce(nonce).Cmp(cost) < 0 {
 		return action.ErrInsufficientFunds
 	}
 
@@ -188,8 +198,8 @@ func (q *actQueue) updateFromNonce(start uint64) {
 			break
 		}
 
-		cost, _ := act.Cost()
-		if balance.Cmp(cost) < 0 {
+		cost, err := q.senderCost(act)
+		if err != nil || balance.Cmp(cost) < 0 {
 			break
 		}
 
@@ -342,8 +352,8 @@ func (q *actQueue) PendingActs(ctx context.Context) []*action.SealedEnvelope {
 			break
 		}
 
-		cost, _ := act.Cost()
-		if balance.Cmp(cost) < 0 {
+		cost, err := q.senderCost(act)
+		if err != nil || balance.Cmp(cost) < 0 {
 			break
 		}
 
@@ -351,6 +361,13 @@ func (q *actQueue) PendingActs(ctx context.Context) []*action.SealedEnvelope {
 		acts = append(acts, act)
 	}
 	return acts
+}
+
+// ActionByNonce returns the queued action at nonce, or nil if absent.
+func (q *actQueue) ActionByNonce(nonce uint64) *action.SealedEnvelope {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	return q.items[nonce]
 }
 
 // AllActs returns all the actions currently in queue

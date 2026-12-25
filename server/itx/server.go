@@ -16,9 +16,12 @@ import (
 	"syscall"
 	"time"
 
+	lru "github.com/hashicorp/golang-lru"
 	"github.com/iotexproject/go-pkgs/crypto"
+	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
+	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
@@ -66,11 +69,191 @@ func NewInMemTestServer(cfg config.Config, opts ...chainservice.BuildOption) (*S
 	return newServer(cfg, true, opts...)
 }
 
-func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption) (*Server, error) {
-	// TODO: move to a separate package
-	actionDeserializer := (&action.Deserializer{}).SetEvmNetworkID(cfg.Chain.EVMNetworkID)
-	// create dispatcher instance
-	dispatcher, err := dispatcher.NewDispatcher(cfg.Dispatcher, func(msg proto.Message) (string, error) {
+const (
+	// _frameTxGossipPeerBurst and _frameTxGossipPeerRate bound per-peer prefix
+	// verification calls in pubsub gossip validation before dropping excess
+	// FrameTxs (ValidationIgnore).
+	_frameTxGossipPeerBurst   = 8
+	_frameTxGossipPeerRate    = rate.Limit(4)
+	_frameTxGossipGlobalBurst = 32
+	_frameTxGossipGlobalRate  = rate.Limit(16)
+)
+
+type frameTxGossipValidator struct {
+	chainID       uint32
+	deserializer  *action.Deserializer
+	peerLimiter   *dispatcher.RateLimiter
+	globalLimiter *rate.Limiter
+	seen          *lru.Cache
+	approved      *lru.Cache
+	validate      func(*action.SealedEnvelope) error
+}
+
+func newFrameTxGossipValidator(chainID, evmNetworkID uint32, validate func(*action.SealedEnvelope) error) *frameTxGossipValidator {
+	seen, _ := lru.New(4096)
+	approved, _ := lru.New(4096)
+	return &frameTxGossipValidator{
+		chainID:       chainID,
+		deserializer:  (&action.Deserializer{}).SetEvmNetworkID(evmNetworkID),
+		peerLimiter:   dispatcher.NewRateLimiter(4096, _frameTxGossipPeerRate, _frameTxGossipPeerBurst),
+		globalLimiter: rate.NewLimiter(_frameTxGossipGlobalRate, _frameTxGossipGlobalBurst),
+		seen:          seen,
+		approved:      approved,
+		validate:      validate,
+	}
+}
+
+func (v *frameTxGossipValidator) validateOneFrameTx(forwardingPeer string, pb *iotextypes.Action) (txHash hash.Hash256, isFrameTx bool, ok bool) {
+	if pb.GetEncoding() != iotextypes.Encoding_TX_CONTAINER {
+		return hash.ZeroHash256, false, true
+	}
+	selp, err := v.deserializer.ActionToSealedEnvelope(pb)
+	if err != nil {
+		return hash.ZeroHash256, true, false
+	}
+	if selp.TxType() != action.FrameTxType {
+		return hash.ZeroHash256, false, true
+	}
+	if v.chainID != 0 && selp.ChainID() != v.chainID {
+		return hash.ZeroHash256, true, false
+	}
+	txHash, err = selp.Hash()
+	if err != nil {
+		return hash.ZeroHash256, true, false
+	}
+	// Deduplicate by inner transaction hash before spending any limiter or CPU.
+	if v.seen != nil && v.seen.Contains(txHash) {
+		return hash.ZeroHash256, true, false
+	}
+	peerKey := forwardingPeer
+	if peerKey == "" {
+		peerKey = "local"
+	}
+	// Rate-limit by the direct forwarding libp2p peer (msg.ReceivedFrom), NOT
+	// the self-signed publisher ID (msg.GetFrom()) which any attacker can forge
+	// with throwaway keys.
+	if !v.peerLimiter.Allow(peerKey) {
+		return hash.ZeroHash256, true, false
+	}
+	// Avoid burning prefix CPU when the global accepted-FrameTx budget is already
+	// exhausted, WITHOUT consuming a global token yet.
+	if v.globalLimiter.Tokens() < 1 {
+		return hash.ZeroHash256, true, false
+	}
+	if err := v.validate(selp); err != nil {
+		if errors.Is(err, chainservice.ErrFrameTxAlreadySeen) && v.seen != nil {
+			v.seen.Add(txHash, struct{}{})
+		}
+		// Failed prefix checks MUST NOT consume globalLimiter so invalid FrameTxs
+		// from arbitrary peers cannot starve valid honest FrameTxs.
+		return hash.ZeroHash256, true, false
+	}
+	// Consume global budget ONLY for FrameTxs that actually passed validation.
+	if !v.globalLimiter.Allow() {
+		return hash.ZeroHash256, true, false
+	}
+	return txHash, true, true
+}
+
+// shouldIgnore returns true when msg should be ignored (ValidationIgnore).
+// For *iotextypes.Actions batches, only invalid/seen/over-quota FrameTxs are
+// skipped (IIP-64 §8.2.5) while ordinary transfers and valid FrameTxs remain
+// deliverable; the batch is ignored only if zero valid actions remain.
+func (v *frameTxGossipValidator) shouldIgnore(forwardingPeer string, msg proto.Message) bool {
+	if v == nil || v.validate == nil {
+		return false
+	}
+	switch pb := msg.(type) {
+	case *iotextypes.Action:
+		txHash, isFrameTx, ok := v.validateOneFrameTx(forwardingPeer, pb)
+		if !ok {
+			return true
+		}
+		if isFrameTx && v.seen != nil {
+			v.seen.Add(txHash, struct{}{})
+		}
+		return false
+	case *iotextypes.Actions:
+		actions := pb.GetActions()
+		if len(actions) == 0 {
+			return false
+		}
+		kept := 0
+		for _, act := range actions {
+			txHash, isFrameTx, ok := v.validateOneFrameTx(forwardingPeer, act)
+			if !ok {
+				// Skip ONLY the affected FrameTx; keep other actions in the batch.
+				continue
+			}
+			kept++
+			if isFrameTx {
+				if v.seen != nil {
+					v.seen.Add(txHash, struct{}{})
+				}
+				if v.approved != nil {
+					v.approved.Add(txHash, struct{}{})
+				}
+			}
+		}
+		return kept == 0
+	default:
+		return false
+	}
+}
+
+// filterDeliveredBatch removes skipped/unapproved FrameTxs from an inbound
+// *iotextypes.Actions batch before delivery to dispatcher/actpool while leaving
+// all non-FrameTx actions and approved FrameTxs intact.
+func (v *frameTxGossipValidator) filterDeliveredBatch(pb *iotextypes.Actions) *iotextypes.Actions {
+	if v == nil || pb == nil || len(pb.Actions) == 0 {
+		return pb
+	}
+	var filtered []*iotextypes.Action
+	changed := false
+	for i, act := range pb.Actions {
+		if act.GetEncoding() != iotextypes.Encoding_TX_CONTAINER {
+			if changed {
+				filtered = append(filtered, act)
+			}
+			continue
+		}
+		selp, err := v.deserializer.ActionToSealedEnvelope(act)
+		if err != nil {
+			if !changed {
+				filtered = append(filtered, pb.Actions[:i]...)
+				changed = true
+			}
+			continue
+		}
+		if selp.TxType() != action.FrameTxType {
+			if changed {
+				filtered = append(filtered, act)
+			}
+			continue
+		}
+		h, herr := selp.Hash()
+		approved := herr == nil && v.approved != nil && v.approved.Contains(h)
+		if approved {
+			v.approved.Remove(h)
+			if changed {
+				filtered = append(filtered, act)
+			}
+		} else {
+			if !changed {
+				filtered = append(filtered, pb.Actions[:i]...)
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return pb
+	}
+	return &iotextypes.Actions{Actions: filtered}
+}
+
+func newActionBroadcastVerifier(evmNetworkID uint32, isHegotaPQ func() bool) func(proto.Message) (string, error) {
+	actionDeserializer := (&action.Deserializer{}).SetEvmNetworkID(evmNetworkID)
+	return func(msg proto.Message) (string, error) {
 		// TODO: support more types of messages
 		switch pb := msg.(type) {
 		case *iotextypes.Action:
@@ -87,55 +270,118 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 			}
 			pubkey := act.SrcPubkey()
 			if pubkey == nil {
+				if act.TxType() == action.FrameTxType {
+					if isHegotaPQ != nil && !isHegotaPQ() {
+						return "", errors.Wrap(action.ErrInvalidAct, "frame tx is not enabled before Hegota PQ upgrade")
+					}
+					if act.SenderAddress() == nil {
+						return "", errors.New("frame tx sender is nil")
+					}
+					// FrameTx sender is not authenticated until stateful PROOF/VERIFY
+					// execution in actpool; return empty key so dispatcher budgets by
+					// the authenticated libp2p publisher peer rather than claimed sender.
+					return "", nil
+				}
 				return "", errors.New("public key is nil")
 			}
 			return string(pubkey.Bytes()), nil
 		default:
 			return "", nil
 		}
-	})
+	}
+}
+
+func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption) (*Server, error) {
+	// TODO: move to a separate package
+	var cs *chainservice.ChainService
+	// create dispatcher instance
+	dispatcher, err := dispatcher.NewDispatcher(cfg.Dispatcher, newActionBroadcastVerifier(
+		cfg.Chain.EVMNetworkID,
+		func() bool {
+			if cs == nil {
+				return false
+			}
+			return cfg.Genesis.IsAtlantic(cs.Blockchain().TipHeight() + 1)
+		},
+	))
 	if err != nil {
 		return nil, errors.Wrap(err, "fail to create dispatcher")
 	}
+	frameGossip := newFrameTxGossipValidator(cfg.Chain.ID, cfg.Chain.EVMNetworkID, func(selp *action.SealedEnvelope) error {
+		if cs == nil {
+			return errors.New("chainservice not initialized")
+		}
+		return cs.ValidateFrameTxBroadcast(selp)
+	})
 
-	var cs *chainservice.ChainService
 	var p2pAgent p2p.Agent
 	switch cfg.Consensus.Scheme {
 	case config.StandaloneScheme:
 		p2pAgent = p2p.NewDummyAgent()
 	default:
+		validateInbound := func(publisher, forwardingPeer string, msg proto.Message) (bool, error) {
+			if pb, ok := msg.(*iotextypes.ConsensusMessage); ok && cs != nil {
+				if err := cs.ValidateConsensusBroadcast(pb); err != nil {
+					if errors.Is(err, chainservice.ErrConsensusMessageCommitted) ||
+						errors.Is(err, chainservice.ErrConsensusProposalUnauthenticated) ||
+						errors.Is(err, scheme.ErrDuplicateConsensusBroadcast) {
+						return true, nil
+					}
+					return false, err
+				}
+			}
+			if pb, ok := msg.(*iotextypes.Block); ok {
+				if cs == nil {
+					return true, nil
+				}
+				if err := cs.ValidateBlockBroadcast(pb); err != nil {
+					// Sync lag or a repeated header does not identify a bad publisher.
+					// Ignore without queueing or relaying; sync can fetch the genuine body.
+					if errors.Is(err, chainservice.ErrBlockParentUnavailable) || errors.Is(err, chainservice.ErrBlockAlreadySeen) {
+						return true, nil
+					}
+					return false, err
+				}
+			}
+			var (
+				ignore bool
+				err    error
+			)
+			if pv, ok := dispatcher.(interface {
+				ValidatePeerMessage(string, proto.Message) (bool, error)
+			}); ok {
+				ignore, err = pv.ValidatePeerMessage(publisher, msg)
+			} else {
+				ignore, err = dispatcher.ValidateMessage(msg)
+			}
+			if err != nil || ignore {
+				return ignore, err
+			}
+			if frameGossip.shouldIgnore(forwardingPeer, msg) {
+				return true, nil
+			}
+			return false, nil
+		}
+		handleBroadcast := func(ctx context.Context, chainID uint32, peer string, msg proto.Message) {
+			if actions, ok := msg.(*iotextypes.Actions); ok {
+				actions = frameGossip.filterDeliveredBatch(actions)
+				if len(actions.GetActions()) == 0 {
+					return
+				}
+				msg = actions
+			}
+			dispatcher.HandleBroadcast(ctx, chainID, peer, msg)
+		}
 		p2pAgent = p2p.NewAgent(
 			cfg.Network,
 			cfg.Chain.ID,
 			cfg.Genesis.Hash(),
 			func(msg proto.Message) (bool, error) {
-				if pb, ok := msg.(*iotextypes.ConsensusMessage); ok && cs != nil {
-					if err := cs.ValidateConsensusBroadcast(pb); err != nil {
-						if errors.Is(err, chainservice.ErrConsensusMessageCommitted) ||
-							errors.Is(err, chainservice.ErrConsensusProposalUnauthenticated) ||
-							errors.Is(err, scheme.ErrDuplicateConsensusBroadcast) {
-							return true, nil
-						}
-						return false, err
-					}
-				}
-				if pb, ok := msg.(*iotextypes.Block); ok {
-					if cs == nil {
-						return true, nil
-					}
-					if err := cs.ValidateBlockBroadcast(pb); err != nil {
-						// Sync lag or a repeated header does not identify a bad publisher.
-						// Ignore without queueing or relaying; sync can fetch the genuine body.
-						if errors.Is(err, chainservice.ErrBlockParentUnavailable) || errors.Is(err, chainservice.ErrBlockAlreadySeen) {
-							return true, nil
-						}
-						return false, err
-					}
-				}
-				return dispatcher.ValidateMessage(msg)
+				return validateInbound("", "", msg)
 			},
-			dispatcher.HandleBroadcast,
+			handleBroadcast,
 			dispatcher.HandleTell,
+			p2p.WithForwardingPeerBroadcastValidator(validateInbound),
 			p2p.WithUnifiedTopicHelper(func(height uint64) bool {
 				return height <= cfg.Genesis.WakeBlockHeight
 			}),

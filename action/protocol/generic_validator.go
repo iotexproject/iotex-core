@@ -9,6 +9,7 @@ import (
 	"context"
 	"math/big"
 
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/pkg/errors"
 
 	"github.com/iotexproject/iotex-address/address"
@@ -94,6 +95,20 @@ func (v *GenericValidator) Validate(ctx context.Context, selp *action.SealedEnve
 				return errors.Wrapf(action.ErrUnderpriced, "tip cap is too low: %s, min tip cap: %s", selp.GasTipCap().String(), MinTipCap.String())
 			}
 		}
+		if selp.TxType() == action.FrameTxType {
+			if !featureCtx.EnableHegotaPQ {
+				return errors.Wrapf(action.ErrInvalidAct, "FrameTxType is not allowed before Hegota PQ upgrade")
+			}
+			if selp.Encoding() != uint32(iotextypes.Encoding_TX_CONTAINER) {
+				return errors.Wrapf(action.ErrInvalidAct, "FrameTxType requires TX_CONTAINER encoding")
+			}
+			if selp.HasBlob() {
+				return errors.Wrapf(action.ErrInvalidAct, "blob hashes are not allowed in FrameTxType")
+			}
+			if bcCtx, ok := GetBlockchainCtx(ctx); ok && bcCtx.ChainID != 0 && selp.ChainID() != bcCtx.ChainID {
+				return errors.Wrapf(action.ErrInvalidAct, "frame tx outer chainID %d does not match chain %d", selp.ChainID(), bcCtx.ChainID)
+			}
+		}
 		if selp.TxType() == action.SetCodeTxType {
 			if featureCtx.PrePectraEVM {
 				return errors.Wrapf(action.ErrInvalidAct, "SetCodeTxType is not allowed before Pectra EVM upgrade")
@@ -146,18 +161,37 @@ func (v *GenericValidator) ValidateWithState(ctx context.Context, selp *action.S
 			return action.ErrNonceTooLow
 		}
 	}
-	if featureCtx.SufficentBalanceGuarantee {
-		// check whether the account has enough balance
+	if featureCtx.EnableHegotaPQ && selp.TxType() != action.FrameTxType {
 		acc, err := v.accountState(ctx, v.sr, caller)
 		if err != nil {
 			return errors.Wrapf(err, "invalid state of account %s", caller.String())
 		}
-		cost, err := selp.Cost()
+		locked, err := v.accountHasNon7702Code(acc)
 		if err != nil {
-			return errors.Wrap(err, "failed to get cost of action")
+			return errors.Wrapf(err, "failed to inspect account code for %s", caller.String())
 		}
-		if acc.Balance.Cmp(cost) < 0 {
-			return errors.Wrapf(state.ErrNotEnoughBalance, "sender %s balance %s, cost %s", caller.String(), acc.Balance, cost)
+		if locked {
+			return errors.Wrapf(action.ErrInvalidSender, "account %s has non-7702 code; ECDSA transactions are retired", caller.String())
+		}
+	}
+	if featureCtx.SufficentBalanceGuarantee {
+		if featureCtx.EnableHegotaPQ && selp.TxType() == action.FrameTxType {
+			if err := v.validateFrameTxHasPaymentFrame(selp); err != nil {
+				return err
+			}
+		} else {
+			cost, err := selp.Cost()
+			if err != nil {
+				return errors.Wrap(err, "failed to get cost of action")
+			}
+			// check whether the account has enough balance
+			acc, err := v.accountState(ctx, v.sr, caller)
+			if err != nil {
+				return errors.Wrapf(err, "invalid state of account %s", caller.String())
+			}
+			if acc.Balance.Cmp(cost) < 0 {
+				return errors.Wrapf(state.ErrNotEnoughBalance, "sender %s balance %s, cost %s", caller.String(), acc.Balance, cost)
+			}
 		}
 	}
 	blkCtx := MustGetBlockCtx(ctx)
@@ -176,4 +210,31 @@ func (v *GenericValidator) ValidateWithState(ctx context.Context, selp *action.S
 		}
 	}
 	return nil
+}
+
+func (v *GenericValidator) accountHasNon7702Code(acc *state.Account) (bool, error) {
+	if !acc.IsContract() {
+		return false, nil
+	}
+	var code SerializableBytes
+	if _, err := v.sr.State(&code, NamespaceOption(state.CodeKVNameSpace), KeyOption(acc.CodeHash[:])); err != nil {
+		if errors.Is(err, state.ErrStateNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return len(code) != 0 && !types.IsEIP7702Delegation(code), nil
+}
+
+func (v *GenericValidator) validateFrameTxHasPaymentFrame(selp *action.SealedEnvelope) error {
+	ethTx, err := selp.ToEthTx()
+	if err != nil {
+		return errors.Wrap(action.ErrInvalidAct, err.Error())
+	}
+	for _, f := range ethTx.Frames() {
+		if f.Flags&types.ApprovePayment != 0 {
+			return nil
+		}
+	}
+	return errors.Wrap(action.ErrInvalidAct, "frame tx has no frame permitted to approve payment")
 }

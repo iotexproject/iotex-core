@@ -54,6 +54,12 @@ func NewDelegatedSenderRejectValidator(sr protocol.StateReader) action.SealedEnv
 }
 
 func (v *delegatedSenderRejectValidator) Validate(_ context.Context, selp *action.SealedEnvelope) error {
+	// EIP-8141 FrameTx natively executes from accounts carrying code (such as
+	// EIP-7851 0xef0101 permanent PQ delegations). Pre-fork FrameTx is already
+	// rejected by GenericValidator.
+	if selp.TxType() == action.FrameTxType {
+		return nil
+	}
 	sender := selp.SenderAddress()
 	if sender == nil {
 		// same as the mint; the other validators reject it

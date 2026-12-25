@@ -23,6 +23,7 @@ import (
 
 	erigonstate "github.com/erigontech/erigon/core/state"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
@@ -244,8 +245,12 @@ func (ws *workingSet) runActionWithReceiptCheck(
 	revertAllSnapshots bool,
 	checkReceipt func(*action.Receipt) error,
 ) (*action.Receipt, error) {
-	if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && selp.HasBlob() {
+	fCtxPre := protocol.MustGetFeatureCtx(ctx)
+	if fCtxPre.DisableBlobAndKZG && selp.HasBlob() {
 		return nil, errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled")
+	}
+	if selp.TxType() == action.FrameTxType && !fCtxPre.EnableHegotaPQ {
+		return nil, errors.Wrap(action.ErrInvalidAct, "frame transaction is not enabled")
 	}
 	actCtx := protocol.MustGetActionCtx(ctx)
 	if protocol.MustGetBlockCtx(ctx).GasLimit < actCtx.IntrinsicGas {
@@ -256,9 +261,30 @@ func (ws *workingSet) runActionWithReceiptCheck(
 		if err := validateChainID(ctx, selp.ChainID()); err != nil {
 			return nil, err
 		}
+		// EIP-7851: once an account carries non-7702 code (such as 0xef0101
+		// permanent delegation or deployed contract code), reject all non-FrameTx
+		// ECDSA transactions from that address.
+		if fCtxPre.EnableHegotaPQ && selp.TxType() != action.FrameTxType {
+			acc, err := accountutil.AccountState(ctx, ws, actCtx.Caller)
+			if err != nil {
+				return nil, errors.Wrapf(err, "failed to load caller account %s", actCtx.Caller.String())
+			}
+			if acc.IsContract() {
+				var code protocol.SerializableBytes
+				if _, err := ws.State(&code, protocol.NamespaceOption(state.CodeKVNameSpace), protocol.KeyOption(acc.CodeHash[:])); err != nil {
+					if !errors.Is(err, state.ErrStateNotExist) {
+						return nil, errors.Wrapf(err, "failed to read caller code for %s", actCtx.Caller.String())
+					}
+				} else if len(code) != 0 && !types.IsEIP7702Delegation(code) {
+					return nil, errors.Wrapf(action.ErrInvalidSender, "account %s has non-7702 code; ECDSA transactions are retired", actCtx.Caller.String())
+				}
+			}
+		}
 	}
-	// verify the tx is not container format (unfolded correctly)
-	if selp.Encoding() == uint32(iotextypes.Encoding_TX_CONTAINER) {
+	// verify the tx is not container format (unfolded correctly), except EIP-8141
+	// FrameTx which remains natively folded in Encoding_TX_CONTAINER.
+	if selp.Encoding() == uint32(iotextypes.Encoding_TX_CONTAINER) &&
+		!(fCtxPre.EnableHegotaPQ && selp.TxType() == action.FrameTxType) {
 		return nil, errors.Wrap(action.ErrInvalidAct, "cannot run tx container without unfolding")
 	}
 	// for replay tx, check against deployer whitelist
@@ -1337,6 +1363,10 @@ func (ws *workingSet) validateAndRun(
 	if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && nextAction.HasBlob() {
 		return ws.skipSunsetBlob(ctx, nextAction), false, nil, nil
 	}
+	if nextAction.TxType() == action.FrameTxType && !protocol.MustGetFeatureCtx(ctx).EnableHegotaPQ {
+		countMintSkip("frametx_disabled", nextAction)
+		return true, true, nil, nil
+	}
 	if nextAction.Gas() > gasLimit {
 		log.L().Info("action gas exceeds limit", zap.Uint64("height", ws.height), zap.Uint64("gasLimit", gasLimit), zap.Uint64("actionGas", nextAction.Gas()))
 		countMintSkip("gas_limit", nextAction)
@@ -1347,7 +1377,7 @@ func (ws *workingSet) validateAndRun(
 		countMintSkip("blob_limit", nextAction)
 		return true, false, nil, nil
 	}
-	if container, ok := nextAction.Envelope.(action.TxContainer); ok {
+	if container, ok := nextAction.Envelope.(action.TxContainer); ok && nextAction.TxType() != action.FrameTxType {
 		if err := container.Unfold(nextAction, ctx, ws.checkContract); err != nil {
 			log.L().Info("failed to unfold tx container", zap.Uint64("height", ws.height), zap.Error(err))
 			countMintSkip("unfold", nextAction)
@@ -1547,6 +1577,11 @@ var _emptyCodeHash = hash.Hash256b(nil)
 func (ws *workingSet) mintHoldBackReason(ctx context.Context, selp *action.SealedEnvelope) string {
 	if ws.noMintHoldBack {
 		return ""
+	}
+	if selp.TxType() == action.FrameTxType {
+		if fCtx, ok := protocol.GetFeatureCtx(ctx); ok && fCtx.EnableHegotaPQ {
+			return ""
+		}
 	}
 	if selp.TxType() == action.SetCodeTxType || len(selp.Envelope.SetCodeAuthorizations()) > 0 {
 		return "setcode_tx"

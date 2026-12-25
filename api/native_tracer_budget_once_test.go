@@ -12,6 +12,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/eth/tracers"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,12 +31,12 @@ func TestCallTracerTopLevelExitChargedOnce(t *testing.T) {
 			inner.Stop(err)
 		})
 		wrapped.OnTxStart(&tracing.VMContext{}, tx, from)
-		wrapped.OnEnter(0, 0xf1, from, to, nil, 100_000, big.NewInt(0))
+		wrapped.EmitEnter(0, 0xf1, from, to, nil, tracing.Gas{Execution: 100_000}, big.NewInt(0))
 		// geth reports the top-level exit, and evm.TraceEnd reports it again.
 		for _, out := range outputs {
-			wrapped.OnExit(0, out, 21_000, nil, false)
+			wrapped.EmitExit(0, out, tracing.Gas{Execution: 100_000}, tracing.Gas{Execution: 79_000}, nil, false)
 		}
-		wrapped.OnTxEnd(&types.Receipt{GasUsed: 21_000}, nil)
+		wrapped.EmitTxEnd(&types.Receipt{GasUsed: 21_000}, nil, nil)
 		res, err := wrapped.GetResult()
 		return res, aborts, err
 	}
@@ -60,7 +61,7 @@ func TestCallTracerTopLevelExitChargedOnce(t *testing.T) {
 
 func TestPrestateDiffModeCodeChargedOnce(t *testing.T) {
 	config := json.RawMessage(`{"diffMode":true}`)
-	inner, err := tracers.DefaultDirectory.New("prestateTracer", nil, config, nil)
+	inner, err := tracers.DefaultDirectory.New("prestateTracer", nil, config, &params.ChainConfig{})
 	require.NoError(t, err)
 	aborts := 0
 	// from, to and coinbase: balance and nonce (64 each) plus 1 KiB of code,
@@ -89,7 +90,7 @@ func TestFourByteTracerBudget(t *testing.T) {
 		inner.Stop(err)
 	})
 	enter := func(typ byte, input []byte) {
-		wrapped.OnEnter(1, typ, common.Address{}, common.Address{0xff}, input, 0, nil)
+		wrapped.EmitEnter(1, typ, common.Address{}, common.Address{0xff}, input, tracing.Gas{}, nil)
 	}
 	input := make([]byte, 64*1024)
 	// Repeated (selector, size) keys only bump a counter.

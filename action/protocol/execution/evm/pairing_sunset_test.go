@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
@@ -162,7 +163,7 @@ func pairingVerifier(op string, addr common.Address) []byte {
 func TestPairingPrecompileSunset(t *testing.T) {
 	const fork = 6
 	g := genesis.TestDefault()
-	g.ToBeEnabledBlockHeight = fork
+	g.AtlanticBlockHeight = fork
 	type result struct {
 		success bool
 		gasUsed uint64
@@ -212,36 +213,36 @@ func TestPairingPrecompileSunset(t *testing.T) {
 			r.True(db.AddressInAccessList(v.addr), v.name)
 
 			// a transaction calling the precompile directly
-			out, gasLeft, err := machine.Call(origin, v.addr, v.valid, 100000, new(uint256.Int))
+			out, gasLeft, err := machine.Call(origin, v.addr, v.valid, vm.GasBudget{ExecutionGas: 100000}, new(uint256.Int))
 			if !sunset {
 				r.NoError(err, v.name)
 				r.Equal(want, out, v.name)
-				r.Equal(cost, 100000-gasLeft, v.name)
+				r.Equal(cost, 100000-gasLeft.ExecutionGas, v.name)
 			} else {
 				// fails, and like any failing precompile burns all supplied gas
 				r.ErrorIs(err, ErrPairingPrecompileDisabled, v.name)
 				r.Empty(out, v.name)
-				r.Zero(gasLeft, v.name)
+				r.Zero(gasLeft.ExecutionGas, v.name)
 			}
 			// below the precompile's price, both fail with out of gas
-			_, gasLeft, err = machine.Call(origin, v.addr, v.valid, cost-1, new(uint256.Int))
+			_, gasLeft, err = machine.Call(origin, v.addr, v.valid, vm.GasBudget{ExecutionGas: cost - 1}, new(uint256.Int))
 			r.ErrorIs(err, vm.ErrOutOfGas, v.name)
-			r.Zero(gasLeft, v.name)
+			r.Zero(gasLeft.ExecutionGas, v.name)
 
 			for _, op := range ops {
-				db.SetCode(contract, pairingVerifier(op, v.addr))
+				db.SetCode(contract, pairingVerifier(op, v.addr), tracing.CodeChangeUnspecified)
 				for _, in := range []struct {
 					name string
 					data []byte
 				}{{"valid", v.valid}, {"invalid", _pairingInvalidInput}} {
 					key := v.name + "/" + op + "/" + in.name
 					db.Prepare(rules, origin, common.Address{}, &contract, vm.ActivePrecompiles(rules), nil)
-					out, gasLeft, err := machine.Call(origin, contract, in.data, 300000, new(uint256.Int))
+					out, gasLeft, err := machine.Call(origin, contract, in.data, vm.GasBudget{ExecutionGas: 300000}, new(uint256.Int))
 					r.NoError(err, key)
 					r.Len(out, 32, key)
 					results[height][key] = result{
 						success: new(big.Int).SetBytes(out).Sign() != 0,
-						gasUsed: 300000 - gasLeft,
+						gasUsed: 300000 - gasLeft.ExecutionGas,
 					}
 				}
 			}
@@ -272,7 +273,7 @@ func TestPairingPrecompileSunset(t *testing.T) {
 func pairingSunsetGenesis() (genesis.Genesis, uint64) {
 	g := genesis.TestDefault()
 	fork := g.YapBlockHeight + 6
-	g.ToBeEnabledBlockHeight = fork
+	g.AtlanticBlockHeight = fork
 	return g, fork
 }
 
@@ -409,7 +410,7 @@ func TestTraceEVMPairingSunset(t *testing.T) {
 		for _, v := range pairingVectors() {
 			want, err := pairingStock(ctx, t, v.addr).Run(v.valid)
 			r.NoError(err)
-			out, gasLeft, err := machine.Call(caller, v.addr, v.valid, 100000, new(uint256.Int))
+			out, gasLeft, err := machine.Call(caller, v.addr, v.valid, vm.GasBudget{ExecutionGas: 100000}, new(uint256.Int))
 			if height < fork {
 				r.NoError(err, v.name)
 				r.Equal(want, out, v.name)
@@ -417,7 +418,7 @@ func TestTraceEVMPairingSunset(t *testing.T) {
 			}
 			r.ErrorIs(err, ErrPairingPrecompileDisabled, v.name)
 			r.Empty(out, v.name)
-			r.Zero(gasLeft, v.name)
+			r.Zero(gasLeft.ExecutionGas, v.name)
 		}
 	}
 }

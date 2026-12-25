@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/hex"
 	"encoding/json"
+	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -264,7 +265,7 @@ func (obj *getBlockResult) MarshalJSON() ([]byte, error) {
 }
 
 func (obj *getTransactionResult) MarshalJSON() ([]byte, error) {
-	if obj.pubkey == nil || obj.ethTx == nil {
+	if obj.ethTx == nil || (obj.pubkey == nil && obj.ethTx.Type() != types.FrameTxType) {
 		return nil, errInvalidObject
 	}
 	var (
@@ -272,10 +273,22 @@ func (obj *getTransactionResult) MarshalJSON() ([]byte, error) {
 		gasPrice, _ = intStrToHex(obj.ethTx.GasPrice().String())
 		v, r, s     = obj.ethTx.RawSignatureValues()
 		txHash      = obj.ethTx.Hash().Bytes()
+		fromHex     string
 		blkNum      *string
 		txIndex     *string
 		blkHash     *string
 	)
+	if obj.pubkey != nil {
+		fromHex = obj.pubkey.Address().Hex()
+	} else {
+		fromHex = obj.ethTx.FrameSender().Hex()
+	}
+	encodeSigInt := func(n *big.Int) string {
+		if n == nil {
+			return "0x0"
+		}
+		return hexutil.EncodeBig(n)
+	}
 
 	if obj.receipt != nil {
 		txHash = obj.receipt.ActionHash[:]
@@ -315,6 +328,8 @@ func (obj *getTransactionResult) MarshalJSON() ([]byte, error) {
 		ChainID             *hexutil.Big      `json:"chainId,omitempty"`
 		BlobVersionedHashes []common.Hash     `json:"blobVersionedHashes,omitempty"`
 		YParity             *hexutil.Uint64   `json:"yParity,omitempty"`
+		Frames              []types.Frame     `json:"frames,omitempty"`
+		MaxFee              *hexutil.Big      `json:"maxFee,omitempty"`
 	}
 	result := &rpcTransaction{
 		Hash:             "0x" + hex.EncodeToString(txHash),
@@ -322,15 +337,15 @@ func (obj *getTransactionResult) MarshalJSON() ([]byte, error) {
 		BlockHash:        blkHash,
 		BlockNumber:      blkNum,
 		TransactionIndex: txIndex,
-		From:             obj.pubkey.Address().Hex(),
+		From:             fromHex,
 		To:               obj.to,
 		Value:            value,
 		GasPrice:         gasPrice,
 		Gas:              uint64ToHex(obj.ethTx.Gas()),
 		Input:            byteToHex(obj.ethTx.Data()),
-		R:                hexutil.EncodeBig(r),
-		S:                hexutil.EncodeBig(s),
-		V:                hexutil.EncodeBig(v),
+		R:                encodeSigInt(r),
+		S:                encodeSigInt(s),
+		V:                encodeSigInt(v),
 		Type:             hexutil.Uint64(obj.ethTx.Type()),
 	}
 	tx := obj.ethTx
@@ -375,6 +390,17 @@ func (obj *getTransactionResult) MarshalJSON() ([]byte, error) {
 		}
 		result.MaxFeePerBlobGas = (*hexutil.Big)(tx.BlobGasFeeCap())
 		result.BlobVersionedHashes = tx.BlobHashes()
+
+	case types.FrameTxType:
+		result.ChainID = (*hexutil.Big)(tx.ChainId())
+		result.GasTipCap = (*hexutil.Big)(tx.GasTipCap())
+		result.Frames = tx.Frames()
+		if mf := tx.FrameMaxFee(); mf != nil {
+			result.MaxFee = (*hexutil.Big)(mf.ToBig())
+		}
+		if obj.receipt != nil && obj.receipt.EffectiveGasPrice != nil {
+			result.GasPrice = hexutil.EncodeBig(obj.receipt.EffectiveGasPrice)
+		}
 	}
 	return json.Marshal(result)
 }
@@ -388,23 +414,48 @@ func (obj *getReceiptResult) MarshalJSON() ([]byte, error) {
 		logs = append(logs, &getLogsResult{obj.blockHash, v})
 	}
 
+	type frameReceiptJSON struct {
+		Status  hexutil.Uint64 `json:"status"`
+		GasUsed hexutil.Uint64 `json:"gasUsed"`
+	}
+	var (
+		payerHex      string
+		frameReceipts []frameReceiptJSON
+	)
+	if obj.receipt.Payer != "" {
+		if payerAddr, err := address.FromString(obj.receipt.Payer); err == nil {
+			payerHex = payerAddr.Hex()
+		}
+	}
+	if len(obj.receipt.FrameReceipts) > 0 {
+		frameReceipts = make([]frameReceiptJSON, len(obj.receipt.FrameReceipts))
+		for i, fr := range obj.receipt.FrameReceipts {
+			frameReceipts[i] = frameReceiptJSON{
+				Status:  hexutil.Uint64(fr.Status),
+				GasUsed: hexutil.Uint64(fr.GasUsed),
+			}
+		}
+	}
+
 	return json.Marshal(&struct {
-		TransactionIndex  string           `json:"transactionIndex"`
-		TransactionHash   string           `json:"transactionHash"`
-		BlockHash         string           `json:"blockHash"`
-		BlockNumber       string           `json:"blockNumber"`
-		From              string           `json:"from"`
-		To                *string          `json:"to"`
-		CumulativeGasUsed string           `json:"cumulativeGasUsed"`
-		GasUsed           string           `json:"gasUsed"`
-		ContractAddress   *string          `json:"contractAddress"`
-		LogsBloom         string           `json:"logsBloom"`
-		Logs              []*getLogsResult `json:"logs"`
-		Status            string           `json:"status"`
-		Type              hexutil.Uint     `json:"type"`
-		EffectiveGasPrice *hexutil.Big     `json:"effectiveGasPrice"`
-		BlobGasUsed       hexutil.Uint64   `json:"blobGasUsed,omitempty"`
-		BlobGasPrice      *hexutil.Big     `json:"blobGasPrice,omitempty"`
+		TransactionIndex  string             `json:"transactionIndex"`
+		TransactionHash   string             `json:"transactionHash"`
+		BlockHash         string             `json:"blockHash"`
+		BlockNumber       string             `json:"blockNumber"`
+		From              string             `json:"from"`
+		To                *string            `json:"to"`
+		CumulativeGasUsed string             `json:"cumulativeGasUsed"`
+		GasUsed           string             `json:"gasUsed"`
+		ContractAddress   *string            `json:"contractAddress"`
+		LogsBloom         string             `json:"logsBloom"`
+		Logs              []*getLogsResult   `json:"logs"`
+		Status            string             `json:"status"`
+		Type              hexutil.Uint       `json:"type"`
+		EffectiveGasPrice *hexutil.Big       `json:"effectiveGasPrice"`
+		BlobGasUsed       hexutil.Uint64     `json:"blobGasUsed,omitempty"`
+		BlobGasPrice      *hexutil.Big       `json:"blobGasPrice,omitempty"`
+		Payer             string             `json:"payer,omitempty"`
+		FrameReceipts     []frameReceiptJSON `json:"frameReceipts,omitempty"`
 	}{
 		TransactionIndex:  uint64ToHex(uint64(obj.receipt.TxIndex)),
 		TransactionHash:   "0x" + hex.EncodeToString(obj.receipt.ActionHash[:]),
@@ -422,6 +473,8 @@ func (obj *getReceiptResult) MarshalJSON() ([]byte, error) {
 		EffectiveGasPrice: (*hexutil.Big)(obj.receipt.EffectiveGasPrice),
 		BlobGasUsed:       hexutil.Uint64(obj.receipt.BlobGasUsed),
 		BlobGasPrice:      (*hexutil.Big)(obj.receipt.BlobGasPrice),
+		Payer:             payerHex,
+		FrameReceipts:     frameReceipts,
 	})
 }
 

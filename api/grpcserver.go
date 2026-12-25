@@ -330,7 +330,11 @@ func actionsInBlock(ctx context.Context, blk *block.Block, receipts []*action.Re
 			log.Logger("api").Debug("Skipping action due to hash error", zap.Error(err))
 			continue
 		}
-		gas := new(big.Int).Mul(selp.GasPrice(), big.NewInt(int64(receipt.GasConsumed)))
+		gasPrice := selp.GasPrice()
+		if selp.TxType() == action.FrameTxType && receipt.EffectiveGasPrice != nil {
+			gasPrice = receipt.EffectiveGasPrice
+		}
+		gas := new(big.Int).Mul(gasPrice, big.NewInt(int64(receipt.GasConsumed)))
 		act := &iotexapi.ActionInfo{
 			Action:    selp.Proto(),
 			ActHash:   hex.EncodeToString(actHash[:]),

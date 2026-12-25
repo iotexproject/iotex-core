@@ -225,7 +225,7 @@ func TestReceiptDecimalParsing(t *testing.T) {
 	for _, input := range []string{"123", "invalid", strings.Repeat("9", 257), strings.Repeat("9", 100000)} {
 		receipt := &Receipt{}
 		require.NotPanics(t, func() {
-			receipt.ConvertFromReceiptPb(&iotextypes.Receipt{BlobGasPrice: input, EffectiveGasPrice: input})
+			require.NoError(t, receipt.ConvertFromReceiptPb(&iotextypes.Receipt{BlobGasPrice: input, EffectiveGasPrice: input}))
 		})
 		// receipts are read back from the node's own store, so decoding is not
 		// length-limited; an unparsable value falls back to zero

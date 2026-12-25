@@ -10,6 +10,9 @@ import (
 	"math/big"
 	"time"
 
+	"github.com/erigontech/erigon-lib/common"
+	erigonstate "github.com/erigontech/erigon/core/state"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
@@ -424,7 +427,11 @@ func (p *Protocol) handleTransferStake(ctx context.Context, act *action.Transfer
 		}
 
 		// check whether the payload contains a valid consignment transfer
-		if consignment, ok := p.handleConsignmentTransfer(csm, ctx, act, bucket); ok {
+		consignment, ok, cerr := p.handleConsignmentTransfer(csm, ctx, act, bucket)
+		if cerr != nil {
+			return log, cerr
+		}
+		if ok {
 			newOwner = consignment.Transferee()
 		} else {
 			return log, fetchErr
@@ -469,9 +476,9 @@ func (p *Protocol) handleConsignmentTransfer(
 	csm CandidateStateManager,
 	ctx context.Context,
 	act *action.TransferStake,
-	bucket *VoteBucket) (action.Consignment, bool) {
+	bucket *VoteBucket) (action.Consignment, bool, error) {
 	if len(act.Payload()) == 0 {
-		return nil, false
+		return nil, false, nil
 	}
 
 	// self-stake cannot be transferred
@@ -479,12 +486,12 @@ func (p *Protocol) handleConsignmentTransfer(
 	featureCtx := protocol.MustGetFeatureCtx(ctx)
 	selfStake, err := isSelfStakeBucket(featureCtx, csm, bucket)
 	if err != nil || selfStake {
-		return nil, false
+		return nil, false, nil
 	}
 
 	con, err := action.NewConsignment(act.Payload())
 	if err != nil {
-		return nil, false
+		return nil, false, nil
 	}
 
 	// a consignment transfer is valid if:
@@ -492,10 +499,54 @@ func (p *Protocol) handleConsignmentTransfer(
 	// (2) designated transferee matches the action caller
 	// (3) designated asset ID matches bucket index
 	// (4) nonce matches the action caller's nonce
-	return con, address.Equal(con.Transferor(), bucket.Owner) &&
-		address.Equal(con.Transferee(), actCtx.Caller) &&
-		con.AssetID() == bucket.Index &&
-		con.TransfereeNonce() == actCtx.Nonce
+	if !address.Equal(con.Transferor(), bucket.Owner) ||
+		!address.Equal(con.Transferee(), actCtx.Caller) ||
+		con.AssetID() != bucket.Index ||
+		con.TransfereeNonce() != actCtx.Nonce {
+		return con, false, nil
+	}
+	// Post-Atlantic (IIP-64 §4.2 / EIP-7851): once an account carries non-7702
+	// code (such as 0xef0101 permanent delegation), its retired ECDSA key MUST
+	// NOT authorize staking bucket consignments.
+	if featureCtx.EnableHegotaPQ {
+		locked, err := isLockedConsignmentSigner(csm.SM(), con.Transferor())
+		if err != nil {
+			return nil, false, errors.Wrapf(err, "failed to check consignment signer lock state for %s", con.Transferor().String())
+		}
+		if locked {
+			return nil, false, nil
+		}
+	}
+	return con, true, nil
+}
+
+func isLockedConsignmentSigner(sm protocol.StateManager, signer address.Address) (bool, error) {
+	if sm == nil || signer == nil {
+		return false, nil
+	}
+	if erigonSM, ok := sm.(interface {
+		Erigon() (*erigonstate.IntraBlockState, bool)
+	}); ok {
+		if intra, isErigonPrimary := erigonSM.Erigon(); isErigonPrimary && intra != nil {
+			code := intra.GetCode(common.BytesToAddress(signer.Bytes()))
+			return len(code) != 0 && !types.IsEIP7702Delegation(code), nil
+		}
+	}
+	acc, err := accountutil.LoadAccount(sm, signer)
+	if err != nil {
+		return false, err
+	}
+	if !acc.IsContract() {
+		return false, nil
+	}
+	var code protocol.SerializableBytes
+	if _, err := sm.State(&code, protocol.NamespaceOption(state.CodeKVNameSpace), protocol.KeyOption(acc.CodeHash[:])); err != nil {
+		if errors.Is(err, state.ErrStateNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return len(code) != 0 && !types.IsEIP7702Delegation(code), nil
 }
 
 func (p *Protocol) handleDepositToStake(ctx context.Context, act *action.DepositToStake, csm CandidateStateManager,

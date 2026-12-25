@@ -7,8 +7,12 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/holiman/uint256"
 	"github.com/iotexproject/go-pkgs/cache/ttl"
+	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
@@ -27,12 +31,14 @@ type (
 		mu            sync.RWMutex
 		accountActs   *accountPool
 		emptyAccounts *ttl.Cache
+		revalCursor   int
 	}
 
 	workerJob struct {
-		ctx context.Context
-		act *action.SealedEnvelope
-		err chan error
+		ctx      context.Context
+		act      *action.SealedEnvelope
+		frameRes *frameEvalResult
+		err      chan error
 	}
 
 	pendingActions struct {
@@ -94,10 +100,10 @@ func (worker *queueWorker) Handle(job workerJob) error {
 		return err
 	}
 
-	if err := worker.checkSelpWithState(act, nonce, balance); err != nil {
+	if err := worker.checkSelpWithStateAndFrame(ctx, act, nonce, balance, job.frameRes); err != nil {
 		return err
 	}
-	if err := worker.putAction(ctx, sender, act, nonce, balance); err != nil {
+	if err := worker.putActionWithFrame(ctx, sender, act, nonce, balance, job.frameRes); err != nil {
 		return err
 	}
 
@@ -170,7 +176,11 @@ func (worker *queueWorker) getConfirmedState(ctx context.Context, sender address
 	return nonce, balance, nil
 }
 
-func (worker *queueWorker) checkSelpWithState(act *action.SealedEnvelope, pendingNonce uint64, balance *big.Int) error {
+func (worker *queueWorker) checkSelpWithState(ctx context.Context, act *action.SealedEnvelope, pendingNonce uint64, balance *big.Int) error {
+	return worker.checkSelpWithStateAndFrame(ctx, act, pendingNonce, balance, nil)
+}
+
+func (worker *queueWorker) checkSelpWithStateAndFrame(ctx context.Context, act *action.SealedEnvelope, pendingNonce uint64, balance *big.Int, frameRes *frameEvalResult) error {
 	if act.Nonce() < pendingNonce {
 		_actpoolMtc.WithLabelValues("nonceTooSmall").Inc()
 		return action.ErrNonceTooLow
@@ -199,7 +209,51 @@ func (worker *queueWorker) checkSelpWithState(act *action.SealedEnvelope, pendin
 		}
 	}
 
-	if cost, _ := act.Cost(); balance.Cmp(cost) < 0 {
+	if act.TxType() == action.FrameTxType {
+		if !protocol.MustGetFeatureCtx(ctx).EnableHegotaPQ {
+			return errors.Wrap(action.ErrInvalidAct, "frame transaction is not enabled")
+		}
+		if frameRes == nil || frameRes.maxCost == nil {
+			return errors.Wrap(action.ErrInvalidAct, "missing frame tx admission evaluation")
+		}
+		cost := frameRes.maxCost
+		if !frameRes.external {
+			senderAvail := new(big.Int).Sub(balance, worker.ap.externalSponsoredCost(act.SenderAddress().String()))
+			if senderAvail.Cmp(cost) < 0 {
+				_actpoolMtc.WithLabelValues("insufficientBalance").Inc()
+				return action.ErrInsufficientFunds
+			}
+			return nil
+		}
+		var replacedHash *hash.Hash256
+		worker.mu.RLock()
+		if q := worker.accountActs.Account(act.SenderAddress().String()); q != nil {
+			if prev := q.ActionByNonce(act.Nonce()); prev != nil {
+				if ph, herr := prev.Hash(); herr == nil {
+					replacedHash = &ph
+				}
+			}
+		}
+		worker.mu.RUnlock()
+		payerAddr, err := address.FromString(frameRes.payer)
+		if err != nil {
+			return errors.Wrap(action.ErrAddress, err.Error())
+		}
+		acc, err := accountutil.AccountState(ctx, worker.ap.sf, payerAddr)
+		if err != nil {
+			return err
+		}
+		avail := new(big.Int).Sub(acc.Balance, worker.ap.reservedFramePayerCost(frameRes.payer, replacedHash))
+		if avail.Cmp(cost) < 0 {
+			_actpoolMtc.WithLabelValues("insufficientBalance").Inc()
+			return action.ErrInsufficientFunds
+		}
+		return nil
+	}
+
+	if cost, err := senderFundedCost(act); err != nil {
+		return err
+	} else if new(big.Int).Sub(balance, worker.ap.externalSponsoredCost(act.SenderAddress().String())).Cmp(cost) < 0 {
 		_actpoolMtc.WithLabelValues("insufficientBalance").Inc()
 		sender := act.SenderAddress().String()
 		actHash, _ := act.Hash()
@@ -215,6 +269,30 @@ func (worker *queueWorker) checkSelpWithState(act *action.SealedEnvelope, pendin
 }
 
 func (worker *queueWorker) putAction(ctx context.Context, sender string, act *action.SealedEnvelope, pendingNonce uint64, confirmedBalance *big.Int) error {
+	return worker.putActionWithFrame(ctx, sender, act, pendingNonce, confirmedBalance, nil)
+}
+
+const (
+	// _maxFrameTxPerAccount bounds queued EIP-8141 FrameTxs per sender so one
+	// account cannot accumulate thousands of unpaid future-nonce FrameTxs.
+	_maxFrameTxPerAccount = 16
+	// _maxFrameTxPerPayer bounds queued EIP-8141 FrameTxs per authenticated
+	// fee payer (IIP-64 §8.2).
+	_maxFrameTxPerPayer = 16
+	// _maxGappedFrameTxPerAccount and _maxGappedFrameTxPerPool bound queued
+	// future-nonce (unexecutable) FrameTxs behind a missing nonce so an attacker
+	// cannot park hundreds of gapped FrameTxs in the pool indefinitely.
+	_maxGappedFrameTxPerAccount = 2
+	_maxGappedFrameTxPerPool    = 64
+	// _maxFrameTxRevalidatePerBlock and _maxFrameTxRevalidateBudget cap per-block
+	// off-lock FrameTx revalidation work during Reset; transactions beyond the
+	// budget stay in the pool marked needsReval for fair round-robin revalidation
+	// on subsequent blocks rather than being evicted.
+	_maxFrameTxRevalidatePerBlock = 32
+	_maxFrameTxRevalidateBudget   = 50 * time.Millisecond
+)
+
+func (worker *queueWorker) putActionWithFrame(ctx context.Context, sender string, act *action.SealedEnvelope, pendingNonce uint64, confirmedBalance *big.Int, frameRes *frameEvalResult) error {
 	actHash, err := act.Hash()
 	if err != nil {
 		return err
@@ -251,10 +329,42 @@ func (worker *queueWorker) putAction(ctx context.Context, sender string, act *ac
 	// sender, so its admission is serialized here. A hash stays indexed until
 	// its removal has finished (see removeInvalidAct), even when the action
 	// has already left the queue, so a resubmitted copy is refused here.
+	var (
+		replacedHash       *hash.Hash256
+		queuedFrameTxs     int
+		queuedGappedFrames int
+		isGappedFrame      bool
+	)
+	pendingInPool := pendingNonce
+	if q := worker.accountActs.Account(sender); q != nil {
+		pendingInPool = q.PendingNonce()
+		if prev := q.ActionByNonce(act.Nonce()); prev != nil {
+			if ph, herr := prev.Hash(); herr == nil {
+				replacedHash = &ph
+			}
+		}
+		if act.TxType() == action.FrameTxType && replacedHash == nil {
+			for _, existing := range q.AllActs() {
+				if existing.TxType() == action.FrameTxType {
+					queuedFrameTxs++
+					if existing.Nonce() > pendingInPool {
+						queuedGappedFrames++
+					}
+				}
+			}
+		}
+	}
+	if act.TxType() == action.FrameTxType && act.Nonce() > pendingInPool {
+		isGappedFrame = true
+	}
 	if _, exists := worker.ap.allActions.Get(actHash); exists {
 		err = action.ErrExistedInPool
 		_actpoolMtc.WithLabelValues("existedAction").Inc()
-	} else {
+	} else if act.TxType() == action.FrameTxType && replacedHash == nil && queuedFrameTxs >= _maxFrameTxPerAccount {
+		err = errors.Wrapf(action.ErrTxPoolOverflow, "account %s reached max queued frame transactions (%d)", sender, _maxFrameTxPerAccount)
+	} else if isGappedFrame && replacedHash == nil && queuedGappedFrames >= _maxGappedFrameTxPerAccount {
+		err = errors.Wrapf(action.ErrTxPoolOverflow, "account %s reached max gapped frame transactions (%d)", sender, _maxGappedFrameTxPerAccount)
+	} else if err = worker.ap.reserveFramePayer(ctx, actHash, act, confirmedBalance, replacedHash, frameRes, isGappedFrame); err == nil {
 		err = worker.accountActs.PutAction(
 			sender,
 			worker.ap,
@@ -263,6 +373,20 @@ func (worker *queueWorker) putAction(ctx context.Context, sender string, act *ac
 			worker.ap.cfg.ActionExpiry,
 			act,
 		)
+		if err != nil {
+			worker.ap.releaseFramePayer(actHash)
+		} else if q := worker.accountActs.Account(sender); q != nil && act.TxType() == action.FrameTxType {
+			// If inserting this action filled a nonce gap, clear gapped flags on
+			// newly executable FrameTxs for this sender.
+			newPending := q.PendingNonce()
+			for _, existing := range q.AllActs() {
+				if existing.TxType() == action.FrameTxType {
+					if eh, herr := existing.Hash(); herr == nil {
+						worker.ap.setFrameGappedStatus(eh, existing.Nonce() > newPending)
+					}
+				}
+			}
+		}
 	}
 	if err == nil {
 		// Track under the worker lock: Reset, PendingActions and eviction
@@ -310,11 +434,26 @@ func (worker *queueWorker) removeEmptyAccounts() {
 }
 
 func (worker *queueWorker) Reset(ctx context.Context) {
+	worker.resetWithBaseFeeChange(ctx, false)
+}
+
+func (worker *queueWorker) resetWithBaseFeeChange(ctx context.Context, baseFeeChanged bool) {
 	// Range reorders the account priority queue and the callback updates
 	// account queues, so this needs the write lock.
-	worker.mu.Lock()
-	defer worker.mu.Unlock()
+	height := worker.ap.getBlockHeight(ctx)
+	var nextBaseFee *big.Int
+	if blkCtx, ok := protocol.GetBlockCtx(ctx); ok && blkCtx.BaseFee != nil {
+		nextBaseFee = blkCtx.BaseFee
+	}
+	type frameCandidate struct {
+		sender string
+		payer  string
+		act    *action.SealedEnvelope
+		hash   hash.Hash256
+	}
+	var allFrames []frameCandidate
 
+	worker.mu.Lock()
 	worker.accountActs.Range(func(from string, queue ActQueue) {
 		addr, _ := address.FromString(from)
 		confirmedState, err := accountutil.AccountState(ctx, worker.ap.sf, addr)
@@ -344,8 +483,259 @@ func (worker *queueWorker) Reset(ctx context.Context) {
 		// Delete the queue entry if it becomes empty
 		if queue.Empty() {
 			worker.emptyAccounts.Set(from, struct{}{})
+			return
+		}
+		// Collect lightweight FrameTx descriptors under lock; do ALL watched-account
+		// state reads and EVM prefix revalidation OUTSIDE worker.mu so PendingActionMap
+		// is never blocked.
+		if worker.ap.frameEval != nil || nextBaseFee != nil {
+			qPending := queue.PendingNonce()
+			qActs := queue.AllActs()
+			sort.Slice(qActs, func(i, j int) bool {
+				return qActs[i].Nonce() < qActs[j].Nonce()
+			})
+			for _, act := range qActs {
+				if act.TxType() != action.FrameTxType {
+					continue
+				}
+				h, herr := act.Hash()
+				if herr != nil {
+					continue
+				}
+				worker.ap.setFrameGappedStatus(h, act.Nonce() > qPending)
+				payer := from
+				if res, ok := worker.ap.framePayerReservationByHash(h); ok && res.payer != "" {
+					payer = res.payer
+				}
+				allFrames = append(allFrames, frameCandidate{
+					sender: from,
+					payer:  payer,
+					act:    act,
+					hash:   h,
+				})
+			}
 		}
 	})
+	worker.mu.Unlock()
+
+	if len(allFrames) == 0 {
+		return
+	}
+
+	type evictTarget struct {
+		nonce uint64
+		hash  hash.Hash256
+	}
+	type refreshedState struct {
+		watched  map[string]accountStateFingerprint
+		blockDep bool
+		height   uint64
+		maxGas   uint64
+	}
+	evictTargets := make(map[string]evictTarget)
+	refreshedWatched := make(map[hash.Hash256]refreshedState)
+	var deferredHashes []hash.Hash256
+
+	// Off-lock fingerprint cache deduplicates repeated watched accounts (such as
+	// shared paymasters or canonical verifiers) across all pooled FrameTxs.
+	fpCache := make(map[string]accountStateFingerprint)
+	currentFP := func(addrStr string) (accountStateFingerprint, bool) {
+		if fp, ok := fpCache[addrStr]; ok {
+			return fp, true
+		}
+		addr, err := address.FromString(addrStr)
+		if err != nil {
+			return accountStateFingerprint{}, false
+		}
+		fp, ok := snapshotAccountFingerprint(ctx, worker.ap.sf, addr)
+		if ok {
+			fpCache[addrStr] = fp
+		}
+		return fp, ok
+	}
+
+	var dirtyFrames []frameCandidate
+	for _, cand := range allFrames {
+		if prev, alreadyEvicting := evictTargets[cand.sender]; alreadyEvicting && cand.act.Nonce() >= prev.nonce {
+			continue
+		}
+		res, hasRes := worker.ap.framePayerReservationByHash(cand.hash)
+		// Cheap O(1) fee-budget recheck whenever next-block baseFee is known/changed:
+		// evicts transactions whose MaxFee can no longer cover maxGas*nextBaseFee
+		// or whose payer balance dropped below the required fee budget.
+		if nextBaseFee != nil && (baseFeeChanged || !hasRes) {
+			if !frameTxCoversBaseFee(cand.act, res.maxGas, nextBaseFee, res.payer, currentFP) {
+				evictTargets[cand.sender] = evictTarget{
+					nonce: cand.act.Nonce(),
+					hash:  cand.hash,
+				}
+				continue
+			}
+		}
+		if worker.ap.frameEval != nil && frameWatchedStateChanged(worker.ap, cand.hash, height, currentFP) {
+			dirtyFrames = append(dirtyFrames, cand)
+		}
+	}
+
+	// Fair round-robin scheduling across payers and senders so one slow sender
+	// or payer cannot starve honest senders within the per-block revalidation budget.
+	if len(dirtyFrames) > 0 && worker.ap.frameEval != nil {
+		// Group by (payer, sender) preserving ascending nonce order per sender.
+		type group struct {
+			key   string
+			items []frameCandidate
+		}
+		groupMap := make(map[string]*group)
+		var groupKeys []string
+		for _, cand := range dirtyFrames {
+			k := cand.payer + "|" + cand.sender
+			g, ok := groupMap[k]
+			if !ok {
+				g = &group{key: k}
+				groupMap[k] = g
+				groupKeys = append(groupKeys, k)
+			}
+			g.items = append(g.items, cand)
+		}
+		sort.Strings(groupKeys)
+		startIdx := 0
+		if len(groupKeys) > 0 {
+			worker.mu.Lock()
+			startIdx = worker.revalCursor % len(groupKeys)
+			worker.revalCursor = (worker.revalCursor + 1) % len(groupKeys)
+			worker.mu.Unlock()
+		}
+		ordered := make([]frameCandidate, 0, len(dirtyFrames))
+		for round := 0; len(ordered) < len(dirtyFrames); round++ {
+			added := false
+			for offset := 0; offset < len(groupKeys); offset++ {
+				g := groupMap[groupKeys[(startIdx+offset)%len(groupKeys)]]
+				if round < len(g.items) {
+					ordered = append(ordered, g.items[round])
+					added = true
+				}
+			}
+			if !added {
+				break
+			}
+		}
+
+		start := time.Now()
+		revalidated := 0
+		for _, cand := range ordered {
+			if prev, alreadyEvicting := evictTargets[cand.sender]; alreadyEvicting && cand.act.Nonce() >= prev.nonce {
+				continue
+			}
+			overBudget := revalidated >= _maxFrameTxRevalidatePerBlock || time.Since(start) >= _maxFrameTxRevalidateBudget
+			if overBudget {
+				// Keep over-budget FrameTxs in the pool and mark them pending
+				// revalidation for the next block instead of evicting valid txs.
+				deferredHashes = append(deferredHashes, cand.hash)
+				continue
+			}
+			revalidated++
+			frameRes, err := worker.ap.evaluateFrameTxAdmission(ctx, cand.act)
+			invalid := err != nil || frameRes == nil || frameRes.maxCost == nil || worker.ap.isBlackListed(frameRes.payer, height)
+			if !invalid {
+				if prev, ok := worker.ap.framePayerReservationByHash(cand.hash); ok && prev.payer != frameRes.payer {
+					invalid = true
+				}
+			}
+			if !invalid && frameRes.external {
+				payerAddr, perr := address.FromString(frameRes.payer)
+				if perr != nil {
+					invalid = true
+				} else if acc, aerr := accountutil.AccountState(ctx, worker.ap.sf, payerAddr); aerr != nil || acc.Balance.Cmp(frameRes.maxCost) < 0 {
+					invalid = true
+				}
+			}
+			if !invalid {
+				refreshedWatched[cand.hash] = refreshedState{
+					watched:  frameRes.watched,
+					blockDep: frameRes.blockDep,
+					height:   frameRes.validatedHeight,
+					maxGas:   frameRes.maxGas,
+				}
+			} else {
+				if prev, exists := evictTargets[cand.sender]; !exists || cand.act.Nonce() < prev.nonce {
+					evictTargets[cand.sender] = evictTarget{
+						nonce: cand.act.Nonce(),
+						hash:  cand.hash,
+					}
+				}
+			}
+		}
+	}
+
+	if len(refreshedWatched) == 0 && len(deferredHashes) == 0 && len(evictTargets) == 0 {
+		return
+	}
+	worker.mu.Lock()
+	defer worker.mu.Unlock()
+	for h, rs := range refreshedWatched {
+		worker.ap.updateFrameWatched(h, rs.watched, rs.blockDep, rs.height, rs.maxGas)
+	}
+	for _, h := range deferredHashes {
+		worker.ap.markFrameNeedsReval(h)
+	}
+	for sender, target := range evictTargets {
+		queue := worker.accountActs.Account(sender)
+		if queue == nil || queue.Empty() {
+			continue
+		}
+		// Only evict if the failed candidate's exact hash still occupies target.nonce;
+		// a concurrent valid replacement at the same nonce must not be evicted.
+		if !queueHasActionHashAtNonce(queue, target.nonce, target.hash) {
+			continue
+		}
+		evicted := evictFromNonceUp(queue, target.nonce)
+		acts2 := queue.UpdateQueue()
+		worker.ap.removeInvalidActs(append(evicted, acts2...))
+		if queue.Empty() {
+			worker.emptyAccounts.Set(sender, struct{}{})
+		}
+	}
+}
+
+func frameTxCoversBaseFee(act *action.SealedEnvelope, maxGas uint64, nextBaseFee *big.Int, payer string, currentFP func(string) (accountStateFingerprint, bool)) bool {
+	if nextBaseFee == nil || nextBaseFee.Sign() <= 0 {
+		return true
+	}
+	ethTx, err := act.ToEthTx()
+	if err != nil {
+		return false
+	}
+	ftx, ok := ethTx.FrameTxData()
+	if !ok {
+		return false
+	}
+	if maxGas == 0 {
+		maxGas = ethTx.Gas()
+	}
+	bf256, overflow := uint256.FromBig(nextBaseFee)
+	if overflow {
+		return false
+	}
+	maxFee := ftx.Fees.MaxFee
+	if maxFee == nil {
+		maxFee = new(uint256.Int)
+	}
+	tip := ftx.Fees.MaxPriorityFeePerGas
+	if tip == nil {
+		tip = new(uint256.Int)
+	}
+	maxCost, _, ok := types.FrameTxFeeBudget(maxFee, tip, maxGas, 0, bf256, new(uint256.Int))
+	if !ok {
+		return false
+	}
+	if payer != "" {
+		if fp, found := currentFP(payer); found && fp.balance != nil {
+			if fp.balance.Cmp(maxCost.ToBig()) < 0 {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // evictBlobActs removes the account's unconfirmed blob-carrying actions, which are invalid
@@ -375,6 +765,52 @@ func evictBlobActs(queue ActQueue) []*action.SealedEnvelope {
 	}
 	// PopActionWithLargestNonce keeps both nonce heaps and the pending nonce
 	// consistent; popping n times removes exactly the actions from minNonce up.
+	evicted := make([]*action.SealedEnvelope, 0, n)
+	for i := 0; i < n; i++ {
+		evicted = append(evicted, queue.PopActionWithLargestNonce())
+	}
+	return evicted
+}
+
+func frameWatchedStateChanged(ap *actPool, h hash.Hash256, height uint64, currentFP func(string) (accountStateFingerprint, bool)) bool {
+	res, ok := ap.framePayerReservationByHash(h)
+	if !ok || len(res.watched) == 0 || res.needsReval {
+		return true
+	}
+	if res.blockDep && height > res.validatedHeight {
+		return true
+	}
+	for addrStr, prev := range res.watched {
+		cur, ok := currentFP(addrStr)
+		if !ok || !prev.equal(cur) {
+			return true
+		}
+	}
+	return false
+}
+
+func queueHasActionHashAtNonce(queue ActQueue, nonce uint64, targetHash hash.Hash256) bool {
+	for _, act := range queue.AllActs() {
+		if act.Nonce() != nonce {
+			continue
+		}
+		h, err := act.Hash()
+		return err == nil && h == targetHash
+	}
+	return false
+}
+
+func evictFromNonceUp(queue ActQueue, minNonce uint64) []*action.SealedEnvelope {
+	acts := queue.AllActs()
+	n := 0
+	for _, act := range acts {
+		if act.Nonce() >= minNonce {
+			n++
+		}
+	}
+	if n == 0 {
+		return nil
+	}
 	evicted := make([]*action.SealedEnvelope, 0, n)
 	for i := 0; i < n; i++ {
 		evicted = append(evicted, queue.PopActionWithLargestNonce())

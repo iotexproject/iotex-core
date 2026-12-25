@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/iotexproject/iotex-election/committee"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
@@ -343,6 +344,41 @@ func (builder *Builder) buildActionPool() error {
 				actpool.NewDelegatedSenderRejectValidator(builder.cs.factory),
 			))
 		}
+		// Admission-only EIP-8141 FrameTx PROOF/VERIFY validator: ensures
+		// unauthenticated FrameTx envelopes cannot enter queues or replace
+		// legitimate pending transactions.
+		cs := builder.cs
+		frameTxValidator := evm.NewFrameTxAdmissionValidator(
+			builder.cs.factory,
+			builder.cfg.Chain.EVMNetworkID,
+			evm.WithAdmissionBlockInfo(
+				func() time.Time {
+					if cs.chain == nil {
+						return time.Time{}
+					}
+					if hdr, err := cs.chain.BlockHeaderByHeight(cs.chain.TipHeight()); err == nil && hdr != nil {
+						return hdr.Timestamp()
+					}
+					return time.Time{}
+				},
+				func(h uint64) (hash.Hash256, error) {
+					if cs.chain == nil {
+						return hash.ZeroHash256, nil
+					}
+					hdr, err := cs.chain.BlockHeaderByHeight(h)
+					if err != nil || hdr == nil {
+						return hash.ZeroHash256, err
+					}
+					return hdr.HashBlock(), nil
+				},
+			),
+			evm.WithAdmissionBaseFee(cs.nextBlockBaseFee),
+		)
+		builder.cs.frameTxAdmission = frameTxValidator
+		options = append(options,
+			actpool.WithPrivateValidator(frameTxValidator),
+			actpool.WithBaseFeeFunc(cs.nextBlockBaseFee),
+		)
 		ac, err := actpool.NewActPool(builder.cfg.Genesis, builder.cs.factory, builder.cfg.ActPool, options...)
 		if err != nil {
 			return errors.Wrap(err, "failed to create actpool")
@@ -891,7 +927,14 @@ func (builder *Builder) registerExecutionProtocol() error {
 	// blacklist from genesis; the actpool config only governs admission.
 	blackList, activeHeight, removal := builder.cfg.Genesis.SetCodeAuthorityBlackListParams()
 	isBlackListed := actpool.IsBlackListedFunc(blackList, activeHeight, removal, builder.cfg.Genesis.ZanzibarBlockHeight)
-	return execution.NewProtocol(nil, rewarding.DepositGas, nil, isBlackListed).Register(builder.cs.registry)
+	// Per IIP-64 Rev 16, Atlantic does NOT enforce a consensus-layer staking/
+	// candidate/reward lock guard (which allowed third-party griefing via 100 IOTX
+	// candidate operator assignment and caused O(candidates) scan DoS). Core O(1)
+	// target checks (non-zero, non-self, non-precompile, non-0x81a1, deployed code)
+	// run in-protocol inside go-ethereum; staking/candidate/reward warnings belong
+	// in wallets.
+	return execution.NewProtocol(nil, rewarding.DepositGas, nil, isBlackListed).
+		Register(builder.cs.registry)
 }
 
 func (builder *Builder) registerRollDPoSProtocol() error {

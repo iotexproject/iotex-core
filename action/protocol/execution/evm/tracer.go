@@ -5,6 +5,7 @@ import (
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/pkg/errors"
@@ -51,6 +52,18 @@ func TraceStart(ctx context.Context, ws protocol.StateManager, elp action.TxData
 		if err != nil {
 			return errors.Wrap(err, "failed to convert to eth tx")
 		}
+	case action.TxContainer:
+		ethTx, err = elp.ToEthTx()
+		if err != nil {
+			return errors.Wrap(err, "failed to convert frame tx to eth tx")
+		}
+		if ethTx.Type() != types.FrameTxType {
+			return errors.New("only eth compatible action is supported for tracing")
+		}
+		if vmCtx.Tracer.OnTxStart != nil {
+			vmCtx.Tracer.OnTxStart(evm.GetVMContext(), ethTx, from)
+		}
+		return nil
 	default:
 		return errors.New("only eth compatible action is supported for tracing")
 	}
@@ -62,9 +75,7 @@ func TraceStart(ctx context.Context, ws protocol.StateManager, elp action.TxData
 		return nil
 	}
 
-	if vmCtx.Tracer.OnEnter != nil {
-		vmCtx.Tracer.OnEnter(0, byte(vm.CALL), from, *to, input, elp.Gas(), value)
-	}
+	vmCtx.Tracer.EmitEnter(0, byte(vm.CALL), from, *to, input, tracing.Gas{Execution: elp.Gas()}, value)
 	return nil
 }
 
@@ -75,13 +86,9 @@ func TraceEnd(ctx context.Context, receipt *action.Receipt) {
 		return
 	}
 	output := receipt.Output
-	if vmCtx.Tracer.OnExit != nil {
-		vmCtx.Tracer.OnExit(0, output, receipt.GasConsumed, nil, receipt.Status != uint64(iotextypes.ReceiptStatus_Success))
-	}
+	vmCtx.Tracer.EmitExit(0, output, tracing.Gas{Execution: receipt.GasConsumed}, tracing.Gas{}, nil, receipt.Status != uint64(iotextypes.ReceiptStatus_Success))
 	ethReceipt := ToEthReceipt(receipt)
-	if vmCtx.Tracer.OnTxEnd != nil {
-		vmCtx.Tracer.OnTxEnd(ethReceipt, nil)
-	}
+	vmCtx.Tracer.EmitTxEnd(ethReceipt, nil, nil)
 	if t, ok := GetTracerCtx(ctx); ok {
 		t.CaptureTx(output, receipt)
 	}

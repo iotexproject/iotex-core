@@ -792,6 +792,25 @@ func (svr *web3Handler) estimateGas(ctx context.Context, in *gjson.Result) (inte
 	if err != nil {
 		return nil, err
 	}
+	// Post-Atlantic (IIP-64 / EIP-7851): reject eth_estimateGas for classical
+	// ECDSA transactions sent from an account locked to post-quantum execution
+	// (0xef0101) so wallets learn immediately that ECDSA is retired.
+	if from != nil && from.String() != address.ZeroAddress {
+		checkHeight := height
+		if checkHeight == 0 {
+			checkHeight = svr.coreService.TipHeight() + 1
+		}
+		g := svr.coreService.Genesis()
+		if g.IsAtlantic(checkHeight) {
+			code, cerr := svr.coreService.CodeAt(ctx, from, height)
+			if cerr != nil {
+				return nil, cerr
+			}
+			if types.IsEIP7851Delegation(code) {
+				return nil, status.Errorf(codes.InvalidArgument, "account %s has 0xef0101 PQ lock; ECDSA transactions are retired", from.String())
+			}
+		}
+	}
 
 	switch act := elp.Action().(type) {
 	case *action.Execution:
@@ -918,6 +937,16 @@ func (svr *web3Handler) decodeEthTx(hexedRaw string) (*iotextypes.Action, error)
 	}
 	if tx.Protected() && tx.ChainId().Uint64() != uint64(cs.EVMNetworkID()) {
 		return nil, errors.Wrapf(errInvalidEvmChainID, "expect chainID = %d, got %d", cs.EVMNetworkID(), tx.ChainId().Uint64())
+	}
+	if tx.Type() == types.FrameTxType {
+		actCore, err := action.EthRawToContainer(svr.coreService.ChainID(), hexedRaw)
+		if err != nil {
+			return nil, err
+		}
+		return &iotextypes.Action{
+			Core:     actCore,
+			Encoding: iotextypes.Encoding_TX_CONTAINER,
+		}, nil
 	}
 	encoding, sig, pubkey, err = action.ExtractTypeSigPubkey(tx)
 	if err != nil {

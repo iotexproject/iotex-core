@@ -29,7 +29,7 @@ import (
 // so the simulation's own gate does not cover it.
 func TestEstimateGasForActionBlobSunset(t *testing.T) {
 	g := genesis.TestDefault()
-	g.ToBeEnabledBlockHeight = 6
+	g.AtlanticBlockHeight = 6
 	blob := action.NewBlobTx(1, 1, 100000, big.NewInt(1), big.NewInt(1), nil,
 		action.NewBlobTxData(uint256.NewInt(1), []common.Hash{{1}}, nil))
 	selp, err := action.Sign(action.NewEnvelope(blob, action.NewTransfer(big.NewInt(1), identityset.Address(2).String(), nil)), identityset.PrivateKey(1))
@@ -39,8 +39,8 @@ func TestEstimateGasForActionBlobSunset(t *testing.T) {
 		name string
 		tip  uint64 // the next block is tip+1
 	}{
-		{"fork-1", g.ToBeEnabledBlockHeight - 2},
-		{"fork", g.ToBeEnabledBlockHeight - 1},
+		{"fork-1", g.AtlanticBlockHeight - 2},
+		{"fork", g.AtlanticBlockHeight - 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := require.New(t)
@@ -50,7 +50,7 @@ func TestEstimateGasForActionBlobSunset(t *testing.T) {
 			bc.EXPECT().TipHeight().Return(tc.tip).AnyTimes()
 			core := &coreService{bc: bc}
 			gas, err := core.EstimateGasForAction(context.Background(), selp.Proto())
-			if tc.tip+1 < g.ToBeEnabledBlockHeight {
+			if tc.tip+1 < g.AtlanticBlockHeight {
 				r.NoError(err)
 				intrinsic, err := selp.IntrinsicGas()
 				r.NoError(err)
