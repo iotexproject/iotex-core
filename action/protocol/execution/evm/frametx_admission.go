@@ -8,10 +8,13 @@ package evm
 import (
 	"context"
 	"math/big"
+	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
+	lru "github.com/hashicorp/golang-lru"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/pkg/errors"
@@ -29,7 +32,29 @@ const (
 
 	// _frameTxAdmissionTimeout bounds wall-clock admission verification time.
 	_frameTxAdmissionTimeout = 250 * time.Millisecond
+
+	// _maxFrameTxAdmissionReadAccounts caps the number of distinct accounts a
+	// VERIFY/PROOF prefix may read during admission so Reset cannot be forced
+	// to scan thousands of watched accounts per queued transaction.
+	_maxFrameTxAdmissionReadAccounts = 64
+
+	// _frameTxGossipCacheSize and _frameTxGossipCacheTTL bound the short-lived
+	// cache used to hand a gossip-validated prefix result to actpool.Add at the
+	// same (height, baseFee) without executing ExecuteFramePrefix twice.
+	_frameTxGossipCacheSize = 1024
+	_frameTxGossipCacheTTL  = 15 * time.Second
 )
+
+type cachedFramePrefixEval struct {
+	height       uint64
+	baseFee      string
+	payer        address.Address
+	reserveCost  *big.Int
+	maxGas       uint64
+	readAccounts []address.Address
+	blockDep     bool
+	cachedAt     time.Time
+}
 
 // WorkingSetProvider supplies an isolated read-only working set for mempool
 // FrameTx admission verification. factory.Factory satisfies this interface.
@@ -43,6 +68,9 @@ type frameTxAdmissionValidator struct {
 	canSetDelegation CanSetDelegationFunc
 	getTipTime       func() time.Time
 	getBlockHash     func(uint64) (hash.Hash256, error)
+	getNextBaseFee   func() *big.Int
+	cacheMu          sync.Mutex
+	gossipCache      *lru.Cache
 }
 
 // FrameTxAdmissionOption configures a frame transaction admission validator.
@@ -66,21 +94,33 @@ func WithAdmissionBlockInfo(getTipTime func() time.Time, getBlockHash func(uint6
 	}
 }
 
+// WithAdmissionBaseFee wires the next block's EIP-1559 base fee into FrameTx
+// admission verification so fee-cap checks, BASEFEE/GASPRICE opcodes, and
+// payer balance checks match the upcoming block rather than assuming baseFee 0.
+func WithAdmissionBaseFee(getNextBaseFee func() *big.Int) FrameTxAdmissionOption {
+	return func(v *frameTxAdmissionValidator) {
+		v.getNextBaseFee = getNextBaseFee
+	}
+}
+
 // NewFrameTxAdmissionValidator returns an admission-only validator that runs
 // prefix-only EIP-8141 PROOF+VERIFY authorization (via vm.ExecuteFramePrefix,
 // never executing SENDER or DEFAULT body frames) on an isolated read-only
 // working set before admitting a FrameTx into actpool.
 //
-// It implements EvaluateFrameTx and EvaluateFrameTxWithReads so actpool
-// reserves maxCost strictly against the authenticated payer and revalidates
-// pooled FrameTxs only when their watched read-set state changes.
+// It implements EvaluateFrameTx, EvaluateFrameTxWithReads, and
+// EvaluateFrameTxWithSnapshot so actpool reserves maxCost strictly against the
+// authenticated payer and revalidates pooled FrameTxs only when their watched
+// read-set state changes.
 //
 // Must be registered as a private validator (actpool.WithPrivateValidator),
 // never via AddActionEnvelopeValidators.
 func NewFrameTxAdmissionValidator(wsProvider WorkingSetProvider, evmNetworkID uint32, opts ...FrameTxAdmissionOption) action.SealedEnvelopeValidator {
+	cache, _ := lru.New(_frameTxGossipCacheSize)
 	v := &frameTxAdmissionValidator{
 		wsProvider:   wsProvider,
 		evmNetworkID: evmNetworkID,
+		gossipCache:  cache,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -90,12 +130,68 @@ func NewFrameTxAdmissionValidator(wsProvider WorkingSetProvider, evmNetworkID ui
 	return v
 }
 
+func baseFeeCacheKey(baseFee *big.Int) string {
+	if baseFee == nil {
+		return "0"
+	}
+	return baseFee.String()
+}
+
+func (v *frameTxAdmissionValidator) resolveBaseFee(blkCtx protocol.BlockCtx) *big.Int {
+	if blkCtx.BaseFee != nil {
+		return new(big.Int).Set(blkCtx.BaseFee)
+	}
+	if v.getNextBaseFee != nil {
+		if bf := v.getNextBaseFee(); bf != nil {
+			return new(big.Int).Set(bf)
+		}
+	}
+	return nil
+}
+
 func (v *frameTxAdmissionValidator) Validate(ctx context.Context, selp *action.SealedEnvelope) error {
 	if selp.TxType() != action.FrameTxType {
 		return nil
 	}
-	_, _, _, err := v.EvaluateFrameTxWithReads(ctx, selp)
-	return err
+	selpHash, err := selp.Hash()
+	if err != nil {
+		return err
+	}
+	blkCtx := protocol.MustGetBlockCtx(ctx)
+	bfKey := baseFeeCacheKey(v.resolveBaseFee(blkCtx))
+	var (
+		reads    []address.Address
+		blockDep bool
+		maxGas   uint64
+	)
+	payer, reserveCost, err := v.evaluateFrameTx(ctx, selp, false, func(_ protocol.StateReader, _ address.Address, r []address.Address, bd bool, mg uint64) {
+		reads = r
+		blockDep = bd
+		maxGas = mg
+	})
+	if err != nil {
+		if v.gossipCache != nil {
+			v.cacheMu.Lock()
+			v.gossipCache.Remove(selpHash)
+			v.cacheMu.Unlock()
+		}
+		return err
+	}
+	if v.gossipCache != nil && payer != nil && reserveCost != nil {
+		v.cacheMu.Lock()
+		v.gossipCache.Add(selpHash, &cachedFramePrefixEval{
+			height:       blkCtx.BlockHeight,
+			baseFee:      bfKey,
+			payer:        payer,
+			reserveCost:  new(big.Int).Set(reserveCost),
+			maxGas:       maxGas,
+			readAccounts: reads,
+			blockDep:     blockDep,
+			cachedAt:     time.Now(),
+		})
+		v.cacheMu.Unlock()
+	}
+	return nil
 }
 
 // EvaluateFrameTx validates only the leading PROOF+VERIFY prefix of a FrameTx
@@ -118,14 +214,37 @@ func (v *frameTxAdmissionValidator) EvaluateFrameTxWithReads(ctx context.Context
 
 // EvaluateFrameTxWithSnapshot validates only the leading PROOF+VERIFY prefix of
 // a FrameTx and invokes onSnapshot against the exact read-only WorkingSet used
-// for prefix execution before closing it. blockDep is true when any contract
-// read in the prefix contains block-environment opcodes (TIMESTAMP, NUMBER,
-// BLOCKHASH, COINBASE, PREVRANDAO, GASLIMIT, BASEFEE, BLOBBASEFEE, CREATE/2)
-// or invoked BLOCKHASH, telling actpool to revalidate on new block heights.
+// for prefix execution before closing it. blockDep is true only when a frame in
+// the prefix actually executed a block-environment or gas-price opcode
+// (vm.FramePrefixResult.ReadsBlockEnv).
 func (v *frameTxAdmissionValidator) EvaluateFrameTxWithSnapshot(
 	ctx context.Context,
 	selp *action.SealedEnvelope,
 	onSnapshot func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, blockDep bool),
+) (address.Address, *big.Int, error) {
+	return v.evaluateFrameTx(ctx, selp, true, func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, blockDep bool, _ uint64) {
+		if onSnapshot != nil {
+			onSnapshot(sr, payer, readAccounts, blockDep)
+		}
+	})
+}
+
+// EvaluateFrameTxWithDetailedSnapshot is like EvaluateFrameTxWithSnapshot but
+// also reports the state-dependent maxGas computed by ExecuteFramePrefix so
+// actpool can re-evaluate FrameTxFeeBudget whenever the block base fee changes.
+func (v *frameTxAdmissionValidator) EvaluateFrameTxWithDetailedSnapshot(
+	ctx context.Context,
+	selp *action.SealedEnvelope,
+	onSnapshot func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, blockDep bool, maxGas uint64),
+) (address.Address, *big.Int, error) {
+	return v.evaluateFrameTx(ctx, selp, true, onSnapshot)
+}
+
+func (v *frameTxAdmissionValidator) evaluateFrameTx(
+	ctx context.Context,
+	selp *action.SealedEnvelope,
+	allowGossipCache bool,
+	onSnapshot func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, blockDep bool, maxGas uint64),
 ) (address.Address, *big.Int, error) {
 	if selp.TxType() != action.FrameTxType {
 		return nil, nil, nil
@@ -167,23 +286,56 @@ func (v *frameTxAdmissionValidator) EvaluateFrameTxWithSnapshot(
 	if blkCtx.GasLimit == 0 {
 		blkCtx.GasLimit = g.BlockGasLimitByHeight(blkCtx.BlockHeight)
 	}
-
-	blockDep := false
-	baseGetBlockHash := v.getBlockHash
-	if baseGetBlockHash == nil {
-		baseGetBlockHash = func(uint64) (hash.Hash256, error) {
-			return hash.ZeroHash256, nil
-		}
-	}
-	getBlockHash := func(height uint64) (hash.Hash256, error) {
-		blockDep = true
-		return baseGetBlockHash(height)
+	if bf := v.resolveBaseFee(blkCtx); bf != nil {
+		blkCtx.BaseFee = bf
 	}
 
 	selpHash, err := selp.Hash()
 	if err != nil {
 		return nil, nil, err
 	}
+
+	// Reuse a freshly validated gossip result at the exact same (height, baseFee)
+	// so gossip -> actpool.Add does not run ExecuteFramePrefix twice.
+	if allowGossipCache && v.gossipCache != nil {
+		bfKey := baseFeeCacheKey(blkCtx.BaseFee)
+		var cached *cachedFramePrefixEval
+		v.cacheMu.Lock()
+		if raw, ok := v.gossipCache.Get(selpHash); ok {
+			v.gossipCache.Remove(selpHash)
+			if entry, ok := raw.(*cachedFramePrefixEval); ok &&
+				entry.height == blkCtx.BlockHeight &&
+				entry.baseFee == bfKey &&
+				time.Since(entry.cachedAt) <= _frameTxGossipCacheTTL {
+				cached = entry
+			}
+		}
+		v.cacheMu.Unlock()
+		if cached != nil {
+			if onSnapshot != nil {
+				evalCtx := protocol.WithFeatureCtx(protocol.WithBlockchainCtx(
+					protocol.WithBlockCtx(ctx, blkCtx),
+					protocol.BlockchainCtx{EvmNetworkID: v.evmNetworkID},
+				))
+				ws, werr := v.wsProvider.WorkingSet(evalCtx)
+				if werr == nil {
+					onSnapshot(ws, cached.payer, cached.readAccounts, cached.blockDep, cached.maxGas)
+					ws.Close()
+					return cached.payer, new(big.Int).Set(cached.reserveCost), nil
+				}
+			} else {
+				return cached.payer, new(big.Int).Set(cached.reserveCost), nil
+			}
+		}
+	}
+
+	baseGetBlockHash := v.getBlockHash
+	if baseGetBlockHash == nil {
+		baseGetBlockHash = func(uint64) (hash.Hash256, error) {
+			return hash.ZeroHash256, nil
+		}
+	}
+
 	evalCtx := protocol.WithBlockCtx(ctx, blkCtx)
 	evalCtx = protocol.WithBlockchainCtx(evalCtx, protocol.BlockchainCtx{
 		EvmNetworkID: v.evmNetworkID,
@@ -196,7 +348,7 @@ func (v *frameTxAdmissionValidator) EvaluateFrameTxWithSnapshot(
 		ReadOnly:   true,
 	})
 	evalCtx = WithHelperCtx(evalCtx, HelperContext{
-		GetBlockHash:     getBlockHash,
+		GetBlockHash:     baseGetBlockHash,
 		CanSetDelegation: v.canSetDelegation,
 	})
 	evalCtx = protocol.WithFeatureCtx(evalCtx)
@@ -210,6 +362,19 @@ func (v *frameTxAdmissionValidator) EvaluateFrameTxWithSnapshot(
 	stateDB, err := prepareSimulateStateDB(evalCtx, ws)
 	if err != nil {
 		return nil, nil, errors.Wrap(err, "failed to prepare simulation stateDB for frame tx admission")
+	}
+
+	// IIP-64 §8.2 mempool rule: PROOF frames in admitted FrameTxs may only target
+	// 0x81a1 (SECP256K1_VERIFIER) or a deployed contract matching the canonical
+	// PQProofVerifierAdapter runtime codehash.
+	for i := range ftx.Frames {
+		if ftx.Frames[i].Mode != types.ModeProof {
+			continue
+		}
+		target := ftx.Frames[i].ResolvedTarget(ftx.Sender)
+		if !types.IsLowFloorProofTarget(target, stateDB.GetCodeHash) {
+			return nil, nil, errors.Wrapf(action.ErrInvalidAct, "PROOF frame %d target %s is not an allowed verifier", i, target.Hex())
+		}
 	}
 
 	ps, err := newParams(evalCtx, selp.Envelope)
@@ -267,42 +432,33 @@ func (v *frameTxAdmissionValidator) EvaluateFrameTxWithSnapshot(
 	if blkCtx.GasLimit > 0 && res.MaxGas > blkCtx.GasLimit {
 		return nil, nil, action.ErrGasLimit
 	}
+	if len(res.ReadAccounts) > _maxFrameTxAdmissionReadAccounts {
+		return nil, nil, errors.Wrapf(action.ErrInvalidAct, "frame tx prefix read %d accounts, exceeding limit %d", len(res.ReadAccounts), _maxFrameTxAdmissionReadAccounts)
+	}
+	// Reserve up to the transaction's total MaxFee cap (which is always >= res.MaxCost)
+	// so a tight-balance payer cannot pass admission at a low baseFee and fail at block
+	// build after a baseFee rise, and ensure the payer can cover that full escrow.
+	reserveCost := new(big.Int).Set(res.MaxCost)
+	if ftx.Fees.MaxFee != nil {
+		if maxFeeBig := ftx.Fees.MaxFee.ToBig(); maxFeeBig.Cmp(reserveCost) > 0 {
+			reserveCost = maxFeeBig
+		}
+	}
+	if payerBal := stateDB.GetBalance(res.Payer).ToBig(); payerBal.Cmp(reserveCost) < 0 {
+		return nil, nil, action.ErrInsufficientFunds
+	}
 	payerAddr, err := address.FromBytes(res.Payer.Bytes())
 	if err != nil {
 		return nil, nil, errors.Wrap(action.ErrInvalidAct, "invalid frame tx payer address")
 	}
 	readAccounts := make([]address.Address, 0, len(res.ReadAccounts))
 	for _, a := range res.ReadAccounts {
-		if !blockDep && bytecodeHasBlockDepOpcode(stateDB.GetCode(a)) {
-			blockDep = true
-		}
 		if ioAddr, aerr := address.FromBytes(a.Bytes()); aerr == nil {
 			readAccounts = append(readAccounts, ioAddr)
 		}
 	}
 	if onSnapshot != nil {
-		onSnapshot(ws, payerAddr, readAccounts, blockDep)
+		onSnapshot(ws, payerAddr, readAccounts, res.ReadsBlockEnv, res.MaxGas)
 	}
-	return payerAddr, res.MaxCost, nil
-}
-
-// bytecodeHasBlockDepOpcode reports whether deployed EVM bytecode contains any
-// block-environment opcode (BLOCKHASH, COINBASE, TIMESTAMP, NUMBER, PREVRANDAO,
-// GASLIMIT, BASEFEE, BLOBBASEFEE) or dynamic code creation (CREATE/CREATE2),
-// skipping PUSH1..PUSH32 immediate operands.
-func bytecodeHasBlockDepOpcode(code []byte) bool {
-	for i := 0; i < len(code); i++ {
-		op := vm.OpCode(code[i])
-		if op >= vm.PUSH1 && op <= vm.PUSH32 {
-			i += int(op - vm.PUSH1 + 1)
-			continue
-		}
-		switch op {
-		case vm.BLOCKHASH, vm.COINBASE, vm.TIMESTAMP, vm.NUMBER,
-			vm.DIFFICULTY, vm.GASLIMIT, vm.BASEFEE, vm.BLOBBASEFEE,
-			vm.CREATE, vm.CREATE2:
-			return true
-		}
-	}
-	return false
+	return payerAddr, reserveCost, nil
 }

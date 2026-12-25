@@ -372,9 +372,13 @@ func (builder *Builder) buildActionPool() error {
 					return hdr.HashBlock(), nil
 				},
 			),
+			evm.WithAdmissionBaseFee(cs.nextBlockBaseFee),
 		)
 		builder.cs.frameTxAdmission = frameTxValidator
-		options = append(options, actpool.WithPrivateValidator(frameTxValidator))
+		options = append(options,
+			actpool.WithPrivateValidator(frameTxValidator),
+			actpool.WithBaseFeeFunc(cs.nextBlockBaseFee),
+		)
 		ac, err := actpool.NewActPool(builder.cfg.Genesis, builder.cs.factory, builder.cfg.ActPool, options...)
 		if err != nil {
 			return errors.Wrap(err, "failed to create actpool")

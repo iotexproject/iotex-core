@@ -7,6 +7,7 @@ package chainservice
 
 import (
 	"context"
+	"math/big"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -638,6 +639,30 @@ func (cs *ChainService) ValidateBlockBroadcast(pbBlock *iotextypes.Block) error 
 // actpool and should be ignored rather than re-relayed.
 var ErrFrameTxAlreadySeen = errors.New("frame tx already in pool")
 
+// nextBlockBaseFee computes the EIP-1559 base fee for the block following the
+// current chain tip using the same CalcBaseFee rule as block minting.
+func (cs *ChainService) nextBlockBaseFee() *big.Int {
+	if cs == nil || cs.chain == nil {
+		return nil
+	}
+	g := cs.chain.Genesis()
+	tipHeight := cs.chain.TipHeight()
+	if tipHeight+1 < g.VanuatuBlockHeight {
+		return nil
+	}
+	if tipHeight+1 == g.VanuatuBlockHeight {
+		return new(big.Int).SetUint64(action.InitialBaseFee)
+	}
+	if hdr, err := cs.chain.BlockHeaderByHeight(tipHeight); err == nil && hdr != nil && hdr.BaseFee() != nil {
+		return protocol.CalcBaseFee(g.Blockchain, &protocol.TipInfo{
+			Height:  tipHeight,
+			GasUsed: hdr.GasUsed(),
+			BaseFee: hdr.BaseFee(),
+		})
+	}
+	return new(big.Int).SetUint64(action.InitialBaseFee)
+}
+
 // ValidateFrameTxBroadcast runs prefix-only EIP-8141 PROOF+VERIFY admission
 // checks against the current state tip+1 before gossip relay approves a
 // Type 0x06 frame transaction.
@@ -673,6 +698,7 @@ func (cs *ChainService) ValidateFrameTxBroadcast(selp *action.SealedEnvelope) er
 		protocol.BlockCtx{
 			BlockHeight:    height,
 			BlockTimeStamp: nextTS,
+			BaseFee:        cs.nextBlockBaseFee(),
 		},
 	))
 	return cs.frameTxAdmission.Validate(ctx, selp)

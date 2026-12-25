@@ -119,12 +119,26 @@ func TestFrameTxGossip_PeerIsolationAndPartialBatchPreservation(t *testing.T) {
 	}
 	r.Equal(20, honestAccepted, "honest peers must not be starved by one spamming peer")
 
-	// 2. Atomic batch rejection without dedup poisoning: because libp2p relays
-	// raw wire bytes on ValidationAccept, a mixed *iotextypes.Actions batch
-	// carrying an invalid FrameTx MUST be ignored as a whole (so the invalid
-	// 96 KiB FrameTx is never relayed), AND an earlier valid FrameTx in that
-	// poisoned batch must NOT be poisoned in the dedup cache when an honest
-	// peer later broadcasts it cleanly.
+	// 2. Invalid FrameTxs from 40 distinct peers MUST NOT drain globalLimiter
+	// so honest valid FrameTxs are never starved (Must-Fix 5).
+	vInvalid := newFrameTxGossipValidator(1, 4689, func(selp *action.SealedEnvelope) error {
+		if selp.Nonce() < 1000 {
+			return errors.New("invalid verify prefix")
+		}
+		return nil
+	})
+	for i := 0; i < 40; i++ {
+		badPB := makeGossipFrameTxPB(t, 1, senderEth, uint64(i))
+		r.True(vInvalid.shouldIgnore(fmt.Sprintf("sybil-peer-%d", i), badPB))
+	}
+	honestAfterSpam := makeGossipFrameTxPB(t, 1, senderEth, 2000)
+	r.False(vInvalid.shouldIgnore("honest-peer-after-spam", honestAfterSpam),
+		"40 invalid FrameTxs from different peers must not consume globalLimiter")
+
+	// 3. Partial batch preservation (IIP-64 §8.2.5): in a mixed *iotextypes.Actions
+	// batch carrying an ordinary transfer, a valid FrameTx, and an invalid/seen/over-quota
+	// FrameTx, ONLY the affected FrameTx is skipped; the batch is accepted and
+	// filterDeliveredBatch delivers the ordinary transfer and valid FrameTx.
 	tsf, err := action.SignedTransfer(
 		identityset.Address(2).String(),
 		identityset.PrivateKey(1),
@@ -143,17 +157,30 @@ func TestFrameTxGossip_PeerIsolationAndPartialBatchPreservation(t *testing.T) {
 		}
 		return nil
 	})
-	poisonedBatch := &iotextypes.Actions{
+	mixedBatch := &iotextypes.Actions{
 		Actions: []*iotextypes.Action{tsf.Proto(), goodFrame, badFrame},
 	}
-	r.True(batchValidator.shouldIgnore("attacker-batch-peer", poisonedBatch), "batch with invalid FrameTx must be ignored so raw bytes are not relayed")
-	// The valid FrameTx from the ignored batch must still be accepted when sent cleanly.
-	r.False(batchValidator.shouldIgnore("honest-peer-after", goodFrame), "good FrameTx must not be poisoned in dedup cache by an earlier rejected batch")
-	// And a clean mixed batch (transfer + distinct valid FrameTx) is accepted.
-	goodFrame2 := makeGossipFrameTxPB(t, 1, senderEth, 50_003)
-	cleanBatch := &iotextypes.Actions{
-		Actions: []*iotextypes.Action{tsf.Proto(), goodFrame2},
+	r.False(batchValidator.shouldIgnore("mixed-batch-peer", mixedBatch),
+		"mixed batch with valid transfer and valid FrameTx must not be dropped wholesale")
+	delivered := batchValidator.filterDeliveredBatch(mixedBatch)
+	r.Len(delivered.GetActions(), 2, "only the invalid FrameTx must be skipped")
+	r.Equal(tsf.Proto().GetEncoding(), delivered.GetActions()[0].GetEncoding())
+
+	// A second batch containing the already-seen goodFrame alongside an ordinary
+	// transfer must still deliver the ordinary transfer and skip ONLY goodFrame.
+	seenBatch := &iotextypes.Actions{
+		Actions: []*iotextypes.Action{tsf.Proto(), goodFrame},
 	}
-	r.False(batchValidator.shouldIgnore("honest-batch-peer", cleanBatch), "clean mixed batch must be accepted")
-	r.True(batchValidator.shouldIgnore("honest-batch-peer-2", goodFrame2), "accepted batch FrameTx must be recorded in dedup cache")
+	r.False(batchValidator.shouldIgnore("mixed-batch-peer-2", seenBatch),
+		"batch with already-seen FrameTx + ordinary transfer must still accept the transfer")
+	delivered2 := batchValidator.filterDeliveredBatch(seenBatch)
+	r.Len(delivered2.GetActions(), 1, "already-seen FrameTx must be skipped while transfer survives")
+	r.Equal(tsf.Proto().GetEncoding(), delivered2.GetActions()[0].GetEncoding())
+
+	// A batch consisting ONLY of invalid/seen FrameTxs is ignored completely.
+	pureBadBatch := &iotextypes.Actions{
+		Actions: []*iotextypes.Action{badFrame, goodFrame},
+	}
+	r.True(batchValidator.shouldIgnore("pure-bad-peer", pureBadBatch),
+		"batch with zero surviving valid actions must be ignored")
 }

@@ -792,6 +792,25 @@ func (svr *web3Handler) estimateGas(ctx context.Context, in *gjson.Result) (inte
 	if err != nil {
 		return nil, err
 	}
+	// Post-Atlantic (IIP-64 / EIP-7851): reject eth_estimateGas for classical
+	// ECDSA transactions sent from an account locked to post-quantum execution
+	// (0xef0101) so wallets learn immediately that ECDSA is retired.
+	if from != nil && from.String() != address.ZeroAddress {
+		checkHeight := height
+		if checkHeight == 0 {
+			checkHeight = svr.coreService.TipHeight() + 1
+		}
+		g := svr.coreService.Genesis()
+		if g.IsAtlantic(checkHeight) {
+			code, cerr := svr.coreService.CodeAt(ctx, from, height)
+			if cerr != nil {
+				return nil, cerr
+			}
+			if types.IsEIP7851Delegation(code) {
+				return nil, status.Errorf(codes.InvalidArgument, "account %s has 0xef0101 PQ lock; ECDSA transactions are retired", from.String())
+			}
+		}
+	}
 
 	switch act := elp.Action().(type) {
 	case *action.Execution:

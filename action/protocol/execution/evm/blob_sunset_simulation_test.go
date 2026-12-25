@@ -103,7 +103,7 @@ func TestNewParamsBlobSunset(t *testing.T) {
 		db.Prepare(rules, origin, common.Address{}, &contract, vm.ActivePrecompiles(rules), nil)
 		db.CreateAccount(contract)
 		db.SetCode(contract, code, tracing.CodeChangeUnspecified)
-		output, _, err := machine.Call(origin, contract, nil, vm.NewRegularGas(100000), new(uint256.Int))
+		output, _, err := machine.Call(origin, contract, nil, vm.GasBudget{ExecutionGas: 100000}, new(uint256.Int))
 		require.NoError(t, err)
 		require.Len(t, output, 32)
 		if sunset {

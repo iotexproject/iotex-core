@@ -128,6 +128,16 @@ type frameTxSnapshotEvaluator interface {
 	) (payer address.Address, maxCost *big.Int, err error)
 }
 
+// frameTxDetailedSnapshotEvaluator extends frameTxSnapshotEvaluator with the
+// state-dependent maxGas computed by ExecuteFramePrefix for baseFee rechecks.
+type frameTxDetailedSnapshotEvaluator interface {
+	EvaluateFrameTxWithDetailedSnapshot(
+		ctx context.Context,
+		selp *action.SealedEnvelope,
+		onSnapshot func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, blockDep bool, maxGas uint64),
+	) (payer address.Address, maxCost *big.Int, err error)
+}
+
 type accountStateFingerprint struct {
 	nonce    uint64
 	balance  *big.Int
@@ -175,6 +185,7 @@ func snapshotAccountFingerprint(ctx context.Context, sf protocol.StateReader, ad
 type frameEvalResult struct {
 	payer           string
 	maxCost         *big.Int
+	maxGas          uint64
 	external        bool
 	watched         map[string]accountStateFingerprint
 	blockDep        bool
@@ -198,7 +209,11 @@ type actPool struct {
 	gasInPool            uint64 // written under gasMu, read atomically
 	framePayerByHash     map[hash.Hash256]framePayerReservation
 	framePayerSpent      map[string]*big.Int
+	framePayerCount      map[string]int
+	gappedFrameCount     int
 	externalSponsorSpent map[string]*big.Int
+	nextBaseFee          func() *big.Int
+	lastBaseFee          *big.Int
 	frameEval            frameTxAdmissionEvaluator
 	isBlackListed        func(addr string, height uint64) bool
 	// actionEnvelopeValidators are the validators that are used in both actpool.Add and actpool.Validate
@@ -240,6 +255,7 @@ func NewActPool(g genesis.Genesis, sf protocol.StateReader, cfg Config, opts ...
 		gasByHash:            make(map[hash.Hash256]uint64),
 		framePayerByHash:     make(map[hash.Hash256]framePayerReservation),
 		framePayerSpent:      make(map[string]*big.Int),
+		framePayerCount:      make(map[string]int),
 		externalSponsorSpent: make(map[string]*big.Int),
 		jobQueue:             make([]chan workerJob, _numWorker),
 		worker:               make([]*queueWorker, _numWorker),
@@ -372,11 +388,20 @@ func (ap *actPool) reset() {
 		wg  sync.WaitGroup
 		ctx = ap.context(context.Background())
 	)
+	var baseFeeChanged bool
+	if blkCtx, ok := protocol.GetBlockCtx(ctx); ok && blkCtx.BaseFee != nil {
+		ap.gasMu.Lock()
+		if ap.lastBaseFee == nil || ap.lastBaseFee.Cmp(blkCtx.BaseFee) != 0 {
+			baseFeeChanged = true
+		}
+		ap.lastBaseFee = new(big.Int).Set(blkCtx.BaseFee)
+		ap.gasMu.Unlock()
+	}
 	for i := range ap.worker {
 		wg.Add(1)
 		go func(worker *queueWorker) {
 			defer wg.Done()
-			worker.Reset(ctx)
+			worker.resetWithBaseFeeChange(ctx, baseFeeChanged)
 		}(ap.worker[i])
 	}
 	wg.Wait()
@@ -759,7 +784,11 @@ func (ap *actPool) trackAction(h hash.Hash256, act *action.SealedEnvelope, gas u
 	ap.allActions.Set(h, act)
 	if _, alreadyReserved := ap.framePayerByHash[h]; !alreadyReserved && act != nil && act.SenderAddress() != nil {
 		if cost, err := senderFundedCost(act); err == nil && cost != nil && cost.Sign() > 0 {
-			ap.addPayerReservationLocked(h, act.SenderAddress().String(), cost, false, nil, false, 0)
+			ap.addPayerReservationLocked(h, framePayerReservation{
+				payer:    act.SenderAddress().String(),
+				cost:     cost,
+				external: false,
+			})
 		}
 	}
 }
@@ -782,33 +811,37 @@ func (ap *actPool) untrackAction(h hash.Hash256) (uint64, bool) {
 type framePayerReservation struct {
 	payer           string
 	cost            *big.Int
+	maxGas          uint64
 	external        bool
+	isFrameTx       bool
+	gapped          bool
+	needsReval      bool
 	watched         map[string]accountStateFingerprint
 	blockDep        bool
 	validatedHeight uint64
 }
 
-func (ap *actPool) addPayerReservationLocked(h hash.Hash256, payer string, cost *big.Int, external bool, watched map[string]accountStateFingerprint, blockDep bool, validatedHeight uint64) {
+func (ap *actPool) addPayerReservationLocked(h hash.Hash256, res framePayerReservation) {
 	ap.releaseFramePayerLocked(h)
-	c := new(big.Int).Set(cost)
-	ap.framePayerByHash[h] = framePayerReservation{
-		payer:           payer,
-		cost:            c,
-		external:        external,
-		watched:         watched,
-		blockDep:        blockDep,
-		validatedHeight: validatedHeight,
-	}
-	if spent, ok := ap.framePayerSpent[payer]; ok {
+	c := new(big.Int).Set(res.cost)
+	res.cost = c
+	ap.framePayerByHash[h] = res
+	if spent, ok := ap.framePayerSpent[res.payer]; ok {
 		spent.Add(spent, c)
 	} else {
-		ap.framePayerSpent[payer] = new(big.Int).Set(c)
+		ap.framePayerSpent[res.payer] = new(big.Int).Set(c)
 	}
-	if external {
-		if ext, ok := ap.externalSponsorSpent[payer]; ok {
+	if res.isFrameTx {
+		ap.framePayerCount[res.payer]++
+		if res.gapped {
+			ap.gappedFrameCount++
+		}
+	}
+	if res.external {
+		if ext, ok := ap.externalSponsorSpent[res.payer]; ok {
 			ext.Add(ext, c)
 		} else {
-			ap.externalSponsorSpent[payer] = new(big.Int).Set(c)
+			ap.externalSponsorSpent[res.payer] = new(big.Int).Set(c)
 		}
 	}
 }
@@ -848,6 +881,16 @@ func (ap *actPool) releaseFramePayerLocked(h hash.Hash256) {
 		spent.Sub(spent, res.cost)
 		if spent.Sign() <= 0 {
 			delete(ap.framePayerSpent, res.payer)
+		}
+	}
+	if res.isFrameTx {
+		if cnt := ap.framePayerCount[res.payer]; cnt <= 1 {
+			delete(ap.framePayerCount, res.payer)
+		} else {
+			ap.framePayerCount[res.payer] = cnt - 1
+		}
+		if res.gapped && ap.gappedFrameCount > 0 {
+			ap.gappedFrameCount--
 		}
 	}
 	if res.external {
@@ -893,7 +936,7 @@ func (ap *actPool) externalSponsoredCost(payer string) *big.Int {
 	return big.NewInt(0)
 }
 
-func (ap *actPool) updateFrameWatched(h hash.Hash256, watched map[string]accountStateFingerprint, blockDep bool, validatedHeight uint64) {
+func (ap *actPool) updateFrameWatched(h hash.Hash256, watched map[string]accountStateFingerprint, blockDep bool, validatedHeight uint64, maxGas uint64) {
 	ap.gasMu.Lock()
 	defer ap.gasMu.Unlock()
 	if _, stillTracked := ap.allActions.Get(h); !stillTracked {
@@ -903,8 +946,40 @@ func (ap *actPool) updateFrameWatched(h hash.Hash256, watched map[string]account
 		res.watched = watched
 		res.blockDep = blockDep
 		res.validatedHeight = validatedHeight
+		if maxGas > 0 {
+			res.maxGas = maxGas
+		}
+		res.needsReval = false
 		ap.framePayerByHash[h] = res
 	}
+}
+
+func (ap *actPool) markFrameNeedsReval(h hash.Hash256) {
+	ap.gasMu.Lock()
+	defer ap.gasMu.Unlock()
+	if _, stillTracked := ap.allActions.Get(h); !stillTracked {
+		return
+	}
+	if res, ok := ap.framePayerByHash[h]; ok {
+		res.needsReval = true
+		ap.framePayerByHash[h] = res
+	}
+}
+
+func (ap *actPool) setFrameGappedStatus(h hash.Hash256, gapped bool) {
+	ap.gasMu.Lock()
+	defer ap.gasMu.Unlock()
+	res, ok := ap.framePayerByHash[h]
+	if !ok || !res.isFrameTx || res.gapped == gapped {
+		return
+	}
+	res.gapped = gapped
+	if gapped {
+		ap.gappedFrameCount++
+	} else if ap.gappedFrameCount > 0 {
+		ap.gappedFrameCount--
+	}
+	ap.framePayerByHash[h] = res
 }
 
 func (ap *actPool) framePayerReservationByHash(h hash.Hash256) (framePayerReservation, bool) {
@@ -948,6 +1023,7 @@ func (ap *actPool) evaluateFrameTxAdmission(ctx context.Context, act *action.Sea
 		var (
 			payerAddr    address.Address
 			maxCost      *big.Int
+			maxGas       uint64
 			readAccounts []address.Address
 			watched      map[string]accountStateFingerprint
 			blockDep     bool
@@ -974,7 +1050,13 @@ func (ap *actPool) evaluateFrameTxAdmission(ctx context.Context, act *action.Sea
 			}
 			return w
 		}
-		if sse, ok := ap.frameEval.(frameTxSnapshotEvaluator); ok {
+		if dse, ok := ap.frameEval.(frameTxDetailedSnapshotEvaluator); ok {
+			payerAddr, maxCost, err = dse.EvaluateFrameTxWithDetailedSnapshot(ctx, act, func(sr protocol.StateReader, payer address.Address, reads []address.Address, bdep bool, mg uint64) {
+				blockDep = bdep
+				maxGas = mg
+				watched = captureWatched(sr, payer, reads)
+			})
+		} else if sse, ok := ap.frameEval.(frameTxSnapshotEvaluator); ok {
 			payerAddr, maxCost, err = sse.EvaluateFrameTxWithSnapshot(ctx, act, func(sr protocol.StateReader, payer address.Address, reads []address.Address, bdep bool) {
 				blockDep = bdep
 				watched = captureWatched(sr, payer, reads)
@@ -1000,6 +1082,7 @@ func (ap *actPool) evaluateFrameTxAdmission(ctx context.Context, act *action.Sea
 		return &frameEvalResult{
 			payer:           payerAddr.String(),
 			maxCost:         new(big.Int).Set(maxCost),
+			maxGas:          maxGas,
 			external:        !address.Equal(payerAddr, act.SenderAddress()),
 			watched:         watched,
 			blockDep:        blockDep,
@@ -1036,8 +1119,9 @@ func (ap *actPool) evaluateFrameTxAdmission(ctx context.Context, act *action.Sea
 }
 
 // reserveFramePayer reserves frameRes.maxCost strictly against the exact
-// authenticated payer returned by evaluateFrameTxAdmission.
-func (ap *actPool) reserveFramePayer(ctx context.Context, h hash.Hash256, act *action.SealedEnvelope, senderBalance *big.Int, replacedHash *hash.Hash256, frameRes *frameEvalResult) error {
+// authenticated payer returned by evaluateFrameTxAdmission, enforcing the
+// IIP-64 §8.2 per-payer queued FrameTx limit and the global gapped FrameTx cap.
+func (ap *actPool) reserveFramePayer(ctx context.Context, h hash.Hash256, act *action.SealedEnvelope, senderBalance *big.Int, replacedHash *hash.Hash256, frameRes *frameEvalResult, gapped bool) error {
 	if act.TxType() != action.FrameTxType {
 		return nil
 	}
@@ -1045,6 +1129,23 @@ func (ap *actPool) reserveFramePayer(ctx context.Context, h hash.Hash256, act *a
 		return errors.Wrap(action.ErrInvalidAct, "missing frame tx admission evaluation")
 	}
 	cost := frameRes.maxCost
+	checkCapsLocked := func(payer string) error {
+		samePayerReplaced := false
+		replacedWasGapped := false
+		if replacedHash != nil {
+			if prev, ok := ap.framePayerByHash[*replacedHash]; ok && prev.isFrameTx {
+				samePayerReplaced = prev.payer == payer
+				replacedWasGapped = prev.gapped
+			}
+		}
+		if !samePayerReplaced && ap.framePayerCount[payer] >= _maxFrameTxPerPayer {
+			return errors.Wrapf(action.ErrTxPoolOverflow, "payer %s reached max queued frame transactions (%d)", payer, _maxFrameTxPerPayer)
+		}
+		if gapped && !replacedWasGapped && ap.gappedFrameCount >= _maxGappedFrameTxPerPool {
+			return errors.Wrapf(action.ErrTxPoolOverflow, "pool reached max gapped frame transactions (%d)", _maxGappedFrameTxPerPool)
+		}
+		return nil
+	}
 	replacedCredit := func(payer string) *big.Int {
 		if replacedHash != nil {
 			if prev, ok := ap.framePayerByHash[*replacedHash]; ok && prev.payer == payer {
@@ -1057,6 +1158,9 @@ func (ap *actPool) reserveFramePayer(ctx context.Context, h hash.Hash256, act *a
 		senderStr := act.SenderAddress().String()
 		ap.gasMu.Lock()
 		defer ap.gasMu.Unlock()
+		if err := checkCapsLocked(senderStr); err != nil {
+			return err
+		}
 		avail := new(big.Int).Set(senderBalance)
 		if ext, ok := ap.externalSponsorSpent[senderStr]; ok {
 			avail.Sub(avail, ext)
@@ -1064,7 +1168,17 @@ func (ap *actPool) reserveFramePayer(ctx context.Context, h hash.Hash256, act *a
 		if avail.Cmp(cost) < 0 {
 			return action.ErrInsufficientFunds
 		}
-		ap.addPayerReservationLocked(h, senderStr, cost, false, frameRes.watched, frameRes.blockDep, frameRes.validatedHeight)
+		ap.addPayerReservationLocked(h, framePayerReservation{
+			payer:           senderStr,
+			cost:            cost,
+			maxGas:          frameRes.maxGas,
+			external:        false,
+			isFrameTx:       true,
+			gapped:          gapped,
+			watched:         frameRes.watched,
+			blockDep:        frameRes.blockDep,
+			validatedHeight: frameRes.validatedHeight,
+		})
 		return nil
 	}
 	payerAddr, err := address.FromString(frameRes.payer)
@@ -1077,6 +1191,9 @@ func (ap *actPool) reserveFramePayer(ctx context.Context, h hash.Hash256, act *a
 	}
 	ap.gasMu.Lock()
 	defer ap.gasMu.Unlock()
+	if err := checkCapsLocked(frameRes.payer); err != nil {
+		return err
+	}
 	avail := new(big.Int).Set(acc.Balance)
 	if spent, ok := ap.framePayerSpent[frameRes.payer]; ok {
 		avail.Sub(avail, spent)
@@ -1087,16 +1204,32 @@ func (ap *actPool) reserveFramePayer(ctx context.Context, h hash.Hash256, act *a
 	if avail.Cmp(cost) < 0 {
 		return action.ErrInsufficientFunds
 	}
-	ap.addPayerReservationLocked(h, frameRes.payer, cost, true, frameRes.watched, frameRes.blockDep, frameRes.validatedHeight)
+	ap.addPayerReservationLocked(h, framePayerReservation{
+		payer:           frameRes.payer,
+		cost:            cost,
+		maxGas:          frameRes.maxGas,
+		external:        true,
+		isFrameTx:       true,
+		gapped:          gapped,
+		watched:         frameRes.watched,
+		blockDep:        frameRes.blockDep,
+		validatedHeight: frameRes.validatedHeight,
+	})
 	return nil
 }
 
 func (ap *actPool) context(ctx context.Context) context.Context {
 	height, _ := ap.sf.Height()
+	blkCtx := protocol.BlockCtx{
+		BlockHeight: height + 1,
+	}
+	if ap.nextBaseFee != nil {
+		if bf := ap.nextBaseFee(); bf != nil {
+			blkCtx.BaseFee = new(big.Int).Set(bf)
+		}
+	}
 	return protocol.WithFeatureCtx(protocol.WithBlockCtx(
-		genesis.WithGenesisContext(ctx, ap.g), protocol.BlockCtx{
-			BlockHeight: height + 1,
-		}))
+		genesis.WithGenesisContext(ctx, ap.g), blkCtx))
 }
 
 // blobDisabledForNextBlock reports whether the blob sunset is active for the

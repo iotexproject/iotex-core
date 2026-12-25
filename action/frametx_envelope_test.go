@@ -208,11 +208,24 @@ func TestFrameTxReceiptAppendOnlySerialization(t *testing.T) {
 	var restoredPb iotextypes.Receipt
 	r.NoError(proto.Unmarshal(pbBytes, &restoredPb))
 	var restored Receipt
-	restored.ConvertFromReceiptPb(&restoredPb)
+	r.NoError(restored.ConvertFromReceiptPb(&restoredPb))
 	r.Equal(cloned.Payer, restored.Payer)
 	r.Len(restored.FrameReceipts, 4)
 	r.Equal(uint64(20000), restored.FrameReceipts[0].GasUsed)
 	r.Equal(uint64(0), restored.FrameReceipts[3].Status)
 	r.Equal(uint64(40000), restored.FrameReceipts[3].GasUsed)
 	r.Equal(cloned.Hash(), restored.Hash())
+
+	// Malformed wire field 12/13 must return an error rather than being silently dropped.
+	var badPb iotextypes.Receipt
+	badPb.ProtoReflect().SetUnknown([]byte{
+		byte(receiptFieldFrameReceipts<<3 | 2), // tag for field 13, bytes
+		0x05,                                   // declared length 5, but truncated payload
+		0x08, 0x01,
+	})
+	var badRcpt Receipt
+	r.Error(badRcpt.ConvertFromReceiptPb(&badPb))
+	badBytes, err := proto.Marshal(&badPb)
+	r.NoError(err)
+	r.Error(badRcpt.Deserialize(badBytes))
 }

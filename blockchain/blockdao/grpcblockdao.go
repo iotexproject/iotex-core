@@ -190,7 +190,9 @@ func (gbd *grpcBlockDAO) GetReceipts(height uint64) ([]*action.Receipt, error) {
 	receipts := make([]*action.Receipt, 0, len(response.Receipts))
 	for _, receiptpb := range response.Receipts {
 		receipt := &action.Receipt{}
-		receipt.ConvertFromReceiptPb(receiptpb)
+		if err := receipt.ConvertFromReceiptPb(receiptpb); err != nil {
+			return nil, errors.Wrap(err, "failed to convert receipt proto")
+		}
 		receipts = append(receipts, receipt)
 	}
 

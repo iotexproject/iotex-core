@@ -7,6 +7,7 @@ package account
 
 import (
 	"context"
+	"errors"
 	"math/big"
 	"testing"
 
@@ -158,4 +159,73 @@ type erigonPrimarySM struct {
 
 func (e erigonPrimarySM) Erigon() (*erigonstate.IntraBlockState, bool) {
 	return e.intra, true
+}
+
+type failCodeReadSM struct {
+	protocol.StateManager
+	err error
+}
+
+func (f failCodeReadSM) State(s interface{}, opts ...protocol.StateOption) (uint64, error) {
+	cfg := &protocol.StateConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
+	if cfg.Namespace == state.CodeKVNameSpace {
+		return 0, f.err
+	}
+	return f.StateManager.State(s, opts...)
+}
+
+func TestNativeTransferCodeReadErrorPropagates(t *testing.T) {
+	r := require.New(t)
+	g := genesis.TestDefault()
+	fork := g.YapBlockHeight + 10
+	g.AtlanticBlockHeight = fork
+
+	p := NewProtocol(rewarding.DepositGas)
+	reward := rewarding.NewProtocol(g.Rewarding)
+	registry := protocol.NewRegistry()
+	r.NoError(reward.Register(registry))
+
+	sm := testdb.NewMockStateManager(gomock.NewController(t))
+	initCtx := protocol.WithFeatureCtx(protocol.WithBlockCtx(
+		genesis.WithGenesisContext(protocol.WithRegistry(context.Background(), registry), g),
+		protocol.BlockCtx{},
+	))
+	r.NoError(reward.CreateGenesisStates(initCtx, sm))
+
+	sender := identityset.Address(28)
+	pq7851 := identityset.Address(29)
+	sAcct, err := state.NewAccount()
+	r.NoError(err)
+	r.NoError(sAcct.AddBalance(big.NewInt(1_000_000)))
+	r.NoError(accountutil.StoreAccount(sm, sender, sAcct))
+
+	code := append([]byte{0xef, 0x01, 0x01}, identityset.Address(27).Bytes()...)
+	ch := hash.Hash256b(code)
+	rAcct, err := state.NewAccount()
+	r.NoError(err)
+	rAcct.CodeHash = ch[:]
+	r.NoError(accountutil.StoreAccount(sm, pq7851, rAcct))
+
+	dbErr := errors.New("simulated local DB read failure")
+	tsf := action.NewTransfer(big.NewInt(500), pq7851.String(), nil)
+	elp := (&action.EnvelopeBuilder{}).SetNonce(0).SetGasLimit(10_000).SetGasPrice(big.NewInt(0)).SetAction(tsf).Build()
+	ctx := genesis.WithGenesisContext(protocol.WithRegistry(context.Background(), registry), g)
+	ctx = protocol.WithBlockCtx(ctx, protocol.BlockCtx{
+		BlockHeight: fork,
+		Producer:    identityset.Address(27),
+		GasLimit:    10_000_000,
+	})
+	ctx = protocol.WithActionCtx(ctx, protocol.ActionCtx{
+		Caller:       sender,
+		IntrinsicGas: 10_000,
+		ActionHash:   hash.Hash256{0xaa},
+	})
+	ctx = protocol.WithFeatureCtx(ctx)
+
+	rcpt, err := p.Handle(ctx, elp, failCodeReadSM{StateManager: sm, err: dbErr})
+	r.ErrorIs(err, dbErr, "non-ErrStateNotExist code read error must propagate rather than producing a failed receipt")
+	r.Nil(rcpt)
 }

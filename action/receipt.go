@@ -105,8 +105,10 @@ func (receipt *Receipt) ConvertToReceiptPb() *iotextypes.Receipt {
 	return r
 }
 
-// ConvertFromReceiptPb converts a protobuf's Receipt to Receipt
-func (receipt *Receipt) ConvertFromReceiptPb(pbReceipt *iotextypes.Receipt) {
+// ConvertFromReceiptPb converts a protobuf's Receipt to Receipt.
+// Returns an error if the appended EIP-8141 extra fields (wire fields 12/13)
+// are malformed.
+func (receipt *Receipt) ConvertFromReceiptPb(pbReceipt *iotextypes.Receipt) error {
 	receipt.Status = pbReceipt.GetStatus()
 	receipt.BlockHeight = pbReceipt.GetBlkHeight()
 	copy(receipt.ActionHash[:], pbReceipt.GetActHash())
@@ -134,17 +136,19 @@ func (receipt *Receipt) ConvertFromReceiptPb(pbReceipt *iotextypes.Receipt) {
 		}
 	}
 	payer, frameReceipts, err := decodeReceiptExtraFields(pbReceipt)
-	if err == nil {
-		receipt.Payer = payer
-		receipt.FrameReceipts = frameReceipts
-	} else {
+	if err != nil {
 		receipt.Payer = ""
 		receipt.FrameReceipts = nil
+		return err
 	}
+	receipt.Payer = payer
+	receipt.FrameReceipts = frameReceipts
+	return nil
 }
 
 // Append-only protobuf wire field numbers on iotextypes.Receipt for EIP-8141
-// Type 0x06 receipts (fields 1..11 are defined in iotex-proto).
+// Type 0x06 receipts (fields 1..11 are defined in iotex-proto; fields 12 and 13
+// are reserved/defined in iotexproject/iotex-proto#186 before activation).
 const (
 	receiptFieldPayer         protowire.Number = 12
 	receiptFieldFrameReceipts protowire.Number = 13
@@ -269,14 +273,7 @@ func (receipt *Receipt) Deserialize(buf []byte) error {
 	if err := proto.Unmarshal(buf, pbReceipt); err != nil {
 		return err
 	}
-	payer, frameReceipts, err := decodeReceiptExtraFields(pbReceipt)
-	if err != nil {
-		return err
-	}
-	receipt.ConvertFromReceiptPb(pbReceipt)
-	receipt.Payer = payer
-	receipt.FrameReceipts = frameReceipts
-	return nil
+	return receipt.ConvertFromReceiptPb(pbReceipt)
 }
 
 // Hash returns the hash of receipt

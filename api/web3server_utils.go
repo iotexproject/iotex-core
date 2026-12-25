@@ -1468,6 +1468,67 @@ func wrapNativeTracerWithBudget(t *tracers.Tracer, tracerName string, config jso
 			}
 		}
 	}
+	// Bound per-opcode retaining hooks (notably keccak256PreimageTracer and
+	// erc7562Tracer introduced in go-ethereum v1.17+, which retain unbounded
+	// KECCAK256 preimages / slot accesses in OnOpcodeV2).
+	chargeOpcode := func(op byte, scope tracing.OpContext) bool {
+		if aborted {
+			return false
+		}
+		if tracerName == "prestateTracer" {
+			// prestateTracer's OnOpcodeV2 only touches state via budgetTraceState
+			// and change hooks already accounted for above.
+			return true
+		}
+		opcode := vm.OpCode(op)
+		if opcode == vm.KECCAK256 {
+			// Both keccak256PreimageTracer and erc7562Tracer copy memory[offset:offset+length]
+			// into a retained map/slice on KECCAK256. Charge BEFORE forwarding so a
+			// memory-bomb preimage is aborted before allocation.
+			cost := 128
+			if scope != nil {
+				sd := scope.StackData()
+				if len(sd) >= 2 {
+					length := sd[len(sd)-2]
+					if !length.IsUint64() {
+						return charge(limit + 1)
+					}
+					l := length.Uint64()
+					if l > uint64(limit)/2 {
+						return charge(limit + 1)
+					}
+					cost += 2 * int(l)
+				}
+			}
+			return charge(cost)
+		}
+		if tracerName == "keccak256PreimageTracer" {
+			// keccak256PreimageTracer ignores all non-KECCAK256 opcodes.
+			return true
+		}
+		switch opcode {
+		case vm.SLOAD, vm.SSTORE, vm.TLOAD, vm.TSTORE,
+			vm.EXTCODESIZE, vm.EXTCODECOPY, vm.EXTCODEHASH, vm.BALANCE,
+			vm.CALL, vm.CALLCODE, vm.DELEGATECALL, vm.STATICCALL:
+			return charge(128)
+		default:
+			return charge(16)
+		}
+	}
+	if hook := hooks.OnOpcode; hook != nil {
+		hooks.OnOpcode = func(pc uint64, op byte, gas, cost uint64, scope tracing.OpContext, rData []byte, depth int, err error) {
+			if chargeOpcode(op, scope) {
+				hook(pc, op, gas, cost, scope, rData, depth, err)
+			}
+		}
+	}
+	if hook := hooks.OnOpcodeV2; hook != nil {
+		hooks.OnOpcodeV2 = func(pc uint64, op byte, gas tracing.Gas, cost tracing.OpCost, scope tracing.OpContext, rData []byte, depth int, err error) {
+			if chargeOpcode(op, scope) {
+				hook(pc, op, gas, cost, scope, rData, depth, err)
+			}
+		}
+	}
 	// Skipped enter/exit hooks can leave an incomplete frame stack. Never ask
 	// the inner tracer to marshal that stack after a budget abort.
 	wrapped.GetResult = func() (json.RawMessage, error) {

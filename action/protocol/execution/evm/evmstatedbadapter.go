@@ -62,6 +62,8 @@ type (
 		lastAddBalanceReason       tracing.BalanceChangeReason
 		pendingSelfDestructFrom    string
 		pendingSelfDestructAmount  *big.Int
+		tentativeSelfDestructIdx   int
+		tentativeSelfDestructAddr  common.Address
 		refund                     uint64
 		refundSnapshot             map[int]uint64
 		snapshotJournal            mutationJournal
@@ -298,6 +300,7 @@ func NewStateDBAdapter(
 		executionHash:             executionHash,
 		lastAddBalanceAmount:      new(big.Int),
 		pendingSelfDestructAmount: new(big.Int),
+		tentativeSelfDestructIdx:  -1,
 		refundSnapshot:            make(map[int]uint64),
 		cachedContract:            make(contractMap),
 		contractChanges:           make(map[common.Address]struct{}),
@@ -441,6 +444,15 @@ func (stateDB *StateDBAdapter) SubBalance(evmAddr common.Address, a256 *uint256.
 		return *uint256.MustFromBig(state.Balance)
 	}
 	if reason == tracing.BalanceDecreaseSelfdestruct {
+		// If IsNewContract tentatively logged a post-Vanuatu existing-contract
+		// self-to-self transfer log, geth is now transferring to a distinct
+		// beneficiary: pop that tentative log so AddBalance emits the real one.
+		if stateDB.tentativeSelfDestructIdx >= 0 &&
+			stateDB.tentativeSelfDestructIdx == len(stateDB.transactionLogs)-1 &&
+			stateDB.tentativeSelfDestructAddr == evmAddr {
+			stateDB.transactionLogs = stateDB.transactionLogs[:stateDB.tentativeSelfDestructIdx]
+		}
+		stateDB.tentativeSelfDestructIdx = -1
 		if stateDB.lastAddBalanceReason == tracing.BalanceIncreaseSelfdestruct && stateDB.lastAddBalanceAmount.Sign() > 0 {
 			stateDB.generateSelfDestructTransferLog(addr.String(), stateDB.lastAddBalanceAmount.Cmp(amount) == 0)
 			stateDB.lastAddBalanceAmount.SetUint64(0)
@@ -632,7 +644,10 @@ func (stateDB *StateDBAdapter) GetRefund() uint64 {
 // SelfDestruct marks the account for deletion (balance has already been moved/burned by the EVM in v1.17+).
 func (stateDB *StateDBAdapter) SelfDestruct(evmAddr common.Address) {
 	stateDB.markContractChanged(evmAddr)
+	pendingAmt := new(big.Int).Set(stateDB.pendingSelfDestructAmount)
+	pendingFrom := stateDB.pendingSelfDestructFrom
 	stateDB.pendingSelfDestructAmount.SetUint64(0)
+	stateDB.tentativeSelfDestructIdx = -1
 	if !stateDB.Exist(evmAddr) {
 		log.T(stateDB.ctx).Debug("Account does not exist.", zap.String("address", evmAddr.Hex()))
 		return
@@ -656,6 +671,17 @@ func (stateDB *StateDBAdapter) SelfDestruct(evmAddr common.Address) {
 		}
 		from, _ := address.FromBytes(evmAddr[:])
 		stateDB.generateSelfDestructTransferLog(from.String(), stateDB.lastAddBalanceAmount.Cmp(actBalance) == 0)
+	} else if pendingAmt.Sign() > 0 && stateDB.suicideTxLogMismatchPanic {
+		// Constructor self-destructing to itself: v1.17+ opSelfdestruct6780 calls
+		// SubBalance(this, balance) without AddBalance, then SelfDestruct(this).
+		// Emit the same self-to-self IN_CONTRACT_TRANSFER log as pre-v1.17 master
+		// so re-indexed historical transaction logs remain identical.
+		stateDB.addTransactionLogs(&action.TransactionLog{
+			Type:      iotextypes.TransactionLogType_IN_CONTRACT_TRANSFER,
+			Sender:    pendingFrom,
+			Recipient: pendingFrom,
+			Amount:    pendingAmt,
+		})
 	}
 	// mark it as deleted
 	stateDB.markSelfDestructed(evmAddr)
@@ -670,8 +696,30 @@ func (stateDB *StateDBAdapter) HasSelfDestructed(evmAddr common.Address) bool {
 // IsNewContract reports whether the contract at evmAddr was created during the
 // current transaction (used by EIP-6780 SELFDESTRUCT in go-ethereum v1.17+).
 func (stateDB *StateDBAdapter) IsNewContract(evmAddr common.Address) bool {
-	_, ok := stateDB.createdAccount[evmAddr]
-	return ok
+	stateDB.tentativeSelfDestructIdx = -1
+	if _, ok := stateDB.createdAccount[evmAddr]; ok {
+		return true
+	}
+	// In go-ethereum v1.17+, opSelfdestruct6780 skips SubBalance/AddBalance/
+	// SelfDestruct completely when an existing contract self-destructs to itself.
+	// Emit a tentative self-to-self transfer log matching pre-v1.17 master; if
+	// beneficiary != this, geth immediately calls SubBalance(..., BalanceDecreaseSelfdestruct)
+	// which pops this tentative entry before AddBalance emits the real log.
+	if stateDB.suicideTxLogMismatchPanic {
+		if s, err := stateDB.accountState(evmAddr); err == nil && s != nil && s.Balance != nil && s.Balance.Sign() > 0 {
+			if addr, aerr := address.FromBytes(evmAddr.Bytes()); aerr == nil {
+				stateDB.addTransactionLogs(&action.TransactionLog{
+					Type:      iotextypes.TransactionLogType_IN_CONTRACT_TRANSFER,
+					Sender:    addr.String(),
+					Recipient: addr.String(),
+					Amount:    new(big.Int).Set(s.Balance),
+				})
+				stateDB.tentativeSelfDestructIdx = len(stateDB.transactionLogs) - 1
+				stateDB.tentativeSelfDestructAddr = evmAddr
+			}
+		}
+	}
+	return false
 }
 
 // Touch is a no-op on IoTeX (used by EIP-7928 block access lists in Amsterdam+).
@@ -856,6 +904,8 @@ func (stateDB *StateDBAdapter) RevertToSnapshot(snapshot int) {
 	if stateDB.assertError(err, "state manager's Revert() failed.", zap.Error(err), zap.Int("snapshot", snapshot)) {
 		return
 	}
+	stateDB.tentativeSelfDestructIdx = -1
+	stateDB.pendingSelfDestructAmount.SetUint64(0)
 	if !ok {
 		// this should not happen, b/c we save the SelfDestruct accounts on a successful return of Snapshot(), but check anyway
 		log.T(stateDB.ctx).Error("Failed to revert to snapshot.", zap.Int("snapshot", snapshot), stateDB.actionHashField())
