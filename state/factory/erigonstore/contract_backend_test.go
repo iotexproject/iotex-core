@@ -59,6 +59,7 @@ func TestContractBackendKZGSunset(t *testing.T) {
 
 	g := genesis.TestDefault()
 	g.VanuatuBlockHeight = 1
+	g.YapBlockHeight = 1
 	testutil.NormalizeGenesisHeights(&g.Blockchain)
 	g.ToBeEnabledBlockHeight = 6
 	from := identityset.Address(27)
@@ -121,6 +122,7 @@ func TestContractBackendPairingSunset(t *testing.T) {
 
 	g := genesis.TestDefault()
 	g.VanuatuBlockHeight = 1
+	g.YapBlockHeight = 1
 	testutil.NormalizeGenesisHeights(&g.Blockchain)
 	g.ToBeEnabledBlockHeight = 6
 	from := identityset.Address(27)
@@ -168,6 +170,65 @@ func TestContractBackendPairingSunset(t *testing.T) {
 			})
 		}
 	}
+
+	// Custom genesis where ToBeEnabled precedes Greenland, Vanuatu, or Yap:
+	// the Erigon backend only sunsets precompiles that are active in
+	// vm.ActivePrecompiles(rules) at that height, matching the native EVM.
+	t.Run("sunset_respects_fork_activation_heights", func(t *testing.T) {
+		gCustom := genesis.TestDefault()
+		gCustom.GreenlandBlockHeight = 10
+		gCustom.IcelandBlockHeight = 12
+		gCustom.OkhotskBlockHeight = 14
+		gCustom.RedseaBlockHeight = 16
+		gCustom.SumatraBlockHeight = 20
+		gCustom.VanuatuBlockHeight = 20
+		gCustom.YapBlockHeight = 30
+		gCustom.ToBeEnabledBlockHeight = 1
+
+		cases := []struct {
+			name      string
+			height    uint64
+			wantBN254 bool
+			wantKZG   bool
+			wantBLS   bool
+		}{
+			{"pre_greenland", 5, false, false, false},
+			{"greenland_to_pre_vanuatu", 10, true, false, false},
+			{"vanuatu_to_pre_yap", 20, true, true, false},
+			{"post_yap", 30, true, true, true},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				r := require.New(t)
+				var reader emptyStateReader
+				backend := NewContractBackend(erigonstate.New(reader), reader, tc.height,
+					time.Unix(gCustom.Timestamp, 0).Add(time.Duration(tc.height)*time.Second), from, &gCustom, 4689, true)
+
+				for _, v := range vectors {
+					to := common.BytesToAddress([]byte{v.addr})
+					msg := &ethereum.CallMsg{From: to, To: &to, Data: v.input, Gas: 1_000_000, Value: big.NewInt(0)}
+					err := backend.Handle(msg)
+					wantDisabled := (v.addr <= 0x08 && tc.wantBN254) || (v.addr >= 0x0b && tc.wantBLS)
+					if wantDisabled {
+						r.ErrorIs(err, iotexevm.ErrPairingPrecompileDisabled, "height=%d addr=%#x", tc.height, v.addr)
+					} else {
+						r.NotErrorIs(err, iotexevm.ErrPairingPrecompileDisabled, "height=%d addr=%#x", tc.height, v.addr)
+						r.NoError(err, "height=%d addr=%#x", tc.height, v.addr)
+					}
+				}
+
+				kzgMsg := &ethereum.CallMsg{From: kzgPrecompileAddr, To: &kzgPrecompileAddr, Data: make([]byte, 192), Gas: 1_000_000, Value: big.NewInt(0)}
+				kzgErr := backend.Handle(kzgMsg)
+				if tc.wantKZG {
+					r.ErrorIs(kzgErr, iotexevm.ErrKZGPrecompileDisabled, "height=%d addr=0x0a", tc.height)
+				} else {
+					r.NotErrorIs(kzgErr, iotexevm.ErrKZGPrecompileDisabled, "height=%d addr=0x0a", tc.height)
+					r.NoError(kzgErr, "height=%d addr=0x0a", tc.height)
+				}
+			})
+		}
+	})
 }
 
 type testStateReader struct {
