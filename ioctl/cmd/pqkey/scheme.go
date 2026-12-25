@@ -180,17 +180,18 @@ func (s SchemeSpec) description() string {
 
 // wipeSLHPrivateKey performs a best-effort wipe of the secret backing slices
 // (seed and prfKey) inside a circl slhdsa.PrivateKey before clearing the
-// struct header. Assigning slhdsa.PrivateKey{} alone only clears the slice
-// headers and leaves SK.seed and SK.prf intact on the heap.
+// struct header.
 func wipeSLHPrivateKey(sk *slhdsa.PrivateKey) {
 	v := reflect.ValueOf(sk).Elem()
-	for _, name := range [...]string{"seed", "prfKey"} {
-		if f := v.FieldByName(name); f.IsValid() && f.Kind() == reflect.Slice &&
-			f.Type().Elem().Kind() == reflect.Uint8 {
-			clear(f.Bytes())
-		}
-	}
+	clearReflectByteSlice(v.FieldByName("seed"))
+	clearReflectByteSlice(v.FieldByName("prfKey"))
 	*sk = slhdsa.PrivateKey{}
+}
+
+func clearReflectByteSlice(f reflect.Value) {
+	if f.IsValid() && f.Kind() == reflect.Slice && f.Type().Elem().Kind() == reflect.Uint8 {
+		clear(f.Bytes())
+	}
 }
 
 // GenerateKeyPair returns a new encoded key pair read from crypto/rand. The
