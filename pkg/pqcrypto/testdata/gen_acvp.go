@@ -5,10 +5,12 @@
 
 //go:build ignore
 
-// gen_acvp extracts the NIST ACVP test groups that pkg/pqcrypto checks from
+// gen_acvp extracts the NIST ACVP test groups that pkg/pqcrypto (and, with
+// -pqverifier, action/protocol/execution/evm's 0x64000B PQVerifier) check from
 // a usnistgov/ACVP-Server checkout. See README.md. Usage, from this directory:
 //
 //	go run gen_acvp.go <ACVP-Server>/gen-val/json-files
+//	go run gen_acvp.go -pqverifier ../../../action/protocol/execution/evm/testdata/acvp-pqverifier.json.gz <ACVP-Server>/gen-val/json-files
 //
 // Before anything is written, every input file is checked against the git
 // blob SHA-1 and the SHA-256 pinned below (and recorded in README.md), so the
@@ -23,6 +25,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -138,15 +141,80 @@ func parse[T any](inputs map[string][]byte, name string) []group[T] {
 	return f.TestGroups
 }
 
+func writeGzipJSON(path string, v any) {
+	js, err := json.MarshalIndent(v, "", " ")
+	if err != nil {
+		panic(err)
+	}
+	// gzip with a zero header (no name, no mtime) is reproducible.
+	var buf bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	if err != nil {
+		panic(err)
+	}
+	if _, err := zw.Write(append(js, '\n')); err != nil {
+		panic(err)
+	}
+	if err := zw.Close(); err != nil {
+		panic(err)
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		panic(err)
+	}
+}
+
+func writePQVerifierBundle(outPath string, inputs map[string][]byte) {
+	type algSuite struct {
+		AlgID        uint16       `json:"algId"`
+		ParameterSet string       `json:"parameterSet"`
+		Cases        []sigVerCase `json:"cases"`
+	}
+	out := struct {
+		Source string     `json:"source"`
+		Suites []algSuite `json:"suites"`
+	}{Source: source}
+	targets := []struct {
+		algID            uint16
+		family, fips, ps string
+	}{
+		{0x0001, "ML-DSA", "FIPS204", "ML-DSA-44"},
+		{0x0002, "ML-DSA", "FIPS204", "ML-DSA-65"},
+		{0x0003, "ML-DSA", "FIPS204", "ML-DSA-87"},
+		{0x0010, "SLH-DSA", "FIPS205", "SLH-DSA-SHA2-128s"},
+		{0x0011, "SLH-DSA", "FIPS205", "SLH-DSA-SHA2-128f"},
+		{0x0012, "SLH-DSA", "FIPS205", "SLH-DSA-SHA2-192s"},
+		{0x0013, "SLH-DSA", "FIPS205", "SLH-DSA-SHA2-192f"},
+		{0x0014, "SLH-DSA", "FIPS205", "SLH-DSA-SHA2-256s"},
+		{0x0015, "SLH-DSA", "FIPS205", "SLH-DSA-SHA2-256f"},
+	}
+	for _, t := range targets {
+		suite := algSuite{AlgID: t.algID, ParameterSet: t.ps}
+		for _, g := range parse[sigVerCase](inputs, t.family+"-sigVer-"+t.fips) {
+			if g.ParameterSet == t.ps && g.SignatureInterface == "external" && g.PreHash == "pure" && !g.ExternalMu {
+				suite.Cases = append(suite.Cases, g.Tests...)
+			}
+		}
+		out.Suites = append(out.Suites, suite)
+		fmt.Printf("0x%04x %s: %d sigVer cases\n", t.algID, t.ps, len(suite.Cases))
+	}
+	writeGzipJSON(outPath, out)
+}
+
 func main() {
-	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: go run gen_acvp.go <ACVP-Server>/gen-val/json-files")
+	pqVerifierOut := flag.String("pqverifier", "", "write 9-algorithm 0x64000B PQVerifier sigVer bundle to this path instead of pkg/pqcrypto fixtures")
+	flag.Parse()
+	if flag.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "usage: go run gen_acvp.go [-pqverifier <out.json.gz>] <ACVP-Server>/gen-val/json-files")
 		os.Exit(2)
 	}
-	inputs, err := readPinnedInputs(os.Args[1])
+	inputs, err := readPinnedInputs(flag.Arg(0))
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gen_acvp: refusing to generate fixtures:", err)
 		os.Exit(1)
+	}
+	if *pqVerifierOut != "" {
+		writePQVerifierBundle(*pqVerifierOut, inputs)
+		return
 	}
 	for _, t := range []struct{ family, fips, paramSet, out string }{
 		{"ML-DSA", "FIPS204", "ML-DSA-65", "acvp-mldsa65.json.gz"},
@@ -165,25 +233,7 @@ func main() {
 				res.SigVer = append(res.SigVer, g.Tests...)
 			}
 		}
-		js, err := json.MarshalIndent(res, "", " ")
-		if err != nil {
-			panic(err)
-		}
-		// gzip with a zero header (no name, no mtime) is reproducible.
-		var buf bytes.Buffer
-		zw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
-		if err != nil {
-			panic(err)
-		}
-		if _, err := zw.Write(append(js, '\n')); err != nil {
-			panic(err)
-		}
-		if err := zw.Close(); err != nil {
-			panic(err)
-		}
-		if err := os.WriteFile(t.out, buf.Bytes(), 0o600); err != nil {
-			panic(err)
-		}
+		writeGzipJSON(t.out, res)
 		fmt.Printf("%s: %d keyGen, %d sigVer cases\n", t.out, len(res.KeyGen), len(res.SigVer))
 	}
 }
