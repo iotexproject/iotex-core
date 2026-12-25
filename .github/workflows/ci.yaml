@@ -143,6 +143,8 @@ jobs:
     name: pq contracts reproducibility
     if: github.event.pull_request.draft != true
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v7
 
@@ -154,11 +156,12 @@ jobs:
 
       - name: Install pinned solc 0.8.28
         run: |
-          curl -fsSL https://binaries.soliditylang.org/linux-amd64/solc-linux-amd64-v0.8.28+commit.7893614a -o /tmp/solc-0.8.28
-          echo "9a0fb7e0db2c0641dbae1c5cc645dc686820c83af516226abb1c0a2f76636f25  /tmp/solc-0.8.28" | sha256sum -c -
-          chmod +x /tmp/solc-0.8.28
+          SOLC_BIN="${RUNNER_TEMP}/solc-0.8.28"
+          curl -fsSL https://binaries.soliditylang.org/linux-amd64/solc-linux-amd64-v0.8.28+commit.7893614a -o "${SOLC_BIN}"
+          echo "9a0fb7e0db2c0641dbae1c5cc645dc686820c83af516226abb1c0a2f76636f25  ${SOLC_BIN}" | sha256sum -c -
+          chmod 700 "${SOLC_BIN}"
 
       - name: Rebuild pq_contracts.go and verify zero diff
         run: |
-          SOLC=/tmp/solc-0.8.28 ./systemcontracts/pq/build.sh
+          SOLC="${RUNNER_TEMP}/solc-0.8.28" ./systemcontracts/pq/build.sh
           git diff --exit-code systemcontracts/pq/pq_contracts.go

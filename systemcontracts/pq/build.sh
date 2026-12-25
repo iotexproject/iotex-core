@@ -9,18 +9,25 @@ SOLC="${SOLC:-solc}"
 
 cd "$DIR"
 
-FRAMEOPS_JSON="$(python3 assemble_frameops.py)"
-ADAPTER_JSON="$("$SOLC" --via-ir --evm-version cancun --optimize --optimize-runs 200 --no-cbor-metadata --metadata-hash none --combined-json bin,bin-runtime PQProofVerifierAdapter.sol)"
-ACCOUNT_JSON="$("$SOLC" --via-ir --evm-version cancun --optimize --optimize-runs 200 --no-cbor-metadata --metadata-hash none --combined-json bin,bin-runtime,abi IoTeXPQAccount.sol)"
-FACTORY_JSON="$("$SOLC" --via-ir --evm-version cancun --optimize --optimize-runs 200 --no-cbor-metadata --metadata-hash none --combined-json bin,bin-runtime,abi IoTeXPQAccountFactory.sol)"
+TMPDIR="$(mktemp -d)"
+trap 'rm -rf "$TMPDIR"' EXIT
 
-python3 - "$FRAMEOPS_JSON" "$ADAPTER_JSON" "$ACCOUNT_JSON" "$FACTORY_JSON" <<'PY'
+python3 assemble_frameops.py > "$TMPDIR/frameops.json"
+"$SOLC" --via-ir --evm-version cancun --optimize --optimize-runs 200 --no-cbor-metadata --metadata-hash none --combined-json bin,bin-runtime PQProofVerifierAdapter.sol > "$TMPDIR/adapter.json"
+"$SOLC" --via-ir --evm-version cancun --optimize --optimize-runs 200 --no-cbor-metadata --metadata-hash none --combined-json bin,bin-runtime,abi IoTeXPQAccount.sol > "$TMPDIR/account.json"
+"$SOLC" --via-ir --evm-version cancun --optimize --optimize-runs 200 --no-cbor-metadata --metadata-hash none --combined-json bin,bin-runtime,abi IoTeXPQAccountFactory.sol > "$TMPDIR/factory.json"
+
+python3 - "$TMPDIR/frameops.json" "$TMPDIR/adapter.json" "$TMPDIR/account.json" "$TMPDIR/factory.json" <<'PY'
 import json, sys
 
-fo = json.loads(sys.argv[1])
-ad = json.loads(sys.argv[2])["contracts"]["PQProofVerifierAdapter.sol:PQProofVerifierAdapter"]
-ac = json.loads(sys.argv[3])["contracts"]["IoTeXPQAccount.sol:IoTeXPQAccount"]
-fa = json.loads(sys.argv[4])["contracts"]["IoTeXPQAccountFactory.sol:IoTeXPQAccountFactory"]
+with open(sys.argv[1]) as f:
+    fo = json.load(f)
+with open(sys.argv[2]) as f:
+    ad = json.load(f)["contracts"]["PQProofVerifierAdapter.sol:PQProofVerifierAdapter"]
+with open(sys.argv[3]) as f:
+    ac = json.load(f)["contracts"]["IoTeXPQAccount.sol:IoTeXPQAccount"]
+with open(sys.argv[4]) as f:
+    fa = json.load(f)["contracts"]["IoTeXPQAccountFactory.sol:IoTeXPQAccountFactory"]
 
 abi_json = json.dumps(ac["abi"], separators=(",", ":"))
 factory_abi_json = json.dumps(fa["abi"], separators=(",", ":"))
