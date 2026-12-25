@@ -1,0 +1,14 @@
+name = "bunkernet-gateway"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+account_id = "404b05ab0585350c0c0f5227a1ec402b"
+workers_dev = false
+
+routes = [
+  { pattern = "rpc.bunkerpq.ai", zone_name = "bunkerpq.ai", custom_domain = true },
+  { pattern = "api.bunkerpq.ai", zone_name = "bunkerpq.ai", custom_domain = true },
+  { pattern = "explorer.bunkerpq.ai", zone_name = "bunkerpq.ai", custom_domain = true }
+]
+
+[vars]
+ORIGIN_HOST = "http://136-69-193-123.sslip.io"
