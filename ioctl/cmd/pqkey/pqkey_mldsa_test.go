@@ -7,6 +7,7 @@ package pqkey
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/cloudflare/circl/sign/slhdsa"
 	"github.com/stretchr/testify/require"
 
 	"github.com/iotexproject/iotex-core/v2/ioctl/output"
@@ -602,4 +604,58 @@ func TestMLDSA65JSONOutputAndPrompt(t *testing.T) {
 	require.Equal(t, "0x0012", legacy.Message["alg_id"])
 	require.Equal(t, "SLH-DSA", legacy.Message["family"])
 	require.Equal(t, "SHA2", legacy.Message["hash_family"])
+}
+
+// TestWipeSLHPrivateKey verifies that wipeSLHPrivateKey clears the SK.seed and
+// SK.prf backing slices (first 2*n bytes of MarshalBinary) across every
+// supported SLH-DSA parameter set (128s: 32 B, 192s: 48 B, 256s: 64 B).
+func TestWipeSLHPrivateKey(t *testing.T) {
+	t.Parallel()
+
+	for _, spec := range _supportedSchemes {
+		if spec.Family != FamilySLHDSA {
+			continue
+		}
+		secretPrefixLen := spec.PublicKeySize // 2*n: SK.seed (n) || SK.prf (n)
+		zeros := make([]byte, secretPrefixLen)
+
+		t.Run(spec.Name+"/GenerateKey", func(t *testing.T) {
+			t.Parallel()
+			_, sk, err := slhdsa.GenerateKey(rand.Reader, spec.slhID)
+			require.NoError(t, err)
+			alias := sk
+			before, err := alias.MarshalBinary()
+			require.NoError(t, err)
+			require.NotEqual(t, zeros, before[:secretPrefixLen])
+
+			wipeSLHPrivateKey(&sk)
+
+			after, err := alias.MarshalBinary()
+			require.NoError(t, err)
+			require.Equal(t, zeros, after[:secretPrefixLen], "SK.seed and SK.prf backing slices must be zeroed")
+		})
+
+		t.Run(spec.Name+"/UnmarshalBinary", func(t *testing.T) {
+			t.Parallel()
+			_, skGen, err := slhdsa.GenerateKey(rand.Reader, spec.slhID)
+			require.NoError(t, err)
+			raw, err := skGen.MarshalBinary()
+			require.NoError(t, err)
+			wipeSLHPrivateKey(&skGen)
+			defer clear(raw)
+
+			sk := slhdsa.PrivateKey{ID: spec.slhID}
+			require.NoError(t, sk.UnmarshalBinary(raw))
+			alias := sk
+			before, err := alias.MarshalBinary()
+			require.NoError(t, err)
+			require.NotEqual(t, zeros, before[:secretPrefixLen])
+
+			wipeSLHPrivateKey(&sk)
+
+			after, err := alias.MarshalBinary()
+			require.NoError(t, err)
+			require.Equal(t, zeros, after[:secretPrefixLen], "SK.seed and SK.prf backing slices must be zeroed")
+		})
+	}
 }

@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -177,6 +178,21 @@ func (s SchemeSpec) description() string {
 	return s.HashFamily
 }
 
+// wipeSLHPrivateKey performs a best-effort wipe of the secret backing slices
+// (seed and prfKey) inside a circl slhdsa.PrivateKey before clearing the
+// struct header. Assigning slhdsa.PrivateKey{} alone only clears the slice
+// headers and leaves SK.seed and SK.prf intact on the heap.
+func wipeSLHPrivateKey(sk *slhdsa.PrivateKey) {
+	v := reflect.ValueOf(sk).Elem()
+	for _, name := range [...]string{"seed", "prfKey"} {
+		if f := v.FieldByName(name); f.IsValid() && f.Kind() == reflect.Slice &&
+			f.Type().Elem().Kind() == reflect.Uint8 {
+			clear(f.Bytes())
+		}
+	}
+	*sk = slhdsa.PrivateKey{}
+}
+
 // GenerateKeyPair returns a new encoded key pair read from crypto/rand. The
 // private key must be kept secret and cleared after use.
 func (s SchemeSpec) GenerateKeyPair() (pub, priv []byte, err error) {
@@ -184,9 +200,7 @@ func (s SchemeSpec) GenerateKeyPair() (pub, priv []byte, err error) {
 		return pqcrypto.GenerateKey(s.AlgID, rand.Reader)
 	}
 	pk, sk, err := slhdsa.GenerateKey(rand.Reader, s.slhID)
-	defer func() {
-		sk = slhdsa.PrivateKey{}
-	}()
+	defer wipeSLHPrivateKey(&sk)
 	if err == nil {
 		pub, err = pk.MarshalBinary()
 	}
@@ -224,9 +238,9 @@ func (s SchemeSpec) Sign(priv, msg, ctx []byte, deterministic bool) ([]byte, err
 		defer func() {
 			sk = mldsa65.PrivateKey{}
 		}()
-		if err := sk.UnmarshalBinary(priv); err != nil {
-			return nil, fmt.Errorf("%w: %v", pqcrypto.ErrInvalidPrivateKey, err)
-		}
+		// Unpack directly from priv (length verified above) to avoid
+		// UnmarshalBinary's 4,032-byte intermediate stack copy.
+		sk.Unpack((*[mldsa65.PrivateKeySize]byte)(priv))
 		sig := make([]byte, mldsa65.SignatureSize)
 		if err := mldsa65.SignTo(&sk, msg, ctx, !deterministic, sig); err != nil {
 			clear(sig)
@@ -235,9 +249,7 @@ func (s SchemeSpec) Sign(priv, msg, ctx []byte, deterministic bool) ([]byte, err
 		return sig, nil
 	}
 	sk := slhdsa.PrivateKey{ID: s.slhID}
-	defer func() {
-		sk = slhdsa.PrivateKey{}
-	}()
+	defer wipeSLHPrivateKey(&sk)
 	if err := sk.UnmarshalBinary(priv); err != nil {
 		return nil, fmt.Errorf("%w: %v", pqcrypto.ErrInvalidPrivateKey, err)
 	}
@@ -311,9 +323,9 @@ func (s SchemeSpec) PublicKeyFromPrivate(priv []byte) ([]byte, error) {
 		defer func() {
 			sk = mldsa65.PrivateKey{}
 		}()
-		if err := sk.UnmarshalBinary(priv); err != nil {
-			return nil, err
-		}
+		// Unpack directly from priv (length verified above) to avoid
+		// UnmarshalBinary's 4,032-byte intermediate stack copy.
+		sk.Unpack((*[mldsa65.PrivateKeySize]byte)(priv))
 		pk, ok := sk.Public().(*mldsa65.PublicKey)
 		if !ok {
 			return nil, errors.New("unexpected ML-DSA-65 public key type")
@@ -321,9 +333,7 @@ func (s SchemeSpec) PublicKeyFromPrivate(priv []byte) ([]byte, error) {
 		return pk.Bytes(), nil
 	}
 	sk := slhdsa.PrivateKey{ID: s.slhID}
-	defer func() {
-		sk = slhdsa.PrivateKey{}
-	}()
+	defer wipeSLHPrivateKey(&sk)
 	if err := sk.UnmarshalBinary(priv); err != nil {
 		return nil, err
 	}

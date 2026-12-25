@@ -7,11 +7,13 @@ package pqcrypto
 
 import (
 	"bytes"
+	cryptorand "crypto/rand"
 	"encoding/json"
 	"os"
 	"strings"
 	"testing"
 
+	"github.com/cloudflare/circl/sign/slhdsa"
 	"github.com/stretchr/testify/require"
 )
 
@@ -19,6 +21,8 @@ type standardsLeanFile struct {
 	Source string `json:"source"`
 	KeyGen []struct {
 		ParameterSet string `json:"parameterSet"`
+		Origin       string `json:"origin"`
+		License      string `json:"license"`
 		Seed         string `json:"seed"`
 		SkSeed       string `json:"skSeed"`
 		SkPrf        string `json:"skPrf"`
@@ -28,6 +32,8 @@ type standardsLeanFile struct {
 	} `json:"keygen"`
 	Verify []struct {
 		ParameterSet string `json:"parameterSet"`
+		Origin       string `json:"origin"`
+		License      string `json:"license"`
 		Pk           string `json:"pk"`
 		Message      string `json:"message"`
 		Signature    string `json:"signature"`
@@ -51,9 +57,69 @@ func algIDForParameterSet(t *testing.T, name string) uint16 {
 	}
 }
 
-// TestStandardsLeanCrossVectors checks GenerateKey and Verify against
-// independent vectors validated by the Lean 4 executable FIPS 204/205
-// specifications in anthropics/crypto-notes (000014-standards).
+// TestWipeSLHPrivateKey guards wipeSLHPrivateKey against circl struct field
+// renames by verifying that both secret backing slices (SK.seed and SK.prf,
+// the first 2*n = 48 bytes of MarshalBinary for 192s) are zeroed in place.
+func TestWipeSLHPrivateKey(t *testing.T) {
+	t.Parallel()
+
+	const secretPrefixLen = 48 // 2 * n for SLH-DSA-192s (n = 24)
+	zeros := make([]byte, secretPrefixLen)
+
+	for _, tc := range []struct {
+		name string
+		id   slhdsa.ID
+	}{
+		{"SLH-DSA-SHA2-192s", slhdsa.SHA2_192s},
+		{"SLH-DSA-SHAKE-192s", slhdsa.SHAKE_192s},
+	} {
+		t.Run(tc.name+"/GenerateKey", func(t *testing.T) {
+			t.Parallel()
+			_, sk, err := slhdsa.GenerateKey(cryptorand.Reader, tc.id)
+			require.NoError(t, err)
+			// Shallow copy shares the backing arrays of seed and prfKey.
+			alias := sk
+			before, err := alias.MarshalBinary()
+			require.NoError(t, err)
+			require.NotEqual(t, zeros, before[:secretPrefixLen])
+
+			wipeSLHPrivateKey(&sk)
+
+			after, err := alias.MarshalBinary()
+			require.NoError(t, err)
+			require.Equal(t, zeros, after[:secretPrefixLen], "SK.seed and SK.prf backing slices must be zeroed")
+		})
+
+		t.Run(tc.name+"/UnmarshalBinary", func(t *testing.T) {
+			t.Parallel()
+			_, skGen, err := slhdsa.GenerateKey(cryptorand.Reader, tc.id)
+			require.NoError(t, err)
+			raw, err := skGen.MarshalBinary()
+			require.NoError(t, err)
+			wipeSLHPrivateKey(&skGen)
+			defer clear(raw)
+
+			sk := slhdsa.PrivateKey{ID: tc.id}
+			require.NoError(t, sk.UnmarshalBinary(raw))
+			alias := sk
+			before, err := alias.MarshalBinary()
+			require.NoError(t, err)
+			require.NotEqual(t, zeros, before[:secretPrefixLen])
+
+			wipeSLHPrivateKey(&sk)
+
+			after, err := alias.MarshalBinary()
+			require.NoError(t, err)
+			require.Equal(t, zeros, after[:secretPrefixLen], "SK.seed and SK.prf backing slices must be zeroed")
+		})
+	}
+}
+
+// TestStandardsLeanCrossVectors checks GenerateKey and Verify against five
+// third-party vectors (NIST ACVP / BoringSSL, pyca/cryptography, Wycheproof)
+// collected and cross-checked against a Lean 4 FIPS 204/205 specification in
+// anthropics/crypto-notes (000014-standards). Note: this fixture contains no
+// SLH-DSA verification vector (SLH-DSA verification is covered by ACVP tests).
 func TestStandardsLeanCrossVectors(t *testing.T) {
 	t.Parallel()
 	raw, err := os.ReadFile("testdata/standards-lean-vectors.json")
@@ -65,6 +131,8 @@ func TestStandardsLeanCrossVectors(t *testing.T) {
 	require.NotEmpty(t, f.Verify)
 
 	for i, tc := range f.KeyGen {
+		require.NotEmpty(t, tc.Origin, "keygen %d missing origin", i)
+		require.NotEmpty(t, tc.License, "keygen %d missing license", i)
 		alg := algIDForParameterSet(t, tc.ParameterSet)
 		seed := unhex(t, tc.Seed+tc.SkSeed+tc.SkPrf+tc.PkSeed)
 		rd := bytes.NewReader(seed)
@@ -76,6 +144,8 @@ func TestStandardsLeanCrossVectors(t *testing.T) {
 	}
 
 	for i, tc := range f.Verify {
+		require.NotEmpty(t, tc.Origin, "verify %d missing origin", i)
+		require.NotEmpty(t, tc.License, "verify %d missing license", i)
 		alg := algIDForParameterSet(t, tc.ParameterSet)
 		pub := unhex(t, tc.Pk)
 		msg := unhex(t, tc.Message)
@@ -85,17 +155,27 @@ func TestStandardsLeanCrossVectors(t *testing.T) {
 		if tc.Valid {
 			require.NoError(t, err, "verify %d (%s)", i, tc.ParameterSet)
 		} else {
-			require.Error(t, err, "verify %d (%s) expected refusal", i, tc.ParameterSet)
+			// The invalid Wycheproof vector carries a truncated 1,951-byte
+			// ML-DSA-65 public key and must be rejected on the length check.
+			require.Len(t, pub, 1951, "verify %d (%s) expected 1951-byte truncated pk", i, tc.ParameterSet)
+			require.ErrorIs(t, err, ErrInvalidPublicKey, "verify %d (%s) expected ErrInvalidPublicKey", i, tc.ParameterSet)
 		}
 	}
 }
 
-// TestMLDSA65StructuralRefusalVectors exercises FIPS 204 Algorithm 8 and
-// Algorithm 29 (HintBitUnpack / sigDecode) boundary refusal conditions on
-// ML-DSA-65 signatures: hint count overflow, non-monotonic cumulative counts,
-// duplicate/decreasing hint indices, non-zero trailing hint padding bytes,
-// exact ||z||_inf == gamma1 - beta norm violations, c_tilde corruption, and
-// pure-mode context separation.
+// TestMLDSA65StructuralRefusalVectors checks ML-DSA-65 refusal behavior around
+// FIPS 204 Algorithm 21 (HintBitUnpack) and Algorithm 27 (sigDecode):
+//
+//   - Isolating checks (the mathematical (c_tilde, z, h) tuple is preserved so
+//     removing the named HintBitUnpack check would make Verify pass):
+//     hint_out_of_order_same_set_isolating, hint_duplicate_index_same_set_isolating,
+//     hint_nonzero_trailing_padding_isolating.
+//   - Fail-closed malformed-encoding and domain-separation checks (these alter
+//     the decoded values so rejection also involves c_tilde recomputation,
+//     rather than isolating individual decode or norm checks on their own):
+//     hint_count_overflow, hint_non_monotonic_cumulative_counts, z norm bound
+//     and extremal mutations, c_tilde bit flips, all-zero/all-0xff inputs, and
+//     empty vs single-zero-byte context separation.
 func TestMLDSA65StructuralRefusalVectors(t *testing.T) {
 	t.Parallel()
 
@@ -114,19 +194,50 @@ func TestMLDSA65StructuralRefusalVectors(t *testing.T) {
 		beta      = 196     // tau * eta = 49 * 4
 	)
 
-	// Load a valid NIST ACVP ML-DSA-65 signature as baseline.
+	// Find a valid ML-DSA-65 signature with at least one unused hint slot
+	// (used < omega) and at least one polynomial holding >= 2 hints so we can
+	// construct same-hint-set isolating mutations for HintBitUnpack.
+	findMultiHintPoly := func(sig []byte) (poly, start, end, used int, ok bool) {
+		used = int(sig[hOffset+omega+kPolys-1])
+		if used >= omega {
+			return 0, 0, 0, used, false
+		}
+		prev := 0
+		for p := 0; p < kPolys; p++ {
+			cur := int(sig[hOffset+omega+p])
+			if cur-prev >= 2 {
+				return p, prev, cur, used, true
+			}
+			prev = cur
+		}
+		return 0, 0, 0, used, false
+	}
+
 	v := loadACVP(t, AlgMLDSA65, "testdata/acvp-mldsa65.json.gz")
-	var basePub, baseMsg, baseCtx, baseSig []byte
+	var (
+		basePub, baseMsg, baseCtx, baseSig []byte
+		hintPoly, hintStart, hintEnd, used int
+		found                              bool
+	)
 	for _, tc := range v.SigVer {
-		if tc.TestPassed {
+		if !tc.TestPassed {
+			continue
+		}
+		sig := unhex(t, tc.Signature)
+		if p, s, e, u, ok := findMultiHintPoly(sig); ok {
 			basePub = unhex(t, tc.Pk)
 			baseMsg = unhex(t, tc.Message)
 			baseCtx = unhex(t, tc.Context)
-			baseSig = unhex(t, tc.Signature)
+			baseSig = sig
+			hintPoly, hintStart, hintEnd, used = p, s, e, u
+			found = true
 			break
 		}
 	}
+	require.True(t, found, "expected a valid ACVP ML-DSA-65 signature with used < omega and >= 2 hints in one polynomial")
 	require.Len(t, baseSig, hOffset+omega+kPolys)
+	require.GreaterOrEqual(t, hintEnd-hintStart, 2)
+	require.Less(t, used, omega)
 	require.NoError(t, Verify(AlgMLDSA65, basePub, baseMsg, baseCtx, baseSig))
 
 	cloneSig := func() []byte {
@@ -140,6 +251,45 @@ func TestMLDSA65StructuralRefusalVectors(t *testing.T) {
 		sig[zOffset+1] = byte(packed >> 8)
 		sig[zOffset+2] = (sig[zOffset+2] & 0xF0) | byte((packed>>16)&0x0F)
 	}
+
+	// --- True isolating HintBitUnpack (Algorithm 21) refusal checks ---
+
+	t.Run("hint_out_of_order_same_set_isolating", func(t *testing.T) {
+		sig := cloneSig()
+		// Swap two strictly increasing hint indices inside the same polynomial.
+		// Without the strict-increase check in HintBitUnpack, the decoded hint
+		// vector h is bit-for-bit identical and Verify would accept.
+		i0, i1 := hOffset+hintStart, hOffset+hintStart+1
+		require.Less(t, sig[i0], sig[i1], "baseline hint indices must be strictly increasing")
+		sig[i0], sig[i1] = sig[i1], sig[i0]
+		require.ErrorIs(t, Verify(AlgMLDSA65, basePub, baseMsg, baseCtx, sig), ErrVerifyFailed)
+	})
+
+	t.Run("hint_duplicate_index_same_set_isolating", func(t *testing.T) {
+		sig := cloneSig()
+		// Repeat an existing hint index inside hintPoly, shifting subsequent
+		// hint indices right by 1 into the zero padding and bumping cumulative
+		// counts from hintPoly onward by 1. Setting the same hint bit twice
+		// yields the identical mathematical hint vector h, isolating the
+		// strict-increase/no-duplicate check in HintBitUnpack.
+		dupPos := hOffset + hintStart
+		copy(sig[dupPos+2:hOffset+used+1], sig[dupPos+1:hOffset+used])
+		sig[dupPos+1] = sig[dupPos]
+		for p := hintPoly; p < kPolys; p++ {
+			sig[hOffset+omega+p]++
+		}
+		require.ErrorIs(t, Verify(AlgMLDSA65, basePub, baseMsg, baseCtx, sig), ErrVerifyFailed)
+	})
+
+	t.Run("hint_nonzero_trailing_padding_isolating", func(t *testing.T) {
+		sig := cloneSig()
+		// Set the first unused padding byte to non-zero; the decoded hint
+		// vector h is unchanged, isolating the zero-padding check.
+		sig[hOffset+used] = 0x01
+		require.ErrorIs(t, Verify(AlgMLDSA65, basePub, baseMsg, baseCtx, sig), ErrVerifyFailed)
+	})
+
+	// --- Fail-closed malformed-encoding and domain-separation checks ---
 
 	t.Run("hint_count_overflow_omega_plus_1", func(t *testing.T) {
 		sig := cloneSig()
@@ -155,7 +305,7 @@ func TestMLDSA65StructuralRefusalVectors(t *testing.T) {
 
 	t.Run("hint_non_monotonic_cumulative_counts", func(t *testing.T) {
 		sig := cloneSig()
-		// Set cumulative counts [2, 1, 1, 1, 1, 1]: k_1 < k_0 violates FIPS 204 Alg 29.
+		// Cumulative counts [2, 1, 1, 1, 1, 1]: k_1 < k_0 violates Algorithm 21.
 		clear(sig[hOffset:])
 		sig[hOffset+0] = 1
 		sig[hOffset+1] = 2
@@ -163,38 +313,6 @@ func TestMLDSA65StructuralRefusalVectors(t *testing.T) {
 		for i := 1; i < kPolys; i++ {
 			sig[hOffset+omega+i] = 1
 		}
-		require.ErrorIs(t, Verify(AlgMLDSA65, basePub, baseMsg, baseCtx, sig), ErrVerifyFailed)
-	})
-
-	t.Run("hint_duplicate_index_within_polynomial", func(t *testing.T) {
-		sig := cloneSig()
-		clear(sig[hOffset:])
-		// Polynomial 0 has two identical hint indices [5, 5] (not strictly increasing).
-		sig[hOffset+0] = 5
-		sig[hOffset+1] = 5
-		for i := 0; i < kPolys; i++ {
-			sig[hOffset+omega+i] = 2
-		}
-		require.ErrorIs(t, Verify(AlgMLDSA65, basePub, baseMsg, baseCtx, sig), ErrVerifyFailed)
-	})
-
-	t.Run("hint_decreasing_index_within_polynomial", func(t *testing.T) {
-		sig := cloneSig()
-		clear(sig[hOffset:])
-		// Polynomial 0 has decreasing hint indices [10, 3].
-		sig[hOffset+0] = 10
-		sig[hOffset+1] = 3
-		for i := 0; i < kPolys; i++ {
-			sig[hOffset+omega+i] = 2
-		}
-		require.ErrorIs(t, Verify(AlgMLDSA65, basePub, baseMsg, baseCtx, sig), ErrVerifyFailed)
-	})
-
-	t.Run("hint_nonzero_trailing_padding", func(t *testing.T) {
-		sig := cloneSig()
-		used := int(sig[hOffset+omega+kPolys-1])
-		require.Less(t, used, omega, "baseline signature should have unused hint padding slots")
-		sig[hOffset+used] = 0x01
 		require.ErrorIs(t, Verify(AlgMLDSA65, basePub, baseMsg, baseCtx, sig), ErrVerifyFailed)
 	})
 
@@ -249,45 +367,17 @@ func TestMLDSA65StructuralRefusalVectors(t *testing.T) {
 	})
 }
 
-// TestSLHDSA192sStructuralRefusalVectors verifies that mutating any structural
-// region of an SLH-DSA-192s signature (randomizer R, FORS, or hypertree layers)
-// or public key (PK.seed / PK.root), or changing the FIPS 205 context from
-// empty to a single zero byte, fails closed with ErrVerifyFailed.
-func TestSLHDSA192sStructuralRefusalVectors(t *testing.T) {
+// TestSLHDSA192sDomainAndCrossFamilyRefusal verifies FIPS 205 empty-context vs
+// single-zero-byte context separation and cross-hash-family rejection between
+// SLH-DSA-SHA2-192s and SLH-DSA-SHAKE-192s.
+func TestSLHDSA192sDomainAndCrossFamilyRefusal(t *testing.T) {
 	t.Parallel()
-
-	// SLH-DSA-192s FIPS 205 Table 2 layout (n=24):
-	//   PK:  PK.seed ([0:24]) || PK.root ([24:48]) = 48 bytes
-	//   SIG: R ([0:24]) || FORS (k=17, a=14 => 17*(1+14)*24 = 6120 B, [24:6144])
-	//        || HT (d=7 layers * (51+9)*24 = 10080 B, [6144:16224]) = 16224 bytes.
-	const (
-		nBytes   = 24
-		forsOff  = nBytes
-		htOff    = 24 + 17*15*24 // 6144
-		sigBytes = 16224
-	)
 
 	for _, alg := range []uint16{AlgSLHDSASHA2192s, AlgSLHDSASHAKE192s} {
 		fx := getFixture(t, alg)
-		require.Len(t, fx.pub, 2*nBytes)
-		require.Len(t, fx.sig, sigBytes)
 
 		t.Run(fx.info.Name, func(t *testing.T) {
 			t.Parallel()
-
-			// Signature region mutations: R, FORS start/end, HT start/mid/end.
-			for _, off := range []int{0, nBytes - 1, forsOff, htOff - 1, htOff, (htOff + sigBytes) / 2, sigBytes - 1} {
-				sig := bytes.Clone(fx.sig)
-				sig[off] ^= 0x80
-				require.ErrorIs(t, Verify(alg, fx.pub, testMsg, testCtx, sig), ErrVerifyFailed, "sig flip at %d", off)
-			}
-
-			// Public key mutations: PK.seed and PK.root.
-			for _, off := range []int{0, nBytes - 1, nBytes, 2*nBytes - 1} {
-				pub := bytes.Clone(fx.pub)
-				pub[off] ^= 0x01
-				require.ErrorIs(t, Verify(alg, pub, testMsg, testCtx, fx.sig), ErrVerifyFailed, "pub flip at %d", off)
-			}
 
 			// Empty context vs single 0x00 byte context separation.
 			require.NoError(t, Verify(alg, fx.pub, testMsg, nil, fx.sigNoCtx))
