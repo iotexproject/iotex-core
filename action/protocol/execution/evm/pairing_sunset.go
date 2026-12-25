@@ -6,9 +6,15 @@
 package evm
 
 import (
+	"math/big"
+	"slices"
+	"time"
+
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/pkg/errors"
+
+	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 )
 
 // ErrPairingPrecompileDisabled is returned by every call to a BN254 or
@@ -41,6 +47,39 @@ func IsPairingPrecompile(addr common.Address) bool {
 		}
 	}
 	return false
+}
+
+// precompileActiveAtHeight reports whether addr is present in geth's
+// vm.ActivePrecompiles(rules) for g at height (before any sunset override).
+func precompileActiveAtHeight(addr common.Address, g genesis.Blockchain, height uint64) bool {
+	zero := time.Unix(0, 0)
+	chainCfg, err := getChainConfig(g, height, 0, func(forkHeight uint64) (*time.Time, error) {
+		if forkHeight > height {
+			return nil, nil
+		}
+		return &zero, nil
+	})
+	if err != nil {
+		return false
+	}
+	rules := chainCfg.Rules(new(big.Int).SetUint64(height), g.IsSumatra(height), 1)
+	return slices.Contains(vm.ActivePrecompiles(rules), addr)
+}
+
+// IsPairingPrecompileAtHeight reports whether addr is a BN254 or BLS12-381
+// precompile that is active at height under g (before sunset), derived from
+// geth's vm.ActivePrecompiles(rules). BN254 (0x06-0x08) activates at Greenland
+// (Byzantium) and BLS12-381 (0x0b-0x11) activates at Yap (Prague).
+func IsPairingPrecompileAtHeight(addr common.Address, g genesis.Blockchain, height uint64) bool {
+	return IsPairingPrecompile(addr) && precompileActiveAtHeight(addr, g, height)
+}
+
+// IsKZGPrecompileAtHeight reports whether addr is the EIP-4844 KZG point
+// evaluation precompile (0x0a) and is active at height under g (before sunset),
+// derived from geth's vm.ActivePrecompiles(rules). KZG activates at Vanuatu
+// (Cancun).
+func IsKZGPrecompileAtHeight(addr common.Address, g genesis.Blockchain, height uint64) bool {
+	return addr == kzgPrecompileAddr && precompileActiveAtHeight(addr, g, height)
 }
 
 // disabledPairingPrecompile occupies a BN254 or BLS12-381 precompile address

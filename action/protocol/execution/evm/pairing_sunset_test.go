@@ -421,3 +421,79 @@ func TestTraceEVMPairingSunset(t *testing.T) {
 		}
 	}
 }
+
+func TestPrecompileActiveAtHeight(t *testing.T) {
+	g := genesis.TestDefault()
+	g.GreenlandBlockHeight = 10
+	g.IcelandBlockHeight = 12
+	g.OkhotskBlockHeight = 14
+	g.RedseaBlockHeight = 16
+	g.SumatraBlockHeight = 20
+	g.VanuatuBlockHeight = 20
+	g.YapBlockHeight = 30
+
+	bn254 := _pairingPrecompileAddrs[:3]
+	bls12381 := _pairingPrecompileAddrs[3:]
+	nonSunset := []common.Address{
+		common.BytesToAddress([]byte{0x01}),
+		common.BytesToAddress([]byte{0x05}),
+		common.BytesToAddress([]byte{0x09}),
+		common.BytesToAddress([]byte{0x12}),
+		_scryptAddress,
+	}
+
+	cases := []struct {
+		name      string
+		height    uint64
+		wantBN254 bool
+		wantKZG   bool
+		wantBLS   bool
+	}{
+		{"pre_greenland", 9, false, false, false},
+		{"greenland", 10, true, false, false},
+		{"pre_vanuatu", 19, true, false, false},
+		{"vanuatu", 20, true, true, false},
+		{"pre_yap", 29, true, true, false},
+		{"yap", 30, true, true, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := require.New(t)
+			ctx := pairingSunsetCtx(g, tc.height)
+			chainCfg, err := NewChainConfig(ctx)
+			r.NoError(err)
+			blkCtx := protocol.MustGetBlockCtx(ctx)
+			rules := chainCfg.Rules(new(big.Int).SetUint64(tc.height), g.IsSumatra(tc.height), uint64(blkCtx.BlockTimeStamp.Unix()))
+			active := vm.ActivePrecompiles(rules)
+
+			for _, addr := range bn254 {
+				r.Equal(tc.wantBN254, IsPairingPrecompileAtHeight(addr, g.Blockchain, tc.height), addr.Hex())
+				r.Equal(tc.wantBN254, containsAddr(active, addr), addr.Hex())
+				r.False(IsKZGPrecompileAtHeight(addr, g.Blockchain, tc.height), addr.Hex())
+			}
+			r.Equal(tc.wantKZG, IsKZGPrecompileAtHeight(kzgPrecompileAddr, g.Blockchain, tc.height))
+			r.Equal(tc.wantKZG, containsAddr(active, kzgPrecompileAddr))
+			r.False(IsPairingPrecompileAtHeight(kzgPrecompileAddr, g.Blockchain, tc.height))
+
+			for _, addr := range bls12381 {
+				r.Equal(tc.wantBLS, IsPairingPrecompileAtHeight(addr, g.Blockchain, tc.height), addr.Hex())
+				r.Equal(tc.wantBLS, containsAddr(active, addr), addr.Hex())
+				r.False(IsKZGPrecompileAtHeight(addr, g.Blockchain, tc.height), addr.Hex())
+			}
+			for _, addr := range nonSunset {
+				r.False(IsPairingPrecompileAtHeight(addr, g.Blockchain, tc.height), addr.Hex())
+				r.False(IsKZGPrecompileAtHeight(addr, g.Blockchain, tc.height), addr.Hex())
+			}
+		})
+	}
+}
+
+func containsAddr(addrs []common.Address, target common.Address) bool {
+	for _, a := range addrs {
+		if a == target {
+			return true
+		}
+	}
+	return false
+}
