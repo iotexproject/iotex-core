@@ -1,0 +1,25 @@
+[Unit]
+Description=IoTeX BunkerNet v2 Hub + Subnets + Sidecar Relayer + Telemetry API
+Documentation=https://github.com/iotexproject/iotex-core
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bunkernet
+Group=bunkernet
+WorkingDirectory=/var/lib/bunkernet
+EnvironmentFile=-/etc/bunkernet/stack.env
+ExecStart=/usr/local/bin/bunkernet-stack
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65535
+NoNewPrivileges=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/bunkernet
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=bunkernet-stack
+
+[Install]
+WantedBy=multi-user.target

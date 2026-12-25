@@ -1,0 +1,269 @@
+// Copyright (c) 2026 IoTeX Foundation
+// This source code is provided 'as is' and no warranties are given as to title or non-infringement, merchantability
+// or fitness for purpose and, to the extent permitted by law, all liability for your use of the code is disclaimed.
+// This source code is governed by Apache License 2.0 that can be found in the LICENSE file.
+
+// bunkernet-stack runs the complete persistent IoTeX BunkerNet v2 stack:
+//   - BunkerNet Hub (ChainID=3, EVMNetworkID=4691, JSON-RPC :8545, gRPC :14014)
+//   - Subnet 0x9001 CompactMQ-GF256 (ChainID=3001, EVMNetworkID=46911, JSON-RPC :8555 + Unix Sidecar)
+//   - Subnet 0x9002 Alice-WOTS-Quorum (ChainID=3002, EVMNetworkID=46912, JSON-RPC :8565 + Unix Sidecar)
+//   - Idempotent Day-1 contract/cipher/subnet/PQ-ICM bootstrap
+//   - Continuous background Sidecar-signed VerifyQC checkpoint relayer
+//   - Live HTTP telemetry, faucet, sponsored relayer, and CORS JSON-RPC proxy (:8080)
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"math/big"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+
+	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet/subnet"
+	"github.com/iotexproject/iotex-core/v2/pkg/unit"
+)
+
+type stackConfig struct {
+	DataDir            string
+	HubRPCPort         int
+	HubGRPCPort        int
+	Subnet9001RPCPort  int
+	Subnet9002RPCPort  int
+	APIPort            int
+	BlockInterval      time.Duration
+	CheckpointInterval time.Duration
+	PublicHost         string
+	PublicBaseURL      string
+}
+
+type bunkerStack struct {
+	cfg       stackConfig
+	startedAt time.Time
+
+	keys  *RuntimeKeys
+	state *StateStore
+
+	hub        *runningChain
+	subnet9001 *runningChain
+	subnet9002 *runningChain
+
+	cmqPlugin    *subnet.CompactMQPlugin
+	alicePlugin  *subnet.WOTSQuorumPlugin
+	bobPlugin    *subnet.WOTSQuorumPlugin
+	canaryPlugin *subnet.CanaryWeakPlugin
+	sidecarKeys  *sidecarCache
+
+	cmqSrv       *subnet.SidecarServer
+	cmqSidecar   *subnet.SidecarClient
+	aliceSrv     *subnet.SidecarServer
+	aliceSidecar *subnet.SidecarClient
+
+	deployerMu sync.Mutex
+	faucetTxMu sync.Mutex
+	relayTxMu  sync.Mutex
+
+	api *apiServer
+}
+
+func envString(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func envInt(key string, def int) int {
+	if v := os.Getenv(key); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			return n
+		}
+	}
+	return def
+}
+
+func envDuration(key string, def time.Duration) time.Duration {
+	if v := os.Getenv(key); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			return d
+		}
+	}
+	return def
+}
+
+func main() {
+	var cfg stackConfig
+	flag.StringVar(&cfg.DataDir, "data-dir", envString("BUNKERNET_DATA_DIR", "/var/lib/bunkernet"), "Persistent data directory for chain DBs, keys, sockets, and state")
+	flag.IntVar(&cfg.HubRPCPort, "hub-rpc-port", envInt("BUNKERNET_HUB_RPC_PORT", 8545), "Hub HTTP JSON-RPC port")
+	flag.IntVar(&cfg.HubGRPCPort, "hub-grpc-port", envInt("BUNKERNET_HUB_GRPC_PORT", 14014), "Hub gRPC port")
+	flag.IntVar(&cfg.Subnet9001RPCPort, "subnet-9001-rpc-port", envInt("BUNKERNET_SUBNET_9001_RPC_PORT", 8555), "Subnet 0x9001 HTTP JSON-RPC port")
+	flag.IntVar(&cfg.Subnet9002RPCPort, "subnet-9002-rpc-port", envInt("BUNKERNET_SUBNET_9002_RPC_PORT", 8565), "Subnet 0x9002 HTTP JSON-RPC port")
+	flag.IntVar(&cfg.APIPort, "api-port", envInt("BUNKERNET_API_PORT", 8080), "Live Telemetry/Faucet/Relayer HTTP API port")
+	flag.DurationVar(&cfg.BlockInterval, "block-interval", envDuration("BUNKERNET_BLOCK_INTERVAL", 2500*time.Millisecond), "Block production interval for Hub and Subnets")
+	flag.DurationVar(&cfg.CheckpointInterval, "checkpoint-interval", envDuration("BUNKERNET_CHECKPOINT_INTERVAL", 20*time.Second), "Background Sidecar checkpoint relayer interval")
+	flag.StringVar(&cfg.PublicHost, "public-host", envString("BUNKERNET_PUBLIC_HOST", ""), "Optional public hostname or IP reported in /api/network rpcUrls")
+	flag.StringVar(&cfg.PublicBaseURL, "public-base-url", envString("BUNKERNET_PUBLIC_BASE_URL", ""), "Optional public HTTPS/HTTP base URL (e.g. https://rpc.bunkerpq.ai) reported in /api/network rpcUrls")
+	flag.Parse()
+
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+	log.Printf("[bunkernet-stack] starting (data-dir=%s hub=:%d/%d s9001=:%d s9002=:%d api=:%d block=%s checkpoint=%s)",
+		cfg.DataDir, cfg.HubRPCPort, cfg.HubGRPCPort, cfg.Subnet9001RPCPort, cfg.Subnet9002RPCPort, cfg.APIPort, cfg.BlockInterval, cfg.CheckpointInterval)
+
+	if err := run(cfg); err != nil {
+		log.Fatalf("[bunkernet-stack] fatal: %v", err)
+	}
+}
+
+func run(cfg stackConfig) error {
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	rk, err := loadOrCreateKeys(cfg.DataDir)
+	if err != nil {
+		return fmt.Errorf("load keys: %w", err)
+	}
+	st, err := loadStateStore(cfg.DataDir)
+	if err != nil {
+		return fmt.Errorf("load state: %w", err)
+	}
+
+	log.Printf("[keys] Deployer=%s Faucet=%s Relayer=%s Alice=%s Bob=%s Carol=%s",
+		rk.DeployerAddr.Hex(), rk.FaucetAddr.Hex(), rk.RelayerAddr.Hex(),
+		rk.AliceAddr.Hex(), rk.BobAddr.Hex(), rk.CarolAddr.Hex())
+
+	cmqPlugin := subnet.NewCompactMQPlugin("CompactMQ-GF256", 3, 4)
+	alicePlugin := subnet.NewWOTSQuorumPlugin("Alice-WOTS-Quorum", 3, 4)
+	alicePlugin.XMSSHeight = aliceXMSSHeight
+	bobPlugin := subnet.NewWOTSQuorumPlugin("Bob-WOTS-Quorum", 3, 4)
+	bobPlugin.XMSSHeight = bobXMSSHeight
+	canaryPlugin := subnet.NewCanaryWeakPlugin("Canary-Trunc16-RedTeam", 3, 4)
+
+	scKeys, err := loadOrGenerateSidecarKeys(cfg.DataDir, rk, cmqPlugin, alicePlugin, bobPlugin, canaryPlugin)
+	if err != nil {
+		return fmt.Errorf("sidecar keys: %w", err)
+	}
+
+	sockDir := filepath.Join(cfg.DataDir, "sockets")
+	if err := os.MkdirAll(sockDir, 0o700); err != nil {
+		return fmt.Errorf("mkdir sockets: %w", err)
+	}
+	cmqSock := filepath.Join(sockDir, "subnet-9001-compactmq.sock")
+	cmqSrv, err := subnet.StartSidecarServer(cmqSock, cmqPlugin, scKeys.CMQ)
+	if err != nil {
+		return fmt.Errorf("start 0x9001 sidecar: %w", err)
+	}
+	defer cmqSrv.Close()
+
+	aliceSock := filepath.Join(sockDir, "subnet-9002-alice-wots.sock")
+	aliceSrv, err := subnet.StartSidecarServer(aliceSock, alicePlugin, scKeys.Alice)
+	if err != nil {
+		return fmt.Errorf("start 0x9002 sidecar: %w", err)
+	}
+	defer aliceSrv.Close()
+	log.Printf("[sidecar] Unix-socket PQ consensus sidecars active: %s, %s", cmqSock, aliceSock)
+
+	// Genesis allocations (consistent across restarts because keys.json is persisted).
+	hubFunds := map[common.Address]*big.Int{
+		rk.DeployerAddr: unit.ConvertIotxToRau(10_000_000),
+		rk.FaucetAddr:   unit.ConvertIotxToRau(10_000_000),
+		rk.RelayerAddr:  unit.ConvertIotxToRau(1_000_000),
+		rk.AliceAddr:    unit.ConvertIotxToRau(10_000),
+		rk.BobAddr:      unit.ConvertIotxToRau(10_000),
+		rk.CarolAddr:    unit.ConvertIotxToRau(10_000),
+	}
+	subnetFunds := map[common.Address]*big.Int{
+		rk.DeployerAddr: unit.ConvertIotxToRau(10_000_000),
+		rk.FaucetAddr:   unit.ConvertIotxToRau(10_000_000),
+		rk.AliceAddr:    unit.ConvertIotxToRau(10_000),
+		rk.BobAddr:      unit.ConvertIotxToRau(10_000),
+	}
+
+	hubChain, err := startPersistentChain(ctx, cfg.DataDir, chainSpec{
+		Name:          "BunkerNet-Hub",
+		DirName:       "hub",
+		NativeChainID: 3,
+		EVMChainID:    4691,
+		HTTPPort:      cfg.HubRPCPort,
+		GRPCPort:      cfg.HubGRPCPort,
+		P2PPort:       46891,
+	}, hubFunds, cfg.BlockInterval)
+	if err != nil {
+		return fmt.Errorf("start Hub: %w", err)
+	}
+	defer hubChain.Stop()
+	log.Printf("[chain] Hub ONLINE on :%d (gRPC :%d, chainId=%s)", cfg.HubRPCPort, cfg.HubGRPCPort, hubChain.client.ChainID)
+
+	s9001Chain, err := startPersistentChain(ctx, cfg.DataDir, chainSpec{
+		Name:          "Subnet-9001-CompactMQ",
+		DirName:       "subnet-9001",
+		NativeChainID: 3001,
+		EVMChainID:    46911,
+		HTTPPort:      cfg.Subnet9001RPCPort,
+		GRPCPort:      0,
+		P2PPort:       46892,
+	}, subnetFunds, cfg.BlockInterval)
+	if err != nil {
+		return fmt.Errorf("start Subnet 0x9001: %w", err)
+	}
+	defer s9001Chain.Stop()
+	log.Printf("[chain] Subnet 0x9001 ONLINE on :%d (chainId=%s)", cfg.Subnet9001RPCPort, s9001Chain.client.ChainID)
+
+	s9002Chain, err := startPersistentChain(ctx, cfg.DataDir, chainSpec{
+		Name:          "Subnet-9002-Alice-WOTS",
+		DirName:       "subnet-9002",
+		NativeChainID: 3002,
+		EVMChainID:    46912,
+		HTTPPort:      cfg.Subnet9002RPCPort,
+		GRPCPort:      0,
+		P2PPort:       46893,
+	}, subnetFunds, cfg.BlockInterval)
+	if err != nil {
+		return fmt.Errorf("start Subnet 0x9002: %w", err)
+	}
+	defer s9002Chain.Stop()
+	log.Printf("[chain] Subnet 0x9002 ONLINE on :%d (chainId=%s)", cfg.Subnet9002RPCPort, s9002Chain.client.ChainID)
+
+	stack := &bunkerStack{
+		cfg:          cfg,
+		startedAt:    time.Now(),
+		keys:         rk,
+		state:        st,
+		hub:          hubChain,
+		subnet9001:   s9001Chain,
+		subnet9002:   s9002Chain,
+		cmqPlugin:    cmqPlugin,
+		alicePlugin:  alicePlugin,
+		bobPlugin:    bobPlugin,
+		canaryPlugin: canaryPlugin,
+		sidecarKeys:  scKeys,
+		cmqSrv:       cmqSrv,
+		cmqSidecar:   subnet.DialSidecar(cmqSock),
+		aliceSrv:     aliceSrv,
+		aliceSidecar: subnet.DialSidecar(aliceSock),
+	}
+
+	// Start API server immediately so /api/health responds even during first-boot bootstrap.
+	stack.api = newAPIServer(stack)
+	stack.api.Start()
+	defer stack.api.Stop()
+
+	// Run idempotent bootstrap (skips on restarts if already bootstrapped on-disk).
+	if err := stack.bootstrapIfNeeded(ctx); err != nil {
+		return fmt.Errorf("bootstrap: %w", err)
+	}
+
+	// Launch continuous background Sidecar-signed checkpoint relayer.
+	go stack.startRelayerLoop(ctx)
+
+	<-ctx.Done()
+	log.Printf("[bunkernet-stack] shutdown signal received; draining cleanly...")
+	return nil
+}
