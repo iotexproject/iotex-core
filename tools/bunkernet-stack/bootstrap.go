@@ -814,12 +814,12 @@ func (s *bunkerStack) bootstrapIfNeeded(ctx context.Context) error {
 
 		vaultIdx := uint64(0)
 		for _, pv := range pendingVaults {
-			anchorHdr, err := hub.Eth.HeaderByNumber(ctx, new(big.Int).SetUint64(pv.anchor))
+			anchorHash, err := fetchRawBlockHash(ctx, hub, pv.anchor)
 			if err != nil {
 				log.Printf("[bootstrap] warn: fetch anchor block #%d for %s: %v", pv.anchor, pv.name, err)
 				continue
 			}
-			da, db := bunkernet.SelfTestDigests(hubChainID.Uint64(), pv.schemeID, anchorHdr.Hash(), pv.pk)
+			da, db := bunkernet.SelfTestDigests(hubChainID.Uint64(), pv.schemeID, anchorHash, pv.pk)
 			sigA, sigB, err := pv.signPairFn(da, db)
 			if err != nil {
 				log.Printf("[bootstrap] warn: sign self-tests for %s: %v", pv.name, err)
@@ -879,6 +879,19 @@ func (s *bunkerStack) bootstrapIfNeeded(ctx context.Context) error {
 
 	log.Printf("[bootstrap] BunkerNet v2 bootstrap COMPLETE! State persisted to %s/state.json", s.cfg.DataDir)
 	return nil
+}
+
+func fetchRawBlockHash(ctx context.Context, client *subnet.RPCClient, height uint64) (common.Hash, error) {
+	var blk struct {
+		Hash common.Hash `json:"hash"`
+	}
+	if err := client.Raw.CallContext(ctx, &blk, "eth_getBlockByNumber", fmt.Sprintf("0x%x", height), false); err != nil {
+		return common.Hash{}, err
+	}
+	if blk.Hash == (common.Hash{}) {
+		return common.Hash{}, fmt.Errorf("empty block hash for height %d", height)
+	}
+	return blk.Hash, nil
 }
 
 func signViaSidecar(ctx context.Context, sc *subnet.SidecarClient, hdr subnet.CheckpointHeader, vals []uint16) ([]byte, error) {

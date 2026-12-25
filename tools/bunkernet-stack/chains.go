@@ -119,7 +119,9 @@ func startPersistentChain(
 	cfg.Chain.BloomfilterIndexDBPath = filepath.Join(dbDir, "bloomfilter.db")
 	cfg.Chain.CandidateIndexDBPath = filepath.Join(dbDir, "candidate.db")
 	cfg.Chain.BlobStoreDBPath = filepath.Join(dbDir, "blob.db")
-	cfg.Chain.HistoryIndexPath = filepath.Join(dbDir, "history.db")
+	// Leave HistoryIndexPath empty so StateDB uses the standard trie backend
+	// (the deprecated erigon archive path skips storage writes on codeless precompile addresses).
+	cfg.Chain.HistoryIndexPath = ""
 	cfg.DB.DbPath = filepath.Join(dbDir, "state.db")
 	cfg.System.SystemLogDBPath = filepath.Join(dbDir, "systemlog.db")
 	cfg.Consensus.RollDPoS.ConsensusDBPath = filepath.Join(dbDir, "consensus.db")
