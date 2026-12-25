@@ -270,3 +270,10 @@ func TestSealedEnvelopeCopyCaches(t *testing.T) {
 		})
 	}
 }
+
+func TestSealedEnvelopeSenderAddressNilPubkey(t *testing.T) {
+	req := require.New(t)
+	selp := &SealedEnvelope{}
+	req.Nil(selp.SrcPubkey())
+	req.Nil(selp.SenderAddress())
+}
