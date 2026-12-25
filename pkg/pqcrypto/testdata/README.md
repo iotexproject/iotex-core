@@ -44,3 +44,25 @@ git clone https://github.com/usnistgov/ACVP-Server
 git -C ACVP-Server checkout 112690e8484dba7077709a05b1f3af58ddefdd5d
 go run gen_acvp.go ACVP-Server/gen-val/json-files
 ```
+
+## Independent Lean-4-checked third-party vectors (`standards-lean-vectors.json`)
+
+`standards-lean-vectors.json` holds five compact third-party test vectors
+collected by `anthropics/crypto-notes` at commit
+`a9d52cd52f439085d5bcb306a8c318cd258878e9` (`notes/000014-standards`), where
+they were cross-checked against an independent executable Lean 4 specification
+of FIPS 204 and FIPS 205. These vectors originate from third-party test suites
+and retain their respective upstream licenses:
+
+| Count | Case | Parameter set | Upstream origin | License |
+|---:|---|---|---|---|
+| 1 | `keygen` | `ML-DSA-65` | NIST ACVP via BoringSSL | Apache-2.0 |
+| 2 | `keygen` | `SLH-DSA-SHA2-192s` | NIST ACVP | Public Domain (NIST) |
+| 1 | `verify` (valid) | `ML-DSA-65` | `pyca/cryptography` (`cryptography_vectors`) | Apache-2.0 OR BSD-3-Clause |
+| 1 | `verify` (invalid, 1,951-byte pk) | `ML-DSA-65` | Wycheproof | Apache-2.0 |
+
+There is **no SLH-DSA verification vector** in this fixture (SLH-DSA
+verification vectors are covered by the ACVP bundles above).
+`TestStandardsLeanCrossVectors` checks `GenerateKey` and `Verify` against this
+fixture, including asserting `ErrInvalidPublicKey` on the 1,951-byte Wycheproof
+public key.
