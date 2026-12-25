@@ -139,6 +139,10 @@ contract IoTeXPQAccountFactory {
         bytes32 userSalt
     ) external returns (address account) {
         bytes32 salt = singleSalt(algID, keccak256(pk), userSalt);
+        account = _computeAddress(salt);
+        if (account.code.length > 0) {
+            return account;
+        }
         IoTeXPQAccount.KeySpec memory emptyKey;
         IoTeXPQAccount inst = new IoTeXPQAccount{salt: salt}(
             proofVerifier,
@@ -174,6 +178,10 @@ contract IoTeXPQAccountFactory {
             lockHybridPolicy,
             userSalt
         );
+        account = _computeAddress(salt);
+        if (account.code.length > 0) {
+            return account;
+        }
         IoTeXPQAccount.KeySpec memory emptyKey;
         IoTeXPQAccount inst = new IoTeXPQAccount{salt: salt}(
             proofVerifier,

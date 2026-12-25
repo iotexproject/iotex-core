@@ -156,6 +156,9 @@ contract IoTeXPQAccount {
 
     modifier onlyFactoryNative() {
         if (address(this) != SELF || msg.sender != deployer) revert OnlyFactory();
+        if (proofVerifier == address(0) || frameOps == address(0)) {
+            revert FrameValidationNotConfigured();
+        }
         _;
     }
 
@@ -475,6 +478,7 @@ contract IoTeXPQAccount {
         if (!PQVerifierLib.isHybridLatticeScheme(primaryAlgID)) revert InvalidAlgorithm();
         if (_isAlgorithmDisabled(primaryAlgID)) revert AlgorithmDisabled();
         if (!PQVerifierLib.isRotatableHashAnchor(secondaryAlgID)) revert AnchorRequired();
+        if (_isAlgorithmDisabled(secondaryAlgID)) revert AlgorithmDisabled();
         if (block.number > deadlineBlock) revert ExpiredDeadline();
 
         bytes32 pkHash1 = keccak256(primaryPk);
@@ -577,6 +581,7 @@ contract IoTeXPQAccount {
         if (!PQVerifierLib.isHybridLatticeScheme(newPrimaryAlgID)) revert InvalidAlgorithm();
         if (_isAlgorithmDisabled(newPrimaryAlgID)) revert AlgorithmDisabled();
         if (!PQVerifierLib.isRotatableHashAnchor(newSecondaryAlgID)) revert AnchorRequired();
+        if (_isAlgorithmDisabled(newSecondaryAlgID)) revert AlgorithmDisabled();
         if (block.number > deadlineBlock) revert ExpiredDeadline();
         if (keccak256(currentPk) != s.primaryPubKeyHash) revert PublicKeyMismatch();
 
@@ -692,6 +697,7 @@ contract IoTeXPQAccount {
         if (!PQVerifierLib.isHybridLatticeScheme(newPrimary.algID)) revert InvalidAlgorithm();
         if (_isAlgorithmDisabled(newPrimary.algID)) revert AlgorithmDisabled();
         if (!PQVerifierLib.isRotatableHashAnchor(newSecondary.algID)) revert AnchorRequired();
+        if (_isAlgorithmDisabled(newSecondary.algID)) revert AlgorithmDisabled();
         if (block.number > deadlineBlock) revert ExpiredDeadline();
         if (keccak256(currentPrimaryPk) != s.primaryPubKeyHash) revert PublicKeyMismatch();
         if (keccak256(currentSecondaryPk) != s.secondaryPubKeyHash) revert PublicKeyMismatch();
@@ -759,6 +765,7 @@ contract IoTeXPQAccount {
         if (s.primaryAlgID == 0) revert NotInitialized();
         if (s.secondaryAlgID == 0) revert HybridSchemeExpected();
         if (!_isAlgorithmDisabled(s.primaryAlgID)) revert AlgorithmNotDisabled();
+        if (_isAlgorithmDisabled(s.secondaryAlgID)) revert AlgorithmDisabled();
         if (block.number > deadlineBlock) revert ExpiredDeadline();
         if (keccak256(currentSecondaryPk) != s.secondaryPubKeyHash) revert PublicKeyMismatch();
 
@@ -784,6 +791,7 @@ contract IoTeXPQAccount {
                 revert AlgorithmNotDisabled();
             }
             if (!PQVerifierLib.isRotatableHashAnchor(newPrimary.algID)) revert AnchorRequired();
+            if (_isAlgorithmDisabled(newPrimary.algID)) revert AlgorithmDisabled();
             if (lockHybridPolicy || newSecondary.pubKey.length != 0 || newSecondaryPopSig.length != 0) {
                 revert InvalidAlgorithm();
             }
@@ -794,6 +802,7 @@ contract IoTeXPQAccount {
             if (!PQVerifierLib.isHybridLatticeScheme(newPrimary.algID)) revert InvalidAlgorithm();
             if (_isAlgorithmDisabled(newPrimary.algID)) revert AlgorithmDisabled();
             if (!PQVerifierLib.isRotatableHashAnchor(newSecondary.algID)) revert AnchorRequired();
+            if (_isAlgorithmDisabled(newSecondary.algID)) revert AlgorithmDisabled();
             newPkHash2 = keccak256(newSecondary.pubKey);
             newBHash = PQVerifierLib.bundleHash(
                 newPrimary.algID,
