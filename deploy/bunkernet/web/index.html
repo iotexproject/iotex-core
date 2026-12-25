@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#F7F6F2">
-  <meta name="description" content="BunkerNet — IoTeX's zero-value post-quantum hub, pluggable consensus subnets, and open cryptanalysis proving ground.">
-  <title>bunkerpq — Post-Quantum Hub &amp; Consensus Subnets</title>
+  <meta name="description" content="BunkerNet — IoTeX's zero-value post-quantum hub where sovereign chains connect in with pluggable consensus and open cryptanalysis.">
+  <title>bunkerpq — Post-Quantum Hub &amp; Connected Chains</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet">
@@ -27,7 +27,7 @@
       </a>
 
       <nav class="nav" aria-label="Primary navigation">
-        <a href="#arena" data-route="arena">Hub &amp; Subnets</a>
+        <a href="#arena" data-route="arena">Hub &amp; Chains</a>
         <a href="#ciphers" data-route="ciphers">Account Ciphers</a>
         <a href="#wallet" data-route="wallet">Signer Lab</a>
         <a href="#developers" data-route="developers">Developers</a>
@@ -45,15 +45,15 @@
   </header>
 
   <main id="main">
-    <!-- HUB & SUBNETS (DEFAULT HOME VIEW) -->
+    <!-- HUB & CHAINS (DEFAULT HOME VIEW) -->
     <section id="view-arena" class="view">
       <div class="editorial-header">
         <div class="editorial-copy">
-          <div class="kicker">01 / POST-QUANTUM HUB &amp; SUBNETS · CHAIN 4691</div>
+          <div class="kicker">01 / POST-QUANTUM HUB &amp; PEER CHAINS · CHAIN 4691</div>
           <h1>A post-quantum hub where any chain can connect in</h1>
-          <p class="lead">BunkerNet is IoTeX's zero-value R&amp;D network. Research teams launch independent subnets to test new post-quantum consensus signatures, connect to one shared Hub without a hard fork, and isolate failures behind an escrow firewall.</p>
+          <p class="lead">BunkerNet is IoTeX's zero-value R&amp;D network. Independent teams bring their own post-quantum chains and consensus signatures, connect to one shared Hub without a hard fork, and isolate failures behind an escrow firewall.</p>
           <div class="hero-links">
-            <a class="btn-primary" href="#developers">Plug In a Subnet →</a>
+            <a class="btn-primary" href="#developers">Connect Your Chain →</a>
             <a class="btn-secondary" href="#faucet-panel" id="jump-faucet">Test Gas Faucet</a>
             <a class="btn-ghost-sm" href="https://github.com/iotexproject/iips/blob/master/iip-67.md" target="_blank" rel="noopener">Specification (IIP-67) ↗</a>
           </div>
@@ -69,15 +69,15 @@
             <span class="rail-val" id="kpi-chain-id">4691 (0x1253)</span>
           </div>
           <div class="rail-row">
-            <span class="rail-key">Subnet 0x9001</span>
+            <span class="rail-key">Chain 0x9001</span>
             <span class="rail-val" id="kpi-subnet-9001">—</span>
           </div>
           <div class="rail-row">
-            <span class="rail-key">Subnet 0x9002</span>
+            <span class="rail-key">Chain 0x9002</span>
             <span class="rail-val" id="kpi-subnet-9002">—</span>
           </div>
           <div class="rail-row">
-            <span class="rail-key">Connected Subnets</span>
+            <span class="rail-key">Connected Chains</span>
             <span class="rail-val" id="kpi-subnets">—</span>
           </div>
           <div class="rail-row">
@@ -92,26 +92,26 @@
         </aside>
       </div>
 
-      <!-- CONNECTED SUBNETS DIRECTORY (THE MAIN STAGE) -->
-      <section class="ledger-section" aria-label="Connected Consensus Subnets">
+      <!-- CONNECTED CHAINS DIRECTORY (THE MAIN STAGE) -->
+      <section class="ledger-section" aria-label="Connected Chains">
         <div class="section-bar">
-          <h2>Connected Consensus Subnets</h2>
+          <h2>Connected Chains</h2>
           <span class="mono-meta" id="subnets-live-meta">LIVE HUB REGISTRY · POLLING EVERY 10S</span>
         </div>
 
         <div class="ledger-toolbar">
-          <div class="tab-strip" role="tablist" aria-label="Filter consensus subnets">
-            <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-subnet-tab="all">All Subnets</button>
+          <div class="tab-strip" role="tablist" aria-label="Filter connected chains">
+            <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-subnet-tab="all">All Chains</button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-subnet-tab="Active">Active</button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-subnet-tab="Quarantined">Halted / Quarantined</button>
           </div>
           <div class="toolbar-actions">
-            <a class="btn-primary" href="#developers">+ Plug In a Subnet</a>
+            <a class="btn-primary" href="#developers">+ Connect a Chain</a>
           </div>
         </div>
 
         <div id="subnets-cards" class="subnet-directory"></div>
-        <p class="ledger-footnote"><sup>†</sup> Live subnet heights, checkpoint counts, verification gas, and escrow balances hydrated from <code>/api/network</code>. Click any subnet card to inspect full parameters or open its latest checkpoint transaction in Blockscout.</p>
+        <p class="ledger-footnote"><sup>†</sup> Live chain heights, checkpoint counts, verification gas, and escrow balances hydrated from <code>/api/network</code>. Click any chain card to inspect full parameters or open its latest checkpoint transaction in Blockscout.</p>
       </section>
 
       <!-- LIVE RECENT ON-CHAIN ACTIVITY -->
@@ -130,7 +130,7 @@
           <span class="mono-meta">50 TEST-IOTX · ZERO MONETARY VALUE</span>
         </div>
         <div class="panel faucet-card">
-          <p class="field-hint faucet-intro">Paste any <code>0x</code> address to receive 50 zero-value test-IOTX on the Hub or either live consensus subnet.</p>
+          <p class="field-hint faucet-intro">Paste any <code>0x</code> address to receive 50 zero-value test-IOTX on the Hub or either live connected chain.</p>
           <form id="home-faucet-form" class="faucet-form">
             <div class="faucet-field faucet-addr">
               <label for="faucet-address">Recipient Address</label>
@@ -143,8 +143,8 @@
               <label for="faucet-network">Target Network</label>
               <select id="faucet-network">
                 <option value="hub">BunkerNet Hub (Chain 4691)</option>
-                <option value="0x9001">Subnet 0x9001</option>
-                <option value="0x9002">Subnet 0x9002</option>
+                <option value="0x9001">Chain 0x9001</option>
+                <option value="0x9002">Chain 0x9002</option>
               </select>
             </div>
             <div class="faucet-action">
@@ -156,14 +156,14 @@
       </section>
 
       <!-- HOW IT WORKS: CLEAN 3-COLUMN TOPOLOGY STRIP -->
-      <section class="concepts-section" aria-label="How Hub and Subnets connect">
+      <section class="concepts-section" aria-label="How Hub and Connected Chains interoperate">
         <div class="section-bar">
           <h2>How the Hub &amp; Escrow Firewall Work</h2>
           <span class="mono-meta">STAR TOPOLOGY · ZERO PAIRWISE BRIDGES</span>
         </div>
         <div class="topology-strip">
           <div class="topo-col">
-            <div class="topo-label">1. INDEPENDENT SUBNETS</div>
+            <div class="topo-label">1. SOVEREIGN PEER CHAINS</div>
             <div class="topo-note-card">
               <strong>Bring your own consensus</strong>
               <p>Each team runs its own validators and experimental post-quantum signature scheme — no shared committee bottleneck.</p>
@@ -183,10 +183,10 @@
           <div class="topo-hub">
             <div class="topo-label">2. CENTRAL ANCHOR · CHAIN 4691</div>
             <h3>BunkerNet Hub</h3>
-            <p>Conservative hash-based consensus chain. Verifies every subnet's proof inside a deterministic sandbox.</p>
+            <p>Conservative hash-based consensus chain. Verifies every connected chain's proof inside a deterministic sandbox.</p>
             <ul class="topo-pillars">
               <li><strong>Light Client Registry</strong> — permissionless onboarding &amp; live scorecard</li>
-              <li><strong>Escrow Firewall</strong> — a subnet can never move more than its escrowed balance</li>
+              <li><strong>Escrow Firewall</strong> — a chain can never move more than its escrowed balance</li>
               <li><strong>Cross-Cipher Accounts</strong> — different wallet schemes share one address format</li>
             </ul>
           </div>
@@ -201,7 +201,7 @@
             <div class="topo-label">3. SAFETY &amp; GRADUATION</div>
             <div class="topo-note-card">
               <strong>1-tx fraud-proof quarantine</strong>
-              <p>Conflicting subnet headers halt that subnet immediately and pay the red-team bounty — other subnets stay untouched.</p>
+              <p>Conflicting chain headers halt that chain's bridge immediately and pay the red-team bounty — other chains stay untouched.</p>
             </div>
             <div class="topo-note-card">
               <strong>Two tracks to Mainnet</strong>
@@ -211,32 +211,32 @@
         </div>
       </section>
 
-      <!-- CROSS-SUBNET TRANSFER WALKTHROUGH -->
-      <section class="concepts-section" aria-label="Cross-Subnet Transfer Walkthrough">
+      <!-- CROSS-CHAIN TRANSFER WALKTHROUGH -->
+      <section class="concepts-section" aria-label="Cross-Chain Transfer Walkthrough">
         <div class="section-bar">
-          <h2>Cross-Subnet Transfer in Four Steps</h2>
-          <span class="mono-meta">ALICE SUBNET → HUB ESCROW FIREWALL → BOB SUBNET</span>
+          <h2>Cross-Chain Transfer in Four Steps</h2>
+          <span class="mono-meta">ALICE CHAIN → HUB ESCROW FIREWALL → BOB CHAIN</span>
         </div>
         <ol class="flow-rail">
           <li>
             <div class="concept-num">01 / LOCK</div>
-            <h3>Lock on Alice's Subnet</h3>
-            <p>Alice sends tokens on her subnet. The outbox locks funds and commits the transfer to its Merkle tree.</p>
+            <h3>Lock on Alice's Chain</h3>
+            <p>Alice sends tokens on her chain. The outbox locks funds and commits the transfer to its Merkle tree.</p>
           </li>
           <li>
             <div class="concept-num">02 / VERIFY</div>
             <h3>Hub Checks Proof</h3>
-            <p>A relayer posts Alice Subnet's checkpoint. The Hub runs Alice's verifier inside the sandbox and saves the root.</p>
+            <p>A relayer posts Alice Chain's checkpoint. The Hub runs Alice's verifier inside the sandbox and saves the root.</p>
           </li>
           <li>
             <div class="concept-num">03 / ROUTE</div>
             <h3>Escrow Firewall Routes</h3>
-            <p>The Hub confirms sufficient escrow balance, transfers escrow from Alice's subnet to Bob's, and records the packet.</p>
+            <p>The Hub confirms sufficient escrow balance, transfers escrow from Alice's chain to Bob's, and records the packet.</p>
           </li>
           <li>
             <div class="concept-num">04 / CLAIM</div>
             <h3>Bob Receives Directly</h3>
-            <p>Bob's subnet verifies the Hub's hash-based checkpoint and credits Bob — regardless of Bob's account cipher.</p>
+            <p>Bob's chain verifies the Hub's hash-based checkpoint and credits Bob — regardless of Bob's account cipher.</p>
           </li>
         </ol>
       </section>
@@ -248,7 +248,7 @@
         <div>
           <div class="kicker">02 / ACCOUNT CIPHER ARENA</div>
           <h1 class="subpage-title">Account Ciphers</h1>
-          <p class="subpage-desc">Separate from consensus subnets, researchers can register standalone post-quantum signature verifiers for user accounts and open cryptanalysis bounties against them. Test any active cipher in Signer Lab or submit a verifiable break proof.</p>
+          <p class="subpage-desc">Separate from connected consensus chains, researchers can register standalone post-quantum signature verifiers for user accounts and open cryptanalysis bounties against them. Test any active cipher in Signer Lab or submit a verifiable break proof.</p>
         </div>
         <div class="mode-tag">SANDBOXED ACCOUNT VERIFIERS</div>
       </div>
@@ -439,14 +439,14 @@
         <div>
           <div class="kicker">04 / DEVELOPER DOCS</div>
           <h1 class="subpage-title">Developers</h1>
-          <p class="subpage-desc">Plug a custom post-quantum consensus subnet into the Hub, query live Hub and Subnet RPC endpoints, or deploy an account verifier.</p>
+          <p class="subpage-desc">Connect your post-quantum chain to the Hub, query live Hub and Peer Chain RPC endpoints, or deploy an account verifier.</p>
         </div>
       </div>
 
-      <!-- PART 1: PLUG IN A SUBNET -->
-      <section class="concepts-section" aria-label="Plug In a Consensus Subnet">
+      <!-- PART 1: CONNECT YOUR CHAIN -->
+      <section class="concepts-section" aria-label="Connect Your Chain">
         <div class="section-bar">
-          <h2>Plug In a Consensus Subnet</h2>
+          <h2>Connect Your Chain</h2>
           <span class="mono-meta">CLI · FOUR-FUNCTION SDK · SIDECAR</span>
         </div>
         <div class="docs-grid">
@@ -455,16 +455,16 @@
               <h2>1. Scaffold, Test, Run Sidecar, &amp; Register</h2>
               <button type="button" class="btn-ghost-sm" data-copy="cli-code">Copy Commands</button>
             </div>
-            <p class="field-hint">Your custom cryptography runs in an isolated local sidecar process over a Unix socket — subnet nodes never link untrusted crypto code in-process.</p>
+            <p class="field-hint">Your custom cryptography runs in an isolated local sidecar process over a Unix socket — validator nodes never link untrusted crypto code in-process.</p>
             <pre id="cli-code"># Build the CLI from the pqai branch
 git clone -b pqai https://github.com/iotexproject/iotex-core.git
 cd iotex-core &amp;&amp; go build -o bunkernet-cli ./tools/bunkernet-cli
 
-# Scaffold your plugin and test your verifier against the Hub sandbox locally
-./bunkernet-cli init --name my-subnet --alg MyScheme
+# Scaffold your chain plugin and test your verifier against the Hub sandbox locally
+./bunkernet-cli init --name my-chain --alg MyScheme
 ./bunkernet-cli test --plugin compact-mq
 
-# Start the isolated sidecar and register your subnet on the Hub
+# Start the isolated sidecar and connect your chain on the Hub
 ./bunkernet-cli sidecar --plugin compact-mq --sock /tmp/bunkernet-sidecar.sock
 ./bunkernet-cli register --rpc &lt;HUB_RPC_URL&gt; --registry &lt;REGISTRY_ADDR&gt; --plugin compact-mq
 ./bunkernet-cli scorecard --rpc &lt;HUB_RPC_URL&gt; --registry &lt;REGISTRY_ADDR&gt;</pre>
@@ -508,7 +508,7 @@ cd iotex-core &amp;&amp; go build -o bunkernet-cli ./tools/bunkernet-cli
       <section class="concepts-section" aria-label="Network Reference and Account Ciphers">
         <div class="section-bar">
           <h2>Live Endpoints &amp; Reference</h2>
-          <span class="mono-meta">HUB · SUBNETS · FAUCET · EXPLORER</span>
+          <span class="mono-meta">HUB · PEER CHAINS · FAUCET · EXPLORER</span>
         </div>
 
         <div class="docs-grid">
@@ -520,8 +520,8 @@ cd iotex-core &amp;&amp; go build -o bunkernet-cli ./tools/bunkernet-cli
             <div class="kv-list">
               <div class="kv-item"><span class="kv-label">Hub Chain ID</span><span class="mono-meta">4691 (0x1253)</span></div>
               <div class="kv-item"><span class="kv-label">Hub JSON-RPC</span><span class="mono-meta" id="doc-hub-rpc">/rpc</span></div>
-              <div class="kv-item"><span class="kv-label">Subnet 0x9001 RPC</span><span class="mono-meta" id="doc-s9001-rpc">/rpc/subnet-9001</span></div>
-              <div class="kv-item"><span class="kv-label">Subnet 0x9002 RPC</span><span class="mono-meta" id="doc-s9002-rpc">/rpc/subnet-9002</span></div>
+              <div class="kv-item"><span class="kv-label">Chain 0x9001 RPC</span><span class="mono-meta" id="doc-s9001-rpc">/rpc/subnet-9001</span></div>
+              <div class="kv-item"><span class="kv-label">Chain 0x9002 RPC</span><span class="mono-meta" id="doc-s9002-rpc">/rpc/subnet-9002</span></div>
               <div class="kv-item"><span class="kv-label">Network API</span><span class="mono-meta" id="doc-network-api">/api/network</span></div>
               <div class="kv-item"><span class="kv-label">Block Explorer</span><span class="mono-meta" id="doc-explorer-url">/explorer/</span></div>
             </div>
@@ -572,8 +572,8 @@ cd iotex-core &amp;&amp; go build -o bunkernet-cli ./tools/bunkernet-cli
               </table>
             </div>
             <ul class="doc-list">
-              <li><strong>Hub contracts:</strong> LightClientRegistry (subnet scorecards &amp; fraud proofs) and SubnetEscrowRouter (escrow firewall).</li>
-              <li><strong>Subnet contract:</strong> SubnetInboxOutbox (outbox Merkle tree &amp; single Hub anchor verifier).</li>
+              <li><strong>Hub contracts:</strong> LightClientRegistry (connected chain scorecards &amp; fraud proofs) and SubnetEscrowRouter (escrow firewall).</li>
+              <li><strong>Peer chain contract:</strong> SubnetInboxOutbox (outbox Merkle tree &amp; single Hub anchor verifier).</li>
             </ul>
           </article>
 
@@ -630,10 +630,10 @@ fn panic(_: &amp;core::panic::PanicInfo) -&gt; ! { loop {} }</pre>
 
           <article class="doc-section doc-wide">
             <div class="panel-head">
-              <h2>Run the Full 3-Chain Hub + Subnets Demo Locally</h2>
+              <h2>Run the Full 3-Chain Hub + Peer Chains Demo Locally</h2>
               <button type="button" class="btn-ghost-sm" data-copy="node-code">Copy Command</button>
             </div>
-            <p class="field-hint">Starts a local Hub and two subnets with isolated sidecars, runs cross-subnet cross-cipher transfers, and triggers a live fraud-proof quarantine.</p>
+            <p class="field-hint">Starts a local Hub and two peer chains with isolated sidecars, runs cross-chain cross-cipher transfers, and triggers a live fraud-proof quarantine.</p>
             <pre id="node-code">go test -v -count=1 -timeout 2m ./e2etest -run TestBunkerNetHubAndSubnetsLiveE2E</pre>
           </article>
         </div>
@@ -650,7 +650,7 @@ fn panic(_: &amp;core::panic::PanicInfo) -&gt; ! { loop {} }</pre>
         <span class="mono-meta">CHAIN 4691 · POST-QUANTUM HUB</span>
       </div>
       <div class="footer-right">
-        <a href="#arena">Hub &amp; Subnets</a>
+        <a href="#arena">Hub &amp; Chains</a>
         <a href="#ciphers">Account Ciphers</a>
         <a href="#developers">Developers</a>
         <a id="footer-block-explorer" href="/explorer/" target="_blank" rel="noopener">Block Explorer ↗</a>

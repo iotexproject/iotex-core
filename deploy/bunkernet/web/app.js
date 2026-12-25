@@ -152,10 +152,10 @@ git clone -b pqai https://github.com/iotexproject/iotex-core.git
 cd iotex-core && go build -o bunkernet-cli ./tools/bunkernet-cli
 
 # Scaffold your plugin and test your verifier against the Hub sandbox locally
-./bunkernet-cli init --name my-subnet --alg MyScheme
+./bunkernet-cli init --name my-chain --alg MyScheme
 ./bunkernet-cli test --plugin compact-mq
 
-# Start the isolated sidecar and register your subnet on the Hub
+# Start the isolated sidecar and connect your chain on the Hub
 ./bunkernet-cli sidecar --plugin compact-mq --sock /tmp/bunkernet-sidecar.sock
 ./bunkernet-cli register --rpc ${hubRpc} --registry ${registryAddr} --plugin compact-mq
 ./bunkernet-cli scorecard --rpc ${hubRpc} --registry ${registryAddr}`);
@@ -307,7 +307,7 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
           <tr>
             <th>Event</th>
             <th>Details</th>
-            <th>Cipher / Subnet</th>
+            <th>Cipher / Chain</th>
             <th class="num-col">Block</th>
             <th>Transaction</th>
           </tr>
@@ -527,7 +527,7 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
     if (!el) return;
     const filtered = all.filter((s) => activeSubnetTab === 'all' || s.status === activeSubnetTab);
     if (!filtered.length) {
-      el.innerHTML = '<div class="empty-cell">No consensus subnets match this filter.</div>';
+      el.innerHTML = '<div class="empty-cell">No connected chains match this filter.</div>';
       return;
     }
 
@@ -650,13 +650,13 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
 
   function showSubnetDrawer(id) {
     const s = Network.getSubnets().find((x) => x.id.toLowerCase() === String(id || '').toLowerCase());
-    if (!s) throw new Error('Consensus subnet not found.');
+    if (!s) throw new Error('Connected chain not found.');
     const txUrl = txExplorerHref(s.txHash);
     const rpcDisplay = s.rpcPath
       ? (/^https?:\/\//i.test(s.rpcPath) ? s.rpcPath : `${Network.endpoints.api}${s.rpcPath}`)
       : '—';
     const rows = [
-      ['Subnet ID', `${s.id} (${s.subnetId})`],
+      ['Chain ID', `${s.id} (${s.subnetId})`],
       ['Name', s.name],
       ['Algorithm Family', s.algFamily],
       ['Status', s.status],
@@ -668,14 +668,14 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
       ['Committee Quorum', s.quorum],
       ['Escrow Balance', s.escrowBalance || '—'],
       ['Escrow Firewall', s.escrowStatus],
-      ['Subnet RPC', rpcDisplay],
+      ['Chain RPC', rpcDisplay],
       ...(s.txHash ? [['Latest Tx Hash', s.txHash]] : []),
       ['Overview', s.description],
     ];
     const extraHtml = txUrl
       ? `<div class="btn-row"><a class="btn-primary" href="${esc(txUrl)}" target="_blank" rel="noopener">Open Latest Tx in Blockscout ↗</a></div>`
       : '';
-    showDrawer('CONSENSUS SUBNET INSPECTOR', s.name, rows, extraHtml);
+    showDrawer('CONNECTED CHAIN INSPECTOR', s.name, rows, extraHtml);
   }
 
   function showSchemeDrawer(id) {
@@ -987,7 +987,7 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
           try {
             const res = await Network.requestFaucet(addr, target);
             const txUrl = txExplorerHref(res.txHash);
-            const targetLabel = target === 'hub' ? 'BunkerNet Hub (4691)' : `Subnet ${target}`;
+            const targetLabel = target === 'hub' ? 'BunkerNet Hub (4691)' : `Chain ${target}`;
             resultBox.className = 'faucet-result is-success';
             resultBox.innerHTML = `
               <div>

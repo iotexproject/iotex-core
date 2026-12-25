@@ -226,7 +226,7 @@
     {
       id: '0x9002',
       subnetId: 0x9002,
-      name: 'WOTS-Quorum Subnet',
+      name: 'WOTS-Quorum Chain',
       algFamily: 'Hash-Based WOTS-w16 Merkle Quorum',
       status: 'Active',
       track: 'Track A · Reference',
@@ -239,10 +239,10 @@
       quorum: '3 / 4',
       bounty: 20,
       escrowBalance: '10,000 test-IOTX',
-      escrowStatus: 'Active · PQ-ICM Cross-Subnet',
+      escrowStatus: 'Active · PQ-ICM Cross-Chain',
       rpcPath: '/rpc/subnet-9002',
       txHash: null,
-      description: 'Conservative hash-based quorum subnet demonstrating cross-subnet transfers routed through the Hub.',
+      description: 'Conservative hash-based quorum chain demonstrating cross-chain transfers routed through the Hub.',
     },
     {
       id: '0x9003',
@@ -263,7 +263,7 @@
       escrowStatus: 'Active · PQ-ICM Destination (ML-DSA / ECDSA)',
       rpcPath: '',
       txHash: null,
-      description: 'Independent hash-based subnet receiving cross-subnet transfers for accounts using ML-DSA or ECDSA.',
+      description: 'Independent hash-based chain receiving cross-chain transfers for accounts using ML-DSA or ECDSA.',
     },
     {
       id: '0x9004',
@@ -284,7 +284,7 @@
       escrowStatus: 'Blocked · Quarantined via 1-tx Fraud Proof',
       rpcPath: '',
       txHash: null,
-      description: 'Deliberately weak red-team subnet. Halted automatically by a 1-transaction fraud proof with its bounty paid out.',
+      description: 'Deliberately weak red-team chain. Halted automatically by a 1-transaction fraud proof with its bounty paid out.',
     },
   ];
 
@@ -357,8 +357,8 @@
       switch: 'cipher-switch',
       contractCall: 'contract-call',
       bountyVault: 'challenge-vault',
-      checkpoint: 'subnet-checkpoint',
-      pqicm: 'cross-subnet-transfer',
+      checkpoint: 'chain-checkpoint',
+      pqicm: 'cross-chain-transfer',
       crossCipher: 'cross-cipher-transfer',
     }),
     blockIntervalSec: 2.5,

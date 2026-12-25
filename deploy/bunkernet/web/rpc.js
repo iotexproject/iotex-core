@@ -107,8 +107,8 @@
     const h = currentHeight();
     const t0 = Date.now();
     const samples = [
-      { kind: 'checkpoint', scheme: '0x9001', cipherName: 'CompactMQ-GF256', to: ADDR.REGISTRY, value: '0', offset: 0, summary: 'Subnet 0x9001 checkpoint anchored on Hub' },
-      { kind: 'pqicm', scheme: '0x9002', cipherName: 'PQ-ICM Escrow', to: ADDR.VAULT, value: '25.00', offset: 1, summary: 'Cross-subnet transfer 0x9001 -> 0x9002 via Hub Escrow' },
+      { kind: 'checkpoint', scheme: '0x9001', cipherName: 'CompactMQ-GF256', to: ADDR.REGISTRY, value: '0', offset: 0, summary: 'Chain 0x9001 checkpoint anchored on Hub' },
+      { kind: 'pqicm', scheme: '0x9002', cipherName: 'PQ-ICM Escrow', to: ADDR.VAULT, value: '25.00', offset: 1, summary: 'Cross-chain transfer 0x9001 -> 0x9002 via Hub Escrow' },
       { kind: 'crossCipher', scheme: '0x8003', cipherName: 'ABC-WOTS-w16', to: '0x000000000000000000000000000000000000bEEF', value: '12.50', offset: 2, summary: 'Cross-cipher account transfer verified in RV64IM sandbox' },
       { kind: 'verify', scheme: '0x0012', cipherName: 'SLH-DSA-SHA2-192s', to: ADDR.PQ_VERIFIER, value: '0', offset: 3, summary: 'Anchor hash-based signature verification' },
       { kind: 'registerScheme', scheme: '0x8001', cipherName: 'XMSS-SHA2_10_192', to: ADDR.REGISTRY, value: '0', offset: 5, summary: 'Registered stateful hash-based account verifier' },
@@ -598,7 +598,7 @@
       return {
         id,
         subnetId,
-        name: item.name || fb?.name || `Subnet ${id}`,
+        name: item.name || fb?.name || `Chain ${id}`,
         algFamily: item.algFamily || item.algorithm || item.consensus || item.scheme || fb?.algFamily || 'Post-Quantum Consensus',
         status,
         track: item.track || fb?.track || 'Track A · Live',
@@ -614,7 +614,9 @@
         escrowStatus,
         txHash,
         rpcPath: item.rpcPath || item.rpc || defaultRpc,
-        description: item.description || fb?.description || 'Live consensus subnet anchored to the BunkerNet Hub.',
+        description: String(item.description || fb?.description || 'Live consensus chain anchored to the BunkerNet Hub.')
+          .replace(/\bsubnets\b/gi, 'chains')
+          .replace(/\bsubnet\b/gi, 'chain'),
       };
     });
   }
@@ -686,7 +688,10 @@
         hash,
         kind,
         label: item.label || item.title || (BPQ.opLabels && BPQ.opLabels[kind]) || kind,
-        summary: item.summary || item.description || item.detail || `${kind} ${item.subnetId || ''}`.trim(),
+        summary: String(item.summary || item.description || item.detail || `${kind} ${item.subnetId || ''}`.trim())
+          .replace(/\bsubnet blk\b/gi, 'chain blk')
+          .replace(/\bsubnets\b/gi, 'chains')
+          .replace(/\bsubnet\b/gi, 'chain'),
         subnetId: item.subnetId || item.subnet || '',
         cipherName: item.cipherName || item.cipher || item.scheme || item.subnetId || 'Hub',
         scheme: item.scheme || item.subnetId || kind,
