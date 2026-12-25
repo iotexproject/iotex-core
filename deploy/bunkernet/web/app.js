@@ -1862,6 +1862,18 @@ cast send ${registryAddr} \\
         return;
       }
 
+      const redeemBtn = e.target.closest('[data-redeem-info]');
+      if (redeemBtn) {
+        e.stopPropagation();
+        showRedeemModal({
+          trophy: redeemBtn.dataset.redeemTrophy,
+          sponsor: redeemBtn.dataset.redeemSponsor,
+          grant: redeemBtn.dataset.redeemGrant,
+          url: redeemBtn.dataset.redeemUrl,
+        });
+        return;
+      }
+
       const termTab = e.target.closest('[data-term-tab]');
       if (termTab) {
         activeTermTab = termTab.dataset.termTab;
@@ -2002,18 +2014,6 @@ cast send ${registryAddr} \\
       const blockBtn = e.target.closest('[data-block]');
       if (blockBtn) {
         guard(() => showBlockDrawer(Number(blockBtn.dataset.block)));
-        return;
-      }
-
-      const redeemBtn = e.target.closest('[data-redeem-info]');
-      if (redeemBtn) {
-        e.stopPropagation();
-        showRedeemModal({
-          trophy: redeemBtn.dataset.redeemTrophy,
-          sponsor: redeemBtn.dataset.redeemSponsor,
-          grant: redeemBtn.dataset.redeemGrant,
-          url: redeemBtn.dataset.redeemUrl,
-        });
         return;
       }
 
