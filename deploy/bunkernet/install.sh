@@ -35,7 +35,7 @@ echo "[2/5] Building bunkernet-stack from ${REPO_ROOT} ($(go version))..."
 TMP_BIN="${BIN_DEST}.new.$$"
 (
   cd "${REPO_ROOT}"
-  CGO_ENABLED=1 go build -trimpath -o "${TMP_BIN}" ./tools/bunkernet-stack
+  CGO_ENABLED=1 go build -tags nosilkworm -trimpath -o "${TMP_BIN}" ./tools/bunkernet-stack
 )
 chmod 0755 "${TMP_BIN}"
 
