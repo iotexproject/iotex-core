@@ -115,6 +115,38 @@ rsync -avz /var/lib/bunkernet/ newhost:/var/lib/bunkernet/
 ```
 Then start `bunkernet-stack.service` on the new host; bootstrap automatically detects the persisted state and resumes advancing blocks and checkpoints.
 
+## Blockscout Explorer, Nginx Gateway & Live Website
+
+This directory also includes the portable explorer, reverse proxy, and live dashboard assets:
+
+- `deploy/bunkernet/blockscout/` (`docker-compose.yml`, `.env.example`) — self-hosted open-source Blockscout v2 indexing Hub Chain `4691` (UI `:3000`, API `:4000`).
+- `deploy/bunkernet/nginx/bunkernet.conf` — Nginx reverse proxy serving the static site (`/`), Hub & Subnet JSON-RPC (`/rpc`, `/rpc/subnet-9001`, `/rpc/subnet-9002`), live API (`/api/`), and `/explorer` redirect.
+- `deploy/bunkernet/web/` — BunkerNet v2 live website (10s polling of `/api/network` & `/rpc`, live Hub & Subnet cards, activity feed with Blockscout links, and interactive Test Gas Faucet).
+
+To launch Blockscout + Web + Nginx on a Netcup host (or on Host B in a 2-host split):
+
+```bash
+# 1. Install Nginx + Docker Compose
+sudo apt-get install -y nginx docker.io docker-compose-v2
+
+# 2. Deploy static website
+sudo mkdir -p /var/www/bunkernet
+sudo rsync -a --delete ./deploy/bunkernet/web/ /var/www/bunkernet/
+sudo chown -R www-data:www-data /var/www/bunkernet
+
+# 3. Install Nginx site
+sudo cp ./deploy/bunkernet/nginx/bunkernet.conf /etc/nginx/sites-available/bunkernet.conf
+sudo ln -sf /etc/nginx/sites-available/bunkernet.conf /etc/nginx/sites-enabled/bunkernet.conf
+sudo rm -f /etc/nginx/sites-enabled/default
+sudo nginx -t && sudo systemctl reload nginx
+
+# 4. Launch Blockscout (set EXPLORER_HOST and PUBLIC_HUB_RPC_URL in .env)
+cd ./deploy/bunkernet/blockscout
+cp .env.example .env
+# Edit .env: set EXPLORER_HOST=<PUBLIC_IP_OR_DOMAIN>, HUB_RPC_URL=http://host.docker.internal:8545 (or Host A IP)
+sudo docker compose up -d
+```
+
 ## Verification Commands
 
 ```bash
