@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#F7F6F2">
-  <meta name="description" content="BunkerNet — IoTeX's zero-value post-quantum hub where sovereign chains connect in with pluggable consensus and open cryptanalysis.">
+  <meta name="description" content="BunkerNet — Independent zero-value post-quantum hub where any chain can connect in with pluggable consensus and open cryptanalysis.">
   <title>bunkerpq — Post-Quantum Hub &amp; Connected Chains</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -51,7 +51,7 @@
         <div class="editorial-copy">
           <div class="kicker">01 / POST-QUANTUM HUB &amp; PEER CHAINS · CHAIN 4691</div>
           <h1>A post-quantum hub where any chain can connect in</h1>
-          <p class="lead">BunkerNet is IoTeX's zero-value R&amp;D network. Independent teams bring their own post-quantum chains and consensus signatures, connect to one shared Hub without a hard fork, and isolate failures behind an escrow firewall.</p>
+          <p class="lead">BunkerNet is an independent, zero-value post-quantum R&amp;D network. Teams bring their own chains and consensus signatures, connect to one shared Hub without a hard fork, and isolate failures behind an escrow firewall.</p>
           <div class="hero-links">
             <a class="btn-primary" href="#developers">Connect Your Chain →</a>
             <a class="btn-secondary" href="#faucet-panel" id="jump-faucet">Test Gas Faucet</a>
@@ -88,7 +88,7 @@
             <span class="rail-key">Challenge Escrow</span>
             <span class="rail-val" id="kpi-bounty">—</span>
           </div>
-          <p class="rail-note">Zero-value testnet · isolated from Mainnet</p>
+          <p class="rail-note">Zero-value test fuel (BPQ) · isolated from production chains</p>
         </aside>
       </div>
 
@@ -127,10 +127,10 @@
       <section class="concepts-section" id="faucet-panel" aria-label="Test Gas Faucet">
         <div class="section-bar">
           <h2>Test Gas Faucet</h2>
-          <span class="mono-meta">50 TEST-IOTX · ZERO MONETARY VALUE</span>
+          <span class="mono-meta">50 BPQ · ZERO-VALUE TEST FUEL</span>
         </div>
         <div class="panel faucet-card">
-          <p class="field-hint faucet-intro">Paste any <code>0x</code> address to receive 50 zero-value test-IOTX on the Hub or either live connected chain.</p>
+          <p class="field-hint faucet-intro">Paste any <code>0x</code> address to receive 50 zero-value BPQ test fuel on the Hub or either live connected chain.</p>
           <form id="home-faucet-form" class="faucet-form">
             <div class="faucet-field faucet-addr">
               <label for="faucet-address">Recipient Address</label>
@@ -148,7 +148,7 @@
               </select>
             </div>
             <div class="faucet-action">
-              <button id="home-faucet-submit" type="submit" class="btn-primary">Request 50 test-IOTX</button>
+              <button id="home-faucet-submit" type="submit" class="btn-primary">Request 50 BPQ</button>
             </div>
           </form>
           <div id="faucet-result" class="faucet-result" hidden></div>
@@ -204,8 +204,8 @@
               <p>Conflicting chain headers halt that chain's bridge immediately and pay the red-team bounty — other chains stay untouched.</p>
             </div>
             <div class="topo-note-card">
-              <strong>Two tracks to Mainnet</strong>
-              <p>Start on Track A (your own nodes), graduate to Track B (24-node wind tunnel), then audit and Canary soak before Mainnet.</p>
+              <strong>Two proving tracks</strong>
+              <p>Start on Track A (your own nodes), graduate to Track B (24-node wind tunnel), then external audit before any production L1 deployment.</p>
             </div>
           </div>
         </div>
@@ -302,7 +302,7 @@
               </div>
               <div class="kv-item">
                 <span class="kv-label">Test Gas (zero value)</span>
-                <span class="mono-strong"><span id="wallet-balance">0.0000</span> test-IOTX</span>
+                <span class="mono-strong"><span id="wallet-balance">0.0000</span> BPQ</span>
               </div>
               <div class="kv-item">
                 <span class="kv-label">Nonce / OTS</span>
@@ -313,7 +313,7 @@
             <div class="btn-row">
               <button id="create-account" type="button" class="btn-primary">Create Smart Account</button>
               <button id="rotate-key" type="button" class="btn-secondary" disabled>Rotate OTS Key</button>
-              <button id="faucet" type="button" class="btn-ghost-sm" disabled>Request 50 test-IOTX</button>
+              <button id="faucet" type="button" class="btn-ghost-sm" disabled>Request 50 BPQ</button>
               <button id="reset-account" type="button" class="btn-ghost-sm" hidden>Reset</button>
             </div>
 
@@ -339,7 +339,7 @@
                 <input id="transfer-to" placeholder="0x000000000000000000000000000000000000bEEF" required pattern="0x[a-fA-F0-9]{40}">
               </div>
               <div class="field-block">
-                <label for="transfer-amount">Call Value (test-IOTX · zero value)</label>
+                <label for="transfer-amount">Call Value (BPQ · zero-value test fuel)</label>
                 <input id="transfer-amount" placeholder="1" inputmode="decimal" required>
               </div>
               <button class="btn-primary" type="submit">Sign &amp; Verify Call</button>
@@ -528,7 +528,7 @@ cd iotex-core &amp;&amp; go build -o bunkernet-cli ./tools/bunkernet-cli
             <pre id="network-code">{
   "chainId": "0x1253",
   "chainName": "BunkerNet Hub",
-  "nativeCurrency": { "name": "Test IOTX", "symbol": "IOTX", "decimals": 18 },
+  "nativeCurrency": { "name": "BPQ", "symbol": "BPQ", "decimals": 18 },
   "rpcUrls": ["/rpc"]
 }</pre>
           </article>
@@ -593,7 +593,7 @@ cast block-number --rpc-url /rpc/subnet-9002</pre>
 export const bunkernet = defineChain({
   id: 4691,
   name: 'BunkerNet Hub',
-  nativeCurrency: { name: 'Test IOTX', symbol: 'IOTX', decimals: 18 },
+  nativeCurrency: { name: 'BPQ', symbol: 'BPQ', decimals: 18 },
   rpcUrls: { default: { http: ['/rpc'] } },
 });
 
@@ -647,7 +647,7 @@ fn panic(_: &amp;core::panic::PanicInfo) -&gt; ! { loop {} }</pre>
         <span class="brand-mark sm" aria-hidden="true"></span>
         <span>bunkerpq</span>
         <span class="footer-sep">·</span>
-        <span class="mono-meta">CHAIN 4691 · POST-QUANTUM HUB</span>
+        <span class="mono-meta">CHAIN 4691 · ZERO-VALUE R&amp;D HUB (BPQ)</span>
       </div>
       <div class="footer-right">
         <a href="#arena">Hub &amp; Chains</a>

@@ -9,7 +9,7 @@
     formatTestGas,
   } = globalThis.BPQAbi;
 
-  const GAS_UNIT = 'test-IOTX';
+  const GAS_UNIT = 'BPQ';
   const ESCROW_UNIT = 'test units';
   const opLabel = (kind) => (BPQ.opLabels && BPQ.opLabels[kind]) || kind;
 
@@ -163,7 +163,7 @@ cd iotex-core && go build -o bunkernet-cli ./tools/bunkernet-cli
     setTxt('network-code', JSON.stringify({
       chainId: '0x1253',
       chainName: 'BunkerNet Hub',
-      nativeCurrency: { name: 'Test IOTX', symbol: 'IOTX', decimals: 18 },
+      nativeCurrency: { name: 'BPQ', symbol: 'BPQ', decimals: 18 },
       rpcUrls: [hubRpc],
       blockExplorerUrls: [explorerBase],
       subnets: {
@@ -182,7 +182,7 @@ cast call 0x0000000000000000000000000000000000670001 "finalizedBlock()(uint64)" 
 export const bunkernet = defineChain({
   id: 4691,
   name: 'BunkerNet Hub',
-  nativeCurrency: { name: 'Test IOTX', symbol: 'IOTX', decimals: 18 },
+  nativeCurrency: { name: 'BPQ', symbol: 'BPQ', decimals: 18 },
   rpcUrls: { default: { http: ['${hubRpc}'] } },
   blockExplorers: { default: { name: 'Blockscout', url: '${explorerBase}' } },
 });
@@ -460,7 +460,7 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
       $('wallet-nonce').textContent = String(Sandbox.nonce(acct.address));
       $('token-balance').textContent = `slot: ${Sandbox.format(Sandbox.tokenBalance(acct.address))}`;
       const acctTxs = Sandbox.state.txs.filter((t) => t.from.toLowerCase() === acct.address.toLowerCase());
-      renderTransactionsTable('wallet-history', acctTxs, 'No local calls yet. Request 50 test-IOTX, then verify an authenticated call.');
+      renderTransactionsTable('wallet-history', acctTxs, 'No local calls yet. Request 50 BPQ, then verify an authenticated call.');
     }
   }
 
@@ -810,7 +810,7 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
       if (kind === 'faucet' && Network.mode === 'live' && Wallet.account) {
         const res = await Network.requestFaucet(Wallet.account.address, 'hub');
         await refresh();
-        toast(res.message || 'Sent 50 test-IOTX to your smart account.');
+        toast(res.message || 'Sent 50 BPQ to your smart account.');
         return;
       }
       const result = kind === 'deploy'

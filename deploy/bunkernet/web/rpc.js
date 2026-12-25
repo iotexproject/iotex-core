@@ -68,15 +68,15 @@
     if (typeof val === 'string') {
       const trimmed = val.trim();
       if (/^\d+$/.test(trimmed) && trimmed.length >= 16) {
-        return `${formatAmount(BigInt(trimmed), 2)} test-IOTX`;
+        return `${formatAmount(BigInt(trimmed), 2)} BPQ`;
       }
       if (/^\d+(\.\d+)?$/.test(trimmed)) {
-        return `${Number(trimmed).toLocaleString('en-US')} test-IOTX`;
+        return `${Number(trimmed).toLocaleString('en-US')} BPQ`;
       }
       return trimmed;
     }
     if (typeof val === 'number' && Number.isFinite(val)) {
-      return `${val.toLocaleString('en-US')} test-IOTX`;
+      return `${val.toLocaleString('en-US')} BPQ`;
     }
     return String(val);
   }
@@ -615,6 +615,8 @@
         txHash,
         rpcPath: item.rpcPath || item.rpc || defaultRpc,
         description: String(item.description || fb?.description || 'Live consensus chain anchored to the BunkerNet Hub.')
+          .replace(/test-IOTX/gi, 'BPQ')
+          .replace(/\bIOTX\b/g, 'BPQ')
           .replace(/\bsubnets\b/gi, 'chains')
           .replace(/\bsubnet\b/gi, 'chain'),
       };
@@ -689,6 +691,8 @@
         kind,
         label: item.label || item.title || (BPQ.opLabels && BPQ.opLabels[kind]) || kind,
         summary: String(item.summary || item.description || item.detail || `${kind} ${item.subnetId || ''}`.trim())
+          .replace(/test-IOTX/gi, 'BPQ')
+          .replace(/\bIOTX\b/g, 'BPQ')
           .replace(/\bsubnet blk\b/gi, 'chain blk')
           .replace(/\bsubnets\b/gi, 'chains')
           .replace(/\bsubnet\b/gi, 'chain'),
@@ -1177,7 +1181,7 @@
     async requestFaucet(address, target = 'hub') {
       const cleanAddr = String(address || '').trim();
       if (!ADDRESS_RE.test(cleanAddr)) {
-        throw new Error('Enter a valid 0x Ethereum/IoTeX address (42 characters).');
+        throw new Error('Enter a valid 0x address (42 characters).');
       }
       const cleanTarget = String(target || 'hub').trim();
 
@@ -1188,7 +1192,7 @@
           cleanTarget === 'hub' ? '0x0012' : cleanTarget,
           cleanAddr,
           '50',
-          { summary: `Sandbox faucet sent 50 test-IOTX on ${cleanTarget}` },
+          { summary: `Sandbox faucet sent 50 BPQ on ${cleanTarget}` },
         );
         state.balances[cleanAddr.toLowerCase()] = (getBalance(cleanAddr) + 50n * 10n ** 18n).toString();
         persist();
@@ -1197,9 +1201,9 @@
           mode: 'sandbox',
           address: cleanAddr,
           target: cleanTarget,
-          amount: '50 test-IOTX',
+          amount: '50 BPQ',
           txHash: tx.hash,
-          message: 'Sandbox faucet credited 50 test-IOTX locally.',
+          message: 'Sandbox faucet credited 50 BPQ locally.',
         };
       }
 
@@ -1223,15 +1227,20 @@
       }
 
       const txHash = res?.txHash || res?.hash || res?.tx || res?.transactionHash || '';
-      const amount = res?.amount || res?.sent || '50 test-IOTX';
+      const amount = res?.amount || res?.sent || '50 BPQ';
+      const displayAmount = /^\d+(\.\d+)?$/.test(String(amount).trim())
+        ? `${String(amount).trim()} BPQ`
+        : String(amount).replace(/test-IOTX/gi, 'BPQ').replace(/\bIOTX\b/g, 'BPQ');
       return {
         ok: true,
         mode: 'live',
         address: cleanAddr,
         target: res?.chain || res?.network || cleanTarget,
-        amount: typeof amount === 'number' ? `${amount} test-IOTX` : String(amount),
+        amount: displayAmount,
         txHash,
-        message: res?.message || `Sent ${typeof amount === 'number' ? `${amount} test-IOTX` : amount} to ${cleanAddr}.`,
+        message: res?.message
+          ? String(res.message).replace(/test-IOTX/gi, 'BPQ').replace(/\bIOTX\b/g, 'BPQ')
+          : `Sent ${displayAmount} to ${cleanAddr}.`,
       };
     },
 
