@@ -1487,21 +1487,19 @@
       return st;
     },
 
-    runPoUWWorkerWalk({ tier, wallet, targetBits, batchSize = 8, onProgress, signal }) {
+    runPoUWWorkerWalk({ worker = null, tier, wallet, targetBits, batchSize = 8, onProgress, signal }) {
       return new Promise((resolve, reject) => {
-        if (!pouwWorker) {
-          pouwWorker = new Worker('pouw-worker.js');
-        }
+        const w = worker || (pouwWorker || (pouwWorker = new Worker('pouw-worker.js')));
         const jobId = ++pouwJobSeq;
 
         const cleanup = () => {
-          pouwWorker.removeEventListener('message', onMsg);
-          pouwWorker.removeEventListener('error', onErr);
+          w.removeEventListener('message', onMsg);
+          w.removeEventListener('error', onErr);
           if (signal) signal.removeEventListener('abort', onAbort);
         };
 
         const onAbort = () => {
-          pouwWorker.postMessage({ cmd: 'stop', jobId });
+          try { w.postMessage({ cmd: 'stop', jobId }); } catch { /* ignore */ }
           cleanup();
           reject(new Error('Stopped solver.'));
         };
@@ -1534,14 +1532,14 @@
           }
         };
 
-        pouwWorker.addEventListener('message', onMsg);
-        pouwWorker.addEventListener('error', onErr);
+        w.addEventListener('message', onMsg);
+        w.addEventListener('error', onErr);
         if (signal) {
           if (signal.aborted) return onAbort();
           signal.addEventListener('abort', onAbort, { once: true });
         }
 
-        pouwWorker.postMessage({
+        w.postMessage({
           cmd: 'mine',
           jobId,
           tier,
@@ -1550,6 +1548,45 @@
           batchSize,
         });
       });
+    },
+
+    async submitStandardPoUWShare(payload) {
+      const res = await fetchJson(
+        endpoints.pouwSubmit,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...payload, chain: 'hub' }),
+        },
+        45000,
+      );
+      await this.fetchLivePoUWStatus().catch(() => {});
+      return res;
+    },
+
+    async submitLightPoUWShare(address, payload, target = 'hub') {
+      const cleanAddr = String(address || '').trim();
+      const cleanTarget = String(target || 'hub').trim();
+      const res = await fetchJson(
+        endpoints.faucet,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            address: cleanAddr,
+            chain: cleanTarget,
+            pouw: { ...payload, chain: cleanTarget },
+          }),
+        },
+        45000,
+      );
+      if (res && res.error) {
+        const err = new Error(res.error);
+        err.httpStatus = res.status || 400;
+        throw err;
+      }
+      await this.fetchLivePoUWStatus().catch(() => {});
+      return res;
     },
 
     async mineFullStandardShare(address, { onProgress, signal } = {}) {

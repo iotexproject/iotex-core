@@ -222,6 +222,7 @@ async function runMineJob(msg) {
   }
 
   let steps = 0;
+  let bestZeroBits = 0;
   const dens = new Array(batchSize);
   const nums = new Array(batchSize);
   const prefix = new Array(batchSize);
@@ -296,6 +297,10 @@ async function runMineJob(msg) {
     }
 
     for (let i = 0; i < batchSize; i++) {
+      if ((xs[i] & 255n) === 0n) {
+        const zNow = trailingZeroBits(xs[i], bits);
+        if (zNow > bestZeroBits) bestZeroBits = zNow;
+      }
       if ((xs[i] & mask) === 0n) {
         if (!isStride && steps > DIRECT_MAX_STEPS) {
           ckpts[i].push([as[i], bs[i]]);
@@ -339,6 +344,9 @@ async function runMineJob(msg) {
         walkSteps: steps,
         totalSteps,
         stepsPerSec: Math.round(totalSteps / elapsedSec),
+        bestZeroBits,
+        sampleBranch: js[0],
+        sampleX: '0x' + xs[0].toString(16).padStart(12, '0').slice(0, 12),
       });
       // Yield briefly to allow 'stop' messages to be processed
       await new Promise((r) => setTimeout(r, 0));

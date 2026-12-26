@@ -29,6 +29,11 @@
     return s.length > 18 ? `${s.slice(0, 10)}…${s.slice(-6)}` : s;
   }
 
+  function shortAddr(v) {
+    const s = String(v || '');
+    return /^0x[0-9a-fA-F]{40}$/.test(s) ? `${s.slice(0, 6)}…${s.slice(-4)}` : shortHex(s);
+  }
+
   function num(v) {
     return Number(v || 0).toLocaleString('en-US');
   }
@@ -246,7 +251,8 @@
     let mapped = raw;
     if (raw === 'overview' || raw === 'subnets' || raw === '') mapped = 'arena';
     else if (raw === 'redteam' || raw === 'red-team') mapped = 'ciphers';
-    const valid = ['arena', 'ciphers', 'benchmarks', 'wallet', 'explorer', 'docs'].includes(mapped) ? mapped : 'arena';
+    else if (raw === 'miner' || raw === 'ec-miner' || raw === 'pouw') mapped = 'mine';
+    const valid = ['arena', 'mine', 'ciphers', 'benchmarks', 'wallet', 'explorer', 'docs'].includes(mapped) ? mapped : 'arena';
 
     document.querySelectorAll('.view').forEach((section) => {
       section.hidden = section.id !== `view-${valid}`;
@@ -260,6 +266,9 @@
 
     if (valid === 'benchmarks') {
       renderBenchmarks();
+    } else if (valid === 'mine') {
+      renderMinerView();
+      refreshMinerWatchedBalance();
     } else if (valid === 'docs') {
       setDocsChapter('overview', true);
       return;
@@ -1417,6 +1426,7 @@ bunkernet-cli account call --scheme ${suite.id} \\
 
           renderNetworkChrome();
           renderPoUWPanel();
+          renderMinerView();
           renderSubnets();
           renderActivityFeed();
           renderLedger();
@@ -1428,6 +1438,10 @@ bunkernet-cli account call --scheme ${suite.id} \\
             Network.mode === 'live' ? 'No transactions in recent live blocks.' : 'No sandbox transactions yet.',
           );
           await renderWallet();
+          if (globalThis.Web3Wallet?.getState()?.connected) {
+            globalThis.Web3Wallet.refreshBalance().catch(() => {});
+          }
+          refreshMinerWatchedBalance();
         } while (refreshQueued);
       } catch (err) {
         toast(err?.message || 'Refresh failed.');
@@ -2442,9 +2456,822 @@ cast send ${registryAddr} \\
     toast(`Plotted ★ ${name} (${num(measuredGas)} gas · Rank #${gasRank}/${totalCount}) on Pareto chart!`);
   }
 
+  // --- METAMASK / RABBY WEB3 WALLET & MULTI-CORE BROWSER CPU MINER ---
+
+  const HW_CORES = Math.min(16, Math.max(1, Number(globalThis.navigator?.hardwareConcurrency || 4)));
+  let lastAutoFilledWalletAddr = '';
+  let minerUiFramePending = false;
+  let minerWatchedAddr = '';
+  let minerWatchedBalanceStr = '—';
+
+  const minerState = {
+    running: false,
+    runId: 0,
+    address: '',
+    threads: Math.min(4, HW_CORES),
+    threadChoice: HW_CORES < 4 ? 'max' : '4',
+    mode: 'auto',
+    starterAttempted: false,
+    completedSteps: 0,
+    sessionBpq: 0,
+    sessionShares: 0,
+    shareLog: [],
+    lanes: [],
+  };
+
+  function ensureIdleMinerLanes() {
+    if (minerState.running && minerState.lanes.length === minerState.threads) return;
+    if (!minerState.running) {
+      minerState.lanes = Array.from({ length: minerState.threads }, (_, idx) => ({
+        idx,
+        worker: null,
+        abort: null,
+        status: 'Idle',
+        targetLabel: 'Ready',
+        currentSteps: 0,
+        stepsPerSec: 0,
+        bestZeroBits: 0,
+        targetBits: 0,
+        sampleBranch: null,
+        sampleX: '—',
+        sharesFound: 0,
+        lastHitTs: 0,
+      }));
+    }
+  }
+
+  function updateMinerCliSnippet(addr) {
+    const clean = /^0x[0-9a-fA-F]{40}$/.test(String(addr || '').trim()) ? String(addr).trim() : '0xYourAddress';
+    const base = Network.endpoints?.api || 'https://bunkerpq.ai';
+    if ($('miner-cli-cmd')) {
+      $('miner-cli-cmd').textContent = `curl -sL ${base}/api/pouw/miner.py | python3 - --wallet ${clean} --workers ${HW_CORES}`;
+    }
+    if ($('pouw-cli-inline') && clean !== '0xYourAddress') {
+      $('pouw-cli-inline').textContent = `curl -sL ${base}/api/pouw/miner.py | python3 - --wallet ${clean} --workers 4`;
+    }
+  }
+
+  async function refreshMinerWatchedBalance() {
+    const wst = globalThis.Web3Wallet?.getState?.();
+    const inputAddr = $('miner-address')?.value?.trim() || '';
+    const targetAddr = minerState.address || ( /^0x[0-9a-fA-F]{40}$/.test(inputAddr) ? inputAddr : (wst?.address || '') );
+    if (!/^0x[0-9a-fA-F]{40}$/.test(targetAddr)) {
+      minerWatchedAddr = '';
+      minerWatchedBalanceStr = '—';
+      updateMinerTelemetryDom();
+      return;
+    }
+    try {
+      const hexBal = await Network.rpc('eth_getBalance', [targetAddr, 'latest']);
+      minerWatchedAddr = targetAddr;
+      minerWatchedBalanceStr = `${formatTestGas(BigInt(hexBal || '0x0'), 3)} BPQ`;
+    } catch {
+      if (wst?.connected && wst.address.toLowerCase() === targetAddr.toLowerCase()) {
+        minerWatchedAddr = targetAddr;
+        minerWatchedBalanceStr = `${wst.balanceFormatted} BPQ`;
+      }
+    }
+    updateMinerTelemetryDom();
+  }
+
+  function renderWeb3WalletChrome() {
+    const W = globalThis.Web3Wallet;
+    if (!W) return;
+    const st = W.getState();
+
+    const topBtn = $('web3-wallet-btn');
+    const topDot = $('web3-wallet-dot');
+    const topLbl = $('web3-wallet-label');
+    if (topBtn && topDot && topLbl) {
+      if (st.connected) {
+        topBtn.classList.add('is-connected');
+        topBtn.classList.toggle('is-wrong-chain', !st.onBunkerNet);
+        topDot.className = st.onBunkerNet ? 'wallet-dot live' : 'wallet-dot amber';
+        topLbl.textContent = st.onBunkerNet
+          ? `${shortAddr(st.address)} · ${st.balanceFormatted} BPQ`
+          : `${shortAddr(st.address)} · Switch #4691`;
+      } else {
+        topBtn.classList.remove('is-connected', 'is-wrong-chain');
+        topDot.className = 'wallet-dot';
+        topLbl.textContent = 'Connect Wallet';
+      }
+    }
+
+    if (st.connected && st.address) {
+      const prevAuto = lastAutoFilledWalletAddr.toLowerCase();
+      ['miner-address', 'faucet-address'].forEach((inputId) => {
+        const inp = $(inputId);
+        if (!inp) return;
+        const cur = inp.value.trim();
+        if (!cur || cur.toLowerCase() === prevAuto) {
+          inp.value = st.address;
+        }
+      });
+      lastAutoFilledWalletAddr = st.address;
+      updateMinerCliSnippet(st.address);
+      minerWatchedAddr = st.address;
+      minerWatchedBalanceStr = `${st.balanceFormatted} BPQ`;
+    }
+
+    const faucetConnectBtn = $('faucet-connect-mm');
+    if (faucetConnectBtn) {
+      faucetConnectBtn.textContent = st.connected
+        ? `✓ ${st.walletName || 'Wallet'} (${shortAddr(st.address)})`
+        : 'Connect MetaMask / Rabby';
+    }
+
+    const minerConnectBtn = $('miner-connect-btn');
+    if (minerConnectBtn) {
+      minerConnectBtn.textContent = st.connected
+        ? `✓ ${st.walletName || 'Connected'}: ${shortAddr(st.address)}`
+        : 'Connect MetaMask / Rabby';
+    }
+
+    const addChainBtn = $('miner-add-chain-btn');
+    if (addChainBtn) {
+      if (st.connected) {
+        addChainBtn.hidden = st.onBunkerNet;
+        addChainBtn.textContent = '+ Switch Wallet to Chain 4691';
+      } else {
+        addChainBtn.hidden = !st.hasExtension;
+        addChainBtn.textContent = '+ Add Chain 4691 to Wallet';
+      }
+    }
+
+    const hintEl = $('miner-wallet-hint');
+    if (hintEl) {
+      if (st.connected) {
+        hintEl.textContent = st.onBunkerNet
+          ? `Connected to ${st.walletName || 'Wallet'} on BunkerNet Hub (Chain 4691) · On-chain balance: ${st.balanceFormatted} BPQ (zero-value R&D fuel).`
+          : `Connected to ${st.walletName || 'Wallet'} (currently on Chain ${st.chainIdDec || '?'}) — click "+ Switch Wallet to Chain 4691" so BPQ shows in your wallet · Hub balance: ${st.balanceFormatted} BPQ.`;
+      } else {
+        hintEl.textContent = 'Connecting MetaMask or Rabby automatically adds BunkerNet Hub (Chain ID 4691 · BPQ) so mined BPQ shows up directly in your wallet.';
+      }
+    }
+
+    updateMinerTelemetryDom();
+  }
+
+  function showWeb3WalletModal() {
+    const W = globalThis.Web3Wallet;
+    if (!W) return;
+    const st = W.getState();
+    const hubRpc = Network.endpoints?.rpc || 'https://bunkerpq.ai/rpc';
+    const explorerBase = Network.explorerBaseUrl || BPQ.getExplorerBaseUrl();
+
+    const titleEl = $('web3-modal-title');
+    const bodyEl = $('web3-modal-body');
+    if (!bodyEl) return;
+
+    if (st.connected) {
+      if (titleEl) titleEl.textContent = `${st.walletName || 'Connected Wallet'}`;
+      const addrUrl = BPQ.explorerAddressUrl(st.address, Network.meta?.explorerUrl);
+      bodyEl.innerHTML = `
+        <div class="drawer-trophy-hero">
+          <div class="drawer-trophy-top">
+            <span class="status-pill ${st.onBunkerNet ? 'is-active' : 'is-halted'}">
+              <span class="${st.onBunkerNet ? 'status-dot live' : 'status-dot quarantined'}"></span>
+              <span>${st.onBunkerNet ? 'BunkerNet Hub · Chain 4691 (0x1253)' : `Wrong Chain (${st.chainIdDec || 'Unknown'})`}</span>
+            </span>
+            <span class="mono-strong">${esc(st.balanceFormatted)} BPQ</span>
+          </div>
+          <div class="mono-addr wallet-modal-addr">${esc(st.address)}</div>
+        </div>
+
+        <p class="field-hint"><code>BPQ</code> is zero-value R&amp;D test fuel on BunkerNet Hub (<code>Chain ID 4691</code>). Your private keys remain inside ${esc(st.walletName || 'your wallet extension')}.</p>
+
+        <div class="btn-row">
+          ${!st.onBunkerNet
+            ? '<button type="button" class="btn-primary" data-web3-switch-chain="1">Switch / Add BunkerNet Hub (Chain 4691)</button>'
+            : '<button type="button" class="btn-secondary" data-web3-add-chain="1">Sync Chain 4691 RPC in Wallet</button>'}
+          <button type="button" class="btn-secondary" data-web3-copy-addr="1">Copy Address</button>
+          ${addrUrl ? `<a class="btn-ghost-sm" href="${esc(addrUrl)}" target="_blank" rel="noopener">Blockscout ↗</a>` : ''}
+        </div>
+
+        <div class="btn-row">
+          <button type="button" class="btn-primary" data-web3-open-miner="1">Open Browser CPU Miner →</button>
+          <button type="button" class="btn-ghost-sm" data-web3-disconnect="1">Disconnect</button>
+        </div>
+      `;
+    } else if (st.providers.length > 0) {
+      if (titleEl) titleEl.textContent = 'Connect MetaMask or Rabby';
+      bodyEl.innerHTML = `
+        <p class="field-hint">Select your browser wallet. BunkerNet will automatically add &amp; switch to <strong>BunkerNet Hub</strong> (<code>Chain ID 4691</code> · symbol <code>BPQ</code> · RPC <code>${esc(hubRpc)}</code>).</p>
+        <div class="wallet-provider-list">
+          ${st.providers.map((p, idx) => `
+            <button type="button" class="wallet-provider-btn" data-connect-provider="${esc(p.key)}">
+              <div>
+                <strong>${esc(p.name)}</strong>
+                <div class="mono-meta">${p.rdns ? esc(p.rdns) : 'EIP-1193 Browser Extension'}</div>
+              </div>
+              <span class="tier-tag ${idx === 0 ? 'anchor' : ''}">${idx === 0 ? 'Connect →' : 'Select →'}</span>
+            </button>
+          `).join('')}
+        </div>
+        <p class="field-hint">Don't want to connect an extension? You can also paste any standard <code>0x…</code> EVM address directly into the Faucet or Browser CPU Miner.</p>
+      `;
+    } else {
+      if (titleEl) titleEl.textContent = 'Install MetaMask or Rabby (or Paste 0x Address)';
+      const manualCfg = `Network Name: BunkerNet Hub\nRPC URL: ${hubRpc}\nChain ID: 4691 (0x1253)\nCurrency Symbol: BPQ\nBlock Explorer: ${explorerBase}`;
+      bodyEl.innerHTML = `
+        <p class="field-hint">No browser wallet extension was detected. BunkerNet Hub uses standard Ethereum / Hegotá framing, so any EVM wallet (<strong>Rabby</strong>, <strong>MetaMask</strong>, <strong>Ledger</strong>) works out of the box.</p>
+        <div class="btn-row">
+          <a class="btn-primary" href="https://rabby.io" target="_blank" rel="noopener">Install Rabby Wallet ↗</a>
+          <a class="btn-secondary" href="https://metamask.io" target="_blank" rel="noopener">Install MetaMask ↗</a>
+        </div>
+        <div>
+          <div class="panel-head">
+            <h2>Manual Network Parameters (Chain 4691)</h2>
+            <button type="button" class="btn-ghost-sm" data-copy="web3-manual-cfg">Copy Params</button>
+          </div>
+          <pre id="web3-manual-cfg">${esc(manualCfg)}</pre>
+        </div>
+        <p class="field-hint">Already have an EVM <code>0x…</code> address on mobile, CLI, or hardware wallet? Close this dialog and paste it directly into the CPU Miner or Faucet — no wallet connection required to receive mined <code>BPQ</code>.</p>
+      `;
+    }
+    openDialog('web3-wallet-modal');
+  }
+
+  async function handleConnectWalletClick() {
+    const W = globalThis.Web3Wallet;
+    if (!W) return;
+    const st = W.getState();
+    if (st.connected || st.providers.length !== 1) {
+      showWeb3WalletModal();
+      return;
+    }
+    const connected = await W.connect(st.providers[0].key);
+    renderWeb3WalletChrome();
+    refreshMinerWatchedBalance();
+    toast(`Connected ${connected.walletName || 'Wallet'} (${shortAddr(connected.address)})${connected.onBunkerNet ? ' on Chain 4691.' : '.'}`);
+  }
+
+  function scheduleMinerUiTick() {
+    if (minerUiFramePending) return;
+    minerUiFramePending = true;
+    globalThis.requestAnimationFrame(() => {
+      minerUiFramePending = false;
+      updateMinerTelemetryDom();
+      renderMinerLanes();
+    });
+  }
+
+  function updateMinerTelemetryDom() {
+    const st = Network.getPoUWStatus() || {};
+    const tier = st.activeTier || {};
+    const ladder = Array.isArray(st.ladder) && st.ladder.length ? st.ladder : FALLBACK_LADDER_SPECS;
+    const crackedCount = (st.crackedTiers || []).length;
+
+    let totalSpeed = 0;
+    let inFlightSteps = 0;
+    for (const lane of minerState.lanes) {
+      if (minerState.running) {
+        totalSpeed += Number(lane.stepsPerSec || 0);
+        inFlightSteps += Number(lane.currentSteps || 0);
+      }
+    }
+    const msteps = (totalSpeed / 1_000_000).toFixed(2);
+    const totalSessionSteps = minerState.completedSteps + inFlightSteps;
+
+    if ($('miner-kpi-speed')) {
+      $('miner-kpi-speed').textContent = minerState.running
+        ? `${msteps} Msteps/s (${minerState.threads}T)`
+        : '0.00 Msteps/s';
+    }
+    if ($('miner-kpi-steps')) {
+      $('miner-kpi-steps').textContent = `${num(totalSessionSteps)} EC group ops this session`;
+    }
+
+    const mintedFmt = minerState.sessionBpq % 1 === 0
+      ? String(minerState.sessionBpq)
+      : minerState.sessionBpq.toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
+    if ($('miner-kpi-minted')) {
+      $('miner-kpi-minted').textContent = `+${mintedFmt} BPQ minted`;
+    }
+    if ($('miner-kpi-balance')) {
+      $('miner-kpi-balance').textContent = `Wallet: ${minerWatchedBalanceStr} · ${num(minerState.sessionShares)} share${minerState.sessionShares === 1 ? '' : 's'}`;
+    }
+
+    const effBits = tier.effectiveDpBits || tier.baseDpBits || 20;
+    if ($('miner-kpi-target')) {
+      $('miner-kpi-target').textContent = tier.name || 'ECC-64 (secp64k1)';
+    }
+    if ($('miner-kpi-q')) {
+      const qShort = tier.curve?.qx ? shortHex(tier.curve.qx) : 'HashToCurve';
+      $('miner-kpi-q').textContent = `Qx ${qShort} · ≥${effBits}-bit DP`;
+    }
+
+    const dpNow = Number(tier.dpTableSize ?? tier.verifiedDps ?? 0);
+    const dpExp = Number(tier.expectedDps || 4140);
+    const pct = Math.min(100, Math.max(dpNow > 0 ? 1.5 : 0, Number(tier.progressPct || ((dpNow / Math.max(1, dpExp)) * 100))));
+    if ($('miner-kpi-collision')) {
+      $('miner-kpi-collision').textContent = `${num(dpNow)} / ~${num(dpExp)} DPs`;
+    }
+    const progEl = $('miner-collision-progress');
+    if (progEl) {
+      progEl.value = Number(pct.toFixed(2));
+    }
+    if ($('miner-kpi-rungs')) {
+      $('miner-kpi-rungs').textContent = `${crackedCount} / ${ladder.length} classical curves solved`;
+    }
+
+    const badge = $('miner-status-badge');
+    if (badge) {
+      if (minerState.running) {
+        badge.textContent = `MINING LIVE · ${minerState.threads} CPU THREAD${minerState.threads > 1 ? 'S' : ''} · ${msteps} MSTEPS/S`;
+        badge.className = 'mode-tag is-live';
+      } else {
+        badge.textContent = 'IDLE · READY TO WALK';
+        badge.className = 'mode-tag';
+      }
+    }
+
+    const toggleBtn = $('miner-toggle-btn');
+    if (toggleBtn) {
+      toggleBtn.textContent = minerState.running ? '■ Stop CPU Miner' : '▶ Start CPU Miner';
+      toggleBtn.classList.toggle('is-mining', minerState.running);
+    }
+  }
+
+  function renderMinerLanes() {
+    const host = $('miner-worker-lanes');
+    if (!host) return;
+    ensureIdleMinerLanes();
+
+    host.innerHTML = minerState.lanes.map((lane) => {
+      const recentHit = lane.lastHitTs && (Date.now() - lane.lastHitTs < 2800);
+      const stateCls = recentHit
+        ? 'is-hit'
+        : (lane.status === 'Walking' ? 'is-walking' : (lane.status === 'Submitting' ? 'is-submitting' : ''));
+      const ksteps = ((lane.stepsPerSec || 0) / 1000).toFixed(0);
+      const branchTxt = lane.sampleBranch !== null && lane.sampleBranch !== undefined
+        ? `R[${String(lane.sampleBranch).padStart(2, '0')}] · x=${lane.sampleX}`
+        : 'Awaiting walk seed';
+      const zeroTxt = lane.targetBits
+        ? `Best: ${lane.bestZeroBits}z / ${lane.targetBits}z target`
+        : 'Idle';
+      const dotCls = lane.status === 'Walking' || recentHit
+        ? 'status-dot live'
+        : (lane.status === 'Submitting' ? 'status-dot' : 'status-dot idle');
+
+      return `
+        <div class="miner-lane-card ${stateCls}">
+          <div class="miner-lane-head">
+            <span class="mono-strong">Core #${lane.idx + 1}</span>
+            <span class="status-cell">
+              <span class="${dotCls}"></span>
+              <span class="mono-meta">${esc(recentHit ? 'DP MINTED!' : lane.status)}</span>
+            </span>
+          </div>
+          <div class="miner-lane-metrics">
+            <span>${minerState.running ? `${num(ksteps)} Ksteps/s` : '0 Ksteps/s'}</span>
+            <span>${num(lane.currentSteps)} ops</span>
+          </div>
+          <div class="miner-lane-branch mono-meta">${esc(branchTxt)}</div>
+          <div class="miner-lane-foot mono-meta">
+            <span>${esc(zeroTxt)}</span>
+            <span>${num(lane.sharesFound)} DP${lane.sharesFound === 1 ? '' : 's'}</span>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function renderMinerRungStrip() {
+    const host = $('miner-rung-strip');
+    if (!host) return;
+    const st = Network.getPoUWStatus() || {};
+    const activeId = st.activeTier?.id || 'ecc-64';
+    const liveLadder = Array.isArray(st.ladder) && st.ladder.length === 10 ? st.ladder : null;
+    const crackedById = new Map((st.crackedTiers || []).map((c) => [c.tierId, c]));
+
+    const rungs = FALLBACK_LADDER_SPECS.map((fb, idx) => {
+      const live = liveLadder ? liveLadder[idx] : null;
+      const cr = crackedById.get(fb.id);
+      const status = cr ? 'cracked' : (live?.status || (fb.id === activeId ? 'active' : (fb.index < 1 ? 'cracked' : 'locked')));
+      return {
+        ...fb,
+        ...(live || {}),
+        short: fb.short,
+        isSecg: Boolean(fb.isSecg),
+        status,
+        crackedPrivKey: cr?.privateKeyHex || live?.crackedPrivKey || '',
+        attestTxHash: cr?.attestTxHash || live?.attestTxHash || '',
+      };
+    });
+
+    host.innerHTML = rungs.map((r) => {
+      const cls = r.status === 'cracked'
+        ? 'is-solved'
+        : (r.status === 'active' ? 'is-active' : (r.isSecg ? 'is-secg' : 'is-locked'));
+      const badge = r.status === 'cracked'
+        ? '✓ SOLVED'
+        : (r.status === 'active' ? '● ACTIVE' : (r.isSecg ? '★ SECG' : 'LOCKED'));
+      const txUrl = r.attestTxHash ? txExplorerHref(r.attestTxHash) : '';
+      const detail = r.status === 'cracked' && r.crackedPrivKey
+        ? (txUrl
+          ? `<a class="inline-ext mono-meta" href="${esc(txUrl)}" target="_blank" rel="noopener">d=${esc(shortHex(r.crackedPrivKey))} ↗</a>`
+          : `<span class="mono-meta">d=${esc(shortHex(r.crackedPrivKey))}</span>`)
+        : `<span class="mono-meta">${r.bits}b · ~${esc(fmtSciSteps(r.expectedSteps))}</span>`;
+
+      return `
+        <div class="miner-rung-card ${cls}">
+          <div class="miner-rung-top">
+            <span class="mono-meta">R${r.index}</span>
+            <span class="miner-rung-tag">${esc(badge)}</span>
+          </div>
+          <strong class="miner-rung-name">${esc(r.short)}</strong>
+          ${detail}
+        </div>
+      `;
+    }).join('');
+  }
+
+  function renderMinerShareLog() {
+    const countEl = $('miner-log-count');
+    if (countEl) {
+      countEl.textContent = `${num(minerState.sessionShares)} SHARE${minerState.sessionShares === 1 ? '' : 'S'} THIS SESSION`;
+    }
+    const host = $('miner-share-log');
+    if (!host) return;
+    if (!minerState.shareLog.length) {
+      host.innerHTML = '<div class="miner-empty-log">Connect MetaMask / Rabby and click <strong>▶ Start CPU Miner</strong> — your first ~1-second starter DP mints <code>+0.5 BPQ</code> on-chain, then all selected CPU cores hunt full collision DPs together.</div>';
+      return;
+    }
+
+    host.innerHTML = minerState.shareLog.map((it) => {
+      const txUrl = it.txHash ? txExplorerHref(it.txHash) : '';
+      const timeStr = new Date(it.ts).toLocaleTimeString([], { hour12: false });
+      const kindBadge = it.tierCracked
+        ? '<span class="rung-pill is-target">🏆 CURVE CRACKED</span>'
+        : (it.kind === 'collision'
+          ? '<span class="tier-tag anchor">COLLISION DP</span>'
+          : '<span class="tier-tag">STARTER DP</span>');
+      return `
+        <div class="miner-share-item ${it.tierCracked ? 'is-cracked' : (it.kind === 'collision' ? 'is-collision' : '')}">
+          <div class="miner-share-left">
+            <div class="miner-share-title">
+              ${kindBadge}
+              <strong>+${esc(it.bpqStr)} BPQ</strong>
+              <span class="mono-meta">· ${it.zeroBits}-bit DP on ${esc(it.tierName)} (Core #${it.threadIdx})</span>
+            </div>
+            <div class="mono-meta">
+              ${esc(timeStr)} · ${num(it.steps)} EC ops${it.storedInTable ? ' · inserted into global collision table' : ''}
+              ${it.tierCracked && it.crackedKey ? ` · Recovered d = ${esc(it.crackedKey)}` : ''}
+            </div>
+          </div>
+          <div class="miner-share-right">
+            ${txUrl
+              ? `<a class="link-btn inline-ext" href="${esc(txUrl)}" target="_blank" rel="noopener">${esc(shortHex(it.txHash))} ↗</a>`
+              : (it.txHash ? `<span class="mono-meta">${esc(shortHex(it.txHash))}</span>` : '')}
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  function renderMinerLeaderboard() {
+    const host = $('miner-leaderboard');
+    if (!host) return;
+    const st = Network.getPoUWStatus() || {};
+    const list = Array.isArray(st.leaderboard) ? st.leaderboard : [];
+    const wst = globalThis.Web3Wallet?.getState?.();
+    const myAddr = (minerState.address || $('miner-address')?.value?.trim() || wst?.address || '').toLowerCase();
+
+    if (!list.length) {
+      host.innerHTML = '<div class="empty-cell">No Distinguished Points submitted on-chain yet — be #1 on the curve-breaker board!</div>';
+      return;
+    }
+
+    host.innerHTML = `
+      <table>
+        <thead>
+          <tr>
+            <th>#</th>
+            <th>Miner</th>
+            <th class="num-col">Collision DPs</th>
+            <th class="num-col">Verified Steps</th>
+            <th class="num-col">Minted</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${list.slice(0, 12).map((m) => {
+            const isMe = myAddr && String(m.address || '').toLowerCase() === myAddr;
+            const addrUrl = BPQ.explorerAddressUrl(m.address, Network.meta?.explorerUrl);
+            return `
+              <tr class="${isMe ? 'is-me-row' : ''}">
+                <td class="mono">${num(m.rank)}</td>
+                <td class="mono">
+                  ${addrUrl
+                    ? `<a class="link-btn inline-ext" href="${esc(addrUrl)}" target="_blank" rel="noopener">${esc(shortAddr(m.address))}</a>`
+                    : esc(shortAddr(m.address))}
+                  ${isMe ? '<span class="you-pill">YOU</span>' : ''}
+                  ${Number(m.tiersCracked || 0) > 0 ? `<span class="trophy-pill is-open">🏆 ×${num(m.tiersCracked)}</span>` : ''}
+                </td>
+                <td class="num-col">${num(m.standardDps)}${Number(m.lightDps || 0) > 0 ? ` <span class="mono-meta">(+${num(m.lightDps)})</span>` : ''}</td>
+                <td class="num-col">${esc(fmtSciSteps(m.verifiedSteps))}</td>
+                <td class="num-col mono-strong">${esc(m.mintedBpq)} BPQ</td>
+              </tr>
+            `;
+          }).join('')}
+        </tbody>
+      </table>
+    `;
+  }
+
+  function renderMinerThreadPills() {
+    const maxBtn = $('miner-max-threads-btn');
+    if (maxBtn) {
+      maxBtn.textContent = `Max (${HW_CORES})`;
+    }
+    document.querySelectorAll('#miner-thread-pills [data-threads]').forEach((btn) => {
+      const val = btn.dataset.threads;
+      const active = val === minerState.threadChoice;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-checked', active ? 'true' : 'false');
+    });
+  }
+
+  function renderMinerView() {
+    renderMinerThreadPills();
+    renderWeb3WalletChrome();
+    updateMinerTelemetryDom();
+    renderMinerLanes();
+    renderMinerRungStrip();
+    renderMinerShareLog();
+    renderMinerLeaderboard();
+  }
+
+  function stopCpuMiner(silent = false) {
+    minerState.running = false;
+    minerState.runId += 1;
+    for (const lane of minerState.lanes) {
+      minerState.completedSteps += Number(lane.currentSteps || 0);
+      lane.currentSteps = 0;
+      lane.stepsPerSec = 0;
+      lane.status = 'Stopped';
+      try { lane.abort?.abort(); } catch { /* ignore */ }
+      try { lane.worker?.terminate(); } catch { /* ignore */ }
+      lane.worker = null;
+      lane.abort = null;
+    }
+    updateMinerTelemetryDom();
+    renderMinerLanes();
+    if (!silent) {
+      toast('CPU Curve Miner stopped.');
+    }
+  }
+
+  async function runMinerThreadLoop(runId, lane) {
+    lane.worker = new Worker('pouw-worker.js');
+    try {
+      while (minerState.running && minerState.runId === runId) {
+        let st = Network.getPoUWStatus();
+        let tier = st?.activeTier;
+        if (!tier || !tier.curve || !Array.isArray(tier.stepTable)) {
+          st = await Network.fetchLivePoUWStatus();
+          tier = st?.activeTier;
+        }
+        if (!tier || !tier.curve || !Array.isArray(tier.stepTable)) {
+          throw new Error('PoUW elliptic-curve parameters unavailable from Hub.');
+        }
+
+        const effStdBits = Number(tier.effectiveDpBits || tier.baseDpBits || 20);
+        const lightBits = Number(tier.lightDpBits || 15);
+        const tryStarter = minerState.mode === 'auto'
+          && !minerState.starterAttempted
+          && minerState.sessionShares === 0
+          && lane.idx === 0;
+        if (tryStarter) {
+          minerState.starterAttempted = true;
+        }
+
+        const targetBits = tryStarter ? lightBits : effStdBits;
+        const batchSize = tryStarter ? 8 : 12;
+
+        lane.status = 'Walking';
+        lane.targetBits = targetBits;
+        lane.bestZeroBits = 0;
+        lane.currentSteps = 0;
+        lane.abort = new AbortController();
+        scheduleMinerUiTick();
+
+        let found;
+        try {
+          found = await Network.runPoUWWorkerWalk({
+            worker: lane.worker,
+            tier,
+            wallet: minerState.address,
+            targetBits,
+            batchSize,
+            signal: lane.abort.signal,
+            onProgress: (p) => {
+              if (!minerState.running || minerState.runId !== runId) return;
+              lane.currentSteps = Number(p.totalSteps || 0);
+              lane.stepsPerSec = Number(p.stepsPerSec || 0);
+              lane.bestZeroBits = Math.max(lane.bestZeroBits, Number(p.bestZeroBits || 0));
+              lane.sampleBranch = p.sampleBranch;
+              if (p.sampleX) lane.sampleX = p.sampleX;
+              scheduleMinerUiTick();
+            },
+          });
+        } catch (walkErr) {
+          if (!minerState.running || minerState.runId !== runId) break;
+          throw walkErr;
+        }
+
+        if (!minerState.running || minerState.runId !== runId) break;
+
+        minerState.completedSteps += Number(found.totalSteps || 0);
+        lane.currentSteps = 0;
+        lane.bestZeroBits = Number(found.zeroBits || targetBits);
+        lane.status = 'Submitting';
+        scheduleMinerUiTick();
+
+        const promoteToFull = !tryStarter || Number(found.zeroBits || 0) >= effStdBits;
+        try {
+          let res;
+          if (promoteToFull) {
+            res = await Network.submitStandardPoUWShare(found.payload);
+          } else {
+            res = await Network.submitLightPoUWShare(minerState.address, found.payload, 'hub');
+          }
+
+          const rawBpq = String(res?.mintedBpq || res?.amount || (promoteToFull ? '5' : '0.5'))
+            .replace(/\s*BPQ$/i, '')
+            .trim();
+          const bpqNum = Number.parseFloat(rawBpq) || 0;
+          minerState.sessionBpq += bpqNum;
+          minerState.sessionShares += 1;
+          lane.sharesFound += 1;
+          lane.lastHitTs = Date.now();
+          lane.status = 'Walking';
+
+          minerState.shareLog.unshift({
+            ts: Date.now(),
+            kind: promoteToFull ? 'collision' : 'starter',
+            tierName: tier.name,
+            zeroBits: Number(res?.zeroBits || found.zeroBits || targetBits),
+            steps: Number(found.totalSteps || 0),
+            bpq: bpqNum,
+            bpqStr: rawBpq,
+            txHash: res?.txHash || res?.hash || '',
+            storedInTable: Boolean(res?.storedInDpTable ?? res?.storedInDPTable ?? promoteToFull),
+            tierCracked: Boolean(res?.tierCracked),
+            crackedKey: res?.crackedRecord?.privateKeyHex || '',
+            threadIdx: lane.idx + 1,
+          });
+          minerState.shareLog = minerState.shareLog.slice(0, 40);
+
+          renderMinerShareLog();
+          renderMinerRungStrip();
+          renderMinerLeaderboard();
+          renderPoUWPanel();
+          updateMinerTelemetryDom();
+          if (globalThis.Web3Wallet?.getState()?.connected) {
+            globalThis.Web3Wallet.refreshBalance().catch(() => {});
+          }
+          refreshMinerWatchedBalance();
+
+          if (res?.tierCracked) {
+            toast(`🏆 CURVE CRACKED! Solved ${tier.name} private key d = ${res?.crackedRecord?.privateKeyHex || ''}!`);
+            await refresh();
+          }
+        } catch (subErr) {
+          if (!minerState.running || minerState.runId !== runId) break;
+          // If starter 15-bit drip hit 20s faucet cooldown (429), seamlessly continue into full collision DPs!
+          if (!promoteToFull && (subErr?.httpStatus === 429 || /cooldown|rate-limit/i.test(String(subErr?.message || '')))) {
+            continue;
+          }
+          // If active tier just stepped up (409), refresh status and keep walking on the new curve!
+          if (subErr?.httpStatus === 409) {
+            await Network.fetchLivePoUWStatus().catch(() => {});
+            continue;
+          }
+          toast(subErr?.message || 'Share submission error; retrying next walk…');
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+      }
+    } catch (fatalErr) {
+      if (minerState.running && minerState.runId === runId) {
+        lane.status = 'Error';
+        toast(fatalErr?.message || `Core #${lane.idx + 1} stopped on error.`);
+        scheduleMinerUiTick();
+      }
+    } finally {
+      try { lane.worker?.terminate(); } catch { /* ignore */ }
+      lane.worker = null;
+    }
+  }
+
+  async function startCpuMiner() {
+    let addr = $('miner-address')?.value?.trim() || '';
+    const W = globalThis.Web3Wallet;
+    const wst = W?.getState?.();
+
+    if (!addr) {
+      if (wst?.connected && wst.address) {
+        addr = wst.address;
+        if ($('miner-address')) $('miner-address').value = addr;
+      } else if (wst?.hasExtension) {
+        try {
+          const connected = await W.connect();
+          addr = connected.address || '';
+          if (addr && $('miner-address')) $('miner-address').value = addr;
+          renderWeb3WalletChrome();
+        } catch (err) {
+          toast(err?.message || 'Connect MetaMask / Rabby or paste a 0x address first.');
+          return;
+        }
+      } else if (Wallet.account?.address) {
+        addr = Wallet.account.address;
+        if ($('miner-address')) $('miner-address').value = addr;
+      } else {
+        showWeb3WalletModal();
+        toast('Connect MetaMask / Rabby or paste any 0x address to start mining.');
+        return;
+      }
+    }
+
+    if (!/^0x[0-9a-fA-F]{40}$/.test(addr)) {
+      toast('Enter a valid 42-character 0x EVM address (MetaMask / Rabby).');
+      $('miner-address')?.focus();
+      return;
+    }
+
+    if (Network.mode !== 'live') {
+      const ok = await Network.connect(BPQ.endpoints.rpc);
+      if (!ok) {
+        toast('Live BunkerNet Hub RPC is unreachable right now.');
+        return;
+      }
+    }
+
+    await Network.fetchLivePoUWStatus();
+
+    minerState.address = addr;
+    minerState.mode = $('miner-mode-select')?.value || 'auto';
+    minerState.running = true;
+    const runId = ++minerState.runId;
+    minerState.lanes = Array.from({ length: minerState.threads }, (_, idx) => ({
+      idx,
+      worker: null,
+      abort: null,
+      status: 'Starting',
+      targetLabel: 'Initializing',
+      currentSteps: 0,
+      stepsPerSec: 0,
+      bestZeroBits: 0,
+      targetBits: 0,
+      sampleBranch: null,
+      sampleX: '—',
+      sharesFound: 0,
+      lastHitTs: 0,
+    }));
+
+    updateMinerCliSnippet(addr);
+    refreshMinerWatchedBalance();
+    renderMinerView();
+
+    for (const lane of minerState.lanes) {
+      runMinerThreadLoop(runId, lane);
+    }
+  }
+
+  async function toggleCpuMiner() {
+    if (minerState.running) {
+      stopCpuMiner(false);
+    } else {
+      await startCpuMiner();
+    }
+  }
+
+  function setMinerThreads(choice) {
+    const cleanChoice = String(choice || '4');
+    const count = cleanChoice === 'max'
+      ? HW_CORES
+      : Math.min(16, Math.max(1, Number(cleanChoice) || 4));
+    minerState.threadChoice = cleanChoice;
+    minerState.threads = count;
+    renderMinerThreadPills();
+
+    if (minerState.running) {
+      stopCpuMiner(true);
+      startCpuMiner();
+      toast(`Scaled CPU Curve Miner to ${count} browser thread${count > 1 ? 's' : ''}.`);
+    } else {
+      ensureIdleMinerLanes();
+      renderMinerLanes();
+    }
+  }
+
   function wireEvents() {
     globalThis.addEventListener('hashchange', route);
     globalThis.addEventListener('scroll', syncActiveDocsChapterOnScroll, { passive: true });
+    globalThis.addEventListener('web3walletchange', () => {
+      renderWeb3WalletChrome();
+      renderMinerLeaderboard();
+    });
     globalThis.addEventListener('networkchange', () => {
       renderNetworkChrome();
       refresh();
@@ -2458,6 +3285,56 @@ cast send ${registryAddr} \\
       const closeBtn = e.target.closest('[data-close]');
       if (closeBtn) {
         closeBtn.closest('dialog')?.close();
+        return;
+      }
+
+      const providerBtn = e.target.closest('[data-connect-provider]');
+      if (providerBtn) {
+        guard(async () => {
+          const st = await globalThis.Web3Wallet.connect(providerBtn.dataset.connectProvider);
+          $('web3-wallet-modal')?.close();
+          renderWeb3WalletChrome();
+          refreshMinerWatchedBalance();
+          toast(`Connected ${st.walletName || 'Wallet'} (${shortAddr(st.address)}).`);
+        }, providerBtn);
+        return;
+      }
+
+      if (e.target.closest('[data-web3-switch-chain]') || e.target.closest('[data-web3-add-chain]')) {
+        const btn = e.target.closest('button');
+        guard(async () => {
+          await globalThis.Web3Wallet.ensureBunkerNetChain();
+          await globalThis.Web3Wallet.refreshBalance();
+          showWeb3WalletModal();
+          toast('Switched wallet to BunkerNet Hub (Chain 4691 · BPQ).');
+        }, btn);
+        return;
+      }
+
+      if (e.target.closest('[data-web3-copy-addr]')) {
+        const addr = globalThis.Web3Wallet?.getState()?.address || '';
+        if (addr) copyText(addr, 'Wallet address copied.');
+        return;
+      }
+
+      if (e.target.closest('[data-web3-open-miner]')) {
+        $('web3-wallet-modal')?.close();
+        if (globalThis.location) globalThis.location.hash = '#mine';
+        route();
+        return;
+      }
+
+      if (e.target.closest('[data-web3-disconnect]')) {
+        globalThis.Web3Wallet?.disconnect();
+        $('web3-wallet-modal')?.close();
+        renderWeb3WalletChrome();
+        toast('Disconnected browser wallet.');
+        return;
+      }
+
+      const threadPill = e.target.closest('#miner-thread-pills [data-threads]');
+      if (threadPill) {
+        setMinerThreads(threadPill.dataset.threads);
         return;
       }
 
@@ -2664,6 +3541,50 @@ cast send ${registryAddr} \\
           toast(`Selected ${def.name} (${def.id}) for in-browser signing.`);
         }
       };
+    }
+
+    // Web3 Wallet (MetaMask / Rabby) & Browser Multi-Core CPU Miner controls
+    const topWalletBtn = $('web3-wallet-btn');
+    if (topWalletBtn) {
+      topWalletBtn.onclick = () => guard(handleConnectWalletClick, topWalletBtn);
+    }
+    const faucetMmBtn = $('faucet-connect-mm');
+    if (faucetMmBtn) {
+      faucetMmBtn.onclick = () => guard(handleConnectWalletClick, faucetMmBtn);
+    }
+    const minerConnectBtn = $('miner-connect-btn');
+    if (minerConnectBtn) {
+      minerConnectBtn.onclick = () => guard(handleConnectWalletClick, minerConnectBtn);
+    }
+    const minerAddChainBtn = $('miner-add-chain-btn');
+    if (minerAddChainBtn) {
+      minerAddChainBtn.onclick = () => guard(async () => {
+        await globalThis.Web3Wallet.addNetworkToWallet();
+        await globalThis.Web3Wallet.refreshBalance();
+        renderWeb3WalletChrome();
+        toast('Added BunkerNet Hub (Chain 4691 · BPQ) to your wallet.');
+      }, minerAddChainBtn);
+    }
+    const minerToggleBtn = $('miner-toggle-btn');
+    if (minerToggleBtn) {
+      minerToggleBtn.onclick = () => guard(toggleCpuMiner, minerToggleBtn);
+    }
+    const minerModeSel = $('miner-mode-select');
+    if (minerModeSel) {
+      minerModeSel.onchange = () => {
+        minerState.mode = minerModeSel.value || 'auto';
+      };
+    }
+    const minerAddrInput = $('miner-address');
+    if (minerAddrInput) {
+      minerAddrInput.addEventListener('input', () => {
+        const v = minerAddrInput.value.trim();
+        updateMinerCliSnippet(v);
+        if (/^0x[0-9a-fA-F]{40}$/.test(v)) {
+          refreshMinerWatchedBalance();
+          renderMinerLeaderboard();
+        }
+      });
     }
 
     // Home Test Gas Faucet
@@ -3094,10 +4015,15 @@ cast send ${registryAddr} \\
   }
 
   async function bootstrap() {
+    ensureIdleMinerLanes();
     wireEvents();
     renderQuickTerminal();
     updateDynamicLinksAndDocs();
+    renderWeb3WalletChrome();
     route();
+    if (globalThis.Web3Wallet) {
+      globalThis.Web3Wallet.silentRestore().catch(() => {});
+    }
     await refresh();
     await Network.connect(BPQ.endpoints.rpc);
     await refresh();

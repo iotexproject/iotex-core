@@ -14,6 +14,7 @@
   <script defer src="abi.js"></script>
   <script defer src="rpc.js"></script>
   <script defer src="wallet.js"></script>
+  <script defer src="web3wallet.js"></script>
   <script defer src="app.js"></script>
 </head>
 <body>
@@ -28,6 +29,7 @@
 
       <nav class="nav" aria-label="Primary navigation">
         <a href="#arena" data-route="arena">Hub &amp; Chains</a>
+        <a href="#mine" data-route="mine">EC Miner</a>
         <a href="#ciphers" data-route="ciphers">Red-Team Arena</a>
         <a href="#benchmarks" data-route="benchmarks">Benchmarks</a>
         <a href="#wallet" data-route="wallet">Signer Lab</a>
@@ -35,13 +37,20 @@
         <a id="nav-block-explorer" href="https://explorer.bunkerpq.ai" target="_blank" rel="noopener">Explorer ↗</a>
       </nav>
 
-      <button id="network-button" class="ticker-btn" type="button" title="Configure RPC / Network Mode">
-        <span class="status-dot" id="network-dot"></span>
-        <span id="ticker-chain">#4691</span>
-        <span class="ticker-sep">·</span>
-        <span id="ticker-height">—</span>
-        <span class="ticker-mode" id="network-label">CONNECTING</span>
-      </button>
+      <div class="topbar-actions">
+        <button id="web3-wallet-btn" class="wallet-connect-btn" type="button" title="Connect MetaMask or Rabby Wallet (Chain 4691)">
+          <span class="wallet-dot" id="web3-wallet-dot"></span>
+          <span id="web3-wallet-label">Connect Wallet</span>
+        </button>
+
+        <button id="network-button" class="ticker-btn" type="button" title="Configure RPC / Network Mode">
+          <span class="status-dot" id="network-dot"></span>
+          <span id="ticker-chain">#4691</span>
+          <span class="ticker-sep">·</span>
+          <span id="ticker-height">—</span>
+          <span class="ticker-mode" id="network-label">CONNECTING</span>
+        </button>
+      </div>
     </div>
   </header>
 
@@ -89,9 +98,9 @@
 
           <div class="hero-links">
             <a class="btn-primary" href="#docs">Read Docs: What is BunkerNet? →</a>
-            <a class="btn-secondary" href="#ciphers">Enter Red-Team Arena</a>
-            <a class="btn-secondary" href="#benchmarks">Open Wind Tunnel</a>
-            <a class="btn-ghost-sm" href="#faucet-panel" id="jump-faucet">PoUW Test Gas</a>
+            <a class="btn-secondary" href="#mine">Browser CPU Miner</a>
+            <a class="btn-secondary" href="#ciphers">Red-Team Arena</a>
+            <a class="btn-ghost-sm" href="#benchmarks">Wind Tunnel</a>
             <a class="btn-ghost-sm" href="https://github.com/iotexproject/iips/blob/master/iip-67.md" target="_blank" rel="noopener">IIP-67 Spec ↗</a>
           </div>
         </div>
@@ -283,9 +292,10 @@
 
           <form id="home-faucet-form" class="faucet-form">
             <div class="faucet-field faucet-addr">
-              <label for="faucet-address">Recipient Address</label>
+              <label for="faucet-address">Recipient Address (MetaMask / Rabby)</label>
               <div class="input-split">
-                <input id="faucet-address" type="text" placeholder="0x0000000000000000000000000000000000000000" required pattern="0x[a-fA-F0-9]{40}">
+                <input id="faucet-address" type="text" placeholder="Connect MetaMask / Rabby or paste 0x..." required pattern="0x[a-fA-F0-9]{40}">
+                <button id="faucet-connect-mm" type="button" class="btn-secondary">Connect MetaMask / Rabby</button>
                 <button id="faucet-use-wallet" type="button" class="btn-ghost-sm" hidden>Use Signer Lab</button>
               </div>
             </div>
@@ -299,7 +309,7 @@
             </div>
             <div class="faucet-action">
               <button id="home-faucet-submit" type="submit" class="btn-primary">Mine 0.5 BPQ (~1s)</button>
-              <button id="home-bg-mine-btn" type="button" class="btn-secondary" title="Continuously solve full Distinguished Points in this browser tab">Background Solver</button>
+              <a href="#mine" class="btn-secondary" id="home-open-miner-link">Multi-Core CPU Miner →</a>
             </div>
           </form>
           <div id="faucet-result" class="faucet-result" hidden></div>
@@ -678,6 +688,7 @@
 
           <div class="docs-sidebar-box">
             <div class="docs-nav-label">QUICK ACTIONS</div>
+            <a class="docs-quick-link" href="#mine">→ Browser Multi-Core CPU Miner</a>
             <a class="docs-quick-link" href="#ciphers">→ Browse Red-Team Targets</a>
             <a class="docs-quick-link" href="#benchmarks">→ Benchmark a .bin (5s)</a>
             <a class="docs-quick-link" href="#faucet-panel">→ Mine 0.5 BPQ (~1s)</a>
@@ -726,6 +737,14 @@
                   <span class="mono-meta">Open Tab →</span>
                 </div>
                 <p>Live status of BunkerNet Hub (<code>Chain 4691</code>) and connected peer chains (<code>0x9001 CompactMQ</code>, <code>0x9002 WOTS-Quorum</code>, <code>0x9004 Canary</code>), recent cross-chain checkpoints, and the 1-second browser PoUW gas faucet.</p>
+              </a>
+
+              <a class="docs-sitemap-card" href="#mine">
+                <div class="docs-sitemap-top">
+                  <strong>EC Miner</strong>
+                  <span class="mono-meta">Open Tab →</span>
+                </div>
+                <p>Multi-core browser CPU miner. Connect MetaMask or Rabby, spin up 1–16 parallel WebWorker threads on the live classical elliptic-curve challenge (<code>ECC-48</code> → <code>secp128r1</code>), and mint <code>BPQ</code> directly to your wallet.</p>
               </a>
 
               <a class="docs-sitemap-card" href="#ciphers">
@@ -1427,6 +1446,129 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });</pre
         </aside>
       </div>
     </section>
+
+    <!-- 06. EC CHALLENGE — BROWSER MULTI-CORE CPU MINER (#mine) -->
+    <section id="view-mine" class="view" hidden>
+      <div class="subpage-header">
+        <div>
+          <div class="kicker">EC CHALLENGE · MULTI-CORE WEBWORKER POLLARD'S RHO · ZERO-VALUE BPQ FUEL</div>
+          <h1 class="subpage-title">Browser CPU Curve Miner</h1>
+          <p class="subpage-desc">Connect MetaMask or Rabby and point your laptop or desktop CPU cores at BunkerNet's live classical elliptic-curve challenge (<code>ECC-48</code> → <code>secp128r1</code>). Every Distinguished Point your browser discovers mints <code>BPQ</code> test fuel directly to your wallet and moves the global collision table closer to recovering the active curve's private key <code>d</code>. <a class="docs-inline-link" href="#docs-bpq">How the 21M curve &amp; Pollard's Rho work →</a></p>
+        </div>
+        <div class="mode-tag" id="miner-status-badge">IDLE · READY TO WALK</div>
+      </div>
+
+      <!-- WALLET & MULTI-CORE CONTROL DECK -->
+      <section class="panel miner-deck" aria-label="CPU Miner Controls">
+        <div class="miner-wallet-bar">
+          <div class="miner-wallet-info">
+            <span class="pouw-stat-label">Payout Wallet (BunkerNet Hub · Chain 4691)</span>
+            <div class="miner-wallet-row">
+              <button type="button" id="miner-connect-btn" class="btn-secondary">Connect MetaMask / Rabby</button>
+              <button type="button" id="miner-add-chain-btn" class="btn-ghost-sm" hidden>+ Add Chain 4691 to Wallet</button>
+              <input id="miner-address" class="miner-addr-input" type="text" placeholder="Connect MetaMask / Rabby or paste any 0x address…" pattern="0x[a-fA-F0-9]{40}">
+            </div>
+            <div class="mono-meta" id="miner-wallet-hint">Connecting MetaMask or Rabby automatically adds BunkerNet Hub (Chain ID 4691 · BPQ) so mined BPQ shows up directly in your wallet.</div>
+          </div>
+
+          <div class="miner-controls-right">
+            <div class="miner-control-group">
+              <span class="pouw-stat-label">Browser CPU Threads</span>
+              <div class="miner-thread-pills" id="miner-thread-pills" role="radiogroup" aria-label="CPU worker threads">
+                <button type="button" class="filter-pill" data-threads="1">1 Core</button>
+                <button type="button" class="filter-pill" data-threads="2">2 Cores</button>
+                <button type="button" class="filter-pill active" data-threads="4">4 Cores</button>
+                <button type="button" class="filter-pill" data-threads="8">8 Cores</button>
+                <button type="button" class="filter-pill" data-threads="max" id="miner-max-threads-btn">Max</button>
+              </div>
+            </div>
+
+            <div class="miner-control-group">
+              <span class="pouw-stat-label">Share Mode</span>
+              <select id="miner-mode-select" class="miner-mode-select">
+                <option value="auto">Auto (1s Starter Drip → Full Collision DPs)</option>
+                <option value="standard">Full Collision DPs Only (+5 BPQ · cracks curve)</option>
+              </select>
+            </div>
+
+            <div class="miner-start-wrap">
+              <button type="button" id="miner-toggle-btn" class="btn-primary miner-start-btn">▶ Start CPU Miner</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 4-CARD REAL-TIME TELEMETRY STRIP -->
+        <div class="pouw-telemetry-strip miner-kpi-strip">
+          <div class="pouw-stat">
+            <span class="pouw-stat-label">Your Browser Speed</span>
+            <strong id="miner-kpi-speed">0.00 Msteps/s</strong>
+            <span class="mono-meta" id="miner-kpi-steps">0 EC group ops this session</span>
+          </div>
+          <div class="pouw-stat">
+            <span class="pouw-stat-label">Your Session / Wallet Balance</span>
+            <strong id="miner-kpi-minted">+0 BPQ minted</strong>
+            <span class="mono-meta" id="miner-kpi-balance">Wallet balance: — · 0 shares</span>
+          </div>
+          <div class="pouw-stat">
+            <span class="pouw-stat-label">Active Classical Target</span>
+            <strong id="miner-kpi-target">ECC-64 (secp64k1)</strong>
+            <span class="mono-meta" id="miner-kpi-q">Q = HashToCurve · 24-bit DP</span>
+          </div>
+          <div class="pouw-stat">
+            <span class="pouw-stat-label">Global Collision Progress</span>
+            <strong id="miner-kpi-collision">0 / 4,140 DPs</strong>
+            <progress id="miner-collision-progress" class="miner-progress" max="100" value="1"></progress>
+            <span class="mono-meta" id="miner-kpi-rungs">1 / 10 classical curves solved</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- LIVE MULTI-CORE 32-BRANCH POLLARD'S RHO WORKER LANES -->
+      <section class="concepts-section" aria-label="Live CPU Thread Lanes">
+        <div class="section-bar">
+          <h2>Live CPU Worker Threads (32-Branch Kangaroo / Rho Walk)</h2>
+          <span class="mono-meta" id="miner-lanes-meta">BRANCH RULE: j = ((x &gt;&gt; 16) ^ (x &gt;&gt; 29) ^ (x &gt;&gt; 41)) &amp; 31</span>
+        </div>
+        <div id="miner-worker-lanes" class="miner-lanes-grid"></div>
+      </section>
+
+      <!-- 10-RUNG CLASSICAL ECC CHALLENGE LADDER STRIP -->
+      <section class="concepts-section" aria-label="Classical ECC Challenge Ladder">
+        <div class="section-bar">
+          <h2>10-Rung Classical Elliptic-Curve Challenge Ladder</h2>
+          <span class="mono-meta">BIRTHDAY COLLISION ON RUNG K SOLVES PRIVATE KEY d ON-CHAIN &amp; UNLOCKS RUNG K+1</span>
+        </div>
+        <div id="miner-rung-strip" class="miner-rung-strip"></div>
+      </section>
+
+      <!-- SESSION SHARE LOG + GLOBAL CURVE-BREAKER LEADERBOARD -->
+      <section class="concepts-section" aria-label="Minted Shares and Global Leaderboard">
+        <div class="miner-bottom-grid">
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Your Minted Distinguished Points</h2>
+              <span class="mono-meta" id="miner-log-count">0 SHARES THIS SESSION</span>
+            </div>
+            <div id="miner-share-log" class="miner-share-log">
+              <div class="miner-empty-log">Connect MetaMask / Rabby and click <strong>▶ Start CPU Miner</strong> — your first ~1-second starter DP mints <code>+0.5 BPQ</code> on-chain, then all selected CPU cores hunt full collision DPs together.</div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-head">
+              <h2>Global Curve-Breaker Leaderboard</h2>
+              <span class="mono-meta">LIVE /api/pouw/status</span>
+            </div>
+            <div id="miner-leaderboard" class="table-frame compact"></div>
+            <div class="pouw-cli-hint">
+              <span class="mono-meta">Want 50× faster native multi-core / CUDA?</span>
+              <code id="miner-cli-cmd">curl -sL https://bunkerpq.ai/api/pouw/miner.py | python3 - --wallet 0xYourAddress --workers 8</code>
+              <button type="button" class="btn-ghost-sm" data-copy="miner-cli-cmd">Copy CLI</button>
+            </div>
+          </div>
+        </div>
+      </section>
+    </section>
   </main>
 
   <footer class="footer">
@@ -1439,6 +1581,7 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });</pre
       </div>
       <div class="footer-right">
         <a href="#arena">Hub &amp; Chains</a>
+        <a href="#mine">EC Miner</a>
         <a href="#ciphers">Red-Team Arena</a>
         <a href="#benchmarks">Benchmarks</a>
         <a href="#wallet">Signer Lab</a>
@@ -1591,6 +1734,18 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });</pre
       <button type="button" class="icon-close" data-close aria-label="Close">×</button>
     </div>
     <div id="detail-content" class="drawer-body"></div>
+  </dialog>
+
+  <!-- METAMASK / RABBY WEB3 WALLET MODAL -->
+  <dialog id="web3-wallet-modal" class="modal">
+    <div class="modal-head">
+      <div>
+        <div class="kicker">EIP-1193 / EIP-6963 · BUNKERNET HUB (CHAIN 4691)</div>
+        <h2 id="web3-modal-title">Connect MetaMask or Rabby</h2>
+      </div>
+      <button type="button" class="icon-close" data-close aria-label="Close">×</button>
+    </div>
+    <div id="web3-modal-body" class="drawer-body"></div>
   </dialog>
 
   <div id="toast" role="status" aria-live="polite"></div>

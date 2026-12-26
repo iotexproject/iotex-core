@@ -3361,3 +3361,504 @@ section[id],
     text-align: left;
   }
 }
+
+/* ============================================================
+   MetaMask / Rabby Wallet Chrome & Multi-Core CPU Curve Miner
+   ============================================================ */
+
+.topbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.wallet-connect-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--ink);
+  color: #FFFFFF;
+  border: 1px solid var(--ink);
+  border-radius: var(--radius);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.wallet-connect-btn:hover {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.wallet-connect-btn.is-connected {
+  background: var(--surface);
+  color: var(--ink);
+  border-color: var(--rule-ink);
+}
+
+.wallet-connect-btn.is-connected:hover {
+  background: var(--surface-hover);
+  border-color: var(--accent);
+}
+
+.wallet-connect-btn.is-wrong-chain {
+  border-color: var(--amber);
+  background: var(--amber-soft);
+  color: #7C3F04;
+}
+
+.wallet-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #9CA3AF;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.wallet-dot.live {
+  background: var(--green);
+}
+
+.wallet-dot.amber {
+  background: var(--amber);
+}
+
+.status-dot.idle {
+  background: #B8B4A9;
+}
+
+.wallet-modal-addr {
+  margin-top: 6px;
+  font-size: 12.5px;
+  word-break: break-all;
+  color: var(--ink-secondary);
+}
+
+.wallet-provider-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.wallet-provider-btn {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 16px;
+  background: var(--surface);
+  border: 1px solid var(--rule-ink);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius);
+  text-align: left;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.wallet-provider-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--accent);
+}
+
+.miner-deck {
+  padding: 22px 24px 20px;
+}
+
+.miner-wallet-bar {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  gap: 22px;
+  align-items: start;
+  padding-bottom: 18px;
+  margin-bottom: 18px;
+  border-bottom: 1px solid var(--hairline-strong);
+}
+
+.miner-wallet-info {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.miner-wallet-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.miner-addr-input {
+  flex: 1 1 250px;
+  min-width: 0;
+  padding: 9px 12px;
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius);
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--ink);
+}
+
+.miner-addr-input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.miner-controls-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: flex-end;
+  gap: 14px 16px;
+}
+
+.miner-control-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.miner-thread-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.miner-mode-select {
+  padding: 8px 11px;
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius);
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.miner-start-wrap {
+  display: flex;
+  align-items: flex-end;
+}
+
+.miner-start-btn {
+  min-width: 178px;
+  padding: 10px 18px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+}
+
+.miner-start-btn.is-mining {
+  background: var(--crimson);
+  border-color: var(--crimson);
+  color: #FFFFFF;
+}
+
+.miner-start-btn.is-mining:hover {
+  background: #991B1B;
+  border-color: #991B1B;
+}
+
+.miner-kpi-strip {
+  margin-bottom: 0;
+}
+
+.miner-progress {
+  width: 100%;
+  height: 6px;
+  margin: 4px 0 2px;
+  appearance: none;
+  -webkit-appearance: none;
+  border: 0;
+  border-radius: 2px;
+  background: #DFDCD2;
+  overflow: hidden;
+}
+
+.miner-progress::-webkit-progress-bar {
+  background: #DFDCD2;
+  border-radius: 2px;
+}
+
+.miner-progress::-webkit-progress-value {
+  background: var(--accent);
+  border-radius: 2px;
+}
+
+.miner-progress::-moz-progress-bar {
+  background: var(--accent);
+  border-radius: 2px;
+}
+
+.miner-lanes-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
+  gap: 12px;
+}
+
+.miner-lane-card {
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-top: 2px solid var(--hairline-strong);
+  border-radius: var(--radius);
+  padding: 13px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.miner-lane-card.is-walking {
+  border-top-color: var(--accent);
+}
+
+.miner-lane-card.is-submitting {
+  border-top-color: var(--amber);
+  background: var(--amber-soft);
+}
+
+.miner-lane-card.is-hit {
+  border-color: var(--green);
+  border-top-color: var(--green);
+  background: var(--green-soft);
+}
+
+.miner-lane-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.miner-lane-metrics {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.miner-lane-branch {
+  padding: 4px 7px;
+  background: var(--surface-recessed);
+  border-radius: var(--radius);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.miner-lane-foot {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 11px;
+}
+
+.miner-rung-strip {
+  display: grid;
+  grid-template-columns: repeat(10, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.miner-rung-card {
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-top: 3px solid #A8A498;
+  border-radius: var(--radius);
+  padding: 10px 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.miner-rung-card.is-solved {
+  background: var(--green-soft);
+  border-color: rgba(15, 110, 67, 0.35);
+  border-top-color: var(--green);
+}
+
+.miner-rung-card.is-active {
+  background: #EEF3FF;
+  border-color: var(--accent);
+  border-top-color: var(--accent);
+}
+
+.miner-rung-card.is-secg {
+  background: var(--amber-soft);
+  border-top-color: var(--amber);
+}
+
+.miner-rung-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 4px;
+}
+
+.miner-rung-tag {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--ink-secondary);
+}
+
+.miner-rung-card.is-solved .miner-rung-tag {
+  color: var(--green);
+}
+
+.miner-rung-card.is-active .miner-rung-tag {
+  color: var(--accent);
+}
+
+.miner-rung-name {
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.miner-bottom-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+  gap: 18px;
+  align-items: start;
+}
+
+.miner-share-log {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  max-height: 410px;
+  overflow-y: auto;
+}
+
+.miner-empty-log {
+  padding: 18px 16px;
+  background: var(--surface-recessed);
+  border: 1px dashed var(--hairline-strong);
+  border-radius: var(--radius);
+  font-size: 13px;
+  color: var(--ink-secondary);
+}
+
+.miner-share-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  background: var(--surface-recessed);
+  border: 1px solid var(--hairline);
+  border-left: 3px solid var(--rule-ink);
+  border-radius: var(--radius);
+}
+
+.miner-share-item.is-collision {
+  border-left-color: var(--accent);
+  background: var(--surface);
+}
+
+.miner-share-item.is-cracked {
+  border-color: var(--green);
+  border-left-color: var(--green);
+  background: var(--green-soft);
+}
+
+.miner-share-left {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.miner-share-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+}
+
+.is-me-row {
+  background: rgba(0, 71, 255, 0.05);
+}
+
+.you-pill {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  background: var(--accent);
+  color: #FFFFFF;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  border-radius: 2px;
+  vertical-align: middle;
+}
+
+@media (max-width: 1120px) {
+  .miner-wallet-bar {
+    grid-template-columns: 1fr;
+  }
+  .miner-controls-right {
+    justify-content: flex-start;
+  }
+  .miner-rung-strip {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .miner-bottom-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 760px) {
+  .topbar-actions {
+    gap: 6px;
+  }
+  .wallet-connect-btn {
+    padding: 5px 9px;
+    font-size: 10.5px;
+  }
+  #ticker-chain,
+  .ticker-sep,
+  #ticker-height {
+    display: none;
+  }
+  .ticker-mode {
+    margin-left: 0;
+    padding-left: 0;
+    border-left: 0;
+  }
+  .miner-deck {
+    padding: 16px 14px;
+  }
+  .miner-rung-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .miner-start-btn {
+    width: 100%;
+  }
+  .miner-start-wrap {
+    width: 100%;
+  }
+  .miner-mode-select {
+    width: 100%;
+    max-width: 100%;
+  }
+}
