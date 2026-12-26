@@ -25,6 +25,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 
+	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet/subnet"
 	"github.com/iotexproject/iotex-core/v2/pkg/unit"
 )
 
@@ -733,6 +734,9 @@ type PoUWEngine struct {
 
 	lightByAddr map[string]time.Time
 	lightByIP   map[string][]time.Time
+
+	nonceMu   sync.Mutex
+	nextNonce map[string]uint64
 }
 
 func newPoUWEngine(stack *bunkerStack, dataDir string) (*PoUWEngine, error) {
@@ -765,6 +769,7 @@ func newPoUWEngine(stack *bunkerStack, dataDir string) (*PoUWEngine, error) {
 		dpTable:     make(map[string]dpEntry),
 		lightByAddr: make(map[string]time.Time),
 		lightByIP:   make(map[string][]time.Time),
+		nextNonce:   make(map[string]uint64),
 	}
 
 	statePath := filepath.Join(pouwDir, "pouw-state.json")
@@ -1461,12 +1466,10 @@ func (e *PoUWEngine) VerifyAndSubmit(ctx context.Context, req PoUWSubmitRequest,
 			targetClient = e.stack.subnet9002.client
 		}
 
-		txCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
+		txCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 		defer cancel()
 
-		e.stack.faucetTxMu.Lock()
-		rcpt, txErr := targetClient.SendTx(txCtx, e.stack.keys.Faucet, &minerAddr, payoutWei, 100_000, nil)
-		e.stack.faucetTxMu.Unlock()
+		rcpt, txErr := e.sendPipelinedFaucetTx(txCtx, chainKey, targetClient, minerAddr, payoutWei)
 		if txErr != nil {
 			log.Printf("[pouw] warn: on-chain payout failed for %s (%s wei): %v", minerAddr.Hex(), payoutWei.String(), txErr)
 			return nil, 500, fmt.Errorf("PoUW verified but payout tx failed: %w", txErr)
@@ -1726,4 +1729,59 @@ func (e *PoUWEngine) StatusPayload() map[string]any {
 		"crackedTiers": crackedCopy,
 		"leaderboard":  topList,
 	}
+}
+
+// sendPipelinedFaucetTx allocates monotonically increasing Faucet nonces and broadcasts immediately
+// without holding a lock during the 2.5s block receipt wait, allowing concurrent PoUW shares to settle in 1 block.
+func (e *PoUWEngine) sendPipelinedFaucetTx(
+	ctx context.Context,
+	chainKey string,
+	client *subnet.RPCClient,
+	toAddr common.Address,
+	value *big.Int,
+) (*types.Receipt, error) {
+	gasPrice := big.NewInt(1_000_000_000_000) // 1 Qev
+
+	e.nonceMu.Lock()
+	chainNonce, hasCached := e.nextNonce[chainKey]
+	if !hasCached {
+		pending, err := client.Eth.PendingNonceAt(ctx, e.stack.keys.FaucetAddr)
+		if err != nil {
+			e.nonceMu.Unlock()
+			return nil, fmt.Errorf("pending nonce: %w", err)
+		}
+		chainNonce = pending
+	}
+
+	tx := types.NewTransaction(chainNonce, toAddr, value, 100_000, gasPrice, nil)
+	signed, err := types.SignTx(tx, types.NewEIP155Signer(client.ChainID), e.stack.keys.Faucet)
+	if err != nil {
+		e.nonceMu.Unlock()
+		return nil, fmt.Errorf("sign tx: %w", err)
+	}
+	if err := client.Eth.SendTransaction(ctx, signed); err != nil {
+		// Resync nonce once from mempool on mismatch/eviction
+		pending, pErr := client.Eth.PendingNonceAt(ctx, e.stack.keys.FaucetAddr)
+		if pErr != nil {
+			delete(e.nextNonce, chainKey)
+			e.nonceMu.Unlock()
+			return nil, fmt.Errorf("send tx: %w", err)
+		}
+		chainNonce = pending
+		tx = types.NewTransaction(chainNonce, toAddr, value, 100_000, gasPrice, nil)
+		signed, err = types.SignTx(tx, types.NewEIP155Signer(client.ChainID), e.stack.keys.Faucet)
+		if err != nil {
+			e.nonceMu.Unlock()
+			return nil, fmt.Errorf("sign retry tx: %w", err)
+		}
+		if err := client.Eth.SendTransaction(ctx, signed); err != nil {
+			delete(e.nextNonce, chainKey)
+			e.nonceMu.Unlock()
+			return nil, fmt.Errorf("send retry tx: %w", err)
+		}
+	}
+	e.nextNonce[chainKey] = chainNonce + 1
+	e.nonceMu.Unlock()
+
+	return client.WaitReceipt(ctx, signed.Hash())
 }
