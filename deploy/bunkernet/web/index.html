@@ -759,18 +759,10 @@
               <li><strong>Post-Quantum Chain &amp; Algorithm Teams:</strong> Read <a class="docs-inline-link" href="#docs-connect">Chapter 05: Connect a Chain &amp; SDK →</a> and <a class="docs-inline-link" href="#docs-rv64im">Chapter 06: RV64IM Sandbox Spec →</a> to compile and register your verifier.</li>
               <li><strong>Curious About <code>BPQ</code> Test Gas &amp; Classical Curve Cracking:</strong> Read <a class="docs-inline-link" href="#docs-bpq">Chapter 04: BPQ Fuel &amp; ECC PoUW →</a> for the visual 10-year halving curve and classical ECC staircase.</li>
             </ul>
-
-            <nav class="docs-pager" aria-label="Chapter pagination">
-              <span></span>
-              <a class="docs-pager-btn is-next" href="#docs-architecture">
-                <span class="mono-meta">NEXT CHAPTER</span>
-                <strong>02 · Architecture &amp; PQ-ICM →</strong>
-              </a>
-            </nav>
           </article>
 
           <!-- CHAPTER 02: ARCHITECTURE, PQ-ICM & CONCEPTS -->
-          <article class="docs-chapter" id="doc-chap-architecture" data-chapter-panel="architecture" hidden>
+          <article class="docs-chapter" id="doc-chap-architecture" data-chapter-panel="architecture">
             <header class="docs-chap-head">
               <div class="kicker">DOCS / START HERE · CHAPTER 02</div>
               <h2>Architecture, PQ-ICM &amp; Core Concepts</h2>
@@ -924,21 +916,10 @@
                 <dd><code>BPQ</code> is the Hub's zero-value native test gas (minted via classical ECC PoUW). <code>BPQ-N</code> (such as <code>BPQ-0</code>, <code>BPQ-3</code>, <code>BPQ-21</code>) is a numbered on-chain proof-of-kill trophy automatically awarded to the address that breaks Target <code>#N</code>.</dd>
               </div>
             </div>
-
-            <nav class="docs-pager" aria-label="Chapter pagination">
-              <a class="docs-pager-btn" href="#docs">
-                <span class="mono-meta">PREVIOUS</span>
-                <strong>← 01 · What is BunkerNet?</strong>
-              </a>
-              <a class="docs-pager-btn is-next" href="#docs-redteam">
-                <span class="mono-meta">NEXT CHAPTER</span>
-                <strong>03 · Red-Team &amp; BPQ-N →</strong>
-              </a>
-            </nav>
           </article>
 
           <!-- CHAPTER 03: RED-TEAM & BPQ-N TROPHIES -->
-          <article class="docs-chapter" id="doc-chap-redteam" data-chapter-panel="redteam" hidden>
+          <article class="docs-chapter" id="doc-chap-redteam" data-chapter-panel="redteam">
             <header class="docs-chap-head">
               <div class="kicker">DOCS / PARTICIPATE · CHAPTER 03</div>
               <h2>Red-Team Arena &amp; <code>BPQ-N</code> Trophies</h2>
@@ -1006,21 +987,10 @@ curl -sL https://bunkerpq.ai/api/targets/0x9004/bundle.json | jq .
 # 2. Run the 30-second starter exploit (forges conflicting QCs &amp; prints exact Commit-Reveal commands)
 curl -sL https://bunkerpq.ai/api/targets/0x9004/attack.py | python3</pre>
             </div>
-
-            <nav class="docs-pager" aria-label="Chapter pagination">
-              <a class="docs-pager-btn" href="#docs-architecture">
-                <span class="mono-meta">PREVIOUS</span>
-                <strong>← 02 · Architecture &amp; PQ-ICM</strong>
-              </a>
-              <a class="docs-pager-btn is-next" href="#docs-bpq">
-                <span class="mono-meta">NEXT CHAPTER</span>
-                <strong>04 · BPQ Fuel &amp; ECC PoUW →</strong>
-              </a>
-            </nav>
           </article>
 
           <!-- CHAPTER 04: BPQ TEST FUEL & CLASSICAL ECC POUW -->
-          <article class="docs-chapter" id="doc-chap-bpq" data-chapter-panel="bpq" hidden>
+          <article class="docs-chapter" id="doc-chap-bpq" data-chapter-panel="bpq">
             <header class="docs-chap-head" id="bpq-fuel-docs">
               <div class="kicker">DOCS / PARTICIPATE · CHAPTER 04</div>
               <h2>How <code>BPQ</code> Test Fuel Works</h2>
@@ -1101,21 +1071,10 @@ curl -sLO https://bunkerpq.ai/api/pouw/miner.cu
 curl -s https://bunkerpq.ai/api/pouw/status | jq .</pre>
               </div>
             </div>
-
-            <nav class="docs-pager" aria-label="Chapter pagination">
-              <a class="docs-pager-btn" href="#docs-redteam">
-                <span class="mono-meta">PREVIOUS</span>
-                <strong>← 03 · Red-Team &amp; BPQ-N</strong>
-              </a>
-              <a class="docs-pager-btn is-next" href="#docs-connect">
-                <span class="mono-meta">NEXT CHAPTER</span>
-                <strong>05 · Connect a Chain &amp; SDK →</strong>
-              </a>
-            </nav>
           </article>
 
           <!-- CHAPTER 05: CONNECT A CHAIN & SIDECAR SDK -->
-          <article class="docs-chapter" id="doc-chap-connect" data-chapter-panel="connect" hidden>
+          <article class="docs-chapter" id="doc-chap-connect" data-chapter-panel="connect">
             <header class="docs-chap-head">
               <div class="kicker">DOCS / BUILD &amp; SPEC · CHAPTER 05</div>
               <h2>Connect a Chain or Plug In a Cipher</h2>
@@ -1185,21 +1144,10 @@ BUNKERNET_PRIVATE_KEY=0x... ./bunkernet-cli register --hub-rpc https://rpc.bunke
                 <li><strong>Step 3 — Content-Addressed <code>PubKey-ID</code> Cache:</strong> Post-quantum public keys can be kilobytes wide. Once registered, users can call <code>registerPubKey(schemeId, pubKey)</code> on <code>0x670001</code> once to cache the key under <code>keccak256("IOTEX_BUNKERNET_PUBKEY_V1" || uint16_be(schemeId) || pubKey)</code> and verify subsequent transactions by 32-byte <code>PubKeyID</code> instead of resending raw key bytes every tx.</li>
               </ul>
             </div>
-
-            <nav class="docs-pager" aria-label="Chapter pagination">
-              <a class="docs-pager-btn" href="#docs-bpq">
-                <span class="mono-meta">PREVIOUS</span>
-                <strong>← 04 · BPQ Fuel &amp; ECC PoUW</strong>
-              </a>
-              <a class="docs-pager-btn is-next" href="#docs-rv64im">
-                <span class="mono-meta">NEXT CHAPTER</span>
-                <strong>06 · RV64IM Sandbox Spec →</strong>
-              </a>
-            </nav>
           </article>
 
           <!-- CHAPTER 06: RV64IM SANDBOX & VERIFIER ABI SPECIFICATION -->
-          <article class="docs-chapter" id="doc-chap-rv64im" data-chapter-panel="rv64im" hidden>
+          <article class="docs-chapter" id="doc-chap-rv64im" data-chapter-panel="rv64im">
             <header class="docs-chap-head">
               <div class="kicker">DOCS / BUILD &amp; SPEC · CHAPTER 06</div>
               <h2>RV64IM Verifier Sandbox Spec (<code>0x67000C</code>)</h2>
@@ -1315,21 +1263,10 @@ fn panic(_: &amp;core::panic::PanicInfo) -&gt; ! {
     unsafe { asm!("ecall", in("a0") 0usize, options(noreturn)) }
 }</pre>
             </div>
-
-            <nav class="docs-pager" aria-label="Chapter pagination">
-              <a class="docs-pager-btn" href="#docs-connect">
-                <span class="mono-meta">PREVIOUS</span>
-                <strong>← 05 · Connect a Chain &amp; SDK</strong>
-              </a>
-              <a class="docs-pager-btn is-next" href="#docs-reference">
-                <span class="mono-meta">NEXT CHAPTER</span>
-                <strong>07 · RPC, Contracts &amp; FAQ →</strong>
-              </a>
-            </nav>
           </article>
 
           <!-- CHAPTER 07: RPC, CONTRACTS & ARCHITECTURAL FAQ -->
-          <article class="docs-chapter" id="doc-chap-reference" data-chapter-panel="reference" hidden>
+          <article class="docs-chapter" id="doc-chap-reference" data-chapter-panel="reference">
             <header class="docs-chap-head">
               <div class="kicker">DOCS / BUILD &amp; SPEC · CHAPTER 07</div>
               <h2>RPC Endpoints, Contracts &amp; FAQ</h2>
@@ -1470,14 +1407,6 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });</pre
                 <p>When an external team connects a chain or registers a cipher, the Hub assigns an on-chain trophy (e.g. <code>BPQ-21</code>) and records the team's external <code>redeemUrl</code>. If a researcher breaks the scheme, the Hub deterministically verifies the witness in <code>0x67000C</code> and transfers <code>BPQ-21</code> to the breaker. The breaker signs an EIP-191 ownership proof with that wallet on the team's portal to collect the off-chain grant — giving cryptographic certainty of the break without the Hub ever custodying funds.</p>
               </details>
             </div>
-
-            <nav class="docs-pager" aria-label="Chapter pagination">
-              <a class="docs-pager-btn" href="#docs-rv64im">
-                <span class="mono-meta">PREVIOUS</span>
-                <strong>← 06 · RV64IM Sandbox Spec</strong>
-              </a>
-              <span></span>
-            </nav>
           </article>
 
         </div>

@@ -3068,6 +3068,13 @@ section[id],
 
 .docs-chapter {
   min-width: 0;
+  scroll-margin-top: 82px;
+}
+
+.docs-chapter + .docs-chapter {
+  margin-top: 56px;
+  padding-top: 44px;
+  border-top: 2px solid var(--rule-ink);
 }
 
 .docs-chap-head {

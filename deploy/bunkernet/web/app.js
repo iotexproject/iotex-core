@@ -154,13 +154,13 @@
     `).join('');
   }
 
-  function setDocsChapter(chapKey) {
-    const validChap = ['overview', 'architecture', 'redteam', 'bpq', 'connect', 'rv64im', 'reference'].includes(chapKey)
-      ? chapKey
-      : 'overview';
-    document.querySelectorAll('[data-chapter-panel]').forEach((panel) => {
-      panel.hidden = panel.dataset.chapterPanel !== validChap;
-    });
+  let activeDocsChap = 'overview';
+
+  function highlightDocsSidebarAndToc(validChap) {
+    if (activeDocsChap === validChap && $('docs-on-this-page')?.children.length) {
+      return;
+    }
+    activeDocsChap = validChap;
     document.querySelectorAll('[data-doc-chapter]').forEach((link) => {
       const active = link.dataset.docChapter === validChap;
       link.classList.toggle('active', active);
@@ -168,9 +168,43 @@
       else link.removeAttribute('aria-current');
     });
     renderDocsRightToc(validChap);
-    if (validChap === 'bpq') {
-      renderPoUWDocsCharts();
+  }
+
+  function setDocsChapter(chapKey, shouldScroll = true) {
+    const validChap = ['overview', 'architecture', 'redteam', 'bpq', 'connect', 'rv64im', 'reference'].includes(chapKey)
+      ? chapKey
+      : 'overview';
+    // Always keep all 7 chapters visible on one continuous scrollable page!
+    document.querySelectorAll('[data-chapter-panel]').forEach((panel) => {
+      panel.hidden = false;
+    });
+    renderPoUWDocsCharts();
+    highlightDocsSidebarAndToc(validChap);
+
+    if (shouldScroll) {
+      if (validChap === 'overview') {
+        globalThis.scrollTo({ top: 0, behavior: 'smooth' });
+      } else {
+        const panel = document.querySelector(`[data-chapter-panel="${validChap}"]`);
+        panel?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
     }
+  }
+
+  function syncActiveDocsChapterOnScroll() {
+    if ($('view-docs')?.hidden) return;
+    const panels = Array.from(document.querySelectorAll('[data-chapter-panel]'));
+    if (!panels.length) return;
+    let current = panels[0].dataset.chapterPanel;
+    const threshold = 150;
+    for (const p of panels) {
+      if (p.getBoundingClientRect().top <= threshold) {
+        current = p.dataset.chapterPanel;
+      } else {
+        break;
+      }
+    }
+    highlightDocsSidebarAndToc(current);
   }
 
   function route() {
@@ -200,8 +234,12 @@
         if (isActive) link.setAttribute('aria-current', 'page');
         else link.removeAttribute('aria-current');
       });
-      setDocsChapter(chap);
-      globalThis.scrollTo({ top: 0, behavior: 'auto' });
+      if (raw === 'docs-faq') {
+        setDocsChapter('reference', false);
+        setTimeout(() => $('ref-faq')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 30);
+      } else {
+        setDocsChapter(chap, true);
+      }
       return;
     }
 
@@ -223,7 +261,8 @@
     if (valid === 'benchmarks') {
       renderBenchmarks();
     } else if (valid === 'docs') {
-      setDocsChapter('overview');
+      setDocsChapter('overview', true);
+      return;
     }
     globalThis.scrollTo({ top: 0, behavior: 'auto' });
   }
@@ -2405,6 +2444,7 @@ cast send ${registryAddr} \\
 
   function wireEvents() {
     globalThis.addEventListener('hashchange', route);
+    globalThis.addEventListener('scroll', syncActiveDocsChapterOnScroll, { passive: true });
     globalThis.addEventListener('networkchange', () => {
       renderNetworkChrome();
       refresh();
@@ -2955,6 +2995,15 @@ cast send ${registryAddr} \\
       if (tocBtn) {
         const el = $(tocBtn.dataset.tocTarget);
         if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        return;
+      }
+      const chapLink = e.target.closest('[data-doc-chapter]');
+      if (chapLink) {
+        const targetHref = chapLink.getAttribute('href') || '';
+        if (globalThis.location.hash === targetHref) {
+          e.preventDefault();
+          setDocsChapter(chapLink.dataset.docChapter, true);
+        }
         return;
       }
       const hitBtn = e.target.closest('[data-doc-hit-chap]');
