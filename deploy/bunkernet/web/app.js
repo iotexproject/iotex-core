@@ -131,6 +131,20 @@
       $('faucet-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       return;
     }
+    if (raw === 'bpq-fuel-docs') {
+      document.querySelectorAll('.view').forEach((section) => {
+        section.hidden = section.id !== 'view-developers';
+      });
+      document.querySelectorAll('nav a[data-route]').forEach((link) => {
+        const isActive = link.dataset.route === 'developers';
+        link.classList.toggle('active', isActive);
+        if (isActive) link.setAttribute('aria-current', 'page');
+        else link.removeAttribute('aria-current');
+      });
+      renderPoUWDocsCharts();
+      $('bpq-fuel-docs')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return;
+    }
 
     let mapped = raw;
     if (raw === 'overview' || raw === 'subnets' || raw === '') mapped = 'arena';
@@ -149,6 +163,8 @@
 
     if (valid === 'benchmarks') {
       renderBenchmarks();
+    } else if (valid === 'developers') {
+      renderPoUWDocsCharts();
     }
   }
 
@@ -1773,6 +1789,384 @@ cast send ${registryAddr} \\
         }).join('');
       }
     }
+
+    renderPoUWDocsCharts();
+  }
+
+  const FALLBACK_LADDER_SPECS = [
+    { index: 0, id: 'ecc-48', short: 'ECC-48', name: 'ECC-48 (secp48k1)', standard: 'CM Koblitz y² = x³ + 7 · Genesis Calibration', bits: 48, baseDpBits: 14, expectedSteps: '21000000', expectedDps: 1280 },
+    { index: 1, id: 'ecc-64', short: 'ECC-64', name: 'ECC-64 (secp64k1)', standard: 'CM Koblitz y² = x³ + 7 · 64-bit Prime Order', bits: 64, baseDpBits: 20, expectedSteps: '4340000000', expectedDps: 4140 },
+    { index: 2, id: 'ecc-72', short: 'ECC-72', name: 'ECC-72 (secp72k1)', standard: 'CM Koblitz y² = x³ + 7 · 72-bit Prime Order', bits: 72, baseDpBits: 23, expectedSteps: '74500000000', expectedDps: 8880 },
+    { index: 3, id: 'ecc-80', short: 'ECC-80', name: 'ECC-80 (secp80k1)', standard: 'CM Koblitz y² = x³ + 7 · Legacy Smartcard', bits: 80, baseDpBits: 25, expectedSteps: '1218000000000', expectedDps: 36300 },
+    { index: 4, id: 'ecc-88', short: 'ECC-88', name: 'ECC-88 (secp88k1)', standard: 'CM Koblitz y² = x³ + 7 · 88-bit Prime Order', bits: 88, baseDpBits: 27, expectedSteps: '15800000000000', expectedDps: 117700 },
+    { index: 5, id: 'ecc-96', short: 'ECC-96', name: 'ECC-96 (secp96k1)', standard: 'CM Koblitz y² = x³ + 7 · 96-bit Prime Order', bits: 96, baseDpBits: 29, expectedSteps: '327000000000000', expectedDps: 609000 },
+    { index: 6, id: 'ecc-104', short: 'ECC-104', name: 'ECC-104 (secp104k1)', standard: 'CM Koblitz y² = x³ + 7 · 104-bit Prime Order', bits: 104, baseDpBits: 32, expectedSteps: '4250000000000000', expectedDps: 989000 },
+    { index: 7, id: 'secp112r1', short: 'secp112r1', name: 'secp112r1 (SECG)', standard: 'SECG SEC 2 / WTLS 112-bit Standard Curve', bits: 112, baseDpBits: 35, expectedSteps: '83100000000000000', expectedDps: 2418000, isSecg: true },
+    { index: 8, id: 'ecc-120', short: 'ECC-120', name: 'ECC-120 (secp120k1)', standard: 'CM Koblitz y² = x³ + 7 · 120-bit Prime Order', bits: 120, baseDpBits: 38, expectedSteps: '1406000000000000000', expectedDps: 5115000 },
+    { index: 9, id: 'secp128r1', short: 'secp128r1', name: 'secp128r1 (SECG)', standard: 'SECG SEC 2 128-bit Standard Curve', bits: 128, baseDpBits: 42, expectedSteps: '23100000000000000000', expectedDps: 5250000, isSecg: true },
+  ];
+
+  function fmtSciSteps(strVal) {
+    const v = Number(strVal || 0);
+    if (!v || v <= 0) return '0';
+    const exp = Math.floor(Math.log10(v));
+    const mant = (v / (10 ** exp)).toFixed(1);
+    return `${mant}×10^${exp}`;
+  }
+
+  function positionSvgTooltip(wrapEl, tipEl, clientX, clientY) {
+    if (!wrapEl || !tipEl) return;
+    const rect = wrapEl.getBoundingClientRect();
+    let left = clientX - rect.left + wrapEl.scrollLeft + 14;
+    let top = clientY - rect.top + 12;
+    if (left + 260 > wrapEl.scrollLeft + rect.width) {
+      left = Math.max(8, clientX - rect.left + wrapEl.scrollLeft - 265);
+    }
+    if (top + 120 > rect.height) {
+      top = Math.max(8, rect.height - 128);
+    }
+    tipEl.style.left = `${left}px`;
+    tipEl.style.top = `${top}px`;
+  }
+
+  function renderPoUWDocsCharts() {
+    const st = Network.getPoUWStatus() || {};
+    renderHalvingCurveSVG(st);
+    renderLadderStaircaseSVG(st);
+  }
+
+  function renderHalvingCurveSVG(st) {
+    const host = $('pouw-halving-svg-host');
+    if (!host) return;
+    const sched = st.supplySchedule || {};
+    const mintedBpq = Number(sched.totalMintedBpq || 180000);
+    const emittedShares = Number(sched.emittedStandardShares || 0);
+    const sharesPerEra = Number(sched.sharesPerEra || 2082000);
+
+    const W = 920;
+    const H = 336;
+    const padL = 66;
+    const padR = 72;
+    const padT = 40;
+    const padB = 56;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    const xYear = (yrOffset) => padL + (yrOffset / 12) * plotW;
+    const ySup = (mBpq) => padT + plotH * (1 - mBpq / 22.2);
+    const yRew = (rew) => padT + plotH * (1 - rew / 5.6);
+
+    const eras = [];
+    let cumM = 0.18;
+    for (let e = 0; e < 6; e++) {
+      const rew = 5.0 / (2 ** e);
+      const eraM = (2.082 * rew);
+      const startM = cumM;
+      cumM += eraM;
+      const daily = Math.round(14260 / (2 ** e));
+      eras.push({
+        era: e,
+        yrStart: 2026 + e * 2,
+        yrEnd: 2028 + e * 2,
+        t0: e * 2,
+        t1: (e + 1) * 2,
+        rew,
+        startM,
+        endM: cumM,
+        pctEnd: ((cumM / 21.0) * 100).toFixed(1),
+        daily,
+      });
+    }
+
+    // Smooth cumulative curve points (piecewise linear across 2-yr eras or smooth exponential knots)
+    const curvePts = [];
+    for (let i = 0; i <= 60; i++) {
+      const t = (i / 60) * 12;
+      const m = 0.18 + 20.82 * (1 - (2 ** (-t / 2)));
+      curvePts.push([xYear(t), ySup(m)]);
+    }
+    const linePath = curvePts.map((p, idx) => `${idx === 0 ? 'M' : 'L'}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(' ');
+    const areaPath = `${linePath} L${xYear(12).toFixed(1)},${ySup(0).toFixed(1)} L${xYear(0).toFixed(1)},${ySup(0).toFixed(1)} Z`;
+
+    // Live position along X (mapped by emittedShares / sharesPerEra * 2 years)
+    const liveYrOffset = Math.min(11.9, Math.max(0.06, (emittedShares / sharesPerEra) * 2));
+    const liveM = Math.min(21.0, Math.max(0.18, mintedBpq / 1e6));
+    const liveX = xYear(liveYrOffset);
+    const liveY = ySup(liveM);
+
+    const yCap = ySup(21.0);
+    const x2030 = xYear(4);
+    const x2036 = xYear(10);
+
+    const yTicksLeft = [0, 5, 10, 15, 21];
+    const yTicksRight = [0, 1.25, 2.5, 5.0];
+
+    host.innerHTML = `
+      <svg class="pareto-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="21,000,000 BPQ 10-year halving release curve">
+        <!-- Horizontal gridlines & Left Y labels (Cumulative Supply) -->
+        ${yTicksLeft.map((m) => {
+          const y = ySup(m).toFixed(1);
+          const isCap = m === 21;
+          return `
+            <line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}"
+              stroke="${isCap ? '#141413' : '#E2DFD7'}"
+              stroke-width="${isCap ? '1.3' : '1'}"
+              ${isCap ? 'stroke-dasharray="5,4"' : ''} />
+            <text x="${padL - 8}" y="${Number(y) + 4}" text-anchor="end" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="${isCap ? '#141413' : '#6F6D66'}" font-weight="${isCap ? '600' : '400'}">${m}M</text>
+          `;
+        }).join('')}
+
+        <!-- 21M Hard Cap Label -->
+        <text x="${padL + 8}" y="${(yCap - 6).toFixed(1)}" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600" fill="#141413">21,000,000 BPQ HARD CAP (ZERO INFLATION BEYOND CAP)</text>
+
+        <!-- Right Y labels (Per-Share Reward) -->
+        ${yTicksRight.map((r) => {
+          const y = yRew(r).toFixed(1);
+          return `<text x="${W - padR + 8}" y="${Number(y) + 4}" text-anchor="start" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#B45309">${r.toFixed(r < 1 ? 2 : (r % 1 ? 2 : 1))}</text>`;
+        }).join('')}
+        <text x="${W - 10}" y="${padT + plotH / 2}" transform="rotate(90 ${W - 10} ${padT + plotH / 2})" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="9.5" fill="#B45309">BPQ / STANDARD DP</text>
+        <text x="14" y="${padT + plotH / 2}" transform="rotate(-90 14 ${padT + plotH / 2})" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="9.5" fill="#0047FF">CUMULATIVE SUPPLY (BPQ)</text>
+
+        <!-- Per-Era Reward Step Bars (Right Axis) -->
+        ${eras.map((er) => {
+          const x0 = xYear(er.t0);
+          const x1 = xYear(er.t1);
+          const bw = x1 - x0 - 6;
+          const topY = yRew(er.rew);
+          const botY = yRew(0);
+          const bh = Math.max(2, botY - topY);
+          const rewTxt = er.rew >= 1 ? `${er.rew.toFixed(er.rew % 1 ? 2 : 1)} BPQ` : `${er.rew.toFixed(3)} BPQ`;
+          return `
+            <g class="halving-era-col" data-era="${er.era}" style="cursor:pointer">
+              <rect x="${(x0 + 3).toFixed(1)}" y="${padT}" width="${bw.toFixed(1)}" height="${plotH}" fill="transparent" />
+              <rect x="${(x0 + 3).toFixed(1)}" y="${topY.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}"
+                fill="rgba(217, 119, 6, 0.13)" stroke="rgba(180, 83, 9, 0.45)" stroke-width="1" />
+              <text x="${((x0 + x1) / 2).toFixed(1)}" y="${Math.min(botY - 6, topY - 5).toFixed(1)}" text-anchor="middle"
+                font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600" fill="#92400E">${rewTxt}/DP</text>
+            </g>
+          `;
+        }).join('')}
+
+        <!-- Cumulative Supply Shaded Area & Curve (Left Axis) -->
+        <path d="${areaPath}" fill="rgba(0, 71, 255, 0.08)" pointer-events="none" />
+        <path d="${linePath}" fill="none" stroke="#0047FF" stroke-width="2.5" pointer-events="none" />
+
+        <!-- Halving Knot Points on Supply Curve -->
+        ${eras.map((er) => {
+          const kx = xYear(er.t1).toFixed(1);
+          const ky = ySup(er.endM).toFixed(1);
+          return `<circle cx="${kx}" cy="${ky}" r="3.6" fill="#FFFFFF" stroke="#0047FF" stroke-width="2" pointer-events="none" />`;
+        }).join('')}
+
+        <!-- NIST 2030 & 2035-36 Classical ECC Sunset Milestones -->
+        <line x1="${x2030.toFixed(1)}" y1="${padT + 4}" x2="${x2030.toFixed(1)}" y2="${padT + plotH}" stroke="#B45309" stroke-width="1.3" stroke-dasharray="4,3" pointer-events="none" />
+        <rect x="${(x2030 - 78).toFixed(1)}" y="8" width="156" height="18" rx="2" fill="#FEF3C7" stroke="#D97706" stroke-width="0.9" pointer-events="none" />
+        <text x="${x2030.toFixed(1)}" y="20.5" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="9.5" font-weight="600" fill="#92400E" pointer-events="none">2030: NIST ECDSA DEPRECATED</text>
+
+        <line x1="${x2036.toFixed(1)}" y1="${padT + 4}" x2="${x2036.toFixed(1)}" y2="${padT + plotH}" stroke="#B91C1C" stroke-width="1.4" stroke-dasharray="4,3" pointer-events="none" />
+        <rect x="${(x2036 - 92).toFixed(1)}" y="8" width="184" height="18" rx="2" fill="#FEE2E2" stroke="#DC2626" stroke-width="0.9" pointer-events="none" />
+        <text x="${x2036.toFixed(1)}" y="20.5" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="9.5" font-weight="600" fill="#991B1B" pointer-events="none">2035–36: CLASSICAL ECC SUNSET</text>
+
+        <!-- Live Network Position Marker -->
+        <circle cx="${liveX.toFixed(1)}" cy="${liveY.toFixed(1)}" r="9" fill="rgba(15, 110, 67, 0.18)" pointer-events="none" />
+        <circle cx="${liveX.toFixed(1)}" cy="${liveY.toFixed(1)}" r="4.5" fill="#0F6E43" stroke="#FFFFFF" stroke-width="1.5" pointer-events="none" />
+        <text x="${(liveX + 10).toFixed(1)}" y="${(liveY - 8).toFixed(1)}" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600" fill="#0F6E43" pointer-events="none">LIVE NOW (${num(Math.round(mintedBpq))} BPQ)</text>
+
+        <!-- Bottom X Axis: Years & Halving Eras -->
+        <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="#141413" stroke-width="1.2" />
+        ${[0, 2, 4, 6, 8, 10, 12].map((t) => {
+          const x = xYear(t).toFixed(1);
+          return `
+            <line x1="${x}" y1="${padT + plotH}" x2="${x}" y2="${padT + plotH + 5}" stroke="#141413" stroke-width="1" />
+            <text x="${x}" y="${padT + plotH + 19}" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#141413">${2026 + t}</text>
+          `;
+        }).join('')}
+        ${eras.map((er) => {
+          const cx = ((xYear(er.t0) + xYear(er.t1)) / 2).toFixed(1);
+          return `<text x="${cx}" y="${padT + plotH + 36}" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="9.5" fill="#6F6D66">Era ${er.era} (${er.pctEnd}%)</text>`;
+        }).join('')}
+      </svg>
+    `;
+
+    const wrap = $('pouw-halving-wrap');
+    const tip = $('pouw-halving-tooltip');
+    host.querySelectorAll('.halving-era-col').forEach((g) => {
+      g.addEventListener('mousemove', (ev) => {
+        const er = eras[Number(g.dataset.era || 0)];
+        if (!er || !tip) return;
+        tip.hidden = false;
+        tip.innerHTML = `
+          <div class="pareto-tooltip-title">Halving Era ${er.era} (${er.yrStart}–${er.yrEnd})</div>
+          <div class="pareto-tooltip-grid">
+            <span>Full DP Reward</span><span>${er.rew} BPQ</span>
+            <span>Browser 1s Drip</span><span>${(er.rew * 0.1).toFixed(4).replace(/0+$/, '').replace(/\.$/, '')} BPQ</span>
+            <span>Daily Ceiling</span><span>~${num(er.daily)} BPQ/day</span>
+            <span>Era End Supply</span><span>${er.endM.toFixed(2)}M / 21M (${er.pctEnd}%)</span>
+          </div>
+        `;
+        positionSvgTooltip(wrap, tip, ev.clientX, ev.clientY);
+      });
+      g.addEventListener('mouseleave', () => {
+        if (tip) tip.hidden = true;
+      });
+    });
+  }
+
+  function renderLadderStaircaseSVG(st) {
+    const host = $('pouw-ladder-svg-host');
+    if (!host) return;
+    const activeId = st.activeTier?.id || 'ecc-64';
+    const liveLadder = Array.isArray(st.ladder) && st.ladder.length === 10 ? st.ladder : null;
+    const crackedById = new Map((st.crackedTiers || []).map((c) => [c.tierId, c]));
+
+    const rungs = FALLBACK_LADDER_SPECS.map((fb, idx) => {
+      const live = liveLadder ? liveLadder[idx] : null;
+      const cr = crackedById.get(fb.id);
+      const status = cr ? 'cracked' : (live?.status || (fb.id === activeId ? 'active' : (fb.index < 1 ? 'cracked' : 'locked')));
+      return {
+        ...fb,
+        ...(live || {}),
+        short: fb.short,
+        isSecg: Boolean(fb.isSecg),
+        status,
+        crackedPrivKey: cr?.privateKeyHex || live?.crackedPrivKey || '',
+        attestTxHash: cr?.attestTxHash || live?.attestTxHash || '',
+      };
+    });
+
+    const W = 920;
+    const H = 358;
+    const padL = 70;
+    const padR = 24;
+    const padT = 52;
+    const padB = 66;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const colW = plotW / rungs.length;
+
+    const minLog = 6.0;
+    const maxLog = 20.4;
+    const yLog = (lg) => padT + plotH * (1 - (lg - minLog) / (maxLog - minLog));
+
+    const logTicks = [7, 10, 13, 16, 19];
+
+    // Precompute bar geometry for staircase connectors
+    const bars = rungs.map((r, i) => {
+      const lg = Math.log10(Math.max(1e6, Number(r.expectedSteps || 1e7)));
+      const xCenter = padL + i * colW + colW / 2;
+      const bw = 48;
+      const bx = xCenter - bw / 2;
+      const by = yLog(lg);
+      const bh = Math.max(8, padT + plotH - by);
+      return { r, i, lg, xCenter, bw, bx, by, bh };
+    });
+
+    host.innerHTML = `
+      <svg class="pareto-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="10-rung Classical ECC Extinction Staircase">
+        <!-- Top State-Machine Strip -->
+        <rect x="${padL}" y="8" width="${plotW}" height="24" rx="2" fill="#EFECE4" stroke="#D5D1C7" stroke-width="1" />
+        <text x="${padL + plotW / 2}" y="24" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="500" fill="#141413">
+          ① Walk 32-Branch Rho   ──►   ② Submit DP (Mint BPQ)   ──►   ③ Birthday Collision Solves Private Key d   ──►   ④ Step Up to Next Curve
+        </text>
+
+        <!-- Horizontal Log10 Gridlines -->
+        ${logTicks.map((lg) => {
+          const y = yLog(lg).toFixed(1);
+          return `
+            <line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="#E2DFD7" stroke-width="1" />
+            <text x="${padL - 8}" y="${Number(y) + 4}" text-anchor="end" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#6F6D66">10^${lg}</text>
+          `;
+        }).join('')}
+        <text x="15" y="${padT + plotH / 2}" transform="rotate(-90 15 ${padT + plotH / 2})" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="9.5" fill="#6F6D66">EXPECTED EC OPS TO CRACK (LOG₁₀)</text>
+
+        <!-- Ascending Staircase Connector Lines Between Rungs -->
+        ${bars.slice(0, -1).map((b, idx) => {
+          const nxt = bars[idx + 1];
+          const x1 = (b.bx + b.bw).toFixed(1);
+          const y1 = b.by.toFixed(1);
+          const xm = ((b.bx + b.bw + nxt.bx) / 2).toFixed(1);
+          const x2 = nxt.bx.toFixed(1);
+          const y2 = nxt.by.toFixed(1);
+          return `<path d="M${x1},${y1} L${xm},${y1} L${xm},${y2} L${x2},${y2}" fill="none" stroke="#9C988E" stroke-width="1.2" stroke-dasharray="3,2" pointer-events="none" />`;
+        }).join('')}
+
+        <!-- 10 Ascending Curve Rung Pillars -->
+        ${bars.map((b) => {
+          const { r, i, xCenter, bw, bx, by, bh } = b;
+          let fill = '#E6E3DA';
+          let stroke = '#8C8980';
+          let badgeTxt = `${r.baseDpBits}b DP`;
+          let badgeColor = '#57554F';
+
+          if (r.status === 'cracked') {
+            fill = 'rgba(15, 110, 67, 0.86)';
+            stroke = '#0A5231';
+            badgeTxt = '✓ SOLVED';
+            badgeColor = '#0F6E43';
+          } else if (r.status === 'active') {
+            fill = 'rgba(0, 71, 255, 0.88)';
+            stroke = '#0035C2';
+            badgeTxt = '● ACTIVE';
+            badgeColor = '#0047FF';
+          } else if (r.isSecg) {
+            fill = '#FEF3C7';
+            stroke = '#D97706';
+            badgeTxt = `★ ${r.baseDpBits}b`;
+            badgeColor = '#B45309';
+          }
+
+          return `
+            <g class="ecc-rung-col" data-rung="${i}" style="cursor:pointer">
+              <rect x="${(xCenter - colW / 2 + 2).toFixed(1)}" y="${padT}" width="${(colW - 4).toFixed(1)}" height="${plotH + 46}" fill="transparent" />
+              ${r.status === 'active' ? `<rect x="${(bx - 3).toFixed(1)}" y="${(by - 3).toFixed(1)}" width="${bw + 6}" height="${(bh + 3).toFixed(1)}" fill="none" stroke="rgba(0, 71, 255, 0.28)" stroke-width="3" rx="2" />` : ''}
+              <rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw}" height="${bh.toFixed(1)}" fill="${fill}" stroke="${stroke}" stroke-width="1.3" rx="1.5" />
+              <text x="${xCenter.toFixed(1)}" y="${(by - 7).toFixed(1)}" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="9.5" font-weight="600" fill="${badgeColor}">${badgeTxt}</text>
+              <text x="${xCenter.toFixed(1)}" y="${padT + plotH + 17}" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="${r.status === 'active' ? '600' : '500'}" fill="${r.status === 'active' ? '#0047FF' : '#141413'}">${esc(r.short)}</text>
+              <text x="${xCenter.toFixed(1)}" y="${padT + plotH + 31}" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="9" fill="#6F6D66">${r.bits}-bit · ${r.baseDpBits}z</text>
+              ${r.isSecg ? `<text x="${xCenter.toFixed(1)}" y="${padT + plotH + 44}" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="8.5" font-weight="600" fill="#B45309">SECG STD</text>` : ''}
+            </g>
+          `;
+        }).join('')}
+
+        <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="#141413" stroke-width="1.2" />
+      </svg>
+    `;
+
+    const wrap = $('pouw-ladder-wrap');
+    const tip = $('pouw-ladder-tooltip');
+    host.querySelectorAll('.ecc-rung-col').forEach((g) => {
+      const idx = Number(g.dataset.rung || 0);
+      const r = rungs[idx];
+      if (!r) return;
+      g.addEventListener('mousemove', (ev) => {
+        if (!tip) return;
+        tip.hidden = false;
+        const stepsPerDp = num(2 ** Number(r.baseDpBits || 14));
+        const statusLabel = r.status === 'cracked'
+          ? '✓ SOLVED (Key Recovered)'
+          : (r.status === 'active' ? '● ACTIVE TARGET' : 'Locked (Unlocks after prior rung)');
+        tip.innerHTML = `
+          <div class="pareto-tooltip-title">Rung ${r.index}: ${esc(r.name)}</div>
+          <div class="pareto-tooltip-grid">
+            <span>Status</span><span>${esc(statusLabel)}</span>
+            <span>Expected Crack</span><span>~${esc(fmtSciSteps(r.expectedSteps))} ops</span>
+            <span>Share Threshold</span><span>${r.baseDpBits} zero-bits (~${stepsPerDp} ops)</span>
+            <span>Expected DPs</span><span>~${num(r.expectedDps)} DPs</span>
+            ${r.crackedPrivKey ? `<span>Solved Key d</span><span>${esc(shortHex(r.crackedPrivKey))}</span>` : `<span>Verified DPs</span><span>${num(r.verifiedDps || 0)}</span>`}
+          </div>
+        `;
+        positionSvgTooltip(wrap, tip, ev.clientX, ev.clientY);
+      });
+      g.addEventListener('mouseleave', () => {
+        if (tip) tip.hidden = true;
+      });
+      g.addEventListener('click', () => {
+        if (r.attestTxHash) {
+          const url = txExplorerHref(r.attestTxHash);
+          if (url) globalThis.open(url, '_blank', 'noopener');
+        }
+      });
+    });
   }
 
   async function runWalletAction(kind, data, btn) {

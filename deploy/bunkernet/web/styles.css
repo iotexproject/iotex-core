@@ -2743,3 +2743,12 @@ section[id],
     grid-template-columns: 1fr;
   }
 }
+
+.pouw-chart-panel {
+  margin-bottom: 18px;
+}
+
+.swatch-halving-bar {
+  background: rgba(217, 119, 6, 0.28);
+  border: 1.5px solid #B45309;
+}

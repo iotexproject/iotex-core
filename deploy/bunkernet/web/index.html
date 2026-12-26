@@ -253,7 +253,7 @@
           <span class="mono-meta">ZERO-VALUE R&amp;D FUEL · POLLARD'S RHO · 21M CAP (2026–2036)</span>
         </div>
         <div class="panel faucet-card">
-          <p class="field-hint faucet-intro">Need <code>BPQ</code> test fuel to deploy a verifier, test a smart account, or post a refundable break bond? Instead of a captcha, this faucet runs a ~1-second Pollard's Rho walk in your browser against a live ladder of classical elliptic curves (<code>ECC-48</code> → <code>secp128r1</code>). Every drip contributes real Distinguished Points toward solving the active curve — or point a spare CPU/GPU at it just for fun. <a class="inline-ext" href="#developers">How BPQ supply works →</a></p>
+          <p class="field-hint faucet-intro">Need <code>BPQ</code> test fuel to deploy a verifier, test a smart account, or post a refundable break bond? Instead of a captcha, this faucet runs a ~1-second Pollard's Rho walk in your browser against a live ladder of classical elliptic curves (<code>ECC-48</code> → <code>secp128r1</code>). Every drip contributes real Distinguished Points toward solving the active curve — or point a spare CPU/GPU at it just for fun. <a class="inline-ext" href="#bpq-fuel-docs">View visual release curve &amp; ECC ladder →</a></p>
 
           <div class="pouw-telemetry-strip" aria-label="Classical ECC PoUW Progress">
             <div class="pouw-stat">
@@ -634,46 +634,71 @@
         </div>
       </div>
 
-      <!-- PART 0: HOW BPQ TEST FUEL WORKS & GOVERNANCE BOUNDARY -->
+      <!-- PART 0: HOW BPQ TEST FUEL WORKS & GOVERNANCE BOUNDARY (GRAPHICAL) -->
       <section class="concepts-section" id="bpq-fuel-docs" aria-label="How BPQ Test Fuel Works">
         <div class="section-bar">
           <h2>How BPQ Test Fuel Works</h2>
           <span class="mono-meta">ZERO-VALUE R&amp;D FUEL · 21M HARD CAP · 10-YEAR ECC SUNSET (2026–2036)</span>
         </div>
-        <div class="docs-grid">
-          <article class="doc-section doc-wide">
-            <div class="panel-head">
-              <h2>1. Why PoUW &amp; the 10-Year Classical ECC Sunset Curve</h2>
-              <span class="mono-meta">NIST IR 8547 HORIZON</span>
-            </div>
-            <p class="field-hint"><code>BPQ</code> is zero-value test fuel used on BunkerNet Hub (<code>Chain 4691</code>) for gas, verifier registration, and refundable anti-spam break bonds (<code>100 BPQ</code>). Nothing is sold or traded, and protocol block rewards are disabled. Instead of a rate-limited captcha faucet that bots abuse, <code>BPQ</code> comes into existence by running deterministic <strong>van Oorschot–Wiener Parallel Pollard's Rho</strong> walks against a ladder of nothing-up-my-sleeve classical elliptic curves (<code>ECC-48</code> → <code>ECC-64</code> → <code>ECC-72</code> → <code>ECC-80</code> → <code>ECC-88</code> → <code>ECC-96</code> → <code>ECC-104</code> → <code>secp112r1</code> → <code>ECC-120</code> → <code>secp128r1</code>).</p>
-            <ul class="doc-list">
-              <li><strong>Strict 21,000,000 BPQ Hard Cap:</strong> Hub genesis allocates <code>180,000 BPQ</code> (<code>0.86%</code>) solely to seed Day-1 protocol vaults, connected-chain escrows, and the sponsored smart-account relayer. The remaining <strong><code>20,820,000 BPQ</code> (<code>99.14%</code>)</strong> is locked in the PoUW curve — zero unbacked faucet inflation exists.</li>
-              <li><strong>2-Year Halvings (2026 → 2036 Sunset):</strong> Every <code>2,082,000</code> Standard Shares (~2 years at the target cadence of 1 share / 30.3s, capped at <code>~14,260 BPQ/day</code> in Era 0 via a 24-hour leaky-bucket governor), per-share emission halves: <code>5.0 → 2.5 → 1.25 → 0.625 → 0.3125 BPQ</code>. Flash GPU clusters automatically trigger higher <code>dpBits</code> difficulty rather than draining multi-year eras early.</li>
-              <li><strong>The Q-Day / 2035 Narrative:</strong> By 2035–2036 — when NIST IR 8547 fully disallows classical ECDSA (or fault-tolerant Shor's algorithm breaks ECDLP outright) — <code>~97%</code> of <code>BPQ</code> will be minted alongside an on-chain archive of solved classical curves.</li>
-              <li><strong>1-Second Developer Micro-Drips:</strong> Browser users and CLI tests submit a lightweight <code>15-bit</code> Distinguished Point (~32K EC steps, &lt;1s) for <code>0.10</code> Standard Share (<code>0.50 BPQ</code> in Era 0, drawn from a reserved 10% developer sub-bucket inside the exact same <code>21,000,000 BPQ</code> cap).</li>
-            </ul>
-          </article>
 
+        <!-- GRAPHICAL CHART 1: 10-YEAR HALVING & SUPPLY CURVE -->
+        <div class="panel pareto-panel pouw-chart-panel">
+          <div class="panel-head pareto-head">
+            <div>
+              <h2>1. 21,000,000 BPQ Halving Release Curve (2026 → 2036 Classical ECC Sunset)</h2>
+              <p class="field-hint">Zero-value R&amp;D test fuel (nothing sold or traded; block rewards disabled). <code>0.86%</code> (<code>180K BPQ</code>) seeds Day-1 vaults &amp; relayer; <code>99.14%</code> (<code>20.82M BPQ</code>) unlocks over 2-year halving eras (capped at <code>~14,260 BPQ/day</code> in Era 0) tracking NIST IR 8547's 2030 deprecation and 2035 disallowance of classical ECDSA. Hover any era for exact numbers.</p>
+            </div>
+            <div class="pareto-legend" aria-label="Release curve legend">
+              <span class="legend-item"><span class="legend-swatch swatch-chain"></span>Cumulative BPQ Supply (Left)</span>
+              <span class="legend-item"><span class="legend-swatch swatch-halving-bar"></span>BPQ per Standard DP (Right)</span>
+              <span class="legend-item"><span class="legend-swatch swatch-cipher"></span>Live Position</span>
+            </div>
+          </div>
+          <div class="pareto-chart-wrap" id="pouw-halving-wrap">
+            <div id="pouw-halving-svg-host"></div>
+            <div id="pouw-halving-tooltip" class="pareto-tooltip" hidden></div>
+          </div>
+        </div>
+
+        <!-- GRAPHICAL CHART 2: 10-RUNG CLASSICAL ECC EXTINCTION STAIRCASE -->
+        <div class="panel pareto-panel pouw-chart-panel">
+          <div class="panel-head pareto-head">
+            <div>
+              <h2>2. Classical ECC Extinction Staircase (ECC-48 → secp128r1 Progression)</h2>
+              <p class="field-hint">Target public keys use trustless <code>HashToCurve</code> seeds so nobody knows private key <code>d</code> beforehand. Everyone walks the same 32-branch Pollard's Rho graph; the moment two Distinguished Points collide, <code>d</code> is solved on-chain and the network steps up to the next curve (+4× to +8× harder per DP). Hover any rung (or click a solved rung for its Blockscout proof).</p>
+            </div>
+            <div class="pareto-legend" aria-label="ECC ladder legend">
+              <span class="legend-item"><span class="legend-swatch swatch-cipher"></span>Solved (Key Recovered)</span>
+              <span class="legend-item"><span class="legend-swatch swatch-chain"></span>Active Target</span>
+              <span class="legend-item"><span class="legend-swatch swatch-canary"></span>SECG Standard Milestone</span>
+            </div>
+          </div>
+          <div class="pareto-chart-wrap" id="pouw-ladder-wrap">
+            <div id="pouw-ladder-svg-host"></div>
+            <div id="pouw-ladder-tooltip" class="pareto-tooltip" hidden></div>
+          </div>
+        </div>
+
+        <div class="docs-grid">
           <article class="doc-section">
             <div class="panel-head">
-              <h2>2. Scope Boundary: BPQ vs. BPQ-N</h2>
+              <h2>3. Scope Boundary: BPQ vs. BPQ-N</h2>
               <span class="mono-meta">HUB VS. PEER TEAMS</span>
             </div>
             <p class="field-hint">BunkerNet enforces a strict separation between Hub protocol fuel and external teams' connected chains or bounty programs:</p>
             <ul class="doc-list">
-              <li><strong><code>BPQ</code> (Governed by BunkerNet Hub):</strong> The native gas and escrow asset of Hub <code>Chain 4691</code>. Strictly bounded by the <code>21,000,000 BPQ</code> Classical ECC PoUW release schedule above.</li>
-              <li><strong><code>BPQ-1</code>, <code>BPQ-75</code>, &amp; Peer-Chain Tokens (Team-Sovereign):</strong> External teams connecting a peer chain or plugging in an account verifier issue and govern their own local chain gas, <code>BPQ-N</code> proof-of-kill trophy receipts, and off-chain redemption rules on their own domains.</li>
-              <li><strong>Hands-Off Policy:</strong> BunkerNet Hub does <em>not</em> issue, price, underwrite, or police external teams' <code>BPQ-N</code> tokens or peer-chain economics (IoTeX core contributors only operate <code>BPQ</code> protocol rules and the reference <code>BPQ-0</code> target).</li>
+              <li><strong><code>BPQ</code> (Governed by BunkerNet Hub):</strong> The sole native gas and refundable break-bond token on Hub <code>Chain 4691</code>, strictly bounded by the <code>21,000,000 BPQ</code> release curve above (including a reserved 10% developer sub-bucket for 1-second <code>0.5 BPQ</code> browser micro-drips).</li>
+              <li><strong><code>BPQ-1</code>, <code>BPQ-75</code>, &amp; Peer-Chain Tokens (Team-Sovereign):</strong> External teams connecting a peer chain or plugging in a verifier govern their own local chain gas, <code>BPQ-N</code> proof-of-kill trophy receipts, and off-chain redemption rules independently.</li>
+              <li><strong>Hands-Off Policy:</strong> BunkerNet Hub does <em>not</em> issue, price, underwrite, or manage external teams' <code>BPQ-N</code> tokens (core contributors only govern <code>BPQ</code> and the reference <code>BPQ-0</code> target).</li>
             </ul>
           </article>
 
           <article class="doc-section">
             <div class="panel-head">
-              <h2>3. Pollard's Rho Worker &amp; API</h2>
+              <h2>4. Pollard's Rho Worker &amp; API</h2>
               <button type="button" class="btn-ghost-sm" data-copy="pouw-doc-code">Copy CLI</button>
             </div>
-            <p class="field-hint">Target public keys use trustless <code>SHA-256</code> <code>HashToCurve</code> seeds (unknown even to Hub operators until two Distinguished Points collide). Walks step via <code>j = ((x &gt;&gt; 16) ^ (x &gt;&gt; 29) ^ (x &gt;&gt; 41)) &amp; 31</code>; walks &gt;131,072 steps attach <code>8,192</code>-step Fiat-Shamir Merkle spot-audit proofs verified in &lt;5 ms.</p>
+            <p class="field-hint">Canonical branch rule: <code>j = ((x &gt;&gt; 16) ^ (x &gt;&gt; 29) ^ (x &gt;&gt; 41)) &amp; 31</code>. Walks &gt;131,072 steps attach <code>8,192</code>-step Fiat-Shamir Merkle spot-audit proofs verified in &lt;5 ms.</p>
             <pre id="pouw-doc-code"># 1-shot starter test gas (~1s, 0.5 BPQ in Era 0)
 curl -sL https://bunkerpq.ai/api/pouw/miner.py | python3 - --wallet 0xYourAddr --once
 
