@@ -440,6 +440,9 @@
   let networkMeta = null;
   let liveSnapshot = null;
   let liveBenchmarks = null;
+  let livePoUW = null;
+  let pouwWorker = null;
+  let pouwJobSeq = 0;
   let rpcOnline = false;
   let syncInFlight = null;
 
@@ -462,6 +465,10 @@
       network: `${base}/api/network`,
       targets: `${base}/api/targets`,
       benchmarks: `${base}/api/benchmarks`,
+      pouwStatus: `${base}/api/pouw/status`,
+      pouwSubmit: `${base}/api/pouw/submit`,
+      pouwMinerPy: `${base}/api/pouw/miner.py`,
+      pouwMinerCu: `${base}/api/pouw/miner.cu`,
       faucet: `${base}/api/faucet`,
       relay: `${base}/api/relay-cipher-tx`,
     };
@@ -950,10 +957,11 @@
 
     syncInFlight = (async () => {
       try {
-        const [metaRes, heightRes, benchRes] = await Promise.allSettled([
+        const [metaRes, heightRes, benchRes, pouwRes] = await Promise.allSettled([
           fetchJson(endpoints.network, { method: 'GET' }, TIMEOUT_META_MS),
           rpcPost('eth_blockNumber', [], endpoints.rpc, TIMEOUT_RPC_MS),
           fetchJson(endpoints.benchmarks, { method: 'GET' }, TIMEOUT_META_MS),
+          fetchJson(endpoints.pouwStatus, { method: 'GET' }, TIMEOUT_META_MS),
         ]);
 
         const freshMeta = metaRes.status === 'fulfilled' && metaRes.value ? metaRes.value : null;
@@ -962,6 +970,9 @@
         }
         if (benchRes.status === 'fulfilled' && benchRes.value && Array.isArray(benchRes.value.items)) {
           liveBenchmarks = benchRes.value;
+        }
+        if (pouwRes.status === 'fulfilled' && pouwRes.value && pouwRes.value.ok) {
+          livePoUW = pouwRes.value;
         }
 
         let height = null;
@@ -1421,17 +1432,160 @@
       rpcOnline = false;
       liveSnapshot = null;
       liveBenchmarks = null;
+      livePoUW = null;
       reason = 'Local deterministic simulation';
       if (typeof globalThis.dispatchEvent === 'function' && typeof Event === 'function') {
         globalThis.dispatchEvent(new Event('networkchange'));
       }
     },
 
+    getPoUWStatus() {
+      if (mode === 'live' && livePoUW) return livePoUW;
+      if (mode === 'live' && networkMeta?.pouw) return networkMeta.pouw;
+      return {
+        ok: true,
+        supplySchedule: {
+          symbol: 'BPQ',
+          maxSupplyBpq: '21000000',
+          genesisSystemSeedBpq: '180000',
+          poUWCurveReserveBpq: '20820000',
+          totalMintedBpq: '180000',
+          remainingMineableBpq: '20820000',
+          halvingIntervalYears: 2,
+          sunsetHorizonYear: 2036,
+          currentEra: 0,
+          sharesPerEra: 2082000,
+          rewardPerStandardDpBpq: '5',
+          rewardPerLightDpBpq: '0.5',
+          dailyEmissionCeilingBpq: '14260',
+        },
+        activeTier: {
+          index: 1,
+          id: 'ecc-64',
+          name: 'ECC-64 (secp64k1)',
+          standard: 'CM Koblitz y² = x³ + 7 · 64-bit Prime Order',
+          bits: 64,
+          baseDpBits: 20,
+          effectiveDpBits: 20,
+          lightDpBits: 15,
+          expectedSteps: '4340000000',
+          expectedDps: 4140,
+          verifiedSteps: 0,
+          verifiedDps: 0,
+          dpTableSize: 0,
+          progressPct: 0,
+        },
+        crackedTiers: [],
+        ladder: [],
+        leaderboard: [],
+      };
+    },
+
+    async fetchLivePoUWStatus() {
+      const st = await fetchJson(endpoints.pouwStatus, { method: 'GET' }, TIMEOUT_META_MS);
+      if (st && st.ok) livePoUW = st;
+      return st;
+    },
+
+    runPoUWWorkerWalk({ tier, wallet, targetBits, batchSize = 8, onProgress, signal }) {
+      return new Promise((resolve, reject) => {
+        if (!pouwWorker) {
+          pouwWorker = new Worker('pouw-worker.js');
+        }
+        const jobId = ++pouwJobSeq;
+
+        const cleanup = () => {
+          pouwWorker.removeEventListener('message', onMsg);
+          pouwWorker.removeEventListener('error', onErr);
+          if (signal) signal.removeEventListener('abort', onAbort);
+        };
+
+        const onAbort = () => {
+          pouwWorker.postMessage({ cmd: 'stop', jobId });
+          cleanup();
+          reject(new Error('Stopped solver.'));
+        };
+
+        const onErr = (err) => {
+          cleanup();
+          reject(new Error(err?.message || 'PoUW WebWorker failed'));
+        };
+
+        const onMsg = (ev) => {
+          const m = ev.data || {};
+          if (m.jobId !== jobId) return;
+          if (m.type === 'progress') {
+            if (typeof onProgress === 'function') onProgress(m);
+            return;
+          }
+          if (m.type === 'found') {
+            cleanup();
+            resolve(m);
+            return;
+          }
+          if (m.type === 'cancelled') {
+            cleanup();
+            reject(new Error('Stopped solver.'));
+            return;
+          }
+          if (m.type === 'error') {
+            cleanup();
+            reject(new Error(m.error || 'PoUW worker error'));
+          }
+        };
+
+        pouwWorker.addEventListener('message', onMsg);
+        pouwWorker.addEventListener('error', onErr);
+        if (signal) {
+          if (signal.aborted) return onAbort();
+          signal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        pouwWorker.postMessage({
+          cmd: 'mine',
+          jobId,
+          tier,
+          wallet,
+          targetBits,
+          batchSize,
+        });
+      });
+    },
+
+    async mineFullStandardShare(address, { onProgress, signal } = {}) {
+      const cleanAddr = String(address || '').trim();
+      if (!ADDRESS_RE.test(cleanAddr)) {
+        throw new Error('Enter a valid 0x address (42 characters).');
+      }
+      const st = await this.fetchLivePoUWStatus();
+      const tier = st.activeTier;
+      const targetBits = Number(tier.effectiveDpBits || tier.baseDpBits || 20);
+      const found = await this.runPoUWWorkerWalk({
+        tier,
+        wallet: cleanAddr,
+        targetBits,
+        batchSize: 12,
+        onProgress: (p) => onProgress && onProgress({ ...p, tier, targetBits }),
+        signal,
+      });
+      const res = await fetchJson(
+        endpoints.pouwSubmit,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...found.payload, chain: 'hub' }),
+        },
+        45000,
+      );
+      await this.fetchLivePoUWStatus().catch(() => {});
+      return { ...res, walkFound: found, tier };
+    },
+
     async syncLiveData() {
       return syncLiveData();
     },
 
-    async requestFaucet(address, target = 'hub') {
+    async requestFaucet(address, target = 'hub', onProgress = null) {
       const cleanAddr = String(address || '').trim();
       if (!ADDRESS_RE.test(cleanAddr)) {
         throw new Error('Enter a valid 0x address (42 characters).');
@@ -1444,21 +1598,48 @@
           'faucet',
           cleanTarget === 'hub' ? '0x8000' : cleanTarget,
           cleanAddr,
-          '50',
-          { summary: `Sandbox faucet sent 50 BPQ on ${cleanTarget}` },
+          '0.5',
+          { summary: `Sandbox PoUW drip sent 0.5 BPQ on ${cleanTarget}` },
         );
-        state.balances[cleanAddr.toLowerCase()] = (getBalance(cleanAddr) + 50n * 10n ** 18n).toString();
+        state.balances[cleanAddr.toLowerCase()] = (getBalance(cleanAddr) + 5n * 10n ** 17n).toString();
         persist();
         return {
           ok: true,
           mode: 'sandbox',
           address: cleanAddr,
           target: cleanTarget,
-          amount: '50 BPQ',
+          amount: '0.5 BPQ',
           txHash: tx.hash,
           blockNumber: tx.blockNumber,
-          message: 'Sandbox faucet credited 50 BPQ locally.',
+          message: 'Sandbox PoUW faucet credited 0.5 BPQ locally.',
         };
+      }
+
+      const st = await this.fetchLivePoUWStatus();
+      const tier = st?.activeTier;
+      if (!tier || !tier.curve || !Array.isArray(tier.stepTable)) {
+        throw new Error('PoUW curve parameters unavailable from /api/pouw/status.');
+      }
+      const lightBits = Number(tier.lightDpBits || 15);
+      if (typeof onProgress === 'function') {
+        onProgress({ phase: 'walking', tier, targetBits: lightBits, totalSteps: 0 });
+      }
+      const found = await this.runPoUWWorkerWalk({
+        tier,
+        wallet: cleanAddr,
+        targetBits: lightBits,
+        batchSize: 8,
+        onProgress: (p) => onProgress && onProgress({ phase: 'walking', tier, targetBits: lightBits, ...p }),
+      });
+
+      if (typeof onProgress === 'function') {
+        onProgress({
+          phase: 'submitting',
+          tier,
+          zeroBits: found.zeroBits,
+          totalSteps: found.totalSteps,
+          elapsedMs: found.elapsedMs,
+        });
       }
 
       const res = await fetchJson(
@@ -1469,19 +1650,19 @@
           body: JSON.stringify({
             address: cleanAddr,
             chain: cleanTarget,
-            network: cleanTarget,
-            target: cleanTarget,
+            pouw: { ...found.payload, chain: cleanTarget },
           }),
         },
-        TIMEOUT_FAUCET_MS,
+        45000,
       );
 
       if (res && res.error) {
         throw new Error(res.error);
       }
+      await this.fetchLivePoUWStatus().catch(() => {});
 
       const txHash = res?.txHash || res?.hash || res?.tx || res?.transactionHash || '';
-      const amount = res?.amount || res?.sent || '50 BPQ';
+      const amount = res?.amount || res?.mintedBpq || '0.5 BPQ';
       const displayAmount = /^\d+(\.\d+)?$/.test(String(amount).trim())
         ? `${String(amount).trim()} BPQ`
         : String(amount).replace(/test-IOTX/gi, 'BPQ').replace(/\bIOTX\b/g, 'BPQ');
@@ -1489,13 +1670,16 @@
         ok: true,
         mode: 'live',
         address: cleanAddr,
-        target: res?.chain || res?.network || cleanTarget,
+        target: res?.chain || cleanTarget,
         amount: displayAmount,
+        zeroBits: res?.zeroBits || found.zeroBits,
+        verifiedSteps: res?.verifiedSteps || found.walkSteps,
+        tierName: tier.name,
+        tierCracked: Boolean(res?.tierCracked),
+        crackedRecord: res?.crackedRecord || null,
         txHash,
         blockNumber: Number(res?.blockNumber || liveSnapshot?.height || 0),
-        message: res?.message
-          ? String(res.message).replace(/test-IOTX/gi, 'BPQ').replace(/\bIOTX\b/g, 'BPQ')
-          : `Sent ${displayAmount} to ${cleanAddr}.`,
+        message: `Minted ${displayAmount} (${found.zeroBits}-bit DP on ${tier.name} in ${found.elapsedMs}ms).`,
       };
     },
 

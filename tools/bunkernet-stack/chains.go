@@ -149,6 +149,15 @@ func startPersistentChain(
 	cfg.Genesis.AtlanticBlockHeight = 1
 	cfg.Genesis.BunkerNetBlockHeight = 1
 
+	// Strictly clear TestDefault's 4B dummy allocations and zero out protocol inflation
+	// so BunkerNet Hub's total genesis ledger equals exactly 21,000,000 BPQ.
+	cfg.Genesis.InitBalanceMap = make(map[string]string)
+	cfg.Genesis.Rewarding.InitBalanceStr = "0"
+	cfg.Genesis.Rewarding.BlockRewardStr = "0"
+	cfg.Genesis.Rewarding.EpochRewardStr = "0"
+	cfg.Genesis.Rewarding.FoundationBonusStr = "0"
+	cfg.Genesis.Rewarding.WakeBlockRewardStr = "0"
+
 	for ethAddr, bal := range fundedAddrs {
 		ioAddr, err := address.FromBytes(ethAddr.Bytes())
 		if err != nil {

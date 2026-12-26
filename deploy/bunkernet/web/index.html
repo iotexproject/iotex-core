@@ -75,7 +75,8 @@
             <div class="qt-header">
               <div class="qt-tabs" role="tablist" aria-label="Quick-try commands">
                 <button type="button" class="qt-tab active" role="tab" aria-selected="true" data-term-tab="redteam">🎯 30s Red-Team (CPU/AI)</button>
-                <button type="button" class="qt-tab" role="tab" aria-selected="false" data-term-tab="benchmarks">📊 Live Benchmarks (CLI)</button>
+                <button type="button" class="qt-tab" role="tab" aria-selected="false" data-term-tab="pouw">⛏ PoUW Gas (CLI)</button>
+                <button type="button" class="qt-tab" role="tab" aria-selected="false" data-term-tab="benchmarks">📊 Live Benchmarks</button>
                 <button type="button" class="qt-tab" role="tab" aria-selected="false" data-term-tab="connect">🔌 Connect a Chain</button>
               </div>
               <button type="button" id="quick-term-copy" class="qt-copy-btn">Copy</button>
@@ -89,7 +90,7 @@
           <div class="hero-links">
             <a class="btn-primary" href="#ciphers">Enter Red-Team Arena →</a>
             <a class="btn-secondary" href="#benchmarks">Open Wind Tunnel</a>
-            <a class="btn-ghost-sm" href="#faucet-panel" id="jump-faucet">50 BPQ Faucet</a>
+            <a class="btn-ghost-sm" href="#faucet-panel" id="jump-faucet">PoUW Test Gas</a>
             <a class="btn-ghost-sm" href="https://github.com/iotexproject/iips/blob/master/iip-67.md" target="_blank" rel="noopener">IIP-67 Spec ↗</a>
           </div>
         </div>
@@ -245,14 +246,40 @@
         </ol>
       </section>
 
-      <!-- 5. TEST GAS FAUCET -->
+      <!-- 5. TEST GAS FAUCET (CLASSICAL ECC POUW) -->
       <section class="concepts-section" id="faucet-panel" aria-label="Test Gas Faucet">
         <div class="section-bar">
-          <h2>Test Gas Faucet</h2>
-          <span class="mono-meta">50 BPQ · ZERO-VALUE TEST FUEL</span>
+          <h2>Test Gas Faucet (Classical ECC PoUW)</h2>
+          <span class="mono-meta">ZERO-VALUE R&amp;D FUEL · POLLARD'S RHO · 21M CAP (2026–2036)</span>
         </div>
         <div class="panel faucet-card">
-          <p class="field-hint faucet-intro">Paste any <code>0x</code> address to receive 50 zero-value BPQ test fuel on the Hub or either live connected chain.</p>
+          <p class="field-hint faucet-intro">Need <code>BPQ</code> test fuel to deploy a verifier, test a smart account, or post a refundable break bond? Instead of a captcha, this faucet runs a ~1-second Pollard's Rho walk in your browser against a live ladder of classical elliptic curves (<code>ECC-48</code> → <code>secp128r1</code>). Every drip contributes real Distinguished Points toward solving the active curve — or point a spare CPU/GPU at it just for fun. <a class="inline-ext" href="#developers">How BPQ supply works →</a></p>
+
+          <div class="pouw-telemetry-strip" aria-label="Classical ECC PoUW Progress">
+            <div class="pouw-stat">
+              <span class="pouw-stat-label">Active Classical Target</span>
+              <strong id="pouw-active-tier">ECC-64 (secp64k1)</strong>
+              <span class="mono-meta" id="pouw-tier-progress">0.0% to collision · 0 DPs</span>
+            </div>
+            <div class="pouw-stat">
+              <span class="pouw-stat-label">Quick Drip / Full Share</span>
+              <strong id="pouw-reward-rates">0.5 BPQ / 5 BPQ</strong>
+              <span class="mono-meta" id="pouw-dp-bits">15-bit quick · 20-bit full DP</span>
+            </div>
+            <div class="pouw-stat">
+              <span class="pouw-stat-label">10-Yr Sunset Supply</span>
+              <strong id="pouw-minted-cap">180,000 / 21,000,000 BPQ</strong>
+              <span class="mono-meta" id="pouw-era-meta">Era 0 · 2-yr halvings → 2036</span>
+            </div>
+            <div class="pouw-stat">
+              <span class="pouw-stat-label">Solved Classical Keys</span>
+              <strong id="pouw-cracked-count">0 / 10 rungs solved</strong>
+              <span class="mono-meta" id="pouw-latest-crack">Awaiting first collision</span>
+            </div>
+          </div>
+
+          <div id="pouw-cracked-bar" class="pouw-cracked-bar" hidden></div>
+
           <form id="home-faucet-form" class="faucet-form">
             <div class="faucet-field faucet-addr">
               <label for="faucet-address">Recipient Address</label>
@@ -264,16 +291,22 @@
             <div class="faucet-field faucet-chain">
               <label for="faucet-network">Target Network</label>
               <select id="faucet-network">
-                <option value="hub">BunkerNet Hub (Chain 4691)</option>
-                <option value="0x9001">Chain 0x9001</option>
-                <option value="0x9002">Chain 0x9002</option>
+                <option value="hub">BunkerNet Hub (Chain 4691 · BPQ)</option>
+                <option value="0x9001">Chain 0x9001 (Peer Local Gas)</option>
+                <option value="0x9002">Chain 0x9002 (Peer Local Gas)</option>
               </select>
             </div>
             <div class="faucet-action">
-              <button id="home-faucet-submit" type="submit" class="btn-primary">Request 50 BPQ</button>
+              <button id="home-faucet-submit" type="submit" class="btn-primary">Mine 0.5 BPQ (~1s)</button>
+              <button id="home-bg-mine-btn" type="button" class="btn-secondary" title="Continuously solve full Distinguished Points in this browser tab">Background Solver</button>
             </div>
           </form>
           <div id="faucet-result" class="faucet-result" hidden></div>
+          <div class="pouw-cli-hint">
+            <span class="mono-meta">CPU / GPU worker:</span>
+            <code id="pouw-cli-inline">curl -sL https://bunkerpq.ai/api/pouw/miner.py | python3 - --wallet 0xYourAddress --workers 4</code>
+            <a class="inline-ext" href="/api/pouw/miner.cu" target="_blank" rel="noopener">CUDA kernel (.cu) ↗</a>
+          </div>
         </div>
       </section>
 
@@ -457,7 +490,7 @@
             <div class="btn-row">
               <button id="create-account" type="button" class="btn-primary">Create Smart Account</button>
               <button id="rotate-key" type="button" class="btn-secondary" disabled>Rotate OTS Key</button>
-              <button id="faucet" type="button" class="btn-ghost-sm" disabled>Request 50 BPQ</button>
+              <button id="faucet" type="button" class="btn-ghost-sm" disabled>Mine 0.5 BPQ</button>
               <button id="reset-account" type="button" class="btn-ghost-sm" hidden>Reset</button>
             </div>
 
@@ -497,7 +530,7 @@
               </div>
               <div class="field-block">
                 <label for="transfer-amount">Call Value (BPQ · zero-value test fuel)</label>
-                <input id="transfer-amount" value="1" placeholder="1" inputmode="decimal" required>
+                <input id="transfer-amount" value="0.05" placeholder="0.05" inputmode="decimal" required>
               </div>
               <button id="transfer-submit-btn" class="btn-primary" type="submit">Sign &amp; Verify Call</button>
             </form>
@@ -537,7 +570,7 @@
             <ol id="execution-trace" class="trace-rail">
               <li class="trace-step">
                 <div class="trace-title">Awaiting operation</div>
-                <div class="trace-detail">Click "Create Smart Account" with ABC-WOTS-w16, request 50 BPQ, and dispatch a signed call to inspect the live cryptographic proof trace and Blockscout link.</div>
+                <div class="trace-detail">Click "Create Smart Account" with ABC-WOTS-w16, mine 0.5 BPQ test gas (~1s PoUW), and dispatch a signed call to inspect the live cryptographic proof trace and Blockscout link.</div>
               </li>
             </ol>
           </div>
@@ -595,11 +628,65 @@
     <section id="view-developers" class="view" hidden>
       <div class="subpage-header">
         <div>
-          <div class="kicker">05 / DEVELOPER DOCS · API &amp; SDK</div>
+          <div class="kicker">05 / DEVELOPER DOCS · BPQ TEST FUEL · API &amp; SDK</div>
           <h1 class="subpage-title">Developers</h1>
-          <p class="subpage-desc">Connect your post-quantum chain to the Hub, download machine-readable AI/GPU red-team target bundles, query live benchmark APIs, or compile a custom RV64IM account verifier.</p>
+          <p class="subpage-desc">Understand how <code>BPQ</code> test fuel is minted via classical ECC cryptanalysis, connect your post-quantum chain to the Hub, download AI/GPU red-team bundles, or compile a custom RV64IM verifier.</p>
         </div>
       </div>
+
+      <!-- PART 0: HOW BPQ TEST FUEL WORKS & GOVERNANCE BOUNDARY -->
+      <section class="concepts-section" id="bpq-fuel-docs" aria-label="How BPQ Test Fuel Works">
+        <div class="section-bar">
+          <h2>How BPQ Test Fuel Works</h2>
+          <span class="mono-meta">ZERO-VALUE R&amp;D FUEL · 21M HARD CAP · 10-YEAR ECC SUNSET (2026–2036)</span>
+        </div>
+        <div class="docs-grid">
+          <article class="doc-section doc-wide">
+            <div class="panel-head">
+              <h2>1. Why PoUW &amp; the 10-Year Classical ECC Sunset Curve</h2>
+              <span class="mono-meta">NIST IR 8547 HORIZON</span>
+            </div>
+            <p class="field-hint"><code>BPQ</code> is zero-value test fuel used on BunkerNet Hub (<code>Chain 4691</code>) for gas, verifier registration, and refundable anti-spam break bonds (<code>100 BPQ</code>). Nothing is sold or traded, and protocol block rewards are disabled. Instead of a rate-limited captcha faucet that bots abuse, <code>BPQ</code> comes into existence by running deterministic <strong>van Oorschot–Wiener Parallel Pollard's Rho</strong> walks against a ladder of nothing-up-my-sleeve classical elliptic curves (<code>ECC-48</code> → <code>ECC-64</code> → <code>ECC-72</code> → <code>ECC-80</code> → <code>ECC-88</code> → <code>ECC-96</code> → <code>ECC-104</code> → <code>secp112r1</code> → <code>ECC-120</code> → <code>secp128r1</code>).</p>
+            <ul class="doc-list">
+              <li><strong>Strict 21,000,000 BPQ Hard Cap:</strong> Hub genesis allocates <code>180,000 BPQ</code> (<code>0.86%</code>) solely to seed Day-1 protocol vaults, connected-chain escrows, and the sponsored smart-account relayer. The remaining <strong><code>20,820,000 BPQ</code> (<code>99.14%</code>)</strong> is locked in the PoUW curve — zero unbacked faucet inflation exists.</li>
+              <li><strong>2-Year Halvings (2026 → 2036 Sunset):</strong> Every <code>2,082,000</code> Standard Shares (~2 years at the target cadence of 1 share / 30.3s, capped at <code>~14,260 BPQ/day</code> in Era 0 via a 24-hour leaky-bucket governor), per-share emission halves: <code>5.0 → 2.5 → 1.25 → 0.625 → 0.3125 BPQ</code>. Flash GPU clusters automatically trigger higher <code>dpBits</code> difficulty rather than draining multi-year eras early.</li>
+              <li><strong>The Q-Day / 2035 Narrative:</strong> By 2035–2036 — when NIST IR 8547 fully disallows classical ECDSA (or fault-tolerant Shor's algorithm breaks ECDLP outright) — <code>~97%</code> of <code>BPQ</code> will be minted alongside an on-chain archive of solved classical curves.</li>
+              <li><strong>1-Second Developer Micro-Drips:</strong> Browser users and CLI tests submit a lightweight <code>15-bit</code> Distinguished Point (~32K EC steps, &lt;1s) for <code>0.10</code> Standard Share (<code>0.50 BPQ</code> in Era 0, drawn from a reserved 10% developer sub-bucket inside the exact same <code>21,000,000 BPQ</code> cap).</li>
+            </ul>
+          </article>
+
+          <article class="doc-section">
+            <div class="panel-head">
+              <h2>2. Scope Boundary: BPQ vs. BPQ-N</h2>
+              <span class="mono-meta">HUB VS. PEER TEAMS</span>
+            </div>
+            <p class="field-hint">BunkerNet enforces a strict separation between Hub protocol fuel and external teams' connected chains or bounty programs:</p>
+            <ul class="doc-list">
+              <li><strong><code>BPQ</code> (Governed by BunkerNet Hub):</strong> The native gas and escrow asset of Hub <code>Chain 4691</code>. Strictly bounded by the <code>21,000,000 BPQ</code> Classical ECC PoUW release schedule above.</li>
+              <li><strong><code>BPQ-1</code>, <code>BPQ-75</code>, &amp; Peer-Chain Tokens (Team-Sovereign):</strong> External teams connecting a peer chain or plugging in an account verifier issue and govern their own local chain gas, <code>BPQ-N</code> proof-of-kill trophy receipts, and off-chain redemption rules on their own domains.</li>
+              <li><strong>Hands-Off Policy:</strong> BunkerNet Hub does <em>not</em> issue, price, underwrite, or police external teams' <code>BPQ-N</code> tokens or peer-chain economics (IoTeX core contributors only operate <code>BPQ</code> protocol rules and the reference <code>BPQ-0</code> target).</li>
+            </ul>
+          </article>
+
+          <article class="doc-section">
+            <div class="panel-head">
+              <h2>3. Pollard's Rho Worker &amp; API</h2>
+              <button type="button" class="btn-ghost-sm" data-copy="pouw-doc-code">Copy CLI</button>
+            </div>
+            <p class="field-hint">Target public keys use trustless <code>SHA-256</code> <code>HashToCurve</code> seeds (unknown even to Hub operators until two Distinguished Points collide). Walks step via <code>j = ((x &gt;&gt; 16) ^ (x &gt;&gt; 29) ^ (x &gt;&gt; 41)) &amp; 31</code>; walks &gt;131,072 steps attach <code>8,192</code>-step Fiat-Shamir Merkle spot-audit proofs verified in &lt;5 ms.</p>
+            <pre id="pouw-doc-code"># 1-shot starter test gas (~1s, 0.5 BPQ in Era 0)
+curl -sL https://bunkerpq.ai/api/pouw/miner.py | python3 - --wallet 0xYourAddr --once
+
+# Continuous multi-core curve solver (Montgomery batch inversion)
+curl -sL https://bunkerpq.ai/api/pouw/miner.py -o miner.py
+python3 miner.py --wallet 0xYourAddr --workers 4
+
+# Reference CUDA GPU kernel &amp; live status JSON
+curl -sLO https://bunkerpq.ai/api/pouw/miner.cu
+curl -s https://bunkerpq.ai/api/pouw/status | jq .</pre>
+          </article>
+        </div>
+      </section>
 
       <!-- PART 1: CONNECT YOUR CHAIN -->
       <section class="concepts-section" aria-label="Connect Your Chain">
@@ -683,6 +770,7 @@ cd iotex-core &amp;&amp; go build -o bunkernet-cli ./tools/bunkernet-cli
               <div class="kv-item"><span class="kv-label">Network API</span><span class="mono-meta" id="doc-network-api">/api/network</span></div>
               <div class="kv-item"><span class="kv-label">Targets &amp; Bundles</span><span class="mono-meta" id="doc-targets-api">/api/targets</span></div>
               <div class="kv-item"><span class="kv-label">Benchmarks API</span><span class="mono-meta" id="doc-benchmarks-api">/api/benchmarks</span></div>
+              <div class="kv-item"><span class="kv-label">PoUW Status &amp; Curve</span><span class="mono-meta" id="doc-pouw-api">/api/pouw/status</span></div>
               <div class="kv-item"><span class="kv-label">Block Explorer</span><span class="mono-meta" id="doc-explorer-url">https://explorer.bunkerpq.ai</span></div>
             </div>
             <pre id="network-code">{

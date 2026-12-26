@@ -58,6 +58,7 @@
 
   const QUICK_TERM_COMMANDS = {
     redteam: 'curl -sL https://bunkerpq.ai/api/targets/0x9004/attack.py | python3',
+    pouw: 'curl -sL https://bunkerpq.ai/api/pouw/miner.py | python3 - --wallet 0x000000000000000000000000000000000000bEEF --once',
     benchmarks: "curl -s https://bunkerpq.ai/api/benchmarks | jq '.items[] | {id, name, bytes:.sigOrQcBytes, gas:.measuredGas, trophy:.trophyToken}'",
     connect: 'bunkernet-cli init --name my-chain --alg MyScheme && bunkernet-cli test',
   };
@@ -78,6 +79,7 @@
   let walletSessionTxs = [];
   let selectedWalletCipher = '';
   let candidateBenchmark = null;
+  let bgSolverAbort = null;
 
   function toast(message) {
     const el = $('toast');
@@ -183,6 +185,7 @@
     setTxt('doc-network-api', networkApi);
     setTxt('doc-targets-api', targetsApi);
     setTxt('doc-benchmarks-api', benchmarksApi);
+    setTxt('doc-pouw-api', Network.endpoints?.pouwStatus || '/api/pouw/status');
     setTxt('doc-explorer-url', explorerBase);
 
     const registryAddr = Network.meta?.contracts?.lightClientRegistry
@@ -1298,6 +1301,7 @@ bunkernet-cli account call --scheme ${suite.id} \\
           }
 
           renderNetworkChrome();
+          renderPoUWPanel();
           renderSubnets();
           renderActivityFeed();
           renderLedger();
@@ -1699,28 +1703,117 @@ cast send ${registryAddr} \\
     `).join('');
   }
 
+  function renderPoUWPanel() {
+    const st = Network.getPoUWStatus();
+    if (!st) return;
+    const sched = st.supplySchedule || {};
+    const tier = st.activeTier || {};
+    const cracked = Array.isArray(st.crackedTiers) ? st.crackedTiers : [];
+
+    const pct = Number(tier.progressPct || 0);
+    const pctStr = pct > 0 && pct < 0.01 ? '<0.01%' : `${pct.toFixed(2)}%`;
+    const totalDps = Number(tier.verifiedDps || 0) + Number(tier.lightDps || 0);
+    const lightBpq = sched.rewardPerLightDpBpq || '0.5';
+    const stdBpq = sched.rewardPerStandardDpBpq || '5';
+    const lightBits = tier.lightDpBits || 15;
+    const effBits = tier.effectiveDpBits || tier.baseDpBits || 20;
+
+    if ($('pouw-active-tier')) $('pouw-active-tier').textContent = tier.name || 'ECC-64 (secp64k1)';
+    if ($('pouw-tier-progress')) $('pouw-tier-progress').textContent = `${pctStr} to collision · ${num(totalDps)} DPs`;
+    if ($('pouw-reward-rates')) $('pouw-reward-rates').textContent = `${lightBpq} BPQ / ${stdBpq} BPQ`;
+    if ($('pouw-dp-bits')) $('pouw-dp-bits').textContent = `${lightBits}-bit quick · ${effBits}-bit full DP`;
+
+    const mintedNum = Number(sched.totalMintedBpq || 180000);
+    const maxNum = Number(sched.maxSupplyBpq || 21000000);
+    if ($('pouw-minted-cap')) {
+      $('pouw-minted-cap').textContent = `${mintedNum.toLocaleString('en-US', { maximumFractionDigits: 1 })} / ${num(maxNum)} BPQ`;
+    }
+    if ($('pouw-era-meta')) {
+      $('pouw-era-meta').textContent = `Era ${sched.currentEra ?? 0} · 2-yr halvings → ${sched.sunsetHorizonYear || 2036}`;
+    }
+
+    const totalRungs = Array.isArray(st.ladder) && st.ladder.length ? st.ladder.length : 10;
+    if ($('pouw-cracked-count')) $('pouw-cracked-count').textContent = `${cracked.length} / ${totalRungs} rungs solved`;
+    if ($('pouw-latest-crack')) {
+      if (cracked.length > 0) {
+        const latest = cracked[cracked.length - 1];
+        $('pouw-latest-crack').textContent = `Latest: ${latest.tierId.toUpperCase()} d=${shortHex(latest.privateKeyHex)}`;
+      } else {
+        $('pouw-latest-crack').textContent = 'Awaiting first collision';
+      }
+    }
+
+    const submitBtn = $('home-faucet-submit');
+    if (submitBtn && !submitBtn.disabled) {
+      const selChain = $('faucet-network')?.value || 'hub';
+      submitBtn.textContent = selChain === 'hub' ? `Mine ${lightBpq} BPQ (~1s)` : 'Mine 1 Local Gas (~1s)';
+    }
+    const walletFaucetBtn = $('faucet');
+    if (walletFaucetBtn && !walletFaucetBtn.disabled && !walletFaucetBtn.dataset.busy) {
+      walletFaucetBtn.textContent = `Mine ${lightBpq} BPQ`;
+    }
+
+    const crackedBar = $('pouw-cracked-bar');
+    if (crackedBar) {
+      if (cracked.length === 0) {
+        crackedBar.hidden = true;
+      } else {
+        crackedBar.hidden = false;
+        crackedBar.innerHTML = cracked.map((c) => {
+          const txUrl = c.attestTxHash ? txExplorerHref(c.attestTxHash) : '';
+          return `
+            <div class="cracked-chip">
+              <span class="cracked-tag">SOLVED</span>
+              <strong>${esc(c.tierName)}</strong>
+              <code class="mono-meta">d = ${esc(c.privateKeyHex)}</code>
+              <span class="mono-meta">(${num(c.totalSteps)} steps)</span>
+              ${txUrl ? `<a class="inline-ext" href="${esc(txUrl)}" target="_blank" rel="noopener">On-Chain Proof ↗</a>` : ''}
+            </div>
+          `;
+        }).join('');
+      }
+    }
+  }
+
   async function runWalletAction(kind, data, btn) {
     await guard(async () => {
       if (kind === 'faucet' && Network.mode === 'live' && Wallet.account) {
-        const res = await Network.requestFaucet(Wallet.account.address, 'hub');
-        const faucetTx = {
-          hash: res.txHash || '',
-          from: '0x000000000000000000000000000000000000F0C7',
-          to: Wallet.account.address,
-          kind: 'faucet',
-          scheme: Wallet.account.scheme,
-          cipherName: 'BPQ Faucet',
-          value: '50',
-          blockNumber: res.blockNumber || Network.snapshot?.height || 0,
-          timestamp: Date.now(),
-          status: 'Finalized',
-          gasUsed: 21000,
-          source: 'LIVE TESTNET',
-        };
-        if (faucetTx.hash) walletSessionTxs.unshift(faucetTx);
-        renderTrace(Wallet.trace(faucetTx, { pubKeyHex: Wallet.account.pubKeyHex, signerKind: 'Faucet Relayer (50 BPQ)' }), faucetTx);
-        await refresh();
-        toast(res.message || 'Sent 50 BPQ to your smart account.');
+        const origLabel = btn ? btn.textContent : 'Mine 0.5 BPQ';
+        if (btn) btn.dataset.busy = '1';
+        try {
+          const res = await Network.requestFaucet(Wallet.account.address, 'hub', (p) => {
+            if (!btn) return;
+            if (p.phase === 'walking') {
+              btn.textContent = p.totalSteps ? `Walking ${Math.round(p.totalSteps / 1000)}K steps…` : 'Walking ECC…';
+            } else if (p.phase === 'submitting') {
+              btn.textContent = `Found ${p.zeroBits}-bit DP…`;
+            }
+          });
+          const rawVal = String(res.amount || '0.5').replace(/\s*BPQ$/i, '');
+          const faucetTx = {
+            hash: res.txHash || '',
+            from: '0x000000000000000000000000000000000000F0C7',
+            to: Wallet.account.address,
+            kind: 'faucet',
+            scheme: Wallet.account.scheme,
+            cipherName: `PoUW (${res.tierName || 'ECC'})`,
+            value: rawVal,
+            blockNumber: res.blockNumber || Network.snapshot?.height || 0,
+            timestamp: Date.now(),
+            status: 'Finalized',
+            gasUsed: 21000,
+            source: 'LIVE TESTNET',
+          };
+          if (faucetTx.hash) walletSessionTxs.unshift(faucetTx);
+          renderTrace(Wallet.trace(faucetTx, { pubKeyHex: Wallet.account.pubKeyHex, signerKind: `Pollard's Rho PoUW (${res.amount})` }), faucetTx);
+          await refresh();
+          toast(res.message || `Minted ${res.amount} to your smart account.`);
+        } finally {
+          if (btn) {
+            delete btn.dataset.busy;
+            btn.textContent = origLabel;
+          }
+        }
         return;
       }
       const result = kind === 'deploy'
@@ -2077,6 +2170,84 @@ cast send ${registryAddr} \\
       };
     }
 
+    const faucetNetSel = $('faucet-network');
+    if (faucetNetSel) {
+      faucetNetSel.onchange = () => renderPoUWPanel();
+    }
+
+    const faucetAddrInput = $('faucet-address');
+    if (faucetAddrInput) {
+      faucetAddrInput.addEventListener('input', () => {
+        const v = faucetAddrInput.value.trim();
+        const sample = /^0x[a-fA-F0-9]{40}$/.test(v) ? v : '0xYourAddress';
+        const base = Network.endpoints?.api || 'https://bunkerpq.ai';
+        if ($('pouw-cli-inline')) {
+          $('pouw-cli-inline').textContent = `curl -sL ${base}/api/pouw/miner.py | python3 - --wallet ${sample} --workers 4`;
+        }
+      });
+    }
+
+    const bgMineBtn = $('home-bg-mine-btn');
+    if (bgMineBtn) {
+      bgMineBtn.onclick = async () => {
+        if (bgSolverAbort) {
+          bgSolverAbort.abort();
+          bgSolverAbort = null;
+          bgMineBtn.textContent = 'Background Solver';
+          toast('Background curve solver stopped.');
+          return;
+        }
+        const addr = $('faucet-address').value.trim();
+        if (!/^0x[a-fA-F0-9]{40}$/.test(addr)) {
+          toast('Enter a valid 0x recipient address first.');
+          $('faucet-address').focus();
+          return;
+        }
+        if (Network.mode !== 'live') {
+          toast('Connect to Live Testnet to run the background curve solver.');
+          return;
+        }
+        bgSolverAbort = new AbortController();
+        const sig = bgSolverAbort.signal;
+        bgMineBtn.textContent = 'Stop Solver';
+        const resultBox = $('faucet-result');
+        resultBox.hidden = false;
+        resultBox.className = 'faucet-result';
+
+        let sharesSolved = 0;
+        while (!sig.aborted) {
+          try {
+            const res = await Network.mineFullStandardShare(addr, {
+              signal: sig,
+              onProgress: (p) => {
+                const rateK = ((p.stepsPerSec || 0) / 1000).toFixed(0);
+                resultBox.textContent = `Background solver on ${p.tier.name}: ${num(p.totalSteps)} EC steps (${rateK} Ksteps/s · hunting ${p.targetBits}-bit DP · ${sharesSolved} solved)…`;
+              },
+            });
+            sharesSolved++;
+            const txUrl = txExplorerHref(res.txHash);
+            resultBox.className = 'faucet-result is-success';
+            resultBox.innerHTML = `
+              <div>
+                <strong>Solved ${res.zeroBits}-bit Standard DP (#${sharesSolved}) → +${esc(res.mintedBpq)} BPQ</strong>
+                <span class="mono-meta"> · ${num(res.verifiedSteps)} steps on ${esc(res.tier.name)}</span>
+                ${res.tierCracked ? `<strong> · CURVE SOLVED (d = ${esc(res.crackedRecord?.privateKeyHex)})!</strong>` : ''}
+              </div>
+              ${txUrl ? `<a class="link-btn" href="${esc(txUrl)}" target="_blank" rel="noopener">Tx ${esc(shortHex(res.txHash))} ↗</a>` : ''}
+            `;
+            await refresh();
+          } catch (err) {
+            if (sig.aborted) break;
+            resultBox.className = 'faucet-result is-error';
+            resultBox.textContent = err?.message || 'Background solver paused on error.';
+            break;
+          }
+        }
+        bgSolverAbort = null;
+        bgMineBtn.textContent = 'Background Solver';
+      };
+    }
+
     const homeFaucetForm = $('home-faucet-form');
     if (homeFaucetForm) {
       homeFaucetForm.onsubmit = (e) => {
@@ -2087,28 +2258,36 @@ cast send ${registryAddr} \\
           const resultBox = $('faucet-result');
           resultBox.hidden = false;
           resultBox.className = 'faucet-result';
-          resultBox.textContent = 'Submitting faucet transaction…';
+          resultBox.textContent = "Starting Pollard's Rho walk in browser WebWorker…";
 
           try {
-            const res = await Network.requestFaucet(addr, target);
+            const res = await Network.requestFaucet(addr, target, (p) => {
+              if (p.phase === 'walking') {
+                const stepsTxt = p.totalSteps ? `${num(p.totalSteps)} steps` : 'initializing';
+                resultBox.textContent = `Walking ${p.tier?.name || 'classical curve'} (${stepsTxt} · finding ${p.targetBits}-bit DP)…`;
+              } else if (p.phase === 'submitting') {
+                resultBox.textContent = `Found ${p.zeroBits}-bit DP in ${p.elapsedMs}ms (${num(p.totalSteps)} EC ops) · verifying & minting on-chain…`;
+              }
+            });
             const txUrl = txExplorerHref(res.txHash);
             const targetLabel = target === 'hub' ? 'BunkerNet Hub (4691)' : `Chain ${target}`;
             resultBox.className = 'faucet-result is-success';
             resultBox.innerHTML = `
               <div>
-                <strong>${esc(res.amount)} sent on ${esc(targetLabel)}</strong>
-                <span class="mono-meta"> · ${esc(shortHex(res.address))}</span>
+                <strong>+${esc(res.amount)} minted on ${esc(targetLabel)}</strong>
+                <span class="mono-meta"> · ${res.zeroBits ? `${res.zeroBits}-bit DP (${num(res.verifiedSteps)} steps on ${esc(res.tierName || 'ECC')}) · ` : ''}${esc(shortHex(res.address))}</span>
                 ${res.mode === 'sandbox' ? '<span class="mono-meta"> · Offline Sandbox</span>' : ''}
+                ${res.tierCracked ? `<strong> · SOLVED CURVE (d = ${esc(res.crackedRecord?.privateKeyHex)})!</strong>` : ''}
               </div>
               ${txUrl
                 ? `<a class="link-btn" href="${esc(txUrl)}" target="_blank" rel="noopener">View Tx ${esc(shortHex(res.txHash))} in Blockscout ↗</a>`
                 : (res.txHash ? `<span class="mono-meta">Tx: ${esc(shortHex(res.txHash))}</span>` : '')}
             `;
-            toast(`Sent ${res.amount} on ${targetLabel}.`);
+            toast(`Minted ${res.amount} on ${targetLabel}.`);
             await refresh();
           } catch (err) {
             resultBox.className = 'faucet-result is-error';
-            resultBox.textContent = err?.message || 'Faucet request failed.';
+            resultBox.textContent = err?.message || 'PoUW faucet request failed.';
             throw err;
           }
         }, $('home-faucet-submit'));

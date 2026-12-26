@@ -61,6 +61,10 @@ func newAPIServer(stack *bunkerStack) *apiServer {
 	mux.HandleFunc("/api/targets", a.withCORS(a.handleTargets))
 	mux.HandleFunc("/api/targets/", a.withCORS(a.handleTargetSubroute))
 	mux.HandleFunc("/api/benchmarks", a.withCORS(a.handleBenchmarks))
+	mux.HandleFunc("/api/pouw/status", a.withCORS(a.handlePoUWStatus))
+	mux.HandleFunc("/api/pouw/submit", a.withCORS(a.handlePoUWSubmit))
+	mux.HandleFunc("/api/pouw/miner.py", a.withCORS(a.handlePoUWMinerPy))
+	mux.HandleFunc("/api/pouw/miner.cu", a.withCORS(a.handlePoUWMinerCu))
 	mux.HandleFunc("/api/faucet", a.withCORS(a.handleFaucet))
 	mux.HandleFunc("/api/relay-cipher-tx", a.withCORS(a.handleRelayCipherTx))
 	mux.HandleFunc("/rpc", a.withCORS(a.makeRPCProxy(func() string { return a.stack.hub.rpcURL })))
@@ -840,12 +844,67 @@ func (a *apiServer) buildNetworkPayload(ctx context.Context, r *http.Request) (m
 		"subnets":        ns.Subnets,
 		"bootstrapTxs":   ns.BootstrapTxs,
 		"recentActivity": ns.RecentActivity,
+		"pouw":           a.pouwSummary(),
 	}, nil
 }
 
+func (a *apiServer) pouwSummary() map[string]any {
+	if a.stack == nil || a.stack.pouw == nil {
+		return nil
+	}
+	st := a.stack.pouw.StatusPayload()
+	return map[string]any{
+		"supplySchedule": st["supplySchedule"],
+		"activeTier":     st["activeTier"],
+		"crackedTiers":   st["crackedTiers"],
+	}
+}
+
+func (a *apiServer) handlePoUWStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "use GET"})
+		return
+	}
+	if a.stack.pouw == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "PoUW engine initializing"})
+		return
+	}
+	writeJSON(w, http.StatusOK, a.stack.pouw.StatusPayload())
+}
+
+func (a *apiServer) handlePoUWSubmit(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "use POST"})
+		return
+	}
+	var req PoUWSubmitRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 128*1024)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid JSON body"})
+		return
+	}
+	// /api/pouw/submit accepts Standard DPs (and Light DPs when explicitly testing)
+	res, code, err := a.stack.pouw.VerifyAndSubmit(r.Context(), req, clientIP(r), false)
+	if err != nil {
+		writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 type faucetRequest struct {
-	Address string `json:"address"`
-	Chain   string `json:"chain"`
+	Address string             `json:"address"`
+	Chain   string             `json:"chain"`
+	PoUW    *PoUWSubmitRequest `json:"pouw,omitempty"`
+	// Also accept flat PoUW fields directly
+	TierID        string             `json:"tierId,omitempty"`
+	WalkNonce     string             `json:"walkNonce,omitempty"`
+	Steps         uint64             `json:"steps,omitempty"`
+	EndA          string             `json:"endA,omitempty"`
+	EndB          string             `json:"endB,omitempty"`
+	EndX          string             `json:"endX,omitempty"`
+	EndY          string             `json:"endY,omitempty"`
+	CkptRoot      string             `json:"ckptRoot,omitempty"`
+	SegmentProofs []PoUWSegmentProof `json:"segmentProofs,omitempty"`
 }
 
 func (a *apiServer) handleFaucet(w http.ResponseWriter, r *http.Request) {
@@ -854,7 +913,7 @@ func (a *apiServer) handleFaucet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req faucetRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid JSON body"})
 		return
 	}
@@ -862,94 +921,56 @@ func (a *apiServer) handleFaucet(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid 0x Ethereum address"})
 		return
 	}
-	targetAddr := common.HexToAddress(req.Address)
-	chainKey := strings.ToLower(strings.TrimSpace(req.Chain))
-	if chainKey == "" {
-		chainKey = "hub"
-	}
 
-	var targetClient *subnet.RPCClient
-	var chainLabel string
-	switch chainKey {
-	case "hub", "4691", "3":
-		targetClient = a.stack.hub.client
-		chainLabel = "hub"
-	case "9001", "0x9001", "46911", "3001":
-		targetClient = a.stack.subnet9001.client
-		chainLabel = "9001"
-	case "9002", "0x9002", "46912", "3002":
-		targetClient = a.stack.subnet9002.client
-		chainLabel = "9002"
-	default:
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "unsupported chain (use hub, 9001, or 9002)"})
-		return
-	}
-
-	// Rate limit: 1 req / 60s per (chain, address) and 5 req / 60s per client IP.
-	now := time.Now()
-	addrKey := chainLabel + ":" + strings.ToLower(targetAddr.Hex())
-	ip := clientIP(r)
-
-	a.faucetMu.Lock()
-	if last, ok := a.faucetByAddr[addrKey]; ok && now.Sub(last) < 60*time.Second {
-		wait := int((60*time.Second - now.Sub(last)).Seconds()) + 1
-		a.faucetMu.Unlock()
-		writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": fmt.Sprintf("address rate-limited; retry in %ds", wait)})
-		return
-	}
-	recent := a.faucetByIP[ip][:0]
-	for _, ts := range a.faucetByIP[ip] {
-		if now.Sub(ts) < 60*time.Second {
-			recent = append(recent, ts)
+	var pouwReq PoUWSubmitRequest
+	if req.PoUW != nil {
+		pouwReq = *req.PoUW
+	} else if req.WalkNonce != "" && req.Steps > 0 {
+		pouwReq = PoUWSubmitRequest{
+			TierID:        req.TierID,
+			WalkNonce:     req.WalkNonce,
+			Steps:         req.Steps,
+			EndA:          req.EndA,
+			EndB:          req.EndB,
+			EndX:          req.EndX,
+			EndY:          req.EndY,
+			CkptRoot:      req.CkptRoot,
+			SegmentProofs: req.SegmentProofs,
 		}
-	}
-	if len(recent) >= 5 {
-		a.faucetByIP[ip] = recent
-		a.faucetMu.Unlock()
-		writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "IP rate-limited (max 5 faucet requests per 60s)"})
+	} else {
+		base := a.publicAPIBase(r)
+		writeJSON(w, http.StatusPreconditionRequired, map[string]any{
+			"ok":          false,
+			"error":       "PoUW share required: BPQ test fuel is minted by submitting a quick Pollard's Rho Distinguished Point on the active classical curve.",
+			"statusUrl":   base + "/api/pouw/status",
+			"cliQuickCmd": fmt.Sprintf("curl -sL %s/api/pouw/miner.py | python3 - --wallet %s --once", base, req.Address),
+		})
 		return
 	}
-	a.faucetByAddr[addrKey] = now
-	a.faucetByIP[ip] = append(recent, now)
-	a.faucetMu.Unlock()
 
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
-	defer cancel()
-
-	amount := unit.ConvertIotxToRau(50)
-	a.stack.faucetTxMu.Lock()
-	rcpt, err := targetClient.SendTx(ctx, a.stack.keys.Faucet, &targetAddr, amount, 100_000, nil)
-	a.stack.faucetTxMu.Unlock()
+	pouwReq.Miner = req.Address
+	if req.Chain != "" {
+		pouwReq.Chain = req.Chain
+	}
+	res, code, err := a.stack.pouw.VerifyAndSubmit(r.Context(), pouwReq, clientIP(r), true)
 	if err != nil {
-		// Refund rate-limit slot on send error
-		a.faucetMu.Lock()
-		delete(a.faucetByAddr, addrKey)
-		a.faucetMu.Unlock()
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": fmt.Sprintf("faucet tx failed: %v", err)})
+		writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	if rcpt.Status != types.ReceiptStatusSuccessful {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "faucet tx reverted", "txHash": rcpt.TxHash.Hex()})
-		return
-	}
-
-	a.stack.state.AddActivity(ActivityItem{
-		Timestamp:   time.Now().UnixMilli(),
-		Chain:       chainLabel,
-		Kind:        "faucet",
-		Summary:     fmt.Sprintf("Faucet sent 50 BPQ to %s on %s", targetAddr.Hex(), chainLabel),
-		TxHash:      rcpt.TxHash.Hex(),
-		BlockNumber: rcpt.BlockNumber.Uint64(),
-		GasUsed:     rcpt.GasUsed,
-	})
-
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":          true,
-		"txHash":      rcpt.TxHash.Hex(),
-		"amount":      "50",
-		"chain":       chainLabel,
-		"address":     targetAddr.Hex(),
-		"blockNumber": rcpt.BlockNumber.Uint64(),
+		"ok":            true,
+		"txHash":        res.TxHash,
+		"amount":        res.MintedBPQ,
+		"mintedBpq":     res.MintedBPQ,
+		"shareType":     res.ShareType,
+		"zeroBits":      res.ZeroBits,
+		"verifiedSteps": res.VerifiedSteps,
+		"tierId":        res.TierID,
+		"tierCracked":   res.TierCracked,
+		"crackedRecord": res.CrackedRecord,
+		"chain":         res.Chain,
+		"address":       res.Miner,
+		"blockNumber":   res.BlockNumber,
 	})
 }
 

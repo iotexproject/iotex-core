@@ -72,6 +72,7 @@ type bunkerStack struct {
 	relayTxMu  sync.Mutex
 
 	cipherBench *cipherBenchCache
+	pouw        *PoUWEngine
 	api         *apiServer
 }
 
@@ -171,11 +172,13 @@ func run(cfg stackConfig) error {
 	defer aliceSrv.Close()
 	log.Printf("[sidecar] Unix-socket PQ consensus sidecars active: %s, %s", cmqSock, aliceSock)
 
-	// Genesis allocations (consistent across restarts because keys.json is persisted).
+	// Hard-capped 21,000,000 BPQ Hub genesis ledger:
+	//   - 180,000 BPQ (0.857%) Genesis System Seed (Deployer vaults/escrows, Relayer gas, Day-1 cross-cipher actors)
+	//   - 20,820,000 BPQ (99.143%) PoUW Curve Reserve emitted across the 10-year 2-year-halving schedule (2026-2036)
 	hubFunds := map[common.Address]*big.Int{
-		rk.DeployerAddr: unit.ConvertIotxToRau(10_000_000),
-		rk.FaucetAddr:   unit.ConvertIotxToRau(10_000_000),
-		rk.RelayerAddr:  unit.ConvertIotxToRau(1_000_000),
+		rk.DeployerAddr: unit.ConvertIotxToRau(100_000),
+		rk.FaucetAddr:   unit.ConvertIotxToRau(int64(PoUWMiningReserveBPQ)),
+		rk.RelayerAddr:  unit.ConvertIotxToRau(50_000),
 		rk.AliceAddr:    unit.ConvertIotxToRau(10_000),
 		rk.BobAddr:      unit.ConvertIotxToRau(10_000),
 		rk.CarolAddr:    unit.ConvertIotxToRau(10_000),
@@ -251,6 +254,12 @@ func run(cfg stackConfig) error {
 		aliceSidecar: subnet.DialSidecar(aliceSock),
 		cipherBench:  newCipherBenchCache(),
 	}
+
+	pouwEng, err := newPoUWEngine(stack, cfg.DataDir)
+	if err != nil {
+		return fmt.Errorf("init PoUW engine: %w", err)
+	}
+	stack.pouw = pouwEng
 
 	// Start API server immediately so /api/health responds even during first-boot bootstrap.
 	stack.api = newAPIServer(stack)
