@@ -662,12 +662,8 @@ func (core *coreService) SendAction(ctx context.Context, in *iotextypes.Action) 
 		return "", err
 	}
 	// reject action if a replay tx is not whitelisted
-	var (
-		g        = core.Genesis()
-		deployer = selp.SenderAddress()
-	)
-	if !selp.Protected() && !g.IsDeployerWhitelisted(deployer) {
-		return "", status.Errorf(codes.InvalidArgument, "replay deployer %v not whitelisted", deployer.Hex())
+	if err := validateReplayDeployer(core.Genesis(), selp); err != nil {
+		return "", err
 	}
 
 	// Add to local actpool
@@ -896,6 +892,11 @@ func (core *coreService) EstimateGasForAction(ctx context.Context, in *iotextype
 	if err != nil {
 		return 0, status.Error(codes.Internal, err.Error())
 	}
+	// the next block refuses a blob-carrying tx once the blob sunset is
+	// active, whatever its payload, so there is no gas to estimate for it
+	if selp.HasBlob() && core.blobDisabledForNextBlock(ctx) {
+		return 0, status.Error(codes.InvalidArgument, errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled").Error())
+	}
 	if _, ok := selp.Action().(*action.Execution); !ok {
 		gas, err := selp.IntrinsicGas()
 		if err != nil {
@@ -912,6 +913,13 @@ func (core *coreService) EstimateGasForAction(ctx context.Context, in *iotextype
 		return 0, status.Error(codes.Internal, err.Error())
 	}
 	return receipt.GasConsumed, nil
+}
+
+// blobDisabledForNextBlock reports whether the blob sunset is active for the
+// block that follows the tip
+func (core *coreService) blobDisabledForNextBlock(ctx context.Context) bool {
+	ctx = protocol.WithBlockCtx(genesis.WithGenesisContext(ctx, core.bc.Genesis()), protocol.BlockCtx{BlockHeight: core.bc.TipHeight() + 1})
+	return protocol.MustGetFeatureCtx(protocol.WithFeatureCtx(ctx)).DisableBlobAndKZG
 }
 
 // EpochMeta gets epoch metadata
@@ -1721,6 +1729,13 @@ func (core *coreService) getGravityChainStartHeight(epochHeight uint64) (uint64,
 	return gravityChainStartHeight, nil
 }
 
+func senderAddressString(selp *action.SealedEnvelope) string {
+	if sender := selp.SenderAddress(); sender != nil {
+		return sender.String()
+	}
+	return ""
+}
+
 func (core *coreService) committedAction(selp *action.SealedEnvelope, blkHash hash.Hash256, blkHeight uint64) (*iotexapi.ActionInfo, error) {
 	actHash, err := selp.Hash()
 	if err != nil {
@@ -1730,7 +1745,7 @@ func (core *coreService) committedAction(selp *action.SealedEnvelope, blkHash ha
 	if err != nil {
 		return nil, err
 	}
-	sender := selp.SenderAddress()
+	senderStr := senderAddressString(selp)
 	receipts, err := core.dao.GetReceipts(blkHeight)
 	if err != nil {
 		return nil, err
@@ -1747,7 +1762,7 @@ func (core *coreService) committedAction(selp *action.SealedEnvelope, blkHash ha
 		ActHash:   hex.EncodeToString(actHash[:]),
 		BlkHash:   hex.EncodeToString(blkHash[:]),
 		BlkHeight: header.Height(),
-		Sender:    sender.String(),
+		Sender:    senderStr,
 		GasFee:    gas.String(),
 		Timestamp: header.BlockHeaderCoreProto().Timestamp,
 	}, nil
@@ -1770,13 +1785,12 @@ func (core *coreService) actionToApiProto(selp *action.SealedEnvelope) (*iotexap
 			return nil, err
 		}
 	}
-	sender := selp.SenderAddress()
 	return &iotexapi.ActionInfo{
 		Action:    selp.Proto(),
 		ActHash:   hex.EncodeToString(actHash[:]),
 		BlkHash:   hex.EncodeToString(hash.ZeroHash256[:]),
 		BlkHeight: 0,
-		Sender:    sender.String(),
+		Sender:    senderAddressString(selp),
 		Timestamp: nil,
 		Index:     0,
 	}, nil
@@ -1877,14 +1891,13 @@ func (core *coreService) reverseActionsInBlockWithContext(ctx context.Context, b
 			continue
 		}
 		gas := new(big.Int).Mul(selp.GasPrice(), big.NewInt(int64(receipt.GasConsumed)))
-		sender := selp.SenderAddress()
 		act := &iotexapi.ActionInfo{
 			Action:    selp.Proto(),
 			ActHash:   hex.EncodeToString(actHash[:]),
 			BlkHash:   blkHash,
 			Timestamp: blk.Header.BlockHeaderCoreProto().Timestamp,
 			BlkHeight: blkHeight,
-			Sender:    sender.String(),
+			Sender:    senderAddressString(selp),
 			GasFee:    gas.String(),
 			Index:     uint32(idx),
 		}
@@ -2488,10 +2501,14 @@ func (core *coreService) TraceTransaction(ctx context.Context, actHash string, c
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	caller, err := resolveTraceCaller(act)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	ctx = protocol.WithActionCtx(
 		ctx,
 		protocol.ActionCtx{
-			Caller:       act.SenderAddress(),
+			Caller:       caller,
 			ActionHash:   hash,
 			GasPrice:     act.GasPrice(),
 			IntrinsicGas: intrinsicGas,
@@ -2983,6 +3000,25 @@ func (core *coreService) traceBlock(ctx context.Context, blk *block.Block, confi
 	}
 
 	return retvals, receipts, results, nil
+}
+
+func validateReplayDeployer(g genesis.Genesis, selp *action.SealedEnvelope) error {
+	deployer := selp.SenderAddress()
+	if !selp.Protected() && (deployer == nil || !g.IsDeployerWhitelisted(deployer)) {
+		if deployer == nil {
+			return status.Error(codes.InvalidArgument, "replay deployer missing")
+		}
+		return status.Errorf(codes.InvalidArgument, "replay deployer %v not whitelisted", deployer.Hex())
+	}
+	return nil
+}
+
+func resolveTraceCaller(act *action.SealedEnvelope) (address.Address, error) {
+	caller := act.SenderAddress()
+	if caller == nil {
+		return nil, status.Error(codes.Internal, "failed to resolve transaction sender")
+	}
+	return caller, nil
 }
 
 func filterReceipts(receipts []*action.Receipt, actHash hash.Hash256) *action.Receipt {
