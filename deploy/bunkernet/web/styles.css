@@ -1208,7 +1208,7 @@ dialog::backdrop {
   .topbar-inner {
     height: auto;
     flex-wrap: wrap;
-    padding: 10px 16px 0;
+    padding: 10px 12px 0;
     gap: 8px;
   }
 
@@ -1216,12 +1216,12 @@ dialog::backdrop {
     order: 3;
     flex-basis: 100%;
     height: auto;
-    gap: 16px;
+    gap: 11px;
     overflow-x: auto;
     scrollbar-width: none;
     -webkit-overflow-scrolling: touch;
     border-top: 1px solid var(--hairline);
-    padding: 2px 12px 0 0;
+    padding: 2px 8px 0 0;
   }
 
   .nav::-webkit-scrollbar {
@@ -1230,8 +1230,8 @@ dialog::backdrop {
 
   .nav a {
     padding: 9px 0;
-    font-size: 10.5px;
-    letter-spacing: 0.06em;
+    font-size: 9.8px;
+    letter-spacing: 0.03em;
     flex-shrink: 0;
   }
 
@@ -2874,6 +2874,18 @@ section[id],
 
 .docs-quick-link:hover {
   color: var(--accent);
+}
+
+.docs-inline-link {
+  color: var(--accent);
+  font-weight: 500;
+  border-bottom: 1px solid rgba(0, 71, 255, 0.28);
+  transition: color 0.14s ease, border-color 0.14s ease;
+}
+
+.docs-inline-link:hover {
+  color: var(--accent-hover);
+  border-bottom-color: var(--accent-hover);
 }
 
 .docs-main {
