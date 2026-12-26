@@ -2940,7 +2940,7 @@ section[id],
   font-weight: 600;
   font-size: 14px;
   color: var(--ink);
-  list-style-position: outside;
+  list-style-position: inside;
 }
 
 .docs-faq-item p {
@@ -3055,6 +3055,15 @@ section[id],
 .docs-main {
   min-width: 0;
   max-width: 980px;
+}
+
+.docs-main .docs-grid {
+  grid-template-columns: 1fr;
+  gap: 18px;
+}
+
+.docs-main .doc-wide {
+  grid-column: span 1;
 }
 
 .docs-chapter {

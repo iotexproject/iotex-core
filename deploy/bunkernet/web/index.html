@@ -952,7 +952,7 @@
                   <h2>Consensus Chain Targets (<code>0x9001</code>..)</h2>
                   <span class="mono-meta">CONFLICTING QC FORGERY</span>
                 </div>
-                <p class="field-hint">Registered in <code>LightClientRegistry</code>. Forge <strong>two conflicting 128-byte checkpoint headers</strong> at the identical <code>(subnetId, height)</code> with distinct <code>blockHash</code> values (`HeaderA.blockHash != HeaderB.blockHash`) where both QCs return <code>1</code> inside <code>0x67000C</code>.</p>
+                <p class="field-hint">Registered in <code>LightClientRegistry</code>. Forge <strong>two conflicting 128-byte checkpoint headers</strong> at the identical <code>(subnetId, height)</code> with distinct <code>blockHash</code> values (<code>HeaderA.blockHash != HeaderB.blockHash</code>) where both QCs return <code>1</code> inside <code>0x67000C</code>.</p>
               </div>
 
               <div class="doc-section">
@@ -1281,7 +1281,7 @@ Gas Schedule (25,000,000 max per call on BunkerNet):
                 <h2>Compile to Flat <code>riscv64im-unknown-none-elf</code> Binary</h2>
                 <button type="button" class="btn-ghost-sm" data-copy="rust-code">Copy Rust</button>
               </div>
-              <p class="field-hint">Link `.text` at `0x1000` (`llvm-objcopy -O binary verifier.elf verifier.bin`), terminate with `ecall` (`a0 = 0` or `1`), and test your `.bin` in 5 seconds in <a class="docs-inline-link" href="#benchmarks">Benchmarks</a>:</p>
+              <p class="field-hint">Link <code>.text</code> at <code>0x1000</code> (<code>llvm-objcopy -O binary verifier.elf verifier.bin</code>), terminate with <code>ecall</code> (<code>a0 = 0</code> or <code>1</code>), and test your <code>.bin</code> in 5 seconds in <a class="docs-inline-link" href="#benchmarks">Benchmarks</a>:</p>
               <pre id="rust-code">#![no_std]
 #![no_main]
 
@@ -1452,7 +1452,7 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });</pre
 
               <details class="docs-faq-item">
                 <summary>Why execute custom verifiers in <code>RV64IM</code> (<code>0x67000C</code>) instead of Solidity EVM bytecode or WASM?</summary>
-                <p>Post-quantum primitives (SHAKE/SHA-2 permutations, NTT polynomial arithmetic, GF(256) linear algebra, bit-sliced hash trees) suffer 50×–300× overhead in 256-bit EVM words, while full WASM specifications carry complex non-determinism surface area. <code>RV64IM</code> has ~45 integer instructions, compiles cleanly from `#![no_std]` Rust or C, and allows deterministic 1-cycle-per-instruction metering.</p>
+                <p>Post-quantum primitives (SHAKE/SHA-2 permutations, NTT polynomial arithmetic, GF(256) linear algebra, bit-sliced hash trees) suffer 50×–300× overhead in 256-bit EVM words, while full WASM specifications carry complex non-determinism surface area. <code>RV64IM</code> has ~45 integer instructions, compiles cleanly from <code>#![no_std]</code> Rust or C, and allows deterministic 1-cycle-per-instruction metering.</p>
               </details>
 
               <details class="docs-faq-item">
