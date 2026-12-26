@@ -232,7 +232,7 @@ func NewError(code ErrorCode, info string, pre error) error {
 	return message
 }
 
-// PrintError prints Error Message in format, only used at top layer of a command
+// PrintError emits a formatted error and preserves the command's failure status.
 func PrintError(err error) error {
 	if err == nil || Format == "" {
 		return err
@@ -240,7 +240,7 @@ func PrintError(err error) error {
 	newErr := NewError(0, "", err)
 	message := newErr.(ErrorMessage)
 	fmt.Println(message.String())
-	return nil
+	return err
 }
 
 // PrintResult prints result message in format

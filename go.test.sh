@@ -9,5 +9,7 @@
 set -e
 serial='/e2etest$|/pkg/probe$|/server/itx$'
 pkgs=$(go list ./...)
-go test -short -gcflags=all=-l $(grep -Ev "$serial" <<< "$pkgs")
+# The integration test builds ioctl in a subprocess, outside Go's test cache key.
+go test -short -gcflags=all=-l -count=1 ./tools/ioctl/integration
+go test -short -gcflags=all=-l $(grep -Ev "$serial|/tools/ioctl/integration$" <<< "$pkgs")
 go test -short -gcflags=all=-l -p 1 $(grep -E "$serial" <<< "$pkgs")

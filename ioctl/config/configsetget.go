@@ -109,8 +109,11 @@ var _configResetCmd = &cobra.Command{
 	Short: "Reset config to default",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		cmd.SilenceUsage = true
-		err := reset()
-		return output.PrintError(err)
+		if err := reset(); err != nil {
+			return output.PrintError(err)
+		}
+		output.PrintResult("Config set to default values")
+		return nil
 	},
 }
 
@@ -381,11 +384,5 @@ func reset() error {
 	ReadConfig.WsRouterContract = _defaultWsRouterContract
 	ReadConfig.WsVmTypeContract = _defaultWsVmTypeContract
 
-	err := writeConfig()
-	if err != nil {
-		return err
-	}
-
-	output.PrintResult("Config set to default values")
-	return nil
+	return writeConfig()
 }
