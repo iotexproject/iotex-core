@@ -19,7 +19,7 @@
   --amber-soft: #FDF3E3;
   --crimson: #B91C1C;
   --crimson-soft: #FCEAEA;
-  --radius: 2px;
+  --radius: 4px;
   --serif: 'Instrument Serif', Georgia, serif;
   --sans: 'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -3861,4 +3861,599 @@ section[id],
     width: 100%;
     max-width: 100%;
   }
+}
+
+/* ============================================================
+   Human Developer Aesthetic v3 — Calm Hierarchy & Zero Clutter
+   ============================================================ */
+
+/* 1. Calm Top Masthead */
+.topbar {
+  border-bottom: 1px solid var(--hairline-strong);
+}
+
+.nav {
+  gap: 22px;
+}
+
+.nav a {
+  font-family: var(--sans);
+  font-size: 13.5px;
+  font-weight: 500;
+  letter-spacing: -0.005em;
+  text-transform: none;
+  color: var(--ink-secondary);
+}
+
+.nav a.active {
+  color: var(--ink);
+  font-weight: 600;
+  border-bottom-color: var(--ink);
+}
+
+.ticker-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  padding: 5px 9px;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.ticker-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--hairline-strong);
+}
+
+.wallet-connect-btn {
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--hairline-strong);
+  font-family: var(--sans);
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 6px 12px;
+}
+
+.wallet-connect-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--rule-ink);
+  color: var(--ink);
+}
+
+/* 2. Sentence-Case Controls & De-Striped Surfaces */
+.tab-btn {
+  font-family: var(--sans);
+  font-size: 13.5px;
+  font-weight: 500;
+  letter-spacing: -0.005em;
+  text-transform: none;
+  padding: 11px 0;
+}
+
+.filter-pill {
+  font-family: var(--sans);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+  padding: 5px 11px;
+}
+
+.qt-tab {
+  font-family: var(--sans);
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  padding: 9px 12px;
+}
+
+.btn-sm {
+  padding: 6px 12px;
+  font-size: 12.5px;
+}
+
+.hero-quiet-link {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  padding: 6px 4px;
+  transition: color 0.15s ease;
+}
+
+.hero-quiet-link:hover {
+  color: var(--accent);
+}
+
+.editorial-header {
+  padding: 48px 0 38px;
+  border-bottom: 1px solid var(--hairline-strong);
+  align-items: center;
+}
+
+.editorial-copy h1 {
+  font-size: clamp(38px, 4.4vw, 54px);
+  line-height: 1.05;
+}
+
+.subpage-header {
+  padding: 40px 0 24px;
+  margin-bottom: 24px;
+  border-bottom: 1px solid var(--hairline-strong);
+}
+
+.subpage-title {
+  font-size: clamp(32px, 3.4vw, 42px);
+  margin: 0 0 8px;
+}
+
+.subpage-desc {
+  font-size: 14.5px;
+  line-height: 1.6;
+  max-width: 66ch;
+}
+
+.modal-head {
+  border-bottom: 1px solid var(--hairline-strong);
+}
+
+.footer {
+  border-top: 1px solid var(--hairline-strong);
+}
+
+.telemetry-rail {
+  border-top: 0;
+  border-left: 1px solid var(--hairline-strong);
+  padding-left: 26px;
+}
+
+.rail-key {
+  font-family: var(--sans);
+  font-size: 12.5px;
+  text-transform: none;
+  letter-spacing: 0;
+  color: var(--ink-secondary);
+}
+
+.rail-note {
+  font-family: var(--sans);
+  font-size: 12px;
+  text-transform: none;
+  letter-spacing: 0;
+}
+
+.panel,
+.table-frame,
+.block-ledger,
+.concept-card,
+.flow-rail li,
+.docs-mini-card,
+.docs-glossary {
+  border: 1px solid var(--hairline);
+  border-top: 1px solid var(--hairline);
+  border-bottom: 1px solid var(--hairline);
+}
+
+.ledger-toolbar {
+  border-bottom: 1px solid var(--hairline-strong);
+}
+
+th {
+  font-family: var(--sans);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  text-transform: none;
+  color: var(--ink-secondary);
+  border-bottom: 1px solid var(--hairline-strong);
+}
+
+pre {
+  border-left: 1px solid var(--hairline);
+  background: #F4F2EC;
+}
+
+/* 3. Borderless Inline Code Hygiene */
+.field-hint code,
+.concept-card code,
+.flow-rail code,
+.doc-list code,
+.subpage-desc code,
+.docs-main p code,
+.docs-main li code,
+.docs-main dd code,
+.arch-card code {
+  border: 0;
+  background: rgba(17, 17, 17, 0.055);
+  padding: 1px 5px;
+  border-radius: 3px;
+  font-size: 0.88em;
+  color: var(--ink);
+}
+
+/* 4. Overview: Clean Connected Chain Cards & 3-Col Architecture Strip */
+.ledger-section {
+  padding-top: 40px;
+}
+
+.ledger-section.ledger-flush {
+  padding-top: 0;
+}
+
+.concepts-section {
+  padding-top: 44px;
+}
+
+.section-bar {
+  align-items: center;
+  margin-bottom: 14px;
+}
+
+.section-bar h2 {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.subnet-directory {
+  padding-top: 4px;
+  gap: 16px;
+}
+
+.subnet-card {
+  border: 1px solid var(--hairline);
+  border-top: 1px solid var(--hairline);
+  border-left: 1px solid var(--hairline);
+  padding: 20px 22px;
+}
+
+.subnet-card:hover {
+  border-color: var(--hairline-strong);
+  border-left-color: var(--hairline-strong);
+  background: #FCFCFA;
+}
+
+.subnet-card.is-redteam {
+  border-color: rgba(161, 92, 7, 0.35);
+  border-left-color: rgba(161, 92, 7, 0.35);
+  background: #FFFEFA;
+}
+
+.subnet-card.is-redteam:hover {
+  border-color: var(--amber);
+  border-left-color: var(--amber);
+}
+
+.subnet-card.is-halted {
+  border-color: rgba(185, 28, 28, 0.35);
+  border-left-color: rgba(185, 28, 28, 0.35);
+}
+
+.subnet-card h3 {
+  font-family: var(--sans);
+  font-size: 16.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  letter-spacing: -0.01em;
+  margin: 0 0 3px;
+}
+
+.subnet-card-meta {
+  text-transform: none;
+  letter-spacing: 0;
+  font-size: 11.5px;
+  margin-bottom: 0;
+}
+
+.status-pill {
+  font-family: var(--sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+  padding: 3px 9px;
+  border-radius: 999px;
+}
+
+.status-pill.is-bounty {
+  background: var(--amber-soft);
+  color: #854A04;
+}
+
+.subnet-card-stats.stats-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.stat-k {
+  font-family: var(--sans);
+  font-size: 11px;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.arch-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.arch-card {
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  padding: 20px 22px;
+}
+
+.arch-step {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-dim);
+  margin-bottom: 6px;
+}
+
+.arch-card h3,
+.flow-rail h3 {
+  font-family: var(--sans);
+  font-size: 15.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  margin: 0 0 6px;
+}
+
+.arch-card p {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.58;
+  color: var(--ink-secondary);
+}
+
+/* 5. Red-Team Arena & Benchmarks Clean Tables */
+#registry-table th,
+#registry-table td,
+#benchmark-table th,
+#benchmark-table td {
+  padding: 13px 16px;
+  font-size: 13px;
+}
+
+#registry-table .suite-sub,
+#benchmark-table .suite-sub {
+  max-width: none;
+}
+
+#registry-table .bounty-grant-cell {
+  align-items: flex-start;
+  text-align: left;
+  max-width: none;
+  margin-left: 0;
+}
+
+#registry-table .grant-link {
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+}
+
+.trophy-pill {
+  background: var(--surface-recessed);
+  color: var(--ink);
+  border-color: var(--hairline-strong);
+  font-size: 11.5px;
+  padding: 2px 8px;
+}
+
+.rung-pill {
+  font-family: var(--sans);
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.swatch-candidate {
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  border: 2.5px solid var(--crimson);
+  background: #FFFFFF;
+}
+
+/* 6. Signer Lab Progressive Disclosure */
+.is-muted-panel {
+  opacity: 0.5;
+  transition: opacity 0.18s ease;
+}
+
+.trace-step.is-resting::before {
+  background: var(--hairline-strong);
+}
+
+/* 7. CPU Miner & Test Gas Unified Deck */
+.miner-top-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(240px, 0.7fr);
+  gap: 18px;
+  align-items: start;
+  padding-bottom: 16px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.miner-network-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.miner-action-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 14px 20px;
+  margin-bottom: 18px;
+}
+
+.miner-mini-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+}
+
+.miner-cta-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.miner-rung-card {
+  border: 1px solid var(--hairline);
+  border-top: 2px solid #C4BFB2;
+}
+
+.miner-rung-tag {
+  font-family: var(--sans);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
+.miner-share-item {
+  border-left: 1px solid var(--hairline);
+  background: var(--surface);
+}
+
+/* 8. Calm Unboxed Documentation Specification (#docs) */
+.docs-chapter + .docs-chapter {
+  border-top: 1px solid var(--hairline-strong);
+}
+
+.docs-chap-head {
+  border-bottom: 1px solid var(--hairline);
+  padding-bottom: 18px;
+  margin-bottom: 22px;
+}
+
+.docs-chap-head h2 {
+  font-size: 34px;
+  margin: 0 0 10px;
+}
+
+.docs-callout {
+  border: 1px solid var(--hairline);
+  border-left: 2px solid var(--accent);
+}
+
+.doc-code-frame {
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: var(--surface);
+  margin: 12px 0 18px;
+}
+
+.doc-code-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 14px;
+  background: #F2F0EA;
+  border-bottom: 1px solid var(--hairline);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.doc-code-frame pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: #FAF9F6;
+}
+
+.doc-code-frame pre + pre {
+  border-top: 1px solid var(--hairline);
+}
+
+.docs-faq-item {
+  border: 1px solid var(--hairline);
+  border-left: 1px solid var(--hairline);
+}
+
+.docs-faq-item[open] {
+  border-color: var(--hairline-strong);
+}
+
+@media (max-width: 980px) {
+  .arch-summary-grid,
+  .miner-top-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 760px) {
+  .topbar-actions {
+    margin-left: auto;
+    gap: 6px;
+  }
+  .ticker-btn {
+    margin-left: 0;
+  }
+  #ticker-chain {
+    display: inline;
+  }
+  .nav a {
+    font-size: 12.5px;
+    padding: 9px 0;
+  }
+  .miner-cta-group {
+    width: 100%;
+  }
+  .miner-cta-group > button {
+    flex: 1 1 100%;
+  }
+}
+
+/* Round-2 Polish: Drawer Word-Wrap, Focus Hygiene, Miner Compact Table */
+.drawer-row dd {
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
+
+.icon-close:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.miner-start-btn {
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: 0;
+  min-width: 154px;
+  padding: 8px 16px;
+}
+
+.miner-rung-proof {
+  white-space: nowrap;
+  color: var(--green);
+  text-decoration: underline;
+  text-decoration-color: rgba(15, 110, 67, 0.35);
+  text-underline-offset: 2px;
+}
+
+.miner-rung-proof:hover {
+  color: var(--accent);
+}
+
+#miner-leaderboard th,
+#miner-leaderboard td {
+  padding: 9px 10px;
+}
+
+#miner-leaderboard .inline-ext {
+  margin-left: 0;
 }

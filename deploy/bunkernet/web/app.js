@@ -72,7 +72,7 @@
   let activeTierTab = 'all';
   let activeSubnetTab = 'all';
   let activeActivityFilter = 'all';
-  let activeBenchFilter = 'all';
+  let activeBenchFilter = 'real';
   let benchSortKey = 'measuredGas';
   let benchSortDir = 'asc';
   let activeTermTab = 'redteam';
@@ -118,6 +118,9 @@
     const dlg = $(id);
     if (dlg && typeof dlg.showModal === 'function') {
       dlg.showModal();
+      if (document.activeElement?.classList?.contains('icon-close')) {
+        document.activeElement.blur();
+      }
     }
   }
 
@@ -216,15 +219,17 @@
     const raw = (globalThis.location?.hash || '').slice(1).toLowerCase();
     if (raw === 'faucet-panel') {
       document.querySelectorAll('.view').forEach((section) => {
-        section.hidden = section.id !== 'view-arena';
+        section.hidden = section.id !== 'view-mine';
       });
       document.querySelectorAll('nav a[data-route]').forEach((link) => {
-        const isActive = link.dataset.route === 'arena';
+        const isActive = link.dataset.route === 'mine';
         link.classList.toggle('active', isActive);
         if (isActive) link.setAttribute('aria-current', 'page');
         else link.removeAttribute('aria-current');
       });
-      $('faucet-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      renderMinerView();
+      refreshMinerWatchedBalance();
+      globalThis.scrollTo({ top: 0, behavior: 'auto' });
       return;
     }
 
@@ -326,7 +331,9 @@ cd iotex-core && go build -o bunkernet-cli ./tools/bunkernet-cli
 
 # 2. Start isolated Unix-socket crypto sidecar (mode 0600) & register on Hub
 ./bunkernet-cli sidecar --alg compactmq --keyfile ./my-chain/committee-seed.json --sock /tmp/my-chain.sock
-BUNKERNET_PRIVATE_KEY=0x... ./bunkernet-cli register --hub-rpc ${hubRpc} --registry ${registryAddr} --alg compactmq --name MyChain --keyfile ./my-chain/committee-seed.json
+BUNKERNET_PRIVATE_KEY=0x... ./bunkernet-cli register \\
+  --hub-rpc ${hubRpc} --registry ${registryAddr} \\
+  --alg compactmq --name MyChain --keyfile ./my-chain/committee-seed.json
 ./bunkernet-cli scorecard --hub-rpc ${hubRpc} --registry ${registryAddr}`);
 
     setTxt('network-code', JSON.stringify({
@@ -541,7 +548,7 @@ bunkernet-cli account call --scheme ${suite.id} \\
     const openHtml = open.length
       ? open.map((t) => `
           <button type="button" class="kill-feed-pill" data-${t.isChain ? 'subnet-row' : 'scheme'}="${esc(t.id)}" title="${esc(t.name)} (${esc(t.rung)})">
-            🏆 ${esc(t.trophyToken)} · ${esc(t.id)}
+            ${esc(t.trophyToken)} · ${esc(t.id)}
           </button>
         `).join('')
       : '<span class="mono-meta">All canary rungs claimed!</span>';
@@ -581,8 +588,15 @@ bunkernet-cli account call --scheme ${suite.id} \\
     }
   }
 
+  function cleanChainAlgLabel(s) {
+    const raw = String(s.algFamily || '').trim();
+    if (!raw || raw.toLowerCase() === String(s.name || '').trim().toLowerCase()) {
+      return '16-bit Truncated Digest';
+    }
+    return raw;
+  }
+
   function renderLedger() {
-    renderKillFeed();
     const suites = Network.getSuites();
     const redTeamChains = Network.getSubnets()
       .filter((s) => s.isRedTeamTarget)
@@ -590,7 +604,7 @@ bunkernet-cli account call --scheme ${suite.id} \\
         id: s.id,
         schemeId: s.subnetId,
         name: s.name,
-        family: `${s.algFamily} · Consensus Chain`,
+        family: `Consensus Chain · ${cleanChainAlgLabel(s)}`,
         tier: s.status === 'Quarantined' ? 'Quarantined' : 'Canary',
         rung: s.rung || 'Rung 0 · CPU (~1s)',
         isRedTeamTarget: s.isRedTeamTarget,
@@ -608,26 +622,53 @@ bunkernet-cli account call --scheme ${suite.id} \\
         status: s.status,
       }));
 
-    const combined = [...redTeamChains, ...suites.map((s) => ({ ...s, isChain: false }))];
+    // Sort open red-team bounties to the top in ascending Rung order (Rung 0 -> Rung 1 -> Rung 2 -> Rung 3)
+    const rungOrder = (x) => {
+      const m = String(x.rung || '').match(/rung\s*(\d+)/i);
+      return m ? Number(m[1]) : 99;
+    };
+    const combined = [...redTeamChains, ...suites.map((s) => ({ ...s, isChain: false }))].sort((a, b) => {
+      const rank = (x) => {
+        if (x.isRedTeamTarget && x.status === 'Active') return 0;
+        if (x.status === 'Quarantined' || x.status === 'Broken') return 1;
+        if (x.tier === 'Anchor') return 2;
+        return 3;
+      };
+      const ra = rank(a);
+      const rb = rank(b);
+      if (ra !== rb) return ra - rb;
+      if (ra === 0) {
+        const dRung = rungOrder(a) - rungOrder(b);
+        if (dRung !== 0) return dRung;
+      }
+      return Number(a.schemeId || 0) - Number(b.schemeId || 0);
+    });
+
+    const openRungs = getOpenRedTeamTargets();
+    const hardenedCount = combined.filter((s) => !s.isRedTeamTarget).length;
+
+    const openTabEl = $('tab-open-bounties');
+    if (openTabEl) openTabEl.textContent = `Open Bounties (${openRungs.length})`;
+    const hardTabEl = $('tab-hardened');
+    if (hardTabEl) hardTabEl.textContent = `Hardened & Anchor (${hardenedCount})`;
 
     const filtered = combined.filter((s) => {
       if (activeTierTab === 'all') return true;
       if (activeTierTab === 'RedTeam') return Boolean(s.isRedTeamTarget && s.status === 'Active');
+      if (activeTierTab === 'Hardened') return !s.isRedTeamTarget;
       if (activeTierTab === 'Anchor') return s.tier === 'Anchor';
       if (activeTierTab === 'Active') return !s.isRedTeamTarget && (s.tier === 'Active' || s.tier === 'Combiner');
-      if (activeTierTab === 'Canary') return s.isRedTeamTarget || s.tier === 'Canary' || s.tier === 'Quarantined' || s.status === 'Quarantined' || s.status === 'Broken';
+      if (activeTierTab === 'Canary') return s.isRedTeamTarget || s.status === 'Quarantined' || s.status === 'Broken';
       return true;
     });
 
     const activeCount = suites.filter((s) => s.status === 'Active').length;
-    const openRungs = getOpenRedTeamTargets();
-
     const kpiSuites = $('kpi-suites');
     if (kpiSuites) kpiSuites.textContent = num(activeCount);
     const kpiBounty = $('kpi-bounty');
     if (kpiBounty) {
       kpiBounty.textContent = openRungs.length
-        ? `${openRungs.length} open (${openRungs.map((r) => r.trophyToken).join(', ')})`
+        ? `${openRungs.length} targets`
         : 'All claimed';
     }
 
@@ -642,26 +683,24 @@ bunkernet-cli account call --scheme ${suite.id} \\
       <table>
         <thead>
           <tr>
-            <th>ID &amp; Trophy</th>
-            <th>Target / Algorithm</th>
-            <th class="num-col">PubKey (B)</th>
-            <th class="num-col">Sig / QC (B)</th>
-            <th class="num-col">Measured Gas</th>
-            <th class="num-col">Survived</th>
-            <th class="num-col">Bounty / Grant</th>
-            <th>Action</th>
+            <th>Target</th>
+            <th>Rung / Tier</th>
+            <th>Trophy</th>
+            <th>Sponsor &amp; Grant</th>
+            <th class="num-col">Action</th>
           </tr>
         </thead>
         <tbody>
           ${filtered.map((s) => {
             const isOpenTarget = Boolean(s.isRedTeamTarget && s.status === 'Active');
             const isHalted = s.status === 'Quarantined' || s.status === 'Broken';
+            const cleanTier = (!s.isRedTeamTarget && String(s.tier || '').toLowerCase() === 'canary') ? 'Active' : (s.tier || 'Active');
             const trophyCls = isHalted ? 'trophy-pill is-claimed' : (isOpenTarget ? 'trophy-pill is-open' : 'trophy-pill');
             const rungBadge = isOpenTarget
-              ? `<span class="rung-pill is-target">🎯 ${esc(s.rung || 'CANARY')}</span>`
-              : `<span class="${tierTagClass(s.tier)}">${esc(s.tier)}</span>`;
-            const mGas = Number(s.measuredGas || s.gas || 0);
-            const maxGas = Number(s.maxVerifyGas || 0);
+              ? `<span class="rung-pill is-target">${esc(s.rung || 'Open Bounty')}</span>`
+              : (isHalted
+                ? '<span class="tier-tag quarantined">Quarantined</span>'
+                : `<span class="${tierTagClass(cleanTier)}">${esc(cleanTier)}</span>`);
             const rowAttr = s.isChain ? `data-subnet-row="${esc(s.id)}"` : `data-scheme-row="${esc(s.id)}"`;
             const btnAttr = s.isChain ? `data-subnet-row="${esc(s.id)}"` : `data-scheme="${esc(s.id)}"`;
             const rawGrant = s.offchainGrant || `${s.trophyToken || 'BPQ'} Trophy · Sponsor Grant`;
@@ -670,37 +709,21 @@ bunkernet-cli account call --scheme ${suite.id} \\
             return `
               <tr class="clickable-row" ${rowAttr}>
                 <td>
-                  <div class="id-trophy-cell">
-                    <span class="mono">${esc(s.id)}</span>
-                    <span class="${trophyCls}">🏆 ${esc(s.trophyToken || 'BPQ')}</span>
-                  </div>
-                </td>
-                <td>
                   <div class="suite-cell">
-                    <div class="target-title-row">
-                      <span class="suite-name">${esc(s.name)}</span>
-                      ${rungBadge}
-                    </div>
-                    <span class="suite-sub">${esc(s.family || s.kindLabel)}</span>
+                    <span class="suite-name">${esc(s.name)}</span>
+                    <span class="suite-sub">${esc(s.id)} · ${esc(s.family || s.kindLabel)}</span>
                   </div>
                 </td>
-                <td class="num-col">${s.pubKeyMaxBytes ? num(s.pubKeyMaxBytes) : '—'}</td>
-                <td class="num-col">${s.sigMaxBytes ? num(s.sigMaxBytes) : '—'}</td>
-                <td class="num-col">
-                  <div class="escrow-cell">
-                    <span>${mGas ? num(mGas) : '—'}</span>
-                    ${maxGas && maxGas !== mGas ? `<span class="suite-sub">Max: ${esc(fmtGasShort(maxGas))}</span>` : ''}
-                  </div>
-                </td>
-                <td class="num-col">${num(s.survivedBlocks || 0)} blk</td>
-                <td class="num-col">
+                <td>${rungBadge}</td>
+                <td><span class="${trophyCls}">${esc(s.trophyToken || 'BPQ')}</span></td>
+                <td>
                   <div class="bounty-grant-cell">
-                    <button type="button" class="grant-link inline-ext" ${redeemAttrs}>${esc(grantLabel)} ↗</button>
+                    <button type="button" class="grant-link" ${redeemAttrs}>${esc(grantLabel)}</button>
                     <span class="suite-sub">${esc(s.sponsor || 'BunkerNet Research')}</span>
                   </div>
                 </td>
-                <td>
-                  <button type="button" class="${isOpenTarget ? 'btn-primary' : 'link-btn'}" ${btnAttr}>${isOpenTarget ? 'Attack Kit' : 'Inspect'}</button>
+                <td class="num-col">
+                  <button type="button" class="${isOpenTarget ? 'btn-primary btn-sm' : 'link-btn'}" ${btnAttr}>${isOpenTarget ? 'Attack Kit' : 'Inspect'}</button>
                 </td>
               </tr>
             `;
@@ -755,6 +778,17 @@ bunkernet-cli account call --scheme ${suite.id} \\
       }));
   }
 
+  function humanActivityLabel(item) {
+    const raw = String(item.label || item.kind || '').toLowerCase();
+    if (raw.includes('checkpoint')) return 'Checkpoint';
+    if (raw.includes('crosscipher') || raw.includes('cross-cipher')) return 'Cross-Cipher';
+    if (raw.includes('pqicm') || raw.includes('pq-icm') || raw.includes('cross-chain')) return 'PQ-ICM';
+    if (raw.includes('vault') || raw.includes('bounty') || raw.includes('fraud') || raw.includes('break')) return 'Bounty Vault';
+    if (raw.includes('pouw') || raw.includes('faucet')) return 'PoUW Drip';
+    if (raw.includes('ecc') || raw.includes('cracked')) return 'Curve Solved';
+    return item.label || opLabel(item.kind);
+  }
+
   function renderActivityFeed() {
     const container = $('live-activity-table');
     if (!container) return;
@@ -784,15 +818,19 @@ bunkernet-cli account call --scheme ${suite.id} \\
           </tr>
         </thead>
         <tbody>
-          ${items.slice(0, 14).map((item) => {
+          ${items.slice(0, 5).map((item) => {
             const href = txExplorerHref(item.hash);
             const txCell = href
               ? `<a class="link-btn inline-ext" href="${esc(href)}" target="_blank" rel="noopener">${esc(shortHex(item.hash))} ↗</a>`
               : (item.hash ? `<button type="button" class="link-btn" data-tx="${esc(item.hash)}">${esc(shortHex(item.hash))}</button>` : '—');
+            const cleanSummary = String(item.summary || `${opLabel(item.kind)} ${item.value && item.value !== '0' ? `· ${item.value} ${GAS_UNIT}` : ''}`)
+              .replace(/\s*\(QC=\d+B,\s*gas=[\d,]+\)/gi, '')
+              .replace(/\s*\([\d,]+\s*B,\s*[\d,]+\s*RV64[A-Z0-9]*\s*gas\)/gi, '')
+              .replace(/^0x[0-9a-fA-F]{4}\s+/, '');
             return `
               <tr>
-                <td><span class="tier-tag">${esc(item.label || opLabel(item.kind))}</span></td>
-                <td class="activity-summary">${esc(item.summary || `${opLabel(item.kind)} ${item.value && item.value !== '0' ? `· ${item.value} ${GAS_UNIT}` : ''}`)}</td>
+                <td><span class="tier-tag">${esc(humanActivityLabel(item))}</span></td>
+                <td class="activity-summary">${esc(cleanSummary)}</td>
                 <td class="mono">${esc(item.cipherName || item.subnetId || item.scheme || 'Hub')}</td>
                 <td class="num-col">${item.blockNumber ? `#${num(item.blockNumber)}` : '—'}</td>
                 <td>${txCell}</td>
@@ -870,27 +908,33 @@ bunkernet-cli account call --scheme ${suite.id} \\
     `).join('');
   }
 
+  const RESTING_TRACE_STEPS = [
+    ['1. Chain-Bound Intent Digest', 'keccak256(chainId=4691, account, schemeId, target, value, dataHash, nonce)'],
+    ['2. Browser Post-Quantum Signature', 'Generates 2,144-byte ABC-WOTS-w16 signature locally in WebCrypto'],
+    ['3. RV64IM Sandbox Verification', 'Executes flat RISC-V verifier inside 0x67000C (~342K deterministic gas)'],
+    ['4. Pure-Hash Finality & Receipt', 'Increments account nonce and indexes receipt in Blockscout'],
+  ];
+
   async function renderWallet() {
     const acct = Wallet.account;
     const preferredCipher = selectedWalletCipher || acct?.scheme || $('wallet-cipher')?.value;
     setWalletCipherOptions(preferredCipher);
     setBreakSchemeOptions();
 
-    const useWalletBtn = $('faucet-use-wallet');
-    if (useWalletBtn) {
-      useWalletBtn.hidden = !acct;
-    }
-
     const isLive = Network.mode === 'live';
     const modeTag = $('wallet-mode-banner');
     if (modeTag) {
-      modeTag.textContent = isLive
-        ? (Network.relayerEnabled ? 'LIVE TESTNET · SPONSORED RELAYER' : 'LIVE TESTNET · FAUCET ENABLED')
-        : 'OFFLINE SANDBOX · LOCAL DETERMINISTIC';
-      modeTag.className = isLive ? 'mode-tag is-live' : 'mode-tag';
+      modeTag.textContent = isLive ? 'Live Testnet' : 'Offline Sandbox';
     }
     const histMode = $('wallet-history-mode');
-    if (histMode) histMode.textContent = isLive ? 'LIVE TESTNET' : 'OFFLINE SANDBOX';
+    if (histMode) histMode.textContent = isLive ? 'Live Testnet' : 'Offline Sandbox';
+
+    const kvBlock = $('wallet-kv-block');
+    if (kvBlock) kvBlock.hidden = !acct;
+    const createRow = $('create-account-row');
+    if (createRow) createRow.hidden = Boolean(acct);
+    const callPanel = $('wallet-call-panel');
+    if (callPanel) callPanel.classList.toggle('is-muted-panel', !acct);
 
     $('account-address').textContent = acct ? acct.address : 'Not created';
     $('copy-address').disabled = !acct;
@@ -898,15 +942,19 @@ bunkernet-cli account call --scheme ${suite.id} \\
     $('reset-account').hidden = !acct;
     $('faucet').disabled = !acct;
     $('rotate-key').disabled = !acct;
+    $('switch-cipher').hidden = !acct;
     $('switch-cipher').disabled = !acct;
     $('mint-token').disabled = !acct || isLive;
+    if ($('transfer-submit-btn') && !acct) $('transfer-submit-btn').disabled = true;
+    if ($('token-submit-btn')) $('token-submit-btn').disabled = !acct;
 
     if (!acct) {
       $('wallet-balance').textContent = '0.0000';
       $('wallet-nonce').textContent = '0';
       $('wallet-ots').textContent = 'No account';
       $('token-balance').textContent = 'slot: 0.0000';
-      renderTransactionsTable('wallet-history', [], 'Create a smart account with ABC-WOTS-w16 to record verifiable cipher transactions.');
+      const actPanel = $('wallet-activity-panel');
+      if (actPanel) actPanel.hidden = true;
       return;
     }
 
@@ -927,6 +975,7 @@ bunkernet-cli account call --scheme ${suite.id} \\
       return out;
     };
 
+    let acctTxs = [];
     if (isLive) {
       try {
         const balHex = await Network.rpc('eth_getBalance', [acct.address, 'latest']);
@@ -940,14 +989,18 @@ bunkernet-cli account call --scheme ${suite.id} \\
       } catch {
         $('wallet-nonce').textContent = '0';
       }
-      const acctTxs = mergeAccountTxs(lastTxs);
-      renderTransactionsTable('wallet-history', acctTxs, 'Request 50 BPQ or submit an authenticated call to trace live Blockscout transactions.');
+      acctTxs = mergeAccountTxs(lastTxs);
     } else {
       $('wallet-balance').textContent = Sandbox.format(Sandbox.balance(acct.address));
       $('wallet-nonce').textContent = String(Sandbox.nonce(acct.address));
       $('token-balance').textContent = `slot: ${Sandbox.format(Sandbox.tokenBalance(acct.address))}`;
-      const acctTxs = mergeAccountTxs(Sandbox.state.txs);
-      renderTransactionsTable('wallet-history', acctTxs, 'No local calls yet. Request 50 BPQ, then verify an authenticated call.');
+      acctTxs = mergeAccountTxs(Sandbox.state.txs);
+    }
+
+    const actPanel = $('wallet-activity-panel');
+    if (actPanel) actPanel.hidden = acctTxs.length === 0;
+    if (acctTxs.length > 0) {
+      renderTransactionsTable('wallet-history', acctTxs, '');
     }
   }
 
@@ -1007,86 +1060,51 @@ bunkernet-cli account call --scheme ${suite.id} \\
         : `${activeCount} active`;
     }
 
-    const s9001 = all.find((s) => s.id.toLowerCase() === '0x9001');
-    const s9002 = all.find((s) => s.id.toLowerCase() === '0x9002');
-    const kpi9001 = $('kpi-subnet-9001');
-    if (kpi9001) {
-      kpi9001.textContent = s9001 ? `#${num(s9001.liveHeight || s9001.finalizedHeight)}` : '—';
-    }
-    const kpi9002 = $('kpi-subnet-9002');
-    if (kpi9002) {
-      kpi9002.textContent = s9002 ? `#${num(s9002.liveHeight || s9002.finalizedHeight)}` : '—';
-    }
-
     if (!el) return;
-    const filtered = all.filter((s) => activeSubnetTab === 'all' || s.status === activeSubnetTab);
-    if (!filtered.length) {
-      if (activeSubnetTab === 'Quarantined') {
-        el.innerHTML = `
-          <div class="empty-callout">
-            <p>No chain has been quarantined yet. Break <code>0x9004 Canary-Trunc16-RedTeam</code> (~65,536 hashes, &lt;1s on CPU) and submit a Fraud Proof to claim Trophy <code>BPQ-3</code> and trigger the first live 1-tx quarantine.</p>
-            <button type="button" class="btn-primary" data-subnet-row="0x9004">Open 0x9004 Attack Kit →</button>
-          </div>
-        `;
-      } else {
-        el.innerHTML = '<div class="empty-cell">No connected chains match this filter.</div>';
-      }
+    if (!all.length) {
+      el.innerHTML = '<div class="empty-cell">No connected chains registered yet.</div>';
       return;
     }
 
-    el.innerHTML = filtered.map((s) => {
+    el.innerHTML = all.map((s) => {
       const isHalted = s.status === 'Quarantined';
       const isTarget = Boolean(s.isRedTeamTarget && !isHalted);
-      const txUrl = txExplorerHref(s.txHash);
       const cardCls = isHalted ? 'is-halted' : (isTarget ? 'is-redteam' : '');
-      const trophyCls = isHalted ? 'trophy-pill is-claimed' : (isTarget ? 'trophy-pill is-open' : 'trophy-pill');
+      const pillCls = isHalted ? 'is-halted' : (isTarget ? 'is-bounty' : 'is-active');
+      const pillText = isHalted
+        ? 'Quarantined'
+        : (isTarget ? `Open Bounty · ${s.trophyToken || 'BPQ-3'}` : 'Active');
 
       return `
         <article class="subnet-card ${cardCls}" data-subnet-row="${esc(s.id)}" tabindex="0" role="button">
           <div class="subnet-card-head">
             <div>
+              <h3>${esc(s.name)}</h3>
               <div class="subnet-card-meta">
                 <span class="mono">${esc(s.id)}</span>
                 <span>·</span>
-                <span>${esc(s.algFamily)}</span>
+                <span>${esc(cleanChainAlgLabel(s))}</span>
               </div>
-              <h3>${esc(s.name)}</h3>
             </div>
-            <span class="status-pill ${isHalted ? 'is-halted' : 'is-active'}">
-              <span class="${statusDotClass(s.status)}"></span>
-              <span>${esc(isHalted ? 'Quarantined' : 'Active')}</span>
+            <span class="status-pill ${pillCls}">
+              <span class="${isTarget ? 'status-dot' : statusDotClass(s.status)}"></span>
+              <span>${esc(pillText)}</span>
             </span>
           </div>
-          <div class="subnet-card-badges">
-            ${isTarget
-              ? `<span class="rung-pill is-target">🎯 OPEN TARGET · ${esc((s.rung || 'RUNG 0').toUpperCase())}</span>`
-              : `<span class="rung-pill is-flagship">${esc(isHalted ? 'HALTED · FRAUD PROOF' : s.track)}</span>`}
-            <span class="${trophyCls}">🏆 ${esc(s.trophyToken || 'BPQ')}</span>
-          </div>
           <p class="subnet-card-desc">${esc(s.description)}</p>
-          <div class="subnet-card-stats stats-5">
+          <div class="subnet-card-stats stats-3">
             <div>
-              <span class="stat-k">Live Block / Ckpts</span>
-              <span class="stat-v mono">#${num(s.liveHeight || s.finalizedHeight)} · ${num(s.checkpoints)}</span>
+              <span class="stat-k">Block Height</span>
+              <span class="stat-v mono">#${num(s.liveHeight || s.finalizedHeight)}</span>
             </div>
             <div>
-              <span class="stat-k">QC Bytes</span>
-              <span class="stat-v mono">${num(s.qcBytes)} B</span>
+              <span class="stat-k">QC Size</span>
+              <span class="stat-v mono">${esc(fmtBytes(s.qcBytes))}</span>
             </div>
             <div>
-              <span class="stat-k">RV64IM Gas</span>
-              <span class="stat-v mono">${num(s.measuredGas || s.verifyGas)}</span>
+              <span class="stat-k">Verify Gas</span>
+              <span class="stat-v mono">${esc(fmtGasShort(s.measuredGas || s.verifyGas))}</span>
             </div>
-            <div>
-              <span class="stat-k">Trophy / Escrow</span>
-              <span class="stat-v mono">${esc(s.trophyToken || '—')} · ${esc(s.escrowBalance || '—')}</span>
-            </div>
-          </div>
-          <div class="subnet-card-foot">
-            <span class="mono-meta">${isTarget ? 'AI/GPU Attack Kit Ready · <1s CPU' : (txUrl ? 'Latest Checkpoint Tx' : esc(s.escrowStatus))}</span>
-            ${txUrl
-              ? `<a class="link-btn subnet-tx-link" href="${esc(txUrl)}" target="_blank" rel="noopener">${esc(shortHex(s.txHash))} ↗</a>`
-              : `<span class="link-btn">${isTarget ? 'Open Attack Kit →' : 'Inspect →'}</span>`}
           </div>
         </article>
       `;
@@ -1176,10 +1194,16 @@ bunkernet-cli account call --scheme ${suite.id} \\
       ? `<polyline fill="none" stroke="#0047FF" stroke-width="1.5" stroke-dasharray="5 4" opacity="0.55" points="${frontier.map((p) => `${xPos(p.sigOrQcBytes).toFixed(1)},${yPos(p.measuredGas).toFixed(1)}`).join(' ')}" />`
       : '';
 
-    const plotItems = items.filter((p) => p.sigOrQcBytes > 0 && p.measuredGas > 0);
+    const plotItems = items.filter((p) => {
+      if (p.sigOrQcBytes <= 0 || p.measuredGas <= 0) return false;
+      if (activeBenchFilter === 'real') return p.category !== 'canary';
+      if (activeBenchFilter === 'chain') return p.category === 'chain';
+      if (activeBenchFilter === 'cipher') return p.category === 'cipher';
+      return true;
+    });
     const allPoints = candidateBenchmark ? [...plotItems, candidateBenchmark] : plotItems;
 
-    // Smart per-scheme label placement + pairwise collision avoidance so no two SVG labels overlap
+    // Smart per-scheme label placement + pairwise collision avoidance so no two SVG labels or markers overlap
     const labelOffsets = {
       '0x9004': { dx: 10, dy: -11, anchor: 'start' },
       '0x8005': { dx: 10, dy: 15, anchor: 'start' },
@@ -1189,19 +1213,23 @@ bunkernet-cli account call --scheme ${suite.id} \\
       '0x8000': { dx: 11, dy: 15, anchor: 'start' },
       '0x8001': { dx: 11, dy: -9, anchor: 'start' },
       '0x9001': { dx: -11, dy: -10, anchor: 'end' },
-      '0x9002': { dx: -11, dy: -9, anchor: 'end' },
-      '0x9003': { dx: -11, dy: 15, anchor: 'end' },
+      '0x9002': { dx: -11, dy: -12, anchor: 'end' },
+      '0x9003': { dx: -8, dy: 18, anchor: 'end' },
       '0x8002': { dx: -11, dy: -9, anchor: 'end' },
       '0x0002': { dx: 11, dy: 4, anchor: 'start' },
       '0x0012': { dx: -11, dy: -8, anchor: 'end' },
     };
 
-    const placedBoxes = [];
+    const placedBoxes = allPoints.map((pt) => {
+      const mx = xPos(pt.sigOrQcBytes);
+      const my = yPos(pt.measuredGas);
+      return { x1: mx - 9, x2: mx + 9, y1: my - 9, y2: my + 9 };
+    });
     const pointSvg = allPoints.map((pt, idx) => {
       const cx = xPos(pt.sigOrQcBytes);
       const cy = yPos(pt.measuredGas);
       const idKey = String(pt.id || '').toLowerCase();
-      const shortLabel = pt.isCandidate ? `★ ${pt.name}` : pt.name.replace('Canary-', '');
+      const shortLabel = pt.name.replace('Canary-', '');
       const approxW = shortLabel.length * 6.5 + 8;
       const preset = labelOffsets[idKey];
       const isRightEdge = cx > W - 175;
@@ -1229,13 +1257,13 @@ bunkernet-cli account call --scheme ${suite.id} \\
 
       let marker;
       if (pt.isCandidate) {
-        marker = `<text x="${cx.toFixed(1)}" y="${(cy + 6).toFixed(1)}" text-anchor="middle" fill="#B91C1C" font-size="19" font-weight="700">★</text>`;
+        marker = `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="6.5" fill="#FFFFFF" stroke="#B91C1C" stroke-width="2.5" />`;
       } else if (pt.category === 'chain') {
-        marker = `<rect x="${(cx - 6).toFixed(1)}" y="${(cy - 6).toFixed(1)}" width="12" height="12" fill="#0047FF" stroke="#FFFFFF" stroke-width="1.5" />`;
+        marker = `<rect x="${(cx - 5.5).toFixed(1)}" y="${(cy - 5.5).toFixed(1)}" width="11" height="11" fill="#0047FF" stroke="#FFFFFF" stroke-width="1.5" />`;
       } else if (pt.category === 'canary') {
-        marker = `<polygon points="${cx.toFixed(1)},${(cy - 7).toFixed(1)} ${(cx + 7).toFixed(1)},${cy.toFixed(1)} ${cx.toFixed(1)},${(cy + 7).toFixed(1)} ${(cx - 7).toFixed(1)},${cy.toFixed(1)}" fill="#FDF3E3" stroke="#A15C07" stroke-width="2" />`;
+        marker = `<polygon points="${cx.toFixed(1)},${(cy - 6.5).toFixed(1)} ${(cx + 6.5).toFixed(1)},${cy.toFixed(1)} ${cx.toFixed(1)},${(cy + 6.5).toFixed(1)} ${(cx - 6.5).toFixed(1)},${cy.toFixed(1)}" fill="#FDF3E3" stroke="#A15C07" stroke-width="1.8" />`;
       } else {
-        marker = `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="6" fill="#0F6E43" stroke="#FFFFFF" stroke-width="1.5" />`;
+        marker = `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="5.5" fill="#0F6E43" stroke="#FFFFFF" stroke-width="1.5" />`;
       }
 
       const labelColor = pt.isCandidate ? '#B91C1C' : (pt.category === 'canary' ? '#854A04' : '#111111');
@@ -1250,13 +1278,13 @@ bunkernet-cli account call --scheme ${suite.id} \\
 
     host.innerHTML = `
       <svg id="pareto-svg" class="pareto-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="Pareto scatter chart of Proof/Signature Bytes versus RV64IM Verification Gas">
-        <rect x="${pad.left}" y="${pad.top}" width="${plotW}" height="${plotH}" fill="#FFFFFF" stroke="#111111" stroke-width="1" />
+        <rect x="${pad.left}" y="${pad.top}" width="${plotW}" height="${plotH}" fill="#FFFFFF" stroke="#C4BFB2" stroke-width="1" />
         ${gridLines}
         ${ecdsaGuide}
         ${frontierPath}
         ${pointSvg}
-        <text x="${(pad.left + plotW / 2).toFixed(1)}" y="${H - 12}" text-anchor="middle" fill="#4A4E57" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="600">PROOF / SIGNATURE SIZE (BYTES · LOG SCALE)</text>
-        <text x="18" y="${(pad.top + plotH / 2).toFixed(1)}" text-anchor="middle" transform="rotate(-90 18 ${(pad.top + plotH / 2).toFixed(1)})" fill="#4A4E57" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="600">MEASURED RV64IM GAS (LOG SCALE)</text>
+        <text x="${(pad.left + plotW / 2).toFixed(1)}" y="${H - 12}" text-anchor="middle" fill="#4A4E57" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="500">Proof / Signature Size (Bytes · Log Scale)</text>
+        <text x="18" y="${(pad.top + plotH / 2).toFixed(1)}" text-anchor="middle" transform="rotate(-90 18 ${(pad.top + plotH / 2).toFixed(1)})" fill="#4A4E57" font-family="IBM Plex Mono, monospace" font-size="11" font-weight="500">Measured RV64IM Gas (Log Scale)</text>
       </svg>
     `;
 
@@ -1273,15 +1301,14 @@ bunkernet-cli account call --scheme ${suite.id} \\
         const sizeMult = (pt.sigOrQcBytes / (ecdsa.sigBytes || 65)).toFixed(1);
         tooltip.hidden = false;
         tooltip.innerHTML = `
-          <div class="pareto-tooltip-title">${pt.isCandidate ? '★ ' : ''}${esc(pt.name)} <span class="tooltip-muted">(${esc(pt.id)})</span></div>
+          <div class="pareto-tooltip-title">${esc(pt.name)} <span class="tooltip-muted">(${esc(pt.id)})</span></div>
           <div class="pareto-tooltip-grid">
-            <span>Category</span><span>${esc(pt.categoryLabel)}</span>
+            <span>Type</span><span>${esc(pt.categoryLabel)}</span>
             <span>PubKey</span><span>${num(pt.pkBytes)} B</span>
             <span>Sig / QC</span><span>${num(pt.sigOrQcBytes)} B</span>
-            <span>Verifier Bin</span><span>${pt.verifierBinBytes ? num(pt.verifierBinBytes) + ' B' : 'Native'}</span>
-            <span>Measured Gas</span><span>${num(pt.measuredGas)}</span>
+            <span>Verifier .bin</span><span>${pt.verifierBinBytes ? num(pt.verifierBinBytes) + ' B' : 'Native'}</span>
+            <span>RV64IM Gas</span><span>${num(pt.measuredGas)}</span>
             <span>vs. ECDSA</span><span>${num(gasMult)}× gas · ${sizeMult}× B</span>
-            <span>Trophy</span><span>🏆 ${esc(pt.trophyToken || '—')}</span>
           </div>
         `;
         const rect = wrap.getBoundingClientRect();
@@ -1299,7 +1326,7 @@ bunkernet-cli account call --scheme ${suite.id} \\
       g.addEventListener('blur', () => { if (tooltip) tooltip.hidden = true; });
       g.addEventListener('click', () => {
         if (pt.isCandidate) {
-          toast(`★ ${pt.name}: ${num(pt.measuredGas)} gas · ${num(pt.sigOrQcBytes)} B`);
+          toast(`${pt.name}: ${num(pt.measuredGas)} gas · ${num(pt.sigOrQcBytes)} B`);
           return;
         }
         if (pt.isChain) guard(() => showSubnetDrawer(pt.id));
@@ -1318,8 +1345,9 @@ bunkernet-cli account call --scheme ${suite.id} \\
 
     const allRows = candidateBenchmark ? [candidateBenchmark, ...items] : [...items];
     const filtered = allRows.filter((item) => {
-      if (activeBenchFilter === 'all') return true;
       if (item.isCandidate) return true;
+      if (activeBenchFilter === 'real') return item.category !== 'canary';
+      if (activeBenchFilter === 'all') return true;
       return item.category === activeBenchFilter;
     });
 
@@ -1340,52 +1368,45 @@ bunkernet-cli account call --scheme ${suite.id} \\
       <table>
         <thead>
           <tr>
-            <th class="${thCls('name', false)}" data-bench-sort="name">Scheme / Chain${arrow('name')}</th>
-            <th>Category</th>
-            <th class="${thCls('pkBytes')}" data-bench-sort="pkBytes">PubKey (B)${arrow('pkBytes')}</th>
-            <th class="${thCls('sigOrQcBytes')}" data-bench-sort="sigOrQcBytes">Sig / QC (B)${arrow('sigOrQcBytes')}</th>
-            <th class="${thCls('verifierBinBytes')}" data-bench-sort="verifierBinBytes">Verifier Bin (B)${arrow('verifierBinBytes')}</th>
-            <th class="${thCls('measuredGas')}" data-bench-sort="measuredGas">Measured Gas${arrow('measuredGas')}</th>
-            <th class="${thCls('vsEcdsa')}" data-bench-sort="vsEcdsa">vs. ECDSA${arrow('vsEcdsa')}</th>
-            <th class="${thCls('survivedBlocks')}" data-bench-sort="survivedBlocks">Survived${arrow('survivedBlocks')}</th>
-            <th class="${thCls('trophyToken', false)}" data-bench-sort="trophyToken">Trophy${arrow('trophyToken')}</th>
+            <th class="${thCls('name', false)}" data-bench-sort="name">Scheme${arrow('name')}</th>
+            <th>Type</th>
+            <th class="${thCls('pkBytes')}" data-bench-sort="pkBytes">PubKey${arrow('pkBytes')}</th>
+            <th class="${thCls('sigOrQcBytes')}" data-bench-sort="sigOrQcBytes">Sig / QC${arrow('sigOrQcBytes')}</th>
+            <th class="${thCls('verifierBinBytes')}" data-bench-sort="verifierBinBytes">Verifier .bin${arrow('verifierBinBytes')}</th>
+            <th class="${thCls('measuredGas')}" data-bench-sort="measuredGas">RV64IM Gas${arrow('measuredGas')}</th>
           </tr>
         </thead>
         <tbody>
           ${sorted.map((r) => {
             const gasMult = (Number(r.measuredGas || 0) / (ecdsaBaseline.verifyGas || 3000)).toFixed(0);
-            const sizeMult = (Number(r.sigOrQcBytes || 0) / (ecdsaBaseline.sigBytes || 65)).toFixed(1);
             const rowAttr = r.isCandidate
               ? ''
               : (r.isChain ? `data-subnet-row="${esc(r.id)}"` : `data-scheme-row="${esc(r.id)}"`);
             const catTag = r.isCandidate
-              ? '<span class="rung-pill is-target">★ Candidate</span>'
+              ? '<span class="rung-pill is-target">Candidate</span>'
               : (r.category === 'canary'
-                ? '<span class="tier-tag canary">Canary Target</span>'
+                ? '<span class="tier-tag canary">Canary</span>'
                 : (r.category === 'chain'
-                  ? '<span class="tier-tag anchor">Consensus Chain</span>'
-                  : '<span class="tier-tag">Account Cipher</span>'));
+                  ? '<span class="mono-meta">Chain QC</span>'
+                  : '<span class="mono-meta">Account Sig</span>'));
             return `
               <tr class="${r.isCandidate ? '' : 'clickable-row'}" ${rowAttr}>
                 <td>
                   <div class="suite-cell">
-                    <span class="suite-name">${r.isCandidate ? '★ ' : ''}${esc(r.name)}</span>
+                    <span class="suite-name">${esc(r.name)}</span>
                     <span class="suite-sub">${esc(r.id)} · ${esc(r.family || r.categoryLabel)}</span>
                   </div>
                 </td>
                 <td>${catTag}</td>
-                <td class="num-col">${num(r.pkBytes)}</td>
-                <td class="num-col">${num(r.sigOrQcBytes)}</td>
-                <td class="num-col">${r.verifierBinBytes ? num(r.verifierBinBytes) : 'Native'}</td>
-                <td class="num-col">${num(r.measuredGas)}</td>
+                <td class="num-col">${num(r.pkBytes)} B</td>
+                <td class="num-col">${num(r.sigOrQcBytes)} B</td>
+                <td class="num-col">${r.verifierBinBytes ? `${num(r.verifierBinBytes)} B` : 'Native'}</td>
                 <td class="num-col">
                   <div class="escrow-cell">
-                    <span>${num(gasMult)}× gas</span>
-                    <span class="suite-sub">${sizeMult}× sig size</span>
+                    <span>${num(r.measuredGas)}</span>
+                    <span class="suite-sub">${num(gasMult)}× ECDSA</span>
                   </div>
                 </td>
-                <td class="num-col">${num(r.survivedBlocks)} blk</td>
-                <td><span class="trophy-pill ${r.category === 'canary' ? 'is-open' : ''}">🏆 ${esc(r.trophyToken || '—')}</span></td>
               </tr>
             `;
           }).join('')}
@@ -1508,12 +1529,12 @@ bunkernet-cli account call --scheme ${suite.id} \\
     const cleanGrant = grant || 'Sponsor Research Grant (Off-Chain Redeem)';
     const externalUrl = url && /^https?:\/\//i.test(url) && !/bunkerpq\.ai\/?#redeem/i.test(url) ? url : '';
 
-    $('redeem-kicker').textContent = `ZERO-VALUE HUB · TROPHY ${cleanTrophy} REDEMPTION`;
-    $('redeem-title').textContent = `How ${cleanTrophy} Off-Chain Redemption Works`;
+    $('redeem-kicker').textContent = `TROPHY ${cleanTrophy} · OFF-CHAIN REDEMPTION`;
+    $('redeem-title').textContent = `How ${cleanTrophy} Redemption Works`;
     $('redeem-body').innerHTML = `
       <div class="drawer-trophy-hero">
         <div class="drawer-trophy-top">
-          <span class="trophy-pill is-open">🏆 ${esc(cleanTrophy)}</span>
+          <span class="trophy-pill is-open">${esc(cleanTrophy)}</span>
           <span class="mono-meta">${esc(cleanSponsor)}</span>
         </div>
         <div class="drawer-trophy-sub">${esc(cleanGrant)}</div>
@@ -1557,20 +1578,20 @@ cast send ${registryAddr} \\
   ${s.id} $HEIGHT 0 $BLOCK_HASH_A $OUTBOX_A 7 $QC_A 0 $BLOCK_HASH_B $OUTBOX_B 7 $QC_B \\
   --rpc-url ${hubRpc} --private-key "$PRIVATE_KEY"`;
 
-    $('fp-kicker').textContent = `CONSENSUS FRAUD PROOF · ${s.id} · TROPHY ${s.trophyToken || 'BPQ-3'}`;
+    $('fp-kicker').textContent = `CONSENSUS FRAUD PROOF · ${s.id}`;
     $('fp-title').textContent = `Quarantine ${s.name}`;
     $('fp-body').innerHTML = `
       <div class="drawer-trophy-hero">
         <div class="drawer-trophy-top">
-          <span class="trophy-pill is-open">🏆 ${esc(s.trophyToken || 'BPQ-3')} PROOF-OF-KILL</span>
+          <span class="trophy-pill is-open">${esc(s.trophyToken || 'BPQ-3')} Proof-of-Kill</span>
           <span class="mono-meta">${esc(s.offchainGrant || 'Sponsor Grant')}</span>
         </div>
-        <div class="drawer-trophy-sub">Submitting two conflicting 128-byte checkpoint headers at the same height with valid QCs quarantines <code>${esc(s.id)}</code>. Use <strong>Option A (Commit → Reveal)</strong> to claim <code>50 BPQ + ${esc(s.trophyToken || 'BPQ-3')}</code> front-run-proof, or <strong>Option B</strong> for immediate 1-tx emergency halt (burns bounty to <code>0xdead</code>).</div>
+        <div class="drawer-trophy-sub">Submitting two conflicting 128-byte checkpoint headers at the same height with valid QCs quarantines <code>${esc(s.id)}</code>. Use Option A (Commit-Reveal) to claim 50 BPQ + ${esc(s.trophyToken || 'BPQ-3')}, or Option B for immediate 1-tx emergency halt.</div>
       </div>
 
       <div>
         <div class="panel-head">
-          <h2>1. Run 30-Second Starter Script (Prints Ready-to-Run Foundry Commands)</h2>
+          <h2>1. Run 30-Second Starter Script</h2>
           <button type="button" class="btn-ghost-sm" data-copy="fp-starter-cmd">Copy</button>
         </div>
         <pre id="fp-starter-cmd">${esc(starterCmd)}</pre>
@@ -1588,16 +1609,16 @@ cast send ${registryAddr} \\
 
       <div>
         <div class="panel-head">
-          <h2>3. Submit Fraud Proof via Foundry (Exact LightClientRegistry ABI)</h2>
+          <h2>3. Submit Fraud Proof via Foundry</h2>
           <button type="button" class="btn-ghost-sm" data-copy="fp-cast-cmd">Copy cast</button>
         </div>
         <pre id="fp-cast-cmd">${esc(castCmd)}</pre>
       </div>
 
       <div class="btn-row">
-        <a class="btn-secondary" href="${esc(Network.getTargetBundleUrl(s.id))}" target="_blank" rel="noopener">⬇ Target Bundle (.json)</a>
-        <a class="btn-secondary" href="${esc(Network.getTargetVerifierUrl(s.id))}" target="_blank" rel="noopener">⬇ Verifier (.bin)</a>
-        <button type="button" class="btn-primary" data-ai-prompt="${esc(s.id)}">🤖 Copy AI Agent Prompt</button>
+        <a class="btn-secondary" href="${esc(Network.getTargetBundleUrl(s.id))}" target="_blank" rel="noopener">Bundle (.json)</a>
+        <a class="btn-secondary" href="${esc(Network.getTargetVerifierUrl(s.id))}" target="_blank" rel="noopener">Verifier (.bin)</a>
+        <button type="button" class="btn-primary" data-ai-prompt="${esc(s.id)}">Copy AI Prompt</button>
       </div>
     `;
     openDialog('fraud-proof-modal');
@@ -1632,16 +1653,16 @@ cast send ${registryAddr} \\
     const topHtml = `
       <div class="drawer-trophy-hero">
         <div class="drawer-trophy-top">
-          <span class="trophy-pill ${s.isRedTeamTarget ? 'is-open' : ''}">🏆 Trophy: ${esc(s.trophyToken || 'BPQ-0')}</span>
-          <button type="button" class="link-btn" data-redeem-info="1" data-redeem-trophy="${esc(s.trophyToken || 'BPQ-0')}" data-redeem-sponsor="${esc(s.sponsor || 'BunkerNet Research')}" data-redeem-grant="${esc(s.offchainGrant || 'Off-chain sponsor grant upon verified break')}" data-redeem-url="${esc(s.redeemUrl || '')}">Sponsor Redemption ↗</button>
+          <span class="trophy-pill ${s.isRedTeamTarget ? 'is-open' : ''}">Trophy ${esc(s.trophyToken || 'BPQ-0')}</span>
+          <button type="button" class="link-btn" data-redeem-info="1" data-redeem-trophy="${esc(s.trophyToken || 'BPQ-0')}" data-redeem-sponsor="${esc(s.sponsor || 'BunkerNet Research')}" data-redeem-grant="${esc(s.offchainGrant || 'Off-chain sponsor grant upon verified break')}" data-redeem-url="${esc(s.redeemUrl || '')}">Sponsor Redemption</button>
         </div>
         <div class="drawer-trophy-sub"><strong>${esc(s.sponsor || 'BunkerNet Research')}</strong> · ${esc(s.offchainGrant || 'Off-chain sponsor grant upon verified break')}</div>
       </div>
       <div class="drawer-kit-bar">
-        <a class="btn-ghost-sm" href="${esc(Network.getTargetBundleUrl(s.id))}" target="_blank" rel="noopener">⬇ Target Bundle (.json)</a>
-        <a class="btn-ghost-sm" href="${esc(Network.getTargetVerifierUrl(s.id))}" target="_blank" rel="noopener">⬇ Verifier (.bin)</a>
-        <button type="button" class="btn-secondary" data-ai-prompt="${esc(s.id)}">🤖 Copy AI Agent Prompt</button>
-        <button type="button" class="btn-primary" data-fraud-proof="${esc(s.id)}">⚔ Submit Fraud Proof</button>
+        <a class="btn-ghost-sm" href="${esc(Network.getTargetBundleUrl(s.id))}" target="_blank" rel="noopener">Bundle (.json)</a>
+        <a class="btn-ghost-sm" href="${esc(Network.getTargetVerifierUrl(s.id))}" target="_blank" rel="noopener">Verifier (.bin)</a>
+        <button type="button" class="btn-secondary" data-ai-prompt="${esc(s.id)}">Copy AI Prompt</button>
+        <button type="button" class="btn-primary" data-fraud-proof="${esc(s.id)}">Submit Fraud Proof</button>
       </div>
     `;
 
@@ -1676,16 +1697,16 @@ cast send ${registryAddr} \\
     const topHtml = `
       <div class="drawer-trophy-hero">
         <div class="drawer-trophy-top">
-          <span class="trophy-pill ${s.isRedTeamTarget ? 'is-open' : ''}">🏆 Trophy: ${esc(s.trophyToken || 'BPQ')}</span>
-          <button type="button" class="link-btn" data-redeem-info="1" data-redeem-trophy="${esc(s.trophyToken || 'BPQ-0')}" data-redeem-sponsor="${esc(s.sponsor || 'BunkerNet Research')}" data-redeem-grant="${esc(s.offchainGrant || 'Off-chain sponsor grant upon verified break')}" data-redeem-url="${esc(s.redeemUrl || '')}">Sponsor Redemption ↗</button>
+          <span class="trophy-pill ${s.isRedTeamTarget ? 'is-open' : ''}">Trophy ${esc(s.trophyToken || 'BPQ')}</span>
+          <button type="button" class="link-btn" data-redeem-info="1" data-redeem-trophy="${esc(s.trophyToken || 'BPQ-0')}" data-redeem-sponsor="${esc(s.sponsor || 'BunkerNet Research')}" data-redeem-grant="${esc(s.offchainGrant || 'Off-chain sponsor grant upon verified break')}" data-redeem-url="${esc(s.redeemUrl || '')}">Sponsor Redemption</button>
         </div>
         <div class="drawer-trophy-sub"><strong>${esc(s.sponsor || 'BunkerNet Research')}</strong> · ${esc(s.offchainGrant || 'Off-chain sponsor grant upon verified proof-of-kill')}</div>
       </div>
       <div class="drawer-kit-bar">
-        <a class="btn-ghost-sm" href="${esc(Network.getTargetBundleUrl(s.id))}" target="_blank" rel="noopener">⬇ Target Bundle (.json)</a>
-        <a class="btn-ghost-sm" href="${esc(Network.getTargetVerifierUrl(s.id))}" target="_blank" rel="noopener">⬇ Verifier (.bin)</a>
-        <button type="button" class="btn-secondary" data-ai-prompt="${esc(s.id)}">🤖 Copy AI Agent Prompt</button>
-        <button type="button" class="btn-primary" data-hunt="${esc(s.id)}">⚔ Submit Break Proof</button>
+        <a class="btn-ghost-sm" href="${esc(Network.getTargetBundleUrl(s.id))}" target="_blank" rel="noopener">Bundle (.json)</a>
+        <a class="btn-ghost-sm" href="${esc(Network.getTargetVerifierUrl(s.id))}" target="_blank" rel="noopener">Verifier (.bin)</a>
+        <button type="button" class="btn-secondary" data-ai-prompt="${esc(s.id)}">Copy AI Prompt</button>
+        <button type="button" class="btn-primary" data-hunt="${esc(s.id)}">Submit Break Proof</button>
       </div>
     `;
 
@@ -2182,9 +2203,9 @@ cast send ${registryAddr} \\
     host.innerHTML = `
       <svg class="pareto-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="10-rung Classical ECC Extinction Staircase">
         <!-- Top State-Machine Strip -->
-        <rect x="${padL}" y="8" width="${plotW}" height="24" rx="2" fill="#EFECE4" stroke="#D5D1C7" stroke-width="1" />
+        <rect x="${padL}" y="8" width="${plotW}" height="24" rx="2" fill="#F2F0EA" stroke="#DEDAD0" stroke-width="1" />
         <text x="${padL + plotW / 2}" y="24" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="500" fill="#141413">
-          ① Walk 32-Branch Rho   ──►   ② Submit DP (Mint BPQ)   ──►   ③ Birthday Collision Solves Private Key d   ──►   ④ Step Up to Next Curve
+          1. Walk 32-Branch Rho   ·   2. Submit DP (Mint BPQ)   ·   3. Birthday Collision Solves Key d   ·   4. Advance to Next Curve
         </text>
 
         <!-- Horizontal Log10 Gridlines -->
@@ -2219,17 +2240,17 @@ cast send ${registryAddr} \\
           if (r.status === 'cracked') {
             fill = 'rgba(15, 110, 67, 0.86)';
             stroke = '#0A5231';
-            badgeTxt = '✓ SOLVED';
+            badgeTxt = 'SOLVED';
             badgeColor = '#0F6E43';
           } else if (r.status === 'active') {
             fill = 'rgba(0, 71, 255, 0.88)';
             stroke = '#0035C2';
-            badgeTxt = '● ACTIVE';
+            badgeTxt = 'ACTIVE';
             badgeColor = '#0047FF';
           } else if (r.isSecg) {
             fill = '#FEF3C7';
             stroke = '#D97706';
-            badgeTxt = `★ ${r.baseDpBits}b`;
+            badgeTxt = `${r.baseDpBits}b DP`;
             badgeColor = '#B45309';
           }
 
@@ -2261,8 +2282,8 @@ cast send ${registryAddr} \\
         tip.hidden = false;
         const stepsPerDp = num(2 ** Number(r.baseDpBits || 14));
         const statusLabel = r.status === 'cracked'
-          ? '✓ SOLVED (Key Recovered)'
-          : (r.status === 'active' ? '● ACTIVE TARGET' : 'Locked (Unlocks after prior rung)');
+          ? 'Solved (Key Recovered)'
+          : (r.status === 'active' ? 'Active Target' : 'Locked (Unlocks after prior rung)');
         const activeInfo = r.id === activeId ? (st.activeTier || {}) : {};
         const fullDpCount = r.id === activeId ? Number(activeInfo.dpTableSize ?? r.verifiedDps ?? 0) : Number(r.verifiedDps || 0);
         const quickDripCount = r.id === activeId ? Number(activeInfo.lightDps || 0) : 0;
@@ -2439,7 +2460,7 @@ cast send ${registryAddr} \\
       box.innerHTML = `
         <div class="bench-cand-metrics">
           <div>
-            <strong>★ ${esc(name)} plotted on Pareto Chart</strong>
+            <strong>${esc(name)} plotted on Pareto Chart</strong>
             <span class="rank-badge">Gas Rank #${gasRank} / ${totalCount}</span>
             <span class="rank-badge">Size Rank #${sizeRank} / ${totalCount}</span>
           </div>
@@ -2448,12 +2469,12 @@ cast send ${registryAddr} \\
             Sig: <strong>${num(sigBytes)} B</strong> · Bin: <strong>${num(code.length)} B</strong> · ${esc(res.negativeCheck)}
           </div>
         </div>
-        <button type="button" id="bench-register-cand" class="btn-primary">Register &amp; Mint BPQ-N Trophy →</button>
+        <button type="button" id="bench-register-cand" class="btn-primary">Register Verifier</button>
       `;
     }
 
     renderBenchmarks();
-    toast(`Plotted ★ ${name} (${num(measuredGas)} gas · Rank #${gasRank}/${totalCount}) on Pareto chart!`);
+    toast(`Plotted ${name} (${num(measuredGas)} gas · Rank #${gasRank}/${totalCount}) on Pareto chart.`);
   }
 
   // --- METAMASK / RABBY WEB3 WALLET & MULTI-CORE BROWSER CPU MINER ---
@@ -2576,14 +2597,14 @@ cast send ${registryAddr} \\
     const faucetConnectBtn = $('faucet-connect-mm');
     if (faucetConnectBtn) {
       faucetConnectBtn.textContent = st.connected
-        ? `✓ ${st.walletName || 'Wallet'} (${shortAddr(st.address)})`
+        ? `${st.walletName || 'Wallet'} (${shortAddr(st.address)})`
         : 'Connect MetaMask / Rabby';
     }
 
     const minerConnectBtn = $('miner-connect-btn');
     if (minerConnectBtn) {
       minerConnectBtn.textContent = st.connected
-        ? `✓ ${st.walletName || 'Connected'}: ${shortAddr(st.address)}`
+        ? `${st.walletName || 'Connected'}: ${shortAddr(st.address)}`
         : 'Connect MetaMask / Rabby';
     }
 
@@ -2788,14 +2809,32 @@ cast send ${registryAddr} \\
 
     const toggleBtn = $('miner-toggle-btn');
     if (toggleBtn) {
-      toggleBtn.textContent = minerState.running ? '■ Stop CPU Miner' : '▶ Start CPU Miner';
+      toggleBtn.textContent = minerState.running ? 'Stop CPU Miner' : 'Start CPU Miner';
       toggleBtn.classList.toggle('is-mining', minerState.running);
+    }
+
+    const workersSec = $('miner-workers-section');
+    if (workersSec) {
+      workersSec.hidden = !minerState.running;
+    }
+
+    const dripBtn = $('miner-quick-drip-btn');
+    if (dripBtn && !dripBtn.disabled) {
+      const selNet = $('miner-network')?.value || 'hub';
+      const lightBpq = st.supplySchedule?.rewardPerLightDpBpq || '0.5';
+      dripBtn.textContent = selNet === 'hub'
+        ? `Quick Drip (+${lightBpq} BPQ · 1s)`
+        : `Quick Drip (+1 Local Gas · 1s)`;
     }
   }
 
   function renderMinerLanes() {
+    const workersSec = $('miner-workers-section');
+    if (workersSec) {
+      workersSec.hidden = !minerState.running;
+    }
     const host = $('miner-worker-lanes');
-    if (!host) return;
+    if (!host || !minerState.running) return;
     ensureIdleMinerLanes();
 
     host.innerHTML = minerState.lanes.map((lane) => {
@@ -2865,14 +2904,16 @@ cast send ${registryAddr} \\
         ? 'is-solved'
         : (r.status === 'active' ? 'is-active' : (r.isSecg ? 'is-secg' : 'is-locked'));
       const badge = r.status === 'cracked'
-        ? '✓ SOLVED'
-        : (r.status === 'active' ? '● ACTIVE' : (r.isSecg ? '★ SECG' : 'LOCKED'));
+        ? 'Solved'
+        : (r.status === 'active' ? 'Active' : (r.isSecg ? 'SECG' : 'Locked'));
       const txUrl = r.attestTxHash ? txExplorerHref(r.attestTxHash) : '';
-      const detail = r.status === 'cracked' && r.crackedPrivKey
+      const rawKey = String(r.crackedPrivKey || '');
+      const compactKey = rawKey.length > 10 ? `${rawKey.slice(0, 6)}…${rawKey.slice(-3)}` : rawKey;
+      const detail = r.status === 'cracked' && compactKey
         ? (txUrl
-          ? `<a class="inline-ext mono-meta" href="${esc(txUrl)}" target="_blank" rel="noopener">d=${esc(shortHex(r.crackedPrivKey))} ↗</a>`
-          : `<span class="mono-meta">d=${esc(shortHex(r.crackedPrivKey))}</span>`)
-        : `<span class="mono-meta">${r.bits}b · ~${esc(fmtSciSteps(r.expectedSteps))}</span>`;
+          ? `<a class="miner-rung-proof mono-meta" href="${esc(txUrl)}" target="_blank" rel="noopener">${esc(compactKey)} ↗</a>`
+          : `<span class="miner-rung-proof mono-meta">${esc(compactKey)}</span>`)
+        : `<span class="mono-meta">${r.bits}-bit</span>`;
 
       return `
         <div class="miner-rung-card ${cls}">
@@ -2890,12 +2931,12 @@ cast send ${registryAddr} \\
   function renderMinerShareLog() {
     const countEl = $('miner-log-count');
     if (countEl) {
-      countEl.textContent = `${num(minerState.sessionShares)} SHARE${minerState.sessionShares === 1 ? '' : 'S'} THIS SESSION`;
+      countEl.textContent = `${num(minerState.sessionShares)} share${minerState.sessionShares === 1 ? '' : 's'}`;
     }
     const host = $('miner-share-log');
     if (!host) return;
     if (!minerState.shareLog.length) {
-      host.innerHTML = '<div class="miner-empty-log">Connect MetaMask / Rabby and click <strong>▶ Start CPU Miner</strong> — your first ~1-second starter DP mints <code>+0.5 BPQ</code> on-chain, then all selected CPU cores hunt full collision DPs together.</div>';
+      host.innerHTML = '<div class="miner-empty-log">Click <strong>Quick Drip</strong> for instant 0.5 BPQ deployment gas, or <strong>Start CPU Miner</strong> to run parallel Pollard\'s Rho walks across your CPU cores.</div>';
       return;
     }
 
@@ -2903,10 +2944,10 @@ cast send ${registryAddr} \\
       const txUrl = it.txHash ? txExplorerHref(it.txHash) : '';
       const timeStr = new Date(it.ts).toLocaleTimeString([], { hour12: false });
       const kindBadge = it.tierCracked
-        ? '<span class="rung-pill is-target">🏆 CURVE CRACKED</span>'
+        ? '<span class="rung-pill is-target">Curve Solved</span>'
         : (it.kind === 'collision'
-          ? '<span class="tier-tag anchor">COLLISION DP</span>'
-          : '<span class="tier-tag">STARTER DP</span>');
+          ? '<span class="tier-tag anchor">Collision DP</span>'
+          : '<span class="tier-tag">Starter DP</span>');
       return `
         <div class="miner-share-item ${it.tierCracked ? 'is-cracked' : (it.kind === 'collision' ? 'is-collision' : '')}">
           <div class="miner-share-left">
@@ -2916,7 +2957,7 @@ cast send ${registryAddr} \\
               <span class="mono-meta">· ${it.zeroBits}-bit DP on ${esc(it.tierName)} (Core #${it.threadIdx})</span>
             </div>
             <div class="mono-meta">
-              ${esc(timeStr)} · ${num(it.steps)} EC ops${it.storedInTable ? ' · inserted into global collision table' : ''}
+              ${esc(timeStr)} · ${num(it.steps)} EC ops${it.storedInTable ? ' · added to collision table' : ''}
               ${it.tierCracked && it.crackedKey ? ` · Recovered d = ${esc(it.crackedKey)}` : ''}
             </div>
           </div>
@@ -2939,7 +2980,7 @@ cast send ${registryAddr} \\
     const myAddr = (minerState.address || $('miner-address')?.value?.trim() || wst?.address || '').toLowerCase();
 
     if (!list.length) {
-      host.innerHTML = '<div class="empty-cell">No Distinguished Points submitted on-chain yet — be #1 on the curve-breaker board!</div>';
+      host.innerHTML = '<div class="empty-cell">No Distinguished Points submitted yet.</div>';
       return;
     }
 
@@ -2949,8 +2990,8 @@ cast send ${registryAddr} \\
           <tr>
             <th>#</th>
             <th>Miner</th>
-            <th class="num-col">Collision DPs</th>
-            <th class="num-col">Verified Steps</th>
+            <th class="num-col">DPs</th>
+            <th class="num-col">Steps</th>
             <th class="num-col">Minted</th>
           </tr>
         </thead>
@@ -2958,6 +2999,10 @@ cast send ${registryAddr} \\
           ${list.slice(0, 12).map((m) => {
             const isMe = myAddr && String(m.address || '').toLowerCase() === myAddr;
             const addrUrl = BPQ.explorerAddressUrl(m.address, Network.meta?.explorerUrl);
+            const mintedNum = Number(m.mintedBpq);
+            const mintedFmt = Number.isFinite(mintedNum)
+              ? mintedNum.toLocaleString('en-US', { maximumFractionDigits: 2 })
+              : String(m.mintedBpq || '0');
             return `
               <tr class="${isMe ? 'is-me-row' : ''}">
                 <td class="mono">${num(m.rank)}</td>
@@ -2966,11 +3011,11 @@ cast send ${registryAddr} \\
                     ? `<a class="link-btn inline-ext" href="${esc(addrUrl)}" target="_blank" rel="noopener">${esc(shortAddr(m.address))}</a>`
                     : esc(shortAddr(m.address))}
                   ${isMe ? '<span class="you-pill">YOU</span>' : ''}
-                  ${Number(m.tiersCracked || 0) > 0 ? `<span class="trophy-pill is-open">🏆 ×${num(m.tiersCracked)}</span>` : ''}
+                  ${Number(m.tiersCracked || 0) > 0 ? `<span class="trophy-pill is-open">${num(m.tiersCracked)} solved</span>` : ''}
                 </td>
                 <td class="num-col">${num(m.standardDps)}${Number(m.lightDps || 0) > 0 ? ` <span class="mono-meta">(+${num(m.lightDps)})</span>` : ''}</td>
                 <td class="num-col">${esc(fmtSciSteps(m.verifiedSteps))}</td>
-                <td class="num-col mono-strong">${esc(m.mintedBpq)} BPQ</td>
+                <td class="num-col mono-strong">${esc(mintedFmt)} BPQ</td>
               </tr>
             `;
           }).join('')}
@@ -3134,7 +3179,7 @@ cast send ${registryAddr} \\
           refreshMinerWatchedBalance();
 
           if (res?.tierCracked) {
-            toast(`🏆 CURVE CRACKED! Solved ${tier.name} private key d = ${res?.crackedRecord?.privateKeyHex || ''}!`);
+            toast(`Curve solved! Recovered ${tier.name} private key d = ${res?.crackedRecord?.privateKeyHex || ''}.`);
             await refresh();
           }
         } catch (subErr) {
@@ -3335,6 +3380,17 @@ cast send ${registryAddr} \\
       const threadPill = e.target.closest('#miner-thread-pills [data-threads]');
       if (threadPill) {
         setMinerThreads(threadPill.dataset.threads);
+        return;
+      }
+
+      const signerTabBtn = e.target.closest('[data-signer-tab]');
+      if (signerTabBtn) {
+        const modeKey = signerTabBtn.dataset.signerTab;
+        document.querySelectorAll('[data-signer-tab]').forEach((b) => {
+          b.classList.toggle('active', b === signerTabBtn);
+        });
+        if ($('signer-transfer-pane')) $('signer-transfer-pane').hidden = modeKey !== 'transfer';
+        if ($('signer-contract-pane')) $('signer-contract-pane').hidden = modeKey !== 'contract';
         return;
       }
 
@@ -3568,6 +3624,99 @@ cast send ${registryAddr} \\
     const minerToggleBtn = $('miner-toggle-btn');
     if (minerToggleBtn) {
       minerToggleBtn.onclick = () => guard(toggleCpuMiner, minerToggleBtn);
+    }
+    const minerNetSel = $('miner-network');
+    if (minerNetSel) {
+      minerNetSel.onchange = () => updateMinerTelemetryDom();
+    }
+    const minerQuickDripBtn = $('miner-quick-drip-btn');
+    if (minerQuickDripBtn) {
+      minerQuickDripBtn.onclick = () => guard(async () => {
+        let addr = $('miner-address')?.value?.trim() || '';
+        const W = globalThis.Web3Wallet;
+        const wst = W?.getState?.();
+        if (!addr) {
+          if (wst?.connected && wst.address) {
+            addr = wst.address;
+            if ($('miner-address')) $('miner-address').value = addr;
+          } else if (wst?.hasExtension) {
+            const connected = await W.connect();
+            addr = connected.address || '';
+            if (addr && $('miner-address')) $('miner-address').value = addr;
+            renderWeb3WalletChrome();
+          } else if (Wallet.account?.address) {
+            addr = Wallet.account.address;
+            if ($('miner-address')) $('miner-address').value = addr;
+          } else {
+            showWeb3WalletModal();
+            toast('Connect MetaMask / Rabby or paste a 0x address first.');
+            return;
+          }
+        }
+        if (!/^0x[0-9a-fA-F]{40}$/.test(addr)) {
+          throw new Error('Enter a valid 42-character 0x address.');
+        }
+        const target = $('miner-network')?.value || 'hub';
+        const resultBox = $('miner-drip-result');
+        if (resultBox) {
+          resultBox.hidden = false;
+          resultBox.className = 'faucet-result';
+          resultBox.textContent = "Running ~1-second Pollard's Rho walk in browser…";
+        }
+        try {
+          const res = await Network.requestFaucet(addr, target, (p) => {
+            if (!resultBox) return;
+            if (p.phase === 'walking') {
+              resultBox.textContent = `Walking ${p.tier?.name || 'curve'} (${p.totalSteps ? `${num(p.totalSteps)} steps` : 'starting'} · ≥${p.targetBits}-bit DP)…`;
+            } else if (p.phase === 'submitting') {
+              resultBox.textContent = `Found ${p.zeroBits}-bit DP in ${p.elapsedMs}ms · minting on-chain…`;
+            }
+          });
+          const txUrl = txExplorerHref(res.txHash);
+          const targetLabel = target === 'hub' ? 'BunkerNet Hub (4691)' : `Chain ${target}`;
+          if (resultBox) {
+            resultBox.className = 'faucet-result is-success';
+            resultBox.innerHTML = `
+              <div>
+                <strong>+${esc(res.amount)} minted on ${esc(targetLabel)}</strong>
+                <span class="mono-meta"> · ${res.zeroBits ? `${res.zeroBits}-bit DP (${num(res.verifiedSteps)} steps) · ` : ''}${esc(shortAddr(res.address))}</span>
+              </div>
+              ${txUrl ? `<a class="link-btn" href="${esc(txUrl)}" target="_blank" rel="noopener">Tx ${esc(shortHex(res.txHash))} ↗</a>` : ''}
+            `;
+          }
+          if (target === 'hub') {
+            const bpqNum = Number.parseFloat(String(res.amount || '0.5').replace(/[^\d.]/g, '')) || 0.5;
+            minerState.sessionBpq += bpqNum;
+            minerState.sessionShares += 1;
+            minerState.shareLog.unshift({
+              ts: Date.now(),
+              kind: 'starter',
+              tierName: res.tierName || 'ECC-64',
+              zeroBits: Number(res.zeroBits || 15),
+              steps: Number(res.verifiedSteps || 0),
+              bpq: bpqNum,
+              bpqStr: String(bpqNum),
+              txHash: res.txHash || '',
+              storedInTable: false,
+              tierCracked: Boolean(res.tierCracked),
+              crackedKey: res.crackedRecord?.privateKeyHex || '',
+              threadIdx: 1,
+            });
+            renderMinerShareLog();
+          }
+          if (W?.getState?.()?.connected) {
+            W.refreshBalance().catch(() => {});
+          }
+          await refresh();
+          toast(`Minted ${res.amount} on ${targetLabel}.`);
+        } catch (err) {
+          if (resultBox) {
+            resultBox.className = 'faucet-result is-error';
+            resultBox.textContent = err?.message || 'Quick drip failed.';
+          }
+          throw err;
+        }
+      }, minerQuickDripBtn);
     }
     const minerModeSel = $('miner-mode-select');
     if (minerModeSel) {
@@ -3862,6 +4011,7 @@ cast send ${registryAddr} \\
       selectedWalletCipher = '';
       walletSessionTxs = [];
       Wallet.reset();
+      renderTrace(RESTING_TRACE_STEPS, null);
       renderWallet();
       toast('Cleared local smart account.');
     };
