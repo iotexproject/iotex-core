@@ -125,11 +125,37 @@
     'bpq-fuel-docs': 'bpq',
     'docs-connect': 'connect',
     developers: 'connect',
+    'docs-rv64im': 'rv64im',
     'docs-reference': 'reference',
+    'docs-faq': 'reference',
   };
 
+  const DOC_CHAPTER_HASH = {
+    overview: '#docs',
+    architecture: '#docs-architecture',
+    redteam: '#docs-redteam',
+    bpq: '#docs-bpq',
+    connect: '#docs-connect',
+    rv64im: '#docs-rv64im',
+    reference: '#docs-reference',
+  };
+
+  function renderDocsRightToc(validChap) {
+    const tocEl = $('docs-on-this-page');
+    if (!tocEl) return;
+    const panel = document.querySelector(`[data-chapter-panel="${validChap}"]`);
+    if (!panel) {
+      tocEl.innerHTML = '';
+      return;
+    }
+    const headings = Array.from(panel.querySelectorAll('h3.docs-h3[id]'));
+    tocEl.innerHTML = headings.map((h) => `
+      <button type="button" class="docs-toc-link" data-toc-target="${esc(h.id)}">${esc(h.textContent.trim())}</button>
+    `).join('');
+  }
+
   function setDocsChapter(chapKey) {
-    const validChap = ['overview', 'architecture', 'redteam', 'bpq', 'connect', 'reference'].includes(chapKey)
+    const validChap = ['overview', 'architecture', 'redteam', 'bpq', 'connect', 'rv64im', 'reference'].includes(chapKey)
       ? chapKey
       : 'overview';
     document.querySelectorAll('[data-chapter-panel]').forEach((panel) => {
@@ -141,6 +167,7 @@
       if (active) link.setAttribute('aria-current', 'true');
       else link.removeAttribute('aria-current');
     });
+    renderDocsRightToc(validChap);
     if (validChap === 'bpq') {
       renderPoUWDocsCharts();
     }
@@ -241,18 +268,18 @@
       || Network.meta?.lightClientRegistry
       || '<REGISTRY_ADDR>';
 
-    setTxt('cli-code', `# Build the CLI from the pqai branch
+    setTxt('cli-code', `# Build bunkernet-cli from the pqai branch
 git clone -b pqai https://github.com/iotexproject/iotex-core.git
 cd iotex-core && go build -o bunkernet-cli ./tools/bunkernet-cli
 
-# Scaffold your plugin and test your verifier against the Hub sandbox locally
-./bunkernet-cli init --name my-chain --alg MyScheme
-./bunkernet-cli test --plugin compact-mq
+# 1. Scaffold keys, manifest & verify_qc.bin + run local positive/negative self-test
+./bunkernet-cli init --name my-pq-chain --alg compactmq --out ./my-chain
+./bunkernet-cli test --alg compactmq --threshold 3 --committee 4
 
-# Start the isolated sidecar and connect your chain on the Hub
-./bunkernet-cli sidecar --plugin compact-mq --sock /tmp/bunkernet-sidecar.sock
-./bunkernet-cli register --rpc ${hubRpc} --registry ${registryAddr} --plugin compact-mq
-./bunkernet-cli scorecard --rpc ${hubRpc} --registry ${registryAddr}`);
+# 2. Start isolated Unix-socket crypto sidecar (mode 0600) & register on Hub
+./bunkernet-cli sidecar --alg compactmq --keyfile ./my-chain/committee-seed.json --sock /tmp/my-chain.sock
+BUNKERNET_PRIVATE_KEY=0x... ./bunkernet-cli register --hub-rpc ${hubRpc} --registry ${registryAddr} --alg compactmq --name MyChain --keyfile ./my-chain/committee-seed.json
+./bunkernet-cli scorecard --hub-rpc ${hubRpc} --registry ${registryAddr}`);
 
     setTxt('network-code', JSON.stringify({
       chainId: '0x1253',
@@ -2921,6 +2948,100 @@ cast send ${registryAddr} \\
         throw new Error('Enter a block height, 0x tx hash, 0x address, or 4-digit chain/scheme ID.');
       }, e.submitter);
     };
+
+    // Right-rail "On This Page" smooth anchor jumps & Docs instant search
+    document.addEventListener('click', (e) => {
+      const tocBtn = e.target.closest('[data-toc-target]');
+      if (tocBtn) {
+        const el = $(tocBtn.dataset.tocTarget);
+        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        return;
+      }
+      const hitBtn = e.target.closest('[data-doc-hit-chap]');
+      if (hitBtn) {
+        const chap = hitBtn.dataset.docHitChap;
+        const targetId = hitBtn.dataset.docHitId || '';
+        const resBox = $('docs-search-results');
+        if (resBox) resBox.hidden = true;
+        const targetHash = DOC_CHAPTER_HASH[chap] || '#docs';
+        if (globalThis.location.hash !== targetHash) {
+          globalThis.location.hash = targetHash;
+        } else {
+          setDocsChapter(chap);
+        }
+        if (targetId) {
+          setTimeout(() => {
+            $(targetId)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }, 40);
+        }
+        return;
+      }
+      if (!e.target.closest('.docs-search-wrap')) {
+        const resBox = $('docs-search-results');
+        if (resBox) resBox.hidden = true;
+      }
+    });
+
+    const docsSearchInput = $('docs-search-input');
+    if (docsSearchInput) {
+      const runDocsSearch = () => {
+        const resBox = $('docs-search-results');
+        if (!resBox) return;
+        const q = docsSearchInput.value.trim().toLowerCase();
+        if (!q) {
+          resBox.hidden = true;
+          resBox.innerHTML = '';
+          return;
+        }
+        const hits = [];
+        document.querySelectorAll('[data-chapter-panel]').forEach((panel) => {
+          const chap = panel.dataset.chapterPanel;
+          const chapTitle = panel.querySelector('.docs-chap-head h2')?.textContent.trim() || chap;
+          const sections = Array.from(panel.querySelectorAll('h3.docs-h3[id]'));
+          if (chapTitle.toLowerCase().includes(q) || (panel.querySelector('.docs-lead')?.textContent.toLowerCase() || '').includes(q)) {
+            hits.push({ chap, id: '', title: chapTitle, sub: 'Chapter Overview' });
+          }
+          sections.forEach((sec) => {
+            let chunk = sec.textContent;
+            let sib = sec.nextElementSibling;
+            while (sib && !sib.matches('h3.docs-h3, nav.docs-pager')) {
+              chunk += ' ' + sib.textContent;
+              sib = sib.nextElementSibling;
+            }
+            if (chunk.toLowerCase().includes(q)) {
+              hits.push({ chap, id: sec.id, title: sec.textContent.trim(), sub: chapTitle });
+            }
+          });
+        });
+        resBox.hidden = false;
+        if (hits.length === 0) {
+          resBox.innerHTML = '<div class="docs-search-empty">No matching docs sections.</div>';
+          return;
+        }
+        resBox.innerHTML = hits.slice(0, 7).map((h) => `
+          <button type="button" class="docs-search-hit" data-doc-hit-chap="${esc(h.chap)}" data-doc-hit-id="${esc(h.id)}">
+            <strong>${esc(h.title)}</strong>
+            <span class="mono-meta">${esc(h.sub)}</span>
+          </button>
+        `).join('');
+      };
+
+      docsSearchInput.addEventListener('input', runDocsSearch);
+      docsSearchInput.addEventListener('focus', runDocsSearch);
+      document.addEventListener('keydown', (ev) => {
+        if (ev.key === '/' && !$('view-docs')?.hidden) {
+          const tag = (document.activeElement?.tagName || '').toLowerCase();
+          if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') {
+            ev.preventDefault();
+            docsSearchInput.focus();
+          }
+        } else if (ev.key === 'Escape' && document.activeElement === docsSearchInput) {
+          const resBox = $('docs-search-results');
+          if (resBox) resBox.hidden = true;
+          docsSearchInput.blur();
+        }
+      });
+    }
   }
 
   async function bootstrap() {

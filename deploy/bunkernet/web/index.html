@@ -626,20 +626,16 @@
       </div>
     </section>
 
-    <!-- 05. DOCS — HUMAN-READABLE OVERVIEW, ARCHITECTURE, RED-TEAM, BPQ POUW & SDK (#docs) -->
+    <!-- 05. DOCS — 3-COLUMN TECHNICAL DOCUMENTATION PORTAL (#docs) -->
     <section id="view-docs" class="view" hidden>
-      <div class="subpage-header docs-header">
-        <div>
-          <div class="kicker">05 / DOCUMENTATION · ARCHITECTURE · RED-TEAM PLAYBOOK · SDK &amp; REFERENCE</div>
-          <h1 class="subpage-title">Documentation</h1>
-          <p class="subpage-desc">New to BunkerNet? Start with Chapter 01 for a 60-second plain-English overview of what this network does and how each tab fits together — or jump straight to architecture, red-teaming, BPQ test fuel, or connecting your chain.</p>
-        </div>
-        <div class="mode-tag">CHAIN 4691 · ZERO-VALUE R&amp;D PROVING NETWORK</div>
-      </div>
-
       <div class="docs-shell">
-        <!-- STICKY LEFT CHAPTER NAVIGATION -->
+        <!-- COLUMN 1: STICKY LEFT CHAPTER NAVIGATION + INSTANT SEARCH -->
         <aside class="docs-sidebar" aria-label="Documentation chapters">
+          <div class="docs-search-wrap">
+            <input id="docs-search-input" class="docs-search-input" type="search" placeholder="Search docs (press /)…" aria-label="Search documentation" autocomplete="off">
+            <div id="docs-search-results" class="docs-search-results" hidden></div>
+          </div>
+
           <div class="docs-nav-group">
             <div class="docs-nav-label">START HERE</div>
             <a class="docs-nav-link active" href="#docs" data-doc-chapter="overview">
@@ -648,7 +644,7 @@
             </a>
             <a class="docs-nav-link" href="#docs-architecture" data-doc-chapter="architecture">
               <span class="docs-nav-num">02</span>
-              <span>Architecture &amp; Glossary</span>
+              <span>Architecture &amp; PQ-ICM</span>
             </a>
           </div>
 
@@ -656,7 +652,7 @@
             <div class="docs-nav-label">PARTICIPATE</div>
             <a class="docs-nav-link" href="#docs-redteam" data-doc-chapter="redteam">
               <span class="docs-nav-num">03</span>
-              <span>Red-Team &amp; BPQ-N Trophies</span>
+              <span>Red-Team &amp; BPQ-N</span>
             </a>
             <a class="docs-nav-link" href="#docs-bpq" data-doc-chapter="bpq">
               <span class="docs-nav-num">04</span>
@@ -665,14 +661,18 @@
           </div>
 
           <div class="docs-nav-group">
-            <div class="docs-nav-label">BUILD &amp; INTEGRATE</div>
+            <div class="docs-nav-label">BUILD &amp; SPEC</div>
             <a class="docs-nav-link" href="#docs-connect" data-doc-chapter="connect">
               <span class="docs-nav-num">05</span>
               <span>Connect a Chain &amp; SDK</span>
             </a>
-            <a class="docs-nav-link" href="#docs-reference" data-doc-chapter="reference">
+            <a class="docs-nav-link" href="#docs-rv64im" data-doc-chapter="rv64im">
               <span class="docs-nav-num">06</span>
-              <span>RPC, Contracts &amp; APIs</span>
+              <span>RV64IM Sandbox Spec</span>
+            </a>
+            <a class="docs-nav-link" href="#docs-reference" data-doc-chapter="reference">
+              <span class="docs-nav-num">07</span>
+              <span>RPC, Contracts &amp; FAQ</span>
             </a>
           </div>
 
@@ -684,13 +684,13 @@
           </div>
         </aside>
 
-        <!-- RIGHT DOCUMENTATION READER COLUMN -->
+        <!-- COLUMN 2: CENTER DOCUMENTATION READER -->
         <div class="docs-main">
 
           <!-- CHAPTER 01: WHAT IS BUNKERNET? -->
           <article class="docs-chapter" id="doc-chap-overview" data-chapter-panel="overview">
             <header class="docs-chap-head">
-              <div class="kicker">CHAPTER 01 / START HERE · 60-SECOND OVERVIEW</div>
+              <div class="kicker">DOCS / START HERE · CHAPTER 01</div>
               <h2>What is BunkerNet?</h2>
               <p class="docs-lead">BunkerNet (<code>bunkerpq.ai</code>) is an open, zero-value <strong>post-quantum proving network, AI/GPU red-team arena, and RISC-V performance wind tunnel</strong>. It exists so cryptography teams and L1 engineers can battle-test real post-quantum blockchains and signature schemes under live adversarial fire before deploying them to production mainnets.</p>
             </header>
@@ -699,7 +699,7 @@
               <strong>Why build a dedicated proving hub?</strong> Post-quantum cryptography does not have a single one-size-fits-all winner. Hash-based schemes (<code>SLH-DSA</code>, <code>XMSS</code>) have rock-solid security assumptions but larger signatures; lattice, multivariate-quadratic (<code>MQ</code>), and code-based schemes offer compact proofs or fast aggregation but carry subtler implementation and algebraic traps. Shipping an unhardened scheme onto a mainnet holding real money risks consensus splits or frozen vaults.
             </div>
 
-            <h3 class="docs-h3">Three Things Happening on This Network</h3>
+            <h3 class="docs-h3" id="ov-three-roles">Three Roles in One Network</h3>
             <div class="docs-pillar-cards">
               <div class="docs-mini-card">
                 <div class="concept-num">01 / PLUG-IN POST-QUANTUM HUB</div>
@@ -718,7 +718,7 @@
               </div>
             </div>
 
-            <h3 class="docs-h3">How to Read This Website (Map of the Top Menu)</h3>
+            <h3 class="docs-h3" id="ov-site-map">How to Read This Website (Map of the Top Menu)</h3>
             <div class="docs-sitemap-grid">
               <a class="docs-sitemap-card" href="#arena">
                 <div class="docs-sitemap-top">
@@ -753,10 +753,10 @@
               </a>
             </div>
 
-            <h3 class="docs-h3">Where Should You Start?</h3>
+            <h3 class="docs-h3" id="ov-start-paths">Pick Your Starting Path</h3>
             <ul class="doc-list">
               <li><strong>Security Researchers &amp; AI/GPU Hunters:</strong> Read <a class="docs-inline-link" href="#docs-redteam">Chapter 03: Red-Team &amp; BPQ-N Trophies →</a> (includes a 30-second live exploit against Canary Chain <code>0x9004</code>).</li>
-              <li><strong>Post-Quantum Chain &amp; Algorithm Teams:</strong> Read <a class="docs-inline-link" href="#docs-connect">Chapter 05: Connect a Chain &amp; SDK →</a> to wrap your scheme in the 4-function Unix sidecar and register an RV64IM verifier.</li>
+              <li><strong>Post-Quantum Chain &amp; Algorithm Teams:</strong> Read <a class="docs-inline-link" href="#docs-connect">Chapter 05: Connect a Chain &amp; SDK →</a> and <a class="docs-inline-link" href="#docs-rv64im">Chapter 06: RV64IM Sandbox Spec →</a> to compile and register your verifier.</li>
               <li><strong>Curious About <code>BPQ</code> Test Gas &amp; Classical Curve Cracking:</strong> Read <a class="docs-inline-link" href="#docs-bpq">Chapter 04: BPQ Fuel &amp; ECC PoUW →</a> for the visual 10-year halving curve and classical ECC staircase.</li>
             </ul>
 
@@ -764,22 +764,23 @@
               <span></span>
               <a class="docs-pager-btn is-next" href="#docs-architecture">
                 <span class="mono-meta">NEXT CHAPTER</span>
-                <strong>02 · Architecture &amp; Glossary →</strong>
+                <strong>02 · Architecture &amp; PQ-ICM →</strong>
               </a>
             </nav>
           </article>
 
-          <!-- CHAPTER 02: ARCHITECTURE & CONCEPTS -->
+          <!-- CHAPTER 02: ARCHITECTURE, PQ-ICM & CONCEPTS -->
           <article class="docs-chapter" id="doc-chap-architecture" data-chapter-panel="architecture" hidden>
             <header class="docs-chap-head">
-              <div class="kicker">CHAPTER 02 / SYSTEM TOPOLOGY · RV64IM SANDBOX · GLOSSARY</div>
-              <h2>Architecture &amp; Core Concepts</h2>
+              <div class="kicker">DOCS / START HERE · CHAPTER 02</div>
+              <h2>Architecture, PQ-ICM &amp; Core Concepts</h2>
               <p class="docs-lead">Instead of forcing 24 validators on one monolithic chain to run everyone's experimental cryptography, BunkerNet uses a <strong>star topology</strong>: a conservative hash-based central Hub connected to sovereign peer chains via deterministic RISC-V light-client proofs and an escrow firewall.</p>
             </header>
 
+            <h3 class="docs-h3" id="arch-blueprint">System Blueprint</h3>
             <div class="panel pareto-panel pouw-chart-panel">
               <div class="panel-head">
-                <h2>System Blueprint: Star Topology, RV64IM Sandbox &amp; Escrow Firewall</h2>
+                <h2>Star Topology, RV64IM Sandbox &amp; Escrow Firewall</h2>
                 <span class="mono-meta">CHAIN 4691 HUB · PEER SIDECARS · ZERO CONTAGION</span>
               </div>
               <div class="mobile-swipe-hint" aria-hidden="true">Swipe diagram horizontally →</div>
@@ -794,7 +795,6 @@
                     </marker>
                   </defs>
 
-                  <!-- 01. LEFT: CONNECTED PEER CHAINS -->
                   <rect x="14" y="20" width="222" height="284" fill="#FFFFFF" stroke="#141413" stroke-width="1.3" rx="2" />
                   <text x="26" y="42" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600" fill="#141413">01 · PEER CHAINS &amp; SIDECARS</text>
 
@@ -813,14 +813,12 @@
                   <text x="36" y="250" font-family="IBM Plex Mono, monospace" font-size="9.5" fill="#4A4E57">Own nodes + custom PQ sig</text>
                   <text x="36" y="268" font-family="IBM Plex Mono, monospace" font-size="9" fill="#4A4E57">Compile VerifyQC -&gt; .bin</text>
 
-                  <!-- LEFT <-> CENTER ARROWS -->
                   <text x="287" y="104" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="9" font-weight="600" fill="#0047FF">128B Hdr + QC</text>
                   <line x1="242" y1="114" x2="330" y2="114" stroke="#0047FF" stroke-width="1.5" marker-end="url(#arch-arrow-blue)" />
 
                   <text x="287" y="198" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="9" fill="#141413">Hub Hash Anchor</text>
                   <line x1="332" y1="208" x2="244" y2="208" stroke="#141413" stroke-width="1.3" marker-end="url(#arch-arrow)" />
 
-                  <!-- 02. CENTER: BUNKERNET HUB -->
                   <rect x="338" y="14" width="244" height="296" fill="#FFFFFF" stroke="#0047FF" stroke-width="2" rx="2" />
                   <text x="352" y="36" font-family="IBM Plex Mono, monospace" font-size="10.5" font-weight="600" fill="#0047FF">02 · BUNKERNET HUB (CHAIN 4691)</text>
                   <text x="352" y="53" font-family="IBM Plex Mono, monospace" font-size="9.5" fill="#4A4E57">Pure-Hash Consensus · BPQ Test Gas</text>
@@ -841,14 +839,12 @@
                   <text x="362" y="266" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600" fill="#141413">0x670001/02 · Ciphers &amp; Vaults</text>
                   <text x="362" y="284" font-family="IBM Plex Mono, monospace" font-size="9" fill="#4A4E57">Account schemes &amp; BPQ-N trophies</text>
 
-                  <!-- CENTER <-> RIGHT ARROWS -->
                   <text x="628" y="84" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="9" fill="#141413">Verify Sig</text>
                   <line x1="668" y1="94" x2="588" y2="94" stroke="#141413" stroke-width="1.3" marker-end="url(#arch-arrow)" />
 
                   <text x="628" y="224" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="9" font-weight="600" fill="#B91C1C">Break / Fraud</text>
                   <line x1="668" y1="234" x2="588" y2="234" stroke="#B91C1C" stroke-width="1.5" marker-end="url(#arch-arrow)" />
 
-                  <!-- 03. TOP-RIGHT: CROSS-CIPHER SMART ACCOUNTS -->
                   <rect x="674" y="20" width="212" height="128" fill="#FFFFFF" stroke="#141413" stroke-width="1.3" rx="2" />
                   <text x="686" y="42" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600" fill="#141413">03 · SMART ACCOUNTS</text>
                   <text x="686" y="64" font-family="IBM Plex Mono, monospace" font-size="9.5" fill="#4A4E57">EIP-1167 Cross-Cipher Wallets</text>
@@ -856,7 +852,6 @@
                   <text x="686" y="104" font-family="IBM Plex Mono, monospace" font-size="9.5" fill="#0F6E43">Swap PQ cipher, keep 0x addr</text>
                   <text x="686" y="124" font-family="IBM Plex Mono, monospace" font-size="9" fill="#4A4E57">1s ECC PoUW -&gt; 0.5 BPQ gas</text>
 
-                  <!-- 04. BOTTOM-RIGHT: AI / GPU RED-TEAM AGENTS -->
                   <rect x="674" y="166" width="212" height="138" fill="#FFFFFF" stroke="#B91C1C" stroke-width="1.4" rx="2" />
                   <text x="686" y="188" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600" fill="#B91C1C">04 · AI / GPU RED-TEAM</text>
                   <text x="686" y="210" font-family="IBM Plex Mono, monospace" font-size="9.5" fill="#4A4E57">Pull /api/targets/{id}/bundle</text>
@@ -867,7 +862,42 @@
               </div>
             </div>
 
-            <h3 class="docs-h3">Plain-English Terminology Glossary</h3>
+            <h3 class="docs-h3" id="arch-pq-icm">Cross-Chain &amp; Cross-Cipher Transfers (PQ-ICM)</h3>
+            <p class="docs-body-p">Suppose Alice holds an <code>ABC-WOTS-w16</code> account on Peer Chain <code>0x9002</code> and wants to send funds or calldata to Bob's <code>ML-DSA-44</code> account on Peer Chain <code>0x9001</code>. Neither chain needs to implement the other's cryptography:</p>
+            <ol class="flow-rail">
+              <li>
+                <div class="concept-num">01 / OUTBOX COMMIT</div>
+                <h3>Lock on Source Chain</h3>
+                <p>Alice invokes <code>SubnetInboxOutbox</code> on Chain <code>0x9002</code>. Funds lock locally and append a leaf to Chain <code>0x9002</code>'s depth-32 outbox Merkle tree.</p>
+              </li>
+              <li>
+                <div class="concept-num">02 / RV64IM VERIFY</div>
+                <h3>Hub Verifies QC</h3>
+                <p>A relayer submits Chain <code>0x9002</code>'s 128-byte <code>CheckpointHeader + QC</code> to Hub <code>LightClientRegistry</code>, which verifies it inside <code>0x67000C</code>.</p>
+              </li>
+              <li>
+                <div class="concept-num">03 / ESCROW FIREWALL</div>
+                <h3>Hub Routes Balance</h3>
+                <p><code>SubnetEscrowRouter</code> verifies Alice's Merkle proof against the finalized <code>outboxRoot</code>, debits <code>0x9002</code>'s escrow cap, and credits <code>0x9001</code>.</p>
+              </li>
+              <li>
+                <div class="concept-num">04 / DESTINATION CLAIM</div>
+                <h3>Bob Claims Directly</h3>
+                <p>Chain <code>0x9001</code> verifies the Hub's conservative pure-hash anchor checkpoint and credits Bob's smart account — regardless of Bob's active PQ cipher.</p>
+              </li>
+            </ol>
+
+            <h3 class="docs-h3" id="arch-smart-accounts">Cross-Cipher Smart Accounts &amp; Key Rotation</h3>
+            <div class="doc-section">
+              <p class="field-hint">Every account deployed in <a class="docs-inline-link" href="#wallet">Signer Lab</a> is an EIP-1167 minimal proxy whose address stays constant across algorithm upgrades:</p>
+              <ul class="doc-list">
+                <li><strong>Replay-Safe Intent Digest:</strong> Calls sign <code>keccak256(chainId, accountAddr, schemeId, target, value, keccak256(data), nonce)</code>, binding signatures strictly to Chain <code>4691</code> and a monotonic account nonce.</li>
+                <li><strong>Hot-Swappable Ciphers:</strong> Calling <code>rotateKey(newSchemeId, newPubKey)</code> (authenticated by your current PQ key) switches verification from e.g. <code>ABC-WOTS-w16</code> (<code>0x8003</code>) to <code>ML-DSA-44</code> (<code>0x8000</code>) or <code>SLH-DSA-SHA2-192s</code> (<code>0x0012</code>) without changing your <code>0x</code> address or requiring downstream Solidity contracts to know which PQ algorithm you use.</li>
+                <li><strong>Automatic Quarantined-Cipher Fallback:</strong> If your active scheme is broken in the Red-Team Arena and moved to <code>TIER_3_QUARANTINED</code>, new authorizations via <code>0x64000B</code> are blocked automatically while pre-pinned recovery paths remain intact.</li>
+              </ul>
+            </div>
+
+            <h3 class="docs-h3" id="arch-glossary">Terminology Glossary</h3>
             <div class="docs-glossary">
               <div class="docs-glossary-item">
                 <dt>BunkerNet Hub (<code>Chain 4691</code>)</dt>
@@ -879,19 +909,15 @@
               </div>
               <div class="docs-glossary-item">
                 <dt>RV64IM Verifier Sandbox (<code>0x67000C</code>)</dt>
-                <dd>A deterministic 64-bit RISC-V (integer + multiplication, no floating point, no syscalls) virtual machine precompile on the Hub. Teams compile any signature or QC verifier from Rust or C into a flat <code>.bin</code> binary and upload it on-chain — enabling new cryptography without node upgrades.</dd>
+                <dd>A deterministic 64-bit RISC-V (integer + multiplication/division, no floating point, flat <code>4 MiB</code> memory) virtual machine precompile on the Hub. Teams compile any signature or QC verifier from Rust or C into a flat <code>.bin</code> binary and upload it on-chain.</dd>
               </div>
               <div class="docs-glossary-item">
                 <dt>Isolated Unix Sidecar</dt>
-                <dd>On validator nodes of a connected chain, experimental key generation, vote signing, and QC aggregation run in a separate local process over a Unix domain socket rather than inside the core node binary, isolating memory safety and crashes.</dd>
+                <dd>On validator nodes of a connected chain, experimental key generation, vote signing, and QC aggregation run in a separate local process over a mode-<code>0600</code> Unix domain socket rather than inside the core node binary.</dd>
               </div>
               <div class="docs-glossary-item">
                 <dt>Escrow Firewall (<code>SubnetEscrowRouter</code>)</dt>
                 <dd>Strict per-chain accounting on the Hub: Chain A can never bridge out more value than Chain A has escrowed, and a single valid fraud proof halts Chain A's bridge immediately with zero contagion to Chain B or the Hub.</dd>
-              </div>
-              <div class="docs-glossary-item">
-                <dt>Cross-Cipher Smart Account</dt>
-                <dd>An EIP-1167 smart account (tested in <a class="docs-inline-link" href="#wallet">Signer Lab</a>) that delegates signature verification to <code>0x670001</code> / <code>0x67000C</code>. Two users using completely different post-quantum ciphers (e.g., <code>ABC-WOTS-w16</code> and <code>ML-DSA-44</code>) hold standard <code>0x</code> addresses, transact freely with unmodified Solidity contracts, and can rotate ciphers anytime.</dd>
               </div>
               <div class="docs-glossary-item">
                 <dt><code>BPQ</code> vs. <code>BPQ-N</code></dt>
@@ -906,7 +932,7 @@
               </a>
               <a class="docs-pager-btn is-next" href="#docs-redteam">
                 <span class="mono-meta">NEXT CHAPTER</span>
-                <strong>03 · Red-Team &amp; BPQ-N Trophies →</strong>
+                <strong>03 · Red-Team &amp; BPQ-N →</strong>
               </a>
             </nav>
           </article>
@@ -914,19 +940,19 @@
           <!-- CHAPTER 03: RED-TEAM & BPQ-N TROPHIES -->
           <article class="docs-chapter" id="doc-chap-redteam" data-chapter-panel="redteam" hidden>
             <header class="docs-chap-head">
-              <div class="kicker">CHAPTER 03 / ADVERSARIAL CRYPTANALYSIS · COMMIT-REVEAL · SPONSOR BOUNTIES</div>
+              <div class="kicker">DOCS / PARTICIPATE · CHAPTER 03</div>
               <h2>Red-Team Arena &amp; <code>BPQ-N</code> Trophies</h2>
               <p class="docs-lead">Every consensus chain and account cipher registered on BunkerNet is a live cryptanalysis target with an automated on-chain referee. You do not submit PDF bug reports and wait months for a committee — the RV64IM sandbox verifies your mathematical break deterministically on-chain.</p>
             </header>
 
-            <h3 class="docs-h3">1. Two Types of Targets You Can Attack</h3>
+            <h3 class="docs-h3" id="rt-target-types">1. Two Classes of Live Targets</h3>
             <div class="docs-grid">
               <div class="doc-section">
                 <div class="panel-head">
                   <h2>Consensus Chain Targets (<code>0x9001</code>..)</h2>
                   <span class="mono-meta">CONFLICTING QC FORGERY</span>
                 </div>
-                <p class="field-hint">Registered in <code>LightClientRegistry</code>. Your goal is to forge <strong>two conflicting 128-byte checkpoint headers</strong> at the exact same <code>(subnetId, height)</code> with distinct <code>blockHash</code> values such that both QCs return <code>1</code> when executed inside the chain's RV64IM verifier.</p>
+                <p class="field-hint">Registered in <code>LightClientRegistry</code>. Forge <strong>two conflicting 128-byte checkpoint headers</strong> at the identical <code>(subnetId, height)</code> with distinct <code>blockHash</code> values (`HeaderA.blockHash != HeaderB.blockHash`) where both QCs return <code>1</code> inside <code>0x67000C</code>.</p>
               </div>
 
               <div class="doc-section">
@@ -934,46 +960,46 @@
                   <h2>Account Cipher Targets (<code>0x0012</code>, <code>0x8000</code>..)</h2>
                   <span class="mono-meta">EUF-CMA / COLLISION</span>
                 </div>
-                <p class="field-hint">Registered in <code>CipherRegistry</code> (<code>0x670001</code>) and backed by <code>BountyVault</code> (<code>0x670002</code>). Your goal is to produce a valid signature forgery on the target challenge message/public key (or a hash collision witness) accepted by <code>0x67000C</code>.</p>
+                <p class="field-hint">Registered in <code>CipherRegistry</code> (<code>0x670001</code>) and backed by <code>BountyVault</code> (<code>0x670002</code>, min stake <code>10,000 BPQ</code>). Produce a valid signature forgery on the pinned target digest/public key (<code>SIG_EUF_CMA</code>) or distinct preimage pair <code>abi.encode(bytes m1, bytes m2)</code> (<code>HASH_COLLISION</code>).</p>
               </div>
             </div>
 
-            <h3 class="docs-h3">2. Front-Run-Proof Commit → Reveal Settlement</h3>
-            <p class="docs-body-p">If you broadcast a raw cryptographic forgery in plaintext to a public mempool, an MEV bot could copy your witness and steal the trophy. BunkerNet enforces a two-step <strong>Commit → Reveal</strong> flow (plus an optional 1-tx emergency halt):</p>
+            <h3 class="docs-h3" id="rt-commit-reveal">2. Anti-Frontrunning Commit → Reveal &amp; Reserved Break Lane</h3>
+            <p class="docs-body-p">Broadcasting a raw cryptographic forgery in plaintext to a public mempool would let MEV bots copy your witness. BunkerNet enforces a two-step <strong>Commit → Reveal</strong> protocol backed by a dedicated anti-censorship block budget:</p>
             <ol class="flow-rail docs-flow-3">
               <li>
                 <div class="concept-num">01 / SOLVE OFF-CHAIN</div>
-                <h3>Find Witness Locally</h3>
-                <p>Pull <code>/api/targets/{id}/bundle.json</code> and <code>verifier.bin</code>. Run your GPU solver or AI agent locally and verify via read-only <code>eth_call</code> to <code>0x67000C</code>.</p>
+                <h3>Verify Witness via <code>eth_call</code></h3>
+                <p>Pull <code>/api/targets/{id}/bundle.json</code> and <code>verifier.bin</code>. Solve locally and dry-run your witness against <code>0x67000C</code> via zero-cost <code>eth_call</code>.</p>
               </li>
               <li>
-                <div class="concept-num">02 / COMMIT HASH</div>
-                <h3>Lock Solver Attribution</h3>
-                <p>Submit <code>keccak256(schemeId, solverAddress, witness, secretSalt)</code> with a small refundable <code>BPQ</code> anti-spam bond. Nobody can see your witness or substitute their address.</p>
+                <div class="concept-num">02 / COMMIT + 100 BPQ BOND</div>
+                <h3>Bind Your Solver Address</h3>
+                <p>Submit <code>commitHash</code> binding your <code>solverAddress</code>, target ID, witness, and 32-byte <code>salt</code> (with a refundable <code>100 BPQ</code> anti-spam bond).</p>
               </li>
               <li>
-                <div class="concept-num">03 / REVEAL &amp; CLAIM</div>
-                <h3>Atomic Quarantine + Trophy</h3>
-                <p>After the short commit window, reveal <code>witness + secretSalt</code>. The Hub executes <code>0x67000C</code>, quarantines the broken target, refunds your bond, and transfers Trophy <code>BPQ-N</code> to you.</p>
+                <div class="concept-num">03 / REVEAL (24..1440 BLKS)</div>
+                <h3>Dedicated 50M Gas Break Lane</h3>
+                <p>Reveal after the delay window (24 blocks for account vaults; 2 blocks for chain fraud proofs). Hub reserves <code>50,000,000 gas/block</code> exclusively for break reveals so spam can never censor you.</p>
               </li>
             </ol>
 
-            <h3 class="docs-h3">3. How <code>BPQ-N</code> Trophies &amp; Off-Chain Sponsor Grants Work</h3>
+            <h3 class="docs-h3" id="rt-trophies">3. <code>BPQ-N</code> Trophies &amp; Off-Chain Sponsor Grants</h3>
             <div class="doc-section">
               <ul class="doc-list">
-                <li><strong>Strict Zero-Value Hub Isolation:</strong> BunkerNet Hub never custodies USD, USDC, or mainnet tokens, and native <code>BPQ</code> gas has zero monetary value.</li>
-                <li><strong>Verifiable On-Chain Proof-of-Kill:</strong> Each registered target is assigned a numbered trophy (for example, <code>BPQ-0</code> for the core reference vault, <code>BPQ-3</code> for Canary Chain <code>0x9004</code>, or <code>BPQ-21</code> for an external team's new lattice scheme). Winning a break transfers that trophy on-chain to your wallet.</li>
-                <li><strong>Sponsor Redemption:</strong> External project teams attach their own <code>redeemUrl</code> and grant rules (e.g., an off-chain USDC or mainnet token bounty). The winner signs a standard EIP-191 message proving ownership of the wallet holding <code>BPQ-N</code> + the Hub break tx hash to redeem directly on the sponsor's website.</li>
+                <li><strong>Zero-Value Hub Isolation:</strong> BunkerNet Hub never custodies USD, USDC, or mainnet tokens, and native <code>BPQ</code> gas has zero monetary value.</li>
+                <li><strong>Atomic Proof-of-Kill Receipt:</strong> Each target mints a unique numbered trophy (e.g. <code>BPQ-0</code> core reference vault, <code>BPQ-3</code> Canary Chain <code>0x9004</code>, or <code>BPQ-21</code> for an external team's lattice scheme). A valid reveal atomically quarantines the target and transfers <code>BPQ-N</code> to your solver wallet (or use 1-tx <code>submitFraudProof</code> emergency halt, which quarantines immediately and burns the stake to <code>0xdead</code>).</li>
+                <li><strong>EIP-191 Sponsor Settlement:</strong> External teams attach their own <code>redeemUrl</code> and bounty terms. Winners sign an EIP-191 ownership message from the wallet holding <code>BPQ-N</code> + the Hub reveal tx hash to claim off-chain USDC/token grants directly from the sponsor.</li>
               </ul>
             </div>
 
-            <h3 class="docs-h3">4. Try a Complete Red-Team Break in 30 Seconds</h3>
+            <h3 class="docs-h3" id="rt-quickstart">4. 30-Second Walkthrough: Breaking Canary <code>0x9004</code></h3>
             <div class="doc-section">
               <div class="panel-head">
-                <h2>Walkthrough: Forging Canary Consensus Target <code>0x9004</code></h2>
+                <h2>Inspect Target Bundle &amp; Forge Conflicting QCs</h2>
                 <button type="button" class="btn-ghost-sm" data-copy="docs-canary-code">Copy CLI</button>
               </div>
-              <p class="field-hint">Canary Chain <code>0x9004</code> intentionally uses an under-constrained toy quorum check so researchers and AI agents can test the full download → forge → commit → reveal pipeline in under a minute:</p>
+              <p class="field-hint">Every target exposes a standardized JSON bundle (<code>verifierBinUrl</code>, <code>committeeRoot</code> / <code>publicKey</code>, <code>witnessEncodingSpec</code>, and <code>aiAgentPrompt</code>). Try Canary Chain <code>0x9004</code> right now:</p>
               <pre id="docs-canary-code"># 1. Inspect the machine-readable target bundle &amp; witness layout
 curl -sL https://bunkerpq.ai/api/targets/0x9004/bundle.json | jq .
 
@@ -984,7 +1010,7 @@ curl -sL https://bunkerpq.ai/api/targets/0x9004/attack.py | python3</pre>
             <nav class="docs-pager" aria-label="Chapter pagination">
               <a class="docs-pager-btn" href="#docs-architecture">
                 <span class="mono-meta">PREVIOUS</span>
-                <strong>← 02 · Architecture &amp; Glossary</strong>
+                <strong>← 02 · Architecture &amp; PQ-ICM</strong>
               </a>
               <a class="docs-pager-btn is-next" href="#docs-bpq">
                 <span class="mono-meta">NEXT CHAPTER</span>
@@ -996,16 +1022,16 @@ curl -sL https://bunkerpq.ai/api/targets/0x9004/attack.py | python3</pre>
           <!-- CHAPTER 04: BPQ TEST FUEL & CLASSICAL ECC POUW -->
           <article class="docs-chapter" id="doc-chap-bpq" data-chapter-panel="bpq" hidden>
             <header class="docs-chap-head" id="bpq-fuel-docs">
-              <div class="kicker">CHAPTER 04 / ZERO-VALUE R&amp;D FUEL · 21M CEILING · CLASSICAL ECC EXTINCTION LADDER</div>
+              <div class="kicker">DOCS / PARTICIPATE · CHAPTER 04</div>
               <h2>How <code>BPQ</code> Test Fuel Works</h2>
               <p class="docs-lead">Developers need <code>BPQ</code> test gas on Chain 4691 to deploy verifiers, test smart accounts, and post refundable Commit-Reveal break bonds. Instead of gating the faucet behind annoying captchas or OAuth logins — which bots bypass and engineers hate — <code>BPQ</code> is minted exclusively via <strong>Proof-of-Useful-Work (PoUW)</strong>: running parallel Pollard's Rho walks that solve an ascending ladder of real classical elliptic curves (<code>ECC-48</code> → <code>secp128r1</code>).</p>
             </header>
 
-            <!-- GRAPHICAL CHART 1: 10-YEAR HALVING & SUPPLY CURVE -->
+            <h3 class="docs-h3" id="bpq-halving-chart">1. 10-Year Halving Release Curve (2026 → 2036 ECC Sunset)</h3>
             <div class="panel pareto-panel pouw-chart-panel">
               <div class="panel-head pareto-head">
                 <div>
-                  <h2>1. 21,000,000 BPQ Halving Release Curve (2026 → 2036 Classical ECC Sunset)</h2>
+                  <h2>21,000,000 BPQ Fixed R&amp;D Ceiling</h2>
                   <p class="field-hint">Zero-value R&amp;D test fuel (nothing sold or traded; block rewards disabled). <code>0.86%</code> (<code>180K BPQ</code>) seeds Day-1 vaults &amp; relayer; <code>99.14%</code> (<code>20.82M BPQ</code>) unlocks over 2-year halving eras (capped at <code>~14,260 BPQ/day</code> in Era 0 via a 24h leaky-bucket governor so it can never be flash-drained) tracking NIST IR 8547's 2030 deprecation and 2035 disallowance of classical ECDSA. Hover any era for exact numbers.</p>
                 </div>
                 <div class="pareto-legend" aria-label="Release curve legend">
@@ -1021,11 +1047,11 @@ curl -sL https://bunkerpq.ai/api/targets/0x9004/attack.py | python3</pre>
               </div>
             </div>
 
-            <!-- GRAPHICAL CHART 2: 10-RUNG CLASSICAL ECC EXTINCTION STAIRCASE -->
+            <h3 class="docs-h3" id="bpq-ecc-ladder">2. Classical ECC Extinction Staircase (ECC-48 → secp128r1)</h3>
             <div class="panel pareto-panel pouw-chart-panel">
               <div class="panel-head pareto-head">
                 <div>
-                  <h2>2. Classical ECC Extinction Staircase (ECC-48 → secp128r1 Progression)</h2>
+                  <h2>10-Rung HashToCurve Pollard's Rho Progression</h2>
                   <p class="field-hint">Target public keys use trustless <code>HashToCurve</code> seeds so nobody knows private key <code>d</code> beforehand. Everyone walks the same 32-branch Pollard's Rho graph; the moment two Distinguished Points collide, <code>d</code> is solved on-chain and the network steps up to the next curve (+4× to +8× harder per DP). Hover any rung (or click a solved rung for its Blockscout proof).</p>
                 </div>
                 <div class="pareto-legend" aria-label="ECC ladder legend">
@@ -1041,10 +1067,11 @@ curl -sL https://bunkerpq.ai/api/targets/0x9004/attack.py | python3</pre>
               </div>
             </div>
 
+            <h3 class="docs-h3" id="bpq-governance-cli">3. Governance Scope Boundary &amp; CLI / CUDA Workers</h3>
             <div class="docs-grid">
               <div class="doc-section">
                 <div class="panel-head">
-                  <h2>3. Scope Boundary: BPQ vs. BPQ-N</h2>
+                  <h2>Scope Boundary: BPQ vs. BPQ-N</h2>
                   <span class="mono-meta">HUB VS. PEER TEAMS</span>
                 </div>
                 <p class="field-hint">BunkerNet enforces a strict separation between Hub protocol fuel and external teams' connected chains or bounty programs:</p>
@@ -1057,7 +1084,7 @@ curl -sL https://bunkerpq.ai/api/targets/0x9004/attack.py | python3</pre>
 
               <div class="doc-section">
                 <div class="panel-head">
-                  <h2>4. Pollard's Rho Worker &amp; API</h2>
+                  <h2>Pollard's Rho Worker &amp; API</h2>
                   <button type="button" class="btn-ghost-sm" data-copy="pouw-doc-code">Copy CLI</button>
                 </div>
                 <p class="field-hint">Canonical branch rule: <code>j = ((x &gt;&gt; 16) ^ (x &gt;&gt; 29) ^ (x &gt;&gt; 41)) &amp; 31</code>. Walks &gt;131,072 steps attach <code>8,192</code>-step Fiat-Shamir Merkle spot-audit proofs verified in &lt;5 ms.</p>
@@ -1078,7 +1105,7 @@ curl -s https://bunkerpq.ai/api/pouw/status | jq .</pre>
             <nav class="docs-pager" aria-label="Chapter pagination">
               <a class="docs-pager-btn" href="#docs-redteam">
                 <span class="mono-meta">PREVIOUS</span>
-                <strong>← 03 · Red-Team &amp; BPQ-N Trophies</strong>
+                <strong>← 03 · Red-Team &amp; BPQ-N</strong>
               </a>
               <a class="docs-pager-btn is-next" href="#docs-connect">
                 <span class="mono-meta">NEXT CHAPTER</span>
@@ -1087,41 +1114,43 @@ curl -s https://bunkerpq.ai/api/pouw/status | jq .</pre>
             </nav>
           </article>
 
-          <!-- CHAPTER 05: CONNECT A CHAIN & RV64IM SDK -->
+          <!-- CHAPTER 05: CONNECT A CHAIN & SIDECAR SDK -->
           <article class="docs-chapter" id="doc-chap-connect" data-chapter-panel="connect" hidden>
             <header class="docs-chap-head">
-              <div class="kicker">CHAPTER 05 / BUILDER PLAYBOOK · UNIX SIDECAR · RV64IM VERIFIER</div>
-              <h2>Connect Your Chain or Plug In a Cipher</h2>
-              <p class="docs-lead">External cryptography teams can integrate at two levels: <strong>plug in an account signature verifier</strong> (takes ~5 minutes: compile your signature check to <code>riscv64im</code>, probe gas in <a class="docs-inline-link" href="#benchmarks">Benchmarks</a>, and register in <code>0x670001</code>) or <strong>connect a full sovereign peer chain</strong> running your own validators and consensus quorum.</p>
+              <div class="kicker">DOCS / BUILD &amp; SPEC · CHAPTER 05</div>
+              <h2>Connect a Chain or Plug In a Cipher</h2>
+              <p class="docs-lead">External cryptography teams can integrate at two distinct levels without waiting for a Hub hard fork: <strong>Track A (Connect a Sovereign Peer Chain)</strong> for full consensus &amp; quorum schemes, or <strong>Track B (Plug In an Account Cipher)</strong> for standalone signature or hash algorithms.</p>
             </header>
 
-            <div class="docs-grid">
-              <div class="doc-section doc-wide">
-                <div class="panel-head">
-                  <h2>1. Scaffold, Test, Run Sidecar, &amp; Register</h2>
-                  <button type="button" class="btn-ghost-sm" data-copy="cli-code">Copy Commands</button>
-                </div>
-                <p class="field-hint">Your custom cryptography runs in an isolated local sidecar process over a Unix socket — validator nodes never link untrusted crypto code in-process.</p>
-                <pre id="cli-code"># Build the CLI from the pqai branch
+            <h3 class="docs-h3" id="con-track-a">Track A: Connect a Sovereign Peer Chain (<code>bunkernet-cli</code>)</h3>
+            <div class="doc-section">
+              <div class="panel-head">
+                <h2>1. Scaffold, Self-Test, Launch Sidecar &amp; Register on Hub</h2>
+                <button type="button" class="btn-ghost-sm" data-copy="cli-code">Copy Commands</button>
+              </div>
+              <p class="field-hint"><code>bunkernet-cli init</code> generates a mode-<code>0600</code> committee seed, manifest, and flat <code>verify_qc.bin</code> RV64IM verifier; <code>bunkernet-cli test</code> validates both positive QC acceptance and negative byte-flip forgery rejection before touching the chain.</p>
+              <pre id="cli-code"># Build bunkernet-cli from the pqai branch
 git clone -b pqai https://github.com/iotexproject/iotex-core.git
 cd iotex-core &amp;&amp; go build -o bunkernet-cli ./tools/bunkernet-cli
 
-# Scaffold your chain plugin and test your verifier against the Hub sandbox locally
-./bunkernet-cli init --name my-chain --alg MyScheme
-./bunkernet-cli test --plugin compact-mq
+# 1. Scaffold keys, manifest &amp; verify_qc.bin + run local positive/negative self-test
+./bunkernet-cli init --name my-pq-chain --alg compactmq --out ./my-chain
+./bunkernet-cli test --alg compactmq --threshold 3 --committee 4
 
-# Start the isolated sidecar and connect your chain on the Hub
-./bunkernet-cli sidecar --plugin compact-mq --sock /tmp/bunkernet-sidecar.sock
-./bunkernet-cli register --rpc &lt;HUB_RPC_URL&gt; --registry &lt;REGISTRY_ADDR&gt; --plugin compact-mq
-./bunkernet-cli scorecard --rpc &lt;HUB_RPC_URL&gt; --registry &lt;REGISTRY_ADDR&gt;</pre>
-              </div>
+# 2. Start isolated Unix-socket crypto sidecar (mode 0600) &amp; register on Hub
+./bunkernet-cli sidecar --alg compactmq --keyfile ./my-chain/committee-seed.json --sock /tmp/my-chain.sock
+BUNKERNET_PRIVATE_KEY=0x... ./bunkernet-cli register --hub-rpc https://rpc.bunkerpq.ai --registry &lt;REGISTRY_ADDR&gt; --alg compactmq --name MyChain --keyfile ./my-chain/committee-seed.json
+./bunkernet-cli scorecard --hub-rpc https://rpc.bunkerpq.ai --registry &lt;REGISTRY_ADDR&gt;</pre>
+            </div>
 
+            <h3 class="docs-h3" id="con-sidecar-rpc">2. Language-Agnostic Sidecar Protocol (Go, Rust, C++, Python)</h3>
+            <div class="docs-grid">
               <div class="doc-section">
                 <div class="panel-head">
-                  <h2>2. Implement Four SDK Functions</h2>
-                  <button type="button" class="btn-ghost-sm" data-copy="sdk-code">Copy Interface</button>
+                  <h2>Go Plugin Interface</h2>
+                  <button type="button" class="btn-ghost-sm" data-copy="sdk-code">Copy Go</button>
                 </div>
-                <p class="field-hint">Write your scheme in Go (or serve the four JSON-RPC methods from Rust, C++, or Python over the sidecar socket).</p>
+                <p class="field-hint">If writing Go, implement these 4 methods and pass your struct to <code>subnet.StartSidecarServer(sockPath, plugin, keys)</code>:</p>
                 <pre id="sdk-code">type ConsensusCryptoPlugin interface {
     Info() PluginInfo
     KeyGen(seed []byte) (CommitteeKeys, error)
@@ -1133,48 +1162,28 @@ cd iotex-core &amp;&amp; go build -o bunkernet-cli ./tools/bunkernet-cli
 
               <div class="doc-section">
                 <div class="panel-head">
-                  <h2>3. Checkpoint Verifier Input Layout</h2>
-                  <button type="button" class="btn-ghost-sm" data-copy="qcframe-code">Copy Layout</button>
+                  <h2>Unix Socket JSON-RPC Wire Spec</h2>
+                  <button type="button" class="btn-ghost-sm" data-copy="sidecar-wire-code">Copy JSON-RPC</button>
                 </div>
-                <p class="field-hint">Compile your verifier to RISC-V (max 40 KB for single-tx upload). The Hub passes this fixed 128-byte header followed by your proof bytes.</p>
-                <pre id="qcframe-code">[0..32)    committeeRoot  // 32B validator committee commitment
-[32..36)   subnetId       // uint32 big-endian
-[36..44)   height         // uint64 big-endian
-[44..52)   round          // uint64 big-endian
-[52..84)   blockHash      // 32B block hash
-[84..116)  outboxRoot     // 32B depth-32 Merkle root
-[116..124) bitmap         // uint64 signer bitmask (up to 64 validators)
-[124..128) qcLen          // uint32 proof length (&lt;= 12,160 B)
-[128..)    qcBytes        // raw proof bytes; return 1 if valid, 0 if invalid</pre>
+                <p class="field-hint">Implementing in Rust, C++, or Python? Bind a mode-<code>0600</code> Unix domain socket and answer newline-delimited JSON requests:</p>
+                <pre id="sidecar-wire-code">// Request (1 JSON object per line over unix:///tmp/my-chain.sock)
+{"id":1,"method":"bunkernet_signVote","params":{"valIdx":0,"header":{...}}}
+{"id":2,"method":"bunkernet_aggregateQC","params":{"header":{...},"votes":{"0":"base64..."}}}
+{"id":3,"method":"bunkernet_verifyQC","params":{"header":{...},"qcBytes":"base64..."}}
+
+// Response
+{"id":3,"result":{"valid":true,"gasUsed":5361420}}</pre>
               </div>
+            </div>
 
-              <div class="doc-section doc-wide">
-                <div class="panel-head">
-                  <h2>4. Minimal <code>#![no_std]</code> Rust RV64IM Verifier Template</h2>
-                  <button type="button" class="btn-ghost-sm" data-copy="rust-code">Copy Rust</button>
-                </div>
-                <p class="field-hint">Compile with target <code>riscv64im-unknown-none-elf</code> (flat binary, 4-byte aligned) and return <code>1</code> when valid or <code>0</code> when invalid. You can test the compiled <code>.bin</code> immediately in the <a class="docs-inline-link" href="#benchmarks">Benchmarks</a> 5-second sandbox.</p>
-                <pre id="rust-code">#![no_std]
-#![no_main]
-
-use core::slice;
-
-#[unsafe(no_mangle)]
-pub extern "C" fn _start(frame_ptr: *const u8, frame_len: usize) -&gt; u32 {
-    if frame_len &lt; 32 { return 0; }
-    let frame = unsafe { slice::from_raw_parts(frame_ptr, frame_len) };
-    let u64le = |off: usize| u64::from_le_bytes(frame[off..off + 8].try_into().unwrap()) as usize;
-    let (sel, pk_len, msg_len, sig_len) = (u64le(0), u64le(8), u64le(16), u64le(24));
-    let total = 32usize.saturating_add(pk_len).saturating_add(msg_len).saturating_add(sig_len);
-    if sel != 1 || frame_len &lt; total { return 0; }
-    verify(&amp;frame[32..32 + pk_len], &amp;frame[32 + pk_len..32 + pk_len + msg_len], &amp;frame[32 + pk_len + msg_len..total])
-}
-
-fn verify(_pk: &amp;[u8], _msg: &amp;[u8], _sig: &amp;[u8]) -&gt; u32 { 0 }
-
-#[panic_handler]
-fn panic(_: &amp;core::panic::PanicInfo) -&gt; ! { loop {} }</pre>
-              </div>
+            <h3 class="docs-h3" id="con-track-b">Track B: Plug In an Account Signature Verifier &amp; PubKey Cache</h3>
+            <div class="doc-section">
+              <p class="field-hint">If you only designed a new signature or hash scheme (no custom consensus chain required), you can register it directly in <code>CipherRegistry</code> (<code>0x670001</code>) in three steps:</p>
+              <ul class="doc-list">
+                <li><strong>Step 1 — Benchmark in 5 Seconds:</strong> Compile your verifier to a flat <code>RV64IM</code> binary (see <a class="docs-inline-link" href="#docs-rv64im">Chapter 06</a> for the exact 32-byte input frame) and upload it in <a class="docs-inline-link" href="#benchmarks">Benchmarks</a> to measure cycle gas via read-only <code>eth_call</code>.</li>
+                <li><strong>Step 2 — Mandatory Positive &amp; Negative Self-Tests:</strong> Open <strong>+ Plug In Cipher</strong> in <a class="docs-inline-link" href="#ciphers">Red-Team Arena</a> (or call <code>0x670001</code> directly). Registration requires your binary to accept a valid signature <em>and</em> reject a mutated signature so trivial <code>return 1</code> binaries always revert.</li>
+                <li><strong>Step 3 — Content-Addressed <code>PubKey-ID</code> Cache:</strong> Post-quantum public keys can be kilobytes wide. Once registered, users can call <code>registerPubKey(schemeId, pubKey)</code> on <code>0x670001</code> once to cache the key under <code>keccak256("IOTEX_BUNKERNET_PUBKEY_V1" || uint16_be(schemeId) || pubKey)</code> and verify subsequent transactions by 32-byte <code>PubKeyID</code> instead of resending raw key bytes every tx.</li>
+              </ul>
             </div>
 
             <nav class="docs-pager" aria-label="Chapter pagination">
@@ -1182,21 +1191,152 @@ fn panic(_: &amp;core::panic::PanicInfo) -&gt; ! { loop {} }</pre>
                 <span class="mono-meta">PREVIOUS</span>
                 <strong>← 04 · BPQ Fuel &amp; ECC PoUW</strong>
               </a>
-              <a class="docs-pager-btn is-next" href="#docs-reference">
+              <a class="docs-pager-btn is-next" href="#docs-rv64im">
                 <span class="mono-meta">NEXT CHAPTER</span>
-                <strong>06 · RPC, Contracts &amp; APIs →</strong>
+                <strong>06 · RV64IM Sandbox Spec →</strong>
               </a>
             </nav>
           </article>
 
-          <!-- CHAPTER 06: RPC, CONTRACTS & APIS -->
+          <!-- CHAPTER 06: RV64IM SANDBOX & VERIFIER ABI SPECIFICATION -->
+          <article class="docs-chapter" id="doc-chap-rv64im" data-chapter-panel="rv64im" hidden>
+            <header class="docs-chap-head">
+              <div class="kicker">DOCS / BUILD &amp; SPEC · CHAPTER 06</div>
+              <h2>RV64IM Verifier Sandbox Spec (<code>0x67000C</code>)</h2>
+              <p class="docs-lead">Precompile <code>0x000000000000000000000000000000000067000C</code> executes flat 64-bit RISC-V (<code>RV64IM</code>: base integer + hardware multiply/divide, little-endian, no floating-point, no OS syscalls) verifier modules inside a zeroed <code>4 MiB</code> deterministic memory space with exact per-instruction gas metering.</p>
+            </header>
+
+            <h3 class="docs-h3" id="rv-memory-map">1. Memory Map, Entry Registers &amp; Exit Rule</h3>
+            <div class="docs-grid">
+              <div class="doc-section">
+                <div class="panel-head">
+                  <h2>4 MiB Flat Address Space</h2>
+                  <span class="mono-meta">0x000000 .. 0x400000</span>
+                </div>
+                <pre id="rv-memmap-code">0x001000 .. 0x021000  Code Region (max 128 KiB; 40 KiB single-tx)
+                      Entry PC = 0x1000 (4-byte aligned RV64IM)
+0x021000 .. 0x024000  Input Frame Region (max 12,288 bytes)
+0x024000 .. 0x400000  Scratch RAM &amp; Stack (~3.86 MiB, zeroed)
+                      Hash output [0x24000..0x24020) when sel=2</pre>
+              </div>
+
+              <div class="doc-section">
+                <div class="panel-head">
+                  <h2>Register ABI &amp; Gas Schedule</h2>
+                  <span class="mono-meta">DETERMINISTIC METERING</span>
+                </div>
+                <pre id="rv-regs-code">Initial Registers:
+  pc        = 0x001000   // first instruction of flat .bin
+  sp (x2)   = 0x400000   // stack grows downward
+  a0 (x10)  = 0x021000   // pointer to input frame
+  a1 (x11)  = frame_len  // exact input frame byte length
+  a2 (x12)  = 0x024000   // scratch / 32B hash digest buffer
+
+Exit Rule (ecall = 0x00000073):
+  a0 == 1 -&gt; VALID    |  a0 == 0 -&gt; INVALID  |  a0 &gt; 1 -&gt; TRAP
+
+Gas Schedule (25,000,000 max per call on BunkerNet):
+  Setup = 2,500 + ceil((codeLen + frameLen)/32) + 131,072
+  ALU / Branch / Mul = 1 gas | Load / Store = 2 gas | Div / Rem = 8 gas</pre>
+              </div>
+            </div>
+
+            <h3 class="docs-h3" id="rv-frame-layouts">2. Input Frame Wire Layouts (Account Cipher vs. Consensus QC)</h3>
+            <p class="docs-body-p">Note the distinction between the two callers of <code>0x67000C</code>: account verifiers receive a 32-byte little-endian length header, while peer-chain consensus verifiers receive the fixed 128-byte big-endian <code>CheckpointHeader</code>:</p>
+            <div class="docs-grid">
+              <div class="doc-section">
+                <div class="panel-head">
+                  <h2>Account Cipher Frame (<code>0x670001</code>)</h2>
+                  <button type="button" class="btn-ghost-sm" data-copy="acctframe-code">Copy Frame</button>
+                </div>
+                <p class="field-hint">32-byte little-endian header at <code>0x21000</code> followed immediately by concatenated payload slices (total &lt;= 12,288 B):</p>
+                <pre id="acctframe-code">[0..8)     selector   // uint64 LE: 1 = VerifySig, 2 = EvalHash
+[8..16)    pkLen      // uint64 LE: public key length in bytes
+[16..24)   msgLen     // uint64 LE: message / digest length
+[24..32)   sigLen     // uint64 LE: signature (or aux) length
+[32..)     pubKey[pkLen] || msg[msgLen] || sig[sigLen]</pre>
+              </div>
+
+              <div class="doc-section">
+                <div class="panel-head">
+                  <h2>Consensus QC Frame (<code>LightClientRegistry</code>)</h2>
+                  <button type="button" class="btn-ghost-sm" data-copy="qcframe-code">Copy Layout</button>
+                </div>
+                <p class="field-hint">128-byte big-endian <code>CheckpointHeader</code> followed by raw <code>qcBytes</code> (&lt;= 12,160 B):</p>
+                <pre id="qcframe-code">[0..32)    committeeRoot  // 32B validator committee commitment
+[32..36)   subnetId       // uint32 big-endian
+[36..44)   height         // uint64 big-endian
+[44..52)   round          // uint64 big-endian
+[52..84)   blockHash      // 32B block hash
+[84..116)  outboxRoot     // 32B depth-32 Merkle root
+[116..124) bitmap         // uint64 signer bitmask (up to 64 vals)
+[124..128) qcLen          // uint32 proof length (&lt;= 12,160 B)
+[128..)    qcBytes        // raw QC bytes; exit a0=1 valid, 0 invalid</pre>
+              </div>
+            </div>
+
+            <h3 class="docs-h3" id="rv-rust-template">3. Complete <code>#![no_std]</code> Rust Verifier Template</h3>
+            <div class="doc-section">
+              <div class="panel-head">
+                <h2>Compile to Flat <code>riscv64im-unknown-none-elf</code> Binary</h2>
+                <button type="button" class="btn-ghost-sm" data-copy="rust-code">Copy Rust</button>
+              </div>
+              <p class="field-hint">Link `.text` at `0x1000` (`llvm-objcopy -O binary verifier.elf verifier.bin`), terminate with `ecall` (`a0 = 0` or `1`), and test your `.bin` in 5 seconds in <a class="docs-inline-link" href="#benchmarks">Benchmarks</a>:</p>
+              <pre id="rust-code">#![no_std]
+#![no_main]
+
+use core::{arch::asm, slice};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn _start(frame_ptr: *const u8, frame_len: usize) -&gt; ! {
+    let verdict = run(frame_ptr, frame_len);
+    unsafe {
+        asm!("ecall", in("a0") verdict, options(noreturn));
+    }
+}
+
+fn run(frame_ptr: *const u8, frame_len: usize) -&gt; usize {
+    if frame_len &lt; 32 { return 0; }
+    let frame = unsafe { slice::from_raw_parts(frame_ptr, frame_len) };
+    let u64le = |o: usize| u64::from_le_bytes(frame[o..o + 8].try_into().unwrap()) as usize;
+    let (sel, pk_len, msg_len, sig_len) = (u64le(0), u64le(8), u64le(16), u64le(24));
+    let end = 32usize.saturating_add(pk_len).saturating_add(msg_len).saturating_add(sig_len);
+    if sel != 1 || frame_len != end { return 0; }
+    let pk  = &amp;frame[32..32 + pk_len];
+    let msg = &amp;frame[32 + pk_len..32 + pk_len + msg_len];
+    let sig = &amp;frame[32 + pk_len + msg_len..end];
+    usize::from(verify_pq_sig(pk, msg, sig))
+}
+
+fn verify_pq_sig(_pk: &amp;[u8], _msg: &amp;[u8], _sig: &amp;[u8]) -&gt; bool { false }
+
+#[panic_handler]
+fn panic(_: &amp;core::panic::PanicInfo) -&gt; ! {
+    unsafe { asm!("ecall", in("a0") 0usize, options(noreturn)) }
+}</pre>
+            </div>
+
+            <nav class="docs-pager" aria-label="Chapter pagination">
+              <a class="docs-pager-btn" href="#docs-connect">
+                <span class="mono-meta">PREVIOUS</span>
+                <strong>← 05 · Connect a Chain &amp; SDK</strong>
+              </a>
+              <a class="docs-pager-btn is-next" href="#docs-reference">
+                <span class="mono-meta">NEXT CHAPTER</span>
+                <strong>07 · RPC, Contracts &amp; FAQ →</strong>
+              </a>
+            </nav>
+          </article>
+
+          <!-- CHAPTER 07: RPC, CONTRACTS & ARCHITECTURAL FAQ -->
           <article class="docs-chapter" id="doc-chap-reference" data-chapter-panel="reference" hidden>
             <header class="docs-chap-head">
-              <div class="kicker">CHAPTER 06 / NETWORK ENDPOINTS · PRECOMPILES · FOUNDRY &amp; VIEM</div>
-              <h2>RPC Endpoints, Contracts &amp; Agent APIs</h2>
+              <div class="kicker">DOCS / BUILD &amp; SPEC · CHAPTER 07</div>
+              <h2>RPC Endpoints, Contracts &amp; FAQ</h2>
               <p class="docs-lead">BunkerNet Hub (<code>Chain ID 4691</code>) and its reference connected chains speak standard Ethereum JSON-RPC alongside machine-readable REST endpoints designed for autonomous red-team and benchmarking scripts.</p>
             </header>
 
+            <h3 class="docs-h3" id="ref-endpoints">1. Live Endpoints &amp; Core Contract Addresses</h3>
             <div class="docs-grid">
               <div class="doc-section">
                 <div class="panel-head">
@@ -1245,17 +1385,17 @@ fn panic(_: &amp;core::panic::PanicInfo) -&gt; ! { loop {} }</pre>
                       <tr>
                         <td>Cipher Registry</td>
                         <td class="mono">0x0000...670001</td>
-                        <td>Registers account verifiers &amp; public keys</td>
+                        <td>Registers verifiers &amp; PubKey-ID cache</td>
                       </tr>
                       <tr>
                         <td>Bounty Vaults</td>
                         <td class="mono">0x0000...670002</td>
-                        <td>Adjudicates break proofs &amp; BPQ-N trophies</td>
+                        <td>Adjudicates breaks &amp; BPQ-N trophies</td>
                       </tr>
                       <tr>
                         <td>RISC-V Sandbox</td>
                         <td class="mono">0x0000...67000C</td>
-                        <td>Deterministic RV64IM verifier execution</td>
+                        <td>Deterministic RV64IM verifier VM</td>
                       </tr>
                     </tbody>
                   </table>
@@ -1265,10 +1405,13 @@ fn panic(_: &amp;core::panic::PanicInfo) -&gt; ! { loop {} }</pre>
                   <li><strong>Peer chain contract:</strong> <code>SubnetInboxOutbox</code> (outbox Merkle tree &amp; single Hub anchor verifier).</li>
                 </ul>
               </div>
+            </div>
 
-              <div class="doc-section doc-wide">
+            <h3 class="docs-h3" id="ref-tooling">2. Foundry, <code>viem</code> &amp; Local 3-Chain E2E Harness</h3>
+            <div class="docs-grid">
+              <div class="doc-section">
                 <div class="panel-head">
-                  <h2>Foundry (<code>cast</code>) &amp; <code>viem</code> Quick-Check</h2>
+                  <h2>Foundry (<code>cast</code>) &amp; <code>viem</code></h2>
                   <div class="btn-row-tight">
                     <button type="button" class="btn-ghost-sm" data-copy="foundry-code">Copy cast</button>
                     <button type="button" class="btn-ghost-sm" data-copy="viem-code">Copy viem</button>
@@ -1289,26 +1432,70 @@ export const bunkernet = defineChain({
 const client = createPublicClient({ chain: bunkernet, transport: http() });</pre>
               </div>
 
-              <div class="doc-section doc-wide">
+              <div class="doc-section">
                 <div class="panel-head">
-                  <h2>Run the Full 3-Chain Hub + Peer Chains Stack Locally</h2>
+                  <h2>Local 3-Chain Go E2E Test</h2>
                   <button type="button" class="btn-ghost-sm" data-copy="node-code">Copy Command</button>
                 </div>
-                <p class="field-hint">Starts a local Hub and two peer chains with isolated sidecars, runs cross-chain cross-cipher transfers, and triggers a live fraud-proof quarantine.</p>
-                <pre id="node-code">go test -v -count=1 -timeout 2m ./e2etest -run TestBunkerNetHubAndSubnetsLiveE2E</pre>
+                <p class="field-hint">Spins up a local Hub + two peer chains with Unix sidecars, executes cross-chain cross-cipher transfers, and triggers an automated fraud-proof quarantine:</p>
+                <pre id="node-code">go test -v -count=1 -timeout 2m ./e2etest \
+  -run TestBunkerNetHubAndSubnetsLiveE2E</pre>
               </div>
             </div>
 
+            <h3 class="docs-h3" id="ref-faq">3. Architectural &amp; Security FAQ</h3>
+            <div class="docs-faq-list">
+              <details class="docs-faq-item" open>
+                <summary>Does <code>BPQ</code> have any monetary value, or is BunkerNet a commercial token launch?</summary>
+                <p>No. BunkerNet is strictly a zero-value post-quantum R&amp;D proving network completely isolated from production mainnets. <code>BPQ</code> is never sold, listed, or traded — it exists solely as Sybil-resistant gas and refundable break-bond fuel minted by solving classical elliptic curves via Pollard's Rho.</p>
+              </details>
+
+              <details class="docs-faq-item">
+                <summary>Why execute custom verifiers in <code>RV64IM</code> (<code>0x67000C</code>) instead of Solidity EVM bytecode or WASM?</summary>
+                <p>Post-quantum primitives (SHAKE/SHA-2 permutations, NTT polynomial arithmetic, GF(256) linear algebra, bit-sliced hash trees) suffer 50×–300× overhead in 256-bit EVM words, while full WASM specifications carry complex non-determinism surface area. <code>RV64IM</code> has ~45 integer instructions, compiles cleanly from `#![no_std]` Rust or C, and allows deterministic 1-cycle-per-instruction metering.</p>
+              </details>
+
+              <details class="docs-faq-item">
+                <summary>What stops someone from uploading a fake verifier that always returns <code>1</code> (valid) and draining the bridge?</summary>
+                <p>Two independent defenses: first, registration runs mandatory positive <em>and</em> negative self-tests (mutated signatures/QCs must return <code>0</code>, otherwise registration reverts); second, <code>SubnetEscrowRouter</code> enforces a strict per-chain escrow firewall — Chain X can never move a single wei more than Chain X itself deposited, and anyone can submit two conflicting headers at the same height to quarantine a broken verifier in one transaction and claim its <code>BPQ-N</code> trophy.</p>
+              </details>
+
+              <details class="docs-faq-item">
+                <summary>Why use Pollard's Rho on classical elliptic curves (<code>ECC-48</code> → <code>secp128r1</code>) for the faucet?</summary>
+                <p>Plain faucets get drained by bots, captchas break CLI/agent workflows, and raw SHA-256 hashcash wastes electricity on throwaway hashes. Parallel Pollard's Rho Distinguished Points let a browser mint starter gas in ~1 second while aggregating spare CPU/GPU cycles from the community to publicly solve real classical discrete-log milestones on-chain.</p>
+              </details>
+
+              <details class="docs-faq-item">
+                <summary>How can an external team offer a real $10,000 USDC bounty if BunkerNet Hub holds zero monetary value?</summary>
+                <p>When an external team connects a chain or registers a cipher, the Hub assigns an on-chain trophy (e.g. <code>BPQ-21</code>) and records the team's external <code>redeemUrl</code>. If a researcher breaks the scheme, the Hub deterministically verifies the witness in <code>0x67000C</code> and transfers <code>BPQ-21</code> to the breaker. The breaker signs an EIP-191 ownership proof with that wallet on the team's portal to collect the off-chain grant — giving cryptographic certainty of the break without the Hub ever custodying funds.</p>
+              </details>
+            </div>
+
             <nav class="docs-pager" aria-label="Chapter pagination">
-              <a class="docs-pager-btn" href="#docs-connect">
+              <a class="docs-pager-btn" href="#docs-rv64im">
                 <span class="mono-meta">PREVIOUS</span>
-                <strong>← 05 · Connect a Chain &amp; SDK</strong>
+                <strong>← 06 · RV64IM Sandbox Spec</strong>
               </a>
               <span></span>
             </nav>
           </article>
 
         </div>
+
+        <!-- COLUMN 3: STICKY RIGHT "ON THIS PAGE" OUTLINE -->
+        <aside class="docs-toc" aria-label="On this page">
+          <div class="docs-toc-inner">
+            <div class="docs-nav-label">ON THIS PAGE</div>
+            <nav id="docs-on-this-page" class="docs-toc-list"></nav>
+
+            <div class="docs-toc-meta">
+              <div class="docs-nav-label">RESOURCES</div>
+              <a class="docs-quick-link" href="https://github.com/iotexproject/iotex-core/tree/pqai" target="_blank" rel="noopener">GitHub (pqai branch) ↗</a>
+              <a class="docs-quick-link" href="https://explorer.bunkerpq.ai" target="_blank" rel="noopener">Blockscout Explorer ↗</a>
+              <a class="docs-quick-link" href="/api/network" target="_blank" rel="noopener">Live /api/network JSON ↗</a>
+            </div>
+          </div>
+        </aside>
       </div>
     </section>
   </main>
