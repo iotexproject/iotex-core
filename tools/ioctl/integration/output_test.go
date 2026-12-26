@@ -1,6 +1,12 @@
+// Copyright (c) 2026 IoTeX Foundation
+// This source code is provided 'as is' and no warranties are given as to title or non-infringement, merchantability
+// or fitness for purpose and, to the extent permitted by law, all liability for your use of the code is disclaimed.
+// This source code is governed by Apache License 2.0 that can be found in the LICENSE file.
+
 package integration
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -23,7 +29,8 @@ func TestJSONOutput(t *testing.T) {
 		fail bool
 	}{
 		{"first run", []string{"alias", "list"}, false},
-		{"version", []string{"version", "--quiet"}, false},
+		{"version", []string{"version"}, false},
+		{"quiet version", []string{"version", "--quiet"}, false},
 		{"invalid address", []string{"alias", "set", "example", "invalid"}, true},
 		{"zero amount", []string{"action", "claim", "--amount", "0"}, true},
 		{"explicit reset", []string{"config", "reset"}, false},
@@ -31,7 +38,10 @@ func TestJSONOutput(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := exec.Command(binary, append(tc.args, "-o", "json")...)
 			cmd.Env = append(os.Environ(), "HOME="+t.TempDir())
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
 			out, err := cmd.Output()
+			require.Empty(t, stderr.String())
 			var result struct {
 				Type    string          `json:"messageType"`
 				Message json.RawMessage `json:"message"`
@@ -46,7 +56,7 @@ func TestJSONOutput(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, "result", result.Type)
 			switch tc.name {
-			case "version":
+			case "version", "quiet version":
 				var version struct {
 					StandaloneVersion string `json:"standaloneVersion"`
 				}
@@ -55,6 +65,25 @@ func TestJSONOutput(t *testing.T) {
 			case "explicit reset":
 				require.JSONEq(t, `"Config set to default values"`, string(result.Message))
 			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"text error", []string{"alias", "set", "example", "invalid"}, "invalid address"},
+		{"unknown flag", []string{"version", "-o", "json", "--bad-flag"}, "unknown flag"},
+		{"unknown command", []string{"-o", "json", "bad-command"}, "unknown command"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command(binary, tc.args...)
+			cmd.Env = append(os.Environ(), "HOME="+t.TempDir())
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			require.Error(t, cmd.Run())
+			require.Contains(t, stderr.String(), tc.want)
 		})
 	}
 }

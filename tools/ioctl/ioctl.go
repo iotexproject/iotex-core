@@ -9,11 +9,12 @@ import (
 	"os"
 
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd"
+	"github.com/iotexproject/iotex-core/v2/ioctl/output"
 )
 
 func main() {
 	rootCmd := cmd.NewIoctl()
-	if err := rootCmd.Execute(); err != nil {
+	if err := output.Execute(rootCmd); err != nil {
 		os.Exit(1)
 	}
 }

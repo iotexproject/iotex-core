@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"log"
 	"strings"
+
+	"github.com/spf13/cobra"
 )
 
 // Format is the target of output-format flag
@@ -232,6 +234,20 @@ func NewError(code ErrorCode, info string, pre error) error {
 	return message
 }
 
+// Execute scopes the CLI's output settings to one Cobra invocation.
+func Execute(root *cobra.Command) error {
+	previous := activeRoot
+	silent, usage := root.SilenceErrors, root.SilenceUsage
+	activeRoot = root
+	defer func() {
+		activeRoot = previous
+		root.SilenceErrors, root.SilenceUsage = silent, usage
+	}()
+	return root.Execute()
+}
+
+var activeRoot *cobra.Command
+
 // PrintError emits a formatted error and preserves the command's failure status.
 func PrintError(err error) error {
 	if err == nil || Format == "" {
@@ -239,7 +255,14 @@ func PrintError(err error) error {
 	}
 	newErr := NewError(0, "", err)
 	message := newErr.(ErrorMessage)
-	fmt.Println(message.String())
+	if _, writeErr := fmt.Println(message.String()); writeErr != nil {
+		return fmt.Errorf("%w (failed to write formatted error: %w)", err, writeErr)
+	}
+	// Cobra must still report errors that never reach PrintError, such as bad flags.
+	if activeRoot != nil {
+		activeRoot.SilenceErrors = true
+		activeRoot.SilenceUsage = true
+	}
 	return err
 }
 

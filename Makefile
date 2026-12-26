@@ -153,10 +153,10 @@ fuzz-short:
 		go test -run='^$$' -fuzz="^$$name$$" -fuzztime=$(FUZZTIME) $$pkg || exit 1; \
 	done
 
+# The CLI is built by a subprocess, so its sources are outside the test cache key.
 .PHONY: test-unit
 test-unit: fmt
 	@echo "Running unit tests with race detector..."
-	# The CLI is built by a subprocess, so its sources are outside the test cache key.
 	@$(GOTEST) -gcflags="all=-N -l" -short -race -count=1 ./tools/ioctl/integration
 	@$(GOTEST) -gcflags="all=-N -l" -short -race ${TEST_PKGS_NO_E2E}
 
