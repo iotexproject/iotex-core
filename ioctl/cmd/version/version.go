@@ -8,6 +8,7 @@ package version
 import (
 	_ "embed" // embed ioctl standalone version file
 	"fmt"
+	"strings"
 
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/spf13/cobra"
@@ -48,8 +49,9 @@ var VersionCmd = &cobra.Command{
 }
 
 type versionMessage struct {
-	Object      string                 `json:"object"`
-	VersionInfo *iotextypes.ServerMeta `json:"versionInfo"`
+	Object            string                 `json:"object"`
+	StandaloneVersion string                 `json:"standaloneVersion"`
+	VersionInfo       *iotextypes.ServerMeta `json:"versionInfo"`
 }
 
 func init() {
@@ -60,11 +62,10 @@ func init() {
 }
 
 func version() error {
-	fmt.Printf("Version: %s\n\n", _ioctlStandaloneVersion)
-
 	message := versionMessage{}
 
 	message.Object = "Build Info"
+	message.StandaloneVersion = strings.TrimSpace(_ioctlStandaloneVersion)
 	message.VersionInfo = &iotextypes.ServerMeta{
 		PackageVersion:  ver.PackageVersion,
 		PackageCommitID: ver.PackageCommitID,
@@ -78,7 +79,7 @@ func version() error {
 
 func (m *versionMessage) String() string {
 	if output.Format == "" {
-		return fmt.Sprintf("%s:\n%+v\n", m.Object, m.VersionInfo)
+		return fmt.Sprintf("Version: %s\n\n%s:\n%+v\n", m.StandaloneVersion, m.Object, m.VersionInfo)
 	}
 	return output.FormatString(output.Result, m)
 }
