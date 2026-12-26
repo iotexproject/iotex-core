@@ -142,7 +142,7 @@ func ParseScheme(name string) (SchemeSpec, error) {
 	}
 	return SchemeSpec{}, fmt.Errorf(
 		"unsupported signature scheme %q (supported: %s)",
-		name,
+		clip(name, 64),
 		strings.Join(SupportedSchemeNames(), ", "),
 	)
 }
@@ -310,4 +310,12 @@ func (s SchemeSpec) PublicKeyFromPrivate(priv []byte) ([]byte, error) {
 		return nil, err
 	}
 	return sk.PublicKey().MarshalBinary()
+}
+
+// clip shortens s to at most n bytes so errors never echo large inputs.
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n] + "..."
 }

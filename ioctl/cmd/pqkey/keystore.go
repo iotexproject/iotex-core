@@ -45,6 +45,14 @@ const (
 	aesKeyBytes     = 32
 	gcmNonceBytes   = 12
 	gcmMinTagBytes  = 16
+
+	// A keyfile holds a hex public key (<= 3,904 chars for ML-DSA-65), a hex
+	// private-key ciphertext (<= ~8.1 KiB) and a few short fields, so 64 KiB
+	// is a generous ceiling. A hex public-key file holds one key.
+	maxKeyFileBytes    = 64 << 10
+	maxPubKeyFileBytes = 8 << 10
+	// A password file holds one passphrase.
+	maxPasswordFileBytes = 4 << 10
 )
 
 // ScryptConfig configures the scrypt KDF work factor.
@@ -201,12 +209,22 @@ func encryptKeyBytes(spec SchemeSpec, pubBytes, privBytes []byte, password strin
 	}, nil
 }
 
+// jsonShapeError describes a keyfile JSON failure without echoing any of the
+// input: encoding/json errors can quote values from the file.
+func jsonShapeError(err error) error {
+	var syn *json.SyntaxError
+	if errors.As(err, &syn) {
+		return fmt.Errorf("failed to parse keyfile JSON: syntax error at byte offset %d", syn.Offset)
+	}
+	return errors.New("failed to parse keyfile JSON: unexpected structure or field type")
+}
+
 // ParseKeyFile parses and validates the public metadata of a serialized keyfile
 // JSON payload. It returns the keyfile, its scheme and its encoded public key.
 func ParseKeyFile(data []byte) (*KeyFile, SchemeSpec, []byte, error) {
 	var kf KeyFile
 	if err := json.Unmarshal(data, &kf); err != nil {
-		return nil, SchemeSpec{}, nil, fmt.Errorf("failed to parse keyfile JSON: %w", err)
+		return nil, SchemeSpec{}, nil, jsonShapeError(err)
 	}
 
 	spec, pubBytes, err := ValidateKeyFilePublic(&kf)
@@ -216,9 +234,53 @@ func ParseKeyFile(data []byte) (*KeyFile, SchemeSpec, []byte, error) {
 	return &kf, spec, pubBytes, nil
 }
 
+// readBoundedFile reads at most limit bytes from path. Only regular files and
+// named pipes are accepted: the pipe case keeps single-pass input such as
+// process substitution working. Directories, devices and sockets are rejected
+// before any read, and an input larger than limit is rejected without being
+// buffered beyond limit+1 bytes. Errors never include file content.
+func readBoundedFile(path string, limit int64) ([]byte, error) {
+	clean := filepath.Clean(path)
+	if info, err := os.Stat(clean); err == nil {
+		if err := checkInputMode(info.Mode()); err != nil {
+			return nil, err
+		}
+	}
+	f, err := os.Open(clean)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if err := checkInputMode(info.Mode()); err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("file exceeds the %d byte limit", limit)
+	}
+	return data, nil
+}
+
+func checkInputMode(m os.FileMode) error {
+	switch {
+	case m.IsDir():
+		return errors.New("path is a directory, not a regular file")
+	case !m.IsRegular() && m&os.ModeNamedPipe == 0:
+		return errors.New("not a regular file (devices and sockets are not accepted)")
+	}
+	return nil
+}
+
 // ReadKeyFile loads and validates the public metadata of a keyfile without decrypting it.
 func ReadKeyFile(path string) (*KeyFile, SchemeSpec, []byte, error) {
-	data, err := os.ReadFile(filepath.Clean(path))
+	data, err := readBoundedFile(path, maxKeyFileBytes)
 	if err != nil {
 		return nil, SchemeSpec{}, nil, fmt.Errorf("failed to read keyfile %q: %w", path, err)
 	}
@@ -236,7 +298,7 @@ func ValidateKeyFilePublic(kf *KeyFile) (SchemeSpec, []byte, error) {
 		return SchemeSpec{}, nil, err
 	}
 	if kf.Scheme != spec.Name {
-		return SchemeSpec{}, nil, fmt.Errorf("non-canonical scheme name %q (expected %q)", kf.Scheme, spec.Name)
+		return SchemeSpec{}, nil, fmt.Errorf("non-canonical scheme name (expected %q)", spec.Name)
 	}
 
 	pubBytes, err := decodeHexString(kf.PublicKey)
@@ -275,8 +337,8 @@ func DecryptPrivateKey(kf *KeyFile, password string) (SchemeSpec, []byte, []byte
 	}
 	if kf.Crypto.KDF != kdfScrypt || kf.Crypto.Cipher != cipherAESGCM {
 		return SchemeSpec{}, nil, nil, fmt.Errorf(
-			"unsupported keyfile crypto parameters (kdf=%q, cipher=%q)",
-			kf.Crypto.KDF, kf.Crypto.Cipher,
+			"unsupported keyfile crypto parameters (expected %s / %s)",
+			kdfScrypt, cipherAESGCM,
 		)
 	}
 	if err := validateScryptParams(kf.Crypto.KDFParams.N, kf.Crypto.KDFParams.R, kf.Crypto.KDFParams.P); err != nil {
@@ -458,9 +520,9 @@ func readPassword(
 	promptFn func() (string, error),
 ) (string, error) {
 	if passwordFile != "" {
-		raw, err := os.ReadFile(filepath.Clean(passwordFile))
+		raw, err := readBoundedFile(passwordFile, maxPasswordFileBytes)
 		if err != nil {
-			return "", output.NewError(output.ReadFileError, "failed to read password file", err)
+			return "", output.NewError(output.ReadFileError, fmt.Sprintf("failed to read password file: %v", err), nil)
 		}
 		defer clear(raw)
 		pw := trimSingleTrailingNewline(string(raw))

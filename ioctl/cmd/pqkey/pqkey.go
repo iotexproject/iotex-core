@@ -15,7 +15,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/spf13/cobra"
 
@@ -120,7 +122,7 @@ func resolveSchemeFlag(cmd *cobra.Command, scheme, alg string) (string, error) {
 		if sErr != nil || aErr != nil || s.Name != a.Name {
 			return "", output.NewError(
 				output.FlagError,
-				fmt.Sprintf("--scheme %q and --alg %q do not name the same scheme", scheme, alg),
+				fmt.Sprintf("--scheme %q and --alg %q do not name the same scheme", clip(scheme, 64), clip(alg, 64)),
 				nil,
 			)
 		}
@@ -272,28 +274,60 @@ type inspectResult struct {
 	PublicKey         string `json:"public_key"`
 	FingerprintSHA256 string `json:"fingerprint_sha256"`
 	FingerprintSHA512 string `json:"fingerprint_sha512"`
-	KDF               string `json:"kdf"`
-	Cipher            string `json:"cipher"`
-	PrivateVerified   *bool  `json:"private_verified,omitempty"`
+	// Keccak256Pubkey is keccak256(pk): IIP-66 authKeyHash, issue #5122 wording.
+	Keccak256Pubkey string `json:"keccak256_pubkey"`
+	// KeyHash is keccak256(uint16_be(algID) || keccak256(pk)): IIP-64 keyHash.
+	// Empty for schemes without an IIP-64 algorithm ID.
+	KeyHash         string `json:"key_hash,omitempty"`
+	KDF             string `json:"kdf,omitempty"`
+	Cipher          string `json:"cipher,omitempty"`
+	PrivateVerified *bool  `json:"private_verified,omitempty"`
 
 	label       string
 	description string
+	fromPubKey  bool // input was a raw public-key file, not a keyfile
+}
+
+// printablePath returns p, or its quoted form when it contains control or
+// non-printable characters that could forge terminal output.
+func printablePath(p string) string {
+	for _, r := range p {
+		if !unicode.IsPrint(r) {
+			return strconv.QuoteToASCII(p)
+		}
+	}
+	return p
 }
 
 func (m *inspectResult) String() string {
 	if output.Format != "" {
 		return output.FormatString(output.Result, m)
 	}
+	title := "Keyfile"
+	if m.fromPubKey {
+		title = "Public Key"
+	}
 	lines := []string{
-		m.label + " Keyfile",
-		fmt.Sprintf("  File:                %s", m.Path),
+		m.label + " " + title,
+		fmt.Sprintf("  File:                %s", printablePath(m.Path)),
 		fmt.Sprintf("  Scheme:              %s (NIST Category %d, %s)", m.Scheme, m.SecurityCategory, m.description),
+		fmt.Sprintf("  Algorithm ID:        %s (IIP-64)", algIDOrNone(m.AlgID)),
 		fmt.Sprintf("  Parameter Sizes:     public=%d B, private=%d B, signature=%d B",
 			m.PublicKeyBytes, m.PrivateKeyBytes, m.SignatureBytes),
 		fmt.Sprintf("  Public Key:          %s", m.PublicKey),
 		fmt.Sprintf("  SHA-256 Fingerprint: %s", m.FingerprintSHA256),
 		fmt.Sprintf("  SHA-512 Fingerprint: %s", m.FingerprintSHA512),
-		fmt.Sprintf("  Encryption:          %s / %s", m.KDF, m.Cipher),
+		fmt.Sprintf("  keccak256(pubkey):   %s", m.Keccak256Pubkey),
+		"                       = keccak256(pk); IIP-66 authKeyHash, issue #5122 (iips@" + iipsRefCommit + ")",
+	}
+	if m.KeyHash != "" {
+		lines = append(lines,
+			fmt.Sprintf("  IIP-64 keyHash:      %s", m.KeyHash),
+			"                       = keccak256(uint16_be(algID) || keccak256(pk)); IIP-64 (iips@"+iipsRefCommit+")",
+		)
+	}
+	if m.KDF != "" {
+		lines = append(lines, fmt.Sprintf("  Encryption:          %s / %s", m.KDF, m.Cipher))
 	}
 	if m.PrivateVerified != nil {
 		lines = append(lines, fmt.Sprintf("  Private Key Check:   verified=%t", *m.PrivateVerified))
@@ -301,21 +335,60 @@ func (m *inspectResult) String() string {
 	return strings.Join(lines, "\n")
 }
 
+// describeCrypto summarises the keyfile encryption for display. Only the
+// recognised fixed names and validated scrypt cost parameters are shown; any
+// other value from the file is reported as "unrecognized" and never echoed.
+func describeCrypto(kf *KeyFile) (kdf, cipher string) {
+	kdf, cipher = "unrecognized", "unrecognized"
+	p := kf.Crypto.KDFParams
+	if kf.Crypto.KDF == kdfScrypt && validateScryptParams(p.N, p.R, p.P) == nil {
+		kdf = fmt.Sprintf("%s (N=%d, r=%d, p=%d)", kdfScrypt, p.N, p.R, p.P)
+	}
+	if kf.Crypto.Cipher == cipherAESGCM {
+		cipher = cipherAESGCM
+	}
+	return kdf, cipher
+}
+
+func algIDOrNone(id string) string {
+	if id == "" {
+		return "none"
+	}
+	return id
+}
+
 func newInspectCmd(opts cmdOptions) *cobra.Command {
 	var (
 		verifyPrivate bool
 		passwordFile  string
+		pubKeyFile    string
+		schemeName    string
+		algName       string
 	)
 
 	cmd := &cobra.Command{
-		Use:   "inspect <keyfile.json> [--verify-private] [--password-file <file>]",
+		Use: "inspect (<keyfile.json> | --pubkey-file <pub.hex> --scheme <scheme>) [--verify-private] [--password-file <file>]",
+		Long: "Inspect an offline keyfile or a raw public key without decrypting anything.\n\n" +
+			"Only the public fields of a keyfile are read; no password is needed unless --verify-private is given.\n" +
+			"A --pubkey-file holds one hex-encoded public key (optional 0x prefix) and needs --scheme, because the\n" +
+			"key bytes alone do not identify the algorithm. Inputs must be regular files (or a named pipe) and are\n" +
+			"size-limited.",
 		Short: config.TranslateInLang(_inspectCmdShorts, config.UILanguage),
-		Args:  cobra.ExactArgs(1),
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cmd.SilenceUsage = true
-			return handleCmdError(cmd, runInspect(cmd, opts, args[0], verifyPrivate, passwordFile))
+			name, err := resolveSchemeFlag(cmd, schemeName, algName)
+			if err != nil {
+				return handleCmdError(cmd, err)
+			}
+			return handleCmdError(cmd, runInspect(cmd, opts, args, pubKeyFile, name, verifyPrivate, passwordFile))
 		},
 	}
+
+	cmd.Flags().StringVar(&pubKeyFile, "pubkey-file", "",
+		"file containing a hex-encoded public key to inspect (requires --scheme)")
+	cmd.Flags().StringVar(&schemeName, "scheme", "", schemeFlagUsage("signature scheme of --pubkey-file"))
+	cmd.Flags().StringVar(&algName, "alg", "", "alias of --scheme")
 
 	cmd.Flags().BoolVar(&verifyPrivate, "verify-private", false,
 		"decrypt the private key and verify cryptographic consistency with the public key")
@@ -325,15 +398,78 @@ func newInspectCmd(opts cmdOptions) *cobra.Command {
 	return cmd
 }
 
-func runInspect(cmd *cobra.Command, opts cmdOptions, path string, verifyPrivate bool, passwordFile string) error {
-	kf, spec, pubBytes, err := ReadKeyFile(path)
+// readPubKeyFile loads a hex-encoded raw public key for the given scheme.
+func readPubKeyFile(path, schemeName string) (SchemeSpec, []byte, error) {
+	if schemeName == "" {
+		return SchemeSpec{}, nil, output.NewError(output.FlagError, "--pubkey-file requires --scheme", nil)
+	}
+	spec, err := ParseScheme(schemeName)
 	if err != nil {
-		return output.NewError(output.KeystoreError, err.Error(), nil)
+		return SchemeSpec{}, nil, output.NewError(output.ValidationError, err.Error(), nil)
+	}
+	data, err := readBoundedFile(path, maxPubKeyFileBytes)
+	if err != nil {
+		return SchemeSpec{}, nil, output.NewError(output.ReadFileError, fmt.Sprintf("failed to read public key file %q: %v", path, err), nil)
+	}
+	pub, err := decodeHexString(string(data))
+	if err != nil {
+		return SchemeSpec{}, nil, output.NewError(output.InputError, "public key file is not valid hex", nil)
+	}
+	if len(pub) != spec.PublicKeySize {
+		return SchemeSpec{}, nil, output.NewError(output.ValidationError,
+			fmt.Sprintf("invalid public key length %d for %s (expected %d bytes)", len(pub), spec.Name, spec.PublicKeySize), nil)
+	}
+	if err := spec.checkPublicKey(pub); err != nil {
+		return SchemeSpec{}, nil, output.NewError(output.ValidationError,
+			fmt.Sprintf("failed to unmarshal %s public key", spec.Name), nil)
+	}
+	return spec, pub, nil
+}
+
+func runInspect(
+	cmd *cobra.Command,
+	opts cmdOptions,
+	args []string,
+	pubKeyFile, schemeName string,
+	verifyPrivate bool,
+	passwordFile string,
+) error {
+	var (
+		kf       *KeyFile
+		spec     SchemeSpec
+		pubBytes []byte
+		path     string
+		err      error
+	)
+	switch {
+	case pubKeyFile != "" && len(args) > 0:
+		return output.NewError(output.FlagError, "specify either a keyfile argument or --pubkey-file, not both", nil)
+	case pubKeyFile != "":
+		if verifyPrivate {
+			return output.NewError(output.FlagError, "--verify-private requires a keyfile, not --pubkey-file", nil)
+		}
+		path = pubKeyFile
+		spec, pubBytes, err = readPubKeyFile(pubKeyFile, schemeName)
+		if err != nil {
+			return err
+		}
+	case len(args) == 1:
+		if schemeName != "" {
+			return output.NewError(output.FlagError, "--scheme/--alg apply only to --pubkey-file; a keyfile names its own scheme", nil)
+		}
+		path = args[0]
+		kf, spec, pubBytes, err = ReadKeyFile(path)
+		if err != nil {
+			return output.NewError(output.KeystoreError, err.Error(), nil)
+		}
+	default:
+		return output.NewError(output.FlagError, "provide a keyfile argument or --pubkey-file", nil)
 	}
 
 	fp256, fp512 := Fingerprints(pubBytes)
 	res := &inspectResult{
 		Path:              filepath.Clean(path),
+		Keccak256Pubkey:   PubKeyKeccak(pubBytes),
 		Scheme:            spec.Name,
 		AlgID:             spec.AlgIDHex(),
 		Family:            spec.Family,
@@ -345,14 +481,19 @@ func runInspect(cmd *cobra.Command, opts cmdOptions, path string, verifyPrivate 
 		PublicKey:         hex.EncodeToString(pubBytes),
 		FingerprintSHA256: fp256,
 		FingerprintSHA512: fp512,
-		KDF: fmt.Sprintf("%s (N=%d, r=%d, p=%d)",
-			kf.Crypto.KDF, kf.Crypto.KDFParams.N, kf.Crypto.KDFParams.R, kf.Crypto.KDFParams.P),
-		Cipher:      kf.Crypto.Cipher,
-		label:       spec.Label(),
-		description: spec.description(),
+		label:             spec.Label(),
+		description:       spec.description(),
+	}
+	if spec.AlgID != 0 {
+		res.KeyHash = KeyHash(spec.AlgID, pubBytes)
+	}
+	if kf != nil {
+		res.KDF, res.Cipher = describeCrypto(kf)
+	} else {
+		res.fromPubKey = true
 	}
 
-	if verifyPrivate {
+	if verifyPrivate && kf != nil {
 		password, pwErr := readPassword(passwordFile, spec.Family, false, cmd.ErrOrStderr(), opts.promptFn)
 		if pwErr != nil {
 			return pwErr
