@@ -23,8 +23,8 @@ export default {
     const host = url.hostname.toLowerCase();
     const originBase = (env.ORIGIN_HOST || "http://136-69-193-123.sslip.io").replace(/\/+$/, "");
 
-    // Handle CORS preflight cleanly for RPC and API subdomains
-    if (request.method === "OPTIONS" && (host.startsWith("rpc.") || host.startsWith("api."))) {
+    // Handle CORS preflight cleanly for RPC, API, and main domain /api & /rpc routes
+    if (request.method === "OPTIONS" && (host.startsWith("rpc.") || host.startsWith("api.") || host === "bunkerpq.ai" || host === "www.bunkerpq.ai")) {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
 
@@ -61,6 +61,10 @@ export default {
       } else {
         targetPath = "/__bs_ui" + url.pathname;
       }
+    } else if (host === "bunkerpq.ai" || host === "www.bunkerpq.ai") {
+      addCors = true;
+      noStore = true;
+      targetPath = url.pathname;
     }
 
     const upstreamUrl = originBase + targetPath + url.search;

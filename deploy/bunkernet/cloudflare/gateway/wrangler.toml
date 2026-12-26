@@ -7,7 +7,9 @@ workers_dev = false
 routes = [
   { pattern = "rpc.bunkerpq.ai", zone_name = "bunkerpq.ai", custom_domain = true },
   { pattern = "api.bunkerpq.ai", zone_name = "bunkerpq.ai", custom_domain = true },
-  { pattern = "explorer.bunkerpq.ai", zone_name = "bunkerpq.ai", custom_domain = true }
+  { pattern = "explorer.bunkerpq.ai", zone_name = "bunkerpq.ai", custom_domain = true },
+  { pattern = "bunkerpq.ai/api/*", zone_name = "bunkerpq.ai" },
+  { pattern = "bunkerpq.ai/rpc*", zone_name = "bunkerpq.ai" }
 ]
 
 [vars]
