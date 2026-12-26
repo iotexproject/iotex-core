@@ -327,7 +327,6 @@ func TestElectionBuckets(t *testing.T) {
 }
 
 func TestTransactionLogByActionHash(t *testing.T) {
-	t.Skip("TODO(pectra): fix test")
 	require := require.New(t)
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
