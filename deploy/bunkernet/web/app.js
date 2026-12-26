@@ -1165,7 +1165,7 @@ bunkernet-cli account call --scheme ${suite.id} \\
         const sizeMult = (pt.sigOrQcBytes / (ecdsa.sigBytes || 65)).toFixed(1);
         tooltip.hidden = false;
         tooltip.innerHTML = `
-          <div class="pareto-tooltip-title">${pt.isCandidate ? '★ ' : ''}${esc(pt.name)} <span style="color:#A8A69E">(${esc(pt.id)})</span></div>
+          <div class="pareto-tooltip-title">${pt.isCandidate ? '★ ' : ''}${esc(pt.name)} <span class="tooltip-muted">(${esc(pt.id)})</span></div>
           <div class="pareto-tooltip-grid">
             <span>Category</span><span>${esc(pt.categoryLabel)}</span>
             <span>PubKey</span><span>${num(pt.pkBytes)} B</span>
@@ -1728,14 +1728,17 @@ cast send ${registryAddr} \\
 
     const pct = Number(tier.progressPct || 0);
     const pctStr = pct > 0 && pct < 0.01 ? '<0.01%' : `${pct.toFixed(2)}%`;
-    const totalDps = Number(tier.verifiedDps || 0) + Number(tier.lightDps || 0);
+    const fullDps = Number(tier.dpTableSize ?? tier.verifiedDps ?? 0);
+    const quickDrips = Number(tier.lightDps || 0);
     const lightBpq = sched.rewardPerLightDpBpq || '0.5';
     const stdBpq = sched.rewardPerStandardDpBpq || '5';
     const lightBits = tier.lightDpBits || 15;
     const effBits = tier.effectiveDpBits || tier.baseDpBits || 20;
 
     if ($('pouw-active-tier')) $('pouw-active-tier').textContent = tier.name || 'ECC-64 (secp64k1)';
-    if ($('pouw-tier-progress')) $('pouw-tier-progress').textContent = `${pctStr} to collision · ${num(totalDps)} DPs`;
+    if ($('pouw-tier-progress')) {
+      $('pouw-tier-progress').textContent = `${pctStr} to collision · ${num(fullDps)} full DPs · ${num(quickDrips)} quick drips`;
+    }
     if ($('pouw-reward-rates')) $('pouw-reward-rates').textContent = `${lightBpq} BPQ / ${stdBpq} BPQ`;
     if ($('pouw-dp-bits')) $('pouw-dp-bits').textContent = `${lightBits}-bit quick · ${effBits}-bit full DP`;
 
@@ -1854,7 +1857,7 @@ cast send ${registryAddr} \\
 
     const xYear = (yrOffset) => padL + (yrOffset / 12) * plotW;
     const ySup = (mBpq) => padT + plotH * (1 - mBpq / 22.2);
-    const yRew = (rew) => padT + plotH * (1 - rew / 5.6);
+    const yRew = (rew) => padT + plotH * (1 - rew / 6.15);
 
     const eras = [];
     let cumM = 0.18;
@@ -1916,8 +1919,8 @@ cast send ${registryAddr} \\
           `;
         }).join('')}
 
-        <!-- 21M Hard Cap Label -->
-        <text x="${padL + 8}" y="${(yCap - 6).toFixed(1)}" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600" fill="#141413">21,000,000 BPQ HARD CAP (ZERO INFLATION BEYOND CAP)</text>
+        <!-- 21M Fixed R&D Ceiling Label -->
+        <text x="${padL + 8}" y="${(yCap - 6).toFixed(1)}" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600" fill="#141413">21,000,000 BPQ FIXED R&amp;D CEILING (ZERO MONETARY VALUE · NO BLOCK REWARDS)</text>
 
         <!-- Right Y labels (Per-Share Reward) -->
         ${yTicksRight.map((r) => {
@@ -1937,7 +1940,7 @@ cast send ${registryAddr} \\
           const bh = Math.max(2, botY - topY);
           const rewTxt = er.rew >= 1 ? `${er.rew.toFixed(er.rew % 1 ? 2 : 1)} BPQ` : `${er.rew.toFixed(3)} BPQ`;
           return `
-            <g class="halving-era-col" data-era="${er.era}" style="cursor:pointer">
+            <g class="halving-era-col" data-era="${er.era}">
               <rect x="${(x0 + 3).toFixed(1)}" y="${padT}" width="${bw.toFixed(1)}" height="${plotH}" fill="transparent" />
               <rect x="${(x0 + 3).toFixed(1)}" y="${topY.toFixed(1)}" width="${bw.toFixed(1)}" height="${bh.toFixed(1)}"
                 fill="rgba(217, 119, 6, 0.13)" stroke="rgba(180, 83, 9, 0.45)" stroke-width="1" />
@@ -1970,7 +1973,8 @@ cast send ${registryAddr} \\
         <!-- Live Network Position Marker -->
         <circle cx="${liveX.toFixed(1)}" cy="${liveY.toFixed(1)}" r="9" fill="rgba(15, 110, 67, 0.18)" pointer-events="none" />
         <circle cx="${liveX.toFixed(1)}" cy="${liveY.toFixed(1)}" r="4.5" fill="#0F6E43" stroke="#FFFFFF" stroke-width="1.5" pointer-events="none" />
-        <text x="${(liveX + 10).toFixed(1)}" y="${(liveY - 8).toFixed(1)}" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600" fill="#0F6E43" pointer-events="none">LIVE NOW (${num(Math.round(mintedBpq))} BPQ)</text>
+        <rect x="${(liveX + 7).toFixed(1)}" y="${(liveY - 21).toFixed(1)}" width="154" height="17" rx="2" fill="rgba(250, 249, 245, 0.92)" stroke="rgba(15, 110, 67, 0.35)" stroke-width="0.8" pointer-events="none" />
+        <text x="${(liveX + 12).toFixed(1)}" y="${(liveY - 9).toFixed(1)}" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="600" fill="#0F6E43" pointer-events="none">LIVE NOW (${num(Math.round(mintedBpq))} BPQ)</text>
 
         <!-- Bottom X Axis: Years & Halving Eras -->
         <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="#141413" stroke-width="1.2" />
@@ -1983,7 +1987,8 @@ cast send ${registryAddr} \\
         }).join('')}
         ${eras.map((er) => {
           const cx = ((xYear(er.t0) + xYear(er.t1)) / 2).toFixed(1);
-          return `<text x="${cx}" y="${padT + plotH + 36}" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="9.5" fill="#6F6D66">Era ${er.era} (${er.pctEnd}%)</text>`;
+          const eraTxt = er.era === 5 ? `Era 5+ (${er.pctEnd}%→tail)` : `Era ${er.era} (${er.pctEnd}%)`;
+          return `<text x="${cx}" y="${padT + plotH + 36}" text-anchor="middle" font-family="IBM Plex Mono, monospace" font-size="9.5" fill="#6F6D66">${eraTxt}</text>`;
         }).join('')}
       </svg>
     `;
@@ -2116,7 +2121,7 @@ cast send ${registryAddr} \\
           }
 
           return `
-            <g class="ecc-rung-col" data-rung="${i}" style="cursor:pointer">
+            <g class="ecc-rung-col" data-rung="${i}">
               <rect x="${(xCenter - colW / 2 + 2).toFixed(1)}" y="${padT}" width="${(colW - 4).toFixed(1)}" height="${plotH + 46}" fill="transparent" />
               ${r.status === 'active' ? `<rect x="${(bx - 3).toFixed(1)}" y="${(by - 3).toFixed(1)}" width="${bw + 6}" height="${(bh + 3).toFixed(1)}" fill="none" stroke="rgba(0, 71, 255, 0.28)" stroke-width="3" rx="2" />` : ''}
               <rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${bw}" height="${bh.toFixed(1)}" fill="${fill}" stroke="${stroke}" stroke-width="1.3" rx="1.5" />
@@ -2145,14 +2150,21 @@ cast send ${registryAddr} \\
         const statusLabel = r.status === 'cracked'
           ? '✓ SOLVED (Key Recovered)'
           : (r.status === 'active' ? '● ACTIVE TARGET' : 'Locked (Unlocks after prior rung)');
+        const activeInfo = r.id === activeId ? (st.activeTier || {}) : {};
+        const fullDpCount = r.id === activeId ? Number(activeInfo.dpTableSize ?? r.verifiedDps ?? 0) : Number(r.verifiedDps || 0);
+        const quickDripCount = r.id === activeId ? Number(activeInfo.lightDps || 0) : 0;
+        const effFullBits = r.id === activeId ? Number(activeInfo.effectiveDpBits || r.baseDpBits || 20) : Number(r.baseDpBits || 14);
+        const quickMinBits = r.id === activeId ? Number(activeInfo.lightDpBits || 15) : Math.max(12, Number(r.baseDpBits || 14) - 5);
         tip.innerHTML = `
           <div class="pareto-tooltip-title">Rung ${r.index}: ${esc(r.name)}</div>
           <div class="pareto-tooltip-grid">
             <span>Status</span><span>${esc(statusLabel)}</span>
             <span>Expected Crack</span><span>~${esc(fmtSciSteps(r.expectedSteps))} ops</span>
-            <span>Share Threshold</span><span>${r.baseDpBits} zero-bits (~${stepsPerDp} ops)</span>
-            <span>Expected DPs</span><span>~${num(r.expectedDps)} DPs</span>
-            ${r.crackedPrivKey ? `<span>Solved Key d</span><span>${esc(shortHex(r.crackedPrivKey))}</span>` : `<span>Verified DPs</span><span>${num(r.verifiedDps || 0)}</span>`}
+            <span>Share Threshold</span><span>${effFullBits}b full (~${stepsPerDp} ops) · ≥${quickMinBits}b drip</span>
+            <span>Expected DPs</span><span>~${num(r.expectedDps)} full DPs</span>
+            ${r.crackedPrivKey
+              ? `<span>Solved Key d</span><span>${esc(shortHex(r.crackedPrivKey))} (click for tx ↗)</span>`
+              : `<span>Collision DPs (${effFullBits}b)</span><span>${num(fullDpCount)}${r.id === activeId ? ` · Quick Drips: ${num(quickDripCount)}` : ''}</span>`}
           </div>
         `;
         positionSvgTooltip(wrap, tip, ev.clientX, ev.clientY);
@@ -2665,11 +2677,12 @@ cast send ${registryAddr} \\
             });
             const txUrl = txExplorerHref(res.txHash);
             const targetLabel = target === 'hub' ? 'BunkerNet Hub (4691)' : `Chain ${target}`;
+            const minQuickBits = Network.getPoUWStatus()?.activeTier?.lightDpBits || 15;
             resultBox.className = 'faucet-result is-success';
             resultBox.innerHTML = `
               <div>
                 <strong>+${esc(res.amount)} minted on ${esc(targetLabel)}</strong>
-                <span class="mono-meta"> · ${res.zeroBits ? `${res.zeroBits}-bit DP (${num(res.verifiedSteps)} steps on ${esc(res.tierName || 'ECC')}) · ` : ''}${esc(shortHex(res.address))}</span>
+                <span class="mono-meta"> · ${res.zeroBits ? `${res.zeroBits}-bit quick DP (≥${minQuickBits}b threshold, ${num(res.verifiedSteps)} steps on ${esc(res.tierName || 'ECC')}) · ` : ''}${esc(shortHex(res.address))}</span>
                 ${res.mode === 'sandbox' ? '<span class="mono-meta"> · Offline Sandbox</span>' : ''}
                 ${res.tierCracked ? `<strong> · SOLVED CURVE (d = ${esc(res.crackedRecord?.privateKeyHex)})!</strong>` : ''}
               </div>

@@ -250,7 +250,7 @@
       <section class="concepts-section" id="faucet-panel" aria-label="Test Gas Faucet">
         <div class="section-bar">
           <h2>Test Gas Faucet (Classical ECC PoUW)</h2>
-          <span class="mono-meta">ZERO-VALUE R&amp;D FUEL · POLLARD'S RHO · 21M CAP (2026–2036)</span>
+          <span class="mono-meta">ZERO-VALUE R&amp;D FUEL · POLLARD'S RHO · 21M R&amp;D CEILING (2026–2036)</span>
         </div>
         <div class="panel faucet-card">
           <p class="field-hint faucet-intro">Need <code>BPQ</code> test fuel to deploy a verifier, test a smart account, or post a refundable break bond? Instead of a captcha, this faucet runs a ~1-second Pollard's Rho walk in your browser against a live ladder of classical elliptic curves (<code>ECC-48</code> → <code>secp128r1</code>). Every drip contributes real Distinguished Points toward solving the active curve — or point a spare CPU/GPU at it just for fun. <a class="inline-ext" href="#bpq-fuel-docs">View visual release curve &amp; ECC ladder →</a></p>
@@ -305,6 +305,7 @@
           <div class="pouw-cli-hint">
             <span class="mono-meta">CPU / GPU worker:</span>
             <code id="pouw-cli-inline">curl -sL https://bunkerpq.ai/api/pouw/miner.py | python3 - --wallet 0xYourAddress --workers 4</code>
+            <button type="button" class="btn-ghost-sm" data-copy="pouw-cli-inline">Copy</button>
             <a class="inline-ext" href="/api/pouw/miner.cu" target="_blank" rel="noopener">CUDA kernel (.cu) ↗</a>
           </div>
         </div>
@@ -638,7 +639,7 @@
       <section class="concepts-section" id="bpq-fuel-docs" aria-label="How BPQ Test Fuel Works">
         <div class="section-bar">
           <h2>How BPQ Test Fuel Works</h2>
-          <span class="mono-meta">ZERO-VALUE R&amp;D FUEL · 21M HARD CAP · 10-YEAR ECC SUNSET (2026–2036)</span>
+          <span class="mono-meta">ZERO-VALUE R&amp;D FUEL · 21M FIXED R&amp;D CEILING · 10-YEAR ECC SUNSET (2026–2036)</span>
         </div>
 
         <!-- GRAPHICAL CHART 1: 10-YEAR HALVING & SUPPLY CURVE -->
@@ -654,6 +655,7 @@
               <span class="legend-item"><span class="legend-swatch swatch-cipher"></span>Live Position</span>
             </div>
           </div>
+          <div class="mobile-swipe-hint" aria-hidden="true">Swipe chart horizontally to see 2035–36 sunset →</div>
           <div class="pareto-chart-wrap" id="pouw-halving-wrap">
             <div id="pouw-halving-svg-host"></div>
             <div id="pouw-halving-tooltip" class="pareto-tooltip" hidden></div>
@@ -673,6 +675,7 @@
               <span class="legend-item"><span class="legend-swatch swatch-canary"></span>SECG Standard Milestone</span>
             </div>
           </div>
+          <div class="mobile-swipe-hint" aria-hidden="true">Swipe chart horizontally to see secp112r1 &amp; secp128r1 →</div>
           <div class="pareto-chart-wrap" id="pouw-ladder-wrap">
             <div id="pouw-ladder-svg-host"></div>
             <div id="pouw-ladder-tooltip" class="pareto-tooltip" hidden></div>
@@ -688,8 +691,8 @@
             <p class="field-hint">BunkerNet enforces a strict separation between Hub protocol fuel and external teams' connected chains or bounty programs:</p>
             <ul class="doc-list">
               <li><strong><code>BPQ</code> (Governed by BunkerNet Hub):</strong> The sole native gas and refundable break-bond token on Hub <code>Chain 4691</code>, strictly bounded by the <code>21,000,000 BPQ</code> release curve above (including a reserved 10% developer sub-bucket for 1-second <code>0.5 BPQ</code> browser micro-drips).</li>
-              <li><strong><code>BPQ-1</code>, <code>BPQ-75</code>, &amp; Peer-Chain Tokens (Team-Sovereign):</strong> External teams connecting a peer chain or plugging in a verifier govern their own local chain gas, <code>BPQ-N</code> proof-of-kill trophy receipts, and off-chain redemption rules independently.</li>
-              <li><strong>Hands-Off Policy:</strong> BunkerNet Hub does <em>not</em> issue, price, underwrite, or manage external teams' <code>BPQ-N</code> tokens (core contributors only govern <code>BPQ</code> and the reference <code>BPQ-0</code> target).</li>
+              <li><strong><code>BPQ-21</code>, <code>BPQ-75</code>, &amp; Peer-Chain Tokens (Team-Sovereign):</strong> External teams connecting a peer chain or plugging in a verifier govern their own local chain gas, <code>BPQ-N</code> proof-of-kill trophy receipts, and off-chain redemption rules independently.</li>
+              <li><strong>Hands-Off Policy:</strong> BunkerNet Hub does <em>not</em> custody funds for, price, underwrite, or manage off-chain redemptions for external teams' <code>BPQ-N</code> trophy programs (core contributors only govern <code>BPQ</code> and the reference <code>BPQ-0</code> target).</li>
             </ul>
           </article>
 
@@ -700,11 +703,12 @@
             </div>
             <p class="field-hint">Canonical branch rule: <code>j = ((x &gt;&gt; 16) ^ (x &gt;&gt; 29) ^ (x &gt;&gt; 41)) &amp; 31</code>. Walks &gt;131,072 steps attach <code>8,192</code>-step Fiat-Shamir Merkle spot-audit proofs verified in &lt;5 ms.</p>
             <pre id="pouw-doc-code"># 1-shot starter test gas (~1s, 0.5 BPQ in Era 0)
-curl -sL https://bunkerpq.ai/api/pouw/miner.py | python3 - --wallet 0xYourAddr --once
+curl -sL https://bunkerpq.ai/api/pouw/miner.py | \
+  python3 - --wallet 0xYourAddr --once
 
-# Continuous multi-core curve solver (Montgomery batch inversion)
-curl -sL https://bunkerpq.ai/api/pouw/miner.py -o miner.py
-python3 miner.py --wallet 0xYourAddr --workers 4
+# Continuous multi-core curve solver (works piped on macOS &amp; Linux)
+curl -sL https://bunkerpq.ai/api/pouw/miner.py | \
+  python3 - --wallet 0xYourAddr --workers 4
 
 # Reference CUDA GPU kernel &amp; live status JSON
 curl -sLO https://bunkerpq.ai/api/pouw/miner.cu

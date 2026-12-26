@@ -2752,3 +2752,27 @@ section[id],
   background: rgba(217, 119, 6, 0.28);
   border: 1.5px solid #B45309;
 }
+
+.halving-era-col,
+.ecc-rung-col {
+  cursor: pointer;
+}
+
+.tooltip-muted {
+  color: #A8A69E;
+}
+
+.mobile-swipe-hint {
+  display: none;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-muted);
+  text-align: right;
+  margin: -4px 0 6px;
+}
+
+@media (max-width: 720px) {
+  .mobile-swipe-hint {
+    display: block;
+  }
+}

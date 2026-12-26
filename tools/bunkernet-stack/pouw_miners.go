@@ -73,6 +73,7 @@ import argparse
 import hashlib
 import json
 import multiprocessing as mp
+import threading
 import os
 import secrets
 import sys
@@ -365,18 +366,29 @@ def main():
         worker_loop(0, api_base, args.wallet, args.chain, args.once)
         return
 
-    print(f"Starting {args.workers} Pollard's Rho processes against {api_base} for {args.wallet}...")
-    procs = []
-    for wid in range(args.workers):
-        p = mp.Process(target=worker_loop, args=(wid, api_base, args.wallet, args.chain, False))
+    methods = mp.get_all_start_methods()
+    is_piped = sys.argv[0] in ("-", "", "<stdin>")
+    if "fork" in methods:
+        ctx = mp.get_context("fork")
+        print(f"Starting {args.workers} Pollard's Rho processes against {api_base} for {args.wallet}...")
+        procs = [ctx.Process(target=worker_loop, args=(wid, api_base, args.wallet, args.chain, False)) for wid in range(args.workers)]
+    elif is_piped:
+        print(f"Starting {args.workers} Pollard's Rho worker threads against {api_base} for {args.wallet}...")
+        procs = [threading.Thread(target=worker_loop, args=(wid, api_base, args.wallet, args.chain, False), daemon=True) for wid in range(args.workers)]
+    else:
+        print(f"Starting {args.workers} Pollard's Rho processes against {api_base} for {args.wallet}...")
+        procs = [mp.Process(target=worker_loop, args=(wid, api_base, args.wallet, args.chain, False)) for wid in range(args.workers)]
+
+    for p in procs:
         p.start()
-        procs.append(p)
     try:
         for p in procs:
-            p.join()
+            while p.is_alive():
+                p.join(timeout=1.0)
     except KeyboardInterrupt:
         for p in procs:
-            p.terminate()
+            if hasattr(p, "terminate"):
+                p.terminate()
 
 
 if __name__ == "__main__":
