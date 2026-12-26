@@ -5,6 +5,11 @@
   const TARGET_CHAIN_HEX = '0x1253';
 
   const discovered = new Map();
+  let activeProviderEntry = null;
+  let boundProvider = null;
+  let address = '';
+  let chainIdHex = '';
+  let balanceWei = 0n;
 
   function detectProviderName(p, infoName) {
     if (infoName) return infoName;
@@ -67,12 +72,6 @@
     });
     return list;
   }
-
-  let activeProviderEntry = null;
-  let boundProvider = null;
-  let address = '';
-  let chainIdHex = '';
-  let balanceWei = 0n;
 
   function loadPref() {
     try {
