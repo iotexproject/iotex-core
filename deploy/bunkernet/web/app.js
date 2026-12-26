@@ -116,6 +116,36 @@
     }
   }
 
+  const DOC_CHAPTER_MAP = {
+    docs: 'overview',
+    'docs-overview': 'overview',
+    'docs-architecture': 'architecture',
+    'docs-redteam': 'redteam',
+    'docs-bpq': 'bpq',
+    'bpq-fuel-docs': 'bpq',
+    'docs-connect': 'connect',
+    developers: 'connect',
+    'docs-reference': 'reference',
+  };
+
+  function setDocsChapter(chapKey) {
+    const validChap = ['overview', 'architecture', 'redteam', 'bpq', 'connect', 'reference'].includes(chapKey)
+      ? chapKey
+      : 'overview';
+    document.querySelectorAll('[data-chapter-panel]').forEach((panel) => {
+      panel.hidden = panel.dataset.chapterPanel !== validChap;
+    });
+    document.querySelectorAll('[data-doc-chapter]').forEach((link) => {
+      const active = link.dataset.docChapter === validChap;
+      link.classList.toggle('active', active);
+      if (active) link.setAttribute('aria-current', 'true');
+      else link.removeAttribute('aria-current');
+    });
+    if (validChap === 'bpq') {
+      renderPoUWDocsCharts();
+    }
+  }
+
   function route() {
     const raw = (globalThis.location?.hash || '').slice(1).toLowerCase();
     if (raw === 'faucet-panel') {
@@ -131,25 +161,27 @@
       $('faucet-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       return;
     }
-    if (raw === 'bpq-fuel-docs') {
+
+    if (Object.prototype.hasOwnProperty.call(DOC_CHAPTER_MAP, raw)) {
+      const chap = DOC_CHAPTER_MAP[raw];
       document.querySelectorAll('.view').forEach((section) => {
-        section.hidden = section.id !== 'view-developers';
+        section.hidden = section.id !== 'view-docs';
       });
       document.querySelectorAll('nav a[data-route]').forEach((link) => {
-        const isActive = link.dataset.route === 'developers';
+        const isActive = link.dataset.route === 'docs';
         link.classList.toggle('active', isActive);
         if (isActive) link.setAttribute('aria-current', 'page');
         else link.removeAttribute('aria-current');
       });
-      renderPoUWDocsCharts();
-      $('bpq-fuel-docs')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      setDocsChapter(chap);
+      globalThis.scrollTo({ top: 0, behavior: 'auto' });
       return;
     }
 
     let mapped = raw;
     if (raw === 'overview' || raw === 'subnets' || raw === '') mapped = 'arena';
     else if (raw === 'redteam' || raw === 'red-team') mapped = 'ciphers';
-    const valid = ['arena', 'ciphers', 'benchmarks', 'wallet', 'explorer', 'developers'].includes(mapped) ? mapped : 'arena';
+    const valid = ['arena', 'ciphers', 'benchmarks', 'wallet', 'explorer', 'docs'].includes(mapped) ? mapped : 'arena';
 
     document.querySelectorAll('.view').forEach((section) => {
       section.hidden = section.id !== `view-${valid}`;
@@ -163,9 +195,10 @@
 
     if (valid === 'benchmarks') {
       renderBenchmarks();
-    } else if (valid === 'developers') {
-      renderPoUWDocsCharts();
+    } else if (valid === 'docs') {
+      setDocsChapter('overview');
     }
+    globalThis.scrollTo({ top: 0, behavior: 'auto' });
   }
 
   function updateDynamicLinksAndDocs() {
