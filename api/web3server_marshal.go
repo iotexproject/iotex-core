@@ -380,7 +380,7 @@ func (obj *getTransactionResult) MarshalJSON() ([]byte, error) {
 }
 
 func (obj *getReceiptResult) MarshalJSON() ([]byte, error) {
-	if obj.receipt == nil {
+	if obj.receipt == nil || obj.from == nil {
 		return nil, errInvalidObject
 	}
 	logs := make([]*getLogsResult, 0, len(obj.receipt.Logs()))

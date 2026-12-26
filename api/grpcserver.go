@@ -331,14 +331,13 @@ func actionsInBlock(ctx context.Context, blk *block.Block, receipts []*action.Re
 			continue
 		}
 		gas := new(big.Int).Mul(selp.GasPrice(), big.NewInt(int64(receipt.GasConsumed)))
-		sender := selp.SenderAddress()
 		act := &iotexapi.ActionInfo{
 			Action:    selp.Proto(),
 			ActHash:   hex.EncodeToString(actHash[:]),
 			BlkHash:   blkHash,
 			Timestamp: blk.Header.BlockHeaderCoreProto().Timestamp,
 			BlkHeight: blkHeight,
-			Sender:    sender.String(),
+			Sender:    senderAddressString(selp),
 			GasFee:    gas.String(),
 			Index:     uint32(i),
 		}

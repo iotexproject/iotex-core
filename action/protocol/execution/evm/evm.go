@@ -37,6 +37,7 @@ import (
 )
 
 var (
+	kzgPrecompileAddr = common.BytesToAddress([]byte{0x0a})
 	// TODO: whenever ActionGasLimit is removed from genesis, we need to hard code it to 5M to make it compatible with
 	// the mainnet.
 	_preAleutianActionGasLimit = genesis.Default.ActionGasLimit
@@ -227,8 +228,9 @@ func newParams(
 		Origin:   executorAddr,
 		GasPrice: execution.GasPrice(),
 	}
-	if g.IsVanuatu(blkCtx.BlockHeight) {
-		// enable BLOBHASH opcode
+	// enable BLOBHASH opcode; after the blob sunset no tx carries blobs, so
+	// BLOBHASH reads zero even for one a simulation is handed
+	if g.IsVanuatu(blkCtx.BlockHeight) && !featureCtx.DisableBlobAndKZG {
 		vmTxCtx.BlobHashes = execution.BlobHashes()
 		vmTxCtx.BlobFeeCap = execution.BlobGasFeeCap()
 	}
@@ -299,6 +301,103 @@ func DeploySystemContracts(ctx context.Context, sm protocol.StateManager,
 	return stateDB.CommitContracts()
 }
 
+// ErrKZGPrecompileDisabled is returned by every call to 0x0a after the
+// blob/KZG sunset.
+var ErrKZGPrecompileDisabled = errors.New("KZG point evaluation precompile is disabled")
+
+// disabledKZGPrecompile occupies 0x0a after the blob/KZG sunset. It keeps 0x0a
+// an active precompile, so the address stays in the EIP-2929 warm set and
+// CALL/STATICCALL/DELEGATECALL gas is the same before and after the fork, but
+// every call fails. A verifier that only checks the call's success flag can
+// therefore never accept a proof, unlike an empty account at 0x0a, which
+// would succeed with empty return data.
+//
+// Run returns an error other than ErrExecutionReverted, so the EVM reverts the
+// call frame and consumes all gas forwarded to it, the same as a failed point
+// evaluation before the fork. RequiredGas returns the pre-fork point
+// evaluation price: since a failing call burns the forwarded gas anyway, the
+// value does not change the gas charged, but it keeps the out-of-gas boundary
+// and tracer gas events identical to a failed call before the fork.
+type disabledKZGPrecompile struct{}
+
+func (disabledKZGPrecompile) RequiredGas([]byte) uint64 {
+	return params.BlobTxPointEvaluationPrecompileGas
+}
+
+func (disabledKZGPrecompile) Run([]byte) ([]byte, error) {
+	return nil, ErrKZGPrecompileDisabled
+}
+
+// setPrecompiles installs the EVM's precompile table with the IoTeX
+// overrides selected by fCtx (see applyPrecompileOverrides). The table is a
+// fresh copy for this EVM (vm.ActivePrecompiledContracts clones), so the
+// shared geth table is never modified. The EIP-2929 warm set must match the
+// table: callers pass activePrecompiles(rules, fCtx) to stateDB.Prepare.
+func setPrecompiles(evm *vm.EVM, fCtx protocol.FeatureCtx) {
+	if !fCtx.DisableBlobAndKZG && !fCtx.DisablePairingPrecompiles && !fCtx.EnablePQVerifierPrecompile {
+		return
+	}
+	// same rules NewEVM used to build the EVM's default precompile table
+	rules := evm.ChainConfig().Rules(evm.Context.BlockNumber, evm.Context.Random != nil, evm.Context.Time)
+	precompiles := vm.ActivePrecompiledContracts(rules)
+	if applyPrecompileOverrides(precompiles, fCtx) {
+		evm.SetPrecompiles(precompiles)
+	}
+}
+
+// applyPrecompileOverrides applies the IoTeX changes to a fresh copy of the
+// geth precompile table and reports whether it changed any entry:
+//   - the precompile sunsets (see sunsetPrecompiles): after the blob/KZG
+//     sunset 0x0a becomes disabledKZGPrecompile, and after the pairing sunset
+//     the BN254 and BLS12-381 precompiles become disabledPairingPrecompile;
+//     they stay active addresses, so the warm set is unchanged;
+//   - after the IIP-64 fork, 0x64000B becomes the PQ signature verifier
+//     (a new active address, see activePrecompiles).
+func applyPrecompileOverrides(precompiles vm.PrecompiledContracts, fCtx protocol.FeatureCtx) bool {
+	changed := sunsetPrecompiles(precompiles, fCtx)
+	if fCtx.EnablePQVerifierPrecompile {
+		precompiles[PQVerifierPrecompileAddr] = pqVerifierPrecompile{}
+		changed = true
+	}
+	return changed
+}
+
+// activePrecompiles returns the precompile addresses of the table
+// setPrecompiles installs, for the EIP-2929 warm set. It never modifies the
+// slice geth returns, which is shared.
+func activePrecompiles(rules params.Rules, fCtx protocol.FeatureCtx) []common.Address {
+	addrs := vm.ActivePrecompiles(rules)
+	if !fCtx.EnablePQVerifierPrecompile {
+		return addrs
+	}
+	out := make([]common.Address, 0, len(addrs)+1)
+	out = append(out, addrs...)
+	return append(out, PQVerifierPrecompileAddr)
+}
+
+// sunsetPrecompiles applies every precompile sunset enabled in fCtx to
+// precompiles and reports whether it replaced any entry.
+func sunsetPrecompiles(precompiles vm.PrecompiledContracts, fCtx protocol.FeatureCtx) bool {
+	var replaced bool
+	if fCtx.DisableBlobAndKZG {
+		replaced = disableKZGPrecompile(precompiles)
+	}
+	if fCtx.DisablePairingPrecompiles {
+		replaced = disablePairingPrecompiles(precompiles) || replaced
+	}
+	return replaced
+}
+
+// disableKZGPrecompile replaces 0x0a in precompiles with disabledKZGPrecompile
+// and reports whether it was present.
+func disableKZGPrecompile(precompiles vm.PrecompiledContracts) bool {
+	if _, ok := precompiles[kzgPrecompileAddr]; !ok {
+		return false
+	}
+	precompiles[kzgPrecompileAddr] = disabledKZGPrecompile{}
+	return true
+}
+
 // HandleSystemContractCall handles system contract call
 func HandleSystemContractCall(ctx context.Context, sm protocol.StateManager, execution action.TxData) ([]byte, error) {
 	var stateDB stateDB
@@ -315,6 +414,7 @@ func HandleSystemContractCall(ctx context.Context, sm protocol.StateManager, exe
 	}
 	evm := vm.NewEVM(params.context, stateDB, params.chainConfig, params.evmConfig)
 	evm.SetTxContext(params.txCtx)
+	setPrecompiles(evm, params.featureCtx)
 	stateDB.AddAddressToAccessList(*params.contract)
 	output, _, err := evm.Call(params.txCtx.Origin, *params.contract, params.data, params.gas, uint256.MustFromBig(params.amount))
 	if err != nil {
@@ -704,7 +804,8 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 	// the access list of the statedb adapter that the EVM charges gas from, so
 	// gas and state are unchanged.
 	if rules.IsBerlin {
-		stateDB.Prepare(rules, evmParams.txCtx.Origin, evmParams.context.Coinbase, evmParams.contract, vm.ActivePrecompiles(rules), evmParams.accessList)
+		stateDB.Prepare(rules, evmParams.txCtx.Origin, evmParams.context.Coinbase, evmParams.contract,
+			activePrecompiles(rules, evmParams.featureCtx), evmParams.accessList)
 	}
 	if err := securityDeposit(evmParams, stateDB, gasLimit); err != nil {
 		log.T(ctx).Warn("unexpected error: not enough security deposit", zap.Error(err),
@@ -718,8 +819,14 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 	evm := vm.NewEVM(evmParams.context, stateDB, chainConfig, evmParams.evmConfig)
 	evm.SetTxContext(evmParams.txCtx)
 	// bound the scrypt precompile on API simulations and on blocks this node
-	// produces; block validation and sync keep the stock precompile
-	scrypt := guardScrypt(ctx, evm)
+	// produces; block validation and sync keep the stock precompile.
+	// Both guardScrypt and setPrecompiles replace the EVM's precompile table
+	// with a fresh copy, so the guard also applies the IoTeX precompile
+	// overrides (precompile sunsets, 0x64000B) to the table it installs.
+	scrypt := guardScrypt(ctx, evm, evmParams.featureCtx)
+	if scrypt == nil {
+		setPrecompiles(evm, evmParams.featureCtx)
+	}
 	// during a traced simulation, register this EVM so the trace-timeout
 	// watchdog can abort opcode execution (see TraceCanceller); never set on
 	// the consensus path
@@ -987,6 +1094,22 @@ func SimulateExecution(
 	if err != nil {
 		return nil, nil, err
 	}
+	ctx = protocol.WithFeatureCtx(protocol.WithBlockCtx(
+		ctx,
+		protocol.BlockCtx{
+			BlockHeight:    bcCtx.Tip.Height + 1,
+			BlockTimeStamp: bcCtx.Tip.Timestamp.Add(g.BlockInterval),
+			GasLimit:       g.BlockGasLimitByHeight(bcCtx.Tip.Height + 1),
+			Producer:       zeroAddr,
+			BaseFee:        protocol.CalcBaseFee(g.Blockchain, &bcCtx.Tip),
+			ExcessBlobGas:  protocol.CalcExcessBlobGasForHeight(g.Blockchain, bcCtx.Tip.Height+1, bcCtx.Tip.ExcessBlobGas, bcCtx.Tip.BlobGasUsed),
+		},
+	))
+	// a simulation runs the tx as the next block would, which refuses a
+	// blob-carrying tx once the blob sunset is active
+	if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && txDataHasBlob(ex) {
+		return nil, nil, errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled")
+	}
 	cfg := &protocol.SimulateOptionConfig{}
 	for _, opt := range opts {
 		opt(cfg)
@@ -996,17 +1119,6 @@ func SimulateExecution(
 			return nil, nil, err
 		}
 	}
-	ctx = protocol.WithFeatureCtx(protocol.WithBlockCtx(
-		ctx,
-		protocol.BlockCtx{
-			BlockHeight:    bcCtx.Tip.Height + 1,
-			BlockTimeStamp: bcCtx.Tip.Timestamp.Add(g.BlockInterval),
-			GasLimit:       g.BlockGasLimitByHeight(bcCtx.Tip.Height + 1),
-			Producer:       zeroAddr,
-			BaseFee:        protocol.CalcBaseFee(g.Blockchain, &bcCtx.Tip),
-			ExcessBlobGas:  protocol.CalcExcessBlobGas(bcCtx.Tip.ExcessBlobGas, bcCtx.Tip.BlobGasUsed),
-		},
-	))
 	var (
 		retval  []byte
 		receipt *action.Receipt
@@ -1025,6 +1137,16 @@ func SimulateExecution(
 	}()
 	retval, receipt, err = ExecuteContract(ctx, sm, ex)
 	return retval, receipt, err
+}
+
+// txDataHasBlob is action.SealedEnvelope.HasBlob for the tx data a
+// simulation is handed: a blob tx type, blob hashes or a sidecar
+func txDataHasBlob(tx action.TxData) bool {
+	if len(tx.BlobHashes()) > 0 || tx.BlobTxSidecar() != nil {
+		return true
+	}
+	typed, ok := tx.(interface{ TxType() uint32 })
+	return ok && typed.TxType() == action.BlobTxType
 }
 
 // ExtractRevertMessage extracts the revert message from the return value.

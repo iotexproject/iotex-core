@@ -244,6 +244,9 @@ func (ws *workingSet) runActionWithReceiptCheck(
 	revertAllSnapshots bool,
 	checkReceipt func(*action.Receipt) error,
 ) (*action.Receipt, error) {
+	if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && selp.HasBlob() {
+		return nil, errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled")
+	}
 	actCtx := protocol.MustGetActionCtx(ctx)
 	if protocol.MustGetBlockCtx(ctx).GasLimit < actCtx.IntrinsicGas {
 		return nil, action.ErrGasLimit
@@ -1331,6 +1334,9 @@ func (ws *workingSet) validateAndRun(
 	blobLimit uint64,
 	revertAllSnapshots bool,
 ) (bool, bool, *action.Receipt, error) {
+	if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && nextAction.HasBlob() {
+		return ws.skipSunsetBlob(ctx, nextAction), false, nil, nil
+	}
 	if nextAction.Gas() > gasLimit {
 		log.L().Info("action gas exceeds limit", zap.Uint64("height", ws.height), zap.Uint64("gasLimit", gasLimit), zap.Uint64("actionGas", nextAction.Gas()))
 		countMintSkip("gas_limit", nextAction)
@@ -1368,6 +1374,10 @@ func (ws *workingSet) validateAndRun(
 			countMintSkip("intrinsic_gas", nextAction)
 			return true, true, nil, nil
 		}
+	}
+	// checked again on the unfolded action, as the sanity checks above are
+	if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && nextAction.HasBlob() {
+		return ws.skipSunsetBlob(ctx, nextAction), false, nil, nil
 	}
 	// a sender held back by the candidate cap below waits for the next block
 	if sender := nextAction.SenderAddress(); sender != nil && ws.mintDeferred[sender.String()] {
@@ -1481,6 +1491,44 @@ func (ws *workingSet) validateAndRun(
 	}
 	countMintSkip(reason, nextAction)
 	return true, true, nil, nil
+}
+
+// skipSunsetBlob leaves selp, a blob-carrying action, out of a draft block
+// once DisableBlobAndKZG is active, and returns whether the rest of its
+// sender's actions have to be left out too. It never asks the caller to
+// evict anything from the actpool: the pool's Reset evicts blobs against
+// committed state, while evicting here would also drop the sender's valid
+// later actions.
+//
+// At the fork boundary a proposer can mint H before H-1 is committed, so the
+// pool can still hold a blob whose nonce H-1 already consumed. Such a blob is
+// skipped on its own, as an action whose nonce is too low is, so that the
+// sender's next action can still go into H. Any other blob holds back the
+// rest of its sender's actions for this block, since none of them can run
+// before it.
+func (ws *workingSet) skipSunsetBlob(ctx context.Context, selp *action.SealedEnvelope) bool {
+	sender := selp.SenderAddress()
+	if sender == nil {
+		countMintSkip("blob_disabled", selp)
+		return true
+	}
+	acc, err := accountutil.AccountState(ctx, ws, sender)
+	if err != nil {
+		// cannot tell whether the nonce is consumed: hold the sender back
+		log.L().Warn("failed to read the sender of a blob action during mint", zap.Uint64("height", ws.height), zap.Stringer("sender", sender), zap.Error(err))
+		countMintSkip("blob_disabled", selp)
+		return true
+	}
+	pendingNonce := acc.PendingNonce()
+	if protocol.MustGetFeatureCtx(ctx).UseZeroNonceForFreshAccount {
+		pendingNonce = acc.PendingNonceConsideringFreshAccount()
+	}
+	if selp.Nonce() < pendingNonce {
+		countMintSkip("blob_disabled_consumed", selp)
+		return false
+	}
+	countMintSkip("blob_disabled", selp)
+	return true
 }
 
 // _emptyCodeHash is the code hash an account keeps once its code is removed
@@ -1667,6 +1715,19 @@ func (ws *workingSet) ValidateBlock(ctx context.Context, blk *block.Block) (err 
 		}
 	}()
 	fCtx := protocol.MustGetFeatureCtx(ctx)
+	if fCtx.DisableBlobAndKZG {
+		if blk.HasBlob() {
+			return errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled")
+		}
+		for _, selp := range blk.Actions {
+			if selp.HasBlob() {
+				return errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled")
+			}
+		}
+		if blk.BlobGasUsed() != 0 || blk.ExcessBlobGas() != 0 {
+			return errors.Errorf("blob gas fields must be zero after blob sunset: blobGasUsed %d, excessBlobGas %d", blk.BlobGasUsed(), blk.ExcessBlobGas())
+		}
+	}
 	if fCtx.SkipSystemActionNonce {
 		if err := ws.validateNonceSkipSystemAction(ctx, blk); err != nil {
 			return errors.Wrap(err, "failed to validate nonce")
