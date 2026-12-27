@@ -129,12 +129,12 @@
           <div class="arch-card">
             <div class="arch-step">01 · Sovereign Peer Chains</div>
             <h3>Bring your own consensus</h3>
-            <p>Each team runs its own validators and experimental post-quantum signature scheme inside an isolated Unix sidecar — no shared committee bottleneck.</p>
+            <p>Each team runs its own validators and experimental post-quantum signature scheme via an isolated Unix sidecar (<a class="docs-inline-link" href="https://github.com/iotexproject/bunkernet-sdk" target="_blank" rel="noopener">bunkernet-sdk ↗</a>) — no shared committee bottleneck.</p>
           </div>
           <div class="arch-card">
             <div class="arch-step">02 · Pure-Hash Hub &amp; RV64IM VM</div>
             <h3>Verify without a hard fork</h3>
-            <p>Hub Chain 4691 runs conservative hash-based consensus and verifies every connected chain's proof deterministically inside RISC-V precompile <code>0x67000C</code>.</p>
+            <p>Hub Chain 4691 runs on the open-source <a class="docs-inline-link" href="https://github.com/iotexproject/iotex-core/tree/pqai" target="_blank" rel="noopener">iotex-core (pqai) ↗</a> engine and verifies every connected chain's proof deterministically inside RISC-V precompile <code>0x67000C</code>.</p>
           </div>
           <div class="arch-card">
             <div class="arch-step">03 · Escrow Firewall &amp; Quarantine</div>
@@ -534,6 +534,13 @@
               <li><strong>Post-Quantum Chain &amp; Cipher Teams:</strong> Jump to <a class="docs-inline-link" href="#docs-connect">Connect a Chain &amp; SDK</a> and <a class="docs-inline-link" href="#docs-rv64im">RV64IM Sandbox Spec</a> to compile and register your verifier.</li>
               <li><strong>BPQ Test Fuel &amp; Classical Curve Challenge:</strong> Jump to <a class="docs-inline-link" href="#docs-bpq">BPQ Fuel &amp; ECC Curves</a> for the 21M 10-year halving chart and 10-rung Pollard's Rho staircase.</li>
             </ul>
+
+            <h3 class="docs-h3" id="ov-open-source">Open-Source Repositories</h3>
+            <ul class="doc-list">
+              <li><strong>Hub Chain &amp; Node Engine (Server) — <a class="docs-inline-link" href="https://github.com/iotexproject/iotex-core/tree/pqai" target="_blank" rel="noopener">iotexproject/iotex-core (pqai) ↗</a>:</strong> Full node implementation powering BunkerNet Hub (Chain ID 4691, isolated zero-value R&amp;D network) and reference peer chains (<code>0x9001</code>, <code>0x9002</code>), including Hegotá EIP-7702 / EIP-8141 account support and native precompiles <code>0x64000B</code>, <code>0x670001</code>, <code>0x670002</code>, and <code>0x67000C</code> (RV64IM sandbox).</li>
+              <li><strong>Chain-Connect &amp; Sidecar SDK (Client) — <a class="docs-inline-link" href="https://github.com/iotexproject/bunkernet-sdk" target="_blank" rel="noopener">iotexproject/bunkernet-sdk ↗</a>:</strong> Standalone Go SDK and <code>bunkernet-cli</code> (zero L1 monorepo dependency), local <code>pkg/rv64im</code> execution engine, Solidity interfaces, <code>#![no_std]</code> Rust RISC-V verifier template, Python Unix-socket sidecar, and red-team starter kits.</li>
+              <li><strong>Classical ECC PoUW Solver (Client) — <a class="docs-inline-link" href="https://github.com/iotexproject/bunkernet-miner" target="_blank" rel="noopener">iotexproject/bunkernet-miner ↗</a>:</strong> Zero-dependency multi-core Montgomery-batch Pollard's Rho CPU solver (Go &amp; Python) and reference NVIDIA CUDA kernel for minting zero-value <code>BPQ</code> test fuel across <code>ECC-48</code> to <code>secp128r1</code>.</li>
+            </ul>
           </article>
 
           <!-- CHAPTER 02 -->
@@ -814,7 +821,7 @@ curl -sLO https://bunkerpq.ai/api/pouw/miner.cu &amp;&amp; curl -s https://bunke
             </header>
 
             <h3 class="docs-h3" id="con-track-a">Track A: Connect a Peer Chain (<code>bunkernet-cli</code>)</h3>
-            <p class="docs-body-p">Install <code>bunkernet-cli</code> via <code>go install</code> or grab a prebuilt macOS/Linux binary from <a class="docs-inline-link" href="https://github.com/iotexproject/bunkernet-sdk/releases" target="_blank" rel="noopener">iotexproject/bunkernet-sdk ↗</a>. <code>bunkernet-cli init</code> scaffolds a committee seed, manifest, and flat <code>verify_qc.bin</code> RV64IM verifier; <code>bunkernet-cli test</code> and <code>probe</code> benchmark execution locally before on-chain registration.</p>
+            <p class="docs-body-p">Install <code>bunkernet-cli</code> via <code>go install</code> or grab a prebuilt macOS/Linux binary from <a class="docs-inline-link" href="https://github.com/iotexproject/bunkernet-sdk/releases" target="_blank" rel="noopener">iotexproject/bunkernet-sdk ↗</a>. Peer chains can either run on the turnkey <a class="docs-inline-link" href="https://github.com/iotexproject/iotex-core/tree/pqai" target="_blank" rel="noopener">iotex-core (pqai) ↗</a> node runtime with an attached Unix-socket sidecar, or run any heterogeneous node stack (<code>geth</code>, <code>reth</code>, <code>CometBFT</code>, <code>Substrate</code>, or custom Rust) that compiles its quorum verifier to <code>verify_qc.bin</code> and relays checkpoints to Hub.</p>
             <div class="doc-code-frame">
               <div class="doc-code-bar">
                 <span>Shell · Install SDK, scaffold, probe, run sidecar &amp; register</span>
@@ -1075,10 +1082,12 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });</pre
 
               <div class="doc-code-frame">
                 <div class="doc-code-bar">
-                  <span>Go · Local 3-Chain E2E Harness</span>
+                  <span>Go · Local 3-Chain Hub Harness (<a class="docs-inline-link" href="https://github.com/iotexproject/iotex-core/tree/pqai" target="_blank" rel="noopener">iotex-core pqai ↗</a>)</span>
                   <button type="button" class="btn-ghost-sm" data-copy="node-code">Copy</button>
                 </div>
-                <pre id="node-code">go test -v -count=1 -timeout 2m ./e2etest \
+                <pre id="node-code">git clone -b pqai https://github.com/iotexproject/iotex-core.git
+cd iotex-core
+go test -v -count=1 -timeout 2m ./e2etest \
   -run TestBunkerNetHubAndSubnetsLiveE2E</pre>
               </div>
             </div>
@@ -1119,10 +1128,10 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });</pre
             <nav id="docs-on-this-page" class="docs-toc-list"></nav>
 
             <div class="docs-toc-meta">
-              <div class="docs-nav-label">Resources</div>
-              <a class="docs-quick-link" href="https://github.com/iotexproject/bunkernet-sdk" target="_blank" rel="noopener">bunkernet-sdk ↗</a>
-              <a class="docs-quick-link" href="https://github.com/iotexproject/bunkernet-miner" target="_blank" rel="noopener">bunkernet-miner ↗</a>
-              <a class="docs-quick-link" href="https://github.com/iotexproject/iotex-core/tree/pqai" target="_blank" rel="noopener">iotex-core (pqai) ↗</a>
+              <div class="docs-nav-label">Open-Source &amp; Tools</div>
+              <a class="docs-quick-link" href="https://github.com/iotexproject/iotex-core/tree/pqai" target="_blank" rel="noopener">Hub Core (iotex-core) ↗</a>
+              <a class="docs-quick-link" href="https://github.com/iotexproject/bunkernet-sdk" target="_blank" rel="noopener">SDK &amp; CLI (bunkernet-sdk) ↗</a>
+              <a class="docs-quick-link" href="https://github.com/iotexproject/bunkernet-miner" target="_blank" rel="noopener">PoUW Miner (bunkernet-miner) ↗</a>
               <a class="docs-quick-link" href="https://explorer.bunkerpq.ai" target="_blank" rel="noopener">Blockscout ↗</a>
               <a class="docs-quick-link" href="/api/network" target="_blank" rel="noopener">/api/network JSON ↗</a>
             </div>
@@ -1269,6 +1278,7 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });</pre
         <a href="#mine">CPU Miner</a>
         <a href="#docs">Docs</a>
         <a id="footer-block-explorer" href="https://explorer.bunkerpq.ai" target="_blank" rel="noopener">Explorer ↗</a>
+        <a href="https://github.com/iotexproject/iotex-core/tree/pqai" target="_blank" rel="noopener">Hub Core ↗</a>
         <a href="https://github.com/iotexproject/bunkernet-sdk" target="_blank" rel="noopener">SDK ↗</a>
         <a href="https://github.com/iotexproject/bunkernet-miner" target="_blank" rel="noopener">Miner ↗</a>
       </div>
