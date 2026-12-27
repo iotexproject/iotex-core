@@ -236,6 +236,18 @@ func TestSelfDestructWriteSequence(t *testing.T) {
 		require.Panics(t, func() { _, _ = e.call(sdSeqC, 0) })
 	})
 
+	t.Run("pre-cancun/zero balance self after an earlier transfer", func(t *testing.T) {
+		// C forwards its call value, then self-destructs to itself with a zero
+		// balance. The previous base called AddBalance(C, 0), which resets the
+		// amount SuicideTxLogMismatchPanic compares, so the transaction succeeds.
+		code := sdSeqCode(sdSeqCallValue(sdSeqBenef), self)
+		e := newSDSeqEnv(t, false, true, map[common.Address][]byte{sdSeqC: code}, nil, nil)
+		writes, err := e.call(sdSeqC, 5)
+		require.NoError(t, err)
+		require.Equal(t, []string{"origin=999995", "C=5", "benef=0", "C=0", "benef=5", "C=0"}, writes)
+		require.Equal(t, []string{"origin->C:5", "C->benef:5"}, e.txLogs())
+	})
+
 	// the constructor self-destructs; the first writes are the creation and
 	// the endowment of 1000
 	created := []string{"origin=1000000", "C=0", "C=0", "origin=999000", "C=1000"}
@@ -345,6 +357,12 @@ func TestSelfDestructWriteSequence(t *testing.T) {
 		require.Equal(t, []string{"benef=0", "benef=1"}, e.sm.writes)
 		require.Empty(t, e.txLogs())
 	})
+}
+
+// sdSeqCallValue is CALL(target, CALLVALUE) with no data; the result is popped.
+func sdSeqCallValue(target common.Address) []byte {
+	code := []byte{byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.CALLVALUE), byte(vm.PUSH20)}
+	return append(append(code, target.Bytes()...), byte(vm.GAS), byte(vm.CALL), byte(vm.POP))
 }
 
 func sdSeqCode(parts ...[]byte) []byte {

@@ -21,6 +21,12 @@ import (
 // newSDTranslateEnv returns an adapter in a second transaction where sdSeqC
 // (and sdSeqW) exist with the given balance, with account writes recorded.
 func newSDTranslateEnv(t *testing.T, cancun bool, balance int64) (*StateDBAdapter, *sdRecordingSM) {
+	// transaction logs of SELFDESTRUCT exist from Upernavik, which also
+	// panics on mismatching amounts; Cancun (Vanuatu) comes after it
+	return newSDTranslateEnvWithPanic(t, cancun, cancun, balance)
+}
+
+func newSDTranslateEnvWithPanic(t *testing.T, cancun, mismatchPanic bool, balance int64) (*StateDBAdapter, *sdRecordingSM) {
 	ctrl := gomock.NewController(t)
 	mock, err := initMockStateManager(ctrl)
 	require.NoError(t, err)
@@ -39,9 +45,7 @@ func newSDTranslateEnv(t *testing.T, cancun bool, balance int64) (*StateDBAdapte
 		}
 	}
 	require.NoError(t, setup.CommitContracts())
-	// transaction logs of SELFDESTRUCT exist from Upernavik, which also
-	// panics on mismatching amounts; Cancun (Vanuatu) comes after it
-	db, err := NewStateDBAdapter(sm, 2, hash.Hash256{1}, sdSeqAdapterOpts(cancun, cancun)...)
+	db, err := NewStateDBAdapter(sm, 2, hash.Hash256{1}, sdSeqAdapterOpts(cancun, mismatchPanic)...)
 	require.NoError(t, err)
 	// load C as a running contract would be
 	_ = db.GetCode(sdSeqC)
@@ -193,4 +197,24 @@ func TestSelfDestructPreCancunCreditIsPerOpcode(t *testing.T) {
 	db.SubBalance(sdSeqW, amount, tracing.BalanceDecreaseSelfdestruct)
 	db.SelfDestruct(sdSeqW)
 	require.Equal(t, []string{"benef=0", "benef=500", "C=0", "W=1000", "W=0"}, sm.writes)
+}
+
+// TestSelfDestructPreCancunZeroBalanceSelfCredit: before Cancun the previous
+// base called AddBalance(this, 0) when a zero-balance contract self-destructed
+// to itself. That call resets lastAddBalanceAmount, which SelfDestruct then
+// compares with the cleared balance (SuicideTxLogMismatchPanic, Upernavik to
+// Vanuatu). Without it, an earlier non-zero AddBalance in the same transaction
+// makes SelfDestruct panic where the previous base did not.
+func TestSelfDestructPreCancunZeroBalanceSelfCredit(t *testing.T) {
+	db, sm := newSDTranslateEnvWithPanic(t, false, true, 0)
+	// an earlier value transfer in the transaction
+	db.AddBalance(sdSeqBenef, uint256.NewInt(5), tracing.BalanceChangeTransfer)
+	// W, with a zero balance, self-destructs to itself
+	require.NotPanics(t, func() {
+		db.SubBalance(sdSeqW, uint256.NewInt(0), tracing.BalanceDecreaseSelfdestruct)
+		db.SelfDestruct(sdSeqW)
+	})
+	require.Equal(t, []string{"benef=0", "benef=5", "W=0"}, sm.writes)
+	require.True(t, db.HasSelfDestructed(sdSeqW))
+	require.Empty(t, db.TransactionLogs())
 }

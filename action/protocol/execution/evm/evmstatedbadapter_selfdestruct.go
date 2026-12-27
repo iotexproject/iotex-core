@@ -145,10 +145,13 @@ func (stateDB *StateDBAdapter) flushSelfDestructToSelf() {
 
 // replaySelfDestructSelfCredit is called from SelfDestruct before Cancun: it
 // credits the contract itself if it is the beneficiary, as the previous base did.
+// The credit is made also for a zero balance: it writes nothing, but like on
+// the previous base it resets lastAddBalanceAmount, which SelfDestruct compares
+// with the cleared balance (SuicideTxLogMismatchPanic).
 func (stateDB *StateDBAdapter) replaySelfDestructSelfCredit(evmAddr common.Address) {
 	amount := stateDB.selfDestructSeq.selfCredit
 	stateDB.selfDestructSeq = selfDestructSeq{}
-	if amount == nil || amount.Sign() == 0 {
+	if amount == nil {
 		return
 	}
 	stateDB.AddBalance(evmAddr, uint256.MustFromBig(amount), tracing.BalanceIncreaseSelfdestruct)

@@ -359,6 +359,10 @@ func sdDelegateCall(target string) []byte {
 	return sdCat(sdPush1(0), sdPush1(0), sdPush1(0), sdPush1(0), sdPushAddr(target), sdOps(vm.GAS, vm.DELEGATECALL, vm.POP))
 }
 
+func sdStaticCall(target string) []byte {
+	return sdCat(sdPush1(0), sdPush1(0), sdPush1(0), sdPush1(0), sdPushAddr(target), sdOps(vm.GAS, vm.STATICCALL, vm.POP))
+}
+
 func sdSstore(key, value byte) []byte { return sdCat(sdPush1(value), sdPush1(key), sdOps(vm.SSTORE)) }
 
 // sdLog0 emits LOG0 with empty data.
@@ -574,6 +578,68 @@ func sdScenarios() []sdScenario {
 		e.exec(27, w, 0, nil)
 		e.mint()
 	})
+	// a zero-balance contract self-destructs to itself after a non-zero
+	// credit earlier in the transaction (before Cancun, the previous base's
+	// AddBalance(this, 0) resets the amount SuicideTxLogMismatchPanic compares)
+	add("sd64_zero_balance_forward_then_self", func(e *sdEnv) {
+		c := e.deploy(sdCat(sdCall(vm.CALL, benef, -1), sdSelfdestructSelf), 0)
+		e.exec(27, c, 5, nil)
+		e.mint()
+		e.transfer(26, benef, 1)
+		e.mint()
+	})
+	add("sd65_ctor_zero_balance_forward_then_self", func(e *sdEnv) {
+		e.exec(28, "", 5, sdCat(sdCall(vm.CALL, benef, -1), sdSelfdestructSelf))
+		e.mint()
+	})
+	add("sd66_to_eoa_then_delegatecall_self_zero_balance", func(e *sdEnv) {
+		x := e.deploy(sdSelfdestructTo(benef), 500)
+		lib := e.deploy(sdSelfdestructSelf, 0)
+		w := e.deploy(sdCat(sdCall(vm.CALL, x, 0), sdDelegateCall(lib), sdStop), 0)
+		e.exec(27, w, 0, nil)
+		e.mint()
+	})
+	// after an existing contract self-destructed to itself, the caller starts
+	// a frame that reverts: the contract's writes come before that frame's
+	// snapshot and are not reverted with it
+	add("sd67_self_then_call_reverting", func(e *sdEnv) {
+		c := e.deploy(sdSelfdestructSelf, 1000)
+		r := e.deploy(sdRevert, 0)
+		w := e.deploy(sdCat(sdCall(vm.CALL, c, 0), sdCall(vm.CALL, r, 0), sdSstore(1, 1), sdStop), 10)
+		e.exec(27, w, 0, nil)
+		e.mint()
+	})
+	add("sd68_self_then_create_reverting", func(e *sdEnv) {
+		c := e.deploy(sdSelfdestructSelf, 1000)
+		// CREATE with init code PUSH1 0 DUP1 REVERT, written with MSTORE8
+		body := sdCat(sdPush1(0x60), sdPush1(0), sdOps(vm.MSTORE8), sdPush1(0), sdPush1(1), sdOps(vm.MSTORE8),
+			sdPush1(0x80), sdPush1(2), sdOps(vm.MSTORE8), sdPush1(0xfd), sdPush1(3), sdOps(vm.MSTORE8),
+			sdPush1(4), sdPush1(0), sdPush1(0), sdOps(vm.CREATE, vm.POP), sdSstore(1, 1), sdStop)
+		w := e.deploy(sdCat(sdCall(vm.CALL, c, 0), body), 10)
+		e.exec(27, w, 0, nil)
+		e.mint()
+	})
+	add("sd69_self_then_staticcall_then_call_reverting_with_value", func(e *sdEnv) {
+		c := e.deploy(sdSelfdestructSelf, 1000)
+		r := e.deploy(sdRevert, 0)
+		w := e.deploy(sdCat(sdCall(vm.CALL, c, 0), sdStaticCall(c), sdCall(vm.CALL, r, 5), sdStop), 10)
+		e.exec(27, w, 0, nil)
+		e.mint()
+	})
+	// nested: V calls W, W calls C (an existing contract self-destructs to
+	// itself), then W self-destructs right away, to itself or to an EOA,
+	// with no state change in between; V continues afterwards
+	nested := func(wTail func() []byte) func(e *sdEnv) {
+		return func(e *sdEnv) {
+			c := e.deploy(sdSelfdestructSelf, 1000)
+			w := e.deploy(sdCat(sdCall(vm.CALL, c, 0), wTail()), 500)
+			v := e.deploy(sdCat(sdCall(vm.CALL, w, 0), sdSstore(1, 1), sdCall(vm.CALL, c, 3), sdStop), 100)
+			e.exec(27, v, 0, nil)
+			e.mint()
+		}
+	}
+	add("sd70_nested_self_then_caller_self", nested(func() []byte { return sdSelfdestructSelf }))
+	add("sd71_nested_self_then_caller_to_eoa", nested(func() []byte { return sdSelfdestructTo(benef) }))
 
 	// ---- controls without SELFDESTRUCT ----
 	add("c01_transfers", func(e *sdEnv) {
