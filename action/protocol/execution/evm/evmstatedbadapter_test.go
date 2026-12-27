@@ -528,7 +528,11 @@ func TestSnapshotRevertAndCommit(t *testing.T) {
 				if e.amount != nil {
 					stateDB.AddBalance(e.addr, uint256.MustFromBig(e.amount), 0)
 				}
-				stateDB.AddBalance(e.beneficiary, stateDB.GetBalance(e.addr), 0) // simulate transfer to beneficiary inside Suicide()
+				// simulate SELFDESTRUCT with Cancun enabled: the EVM moves the
+				// balance to the beneficiary, then marks the contract
+				bal := stateDB.GetBalance(e.addr).Clone()
+				stateDB.SubBalance(e.addr, bal, tracing.BalanceDecreaseSelfdestruct)
+				stateDB.AddBalance(e.beneficiary, bal, tracing.BalanceIncreaseSelfdestruct)
 				stateDB.SelfDestruct(e.addr)
 				require.Equal(e.exist, stateDB.Exist(e.addr))
 				require.Zero(new(uint256.Int).Cmp(stateDB.GetBalance(e.addr)))
