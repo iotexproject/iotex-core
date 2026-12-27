@@ -42,6 +42,9 @@ func TestSelfDestructToSelfTransferLogsPostVanuatu(t *testing.T) {
 		cfg.OsakaTime = nil
 		cfg.AmsterdamTime = nil
 		cfg.BogotaTime = nil
+		// IoTeX chain configs always set GreenlandBlock (see getChainConfig);
+		// go-ethereum uses it to keep the IoTeX SELFDESTRUCT call sequence.
+		cfg.GreenlandBlock = big.NewInt(0)
 		blockCtx := vm.BlockContext{
 			BlockNumber: big.NewInt(100),
 			Time:        1_800_000_000,
