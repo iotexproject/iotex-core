@@ -22,6 +22,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
+	"github.com/iotexproject/iotex-address/address"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,8 +32,9 @@ import (
 // reverts a snapshot, without writing the pending pair first would put the
 // writes in a different order than the previous base, and nodes would reject
 // each other's blocks. TestSelfDestructFlushClassification makes every
-// exported method of the adapter types be classified here; a new method fails
-// the test until it is added to one of the two lists.
+// exported method of StateDBAdapter be classified here, and every exported
+// method of a type that embeds it call the embedded method first (or be
+// listed in sdWrapperExceptions); a new method fails the test until then.
 
 // sdFlushingMethods write the pending pair before anything else. Each entry
 // calls the method (snap is a snapshot taken before the self-destruct); the
@@ -70,12 +72,12 @@ var sdFlushingMethods = map[string]func(t *testing.T, db *StateDBAdapter, snap i
 }
 
 // sdNonFlushingMethods neither write the working set or the transaction
-// logs nor take or revert a snapshot. Each entry gives the reason and, when it
-// can be called on its own, a call; the test checks that the call writes
-// nothing and leaves the pending pair to the next flushing method.
+// logs nor take or revert a snapshot. Each entry gives the reason and a call;
+// the test checks that the call makes no PutState or DelState at all, adds no
+// transaction log, and leaves the pending pair to the next flushing method.
 var sdNonFlushingMethods = map[string]struct {
 	reason string
-	call   func(db *StateDBAdapter)
+	call   func(db *StateDBAdapter) // required
 }{
 	"GetBalance":                {"read; the pending pair leaves the balance unchanged", func(db *StateDBAdapter) { db.GetBalance(sdSeqC) }},
 	"GetNonce":                  {"read", func(db *StateDBAdapter) { db.GetNonce(sdSeqC) }},
@@ -119,87 +121,113 @@ var sdNonFlushingMethods = map[string]struct {
 	}},
 }
 
-type sdAdapterMethod struct{ recv, name string }
+// sdWrapperExceptions lists the exported methods of types embedding the
+// adapter that do not start by calling the embedded method, with the reason.
+var sdWrapperExceptions = map[string]string{
+	"ErigonStateDBAdapterDryrun.GetCode":     "reads code from the Erigon state; writes nothing",
+	"ErigonStateDBAdapterDryrun.GetCodeHash": "reads code from the Erigon state; writes nothing",
+	"ErigonStateDBAdapterDryrun.GetCodeSize": "reads code from the Erigon state; writes nothing",
+}
 
-// sdAdapterMethods returns the exported methods declared in this package on
-// the adapter types, read from the source.
-func sdAdapterMethods(t *testing.T) []sdAdapterMethod {
+type sdMethod struct {
+	recv string // receiver type, pointer or value
+	decl *ast.FuncDecl
+}
+
+// sdAdapterSource parses this package (without tests) and returns the
+// exported methods of StateDBAdapter and of every struct type embedding it,
+// directly or through another such type, and the embedded type of each.
+func sdAdapterSource(t *testing.T) ([]sdMethod, map[string]string) {
 	files, err := filepath.Glob("*.go")
 	require.NoError(t, err)
-	fset := token.NewFileSet()
-	var out []sdAdapterMethod
+	var parsed []*ast.File
 	for _, f := range files {
-		if strings.HasSuffix(f, "_test.go") {
-			continue
+		if !strings.HasSuffix(f, "_test.go") {
+			file, err := parser.ParseFile(token.NewFileSet(), f, nil, 0)
+			require.NoError(t, err)
+			parsed = append(parsed, file)
 		}
-		file, err := parser.ParseFile(fset, f, nil, 0)
-		require.NoError(t, err)
+	}
+	typeName := func(e ast.Expr) string {
+		if star, ok := e.(*ast.StarExpr); ok {
+			e = star.X
+		}
+		if id, ok := e.(*ast.Ident); ok {
+			return id.Name
+		}
+		return ""
+	}
+	embeds := map[string]string{"StateDBAdapter": ""}
+	for changed := true; changed; {
+		changed = false
+		for _, file := range parsed {
+			ast.Inspect(file, func(n ast.Node) bool {
+				ts, ok := n.(*ast.TypeSpec)
+				if !ok {
+					return true
+				}
+				st, ok := ts.Type.(*ast.StructType)
+				if _, done := embeds[ts.Name.Name]; !ok || done {
+					return true
+				}
+				for _, f := range st.Fields.List {
+					if _, isAdapter := embeds[typeName(f.Type)]; len(f.Names) == 0 && isAdapter {
+						embeds[ts.Name.Name], changed = typeName(f.Type), true
+					}
+				}
+				return true
+			})
+		}
+	}
+	var methods []sdMethod
+	for _, file := range parsed {
 		for _, d := range file.Decls {
 			fn, ok := d.(*ast.FuncDecl)
 			if !ok || fn.Recv == nil || !fn.Name.IsExported() {
 				continue
 			}
-			star, ok := fn.Recv.List[0].Type.(*ast.StarExpr)
-			if !ok {
-				continue
+			if recv := typeName(fn.Recv.List[0].Type); recv != "" {
+				if _, ok := embeds[recv]; ok {
+					methods = append(methods, sdMethod{recv, fn})
+				}
 			}
-			ident, ok := star.X.(*ast.Ident)
-			if !ok || !strings.Contains(ident.Name, "StateDBAdapter") {
-				continue
-			}
-			out = append(out, sdAdapterMethod{ident.Name, fn.Name.Name})
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].recv+out[i].name < out[j].recv+out[j].name })
-	return out
+	sort.Slice(methods, func(i, j int) bool {
+		return methods[i].recv+"."+methods[i].decl.Name.Name < methods[j].recv+"."+methods[j].decl.Name.Name
+	})
+	return methods, embeds
 }
 
-// sdCallsBaseFirst reports whether the first statement of the method declared
-// on recv is a call of the embedded StateDBAdapter method of the same name.
-func sdCallsBaseFirst(t *testing.T, recv, name string) bool {
-	files, err := filepath.Glob("*.go")
-	require.NoError(t, err)
-	fset := token.NewFileSet()
-	for _, f := range files {
-		if strings.HasSuffix(f, "_test.go") {
-			continue
+// sdCallsEmbeddedFirst reports whether the first statement of fn is a call
+// of the method of the same name on the embedded field.
+func sdCallsEmbeddedFirst(fn *ast.FuncDecl, embedded string) bool {
+	if fn.Body == nil || len(fn.Body.List) == 0 {
+		return false
+	}
+	var call ast.Expr
+	switch s := fn.Body.List[0].(type) {
+	case *ast.ExprStmt:
+		call = s.X
+	case *ast.ReturnStmt:
+		if len(s.Results) == 1 {
+			call = s.Results[0]
 		}
-		file, err := parser.ParseFile(fset, f, nil, 0)
-		require.NoError(t, err)
-		for _, d := range file.Decls {
-			fn, ok := d.(*ast.FuncDecl)
-			if !ok || fn.Recv == nil || fn.Name.Name != name || len(fn.Body.List) == 0 {
-				continue
-			}
-			if star, ok := fn.Recv.List[0].Type.(*ast.StarExpr); !ok || star.X.(*ast.Ident).Name != recv {
-				continue
-			}
-			var call ast.Expr
-			switch s := fn.Body.List[0].(type) {
-			case *ast.ExprStmt:
-				call = s.X
-			case *ast.ReturnStmt:
-				if len(s.Results) == 1 {
-					call = s.Results[0]
-				}
-			case *ast.AssignStmt:
-				if len(s.Rhs) == 1 {
-					call = s.Rhs[0]
-				}
-			}
-			c, ok := call.(*ast.CallExpr)
-			if !ok {
-				return false
-			}
-			sel, ok := c.Fun.(*ast.SelectorExpr)
-			if !ok || sel.Sel.Name != name {
-				return false
-			}
-			inner, ok := sel.X.(*ast.SelectorExpr)
-			return ok && inner.Sel.Name == "StateDBAdapter"
+	case *ast.AssignStmt:
+		if len(s.Rhs) == 1 {
+			call = s.Rhs[0]
 		}
 	}
-	return false
+	c, ok := call.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := c.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != fn.Name.Name {
+		return false
+	}
+	field, ok := sel.X.(*ast.SelectorExpr)
+	return ok && field.Sel.Name == embedded
 }
 
 func TestSelfDestructFlushClassification(t *testing.T) {
@@ -210,22 +238,24 @@ func TestSelfDestructFlushClassification(t *testing.T) {
 	}
 	for name, m := range sdNonFlushingMethods {
 		r.NotEmpty(m.reason, name)
+		r.NotNil(m.call, "%s needs a call", name)
 	}
 
-	// every exported method declared on the adapter types is classified
+	methods, embeds := sdAdapterSource(t)
 	declared := map[string]bool{}
-	for _, m := range sdAdapterMethods(t) {
-		_, flushes := sdFlushingMethods[m.name]
-		_, other := sdNonFlushingMethods[m.name]
-		r.True(flushes || other, "%s.%s is not classified: add it to sdFlushingMethods (and call flushSelfDestructToSelf first) or to sdNonFlushingMethods with the reason", m.recv, m.name)
+	for _, m := range methods {
+		name := m.recv + "." + m.decl.Name.Name
 		if m.recv == "StateDBAdapter" {
-			declared[m.name] = true
+			declared[m.decl.Name.Name] = true
+			_, flushes := sdFlushingMethods[m.decl.Name.Name]
+			_, other := sdNonFlushingMethods[m.decl.Name.Name]
+			r.True(flushes || other, "%s is not classified: add it to sdFlushingMethods (and call flushSelfDestructToSelf first) or to sdNonFlushingMethods with the reason", name)
 			continue
 		}
-		// a wrapper of a flushing method must call the base method first,
-		// so that the pair is written before the wrapper does anything
-		if flushes {
-			r.True(sdCallsBaseFirst(t, m.recv, m.name), "%s.%s must call StateDBAdapter.%s as its first statement", m.recv, m.name, m.name)
+		// a wrapper must call the embedded method first, so that the pair
+		// is written before the wrapper does anything
+		if _, ok := sdWrapperExceptions[name]; !ok {
+			r.True(sdCallsEmbeddedFirst(m.decl, embeds[m.recv]), "%s must call %s.%s as its first statement, or be listed in sdWrapperExceptions", name, embeds[m.recv], m.decl.Name.Name)
 		}
 	}
 	for name := range sdFlushingMethods {
@@ -234,7 +264,6 @@ func TestSelfDestructFlushClassification(t *testing.T) {
 	for name := range sdNonFlushingMethods {
 		r.True(declared[name], "stale entry %s", name)
 	}
-	// and so is every method of vm.StateDB
 	ifc := reflect.TypeOf((*vm.StateDB)(nil)).Elem()
 	for i := 0; i < ifc.NumMethod(); i++ {
 		r.True(declared[ifc.Method(i).Name], "vm.StateDB.%s is not declared on StateDBAdapter", ifc.Method(i).Name)
@@ -245,32 +274,38 @@ func TestSelfDestructFlushClassification(t *testing.T) {
 			db, sm := newSDTranslateEnv(t, true, 1000)
 			snap := db.Snapshot()
 			require.False(t, db.IsNewContract(sdSeqC))
-			require.Empty(t, sm.writes)
+			require.Empty(t, sm.all)
 			call(t, db, snap)
-			require.GreaterOrEqual(t, len(sm.writes), 2)
-			require.Equal(t, []string{"C=0", "C=1000"}, sm.writes[:2])
+			require.GreaterOrEqual(t, len(sm.all), 2)
+			require.Equal(t, []string{"C=0", "C=1000"}, sm.all[:2], "the pair must be the first writes")
+			logs := db.TransactionLogs()
 			if name == "RevertToSnapshot" {
 				// written, then reverted with its log
-				require.Empty(t, db.TransactionLogs())
+				require.Empty(t, logs)
 			} else {
-				require.NotEmpty(t, db.TransactionLogs())
+				require.NotEmpty(t, logs)
+				require.Equal(t, sdSeqIoAddr(sdSeqC), logs[0].Sender, "the pair's log must be the first log")
+				require.Equal(t, sdSeqIoAddr(sdSeqC), logs[0].Recipient)
+				require.Equal(t, "1000", logs[0].Amount.String())
 			}
 			require.Equal(t, uint64(1000), db.GetBalance(sdSeqC).Uint64())
 		})
 	}
 	for name, m := range sdNonFlushingMethods {
-		if m.call == nil {
-			continue
-		}
 		t.Run("does not flush/"+name, func(t *testing.T) {
 			db, sm := newSDTranslateEnv(t, true, 1000)
 			require.False(t, db.IsNewContract(sdSeqC))
 			m.call(db)
-			require.Empty(t, sm.writes, "%s wrote the working set", name)
+			require.Empty(t, sm.all, "%s wrote the working set", name)
 			require.Empty(t, db.TransactionLogs(), "%s added a transaction log", name)
 			// the pair is still pending and written by the next flushing call
 			require.NoError(t, db.CommitContracts())
-			require.Equal(t, []string{"C=0", "C=1000"}, sm.writes[:2])
+			require.Equal(t, []string{"C=0", "C=1000"}, sm.all[:2])
 		})
 	}
+}
+
+func sdSeqIoAddr(addr common.Address) string {
+	a, _ := address.FromBytes(addr.Bytes())
+	return a.String()
 }

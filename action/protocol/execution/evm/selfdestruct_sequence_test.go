@@ -26,28 +26,47 @@ import (
 	"github.com/iotexproject/iotex-core/v2/state"
 )
 
-// sdRecordingSM records the account writes of the adapter in order. The
-// delta state digest of a block is the hash of these writes, so the order and
-// number of writes made by SELFDESTRUCT must match the previous base
-// (go-ethereum v1.15), whatever StateDB calls go-ethereum makes.
+// sdRecordingSM records the writes of the adapter in order. The delta state
+// digest of a block is the hash of these writes, so the order and number of
+// writes made by SELFDESTRUCT must match the previous base (go-ethereum
+// v1.15), whatever StateDB calls go-ethereum makes. writes holds the account
+// writes of the named accounts ("C=1000"); all holds every PutState and
+// DelState, whatever the key, namespace or type.
 type sdRecordingSM struct {
 	protocol.StateManager
 	names  map[hash.Hash160]string
 	on     bool
 	writes []string
+	all    []string
 }
 
 func (r *sdRecordingSM) PutState(s interface{}, opts ...protocol.StateOption) (uint64, error) {
-	if acct, ok := s.(*state.Account); ok && r.on {
+	if r.on {
 		cfg, err := protocol.CreateStateConfig(opts...)
 		if err != nil {
 			return 0, err
 		}
-		if name, ok := r.names[hash.BytesToHash160(cfg.Key)]; ok {
-			r.writes = append(r.writes, fmt.Sprintf("%s=%s", name, acct.Balance))
+		entry := fmt.Sprintf("put %s/%x", cfg.Namespace, cfg.Key)
+		if acct, ok := s.(*state.Account); ok && cfg.Namespace == "" {
+			if name, ok := r.names[hash.BytesToHash160(cfg.Key)]; ok {
+				entry = fmt.Sprintf("%s=%s", name, acct.Balance)
+				r.writes = append(r.writes, entry)
+			}
 		}
+		r.all = append(r.all, entry)
 	}
 	return r.StateManager.PutState(s, opts...)
+}
+
+func (r *sdRecordingSM) DelState(opts ...protocol.StateOption) (uint64, error) {
+	if r.on {
+		cfg, err := protocol.CreateStateConfig(opts...)
+		if err != nil {
+			return 0, err
+		}
+		r.all = append(r.all, fmt.Sprintf("del %s/%x", cfg.Namespace, cfg.Key))
+	}
+	return r.StateManager.DelState(opts...)
 }
 
 type sdSeqEnv struct {
