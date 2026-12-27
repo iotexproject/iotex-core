@@ -84,6 +84,7 @@
             <a class="btn-secondary" href="#docs-connect">Connect a Chain</a>
             <a class="hero-quiet-link" href="#mine">CPU Miner</a>
             <a class="hero-quiet-link" href="#docs">Docs</a>
+            <a class="hero-quiet-link" href="https://github.com/iotexproject/bunkernet-sdk" target="_blank" rel="noopener">SDK ↗</a>
             <a class="hero-quiet-link" href="https://github.com/iotexproject/iips/blob/master/iip-67.md" target="_blank" rel="noopener">IIP-67 Spec ↗</a>
           </div>
         </div>
@@ -791,18 +792,17 @@ curl -sL https://bunkerpq.ai/api/targets/0x9004/attack.py | python3</pre>
 
             <div class="doc-code-frame">
               <div class="doc-code-bar">
-                <span>Shell · Native multi-core Python &amp; CUDA workers</span>
+                <span>Shell · Native Go, Python &amp; CUDA workers (<a class="docs-inline-link" href="https://github.com/iotexproject/bunkernet-miner" target="_blank" rel="noopener">iotexproject/bunkernet-miner ↗</a>)</span>
                 <button type="button" class="btn-ghost-sm" data-copy="pouw-doc-code">Copy</button>
               </div>
-              <pre id="pouw-doc-code"># 1-shot starter test gas (~1s, 0.5 BPQ in Era 0)
-curl -sL https://bunkerpq.ai/api/pouw/miner.py | python3 - --wallet 0xYourAddr --once
+              <pre id="pouw-doc-code"># Native multi-core Go solver (fastest CPU path; prebuilt binaries at github.com/iotexproject/bunkernet-miner/releases)
+go install github.com/iotexproject/bunkernet-miner/cmd/bunkernet-miner@latest
+bunkernet-miner --wallet 0xYourAddr --once          # ~0.2s starter drip (+0.5 BPQ)
+bunkernet-miner --wallet 0xYourAddr --workers 8     # continuous multi-core Montgomery batch solver
 
-# Continuous multi-core curve solver (macOS &amp; Linux)
+# Zero-dependency Python 3 fallback &amp; CUDA GPU kernel
 curl -sL https://bunkerpq.ai/api/pouw/miner.py | python3 - --wallet 0xYourAddr --workers 4
-
-# Reference CUDA GPU kernel &amp; live status JSON
-curl -sLO https://bunkerpq.ai/api/pouw/miner.cu
-curl -s https://bunkerpq.ai/api/pouw/status | jq .</pre>
+curl -sLO https://bunkerpq.ai/api/pouw/miner.cu &amp;&amp; curl -s https://bunkerpq.ai/api/pouw/status | jq .</pre>
             </div>
           </article>
 
@@ -814,26 +814,25 @@ curl -s https://bunkerpq.ai/api/pouw/status | jq .</pre>
             </header>
 
             <h3 class="docs-h3" id="con-track-a">Track A: Connect a Peer Chain (<code>bunkernet-cli</code>)</h3>
-            <p class="docs-body-p"><code>bunkernet-cli init</code> scaffolds a committee seed, manifest, and flat <code>verify_qc.bin</code> RV64IM verifier; <code>bunkernet-cli test</code> enforces positive acceptance and negative byte-flip rejection locally before on-chain registration.</p>
+            <p class="docs-body-p">Install <code>bunkernet-cli</code> via <code>go install</code> or grab a prebuilt macOS/Linux binary from <a class="docs-inline-link" href="https://github.com/iotexproject/bunkernet-sdk/releases" target="_blank" rel="noopener">iotexproject/bunkernet-sdk ↗</a>. <code>bunkernet-cli init</code> scaffolds a committee seed, manifest, and flat <code>verify_qc.bin</code> RV64IM verifier; <code>bunkernet-cli test</code> and <code>probe</code> benchmark execution locally before on-chain registration.</p>
             <div class="doc-code-frame">
               <div class="doc-code-bar">
-                <span>Shell · Scaffold, test, run sidecar &amp; register</span>
+                <span>Shell · Install SDK, scaffold, probe, run sidecar &amp; register</span>
                 <button type="button" class="btn-ghost-sm" data-copy="cli-code">Copy</button>
               </div>
-              <pre id="cli-code"># Build bunkernet-cli from the pqai branch
-git clone -b pqai https://github.com/iotexproject/iotex-core.git
-cd iotex-core &amp;&amp; go build -o bunkernet-cli ./tools/bunkernet-cli
+              <pre id="cli-code"># Install standalone bunkernet-cli (or download from github.com/iotexproject/bunkernet-sdk/releases)
+go install github.com/iotexproject/bunkernet-sdk/cmd/bunkernet-cli@latest
+bunkernet-cli scorecard
 
-# 1. Scaffold keys, manifest &amp; verify_qc.bin + run local positive/negative self-test
-./bunkernet-cli init --name my-pq-chain --alg compactmq --out ./my-chain
-./bunkernet-cli test --alg compactmq --threshold 3 --committee 4
+# 1. Scaffold keys, manifest &amp; verify_qc.bin + run local RV64IM self-test &amp; gas probe
+bunkernet-cli init --name my-pq-chain --alg compactmq --out ./my-chain
+bunkernet-cli test --alg compactmq --threshold 3 --committee 4
+bunkernet-cli probe --bin ./my-chain/verify_qc.bin
 
-# 2. Start isolated Unix-socket crypto sidecar (mode 0600) &amp; register on Hub
-./bunkernet-cli sidecar --alg compactmq --keyfile ./my-chain/committee-seed.json --sock /tmp/my-chain.sock
-BUNKERNET_PRIVATE_KEY=0x... ./bunkernet-cli register \
-  --hub-rpc https://rpc.bunkerpq.ai --registry &lt;REGISTRY_ADDR&gt; \
-  --alg compactmq --name MyChain --keyfile ./my-chain/committee-seed.json
-./bunkernet-cli scorecard --hub-rpc https://rpc.bunkerpq.ai --registry &lt;REGISTRY_ADDR&gt;</pre>
+# 2. Start isolated Unix-socket crypto sidecar (mode 0600) &amp; register on Hub Chain 4691
+bunkernet-cli sidecar --alg compactmq --keyfile ./my-chain/committee-seed.json --sock /tmp/my-chain.sock
+BUNKERNET_PRIVATE_KEY=0x... bunkernet-cli register \
+  --name MyChain --alg compactmq --keyfile ./my-chain/committee-seed.json --bounty-bpq 100</pre>
             </div>
 
             <h3 class="docs-h3" id="con-sidecar-rpc">Language-Agnostic Unix Sidecar Protocol</h3>
@@ -1121,7 +1120,9 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });</pre
 
             <div class="docs-toc-meta">
               <div class="docs-nav-label">Resources</div>
-              <a class="docs-quick-link" href="https://github.com/iotexproject/iotex-core/tree/pqai" target="_blank" rel="noopener">GitHub (pqai) ↗</a>
+              <a class="docs-quick-link" href="https://github.com/iotexproject/bunkernet-sdk" target="_blank" rel="noopener">bunkernet-sdk ↗</a>
+              <a class="docs-quick-link" href="https://github.com/iotexproject/bunkernet-miner" target="_blank" rel="noopener">bunkernet-miner ↗</a>
+              <a class="docs-quick-link" href="https://github.com/iotexproject/iotex-core/tree/pqai" target="_blank" rel="noopener">iotex-core (pqai) ↗</a>
               <a class="docs-quick-link" href="https://explorer.bunkerpq.ai" target="_blank" rel="noopener">Blockscout ↗</a>
               <a class="docs-quick-link" href="/api/network" target="_blank" rel="noopener">/api/network JSON ↗</a>
             </div>
@@ -1239,9 +1240,11 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });</pre
             </div>
             <div id="miner-leaderboard" class="table-frame compact"></div>
             <div class="pouw-cli-hint">
-              <span class="mono-meta">Native Python / CUDA:</span>
-              <code id="miner-cli-cmd">curl -sL https://bunkerpq.ai/api/pouw/miner.py | python3 - --wallet 0xYourAddress --workers 8</code>
+              <span class="mono-meta">Native CLI / CUDA:</span>
+              <code id="miner-cli-cmd">bunkernet-miner --wallet 0xYourAddress --workers 8</code>
               <button type="button" class="btn-ghost-sm" data-copy="miner-cli-cmd">Copy</button>
+              <a class="inline-ext" href="https://github.com/iotexproject/bunkernet-miner/releases" target="_blank" rel="noopener">Download ↗</a>
+              <a class="inline-ext" href="/api/pouw/miner.py" target="_blank" rel="noopener">miner.py ↗</a>
               <a class="inline-ext" href="/api/pouw/miner.cu" target="_blank" rel="noopener">miner.cu ↗</a>
             </div>
           </div>
@@ -1266,7 +1269,8 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });</pre
         <a href="#mine">CPU Miner</a>
         <a href="#docs">Docs</a>
         <a id="footer-block-explorer" href="https://explorer.bunkerpq.ai" target="_blank" rel="noopener">Explorer ↗</a>
-        <a href="https://github.com/iotexproject/iotex-core/tree/pqai" target="_blank" rel="noopener">GitHub ↗</a>
+        <a href="https://github.com/iotexproject/bunkernet-sdk" target="_blank" rel="noopener">SDK ↗</a>
+        <a href="https://github.com/iotexproject/bunkernet-miner" target="_blank" rel="noopener">Miner ↗</a>
       </div>
     </div>
   </footer>

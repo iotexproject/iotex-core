@@ -63,9 +63,9 @@
 
   const QUICK_TERM_COMMANDS = {
     redteam: 'curl -sL https://bunkerpq.ai/api/targets/0x9004/attack.py | python3',
-    pouw: 'curl -sL https://bunkerpq.ai/api/pouw/miner.py | python3 - --wallet 0x000000000000000000000000000000000000bEEF --once',
+    pouw: 'go install github.com/iotexproject/bunkernet-miner/cmd/bunkernet-miner@latest && bunkernet-miner --wallet 0x000000000000000000000000000000000000bEEF --once',
     benchmarks: "curl -s https://bunkerpq.ai/api/benchmarks | jq '.items[] | {id, name, bytes:.sigOrQcBytes, gas:.measuredGas, trophy:.trophyToken}'",
-    connect: 'bunkernet-cli init --name my-chain --alg MyScheme && bunkernet-cli test',
+    connect: 'go install github.com/iotexproject/bunkernet-sdk/cmd/bunkernet-cli@latest && bunkernet-cli init --name my-pq-chain --alg compactmq && bunkernet-cli test',
   };
 
   let toastTimer = null;
@@ -321,20 +321,20 @@
       || Network.meta?.lightClientRegistry
       || '<REGISTRY_ADDR>';
 
-    setTxt('cli-code', `# Build bunkernet-cli from the pqai branch
-git clone -b pqai https://github.com/iotexproject/iotex-core.git
-cd iotex-core && go build -o bunkernet-cli ./tools/bunkernet-cli
+    setTxt('cli-code', `# Install standalone bunkernet-cli (or download from github.com/iotexproject/bunkernet-sdk/releases)
+go install github.com/iotexproject/bunkernet-sdk/cmd/bunkernet-cli@latest
+bunkernet-cli scorecard --hub-rpc ${hubRpc} --registry ${registryAddr}
 
-# 1. Scaffold keys, manifest & verify_qc.bin + run local positive/negative self-test
-./bunkernet-cli init --name my-pq-chain --alg compactmq --out ./my-chain
-./bunkernet-cli test --alg compactmq --threshold 3 --committee 4
+# 1. Scaffold keys, manifest & verify_qc.bin + run local RV64IM self-test & gas probe
+bunkernet-cli init --name my-pq-chain --alg compactmq --out ./my-chain
+bunkernet-cli test --alg compactmq --threshold 3 --committee 4
+bunkernet-cli probe --bin ./my-chain/verify_qc.bin
 
-# 2. Start isolated Unix-socket crypto sidecar (mode 0600) & register on Hub
-./bunkernet-cli sidecar --alg compactmq --keyfile ./my-chain/committee-seed.json --sock /tmp/my-chain.sock
-BUNKERNET_PRIVATE_KEY=0x... ./bunkernet-cli register \\
+# 2. Start isolated Unix-socket crypto sidecar (mode 0600) & register on Hub Chain 4691
+bunkernet-cli sidecar --alg compactmq --keyfile ./my-chain/committee-seed.json --sock /tmp/my-chain.sock
+BUNKERNET_PRIVATE_KEY=0x... bunkernet-cli register \\
   --hub-rpc ${hubRpc} --registry ${registryAddr} \\
-  --alg compactmq --name MyChain --keyfile ./my-chain/committee-seed.json
-./bunkernet-cli scorecard --hub-rpc ${hubRpc} --registry ${registryAddr}`);
+  --name MyChain --alg compactmq --keyfile ./my-chain/committee-seed.json --bounty-bpq 100`);
 
     setTxt('network-code', JSON.stringify({
       chainId: '0x1253',
@@ -618,7 +618,7 @@ bunkernet-cli account call --scheme ${suite.id} \\
         trophyToken: s.trophyToken || 'BPQ-3',
         sponsor: s.sponsor || 'BunkerNet Red-Team Fund',
         offchainGrant: s.offchainGrant || 'BPQ-3 Trophy · First-Blood Grant',
-        redeemUrl: s.redeemUrl || 'https://github.com/iotexproject/iotex-core/tree/pqai',
+        redeemUrl: s.redeemUrl || 'https://github.com/iotexproject/bunkernet-sdk',
         status: s.status,
       }));
 
@@ -2523,12 +2523,11 @@ cast send ${registryAddr} \\
 
   function updateMinerCliSnippet(addr) {
     const clean = /^0x[0-9a-fA-F]{40}$/.test(String(addr || '').trim()) ? String(addr).trim() : '0xYourAddress';
-    const base = Network.endpoints?.api || 'https://bunkerpq.ai';
     if ($('miner-cli-cmd')) {
-      $('miner-cli-cmd').textContent = `curl -sL ${base}/api/pouw/miner.py | python3 - --wallet ${clean} --workers ${HW_CORES}`;
+      $('miner-cli-cmd').textContent = `bunkernet-miner --wallet ${clean} --workers ${HW_CORES}`;
     }
     if ($('pouw-cli-inline') && clean !== '0xYourAddress') {
-      $('pouw-cli-inline').textContent = `curl -sL ${base}/api/pouw/miner.py | python3 - --wallet ${clean} --workers 4`;
+      $('pouw-cli-inline').textContent = `bunkernet-miner --wallet ${clean} --workers 4`;
     }
   }
 
@@ -3756,9 +3755,8 @@ cast send ${registryAddr} \\
       faucetAddrInput.addEventListener('input', () => {
         const v = faucetAddrInput.value.trim();
         const sample = /^0x[a-fA-F0-9]{40}$/.test(v) ? v : '0xYourAddress';
-        const base = Network.endpoints?.api || 'https://bunkerpq.ai';
         if ($('pouw-cli-inline')) {
-          $('pouw-cli-inline').textContent = `curl -sL ${base}/api/pouw/miner.py | python3 - --wallet ${sample} --workers 4`;
+          $('pouw-cli-inline').textContent = `bunkernet-miner --wallet ${sample} --workers 4`;
         }
       });
     }
