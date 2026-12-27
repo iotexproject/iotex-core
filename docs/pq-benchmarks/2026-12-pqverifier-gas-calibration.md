@@ -2,7 +2,7 @@
 
 - **Report Date:** 2026-12-21 (UTC)
 - **Issue:** [#5118](https://github.com/iotexproject/iotex-core/issues/5118) (calibrate the IIP-64 §3.4 gas schedule). This report is **partial** with respect to that issue: see §8.1.
-- **Evaluated Baseline:** `iotex-core` `master` at `343fe7854` (the `PQVerifier` precompile from [#5111](https://github.com/iotexproject/iotex-core/pull/5111), behind `ToBeEnabled`). The benchmarks added with this report do not depend on [#5128](https://github.com/iotexproject/iotex-core/pull/5128) (still open); §2.4 and §9 say how they relate.
+- **Evaluated Baseline:** `iotex-core` `master` at `343fe7854` (the `PQVerifier` precompile from [#5111](https://github.com/iotexproject/iotex-core/pull/5111), behind `ToBeEnabled`). [#5128](https://github.com/iotexproject/iotex-core/pull/5128), which also benchmarked this precompile, was closed without merging, so the benchmarks added with this report are the calibration suite for it (§2.4).
 - **Authoritative Mainnet Baseline:** **2.5-second block interval**; block gas limits of **25M** (Wake) and **50M** (Tsunami)
 - **Scope:** measurement and recommendation only. No consensus code, no gas constant and no on-chain behavior is changed by this report or its PR.
 
@@ -17,6 +17,7 @@ All figures are for the single-thread, sampled-input measurements described in �
 - **Recommended change (ML-DSA only):** `baseGas` 2,700 → **3,900** (ML-DSA-44), 4,500 → **6,100** (ML-DSA-65), 6,000 → **10,100** (ML-DSA-87); the 6-gas per-word charge stays; SLH-DSA-SHA2 `baseGas` values stay as they are. The rule behind the numbers is in §5, and the arm64 row decides all three.
 - **Time estimate at 25M / 50M gas:** under the **current** schedule 0.88 s / 1.76 s on arm64 (35.2 ns/gas, ML-DSA-87) and 0.52 s / 1.05 s on amd64 (21.0 ns/gas); under the **recommended** schedule 0.53 s / 1.05 s on arm64 and 0.33 s / 0.66 s on amd64. These are well inside the 2.5-second interval **for the sampled inputs on these CPUs**, but they say nothing about a CPU 2× slower, about the rest of block processing, or about inputs that were not sampled (§8.2).
 - **SHA-NI matters only for SLH-DSA-SHA2**: switching it off made verification **2.1–2.8× slower**; ML-DSA and SLH-DSA-SHAKE use Keccak and are unaffected.
+- **Pure-Go build (§10):** `-tags purego` makes ML-DSA about 1.8× slower at 32 B on amd64 (no change on the arm64 laptop) and SLH-DSA-SHA2 about 4–6× slower on both. The recommended ML-DSA prices **do not hold** under that build (up to 1.3× `ecrecover` per gas on amd64, against the 0.8× rule), and neither do the current SLH-DSA-SHA2-128f and -192f prices on amd64. The recommendation is unchanged; it is derived for the default (assembly) build.
 - **Malformed frames are cheap to reject** in the measured cases: 0.45–0.95 µs for `RequiredGas` plus `Run` on amd64 (0.24–0.53 µs on arm64), independent of payload size. A rejected call still burns the gas forwarded to it.
 
 ## 2. Hardware, Method and Scope
@@ -63,9 +64,9 @@ Checked against the sources pinned by `go.mod` (`github.com/cloudflare/circl v1.
 
 It remains a simulation of the instruction set only, not of a Xeon (§8.1).
 
-### 2.4 Benchmark coverage and relation to #5128
+### 2.4 Benchmark coverage
 
-[#5128](https://github.com/iotexproject/iotex-core/pull/5128) adds `pqverifier_bench_test.go`: the `ecrecover` baseline and `PQVerifier` `Run` for the active algorithms with a valid signature at 32 B and 64 KiB (16-byte context), with `gas/op` and `ns/gas`. Its benchmarks call `RequiredGas` once outside the loop and time `Run` only. This work's benchmarks (new files; nothing in #5128's file is touched, and no identifier is shared, so the two merge in either order) time `RequiredGas` + `Run` in the loop, which needed its own `ecrecover` baseline and its own valid 32 B / 64 KiB cells; they therefore repeat that part of #5128 on purpose, at a consistent call boundary.
+The benchmarks are in new test files and need nothing else: the `ecrecover` baseline, the valid 32 B and 64 KiB cells, and every other case below time `RequiredGas` + `Run` in the loop, the EVM's call boundary. An earlier proposal for this precompile, [#5128](https://github.com/iotexproject/iotex-core/pull/5128) (closed without merging), timed only the valid 32 B / 64 KiB cells and the `ecrecover` baseline, with `RequiredGas` called once outside the loop; its cases are covered here at the consistent boundary, and §9 says how to cross-check against it.
 
 | Issue requirement | Where it is covered here |
 |---|---|
@@ -411,6 +412,7 @@ The last checks, measured per scheme and message size (range over the 27 scheme/
 - **No real SHA-NI-less host.** Issue #5118 asks for measurements on real `amd64` hardware without SHA-NI (nine algorithms and the `ecrecover` baseline on the same machine). None was available. The "SHA-NI off" class is the same Zen 2 core with Go's SHA-NI path disabled: it reproduces the instruction path (§2.3) but not clock speed, cache hierarchy, AVX-512 behavior or memory subsystem of a Xeon. A real run on such a host, with the same benchmarks and the `ecrecover` baseline measured there, is still required, and so this report only advances #5118 and does not complete it.
 - **The ML-DSA recommendation is decided by the arm64 row** (an Apple M1 Pro laptop, not Graviton or the Apple part the issue suggests, measured while other work was running). On amd64 alone the minimums are lower (§5). The ML-DSA values must be re-verified on real amd64 and arm64 server hardware before final pricing.
 - **The SLH-DSA recommendation (unchanged) rests on the simulation**, with only 1.35× slack for SLH-DSA-SHA2-128f against the headroom rule.
+- **The prices are derived for the default (assembly) build.** Under `-tags purego` they do not satisfy the rule (§10.4).
 
 ### 8.2 Method limits
 
@@ -418,7 +420,7 @@ The last checks, measured per scheme and message size (range over the 27 scheme/
 - **Single core, single thread, no contention.** No concurrent verification, no cache pressure from a running node (state trie, p2p), no NUMA, no SMT contention beyond the idle-ish sibling.
 - **No WAN, no consensus, no end-to-end block execution.** The report times the precompile boundary (`RequiredGas` + `Run`) and a hypothetical block full of it.
 - **Noisy shared hosts.** The amd64 host runs other services, and the arm64 host is a laptop under load (§2.1); individual runs showed bursts of 15–60% that the pooled medians remove but cannot account for in general. Repeated runs shift individual figures by a few percent. Pass-to-pass differences are visible in the samples file; §4.7 and the sensitivity table of §5 quantify their effect on the context comparison and on the minimum `baseGas`.
-- **Toolchain differences.** The amd64 binary was built with Go 1.26.12 (in a container, since the test binary needs `cgo` on linux/amd64 and cannot be cross-compiled without a C toolchain), the arm64 one with Go 1.26.0; both default build tags (assembly enabled). #5128 additionally compares `-tags purego`; that is not repeated here.
+- **Toolchain differences.** The amd64 binary was built with Go 1.26.12 (in a container, since the test binary needs `cgo` on linux/amd64 and cannot be cross-compiled without a C toolchain), the arm64 one with Go 1.26.0; both default build tags (assembly enabled). A `-tags purego` comparison, interleaved with the default build in its own session, is in §10.
 - **ns/gas uses `ecrecover` as the unit of value**, so the result is relative: if `ecrecover` is mispriced on some CPU, so is every recommendation. The `ecrecover` baseline is built from the same Go binary and its library, which may differ from production binaries.
 - **Gas is not only CPU time.** State growth, calldata, and the economic spam-deterrence role of price are outside the scope.
 - **Only verification is measured**, not signing, key generation or the public-key registry.
@@ -434,12 +436,22 @@ go test -run='^$' -bench=PQVerifierCalib -benchtime=100ms -count=3 -cpu=1 ./acti
 go test -run='^$' -bench=VerifyCalib -benchtime=100ms -count=3 -cpu=1 ./pkg/pqcrypto
 # no-SHA-NI simulation, on an amd64 host that has SHA-NI
 GODEBUG=cpu.sha=off go test -run='^$' -bench=PQVerifierCalib -benchtime=100ms -count=3 -cpu=1 ./action/protocol/execution/evm
+# pure-Go comparison (§10): build both test binaries once, then alternate them
+go test -c -o evm.default.test ./action/protocol/execution/evm
+go test -c -tags purego -o evm.purego.test ./action/protocol/execution/evm
+# repeat the pair three times, default first (on amd64: pinned core, GOMAXPROCS=1, nice -n 19)
+for i in 1 2 3; do
+  for b in default purego; do
+    ./evm.$b.test -test.run='^$' -test.bench='PQVerifierCalib(Ecrecover|Valid|Invalid|Ctx255|Edge)' \
+      -test.benchtime=100ms -test.count=1 -test.cpu=1 > $b-r$i.txt
+  done
+done
 ```
 
 - **Runs used here:** `-benchtime=100ms -cpu=1` everywhere; amd64 used `-count=3` twice (two passes, pinned with `taskset` to a different idle logical CPU each time, `nice -n 19`, `GOMAXPROCS=1`); arm64 used `-count=5` twice.
 - **Median:** per benchmark name, take all `ns/op` runs of all passes and take the median. The samples file lists every run.
-- **Smoke run:** `go test -run='^$' -bench=. -benchtime=1x ./action/protocol/execution/evm ./pkg/pqcrypto` took about 34 s of wall-clock time on an Apple M1 Pro with Go 1.26.0 (about 17 s for the `evm` package and 14 s for `pkg/pqcrypto`, nearly all of it signing the fixtures once per case; `1x` does not avoid that). CI does not run benchmarks, so these add nothing to its time; a shorter local smoke check is `-bench='PQVerifierCalibMalformed|PQVerifierCalibRequiredGas'`, which signs one fixture per scheme and size and takes about 4 s.
-- **Optional cross-check against #5128.** To compare the `Run`-only numbers of #5128 with the above, merge its head at the commit this report was written against and run its benchmarks:
+- **Smoke run:** `go test -run='^$' -bench=. -benchtime=1x ./action/protocol/execution/evm ./pkg/pqcrypto` took about 34 s of wall-clock time on an Apple M1 Pro with Go 1.26.0 (about 17 s for the `evm` package and 14 s for `pkg/pqcrypto`, nearly all of it signing the fixtures once per case; `1x` does not avoid that). With `-tags purego` the same command took about 105 s (81 s and 24 s), because the SLH-DSA fixtures are signed with the slower portable hashing. CI does not run benchmarks, so these add nothing to its time; a shorter local smoke check is `-bench='PQVerifierCalibMalformed|PQVerifierCalibRequiredGas'`, which signs one fixture per scheme and size and takes about 4 s.
+- **Optional cross-check against #5128 (closed, not merged).** The head commit of that pull request is still fetchable. To compare its `Run`-only numbers with the above, merge it at the commit this report was written against and run its benchmarks, with or without `-tags purego`:
 
   ```bash
   git fetch upstream pull/5128/head
@@ -447,25 +459,29 @@ GODEBUG=cpu.sha=off go test -run='^$' -bench=PQVerifierCalib -benchtime=100ms -c
   go test -run='^$' -bench='BenchmarkPQVerifier(BaselineEcrecover|ShortMsg|MaxMsg)' -benchtime=100ms -count=3 -cpu=1 ./action/protocol/execution/evm
   ```
 
-  Its numbers exclude `RequiredGas` from the loop and so run a little lower than the same cells here.
-- **Raw samples:** `2026-12-pqverifier-gas-calibration-samples.csv`, one row per platform and benchmark: `platform,benchmark,gas_per_op,ns_per_op_runs` (runs separated by `;`; `benchmark` omits the `Benchmark` prefix; `VerifyCalib/...` rows are `pkg/pqcrypto`, `PQVerifierCalib...` rows the precompile). It contains no host names, addresses or paths.
+  Its numbers exclude `RequiredGas` from the loop and so run a little lower than the same cells here. Its benchmark names differ from those of this report, which are all `...Calib...`.
+- **Pure-Go session (§10):** `-benchtime=100ms -count=1 -cpu=1`, three interleaved rounds (default build, then `purego` build, in each round); the median of the three runs per benchmark, as above. amd64: one pinned logical CPU, `GOMAXPROCS=1`, `nice -n 19`.
+- **Raw samples:** `2026-12-pqverifier-gas-calibration-samples.csv`, one row per platform and benchmark: `platform,benchmark,gas_per_op,ns_per_op_runs` (runs separated by `;`; `benchmark` omits the `Benchmark` prefix; `VerifyCalib/...` rows are `pkg/pqcrypto`, `PQVerifierCalib...` rows the precompile). It contains no host names, addresses or paths. The pure-Go session is in a separate file, `2026-12-pqverifier-gas-calibration-purego-samples.csv`, with the same columns and the platforms `amd64-shani-default`, `amd64-shani-purego`, `arm64-default`, `arm64-purego`; it holds only the `PQVerifierCalibEcrecover`, `Valid`, `Invalid`, `Ctx255` and `Edge` benchmarks, three runs each, in round order.
 - **Recomputing the pricing table.** The following script reads the samples file and recomputes the "min with 25% headroom" column for one scheme (here ML-DSA-87, whose current `baseGas` is 6,000), per platform, rounding up to the smallest integer:
 
 ```python
 import csv, math, statistics
 
-rows = {}
-# run from the repository root
-with open("docs/pq-benchmarks/2026-12-pqverifier-gas-calibration-samples.csv") as f:
-    for r in csv.DictReader(f):
-        runs = [float(x) for x in r["ns_per_op_runs"].split(";")]
-        rows[(r["platform"], r["benchmark"])] = (statistics.median(runs), r["gas_per_op"])
-
+DIR = "docs/pq-benchmarks/"  # run from the repository root
 GROUPS = ("Valid", "Invalid", "Ctx255", "Edge")  # BenchmarkPQVerifierCalib<group>/<alg>/...
 
 
-def min_base_gas(platform, alg, current_base_gas, ratio):
-    """Smallest baseGas keeping every cell at or below `ratio` x ecrecover's ns/gas."""
+def load(path):
+    rows = {}
+    with open(DIR + path) as f:
+        for r in csv.DictReader(f):
+            runs = [float(x) for x in r["ns_per_op_runs"].split(";")]
+            rows[(r["platform"], r["benchmark"])] = (statistics.median(runs), r["gas_per_op"])
+    return rows
+
+
+def min_base_gas(rows, platform, alg, current_base_gas, ratio):
+    """Smallest integer baseGas keeping every cell at or below `ratio` x ecrecover's ns/gas."""
     ecrecover_ns_per_gas = rows[(platform, "PQVerifierCalibEcrecover")][0] / 3000
     need = []
     for (p, name), (ns, gas) in rows.items():
@@ -474,11 +490,200 @@ def min_base_gas(platform, alg, current_base_gas, ratio):
             continue
         words = (float(gas) - current_base_gas) / 6  # ceil(msgLen / 32)
         need.append(ns / (ratio * ecrecover_ns_per_gas) - 6 * words)
-    return math.ceil(max(need))  # smallest integer baseGas
+    return math.ceil(max(need))
 
 
+main = load("2026-12-pqverifier-gas-calibration-samples.csv")
 for platform in ("amd64-shani", "amd64-nosha", "arm64"):
-    print(platform, min_base_gas(platform, "ML-DSA-87", 6000, 0.8))
+    print(platform, min_base_gas(main, platform, "ML-DSA-87", 6000, 0.8))
+
+purego = load("2026-12-pqverifier-gas-calibration-purego-samples.csv")
+for platform in ("amd64-shani-default", "amd64-shani-purego", "arm64-default", "arm64-purego"):
+    print(platform, min_base_gas(purego, platform, "ML-DSA-87", 6000, 0.8))
 ```
 
-  Run from the repository root (the CSV path is relative to it). It prints the smallest integer ML-DSA-87 minimums: 8,183 (amd64 + SHA-NI), 8,221 (amd64, SHA-NI off), 10,069 (arm64).
+  Run from the repository root (the CSV paths are relative to it). The first three lines print the smallest integer ML-DSA-87 minimums of the main samples: 8,183 (amd64 + SHA-NI), 8,221 (amd64, SHA-NI off), 10,069 (arm64); the last four print those of the pure-Go session: 8,406 (amd64 default), 15,047 (amd64 purego), 10,486 (arm64 default), 11,034 (arm64 purego).
+
+## 10. Pure-Go build (`-tags purego`) comparison
+
+The default build uses assembly in several packages. `go test -tags purego` selects portable Go implementations instead. This section measures what that costs for the nine active algorithms and whether the recommended prices hold under it. It tracks pure-Go against hardware-accelerated parity next to the amd64 / arm64 results.
+
+### 10.1 What `purego` switches, from the pinned sources
+
+Checked in the sources pinned by `go.mod` (`github.com/cloudflare/circl v1.6.5`, `golang.org/x/crypto v0.59.0`, the iotexproject `go-ethereum` fork) and the Go 1.26 standard library, then confirmed two ways: `go list` for linux/amd64 shows assembly files in `sign/internal/dilithium`, `simd/keccakf1600` and the standard library's `sha256`, `sha512` and `sha3` packages in the default build and none under `purego` (circl's `internal/sha3` has none in either), and the arm64 test binary built with the tag lacks the NEON, SHA2 and SHA-512 assembly symbols that the default one has. Both builds contain libsecp256k1.
+
+| Component | Default build | With `-tags purego` | Algorithms concerned |
+|---|---|---|---|
+| circl `sign/internal/dilithium` (`amd64.go`, `arm64.go`; `generic.go` under `purego`) | Polynomial arithmetic (NTT, inverse NTT, add, subtract, pointwise multiply, packing, norm checks) in AVX2 assembly on amd64 (selected at run time by `cpu.X86.HasAVX2`) and NEON assembly on arm64 | Generic Go | ML-DSA-44/65/87 |
+| circl `simd/keccakf1600` (`f1600x4_amd64.go`, `f1600x2_arm64.go`; `fallback.go` under `purego`) | Four-way AVX2 Keccak-f[1600] on amd64; two-way NEON on arm64 only on darwin (`enabledX2`) | Scalar four-/two-way fallback. `IsEnabledX4()` still follows the CPU flag, so ML-DSA's matrix expansion takes the same four-way code path with a scalar permutation | ML-DSA matrix expansion and sampling |
+| circl `internal/sha3` (Keccak for ML-DSA hashing) | Pure Go on amd64 and arm64 (assembly only for s390x), no `purego` constraint | Same | None |
+| circl `sign/slhdsa` | No assembly of its own; calls `crypto/sha256`, `crypto/sha512` (SHA2 sets) and `golang.org/x/crypto/sha3` (SHAKE sets) | Same | See the next rows |
+| standard library `crypto/internal/fips140/sha256` (`sha256block_amd64.go`, `sha256block_arm64.go`; `sha256block_noasm.go` under `purego`) | amd64: SHA-NI, else AVX2, else generic; arm64: SHA2 instructions (`cpu.ARM64HasSHA2`) | Generic Go | SLH-DSA-SHA2: `F` and `PRF` in every set, and all functions when n = 16 |
+| standard library `crypto/internal/fips140/sha512` (`sha512block_amd64.go`, `sha512block_arm64.go`) | amd64: AVX2; arm64: SHA-512 instructions (`cpu.ARM64HasSHA512`) | Generic Go | SLH-DSA-SHA2-192/256: `H`, `T_l`, `H_msg` |
+| `golang.org/x/crypto/sha3`, a wrapper of `crypto/sha3` (`crypto/internal/fips140/sha3`: `sha3_amd64.go`, `sha3_arm64.go`) | amd64: assembly; arm64: assembly only on darwin with `cpu.ARM64HasSHA3` | Generic Go | SLH-DSA-SHAKE (implemented in `pkg/pqcrypto` only; not active in the precompile, not measured here) |
+| `ecrecover`: the go-ethereum fork's `crypto/signature_cgo.go` (`cgo` build) calling libsecp256k1 in C | cgo | No `purego` constraint in that package; the C code is outside Go build tags | Baseline: no change |
+
+Per algorithm and CPU, therefore:
+
+- **ML-DSA, amd64:** the tag removes the AVX2 polynomial code and the SIMD Keccak permutation; hashing is pure Go in both builds. Measured effect: 1.17×–1.98× (median 1.79×) over all cells.
+- **ML-DSA, arm64 (Apple M1 Pro, darwin):** the tag also switches the NEON polynomial and two-way Keccak code off, but the measured effect is nil: 0.97×–1.15× (median 1.02×). The tag does take effect (the NEON symbols are gone from the binary); ML-DSA timing on this CPU simply does not change. Why was not investigated.
+- **SLH-DSA-SHA2, both CPUs:** SHA-256 and SHA-512 both fall back to generic Go. Measured effect: 3.83×–5.86× on amd64 (median 4.80×) and 4.38×–6.17× on arm64 (median 5.18×).
+- **`ecrecover`:** unchanged, as the sources predict (§10.3).
+
+**How this differs from `GODEBUG=cpu.sha=off` (§2.3).** That switch is a run-time setting of one default binary: it only stops Go from using SHA-NI for SHA-256, leaving the AVX2 SHA-256 path, the AVX2 SHA-512 path, the AVX2 ML-DSA code and the SIMD Keccak in place, so it models a CPU that has AVX2 but not SHA-NI, and touches no ML-DSA code. `-tags purego` is a build mode: it removes every assembly path in the packages above, whatever the CPU supports, so it models a portable build with no hardware acceleration at all and is a lower bound for amd64 hardware with AVX2, not a CPU class. A default `go build` does not use it; it matters only if a node binary is built with the tag.
+
+### 10.2 Method
+
+- Two test binaries per CPU class, built from the same commit: the default build and `-tags purego` (amd64 in a container with Go 1.26.12 and `cgo`, arm64 on the Mac with Go 1.26.0), running the same benchmarks as §2.2 at the same `RequiredGas` + `Run` boundary: `ecrecover` plus the Valid, Invalid, Ctx255 and Edge cells of all nine algorithms (361 benchmarks per build; the malformed and component cells are not repeated).
+- **Interleaved in one session:** three rounds; in each round the default binary runs once and then the `purego` binary runs once (`-benchtime=100ms -count=1 -cpu=1`), so both builds see the same host conditions. amd64: the same Ryzen 5 3600 host as §2.1 (`GOMAXPROCS=1`, `nice -n 19`, one pinned logical CPU), load average 0.5–2.2 at the start of the runs; arm64: the Mac, not pinned, load average 4.7–14.4 over the session. Every figure is the median of the three runs of that build. The default-build figures in this section are from this session; they are not mixed into the pooled medians of §3–§7 and will differ from them slightly.
+- **Stability:** the spread of the three runs of a cell, (max − min) / median, is a median of 0.9% (default) and 1.2% (purego) on amd64 for the valid 32 B and 64 KiB cells, with a maximum of 6.8% and 8.8%; on arm64 2.7% and 5.0% with maxima of 26% and 225%. Over all cells the median spread is 1.0% / 1.2% (amd64 default / purego) and 2.8% / 4.2% (arm64), with the 90th percentile at 3.5% / 4.3% and 8.2% / 14.9%. The large maxima are single runs hit by a burst of host load (for example one arm64 run of a cell at 1.8 ms against 0.15 ms in the other two), which the median of three discards; a cell is wrong only if two of its three runs were disturbed. Three runs are the smallest count that tolerates one disturbed run.
+- Raw per-run samples: `2026-12-pqverifier-gas-calibration-purego-samples.csv`, with the classes `amd64-shani-default`, `amd64-shani-purego`, `arm64-default`, `arm64-purego` (a separate file from the samples of §9, so the earlier scripts and numbers are unaffected).
+
+### 10.3 Results
+
+`ecrecover` (same call boundary; the C library does not change with the tag):
+
+| CPU | Default (µs) | purego (µs) | purego / default | ns/gas (default / purego) |
+|---|---:|---:|---:|---:|
+| amd64 (Ryzen 5 3600, SHA-NI) | 56.7 | 57.2 | 1.01× | 18.89 / 19.06 |
+| arm64 (Apple M1 Pro) | 80.4 | 78.8 | 0.98× | 26.78 / 26.27 |
+
+Valid signatures, sample 0, at 32 B and 64 KiB, amd64 + SHA-NI hardware (Ryzen 5 3600). Gas is the current schedule; ns/gas is ns/op ÷ gas/op.
+
+| Algorithm | Msg | Gas | Default (µs) | purego (µs) | purego / default | Default ns/gas | purego ns/gas |
+|---|---|---:|---:|---:|---:|---:|---:|
+| ML-DSA-44 | 32B | 2,706 | 47.6 | 86.9 | 1.83× | 17.59 | 32.11 |
+| ML-DSA-44 | 64KiB | 14,988 | 210.2 | 246.3 | 1.17× | 14.02 | 16.43 |
+| ML-DSA-65 | 32B | 4,506 | 76.8 | 143.8 | 1.87× | 17.04 | 31.92 |
+| ML-DSA-65 | 64KiB | 16,788 | 242.1 | 302.4 | 1.25× | 14.42 | 18.01 |
+| ML-DSA-87 | 32B | 6,006 | 124.5 | 229.5 | 1.84× | 20.72 | 38.21 |
+| ML-DSA-87 | 64KiB | 18,288 | 289.0 | 385.9 | 1.34× | 15.80 | 21.10 |
+| SLH-DSA-SHA2-128s | 32B | 111,006 | 249.8 | 1,361.0 | 5.45× | 2.25 | 12.26 |
+| SLH-DSA-SHA2-128s | 64KiB | 123,288 | 325.3 | 1,870.9 | 5.75× | 2.64 | 15.17 |
+| SLH-DSA-SHA2-128f | 32B | 195,006 | 760.1 | 4,248.6 | 5.59× | 3.90 | 21.79 |
+| SLH-DSA-SHA2-128f | 64KiB | 207,288 | 800.5 | 4,488.1 | 5.61× | 3.86 | 21.65 |
+| SLH-DSA-SHA2-192s | 32B | 255,006 | 510.4 | 2,178.0 | 4.27× | 2.00 | 8.54 |
+| SLH-DSA-SHA2-192s | 64KiB | 267,288 | 619.0 | 2,378.2 | 3.84× | 2.32 | 8.90 |
+| SLH-DSA-SHA2-192f | 32B | 360,006 | 1,266.5 | 6,242.5 | 4.93× | 3.52 | 17.34 |
+| SLH-DSA-SHA2-192f | 64KiB | 372,288 | 1,369.5 | 6,258.9 | 4.57× | 3.68 | 16.81 |
+| SLH-DSA-SHA2-256s | 32B | 420,006 | 671.5 | 3,056.7 | 4.55× | 1.60 | 7.28 |
+| SLH-DSA-SHA2-256s | 64KiB | 432,288 | 796.4 | 3,365.5 | 4.23× | 1.84 | 7.79 |
+| SLH-DSA-SHA2-256f | 32B | 540,006 | 1,271.9 | 6,143.7 | 4.83× | 2.36 | 11.38 |
+| SLH-DSA-SHA2-256f | 64KiB | 552,288 | 1,407.4 | 6,522.0 | 4.63× | 2.55 | 11.81 |
+
+The same on arm64 (Apple M1 Pro):
+
+| Algorithm | Msg | Gas | Default (µs) | purego (µs) | purego / default | Default ns/gas | purego ns/gas |
+|---|---|---:|---:|---:|---:|---:|---:|
+| ML-DSA-44 | 32B | 2,706 | 81.4 | 81.2 | 1.00× | 30.07 | 30.01 |
+| ML-DSA-44 | 64KiB | 14,988 | 250.0 | 247.9 | 0.99× | 16.68 | 16.54 |
+| ML-DSA-65 | 32B | 4,506 | 131.7 | 131.9 | 1.00× | 29.23 | 29.27 |
+| ML-DSA-65 | 64KiB | 16,788 | 299.5 | 305.3 | 1.02× | 17.84 | 18.19 |
+| ML-DSA-87 | 32B | 6,006 | 216.2 | 222.5 | 1.03× | 36.00 | 37.04 |
+| ML-DSA-87 | 64KiB | 18,288 | 389.0 | 394.7 | 1.01× | 21.27 | 21.58 |
+| SLH-DSA-SHA2-128s | 32B | 111,006 | 155.5 | 877.6 | 5.64× | 1.40 | 7.91 |
+| SLH-DSA-SHA2-128s | 64KiB | 123,288 | 216.5 | 1,260.3 | 5.82× | 1.76 | 10.22 |
+| SLH-DSA-SHA2-128f | 32B | 195,006 | 481.1 | 2,801.0 | 5.82× | 2.47 | 14.36 |
+| SLH-DSA-SHA2-128f | 64KiB | 207,288 | 513.1 | 2,916.6 | 5.68× | 2.48 | 14.07 |
+| SLH-DSA-SHA2-192s | 32B | 255,006 | 294.1 | 1,403.8 | 4.77× | 1.15 | 5.51 |
+| SLH-DSA-SHA2-192s | 64KiB | 267,288 | 356.0 | 1,611.2 | 4.53× | 1.33 | 6.03 |
+| SLH-DSA-SHA2-192f | 32B | 360,006 | 751.1 | 3,926.9 | 5.23× | 2.09 | 10.91 |
+| SLH-DSA-SHA2-192f | 64KiB | 372,288 | 799.1 | 3,983.9 | 4.99× | 2.15 | 10.70 |
+| SLH-DSA-SHA2-256s | 32B | 420,006 | 408.7 | 1,973.3 | 4.83× | 0.97 | 4.70 |
+| SLH-DSA-SHA2-256s | 64KiB | 432,288 | 480.6 | 2,241.3 | 4.66× | 1.11 | 5.18 |
+| SLH-DSA-SHA2-256f | 32B | 540,006 | 778.3 | 4,003.3 | 5.14× | 1.44 | 7.41 |
+| SLH-DSA-SHA2-256f | 64KiB | 552,288 | 834.1 | 4,284.6 | 5.14× | 1.51 | 7.76 |
+
+The ratio over every measured cell (valid, invalid, 255-byte context and edge-length cells, 40 per algorithm), from the samples file:
+
+| Algorithm | amd64: purego / default over all 40 cells (min – median – max) | arm64: purego / default over all 40 cells (min – median – max) |
+|---|---|---|
+| ML-DSA-44 | 1.17× – 1.81× – 1.87× | 0.98× – 1.02× – 1.15× |
+| ML-DSA-65 | 1.21× – 1.80× – 1.98× | 0.97× – 1.03× – 1.07× |
+| ML-DSA-87 | 1.32× – 1.78× – 1.84× | 0.97× – 1.02× – 1.06× |
+| SLH-DSA-SHA2-128s | 5.43× – 5.58× – 5.86× | 5.22× – 5.85× – 6.11× |
+| SLH-DSA-SHA2-128f | 5.55× – 5.62× – 5.71× | 5.61× – 5.87× – 6.17× |
+| SLH-DSA-SHA2-192s | 3.83× – 4.27× – 4.42× | 4.38× – 4.80× – 5.21× |
+| SLH-DSA-SHA2-192f | 4.34× – 4.76× – 4.93× | 4.85× – 5.24× – 5.58× |
+| SLH-DSA-SHA2-256s | 4.08× – 4.53× – 4.60× | 4.39× – 4.79× – 5.14× |
+| SLH-DSA-SHA2-256f | 4.52× – 4.86× – 4.93× | 4.92× – 5.14× – 5.41× |
+
+Findings: the tag costs ML-DSA about 1.8× at 32 B on amd64 and less at 64 KiB, where hashing, which the tag does not change, dominates; it costs ML-DSA nothing on this arm64 CPU; it costs SLH-DSA-SHA2 four to six times on both CPUs, a larger factor than switching SHA-NI off (2.1–2.8×, §2.3) because SHA-512 and the AVX2 SHA-256 path are removed as well.
+
+### 10.4 Do the recommended prices hold under `purego`?
+
+The §5 rule (time per gas at most 0.8× that of `ecrecover` of the same build and CPU class, over every measured cell) applied to each build of this session, at the current prices and at the recommended ones (3,900 / 6,100 / 10,100 for ML-DSA; the current price for SLH-DSA). The smallest integer `baseGas` meeting the rule is rounded up.
+
+| Algorithm | CPU | Build | Current price: highest ns/gas (× ecrecover) | Recommended price: highest ns/gas (× ecrecover) | Smallest integer `baseGas` for 0.8× | Recommended | 0.8× holds at recommended? |
+|---|---|---|---|---|---:|---:|---|
+| ML-DSA-44 | amd64 | default | 17.88 (0.95×) | 13.09 (0.69×) | 3,195 | 3,900 | yes |
+| ML-DSA-44 | amd64 | purego | 33.05 (1.73×) | 22.91 (1.20×) | 5,871 | 3,900 | no |
+| ML-DSA-44 | arm64 | default | 30.22 (1.13×) | 20.94 (0.78×) | 3,811 | 3,900 | yes |
+| ML-DSA-44 | arm64 | purego | 34.70 (1.32×) | 24.04 (0.92×) | 4,463 | 3,900 | no |
+| ML-DSA-65 | amd64 | default | 17.67 (0.94×) | 13.38 (0.71×) | 5,261 | 6,100 | yes |
+| ML-DSA-65 | amd64 | purego | 34.08 (1.79×) | 25.15 (1.32×) | 10,067 | 6,100 | no |
+| ML-DSA-65 | arm64 | default | 29.64 (1.11×) | 21.87 (0.82×) | 6,227 | 6,100 | no |
+| ML-DSA-65 | arm64 | purego | 30.28 (1.15×) | 22.34 (0.85×) | 6,487 | 6,100 | no |
+| ML-DSA-87 | amd64 | default | 21.10 (1.12×) | 13.10 (0.69×) | 8,406 | 10,100 | yes |
+| ML-DSA-87 | amd64 | purego | 38.21 (2.00×) | 22.71 (1.19×) | 15,047 | 10,100 | no |
+| ML-DSA-87 | arm64 | default | 36.95 (1.38×) | 22.23 (0.83×) | 10,486 | 10,100 | no |
+| ML-DSA-87 | arm64 | purego | 38.62 (1.47×) | 22.95 (0.87×) | 11,034 | 10,100 | no |
+| SLH-DSA-SHA2-128s | amd64 | default | 2.64 (0.14×) | 2.64 (0.14×) | 18,615 | 111,000 (current) | yes |
+| SLH-DSA-SHA2-128s | amd64 | purego | 15.17 (0.80×) | 15.17 (0.80×) | 110,427 | 111,000 (current) | yes |
+| SLH-DSA-SHA2-128s | arm64 | default | 1.81 (0.07×) | 1.81 (0.07×) | 7,978 | 111,000 (current) | yes |
+| SLH-DSA-SHA2-128s | arm64 | purego | 10.22 (0.39×) | 10.22 (0.39×) | 49,657 | 111,000 (current) | yes |
+| SLH-DSA-SHA2-128f | amd64 | default | 4.02 (0.21×) | 4.02 (0.21×) | 51,303 | 195,000 (current) | yes |
+| SLH-DSA-SHA2-128f | amd64 | purego | 22.72 (1.19×) | 22.72 (1.19×) | 296,640 | 195,000 (current) | no |
+| SLH-DSA-SHA2-128f | arm64 | default | 2.52 (0.09×) | 2.52 (0.09×) | 22,734 | 195,000 (current) | yes |
+| SLH-DSA-SHA2-128f | arm64 | purego | 14.77 (0.56×) | 14.77 (0.56×) | 136,974 | 195,000 (current) | yes |
+| SLH-DSA-SHA2-192s | amd64 | default | 2.32 (0.12×) | 2.32 (0.12×) | 35,126 | 255,000 (current) | yes |
+| SLH-DSA-SHA2-192s | amd64 | purego | 9.05 (0.47×) | 9.05 (0.47×) | 151,331 | 255,000 (current) | yes |
+| SLH-DSA-SHA2-192s | arm64 | default | 1.33 (0.05×) | 1.33 (0.05×) | 14,194 | 255,000 (current) | yes |
+| SLH-DSA-SHA2-192s | arm64 | purego | 6.03 (0.23×) | 6.03 (0.23×) | 71,510 | 255,000 (current) | yes |
+| SLH-DSA-SHA2-192f | amd64 | default | 3.95 (0.21×) | 3.95 (0.21×) | 87,063 | 360,000 (current) | yes |
+| SLH-DSA-SHA2-192f | amd64 | purego | 17.48 (0.92×) | 17.48 (0.92×) | 414,475 | 360,000 (current) | no |
+| SLH-DSA-SHA2-192f | arm64 | default | 2.29 (0.09×) | 2.29 (0.09×) | 35,923 | 360,000 (current) | yes |
+| SLH-DSA-SHA2-192f | arm64 | purego | 11.77 (0.45×) | 11.77 (0.45×) | 201,650 | 360,000 (current) | yes |
+| SLH-DSA-SHA2-256s | amd64 | default | 1.88 (0.10×) | 1.88 (0.10×) | 46,556 | 420,000 (current) | yes |
+| SLH-DSA-SHA2-256s | amd64 | purego | 7.94 (0.42×) | 7.94 (0.42×) | 212,926 | 420,000 (current) | yes |
+| SLH-DSA-SHA2-256s | arm64 | default | 1.12 (0.04×) | 1.12 (0.04×) | 20,710 | 420,000 (current) | yes |
+| SLH-DSA-SHA2-256s | arm64 | purego | 5.18 (0.20×) | 5.18 (0.20×) | 101,064 | 420,000 (current) | yes |
+| SLH-DSA-SHA2-256f | amd64 | default | 2.58 (0.14×) | 2.58 (0.14×) | 88,226 | 540,000 (current) | yes |
+| SLH-DSA-SHA2-256f | amd64 | purego | 12.07 (0.63×) | 12.07 (0.63×) | 427,380 | 540,000 (current) | yes |
+| SLH-DSA-SHA2-256f | arm64 | default | 1.54 (0.06×) | 1.54 (0.06×) | 37,749 | 540,000 (current) | yes |
+| SLH-DSA-SHA2-256f | arm64 | purego | 7.95 (0.30×) | 7.95 (0.30×) | 204,312 | 540,000 (current) | yes |
+
+**Result: no, not for ML-DSA, and not for two SLH-DSA schemes.** Under `purego`:
+
+- **ML-DSA at the recommended prices** reaches 1.20× / 1.32× / 1.19× `ecrecover` per gas on amd64 (ML-DSA-44 / 65 / 87), i.e. above parity and not merely above 0.8×, and 0.92× / 0.85× / 0.87× on arm64. The smallest integer prices meeting the rule are 5,871 / 10,067 / 15,047 on amd64 and 4,463 / 6,487 / 11,034 on arm64, against the recommended 3,900 / 6,100 / 10,100. At the *current* prices ML-DSA is 1.73× / 1.79× / 2.00× (amd64) and 1.32× / 1.15× / 1.47× (arm64).
+- **SLH-DSA at the current prices:** SLH-DSA-SHA2-128f reaches 1.19× `ecrecover` on amd64 (needs 296,640 against 195,000), SLH-DSA-SHA2-192f 0.92× (needs 414,475 against 360,000), and SLH-DSA-SHA2-128s sits at the rule's limit (0.80×; needs 110,427 against 111,000). The other three hold on amd64, and all six hold on arm64.
+- **The same session's default builds** also show two arm64 ML-DSA cells above 0.8× at the recommended prices (ML-DSA-65 0.82×, ML-DSA-87 0.83×; the other default rows hold). That is the noise level of this session (arm64 load average 4.7–14.4) and of the single-pass minimums in §5, not an effect of the tag; it means the arm64 purego rows have no more margin than the default arm64 rows. The arm64 ML-DSA `purego` rows exceed the default rows by 0.03×–0.14× in the highest cell, in line with the 0.97×–1.15× cell-wise range of §10.3 and with that noise.
+
+The recommended prices and the gas constants are **not changed** by this comparison. What the comparison shows is that they were derived for the default (assembly) build: a node binary built with `-tags purego` would verify ML-DSA about 1.8× slower on amd64 and SLH-DSA 4–6× slower, and the prices of §5 would then be too low by the factors above. Whether to price for that build is a decision for the maintainers; it would also mean pricing against the slowest build any validator might use.
+
+### 10.5 Time estimate at 25M and 50M gas, `purego`
+
+As in §6 (a block spent entirely on the sampled input with the highest ns/gas; an estimate, not a bound), with the `purego` builds of this session:
+
+| Algorithm | CPU | Current price: 25M / 50M | Recommended price: 25M / 50M |
+|---|---|---:|---:|
+| ML-DSA-44 | amd64 | 0.83 s / 1.65 s | 0.57 s / 1.15 s |
+| ML-DSA-44 | arm64 | 0.87 s / 1.73 s | 0.60 s / 1.20 s |
+| ML-DSA-65 | amd64 | 0.85 s / 1.70 s | 0.63 s / 1.26 s |
+| ML-DSA-65 | arm64 | 0.76 s / 1.51 s | 0.56 s / 1.12 s |
+| ML-DSA-87 | amd64 | 0.96 s / 1.91 s | 0.57 s / 1.14 s |
+| ML-DSA-87 | arm64 | 0.97 s / 1.93 s | 0.57 s / 1.15 s |
+| SLH-DSA-SHA2-128s | amd64 | 0.38 s / 0.76 s | 0.38 s / 0.76 s |
+| SLH-DSA-SHA2-128s | arm64 | 0.26 s / 0.51 s | 0.26 s / 0.51 s |
+| SLH-DSA-SHA2-128f | amd64 | 0.57 s / 1.14 s | 0.57 s / 1.14 s |
+| SLH-DSA-SHA2-128f | arm64 | 0.37 s / 0.74 s | 0.37 s / 0.74 s |
+| SLH-DSA-SHA2-192s | amd64 | 0.23 s / 0.45 s | 0.23 s / 0.45 s |
+| SLH-DSA-SHA2-192s | arm64 | 0.15 s / 0.30 s | 0.15 s / 0.30 s |
+| SLH-DSA-SHA2-192f | amd64 | 0.44 s / 0.87 s | 0.44 s / 0.87 s |
+| SLH-DSA-SHA2-192f | arm64 | 0.29 s / 0.59 s | 0.29 s / 0.59 s |
+| SLH-DSA-SHA2-256s | amd64 | 0.20 s / 0.40 s | 0.20 s / 0.40 s |
+| SLH-DSA-SHA2-256s | arm64 | 0.13 s / 0.26 s | 0.13 s / 0.26 s |
+| SLH-DSA-SHA2-256f | amd64 | 0.30 s / 0.60 s | 0.30 s / 0.60 s |
+| SLH-DSA-SHA2-256f | arm64 | 0.20 s / 0.40 s | 0.20 s / 0.40 s |
+
+On amd64 the highest `purego` estimate at the current prices is ML-DSA-87 (0.96 s / 1.91 s); the highest SLH-DSA one is SLH-DSA-SHA2-128f (0.57 s / 1.14 s), which already exceeds `ecrecover` parity (§10.4). With the recommended ML-DSA prices ML-DSA-87 takes 0.57 s / 1.14 s, inside the 2.5-second interval but 1.19× what the same gas spent on `ecrecover` takes.
