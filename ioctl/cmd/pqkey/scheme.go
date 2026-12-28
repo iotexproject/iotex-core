@@ -234,6 +234,21 @@ func (s SchemeSpec) generateKeyPair(random io.Reader) (pub, priv []byte, err err
 	return pub, priv, nil
 }
 
+func withUnpackedMLDSA65PrivateKey(priv []byte, schemeName string, fn func(*mldsa65.PrivateKey) ([]byte, error)) ([]byte, error) {
+	if len(priv) != mldsa65.PrivateKeySize {
+		return nil, fmt.Errorf("%w: %s private key must be %d bytes, got %d",
+			pqcrypto.ErrInvalidPrivateKey, schemeName, mldsa65.PrivateKeySize, len(priv))
+	}
+	var sk mldsa65.PrivateKey
+	defer func() {
+		sk = mldsa65.PrivateKey{}
+	}()
+	// Unpack directly from priv (length verified above) to avoid
+	// UnmarshalBinary's 4,032-byte intermediate stack copy.
+	sk.Unpack((*[mldsa65.PrivateKeySize]byte)(priv))
+	return fn(&sk)
+}
+
 // Sign signs msg with context ctx using the encoded private key priv.
 //
 // Signing is hedged by default and delegated to pkg/pqcrypto for IIP-64
@@ -254,23 +269,14 @@ func (s SchemeSpec) Sign(priv, msg, ctx []byte, deterministic bool) ([]byte, err
 			pqcrypto.ErrInvalidPrivateKey, s.Name, s.PrivateKeySize, len(priv))
 	}
 	if s.Family == FamilyMLDSA {
-		if len(priv) != mldsa65.PrivateKeySize {
-			return nil, fmt.Errorf("%w: %s private key must be %d bytes, got %d",
-				pqcrypto.ErrInvalidPrivateKey, s.Name, mldsa65.PrivateKeySize, len(priv))
-		}
-		var sk mldsa65.PrivateKey
-		defer func() {
-			sk = mldsa65.PrivateKey{}
-		}()
-		// Unpack directly from priv (length verified above) to avoid
-		// UnmarshalBinary's 4,032-byte intermediate stack copy.
-		sk.Unpack((*[mldsa65.PrivateKeySize]byte)(priv))
-		sig := make([]byte, mldsa65.SignatureSize)
-		if err := mldsa65.SignTo(&sk, msg, ctx, !deterministic, sig); err != nil {
-			clear(sig)
-			return nil, fmt.Errorf("%s signing: %w", s.Name, err)
-		}
-		return sig, nil
+		return withUnpackedMLDSA65PrivateKey(priv, s.Name, func(sk *mldsa65.PrivateKey) ([]byte, error) {
+			sig := make([]byte, mldsa65.SignatureSize)
+			if err := mldsa65.SignTo(sk, msg, ctx, !deterministic, sig); err != nil {
+				clear(sig)
+				return nil, fmt.Errorf("%s signing: %w", s.Name, err)
+			}
+			return sig, nil
+		})
 	}
 	sk := slhdsa.PrivateKey{ID: s.slhID}
 	defer wipeSLHPrivateKey(&sk)
@@ -343,22 +349,13 @@ func (s SchemeSpec) PublicKeyFromPrivate(priv []byte) ([]byte, error) {
 			pqcrypto.ErrInvalidPrivateKey, s.Name, s.PrivateKeySize, len(priv))
 	}
 	if s.Family == FamilyMLDSA {
-		if len(priv) != mldsa65.PrivateKeySize {
-			return nil, fmt.Errorf("%w: %s private key must be %d bytes, got %d",
-				pqcrypto.ErrInvalidPrivateKey, s.Name, mldsa65.PrivateKeySize, len(priv))
-		}
-		var sk mldsa65.PrivateKey
-		defer func() {
-			sk = mldsa65.PrivateKey{}
-		}()
-		// Unpack directly from priv (length verified above) to avoid
-		// UnmarshalBinary's 4,032-byte intermediate stack copy.
-		sk.Unpack((*[mldsa65.PrivateKeySize]byte)(priv))
-		pk, ok := sk.Public().(*mldsa65.PublicKey)
-		if !ok {
-			return nil, errors.New("unexpected ML-DSA-65 public key type")
-		}
-		return pk.Bytes(), nil
+		return withUnpackedMLDSA65PrivateKey(priv, s.Name, func(sk *mldsa65.PrivateKey) ([]byte, error) {
+			pk, ok := sk.Public().(*mldsa65.PublicKey)
+			if !ok {
+				return nil, errors.New("unexpected ML-DSA-65 public key type")
+			}
+			return pk.Bytes(), nil
+		})
 	}
 	sk := slhdsa.PrivateKey{ID: s.slhID}
 	defer wipeSLHPrivateKey(&sk)
