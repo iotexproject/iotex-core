@@ -40,7 +40,8 @@ interface IPQAlgorithmOracle {
 ///   (c) Direct `CREATE` standalone native PQ account (`primary.algID != 0`).
 /// - Supports sponsorable in-place key/algorithm rotation, monotonic `isHybridRequired`
 ///   lock (hybrid accounts may downgrade via 2-of-2 `downgradeToSingleKey` only
-///   while `!isHybridRequired`), emergency anchor-only `recoverDisabledLattice`
+///   while `!isHybridRequired`, or during a grace period after `DISABLED_ALG_ORACLE`
+///   retires `secondaryAlgID`), emergency anchor-only `recoverDisabledLattice`
 ///   (IIP-64 §5.3), `bumpKeyNonce()` revocation, fail-closed ERC-1271, and
 ///   EIP-8141 `validateFrame` + `execute`/`executeBatch`.
 contract IoTeXPQAccount {
@@ -91,7 +92,7 @@ contract IoTeXPQAccount {
     struct AccountStorage {
         uint16 primaryAlgID;
         uint16 secondaryAlgID; // 0x0000 for single-scheme accounts
-        bool isHybridRequired; // monotonic: false -> true only (except full-lattice emergency recovery)
+        bool isHybridRequired; // monotonic: false -> true only (cleared only on full-lattice or anchor-retirement downgrade)
         uint64 keyNonce;
         bytes32 primaryPubKeyHash;
         bytes32 secondaryPubKeyHash; // bytes32(0) for single-scheme accounts
@@ -626,7 +627,9 @@ contract IoTeXPQAccount {
     /// @notice Downgrades an unlocked (`!isHybridRequired`) 2-of-2 hybrid account
     /// back to a single rotatable PQ key, requiring valid signatures from BOTH
     /// current hybrid keys AND a PoP from the successor key.
-    /// Permanently blocked with `HybridPolicyLocked()` once `isHybridRequired` is set.
+    /// Permanently blocked with `HybridPolicyLocked()` once `isHybridRequired` is set,
+    /// unless the current Core Hash Anchor (`secondaryAlgID`) has been marked disabled
+    /// in `DISABLED_ALG_ORACLE` (grace-period migration to an enabled algorithm).
     function downgradeToSingleKey(
         uint16 newAlgID,
         bytes calldata newPk,
@@ -640,7 +643,7 @@ contract IoTeXPQAccount {
         AccountStorage storage s = _storage();
         if (s.primaryAlgID == 0) revert NotInitialized();
         if (s.secondaryAlgID == 0) revert HybridSchemeExpected();
-        if (s.isHybridRequired) revert HybridPolicyLocked();
+        if (s.isHybridRequired && !_isAlgorithmDisabled(s.secondaryAlgID)) revert HybridPolicyLocked();
         if (!PQVerifierLib.isRotatableAccountScheme(newAlgID)) revert InvalidAlgorithm();
         if (_isAlgorithmDisabled(newAlgID)) revert AlgorithmDisabled();
         if (block.number > deadlineBlock) revert ExpiredDeadline();
@@ -670,6 +673,7 @@ contract IoTeXPQAccount {
         uint64 nextNonce = s.keyNonce + 1;
         s.primaryAlgID = newAlgID;
         s.secondaryAlgID = 0;
+        s.isHybridRequired = false;
         s.primaryPubKeyHash = newPkHash;
         s.secondaryPubKeyHash = bytes32(0);
         s.keyNonce = nextNonce;
