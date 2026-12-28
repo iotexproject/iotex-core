@@ -10,11 +10,12 @@ import (
 
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd"
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/account"
+	"github.com/iotexproject/iotex-core/v2/ioctl/output"
 )
 
 func main() {
 	rootCmd := cmd.NewXctl()
-	if err := rootCmd.Execute(); err != nil {
+	if err := output.Execute(rootCmd); err != nil {
 		os.Exit(1)
 	}
 }
