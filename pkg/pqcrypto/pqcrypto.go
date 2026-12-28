@@ -31,6 +31,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"github.com/cloudflare/circl/sign/slhdsa"
@@ -267,16 +268,30 @@ func mldsaGenerateKey(rand io.Reader) (pub, priv []byte, err error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("pqcrypto: ML-DSA-65 key generation: %w", err)
 	}
+	defer func() {
+		*sk = mldsa65.PrivateKey{}
+	}()
 	return pk.Bytes(), sk.Bytes(), nil
 }
 
 func mldsaSign(priv, msg, ctx []byte) ([]byte, error) {
-	var sk mldsa65.PrivateKey
-	if err := sk.UnmarshalBinary(priv); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidPrivateKey, err)
+	if len(priv) != mldsa65.PrivateKeySize {
+		return nil, fmt.Errorf("%w: ML-DSA-65 private key must be %d bytes, got %d",
+			ErrInvalidPrivateKey, mldsa65.PrivateKeySize, len(priv))
 	}
+	var sk mldsa65.PrivateKey
+	defer func() {
+		// Best-effort clear of the unpacked secret key struct; circl's
+		// internal signing scratch buffers and Go stack copies are outside
+		// user-code control.
+		sk = mldsa65.PrivateKey{}
+	}()
+	// Unpack directly from priv to avoid UnmarshalBinary's 4,032-byte
+	// intermediate stack copy.
+	sk.Unpack((*[mldsa65.PrivateKeySize]byte)(priv))
 	sig := make([]byte, mldsa65.SignatureSize)
 	if err := mldsa65.SignTo(&sk, msg, ctx, true, sig); err != nil {
+		clear(sig)
 		return nil, fmt.Errorf("pqcrypto: ML-DSA-65 signing: %w", err)
 	}
 	return sig, nil
@@ -309,8 +324,27 @@ func newSLHDSA192sScheme(algID uint16, name string, id slhdsa.ID) *scheme {
 	}
 }
 
+// wipeSLHPrivateKey performs a best-effort wipe of the secret backing slices
+// (seed and prfKey) inside a circl slhdsa.PrivateKey before clearing the
+// struct header. Assigning slhdsa.PrivateKey{} alone only clears the slice
+// headers and leaves SK.seed and SK.prf intact on the heap.
+//
+// Like other Go-level clearing, this is best-effort: circl's internal signing
+// scratch state and Go stack copies cannot be zeroed from caller code.
+func wipeSLHPrivateKey(sk *slhdsa.PrivateKey) {
+	v := reflect.ValueOf(sk).Elem()
+	for _, name := range [...]string{"seed", "prfKey"} {
+		if f := v.FieldByName(name); f.IsValid() && f.Kind() == reflect.Slice &&
+			f.Type().Elem().Kind() == reflect.Uint8 {
+			clear(f.Bytes())
+		}
+	}
+	*sk = slhdsa.PrivateKey{}
+}
+
 func slhGenerateKey(id slhdsa.ID, name string, rand io.Reader) (pub, priv []byte, err error) {
 	pk, sk, err := slhdsa.GenerateKey(rand, id)
+	defer wipeSLHPrivateKey(&sk)
 	if err == nil {
 		pub, err = pk.MarshalBinary()
 	}
@@ -318,6 +352,7 @@ func slhGenerateKey(id slhdsa.ID, name string, rand io.Reader) (pub, priv []byte
 		priv, err = sk.MarshalBinary()
 	}
 	if err != nil {
+		clear(priv)
 		return nil, nil, fmt.Errorf("pqcrypto: %s key generation: %w", name, err)
 	}
 	return pub, priv, nil
@@ -325,11 +360,13 @@ func slhGenerateKey(id slhdsa.ID, name string, rand io.Reader) (pub, priv []byte
 
 func slhSign(id slhdsa.ID, name string, priv, msg, ctx []byte) ([]byte, error) {
 	sk := slhdsa.PrivateKey{ID: id}
+	defer wipeSLHPrivateKey(&sk)
 	if err := sk.UnmarshalBinary(priv); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidPrivateKey, err)
 	}
 	sig, err := slhdsa.SignRandomized(&sk, cryptorand.Reader, slhdsa.NewMessage(msg), ctx)
 	if err != nil {
+		clear(sig)
 		return nil, fmt.Errorf("pqcrypto: %s signing: %w", name, err)
 	}
 	return sig, nil
