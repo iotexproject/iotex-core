@@ -101,43 +101,57 @@ func TestRealFrameTxAdmissionValidatorAndFrameReceipts(t *testing.T) {
 	r.NoError(err)
 	r.NoError(DeploySystemContracts(setupCtx, sm, []address.Address{expiryAddr}, [][]byte{params.FrameTxExpiryVerifierCode}))
 
-	// Deploy smart account that checks BLOCKHASH(fork-1) == prevHash AND reads oracle slot 0, then APPROVEs.
+	// Deploy smart account that checks BLOCKHASH(fork-1) == prevHash AND reads
+	// canonical PQAlgRegistry (0x64000c) slot 0, plus an unassociated third-party
+	// oracle contract (0x9091) to verify P1-2 entity-scoped read enforcement.
+	registryIo, err := address.FromBytes(pqAlgRegistryAddress.Bytes())
+	r.NoError(err)
 	oracleEth := common.HexToAddress("0x0000000000000000000000000000000000009091")
 	oracleIo, err := address.FromBytes(oracleEth.Bytes())
 	r.NoError(err)
 	smartEth := common.HexToAddress("0x0000000000000000000000000000000000009092")
 	smartIo, err := address.FromBytes(smartEth.Bytes())
 	r.NoError(err)
-	smartAcc, err := accountutil.LoadOrCreateAccount(sm, smartIo)
+	badOracleSmartEth := common.HexToAddress("0x0000000000000000000000000000000000009093")
+	badOracleSmartIo, err := address.FromBytes(badOracleSmartEth.Bytes())
 	r.NoError(err)
-	r.NoError(smartAcc.AddBalance(big.NewInt(100_000_000_000)))
-	r.NoError(accountutil.StoreAccount(sm, smartIo, smartAcc))
+	for _, ioA := range []address.Address{smartIo, badOracleSmartIo} {
+		acc, lerr := accountutil.LoadOrCreateAccount(sm, ioA)
+		r.NoError(lerr)
+		r.NoError(acc.AddBalance(big.NewInt(100_000_000_000)))
+		r.NoError(accountutil.StoreAccount(sm, ioA, acc))
+	}
 
-	// oracle: PUSH0, SLOAD, POP, STOP
-	oracleCode := []byte{byte(vm.PUSH0), byte(vm.SLOAD), byte(vm.POP), byte(vm.STOP)}
-	// smartAcct:
-	//   1) STATICCALL oracle (triggers cross-contract SLOAD)
-	//   2) BLOCKHASH(NUMBER - 1) == prevHash -> APPROVE(0, 0, 3), else REVERT
-	var smartCode []byte
-	smartCode = append(smartCode,
-		byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0),
-		byte(vm.PUSH20),
-	)
-	smartCode = append(smartCode, oracleEth.Bytes()...)
-	smartCode = append(smartCode,
-		byte(vm.PUSH2), 0x75, 0x30, byte(vm.STATICCALL), byte(vm.POP),
-		byte(vm.PUSH1), 1, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH),
-		byte(vm.PUSH32),
-	)
-	smartCode = append(smartCode, prevHash[:]...)
-	okPC := byte(len(smartCode) + 7)
-	smartCode = append(smartCode,
-		byte(vm.EQ), byte(vm.PUSH1), okPC, byte(vm.JUMPI),
-		byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT),
-		byte(vm.JUMPDEST),
-		byte(vm.PUSH1), byte(types.ApproveExecutionAndPayment), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.APPROVE),
-	)
-	r.NoError(DeploySystemContracts(setupCtx, sm, []address.Address{oracleIo, smartIo}, [][]byte{oracleCode, smartCode}))
+	// registry/oracle bytecode: PUSH0, SLOAD, POP, STOP
+	slotReadCode := []byte{byte(vm.PUSH0), byte(vm.SLOAD), byte(vm.POP), byte(vm.STOP)}
+	buildVerifyWithStaticCall := func(callee common.Address) []byte {
+		var code []byte
+		code = append(code,
+			byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0),
+			byte(vm.PUSH20),
+		)
+		code = append(code, callee.Bytes()...)
+		code = append(code,
+			byte(vm.PUSH2), 0x75, 0x30, byte(vm.STATICCALL), byte(vm.POP),
+			byte(vm.PUSH1), 1, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH),
+			byte(vm.PUSH32),
+		)
+		code = append(code, prevHash[:]...)
+		okPC := byte(len(code) + 7)
+		code = append(code,
+			byte(vm.EQ), byte(vm.PUSH1), okPC, byte(vm.JUMPI),
+			byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT),
+			byte(vm.JUMPDEST),
+			byte(vm.PUSH1), byte(types.ApproveExecutionAndPayment), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.APPROVE),
+		)
+		return code
+	}
+	r.NoError(DeploySystemContracts(
+		setupCtx,
+		sm,
+		[]address.Address{registryIo, oracleIo, smartIo, badOracleSmartIo},
+		[][]byte{slotReadCode, slotReadCode, buildVerifyWithStaticCall(pqAlgRegistryAddress), buildVerifyWithStaticCall(oracleEth)},
+	))
 
 	// Construct the REAL NewFrameTxAdmissionValidator wired with real tipTime & GetBlockHash!
 	val := NewFrameTxAdmissionValidator(
@@ -207,7 +221,8 @@ func TestRealFrameTxAdmissionValidatorAndFrameReceipts(t *testing.T) {
 	r.NoError(val.Validate(admitCtx, signEOAFrameTx(0, makeExpiryFrame(uint64(tipTime.Unix()+100)))))
 	r.Error(val.Validate(admitCtx, signEOAFrameTx(0, makeExpiryFrame(uint64(tipTime.Unix()-100)))))
 
-	// 3. Real GetBlockHash + cross-contract ReadAccounts tracking!
+	// 3. Real GetBlockHash + allowed PQAlgRegistry (0x64000c) ReadAccounts tracking,
+	//    while unassociated third-party oracle reads are rejected (P1-2).
 	smartTx := types.NewTx(&types.FrameTx{
 		ChainID: uint256.NewInt(evmChainID),
 		Nonce:   1, // deployed via DeploySystemContracts -> nonce 1
@@ -220,16 +235,31 @@ func TestRealFrameTxAdmissionValidatorAndFrameReceipts(t *testing.T) {
 	smartSelp, err := action.NewFrameTxSealedEnvelope(1, uint32(evmChainID), smartTx)
 	r.NoError(err)
 	payer, _, reads, err := rse.EvaluateFrameTxWithReads(admitCtx, smartSelp)
-	r.NoError(err, "real BLOCKHASH(fork-1) must match prevHash inside admission VERIFY")
+	r.NoError(err, "real BLOCKHASH(fork-1) + PQAlgRegistry read must pass admission VERIFY")
 	r.True(address.Equal(smartIo, payer))
-	foundOracle := false
+	foundRegistry := false
 	for _, a := range reads {
-		if address.Equal(a, oracleIo) {
-			foundOracle = true
+		if address.Equal(a, registryIo) {
+			foundRegistry = true
 			break
 		}
 	}
-	r.True(foundOracle, "ReadAccounts must include cross-contract oracle read by VERIFY")
+	r.True(foundRegistry, "ReadAccounts must include canonical PQAlgRegistry (0x64000c) read by VERIFY")
+
+	badOracleTx := types.NewTx(&types.FrameTx{
+		ChainID: uint256.NewInt(evmChainID),
+		Nonce:   1,
+		Sender:  badOracleSmartEth,
+		Fees:    types.Fees{MaxFee: uint256.NewInt(500_000_000), MaxPriorityFeePerGas: uint256.NewInt(1)},
+		Frames: []types.Frame{
+			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 100_000}, Value: new(uint256.Int)},
+		},
+	})
+	badOracleSelp, err := action.NewFrameTxSealedEnvelope(1, uint32(evmChainID), badOracleTx)
+	r.NoError(err)
+	err = val.Validate(admitCtx, badOracleSelp)
+	r.Error(err)
+	r.ErrorContains(err, "unassociated account")
 
 	// 4. 5M prefix gas cap enforced by real admission validator.
 	overCapTx := types.NewTx(&types.FrameTx{
@@ -245,17 +275,39 @@ func TestRealFrameTxAdmissionValidatorAndFrameReceipts(t *testing.T) {
 	r.NoError(err)
 	r.Error(val.Validate(admitCtx, overCapSelp))
 
-	// 4b. Oversized scrypt precompile (0x8002) call inside admission VERIFY
-	//     must be rejected immediately by guardScrypt (P2-10) without OOM/CPU DoS!
+	// 4b. Oversized scrypt precompile (0x8002) call inside a sender VERIFY frame
+	//     that otherwise calls APPROVE(3) MUST be rejected specifically by
+	//     installScryptGuard (errScryptOverBudget), not merely missing APPROVE!
 	scryptInput, err := _scryptArguments.Pack([]byte("pw"), []byte("salt"), uint64(1<<22), uint32(8), uint32(1), uint32(32), uint32(0))
 	r.NoError(err)
+	scryptCallerEth := common.HexToAddress("0x0000000000000000000000000000000000009094")
+	scryptCallerIo, err := address.FromBytes(scryptCallerEth.Bytes())
+	r.NoError(err)
+	scryptAcc, err := accountutil.LoadOrCreateAccount(sm, scryptCallerIo)
+	r.NoError(err)
+	r.NoError(scryptAcc.AddBalance(big.NewInt(100_000_000_000)))
+	r.NoError(accountutil.StoreAccount(sm, scryptCallerIo, scryptAcc))
+	// Copy CALLDATA to memory[0..calldatasize], STATICCALL(gas, 0x8002, 0, calldatasize, 0, 0), POP, APPROVE(3).
+	var scryptCallerCode []byte
+	scryptCallerCode = append(scryptCallerCode,
+		byte(vm.CALLDATASIZE), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.CALLDATACOPY),
+		byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.CALLDATASIZE), byte(vm.PUSH0),
+		byte(vm.PUSH20),
+	)
+	scryptCallerCode = append(scryptCallerCode, _scryptAddress.Bytes()...)
+	scryptCallerCode = append(scryptCallerCode,
+		byte(vm.GAS), byte(vm.STATICCALL), byte(vm.POP),
+		byte(vm.PUSH1), byte(types.ApproveExecutionAndPayment), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.APPROVE),
+	)
+	r.NoError(DeploySystemContracts(setupCtx, sm, []address.Address{scryptCallerIo}, [][]byte{scryptCallerCode}))
+
 	scryptTx := types.NewTx(&types.FrameTx{
 		ChainID: uint256.NewInt(evmChainID),
 		Nonce:   1,
-		Sender:  smartEth,
-		Fees:    types.Fees{MaxFee: uint256.NewInt(500_000_000), MaxPriorityFeePerGas: uint256.NewInt(1)},
+		Sender:  scryptCallerEth,
+		Fees:    types.Fees{MaxFee: uint256.NewInt(5_000_000_000), MaxPriorityFeePerGas: uint256.NewInt(1)},
 		Frames: []types.Frame{
-			{Mode: types.ModeVerify, Target: &_scryptAddress, GasLimits: types.Limits{Execution: 1_000_000}, Value: new(uint256.Int), Data: scryptInput},
+			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 4_000_000}, Value: new(uint256.Int), Data: scryptInput},
 		},
 	})
 	scryptSelp, err := action.NewFrameTxSealedEnvelope(1, uint32(evmChainID), scryptTx)

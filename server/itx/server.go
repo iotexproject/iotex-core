@@ -77,29 +77,114 @@ const (
 	_frameTxGossipPeerRate    = rate.Limit(4)
 	_frameTxGossipGlobalBurst = 32
 	_frameTxGossipGlobalRate  = rate.Limit(16)
+
+	// _frameTxGossipPeerFailRate and _frameTxGossipGlobalFailRate bound unpaid
+	// failed prefix verifications per peer and globally across all peers. When
+	// remaining global failure tokens fall below _frameTxGossipCleanPeerFailReserve,
+	// peers with recent failures are throttled first so noisy/Sybil peers cannot
+	// starve valid FrameTxs from clean peers.
+	_frameTxGossipPeerFailBurst        = 2
+	_frameTxGossipPeerFailRate         = rate.Limit(1)
+	_frameTxGossipGlobalFailBurst      = 24
+	_frameTxGossipGlobalFailRate       = rate.Limit(12)
+	_frameTxGossipCleanPeerFailReserve = 6.0
+	_frameTxGossipRecentFailWindow     = 5 * time.Second
 )
 
 type frameTxGossipValidator struct {
-	chainID       uint32
-	deserializer  *action.Deserializer
-	peerLimiter   *dispatcher.RateLimiter
-	globalLimiter *rate.Limiter
-	seen          *lru.Cache
-	approved      *lru.Cache
-	validate      func(*action.SealedEnvelope) error
+	chainID           uint32
+	deserializer      *action.Deserializer
+	peerLimiter       *dispatcher.RateLimiter
+	globalLimiter     *rate.Limiter
+	failMu            sync.Mutex
+	peerFailLimiter   *dispatcher.RateLimiter
+	globalFailLimiter *rate.Limiter
+	inFlightChecks    int
+	inFlightByPeer    map[string]int
+	recentFailPeers   *lru.Cache
+	seen              *lru.Cache
+	approved          *lru.Cache
+	validate          func(*action.SealedEnvelope) error
+	deliverLocal      func(publisher string, batch *iotextypes.Actions)
 }
 
 func newFrameTxGossipValidator(chainID, evmNetworkID uint32, validate func(*action.SealedEnvelope) error) *frameTxGossipValidator {
 	seen, _ := lru.New(4096)
 	approved, _ := lru.New(4096)
+	recentFails, _ := lru.New(4096)
 	return &frameTxGossipValidator{
-		chainID:       chainID,
-		deserializer:  (&action.Deserializer{}).SetEvmNetworkID(evmNetworkID),
-		peerLimiter:   dispatcher.NewRateLimiter(4096, _frameTxGossipPeerRate, _frameTxGossipPeerBurst),
-		globalLimiter: rate.NewLimiter(_frameTxGossipGlobalRate, _frameTxGossipGlobalBurst),
-		seen:          seen,
-		approved:      approved,
-		validate:      validate,
+		chainID:           chainID,
+		deserializer:      (&action.Deserializer{}).SetEvmNetworkID(evmNetworkID),
+		peerLimiter:       dispatcher.NewRateLimiter(4096, _frameTxGossipPeerRate, _frameTxGossipPeerBurst),
+		globalLimiter:     rate.NewLimiter(_frameTxGossipGlobalRate, _frameTxGossipGlobalBurst),
+		peerFailLimiter:   dispatcher.NewRateLimiter(4096, _frameTxGossipPeerFailRate, _frameTxGossipPeerFailBurst),
+		globalFailLimiter: rate.NewLimiter(_frameTxGossipGlobalFailRate, _frameTxGossipGlobalFailBurst),
+		inFlightByPeer:    make(map[string]int),
+		recentFailPeers:   recentFails,
+		seen:              seen,
+		approved:          approved,
+		validate:          validate,
+	}
+}
+
+func (v *frameTxGossipValidator) isRecentFailingPeerLocked(peerKey string) bool {
+	if v.recentFailPeers == nil {
+		return false
+	}
+	raw, ok := v.recentFailPeers.Get(peerKey)
+	if !ok {
+		return false
+	}
+	ts, ok := raw.(time.Time)
+	if !ok || time.Since(ts) > _frameTxGossipRecentFailWindow {
+		v.recentFailPeers.Remove(peerKey)
+		return false
+	}
+	return true
+}
+
+func (v *frameTxGossipValidator) tryAcquireFailCheckSlot(peerKey string) bool {
+	v.failMu.Lock()
+	defer v.failMu.Unlock()
+	peerInFlight := v.inFlightByPeer[peerKey]
+	if v.peerFailLimiter != nil && v.peerFailLimiter.Remainings(peerKey)-peerInFlight < 1 {
+		return false
+	}
+	if v.globalFailLimiter != nil {
+		availGlobal := v.globalFailLimiter.Tokens() - float64(v.inFlightChecks)
+		if availGlobal < 1 {
+			return false
+		}
+		if availGlobal < _frameTxGossipCleanPeerFailReserve && (peerInFlight > 0 || v.isRecentFailingPeerLocked(peerKey)) {
+			return false
+		}
+	}
+	v.inFlightChecks++
+	v.inFlightByPeer[peerKey] = peerInFlight + 1
+	return true
+}
+
+func (v *frameTxGossipValidator) releaseFailCheckSlot(peerKey string, chargeFailure bool) {
+	v.failMu.Lock()
+	defer v.failMu.Unlock()
+	if v.inFlightChecks > 0 {
+		v.inFlightChecks--
+	}
+	if n := v.inFlightByPeer[peerKey]; n <= 1 {
+		delete(v.inFlightByPeer, peerKey)
+	} else {
+		v.inFlightByPeer[peerKey] = n - 1
+	}
+	if chargeFailure {
+		if v.peerFailLimiter != nil {
+			v.peerFailLimiter.Allow(peerKey)
+		}
+		if v.globalFailLimiter != nil {
+			v.globalFailLimiter.Allow()
+		}
+		if v.recentFailPeers != nil {
+			v.recentFailPeers.Add(peerKey, time.Now())
+		}
 	}
 }
 
@@ -140,15 +225,21 @@ func (v *frameTxGossipValidator) validateOneFrameTx(forwardingPeer string, pb *i
 	if v.globalLimiter.Tokens() < 1 {
 		return hash.ZeroHash256, true, false
 	}
-	if err := v.validate(selp); err != nil {
-		if errors.Is(err, chainservice.ErrFrameTxAlreadySeen) && v.seen != nil {
-			v.seen.Add(txHash, struct{}{})
-		}
-		// Failed prefix checks MUST NOT consume globalLimiter so invalid FrameTxs
-		// from arbitrary peers cannot starve valid honest FrameTxs.
+	// Fair global + per-peer failed-check budget: reserve an in-flight failure
+	// slot before running ExecuteFramePrefix and charge it only if validation fails.
+	if !v.tryAcquireFailCheckSlot(peerKey) {
 		return hash.ZeroHash256, true, false
 	}
-	// Consume global budget ONLY for FrameTxs that actually passed validation.
+	if err := v.validate(selp); err != nil {
+		alreadySeen := errors.Is(err, chainservice.ErrFrameTxAlreadySeen)
+		if alreadySeen && v.seen != nil {
+			v.seen.Add(txHash, struct{}{})
+		}
+		v.releaseFailCheckSlot(peerKey, !alreadySeen)
+		return hash.ZeroHash256, true, false
+	}
+	v.releaseFailCheckSlot(peerKey, false)
+	// Consume global accepted budget ONLY for FrameTxs that passed validation.
 	if !v.globalLimiter.Allow() {
 		return hash.ZeroHash256, true, false
 	}
@@ -156,10 +247,19 @@ func (v *frameTxGossipValidator) validateOneFrameTx(forwardingPeer string, pb *i
 }
 
 // shouldIgnore returns true when msg should be ignored (ValidationIgnore).
-// For *iotextypes.Actions batches, only invalid/seen/over-quota FrameTxs are
-// skipped (IIP-64 §8.2.5) while ordinary transfers and valid FrameTxs remain
-// deliverable; the batch is ignored only if zero valid actions remain.
+// For *iotextypes.Actions batches:
+//   - If every action in the batch is valid, returns false (ValidationAccept)
+//     so the clean batch is both delivered locally and forwarded by libp2p.
+//   - If ANY action in the batch is an invalid/seen/over-quota FrameTx, delivers
+//     the remaining valid actions locally via v.deliverLocal and returns true
+//     (ValidationIgnore) so libp2p never forwards the polluted batch to peers
+//     (which would otherwise charge the invalid FrameTxs against this honest
+//     node's forwarding quota on the next hop).
 func (v *frameTxGossipValidator) shouldIgnore(forwardingPeer string, msg proto.Message) bool {
+	return v.shouldIgnoreWithPublisher("", forwardingPeer, msg)
+}
+
+func (v *frameTxGossipValidator) shouldIgnoreWithPublisher(publisher, forwardingPeer string, msg proto.Message) bool {
 	if v == nil || v.validate == nil {
 		return false
 	}
@@ -178,24 +278,40 @@ func (v *frameTxGossipValidator) shouldIgnore(forwardingPeer string, msg proto.M
 		if len(actions) == 0 {
 			return false
 		}
-		kept := 0
+		validActions := make([]*iotextypes.Action, 0, len(actions))
+		validFrameHashes := make([]hash.Hash256, 0)
+		polluted := false
 		for _, act := range actions {
 			txHash, isFrameTx, ok := v.validateOneFrameTx(forwardingPeer, act)
 			if !ok {
-				// Skip ONLY the affected FrameTx; keep other actions in the batch.
+				polluted = true
 				continue
 			}
-			kept++
+			validActions = append(validActions, act)
 			if isFrameTx {
 				if v.seen != nil {
 					v.seen.Add(txHash, struct{}{})
 				}
-				if v.approved != nil {
-					v.approved.Add(txHash, struct{}{})
-				}
+				validFrameHashes = append(validFrameHashes, txHash)
 			}
 		}
-		return kept == 0
+		if len(validActions) == 0 {
+			return true
+		}
+		if polluted {
+			// Deliver the clean subset locally, but return ValidationIgnore so
+			// go-libp2p-pubsub does NOT re-broadcast the polluted batch.
+			if v.deliverLocal != nil {
+				v.deliverLocal(publisher, &iotextypes.Actions{Actions: validActions})
+			}
+			return true
+		}
+		if v.approved != nil {
+			for _, txHash := range validFrameHashes {
+				v.approved.Add(txHash, struct{}{})
+			}
+		}
+		return false
 	default:
 		return false
 	}
@@ -313,6 +429,12 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 		}
 		return cs.ValidateFrameTxBroadcast(selp)
 	})
+	frameGossip.deliverLocal = func(publisher string, cleanBatch *iotextypes.Actions) {
+		if len(cleanBatch.GetActions()) == 0 {
+			return
+		}
+		dispatcher.HandleBroadcast(context.Background(), cfg.Chain.ID, publisher, cleanBatch)
+	}
 
 	var p2pAgent p2p.Agent
 	switch cfg.Consensus.Scheme {
@@ -357,7 +479,7 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 			if err != nil || ignore {
 				return ignore, err
 			}
-			if frameGossip.shouldIgnore(forwardingPeer, msg) {
+			if frameGossip.shouldIgnoreWithPublisher(publisher, forwardingPeer, msg) {
 				return true, nil
 			}
 			return false, nil

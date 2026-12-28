@@ -1249,6 +1249,18 @@ func (ws *workingSet) pickAndRunActions(
 				return nil, errors.Wrapf(err, "failed to get bundles at height %d", ws.height)
 			}
 		}
+		const (
+			maxFailedFrameTxPerBlock     = 4
+			maxFailedFrameTxMintDuration = 25 * time.Millisecond
+		)
+		var (
+			failedFrameTxs      int
+			failedFrameDuration time.Duration
+			payerThrottler, _   = ap.(interface {
+				IsFrameTxPayerCoolingDown(*action.SealedEnvelope, uint64) bool
+				ReportFrameTxMintFailure(*action.SealedEnvelope, uint64)
+			})
+		)
 		actionIterator := actioniterator.NewActionIterator(pending)
 		for {
 			if deadline != nil && time.Now().After(*deadline) {
@@ -1268,6 +1280,18 @@ func (ws *workingSet) pickAndRunActions(
 				actionIterator.SkipAccount(nextAction.SenderAddress())
 				continue
 			}
+			if nextAction.TxType() == action.FrameTxType {
+				if failedFrameTxs >= maxFailedFrameTxPerBlock || failedFrameDuration >= maxFailedFrameTxMintDuration {
+					countMintSkip("frametx_fail_budget", nextAction)
+					actionIterator.SkipAccount(nextAction.SenderAddress())
+					continue
+				}
+				if payerThrottler != nil && payerThrottler.IsFrameTxPayerCoolingDown(nextAction, blkCtx.BlockHeight) {
+					countMintSkip("frametx_payer_cooldown", nextAction)
+					actionIterator.SkipAccount(nextAction.SenderAddress())
+					continue
+				}
+			}
 			// see mintHoldBackReason; the action stays in the pool
 			if reason := ws.mintHoldBackReason(ctxWithBlockContext, nextAction); reason != "" {
 				countMintSkip(reason, nextAction)
@@ -1283,12 +1307,25 @@ func (ws *workingSet) pickAndRunActions(
 			// iterator hands out the actpool's own objects, so work on a copy.
 			cloned := *nextAction
 			nextAction = &cloned
+			isFrameTx := nextAction.TxType() == action.FrameTxType
+			var frameStart time.Time
+			if isFrameTx {
+				frameStart = time.Now()
+			}
 			popAccount, deleteAction, receipt, err := ws.validateAndRun(ctxWithBlockContext, reg, nextAction, blkCtx.GasLimit, blobCnt, uint64(blobLimit), true)
 			if popAccount {
 				actionIterator.SkipAccount(nextAction.SenderAddress())
 			}
 			if deleteAction {
-				ap.DeleteAction(nextAction.SenderAddress())
+				if isFrameTx && receipt == nil && payerThrottler != nil {
+					failedFrameTxs++
+					failedFrameDuration += time.Since(frameStart)
+					payerThrottler.ReportFrameTxMintFailure(nextAction, blkCtx.BlockHeight)
+				} else {
+					ap.DeleteAction(nextAction.SenderAddress())
+				}
+			} else if isFrameTx && receipt == nil && err == nil && popAccount {
+				// Non-evicting skip (e.g. gas limit) does not penalize payer.
 			}
 			if errors.Is(err, errMintDeadline) {
 				log.L().Warn("Stop processing actions due to deadline, please consider increasing hardware", zap.Timep("deadline", deadline), zap.Duration("duration", time.Since(blkCtx.BlockTimeStamp)), zap.Int("actions", len(executedActions)), zap.Uint64("gas", fullGas-blkCtx.GasLimit))

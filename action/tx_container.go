@@ -199,9 +199,8 @@ func (etx *txContainer) LoadProto(pbAct *iotextypes.ActionCore) error {
 		if len(raw) > MaxFrameTxRawSize {
 			return errors.Wrapf(ErrOversizedData, "frame tx size %d exceeds %d", len(raw), MaxFrameTxRawSize)
 		}
-		canonicalRaw, err := tx.MarshalBinary()
-		if err != nil || !bytes.Equal(raw, canonicalRaw) {
-			return errors.Wrap(ErrInvalidAct, "non-canonical frame tx raw encoding")
+		if err := verifyCanonicalFrameTxRaw(raw, &tx); err != nil {
+			return err
 		}
 		if err := tx.FrameTxValidateStatic(); err != nil {
 			return errors.Wrap(ErrInvalidAct, err.Error())
@@ -233,6 +232,14 @@ func (etx *txContainer) LoadProto(pbAct *iotextypes.ActionCore) error {
 	etx.raw = make([]byte, len(raw))
 	copy(etx.raw, raw)
 	etx.tx = &tx
+	return nil
+}
+
+func verifyCanonicalFrameTxRaw(raw []byte, tx *types.Transaction) error {
+	canonicalRaw, err := tx.MarshalBinary()
+	if err != nil || !bytes.Equal(raw, canonicalRaw) {
+		return errors.Wrap(ErrInvalidAct, "non-canonical frame tx raw encoding")
+	}
 	return nil
 }
 

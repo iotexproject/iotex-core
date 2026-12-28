@@ -14,11 +14,11 @@ func TestReadKey(t *testing.T) {
 
 	var keys []hash.Hash160
 	for _, v := range []ReadKey{
-		{"staking", "10", []byte("activeBuckets"), [][]byte{[]byte{0, 1}, []byte{2, 3, 4, 5, 6, 7, 8}}},
-		{"staking", "10", []byte("activeBuckets"), [][]byte{[]byte{0, 1, 2}, []byte{3, 4, 5, 6, 7, 8}}},
-		{"staking", "10", []byte("activeBuckets"), [][]byte{[]byte{0, 1, 2, 3}, []byte{4, 5, 6, 7, 8}}},
-		{"staking", "10", []byte("activeBuckets"), [][]byte{[]byte{0, 1, 2, 3, 4, 5}, []byte{6, 7, 8}}},
-		{"staking", "10", []byte("activeBuckets"), [][]byte{[]byte{0, 1, 2, 3, 4, 5, 6, 7}, []byte{8}}},
+		{"staking", "10", []byte("activeBuckets"), [][]byte{{0, 1}, {2, 3, 4, 5, 6, 7, 8}}},
+		{"staking", "10", []byte("activeBuckets"), [][]byte{{0, 1, 2}, {3, 4, 5, 6, 7, 8}}},
+		{"staking", "10", []byte("activeBuckets"), [][]byte{{0, 1, 2, 3}, {4, 5, 6, 7, 8}}},
+		{"staking", "10", []byte("activeBuckets"), [][]byte{{0, 1, 2, 3, 4, 5}, {6, 7, 8}}},
+		{"staking", "10", []byte("activeBuckets"), [][]byte{{0, 1, 2, 3, 4, 5, 6, 7}, {8}}},
 	} {
 		keys = append(keys, v.Hash())
 	}

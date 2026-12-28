@@ -1268,7 +1268,9 @@ func wrapNativeTracerWithBudget(t *tracers.Tracer, tracerName string, config jso
 	// retains nested calls regardless of onlyTopCall.
 	isCall := tracerName == "callTracer"
 	is4byte := tracerName == "4byteTracer"
+	isERC7562 := tracerName == "erc7562Tracer"
 	var onlyTopCall, withLog, disableCode, diffMode bool
+	stackTopItemsSize := 3
 	if isCall {
 		var callOpts struct {
 			OnlyTopCall bool `json:"onlyTopCall"`
@@ -1289,6 +1291,16 @@ func wrapNativeTracerWithBudget(t *tracers.Tracer, tracerName string, config jso
 		}
 		disableCode = prestateOpts.DisableCode
 		diffMode = prestateOpts.DiffMode
+	} else if isERC7562 {
+		var erc7562Opts struct {
+			StackTopItemsSize int `json:"stackTopItemsSize"`
+		}
+		if len(config) > 0 {
+			_ = json.Unmarshal(config, &erc7562Opts)
+		}
+		if erc7562Opts.StackTopItemsSize > 0 {
+			stackTopItemsSize = erc7562Opts.StackTopItemsSize
+		}
 	}
 
 	wrapped := *t
@@ -1366,6 +1378,11 @@ func wrapNativeTracerWithBudget(t *tracers.Tracer, tracerName string, config jso
 		} else if tracerName == "prestateTracer" {
 			// Prestate retains accounts and slots, not call input.
 			cost = 256 + depth*16
+		} else if isERC7562 {
+			// erc7562Tracer allocates a callFrameWithOpcodes struct, six per-frame
+			// maps (Reads, Writes, TransientReads, TransientWrites, UsedOpcodes,
+			// ContractSize), parent Calls slice growth, and JSON marshaling overhead.
+			cost = 4096 + depth*64 + 4*len(input)
 		}
 		return charge(cost)
 	}
@@ -1390,6 +1407,9 @@ func wrapNativeTracerWithBudget(t *tracers.Tracer, tracerName string, config jso
 			currentDepth = 0
 		}
 		cost := 2 * len(output)
+		if isERC7562 {
+			cost = 4 * len(output)
+		}
 		if is4byte || (isCall && onlyTopCall && depth != 0) {
 			cost = 0
 		}
@@ -1483,9 +1503,16 @@ func wrapNativeTracerWithBudget(t *tracers.Tracer, tracerName string, config jso
 		opcode := vm.OpCode(op)
 		if opcode == vm.KECCAK256 {
 			// Both keccak256PreimageTracer and erc7562Tracer copy memory[offset:offset+length]
-			// into a retained map/slice on KECCAK256. Charge BEFORE forwarding so a
-			// memory-bomb preimage is aborted before allocation.
-			cost := 128
+			// into a retained Go map/slice on KECCAK256 (even before the EVM charges
+			// memory-expansion gas) and later hex-encode and JSON-marshal all unique
+			// preimages with buffer doubling (~8x-12x raw length plus per-entry map
+			// bucket and key overhead). Charge BEFORE forwarding so a memory-bomb
+			// preimage is aborted before allocation.
+			const (
+				keccakEntryOverhead = 512
+				keccakByteFactor    = 12
+			)
+			cost := keccakEntryOverhead
 			if scope != nil {
 				sd := scope.StackData()
 				if len(sd) >= 2 {
@@ -1494,10 +1521,10 @@ func wrapNativeTracerWithBudget(t *tracers.Tracer, tracerName string, config jso
 						return charge(limit + 1)
 					}
 					l := length.Uint64()
-					if l > uint64(limit)/2 {
+					if l > uint64(limit-keccakEntryOverhead)/keccakByteFactor {
 						return charge(limit + 1)
 					}
-					cost += 2 * int(l)
+					cost += keccakByteFactor * int(l)
 				}
 			}
 			return charge(cost)
@@ -1506,13 +1533,23 @@ func wrapNativeTracerWithBudget(t *tracers.Tracer, tracerName string, config jso
 			// keccak256PreimageTracer ignores all non-KECCAK256 opcodes.
 			return true
 		}
+		baseStepCost := 16
+		if isERC7562 {
+			if stackTopItemsSize > 16 {
+				return charge(limit + 1)
+			}
+			baseStepCost = 64 + max(0, stackTopItemsSize-3)*64
+		}
 		switch opcode {
 		case vm.SLOAD, vm.SSTORE, vm.TLOAD, vm.TSTORE,
 			vm.EXTCODESIZE, vm.EXTCODECOPY, vm.EXTCODEHASH, vm.BALANCE,
 			vm.CALL, vm.CALLCODE, vm.DELEGATECALL, vm.STATICCALL:
+			if isERC7562 {
+				return charge(512 + baseStepCost)
+			}
 			return charge(128)
 		default:
-			return charge(16)
+			return charge(baseStepCost)
 		}
 	}
 	if hook := hooks.OnOpcode; hook != nil {

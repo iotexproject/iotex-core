@@ -8,12 +8,15 @@ package evm
 import (
 	"context"
 	"math/big"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/params"
 	lru "github.com/hashicorp/golang-lru"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-address/address"
@@ -34,18 +37,22 @@ const (
 	_frameTxAdmissionTimeout = 250 * time.Millisecond
 
 	// _maxFrameTxAdmissionReadAccounts caps the number of distinct accounts a
-	// VERIFY/PROOF prefix may read during admission so Reset cannot be forced
-	// to scan thousands of watched accounts per queued transaction.
-	_maxFrameTxAdmissionReadAccounts = 64
+	// VERIFY/PROOF prefix may read during admission (entity-scoped to sender,
+	// payer, their delegation targets, canonical verifiers, and system registry)
+	// so Reset cannot be forced to scan dozens of watched accounts per tx.
+	_maxFrameTxAdmissionReadAccounts = 16
 
 	// _frameTxGossipCacheSize and _frameTxGossipCacheTTL bound the short-lived
 	// cache used to hand a gossip-validated prefix result to actpool.Add at the
-	// same (height, baseFee) without executing ExecuteFramePrefix twice.
+	// same (stateHeight, height, baseFee) without executing ExecuteFramePrefix twice.
 	_frameTxGossipCacheSize = 1024
 	_frameTxGossipCacheTTL  = 15 * time.Second
 )
 
+var pqAlgRegistryAddress = common.HexToAddress("0x000000000000000000000000000000000064000c")
+
 type cachedFramePrefixEval struct {
+	stateHeight  uint64
 	height       uint64
 	baseFee      string
 	payer        address.Address
@@ -160,14 +167,18 @@ func (v *frameTxAdmissionValidator) Validate(ctx context.Context, selp *action.S
 	blkCtx := protocol.MustGetBlockCtx(ctx)
 	bfKey := baseFeeCacheKey(v.resolveBaseFee(blkCtx))
 	var (
-		reads    []address.Address
-		blockDep bool
-		maxGas   uint64
+		reads       []address.Address
+		blockDep    bool
+		maxGas      uint64
+		stateHeight uint64
 	)
-	payer, reserveCost, err := v.evaluateFrameTx(ctx, selp, false, func(_ protocol.StateReader, _ address.Address, r []address.Address, bd bool, mg uint64) {
+	payer, reserveCost, err := v.evaluateFrameTx(ctx, selp, false, func(sr protocol.StateReader, _ address.Address, r []address.Address, bd bool, mg uint64) {
 		reads = r
 		blockDep = bd
 		maxGas = mg
+		if sr != nil {
+			stateHeight, _ = sr.Height()
+		}
 	})
 	if err != nil {
 		if v.gossipCache != nil {
@@ -180,6 +191,7 @@ func (v *frameTxAdmissionValidator) Validate(ctx context.Context, selp *action.S
 	if v.gossipCache != nil && payer != nil && reserveCost != nil {
 		v.cacheMu.Lock()
 		v.gossipCache.Add(selpHash, &cachedFramePrefixEval{
+			stateHeight:  stateHeight,
 			height:       blkCtx.BlockHeight,
 			baseFee:      bfKey,
 			payer:        payer,
@@ -295,40 +307,6 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 		return nil, nil, err
 	}
 
-	// Reuse a freshly validated gossip result at the exact same (height, baseFee)
-	// so gossip -> actpool.Add does not run ExecuteFramePrefix twice.
-	if allowGossipCache && v.gossipCache != nil {
-		bfKey := baseFeeCacheKey(blkCtx.BaseFee)
-		var cached *cachedFramePrefixEval
-		v.cacheMu.Lock()
-		if raw, ok := v.gossipCache.Get(selpHash); ok {
-			v.gossipCache.Remove(selpHash)
-			if entry, ok := raw.(*cachedFramePrefixEval); ok &&
-				entry.height == blkCtx.BlockHeight &&
-				entry.baseFee == bfKey &&
-				time.Since(entry.cachedAt) <= _frameTxGossipCacheTTL {
-				cached = entry
-			}
-		}
-		v.cacheMu.Unlock()
-		if cached != nil {
-			if onSnapshot != nil {
-				evalCtx := protocol.WithFeatureCtx(protocol.WithBlockchainCtx(
-					protocol.WithBlockCtx(ctx, blkCtx),
-					protocol.BlockchainCtx{EvmNetworkID: v.evmNetworkID},
-				))
-				ws, werr := v.wsProvider.WorkingSet(evalCtx)
-				if werr == nil {
-					onSnapshot(ws, cached.payer, cached.readAccounts, cached.blockDep, cached.maxGas)
-					ws.Close()
-					return cached.payer, new(big.Int).Set(cached.reserveCost), nil
-				}
-			} else {
-				return cached.payer, new(big.Int).Set(cached.reserveCost), nil
-			}
-		}
-	}
-
 	baseGetBlockHash := v.getBlockHash
 	if baseGetBlockHash == nil {
 		baseGetBlockHash = func(uint64) (hash.Hash256, error) {
@@ -358,6 +336,33 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 		return nil, nil, errors.Wrap(err, "failed to open read-only working set for frame tx admission")
 	}
 	defer ws.Close()
+	wsHeight, _ := ws.Height()
+
+	// Reuse a freshly validated gossip result only when BOTH the exact underlying
+	// state height (ws.Height()) and (blockHeight, baseFee) match, eliminating any
+	// commit-window race between chain.TipHeight() and sf.Height().
+	if allowGossipCache && v.gossipCache != nil {
+		bfKey := baseFeeCacheKey(blkCtx.BaseFee)
+		var cached *cachedFramePrefixEval
+		v.cacheMu.Lock()
+		if raw, ok := v.gossipCache.Get(selpHash); ok {
+			v.gossipCache.Remove(selpHash)
+			if entry, ok := raw.(*cachedFramePrefixEval); ok &&
+				entry.stateHeight == wsHeight &&
+				entry.height == blkCtx.BlockHeight &&
+				entry.baseFee == bfKey &&
+				time.Since(entry.cachedAt) <= _frameTxGossipCacheTTL {
+				cached = entry
+			}
+		}
+		v.cacheMu.Unlock()
+		if cached != nil {
+			if onSnapshot != nil {
+				onSnapshot(ws, cached.payer, cached.readAccounts, cached.blockDep, cached.maxGas)
+			}
+			return cached.payer, new(big.Int).Set(cached.reserveCost), nil
+		}
+	}
 
 	stateDB, err := prepareSimulateStateDB(evalCtx, ws)
 	if err != nil {
@@ -387,7 +392,36 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 	rules := ps.chainConfig.Rules(ps.context.BlockNumber, ps.genesis.IsSumatra(ps.blkCtx.BlockHeight), ps.context.Time)
 	precompiles := activePrecompiles(rules, ps.featureCtx)
 	ps.context.CanSetDelegation = buildCanSetDelegationHook(evalCtx, ws, ps, precompiles)
-	evmInst := vm.NewEVM(ps.context, stateDB, ps.chainConfig, ps.evmConfig)
+
+	// IIP-64 §8.2 / ERC-7562 admission rule: reject PROOF/VERIFY prefixes that
+	// execute opcodes whose values differ between admission and block minting
+	// (COINBASE, PREVRANDAO/DIFFICULTY, GASLIMIT, BLOBBASEFEE, BLOBHASH) or
+	// balance opcodes (BALANCE, SELFBALANCE) that let a 1-rau transfer invalidate
+	// pooled transactions without paying fees.
+	var (
+		forbiddenOp    vm.OpCode
+		hasForbiddenOp bool
+		evmInst        *vm.EVM
+		origTracer     = ps.evmConfig.Tracer
+	)
+	ps.evmConfig.Tracer = &tracing.Hooks{
+		OnOpcodeV2: func(pc uint64, op byte, gas tracing.Gas, cost tracing.OpCost, scope tracing.OpContext, rData []byte, depth int, err error) {
+			if origTracer != nil && origTracer.OnOpcodeV2 != nil {
+				origTracer.OnOpcodeV2(pc, op, gas, cost, scope, rData, depth, err)
+			}
+			switch vm.OpCode(op) {
+			case vm.COINBASE, vm.DIFFICULTY, vm.GASLIMIT, vm.BLOBBASEFEE, vm.BLOBHASH, vm.BALANCE, vm.SELFBALANCE:
+				if !hasForbiddenOp {
+					forbiddenOp = vm.OpCode(op)
+					hasForbiddenOp = true
+					if evmInst != nil {
+						evmInst.Cancel()
+					}
+				}
+			}
+		},
+	}
+	evmInst = vm.NewEVM(ps.context, stateDB, ps.chainConfig, ps.evmConfig)
 	evmInst.SetTxContext(ps.txCtx)
 	scrypt := installScryptGuard(evmInst, "admission", ps.featureCtx)
 	if scrypt == nil {
@@ -411,6 +445,9 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 		MaxPrefixGas:          _maxFrameTxAdmissionVerifyGas,
 		ExpectedNonce:         expectedNoncePtr,
 	})
+	if hasForbiddenOp {
+		return nil, nil, errors.Wrapf(action.ErrInvalidAct, "frame tx admission prefix executed forbidden opcode %s", forbiddenOp)
+	}
 	if scrypt.failsExecution() {
 		return nil, nil, errors.Wrap(action.ErrInvalidAct, errScryptOverBudget.Error())
 	}
@@ -435,6 +472,9 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 	if len(res.ReadAccounts) > _maxFrameTxAdmissionReadAccounts {
 		return nil, nil, errors.Wrapf(action.ErrInvalidAct, "frame tx prefix read %d accounts, exceeding limit %d", len(res.ReadAccounts), _maxFrameTxAdmissionReadAccounts)
 	}
+	if err := validateEntityScopedPrefixReads(ftx, res, stateDB, rules.IsBogota, precompiles); err != nil {
+		return nil, nil, err
+	}
 	// Reserve up to the transaction's total MaxFee cap (which is always >= res.MaxCost)
 	// so a tight-balance payer cannot pass admission at a low baseFee and fail at block
 	// build after a baseFee rise, and ensure the payer can cover that full escrow.
@@ -453,6 +493,9 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 	}
 	readAccounts := make([]address.Address, 0, len(res.ReadAccounts))
 	for _, a := range res.ReadAccounts {
+		if a == params.FrameTxEntryPoint || a == params.Secp256k1VerifierAddress || slices.Contains(precompiles, a) {
+			continue
+		}
 		if ioAddr, aerr := address.FromBytes(a.Bytes()); aerr == nil {
 			readAccounts = append(readAccounts, ioAddr)
 		}
@@ -461,4 +504,90 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 		onSnapshot(ws, payerAddr, readAccounts, res.ReadsBlockEnv, res.MaxGas)
 	}
 	return payerAddr, reserveCost, nil
+}
+
+// validateEntityScopedPrefixReads enforces ERC-7562-style entity scoping on
+// PROOF+VERIFY admission so multiple independent senders/payers cannot couple
+// their prefix validity to a shared third-party account and trigger mass unpaid
+// block-build invalidations:
+//   - Storage slot reads (SLOAD) are allowed ONLY on ftx.Sender, res.Payer, and
+//     the canonical PQAlgRegistry (0x64000c).
+//   - Account reads (code/nonce/delegation/existence) are allowed ONLY on
+//     ftx.Sender, res.Payer, their 0xef0100/0xef0101 delegation targets,
+//     allowlisted PROOF targets, PQAlgRegistry (0x64000c), FrameTxEntryPoint,
+//     0x81a1, active precompiles, and already-deployed non-delegated immutable
+//     contracts whose storage is not read (e.g. EIP-1167 implementation targets
+//     like IoTeXPQAccount or FrameTxExpiryVerifier; post-Cancun EIP-6780 their
+//     code/codehash cannot change or be deleted, and BALANCE/SELFBALANCE are
+//     forbidden above). Empty/EOA third-party addresses and third-party
+//     0xef0100/0xef0101 delegated EOAs are rejected so CREATE2 deployment or
+//     SetCodeTx re-delegation cannot mass-invalidate pooled FrameTxs.
+func validateEntityScopedPrefixReads(
+	ftx *types.FrameTx,
+	res *vm.FramePrefixResult,
+	stateDB vm.StateDB,
+	isBogota bool,
+	precompiles []common.Address,
+) error {
+	for addr, slots := range res.ReadSlots {
+		if len(slots) == 0 {
+			continue
+		}
+		if addr != ftx.Sender && addr != res.Payer && addr != pqAlgRegistryAddress {
+			return errors.Wrapf(action.ErrInvalidAct, "frame tx prefix read storage of unassociated account %s", addr.Hex())
+		}
+	}
+
+	isAnyDelegation := func(code []byte) bool {
+		if _, ok := types.ParseDelegation(code); ok {
+			return true
+		}
+		_, ok := types.ParseDelegationForFork(code, true)
+		return ok
+	}
+
+	allowed := make(map[common.Address]struct{}, len(precompiles)+8)
+	addEntityAndDelegate := func(entity common.Address) {
+		if entity == (common.Address{}) {
+			return
+		}
+		allowed[entity] = struct{}{}
+		if impl, ok := types.ParseDelegationForFork(stateDB.GetCode(entity), isBogota); ok {
+			allowed[impl] = struct{}{}
+		}
+	}
+	addEntityAndDelegate(ftx.Sender)
+	addEntityAndDelegate(res.Payer)
+	allowed[pqAlgRegistryAddress] = struct{}{}
+	allowed[params.FrameTxEntryPoint] = struct{}{}
+	allowed[params.Secp256k1VerifierAddress] = struct{}{}
+	for _, p := range precompiles {
+		allowed[p] = struct{}{}
+	}
+	for i := range ftx.Frames {
+		mode := ftx.Frames[i].Mode
+		if mode != types.ModeProof {
+			if mode != types.ModeVerify {
+				break
+			}
+			continue
+		}
+		allowed[ftx.Frames[i].ResolvedTarget(ftx.Sender)] = struct{}{}
+	}
+
+	for _, addr := range res.ReadAccounts {
+		if _, ok := allowed[addr]; ok {
+			continue
+		}
+		// Permit already-deployed, non-delegated immutable contracts (such as
+		// IoTeXPQAccount implementation contracts called via EIP-1167 proxy
+		// DELEGATECALL or stateless verifiers like FrameTxExpiryVerifier) only
+		// when zero storage slots of addr were read (verified above).
+		code := stateDB.GetCode(addr)
+		if len(code) > 0 && !isAnyDelegation(code) {
+			continue
+		}
+		return errors.Wrapf(action.ErrInvalidAct, "frame tx prefix read unassociated account %s", addr.Hex())
+	}
+	return nil
 }

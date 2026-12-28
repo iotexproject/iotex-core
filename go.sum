@@ -589,8 +589,8 @@ github.com/influxdata/influxdb1-client v0.0.0-20220302092344-a9ab5670611c h1:qSH
 github.com/influxdata/influxdb1-client v0.0.0-20220302092344-a9ab5670611c/go.mod h1:qj24IKcXYK6Iy9ceXlo3Tc+vtHo9lIhSX5JddghvEPo=
 github.com/influxdata/line-protocol v0.0.0-20200327222509-2487e7298839 h1:W9WBk7wlPfJLvMCdtV4zPulc4uCPrlywQOmbFOhgQNU=
 github.com/influxdata/line-protocol v0.0.0-20200327222509-2487e7298839/go.mod h1:xaLFMmpvUxqXtVkUJfg9QmT88cDaCJ3ZKgdZ78oO8Qo=
-github.com/iotexproject/go-ethereum v1.7.4-0.20261225162320-6c18c173f682 h1:AV29nfC4LAUUyKcTaQ+Xwv9uljJMFfkPxOYNs3ADG+c=
-github.com/iotexproject/go-ethereum v1.7.4-0.20261225162320-6c18c173f682/go.mod h1:Brv3QS9VSWQYOlznJEKm8kazJ4L7ywTsENKdIuAydQU=
+github.com/iotexproject/go-ethereum v1.7.5 h1:baujLbzj/NKAsNV12HWJXT5zZTylsujnDl/4T/zlqd8=
+github.com/iotexproject/go-ethereum v1.7.5/go.mod h1:Brv3QS9VSWQYOlznJEKm8kazJ4L7ywTsENKdIuAydQU=
 github.com/iotexproject/go-fsm v1.0.0 h1:Zrg9JnNDUZg4Anpj6oa0Tk4+sXbHTpJzI0v5/Cj5N6A=
 github.com/iotexproject/go-fsm v1.0.0/go.mod h1:t3aYXtCCcQxyS7oduQZyuUpPnVI4ddFTwbAagHN7fT0=
 github.com/iotexproject/go-p2p v0.3.9 h1:nic94h9Q+qV5pBsxXEdpZSDq5ghzPmabJ6CqoacEDig=
@@ -603,8 +603,8 @@ github.com/iotexproject/iotex-antenna-go/v2 v2.6.4 h1:7e0VyBDFT+iqwvr/BIk38yf7nC
 github.com/iotexproject/iotex-antenna-go/v2 v2.6.4/go.mod h1:L6AzDHo2TBFDAPA3ly+/PCS4JSX2g3zzhwV8RGQsTDI=
 github.com/iotexproject/iotex-election v0.3.8-0.20251015031218-8df952babca1 h1:jPLni/qKAnxv87HMCutde2tP9JmfWuLZgGpB4OArQGM=
 github.com/iotexproject/iotex-election v0.3.8-0.20251015031218-8df952babca1/go.mod h1:w9HriT1coMRbuknaSD2xqiOqDTnowBDzvFZv8tg1j2M=
-github.com/iotexproject/iotex-proto v0.6.13 h1:e0kz0uPQ/s/0rtv4bxWnyNERa+d5HrI0WaDaa2GJroQ=
-github.com/iotexproject/iotex-proto v0.6.13/go.mod h1:OOXZIG6Q9tInog8Y5zzEJQsDv9IaG/xxpDtl4KzdWZs=
+github.com/iotexproject/iotex-proto v0.6.15 h1:q38ghWmBaE8J4zNc8azsjclxVAetgkyT3nD2Lk7EAs4=
+github.com/iotexproject/iotex-proto v0.6.15/go.mod h1:OOXZIG6Q9tInog8Y5zzEJQsDv9IaG/xxpDtl4KzdWZs=
 github.com/ipfs/boxo v0.43.0 h1:nhIbfBBxgLoAxUi8upOIO5RATy++2WigMVWniRJFjnw=
 github.com/ipfs/boxo v0.43.0/go.mod h1:n9HNLPLfAGexg2DGoQ5B4BMVlmj9g4+5dIcuo7w95iI=
 github.com/ipfs/go-block-format v0.2.4 h1:pgsT9i8zB4YQkBIQRrBwqbQiXPogRCiQnfxd2bC4koI=

@@ -682,6 +682,11 @@ func (cs *ChainService) ValidateFrameTxBroadcast(selp *action.SealedEnvelope) er
 	}
 	g := cs.chain.Genesis()
 	tipHeight := cs.chain.TipHeight()
+	if cs.factory != nil {
+		if sfHeight, err := cs.factory.Height(); err == nil {
+			tipHeight = sfHeight
+		}
+	}
 	height := tipHeight + 1
 	var nextTS time.Time
 	if hdr, err := cs.chain.BlockHeaderByHeight(tipHeight); err == nil && hdr != nil {

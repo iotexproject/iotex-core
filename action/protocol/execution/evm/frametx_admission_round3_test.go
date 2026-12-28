@@ -164,11 +164,12 @@ func TestFrameTxAdmissionRound3Hardening(t *testing.T) {
 	r.False(gotBlockDep, "simple APPROVE contract must not set ReadsBlockEnv")
 	r.Positive(gotMaxGas)
 
-	// 2. Must-Fix 3: VERIFY reading 65 distinct accounts (> _maxFrameTxAdmissionReadAccounts = 64) MUST be rejected!
-	// Loop i from 1..66 calling BALANCE(0x10000+i), then APPROVE(3).
+	// 2. Must-Fix 3 & Round 4 P1-2: VERIFY reading > _maxFrameTxAdmissionReadAccounts
+	//    distinct accounts (using EXTCODESIZE, since BALANCE is also a forbidden opcode)
+	//    MUST be rejected!
 	var readManyCode []byte
 	for i := 1; i <= _maxFrameTxAdmissionReadAccounts+2; i++ {
-		readManyCode = append(readManyCode, byte(vm.PUSH3), 0x01, byte(i>>8), byte(i), byte(vm.BALANCE), byte(vm.POP))
+		readManyCode = append(readManyCode, byte(vm.PUSH3), 0x01, byte(i>>8), byte(i), byte(vm.EXTCODESIZE), byte(vm.POP))
 	}
 	readManyCode = append(readManyCode, approveBothCode...)
 	readManyEth := common.HexToAddress("0x000000000000000000000000000000000000aa04")

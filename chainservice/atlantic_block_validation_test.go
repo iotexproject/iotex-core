@@ -420,6 +420,111 @@ func TestAtlanticCrossNodeMintAndValidate(t *testing.T) {
 			r.NoError(err)
 			r.NoError(nodeA.ValidateFrameTxBroadcast(wireSelp), "production gossip wiring must supply real BLOCKHASH, tip time, and BASEFEE")
 			r.NoError(nodeA.ActionPool().Add(context.Background(), wireSelp), "production actpool wiring must supply real BLOCKHASH, tip time, and BASEFEE")
+
+			// 6. Round 4 P2-8 mutation-proof tests for builder.go tip-time wiring AND
+			//    actpool.WithBaseFeeFunc(cs.nextBlockBaseFee) wiring:
+			//    6a. Advance tip timestamp by +2 hours (far ahead of genesis.Timestamp + height*BlockInterval!).
+			//        A FrameTx checking TIMESTAMP >= futureTipUnix passes ONLY when builder.go's
+			//        getTipTime closure is wired (fallback genesis+height*interval is ~2 hours behind!).
+			futureTime := baseTime.Add(2 * time.Hour)
+			blkFuture := mintAndCrossValidate(futureTime)
+			futureUnix := uint64(blkFuture.Timestamp().Unix())
+			var tipTimeOnlyCode []byte
+			tipTimeOnlyCode = append(tipTimeOnlyCode, byte(vm.PUSH8),
+				byte(futureUnix>>56), byte(futureUnix>>48), byte(futureUnix>>40), byte(futureUnix>>32),
+				byte(futureUnix>>24), byte(futureUnix>>16), byte(futureUnix>>8), byte(futureUnix),
+				byte(vm.TIMESTAMP), byte(vm.LT), byte(vm.ISZERO),
+				byte(vm.PUSH1), 18, byte(vm.JUMPI),
+				byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT),
+				byte(vm.JUMPDEST),
+				byte(vm.PUSH1), byte(types.ApproveExecutionAndPayment), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.APPROVE),
+			)
+			tipTimeSender := deployContractWithEndowment(tipTimeOnlyCode, new(big.Int).Mul(big.NewInt(10), big.NewInt(1e18)))
+			// Mint one more block at futureTime + 10s so deployContractWithEndowment's timestamp doesn't rewind!
+			blkFuture2 := mintAndCrossValidate(futureTime.Add(10 * time.Second))
+			r.GreaterOrEqual(uint64(blkFuture2.Timestamp().Unix()), futureUnix)
+			tipTimeTx := types.NewTx(&types.FrameTx{
+				ChainID: uint256.NewInt(4689),
+				Nonce:   1,
+				Sender:  tipTimeSender,
+				Fees: types.Fees{
+					MaxFee:               uint256.NewInt(1_000_000_000_000_000_000),
+					MaxPriorityFeePerGas: uint256.NewInt(1),
+				},
+				Frames: []types.Frame{
+					{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 60_000}, Value: new(uint256.Int)},
+				},
+			})
+			tipTimeSelp, err := action.NewFrameTxSealedEnvelope(1, 4689, tipTimeTx)
+			r.NoError(err)
+			r.NoError(nodeA.ActionPool().Add(context.Background(), tipTimeSelp),
+				"P2-8: builder.go getTipTime wiring must supply real tip timestamp (+2h), not genesis+height*interval fallback")
+
+			//    6b. Mutation-proof test for builder.go actpool.WithBaseFeeFunc(cs.nextBlockBaseFee):
+			//        Admit a gapped (nonce=2) FrameTx on a dedicated sender whose MaxFee barely covers
+			//        curBaseFee * maxGas. Then burn > 50% block gas on a separate account so
+			//        cs.nextBlockBaseFee() rises! Because the gapped sender's watched state did NOT
+			//        change and the tx was not mined, ONLY actpool.WithBaseFeeFunc -> Reset()
+			//        frameTxCoversBaseFee detects the baseFee rise and evicts the under-cap FrameTx!
+			bfContract := deployContractWithEndowment(
+				[]byte{byte(vm.PUSH1), byte(types.ApproveExecutionAndPayment), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.APPROVE)},
+				new(big.Int).Mul(big.NewInt(10), big.NewInt(1e18)),
+			)
+			curBF := nodeA.nextBlockBaseFee()
+			r.NotNil(curBF)
+			gasProbe := types.NewTx(&types.FrameTx{
+				ChainID: uint256.NewInt(4689),
+				Nonce:   2, // gapped (confirmed nonce is 1) so it stays in pool across the gas-burner block!
+				Sender:  bfContract,
+				Fees:    types.Fees{MaxFee: uint256.NewInt(1), MaxPriorityFeePerGas: uint256.NewInt(1)},
+				Frames: []types.Frame{
+					{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int)},
+				},
+			})
+			exactMaxCost := new(big.Int).Mul(new(big.Int).Add(curBF, big.NewInt(1)), new(big.Int).SetUint64(gasProbe.Gas()))
+			exactMaxFeeU256, overflow := uint256.FromBig(exactMaxCost)
+			r.False(overflow)
+			tightPoolTx := types.NewTx(&types.FrameTx{
+				ChainID: uint256.NewInt(4689),
+				Nonce:   2,
+				Sender:  bfContract,
+				Fees:    types.Fees{MaxFee: exactMaxFeeU256, MaxPriorityFeePerGas: uint256.NewInt(1)},
+				Frames: []types.Frame{
+					{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int)},
+				},
+			})
+			tightPoolSelp, err := action.NewFrameTxSealedEnvelope(1, 4689, tightPoolTx)
+			r.NoError(err)
+			tightPoolHash, err := tightPoolSelp.Hash()
+			r.NoError(err)
+			r.NoError(nodeA.ActionPool().Add(context.Background(), tightPoolSelp))
+			_, err = nodeA.ActionPool().GetActionByHash(tightPoolHash)
+			r.NoError(err, "tight-MaxFee gapped FrameTx must initially be in pool")
+
+			// Deploy and call a gas-burner contract (3 * 4.5M = 13.5M gas > 50% of 20M BlockGasLimit,
+			// each <= 5M TxGasLimit) to raise nextBlockBaseFee!
+			burnerContract := deployContractWithEndowment(
+				[]byte{byte(vm.JUMPDEST), byte(vm.PUSH0), byte(vm.JUMP)}, // infinite loop burns all forwarded gas
+				big.NewInt(0),
+			)
+			burnerIo, err := address.FromBytes(burnerContract.Bytes())
+			r.NoError(err)
+			for b := 0; b < 3; b++ {
+				burnElp := (&action.EnvelopeBuilder{}).SetNonce(funderNonce).SetGasLimit(4_500_000).
+					SetGasPrice(new(big.Int).Mul(curBF, big.NewInt(4))).SetChainID(1).
+					SetAction(action.NewExecution(burnerIo.String(), big.NewInt(0), nil)).Build()
+				funderNonce++
+				burnSigned, err := action.Sign(burnElp, funderKey)
+				r.NoError(err)
+				r.NoError(nodeA.ActionPool().Add(context.Background(), burnSigned))
+			}
+			mintAndCrossValidate(futureTime.Add(30 * time.Second))
+			newBF := nodeA.nextBlockBaseFee()
+			r.Greater(newBF.Cmp(curBF), 0, "nextBlockBaseFee must rise after >50%% full block")
+
+			_, err = nodeA.ActionPool().GetActionByHash(tightPoolHash)
+			r.ErrorIs(err, action.ErrNotFound,
+				"P2-8: builder.go actpool.WithBaseFeeFunc must evict pooled FrameTx whose MaxFee falls below risen nextBlockBaseFee")
 		})
 	}
 }

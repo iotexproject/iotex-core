@@ -204,18 +204,21 @@ type actPool struct {
 	// and gasInPool change together. gasByHash keeps the intrinsic gas that
 	// was counted when an action entered the pool: removal subtracts that
 	// value instead of recomputing it from an envelope that may have changed.
-	gasMu                sync.Mutex
-	gasByHash            map[hash.Hash256]uint64
-	gasInPool            uint64 // written under gasMu, read atomically
-	framePayerByHash     map[hash.Hash256]framePayerReservation
-	framePayerSpent      map[string]*big.Int
-	framePayerCount      map[string]int
-	gappedFrameCount     int
-	externalSponsorSpent map[string]*big.Int
-	nextBaseFee          func() *big.Int
-	lastBaseFee          *big.Int
-	frameEval            frameTxAdmissionEvaluator
-	isBlackListed        func(addr string, height uint64) bool
+	gasMu                 sync.Mutex
+	gasByHash             map[hash.Hash256]uint64
+	gasInPool             uint64 // written under gasMu, read atomically
+	framePayerByHash      map[hash.Hash256]framePayerReservation
+	framePayerSpent       map[string]*big.Int
+	framePayerExecCount   map[string]int
+	framePayerGappedCount map[string]int
+	gappedFrameCount      int
+	externalSponsorSpent  map[string]*big.Int
+	payerCooldownUntil    map[string]uint64
+	payerFailStrikes      map[string]uint64
+	nextBaseFee           func() *big.Int
+	lastBaseFee           *big.Int
+	frameEval             frameTxAdmissionEvaluator
+	isBlackListed         func(addr string, height uint64) bool
 	// actionEnvelopeValidators are the validators that are used in both actpool.Add and actpool.Validate
 	// TODO: can combine with privateValidators after NOT use actpool to call generic_validator in block validate
 	actionEnvelopeValidators []action.SealedEnvelopeValidator
@@ -246,19 +249,22 @@ func NewActPool(g genesis.Genesis, sf protocol.StateReader, cfg Config, opts ...
 
 	actsMap, _ := ttl.NewCache()
 	ap := &actPool{
-		cfg:                  cfg,
-		g:                    g,
-		sf:                   sf,
-		isBlackListed:        cfg.IsBlackListedFunc(g.ZanzibarBlockHeight),
-		accountDesActs:       &destinationMap{acts: make(map[string]map[hash.Hash256]*action.SealedEnvelope)},
-		allActions:           actsMap,
-		gasByHash:            make(map[hash.Hash256]uint64),
-		framePayerByHash:     make(map[hash.Hash256]framePayerReservation),
-		framePayerSpent:      make(map[string]*big.Int),
-		framePayerCount:      make(map[string]int),
-		externalSponsorSpent: make(map[string]*big.Int),
-		jobQueue:             make([]chan workerJob, _numWorker),
-		worker:               make([]*queueWorker, _numWorker),
+		cfg:                   cfg,
+		g:                     g,
+		sf:                    sf,
+		isBlackListed:         cfg.IsBlackListedFunc(g.ZanzibarBlockHeight),
+		accountDesActs:        &destinationMap{acts: make(map[string]map[hash.Hash256]*action.SealedEnvelope)},
+		allActions:            actsMap,
+		gasByHash:             make(map[hash.Hash256]uint64),
+		framePayerByHash:      make(map[hash.Hash256]framePayerReservation),
+		framePayerSpent:       make(map[string]*big.Int),
+		framePayerExecCount:   make(map[string]int),
+		framePayerGappedCount: make(map[string]int),
+		externalSponsorSpent:  make(map[string]*big.Int),
+		payerCooldownUntil:    make(map[string]uint64),
+		payerFailStrikes:      make(map[string]uint64),
+		jobQueue:              make([]chan workerJob, _numWorker),
+		worker:                make([]*queueWorker, _numWorker),
 	}
 	for _, opt := range opts {
 		if err := opt(ap); err != nil {
@@ -385,9 +391,12 @@ func (ap *actPool) Reset() {
 
 func (ap *actPool) reset() {
 	var (
-		wg  sync.WaitGroup
-		ctx = ap.context(context.Background())
+		wg            sync.WaitGroup
+		ctx           = ap.context(context.Background())
+		sharedFPCache sync.Map
 	)
+	height := ap.getBlockHeight(ctx)
+	ap.pruneExpiredPayerCooldowns(height)
 	var baseFeeChanged bool
 	if blkCtx, ok := protocol.GetBlockCtx(ctx); ok && blkCtx.BaseFee != nil {
 		ap.gasMu.Lock()
@@ -401,7 +410,7 @@ func (ap *actPool) reset() {
 		wg.Add(1)
 		go func(worker *queueWorker) {
 			defer wg.Done()
-			worker.resetWithBaseFeeChange(ctx, baseFeeChanged)
+			worker.resetWithSharedCache(ctx, baseFeeChanged, &sharedFPCache)
 		}(ap.worker[i])
 	}
 	wg.Wait()
@@ -832,9 +841,11 @@ func (ap *actPool) addPayerReservationLocked(h hash.Hash256, res framePayerReser
 		ap.framePayerSpent[res.payer] = new(big.Int).Set(c)
 	}
 	if res.isFrameTx {
-		ap.framePayerCount[res.payer]++
 		if res.gapped {
+			ap.framePayerGappedCount[res.payer]++
 			ap.gappedFrameCount++
+		} else {
+			ap.framePayerExecCount[res.payer]++
 		}
 	}
 	if res.external {
@@ -884,13 +895,21 @@ func (ap *actPool) releaseFramePayerLocked(h hash.Hash256) {
 		}
 	}
 	if res.isFrameTx {
-		if cnt := ap.framePayerCount[res.payer]; cnt <= 1 {
-			delete(ap.framePayerCount, res.payer)
+		if res.gapped {
+			if cnt := ap.framePayerGappedCount[res.payer]; cnt <= 1 {
+				delete(ap.framePayerGappedCount, res.payer)
+			} else {
+				ap.framePayerGappedCount[res.payer] = cnt - 1
+			}
+			if ap.gappedFrameCount > 0 {
+				ap.gappedFrameCount--
+			}
 		} else {
-			ap.framePayerCount[res.payer] = cnt - 1
-		}
-		if res.gapped && ap.gappedFrameCount > 0 {
-			ap.gappedFrameCount--
+			if cnt := ap.framePayerExecCount[res.payer]; cnt <= 1 {
+				delete(ap.framePayerExecCount, res.payer)
+			} else {
+				ap.framePayerExecCount[res.payer] = cnt - 1
+			}
 		}
 	}
 	if res.external {
@@ -975,11 +994,97 @@ func (ap *actPool) setFrameGappedStatus(h hash.Hash256, gapped bool) {
 	}
 	res.gapped = gapped
 	if gapped {
+		if cnt := ap.framePayerExecCount[res.payer]; cnt <= 1 {
+			delete(ap.framePayerExecCount, res.payer)
+		} else {
+			ap.framePayerExecCount[res.payer] = cnt - 1
+		}
+		ap.framePayerGappedCount[res.payer]++
 		ap.gappedFrameCount++
-	} else if ap.gappedFrameCount > 0 {
-		ap.gappedFrameCount--
+	} else {
+		if cnt := ap.framePayerGappedCount[res.payer]; cnt <= 1 {
+			delete(ap.framePayerGappedCount, res.payer)
+		} else {
+			ap.framePayerGappedCount[res.payer] = cnt - 1
+		}
+		if ap.gappedFrameCount > 0 {
+			ap.gappedFrameCount--
+		}
+		ap.framePayerExecCount[res.payer]++
 	}
 	ap.framePayerByHash[h] = res
+}
+
+func (ap *actPool) pruneExpiredPayerCooldowns(height uint64) {
+	ap.gasMu.Lock()
+	defer ap.gasMu.Unlock()
+	for payer, until := range ap.payerCooldownUntil {
+		if height > until {
+			delete(ap.payerCooldownUntil, payer)
+			// Decay strike counter once a payer completes its cooldown plus an extra window.
+			if height > until+16 {
+				delete(ap.payerFailStrikes, payer)
+			}
+		}
+	}
+}
+
+func (ap *actPool) isPayerCoolingDownLocked(payer string, height uint64) bool {
+	if payer == "" {
+		return false
+	}
+	until, ok := ap.payerCooldownUntil[payer]
+	return ok && height <= until
+}
+
+// IsFrameTxPayerCoolingDown reports whether act is a Type 0x06 FrameTx whose
+// authenticated gas payer is currently throttled after failing verification
+// during block building.
+func (ap *actPool) IsFrameTxPayerCoolingDown(act *action.SealedEnvelope, height uint64) bool {
+	if act == nil || act.TxType() != action.FrameTxType {
+		return false
+	}
+	h, err := act.Hash()
+	if err != nil {
+		return false
+	}
+	ap.gasMu.Lock()
+	defer ap.gasMu.Unlock()
+	res, ok := ap.framePayerByHash[h]
+	if !ok {
+		return false
+	}
+	return ap.isPayerCoolingDownLocked(res.payer, height)
+}
+
+// ReportFrameTxMintFailure evicts a FrameTx that failed verification at block
+// build time without paying fees and applies exponential block-level cooldown
+// backoff (1, 2, 4, 8, 16 blocks) to its gas payer.
+func (ap *actPool) ReportFrameTxMintFailure(act *action.SealedEnvelope, height uint64) {
+	if act == nil || act.TxType() != action.FrameTxType {
+		return
+	}
+	payer := ""
+	if h, err := act.Hash(); err == nil {
+		ap.gasMu.Lock()
+		if res, ok := ap.framePayerByHash[h]; ok {
+			payer = res.payer
+		}
+		if payer == "" && act.SenderAddress() != nil {
+			payer = act.SenderAddress().String()
+		}
+		if payer != "" {
+			strikes := ap.payerFailStrikes[payer] + 1
+			ap.payerFailStrikes[payer] = strikes
+			shift := strikes - 1
+			if shift > 4 {
+				shift = 4
+			}
+			ap.payerCooldownUntil[payer] = height + (uint64(1) << shift)
+		}
+		ap.gasMu.Unlock()
+	}
+	ap.DeleteAction(act.SenderAddress())
 }
 
 func (ap *actPool) framePayerReservationByHash(h hash.Hash256) (framePayerReservation, bool) {
@@ -1129,7 +1234,11 @@ func (ap *actPool) reserveFramePayer(ctx context.Context, h hash.Hash256, act *a
 		return errors.Wrap(action.ErrInvalidAct, "missing frame tx admission evaluation")
 	}
 	cost := frameRes.maxCost
+	height := ap.getBlockHeight(ctx)
 	checkCapsLocked := func(payer string) error {
+		if ap.isPayerCoolingDownLocked(payer, height) {
+			return errors.Wrapf(action.ErrTxPoolOverflow, "payer %s is cooling down after mint-time frame verification failure", payer)
+		}
 		samePayerReplaced := false
 		replacedWasGapped := false
 		if replacedHash != nil {
@@ -1138,11 +1247,17 @@ func (ap *actPool) reserveFramePayer(ctx context.Context, h hash.Hash256, act *a
 				replacedWasGapped = prev.gapped
 			}
 		}
-		if !samePayerReplaced && ap.framePayerCount[payer] >= _maxFrameTxPerPayer {
-			return errors.Wrapf(action.ErrTxPoolOverflow, "payer %s reached max queued frame transactions (%d)", payer, _maxFrameTxPerPayer)
-		}
-		if gapped && !replacedWasGapped && ap.gappedFrameCount >= _maxGappedFrameTxPerPool {
-			return errors.Wrapf(action.ErrTxPoolOverflow, "pool reached max gapped frame transactions (%d)", _maxGappedFrameTxPerPool)
+		if gapped {
+			if !(samePayerReplaced && replacedWasGapped) && ap.framePayerGappedCount[payer] >= _maxGappedFrameTxPerPayer {
+				return errors.Wrapf(action.ErrTxPoolOverflow, "payer %s reached max gapped frame transactions (%d)", payer, _maxGappedFrameTxPerPayer)
+			}
+			if !replacedWasGapped && ap.gappedFrameCount >= _maxGappedFrameTxPerPool {
+				return errors.Wrapf(action.ErrTxPoolOverflow, "pool reached max gapped frame transactions (%d)", _maxGappedFrameTxPerPool)
+			}
+		} else {
+			if !(samePayerReplaced && !replacedWasGapped) && ap.framePayerExecCount[payer] >= _maxFrameTxPerPayer {
+				return errors.Wrapf(action.ErrTxPoolOverflow, "payer %s reached max executable frame transactions (%d)", payer, _maxFrameTxPerPayer)
+			}
 		}
 		return nil
 	}

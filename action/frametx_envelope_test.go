@@ -216,16 +216,50 @@ func TestFrameTxReceiptAppendOnlySerialization(t *testing.T) {
 	r.Equal(uint64(40000), restored.FrameReceipts[3].GasUsed)
 	r.Equal(cloned.Hash(), restored.Hash())
 
-	// Malformed wire field 12/13 must return an error rather than being silently dropped.
-	var badPb iotextypes.Receipt
-	badPb.ProtoReflect().SetUnknown([]byte{
-		byte(receiptFieldFrameReceipts<<3 | 2), // tag for field 13, bytes
-		0x05,                                   // declared length 5, but truncated payload
-		0x08, 0x01,
-	})
+	// Malformed wire field 13 on raw receipt bytes must return an error on Deserialize.
+	badWire := append([]byte{}, plainBytes...)
+	badWire = protowire.AppendTag(badWire, 13, protowire.BytesType)
+	badWire = append(badWire, 0x05, 0x08, 0x01) // declared length 5, truncated payload
 	var badRcpt Receipt
-	r.Error(badRcpt.ConvertFromReceiptPb(&badPb))
-	badBytes, err := proto.Marshal(&badPb)
-	r.NoError(err)
-	r.Error(badRcpt.Deserialize(badBytes))
+	r.Error(badRcpt.Deserialize(badWire))
+}
+
+func TestFrameTxContainerNonCanonicalRawRejected(t *testing.T) {
+	r := require.New(t)
+	d := (&Deserializer{}).SetEvmNetworkID(4689)
+	sender := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	validRaw := makeValidFrameTxBytes(t, sender, []byte{0x42})
+
+	var decodedTx types.Transaction
+	r.NoError(decodedTx.UnmarshalBinary(validRaw))
+
+	// 1. Direct defense-in-depth canonical raw check (tx_container.go verifyCanonicalFrameTxRaw):
+	//    accepts exact canonical bytes and rejects any raw mismatch (trailing byte, mutated byte, empty).
+	r.NoError(verifyCanonicalFrameTxRaw(validRaw, &decodedTx))
+	r.ErrorIs(verifyCanonicalFrameTxRaw(append(append([]byte{}, validRaw...), 0x00), &decodedTx), ErrInvalidAct)
+	mutated := append([]byte{}, validRaw...)
+	mutated[len(mutated)-1] ^= 0xff
+	r.ErrorIs(verifyCanonicalFrameTxRaw(mutated, &decodedTx), ErrInvalidAct)
+
+	// 2. End-to-end ActionToSealedEnvelope rejects trailing bytes, non-minimal RLP single-byte
+	//    string prefix (0x81 0x42 instead of 0x42), and non-minimal RLP list prefix.
+	wrapProto := func(raw []byte) *iotextypes.Action {
+		return &iotextypes.Action{
+			Core: &iotextypes.ActionCore{
+				ChainID: 1,
+				Action: &iotextypes.ActionCore_TxContainer{
+					TxContainer: &iotextypes.TxContainer{Raw: raw},
+				},
+			},
+			Encoding: iotextypes.Encoding_TX_CONTAINER,
+		}
+	}
+	_, err := d.ActionToSealedEnvelope(wrapProto(append(append([]byte{}, validRaw...), 0x00)))
+	r.Error(err, "trailing byte after RLP payload must be rejected")
+
+	// Non-minimal RLP long list header wrapping the inner RLP list body:
+	body := validRaw[2:] // strip 0x06 and short/1-byte list tag
+	nonMinimalList := append([]byte{types.FrameTxType, 0xf9, 0x00, byte(len(body))}, body...)
+	_, err = d.ActionToSealedEnvelope(wrapProto(nonMinimalList))
+	r.Error(err, "non-minimal RLP list length prefix must be rejected")
 }
