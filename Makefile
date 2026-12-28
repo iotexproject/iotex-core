@@ -33,7 +33,7 @@ ALL_PKGS := $(shell go list ./... )
 PKGS := $(shell go list ./... | grep -v /test/ )
 ROOT_PKG := "github.com/iotexproject/iotex-core"
 TEST_PKGS := $(shell go list ./... | grep -E -v 'pb$|testdata|mock')
-TEST_PKGS_NO_E2E := $(shell go list ./... | grep -E -v 'pb$|testdata|mock|e2etest')
+TEST_PKGS_NO_E2E := $(shell go list ./... | grep -E -v 'pb$|testdata|mock|e2etest|/tools/ioctl/integration$$')
 E2E_TEST_PKGS := $(shell go list ./... | grep e2etest)
 
 # Docker parameters
@@ -127,9 +127,7 @@ lint-rich:
 	$(ECHO_V)golangci-lint run $(VERBOSITY_FLAG)--enable-all -D gochecknoglobals -D prealloc -D lll -D interfacer -D scopelint -D maligned -D dupl| tee -a $(LINT_LOG)
 
 .PHONY: test
-test: fmt
-	@echo "Running unit tests with race detector..."
-	@$(GOTEST) -gcflags="all=-N -l" -short -race ${TEST_PKGS_NO_E2E}
+test: test-unit
 	@echo "Running e2e tests without race detector..."
 	@$(GOTEST) -gcflags="all=-N -l" -short ${E2E_TEST_PKGS}
 
@@ -155,8 +153,11 @@ fuzz-short:
 		go test -run='^$$' -fuzz="^$$name$$" -fuzztime=$(FUZZTIME) $$pkg || exit 1; \
 	done
 
+# The CLI is built by a subprocess, so its sources are outside the test cache key.
 .PHONY: test-unit
 test-unit: fmt
+	@echo "Running unit tests with race detector..."
+	@$(GOTEST) -gcflags="all=-N -l" -short -race -count=1 ./tools/ioctl/integration
 	@$(GOTEST) -gcflags="all=-N -l" -short -race ${TEST_PKGS_NO_E2E}
 
 .PHONY: test-e2e
