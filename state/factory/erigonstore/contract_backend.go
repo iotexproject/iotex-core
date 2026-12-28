@@ -68,43 +68,62 @@ func NewContractBackend(intraBlockState *erigonstate.IntraBlockState, org erigon
 // checkPrecompileSunsets rejects a call targeting a sunset precompile (see
 // checkKZGSunset and checkPairingSunset).
 func (backend *contractBackend) checkPrecompileSunsets(callMsg *ethereum.CallMsg) error {
+	if callMsg.To == nil {
+		return nil
+	}
 	if err := backend.checkKZGSunset(callMsg); err != nil {
 		return err
 	}
 	return backend.checkPairingSunset(callMsg)
 }
 
-// checkKZGSunset rejects a call targeting 0x0a after the blob/KZG sunset, the
-// same outcome as the always-failing 0x0a in the main EVM (see
-// evm.ErrKZGPrecompileDisabled).
+// checkKZGSunset rejects a call targeting 0x0a once the blob/KZG sunset is
+// active and 0x0a is active at backend.height in geth's
+// vm.ActivePrecompiles(rules), matching the main EVM's sunset check (see
+// evm.ErrKZGPrecompileDisabled). Calls not rejected here pass through to the
+// Erigon EVM, whose own precompile table enables 0x0a from CancunTime without
+// the Sumatra merge gate.
 //
 // Residual: the Erigon EVM reads its precompile table from global maps and
 // has no per-instance override, so nested calls to 0x0a from system-contract
 // bytecode are not blocked here. This is safe today because this backend only
 // targets fixed IoTeX system contracts, and none of them call 0x0a.
 func (backend *contractBackend) checkKZGSunset(callMsg *ethereum.CallMsg) error {
-	if callMsg.To != nil &&
-		iotexevm.IsKZGPrecompileAtHeight(*callMsg.To, backend.g.Blockchain, backend.height) &&
-		backend.g.IsToBeEnabled(backend.height) {
+	if callMsg.To == nil || !backend.g.IsToBeEnabled(backend.height) || *callMsg.To != kzgPrecompileAddr {
+		return nil
+	}
+	active, err := iotexevm.IsKZGPrecompileAtHeight(*callMsg.To, backend.g.Blockchain, backend.height)
+	if err != nil {
+		return err
+	}
+	if active {
 		return errors.Wrapf(iotexevm.ErrKZGPrecompileDisabled, "system contract call to %x", callMsg.To.Bytes())
 	}
 	return nil
 }
 
 // checkPairingSunset rejects a call targeting a BN254 (0x06-0x08) or BLS12-381
-// (0x0b-0x11) precompile after the pairing sunset, the same outcome as the
-// always-failing placeholders in the main EVM (see
-// evm.ErrPairingPrecompileDisabled). This backend has no FeatureCtx; the
-// sunset height is the one protocol.FeatureCtx.DisablePairingPrecompiles uses.
+// (0x0b-0x11) precompile once the pairing sunset is active and the target is
+// active at backend.height in geth's vm.ActivePrecompiles(rules), matching the
+// main EVM's sunset check (see evm.ErrPairingPrecompileDisabled). Calls not
+// rejected here pass through to the Erigon EVM (where BN254 is active from
+// height 0 and BLS12-381 is not registered). This backend has no FeatureCtx;
+// the sunset height is the one protocol.FeatureCtx.DisablePairingPrecompiles
+// uses.
 //
 // The same residual as checkKZGSunset applies: nested calls to these addresses
 // from system-contract bytecode are not blocked here. This is safe today
 // because this backend only targets fixed IoTeX system contracts, and none of
 // them call these precompiles.
 func (backend *contractBackend) checkPairingSunset(callMsg *ethereum.CallMsg) error {
-	if callMsg.To != nil &&
-		iotexevm.IsPairingPrecompileAtHeight(*callMsg.To, backend.g.Blockchain, backend.height) &&
-		backend.g.IsToBeEnabled(backend.height) {
+	if callMsg.To == nil || !backend.g.IsToBeEnabled(backend.height) || !iotexevm.IsPairingPrecompile(*callMsg.To) {
+		return nil
+	}
+	active, err := iotexevm.IsPairingPrecompileAtHeight(*callMsg.To, backend.g.Blockchain, backend.height)
+	if err != nil {
+		return err
+	}
+	if active {
 		return errors.Wrapf(iotexevm.ErrPairingPrecompileDisabled, "system contract call to %x", callMsg.To.Bytes())
 	}
 	return nil

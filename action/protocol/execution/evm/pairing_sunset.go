@@ -41,45 +41,62 @@ var _pairingPrecompileAddrs = []common.Address{
 // IsPairingPrecompile reports whether addr is one of the BN254 or BLS12-381
 // precompiles sunset by protocol.FeatureCtx.DisablePairingPrecompiles.
 func IsPairingPrecompile(addr common.Address) bool {
-	for _, a := range _pairingPrecompileAddrs {
-		if a == addr {
-			return true
-		}
+	b := addr[common.AddressLength-1]
+	if b < 0x06 || b > 0x11 || b == 0x09 || b == 0x0a {
+		return false
 	}
-	return false
+	return addr == (common.Address{common.AddressLength - 1: b})
 }
 
 // precompileActiveAtHeight reports whether addr is present in geth's
 // vm.ActivePrecompiles(rules) for g at height (before any sunset override).
-func precompileActiveAtHeight(addr common.Address, g genesis.Blockchain, height uint64) bool {
-	zero := time.Unix(0, 0)
-	chainCfg, err := getChainConfig(g, height, 0, func(forkHeight uint64) (*time.Time, error) {
+func precompileActiveAtHeight(addr common.Address, g genesis.Blockchain, height uint64) (bool, error) {
+	return precompileActiveAtHeightWithTime(addr, g, height, func(forkHeight uint64) (*time.Time, error) {
 		if forkHeight > height {
 			return nil, nil
 		}
+		zero := time.Unix(0, 0)
 		return &zero, nil
 	})
+}
+
+func precompileActiveAtHeightWithTime(
+	addr common.Address,
+	g genesis.Blockchain,
+	height uint64,
+	getBlockTime func(uint64) (*time.Time, error),
+) (bool, error) {
+	chainCfg, err := getChainConfig(g, height, 0, getBlockTime)
 	if err != nil {
-		return false
+		return false, err
 	}
 	rules := chainCfg.Rules(new(big.Int).SetUint64(height), g.IsSumatra(height), 1)
-	return slices.Contains(vm.ActivePrecompiles(rules), addr)
+	return slices.Contains(vm.ActivePrecompiles(rules), addr), nil
 }
 
 // IsPairingPrecompileAtHeight reports whether addr is a BN254 or BLS12-381
 // precompile that is active at height under g (before sunset), derived from
 // geth's vm.ActivePrecompiles(rules). BN254 (0x06-0x08) activates at Greenland
-// (Byzantium) and BLS12-381 (0x0b-0x11) activates at Yap (Prague).
-func IsPairingPrecompileAtHeight(addr common.Address, g genesis.Blockchain, height uint64) bool {
-	return IsPairingPrecompile(addr) && precompileActiveAtHeight(addr, g, height)
+// (Byzantium) and BLS12-381 (0x0b-0x11) activates at Yap (Prague, gated on
+// Sumatra/Merge and Okhotsk/London). Non-pairing addresses fast-return
+// (false, nil) without constructing a ChainConfig.
+func IsPairingPrecompileAtHeight(addr common.Address, g genesis.Blockchain, height uint64) (bool, error) {
+	if !IsPairingPrecompile(addr) {
+		return false, nil
+	}
+	return precompileActiveAtHeight(addr, g, height)
 }
 
 // IsKZGPrecompileAtHeight reports whether addr is the EIP-4844 KZG point
 // evaluation precompile (0x0a) and is active at height under g (before sunset),
 // derived from geth's vm.ActivePrecompiles(rules). KZG activates at Vanuatu
-// (Cancun).
-func IsKZGPrecompileAtHeight(addr common.Address, g genesis.Blockchain, height uint64) bool {
-	return addr == kzgPrecompileAddr && precompileActiveAtHeight(addr, g, height)
+// (Cancun, gated on Sumatra/Merge and Okhotsk/London). Non-KZG addresses
+// fast-return (false, nil) without constructing a ChainConfig.
+func IsKZGPrecompileAtHeight(addr common.Address, g genesis.Blockchain, height uint64) (bool, error) {
+	if addr != kzgPrecompileAddr {
+		return false, nil
+	}
+	return precompileActiveAtHeight(addr, g, height)
 }
 
 // disabledPairingPrecompile occupies a BN254 or BLS12-381 precompile address
