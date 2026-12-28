@@ -9,9 +9,12 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"strconv"
 	"strings"
+
+	"golang.org/x/crypto/cryptobyte"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"github.com/cloudflare/circl/sign/slhdsa"
@@ -178,9 +181,21 @@ func (s SchemeSpec) description() string {
 	return s.HashFamily
 }
 
+// marshalSLHPrivateKey serializes sk into a pre-sized buffer of exactSize bytes,
+// avoiding circl's slhdsa.PrivateKey.MarshalBinary (which grows from a 32-byte
+// cryptobyte.Builder and leaves an unwiped 32-byte secret prefix on the heap).
+func marshalSLHPrivateKey(sk *slhdsa.PrivateKey, exactSize int) ([]byte, error) {
+	b := cryptobyte.NewBuilder(make([]byte, 0, exactSize))
+	if err := sk.Marshal(b); err != nil {
+		return nil, err
+	}
+	return b.Bytes()
+}
+
 // wipeSLHPrivateKey performs a best-effort wipe of the secret backing slices
 // (seed and prfKey) inside a circl slhdsa.PrivateKey before clearing the
-// struct header.
+// struct header. Like other Go-level clearing, circl's internal signing
+// scratch state and Go stack copies cannot be zeroed from caller code.
 func wipeSLHPrivateKey(sk *slhdsa.PrivateKey) {
 	v := reflect.ValueOf(sk).Elem()
 	clearReflectByteSlice(v.FieldByName("seed"))
@@ -197,16 +212,20 @@ func clearReflectByteSlice(f reflect.Value) {
 // GenerateKeyPair returns a new encoded key pair read from crypto/rand. The
 // private key must be kept secret and cleared after use.
 func (s SchemeSpec) GenerateKeyPair() (pub, priv []byte, err error) {
+	return s.generateKeyPair(rand.Reader)
+}
+
+func (s SchemeSpec) generateKeyPair(random io.Reader) (pub, priv []byte, err error) {
 	if s.AlgID != 0 {
-		return pqcrypto.GenerateKey(s.AlgID, rand.Reader)
+		return pqcrypto.GenerateKey(s.AlgID, random)
 	}
-	pk, sk, err := slhdsa.GenerateKey(rand.Reader, s.slhID)
+	pk, sk, err := slhdsa.GenerateKey(random, s.slhID)
 	defer wipeSLHPrivateKey(&sk)
 	if err == nil {
 		pub, err = pk.MarshalBinary()
 	}
 	if err == nil {
-		priv, err = sk.MarshalBinary()
+		priv, err = marshalSLHPrivateKey(&sk, s.PrivateKeySize)
 	}
 	if err != nil {
 		clear(priv)
@@ -235,6 +254,10 @@ func (s SchemeSpec) Sign(priv, msg, ctx []byte, deterministic bool) ([]byte, err
 			pqcrypto.ErrInvalidPrivateKey, s.Name, s.PrivateKeySize, len(priv))
 	}
 	if s.Family == FamilyMLDSA {
+		if len(priv) != mldsa65.PrivateKeySize {
+			return nil, fmt.Errorf("%w: %s private key must be %d bytes, got %d",
+				pqcrypto.ErrInvalidPrivateKey, s.Name, mldsa65.PrivateKeySize, len(priv))
+		}
 		var sk mldsa65.PrivateKey
 		defer func() {
 			sk = mldsa65.PrivateKey{}
@@ -320,6 +343,10 @@ func (s SchemeSpec) PublicKeyFromPrivate(priv []byte) ([]byte, error) {
 			pqcrypto.ErrInvalidPrivateKey, s.Name, s.PrivateKeySize, len(priv))
 	}
 	if s.Family == FamilyMLDSA {
+		if len(priv) != mldsa65.PrivateKeySize {
+			return nil, fmt.Errorf("%w: %s private key must be %d bytes, got %d",
+				pqcrypto.ErrInvalidPrivateKey, s.Name, mldsa65.PrivateKeySize, len(priv))
+		}
 		var sk mldsa65.PrivateKey
 		defer func() {
 			sk = mldsa65.PrivateKey{}
