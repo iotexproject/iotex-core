@@ -112,7 +112,7 @@ func TestCandCenter(t *testing.T) {
 	}
 
 	testDeltas := []*Candidate{
-		{
+		&Candidate{
 			Owner:              identityset.Address(1),
 			Operator:           identityset.Address(7),
 			Reward:             identityset.Address(1),
@@ -121,7 +121,7 @@ func TestCandCenter(t *testing.T) {
 			SelfStakeBucketIdx: 1,
 			SelfStake:          unit.ConvertIotxToRau(1200000),
 		},
-		{
+		&Candidate{
 			Owner:              identityset.Address(2),
 			Operator:           identityset.Address(8),
 			Reward:             identityset.Address(1),
@@ -130,7 +130,7 @@ func TestCandCenter(t *testing.T) {
 			SelfStakeBucketIdx: 200,
 			SelfStake:          unit.ConvertIotxToRau(1200000),
 		},
-		{
+		&Candidate{
 			Owner:              identityset.Address(3),
 			Operator:           identityset.Address(6),
 			Reward:             identityset.Address(1),
@@ -139,7 +139,7 @@ func TestCandCenter(t *testing.T) {
 			SelfStakeBucketIdx: 3,
 			SelfStake:          unit.ConvertIotxToRau(1200000),
 		},
-		{
+		&Candidate{
 			Owner:              identityset.Address(4),
 			Operator:           identityset.Address(10),
 			Reward:             identityset.Address(1),
@@ -149,7 +149,7 @@ func TestCandCenter(t *testing.T) {
 			SelfStake:          unit.ConvertIotxToRau(1100000),
 		},
 
-		{
+		&Candidate{
 			Owner:              identityset.Address(7),
 			Operator:           identityset.Address(1),
 			Reward:             identityset.Address(1),
@@ -158,7 +158,7 @@ func TestCandCenter(t *testing.T) {
 			SelfStakeBucketIdx: 6,
 			SelfStake:          unit.ConvertIotxToRau(1200000),
 		},
-		{
+		&Candidate{
 			Owner:              identityset.Address(8),
 			Operator:           identityset.Address(2),
 			Reward:             identityset.Address(1),
@@ -167,7 +167,7 @@ func TestCandCenter(t *testing.T) {
 			SelfStakeBucketIdx: 7,
 			SelfStake:          unit.ConvertIotxToRau(1200000),
 		},
-		{
+		&Candidate{
 			Owner:              identityset.Address(9),
 			Operator:           identityset.Address(3),
 			Reward:             identityset.Address(1),
@@ -176,7 +176,7 @@ func TestCandCenter(t *testing.T) {
 			SelfStakeBucketIdx: 8,
 			SelfStake:          unit.ConvertIotxToRau(1200000),
 		},
-		{
+		&Candidate{
 			Owner:              identityset.Address(10),
 			Operator:           identityset.Address(4),
 			Reward:             identityset.Address(1),

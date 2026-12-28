@@ -431,7 +431,7 @@ func (sh *Slasher) CalculateProbationList(
 		if err != nil {
 			return nil, errors.Wrapf(err, "failed to calculate current epoch upd %d", epochNum-1)
 		}
-		for addr := range uq {
+		for addr, _ := range uq {
 			if _, ok := unqualifiedDelegates[addr]; !ok {
 				unqualifiedDelegates[addr] = 1
 			} else {
