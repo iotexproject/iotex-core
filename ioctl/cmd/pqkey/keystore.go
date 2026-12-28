@@ -344,6 +344,7 @@ func VerifyKeyPairConsistency(spec SchemeSpec, priv, pub []byte) error {
 		return errors.New("embedded public key does not match expected public key")
 	}
 	challenge := make([]byte, 32)
+	defer clear(challenge)
 	if _, err := io.ReadFull(rand.Reader, challenge); err != nil {
 		return fmt.Errorf("failed to generate self-check challenge: %w", err)
 	}
@@ -352,6 +353,7 @@ func VerifyKeyPairConsistency(spec SchemeSpec, priv, pub []byte) error {
 	if err != nil {
 		return fmt.Errorf("private key self-check signing failed: %w", err)
 	}
+	defer clear(sig)
 	if err := spec.Verify(pub, challenge, []byte(selfCheckCtx), sig); err != nil {
 		return errors.New("private key failed cryptographic consistency verification against public key")
 	}
@@ -382,6 +384,7 @@ func signAndVerify(sign signFunc, spec SchemeSpec, priv, pub, msg, ctx []byte, d
 		return nil, fmt.Errorf("failed to sign message with %s: %w", spec.Name, err)
 	}
 	if err := spec.Verify(pub, msg, ctx, sig); err != nil {
+		clear(sig)
 		return nil, fmt.Errorf(
 			"%w: generated %s signature failed verify-before-release against the keyfile public key: %w",
 			errSignatureWithheld, spec.Name, err,
