@@ -9,10 +9,12 @@ import (
 	"bytes"
 	cryptorand "crypto/rand"
 	"encoding/json"
+	"io"
 	"os"
 	"strings"
 	"testing"
 
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"github.com/cloudflare/circl/sign/slhdsa"
 	"github.com/stretchr/testify/require"
 )
@@ -115,6 +117,83 @@ func TestWipeSLHPrivateKey(t *testing.T) {
 	}
 }
 
+type recordingRandReader struct {
+	src       io.Reader
+	buffers   [][]byte
+	snapshots [][]byte
+}
+
+func (r *recordingRandReader) Read(p []byte) (int, error) {
+	n, err := r.src.Read(p)
+	if n > 0 {
+		r.buffers = append(r.buffers, p[:n])
+		r.snapshots = append(r.snapshots, bytes.Clone(p[:n]))
+	}
+	return n, err
+}
+
+// TestGenerateKeyCallerWipesSeedBuffers verifies at the public GenerateKey
+// caller level (rather than calling wipeSLHPrivateKey directly) that temporary
+// seed buffers filled from rand are zeroed before GenerateKey returns:
+//   - ML-DSA-65: the 32-byte seed ξ buffer read in mldsaGenerateKey is zeroed,
+//     while the returned encoded key matches NewKeyFromSeed(ξ).
+//   - SLH-DSA-192s: circl's slhdsa.GenerateKey passes its SK.seed and SK.prf
+//     backing slices directly into rand.Read; defer wipeSLHPrivateKey(&sk) in
+//     slhGenerateKey must zero both slices before returning (removing the
+//     deferred wipe causes this test to fail).
+func TestGenerateKeyCallerWipesSeedBuffers(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ML-DSA-65", func(t *testing.T) {
+		t.Parallel()
+		rec := &recordingRandReader{src: cryptorand.Reader}
+		pub, priv, err := GenerateKey(AlgMLDSA65, rec)
+		require.NoError(t, err)
+		defer clear(priv)
+
+		require.Len(t, rec.buffers, 1)
+		require.Len(t, rec.buffers[0], mldsa65.SeedSize)
+		zeros := make([]byte, mldsa65.SeedSize)
+		require.NotEqual(t, zeros, rec.snapshots[0])
+		require.Equal(t, zeros, rec.buffers[0], "mldsaGenerateKey must zero its 32-byte seed buffer before returning")
+
+		var seedArr [mldsa65.SeedSize]byte
+		copy(seedArr[:], rec.snapshots[0])
+		defer clear(seedArr[:])
+		wantPK, wantSK := mldsa65.NewKeyFromSeed(&seedArr)
+		defer func() { *wantSK = mldsa65.PrivateKey{} }()
+		require.Equal(t, wantPK.Bytes(), pub)
+		require.Equal(t, wantSK.Bytes(), priv)
+	})
+
+	for _, alg := range []uint16{AlgSLHDSASHA2192s, AlgSLHDSASHAKE192s} {
+		info, err := Lookup(alg)
+		require.NoError(t, err)
+		t.Run(info.Name, func(t *testing.T) {
+			t.Parallel()
+			rec := &recordingRandReader{src: cryptorand.Reader}
+			pub, priv, err := GenerateKey(alg, rec)
+			require.NoError(t, err)
+			defer clear(priv)
+
+			// FIPS 205 Algorithm 21 reads SK.seed (24 B), SK.prf (24 B), PK.seed (24 B).
+			require.Len(t, rec.buffers, 3)
+			zeros24 := make([]byte, 24)
+			// Verify the returned encoded private key captured the original random seeds
+			// before slhGenerateKey wiped sk.seed and sk.prfKey on return.
+			require.Equal(t, rec.snapshots[0], priv[:24])
+			require.Equal(t, rec.snapshots[1], priv[24:48])
+			require.Equal(t, rec.snapshots[2], pub[:24])
+			require.NotEqual(t, zeros24, rec.snapshots[0])
+			require.NotEqual(t, zeros24, rec.snapshots[1])
+
+			// Both secret slices (SK.seed and SK.prf) must now be zeroed in place!
+			require.Equal(t, zeros24, rec.buffers[0], "slhGenerateKey must zero SK.seed backing slice before returning")
+			require.Equal(t, zeros24, rec.buffers[1], "slhGenerateKey must zero SK.prf backing slice before returning")
+		})
+	}
+}
+
 // TestStandardsLeanCrossVectors checks GenerateKey and Verify against five
 // third-party vectors (NIST ACVP / BoringSSL, pyca/cryptography, Wycheproof)
 // collected and cross-checked against a Lean 4 FIPS 204/205 specification in
@@ -170,12 +249,15 @@ func TestStandardsLeanCrossVectors(t *testing.T) {
 //     removing the named HintBitUnpack check would make Verify pass):
 //     hint_out_of_order_same_set_isolating, hint_duplicate_index_same_set_isolating,
 //     hint_nonzero_trailing_padding_isolating.
-//   - Fail-closed malformed-encoding and domain-separation checks (these alter
-//     the decoded values so rejection also involves c_tilde recomputation,
-//     rather than isolating individual decode or norm checks on their own):
+//   - Fail-closed malformed-encoding and domain-separation checks (circl's
+//     sig.Unpack rejects out-of-range z coefficients and malformed hint counts
+//     before hashing mu or recomputing c_tilde; note that because these
+//     mutations also alter the decoded (z, h) values, c_tilde recomputation
+//     would likewise reject them if the early Unpack guard were removed, so
+//     unlike the three isolating cases above they do not isolate a single check):
 //     hint_count_overflow, hint_non_monotonic_cumulative_counts, z norm bound
-//     and extremal mutations, c_tilde bit flips, all-zero/all-0xff inputs, and
-//     empty vs single-zero-byte context separation.
+//     (at or above gamma1 - beta) and extremal mutations, c_tilde bit flips,
+//     all-zero/all-0xff inputs, and empty vs single-zero-byte context separation.
 func TestMLDSA65StructuralRefusalVectors(t *testing.T) {
 	t.Parallel()
 
@@ -316,18 +398,25 @@ func TestMLDSA65StructuralRefusalVectors(t *testing.T) {
 		require.ErrorIs(t, Verify(AlgMLDSA65, basePub, baseMsg, baseCtx, sig), ErrVerifyFailed)
 	})
 
-	t.Run("z_exact_upper_norm_bound_gamma1_minus_beta", func(t *testing.T) {
-		// z_0 = +(gamma1 - beta) => packed = gamma1 - z_0 = beta (196).
-		sig := cloneSig()
-		setZCoeff0(sig, beta)
-		require.ErrorIs(t, Verify(AlgMLDSA65, basePub, baseMsg, baseCtx, sig), ErrVerifyFailed)
+	t.Run("z_at_or_above_upper_norm_bound_gamma1_minus_beta", func(t *testing.T) {
+		// FIPS 204 requires ||z||_inf < gamma1 - beta:
+		//   z_0 = +(gamma1 - beta)     => packed = gamma1 - z_0 = beta (196)
+		//   z_0 = +(gamma1 - beta + 1) => packed = beta - 1 (195)
+		for _, packed := range []uint32{beta, beta - 1} {
+			sig := cloneSig()
+			setZCoeff0(sig, packed)
+			require.ErrorIs(t, Verify(AlgMLDSA65, basePub, baseMsg, baseCtx, sig), ErrVerifyFailed)
+		}
 	})
 
-	t.Run("z_exact_lower_norm_bound_neg_gamma1_plus_beta", func(t *testing.T) {
-		// z_0 = -(gamma1 - beta) => packed = gamma1 - z_0 = 2*gamma1 - beta.
-		sig := cloneSig()
-		setZCoeff0(sig, 2*gamma1-beta)
-		require.ErrorIs(t, Verify(AlgMLDSA65, basePub, baseMsg, baseCtx, sig), ErrVerifyFailed)
+	t.Run("z_at_or_above_lower_norm_bound_neg_gamma1_plus_beta", func(t *testing.T) {
+		//   z_0 = -(gamma1 - beta)     => packed = gamma1 - z_0 = 2*gamma1 - beta
+		//   z_0 = -(gamma1 - beta + 1) => packed = 2*gamma1 - beta + 1
+		for _, packed := range []uint32{2*gamma1 - beta, 2*gamma1 - beta + 1} {
+			sig := cloneSig()
+			setZCoeff0(sig, packed)
+			require.ErrorIs(t, Verify(AlgMLDSA65, basePub, baseMsg, baseCtx, sig), ErrVerifyFailed)
+		}
 	})
 
 	t.Run("z_extremal_packed_zero_and_max", func(t *testing.T) {
