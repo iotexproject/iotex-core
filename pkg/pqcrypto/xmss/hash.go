@@ -5,76 +5,112 @@
 
 package xmss
 
-import (
-	"crypto/sha256"
-	"encoding/binary"
+import "encoding/binary"
+
+// Address types (RFC 8391 §2.5).
+const (
+	addrTypeOTS      = 0
+	addrTypeLTree    = 1
+	addrTypeHashTree = 2
 )
 
-type node [N]byte
-type address [32]byte
+// address is the 32-byte hash address ADRS as eight big-endian words:
+//
+//	0 layer, 1-2 tree, 3 type,
+//	4 OTS / L-tree address (0 for hash-tree addresses),
+//	5 chain / tree height, 6 hash / tree index, 7 keyAndMask.
+//
+// XMSS (not XMSS^MT) always has layer = tree = 0.
+type address [8]uint32
 
-func (a *address) set(word int, value uint32) { binary.BigEndian.PutUint32(a[word*4:word*4+4], value) }
-
-// f, h, prf and prfKeygen use the four-byte prefixes of NIST SP 800-208 §5.2.
-func f(key, m node) node {
-	var b [4 + 2*N]byte
-	copy(b[4:], key[:])
-	copy(b[4+N:], m[:])
-	s := sha256.Sum256(b[:])
-	return node(s[:N])
-}
-func h(key, left, right node) node {
-	var b [4 + 3*N]byte
-	b[3] = 1
-	copy(b[4:], key[:])
-	copy(b[4+N:], left[:])
-	copy(b[4+2*N:], right[:])
-	s := sha256.Sum256(b[:])
-	return node(s[:N])
-}
-func prf(key node, m address) node {
-	var b [4 + N + 32]byte
-	b[3] = 3
-	copy(b[4:], key[:])
-	copy(b[4+N:], m[:])
-	s := sha256.Sum256(b[:])
-	return node(s[:N])
-}
-func prfKeygen(skSeed, pubSeed node, a address) node {
-	var b [4 + 2*N + 32]byte
-	b[3] = 4
-	copy(b[4:], skSeed[:])
-	copy(b[4+N:], pubSeed[:])
-	copy(b[4+2*N:], a[:])
-	s := sha256.Sum256(b[:])
-	return node(s[:N])
-}
-func hMsg(r, root node, idx uint32, msg []byte) node {
-	var b [4 + 3*N]byte
-	b[3] = 2
-	copy(b[4:], r[:])
-	copy(b[4+N:], root[:])
-	binary.BigEndian.PutUint32(b[len(b)-4:], idx)
-	d := sha256.New()
-	_, _ = d.Write(b[:])
-	_, _ = d.Write(msg)
-	var digest [sha256.Size]byte
-	d.Sum(digest[:0])
-	return node(digest[:N])
-}
-
-// randHash implements RFC 8391 Algorithm 6. Addresses are passed by value so
-// keyAndMask changes cannot leak into subsequent key generation operations.
-func randHash(left, right, seed node, a address) node {
-	a.set(7, 0)
-	key := prf(seed, a)
-	a.set(7, 1)
-	bm0 := prf(seed, a)
-	a.set(7, 2)
-	bm1 := prf(seed, a)
-	for i := range N {
-		left[i] ^= bm0[i]
-		right[i] ^= bm1[i]
+func (a *address) put(dst []byte) {
+	for i, v := range a {
+		binary.BigEndian.PutUint32(dst[4*i:], v)
 	}
-	return h(key, left, right)
+}
+
+// prfAddr is PRF(pubSeed, ADRS) with the 32-byte encoded address as input.
+func (p *params) prfAddr(pubSeed *[n]byte, a *address) [n]byte {
+	var buf [padLen + n + 32]byte
+	buf[padLen-1] = padPRF
+	copy(buf[padLen:], pubSeed[:])
+	a.put(buf[padLen+n:])
+	return p.hash(buf[:])
+}
+
+// prf32 is PRF(key, in) for a 32-byte input: it derives the message
+// randomizer r = PRF(SK_PRF, toByte(idx, 32)).
+func (p *params) prf32(key *[n]byte, in *[32]byte) [n]byte {
+	var buf [padLen + n + 32]byte
+	buf[padLen-1] = padPRF
+	copy(buf[padLen:], key[:])
+	copy(buf[padLen+n:], in[:])
+	out := p.hash(buf[:])
+	clear(buf[:]) // best effort: the key was copied into buf
+	return out
+}
+
+// prfKeygen is SP 800-208 PRF_keygen(SK_SEED, PUB_SEED || ADRS): it derives
+// one WOTS+ secret chain start.
+func (p *params) prfKeygen(skSeed, pubSeed *[n]byte, a *address) [n]byte {
+	var buf [padLen + 2*n + 32]byte
+	buf[padLen-1] = padPRFKeygen
+	copy(buf[padLen:], skSeed[:])
+	copy(buf[padLen+n:], pubSeed[:])
+	a.put(buf[padLen+2*n:])
+	out := p.hash(buf[:])
+	clear(buf[:]) // best effort: SK_SEED was copied into buf
+	return out
+}
+
+// thashF is the keyed, masked chaining function F (RFC 8391 Algorithm 2's
+// inner step). It sets keyAndMask in a.
+func (p *params) thashF(in *[n]byte, pubSeed *[n]byte, a *address) [n]byte {
+	var buf [padLen + 2*n]byte
+	buf[padLen-1] = padF
+	a[7] = 0
+	key := p.prfAddr(pubSeed, a)
+	a[7] = 1
+	mask := p.prfAddr(pubSeed, a)
+	copy(buf[padLen:], key[:])
+	for i := range n {
+		buf[padLen+n+i] = in[i] ^ mask[i]
+	}
+	return p.hash(buf[:])
+}
+
+// thashH is the keyed, masked tree hash RAND_HASH (RFC 8391 Algorithm 7). It
+// sets keyAndMask in a.
+func (p *params) thashH(left, right *[n]byte, pubSeed *[n]byte, a *address) [n]byte {
+	var buf [padLen + 3*n]byte
+	buf[padLen-1] = padH
+	a[7] = 0
+	key := p.prfAddr(pubSeed, a)
+	a[7] = 1
+	mask0 := p.prfAddr(pubSeed, a)
+	a[7] = 2
+	mask1 := p.prfAddr(pubSeed, a)
+	copy(buf[padLen:], key[:])
+	for i := range n {
+		buf[padLen+n+i] = left[i] ^ mask0[i]
+		buf[padLen+2*n+i] = right[i] ^ mask1[i]
+	}
+	return p.hash(buf[:])
+}
+
+// hashMessage is H_msg(r || root || toByte(idx, n), M). It streams msg and
+// does not copy it.
+func (p *params) hashMessage(r, root *[n]byte, idx uint32, msg []byte) [n]byte {
+	var prefix [padLen + 3*n]byte
+	prefix[padLen-1] = padHashMsg
+	copy(prefix[padLen:], r[:])
+	copy(prefix[padLen+n:], root[:])
+	binary.BigEndian.PutUint32(prefix[padLen+3*n-4:], idx)
+	h := p.hashMsg()
+	_, _ = h.Write(prefix[:]) // hash.Hash writes never fail
+	_, _ = h.Write(msg)
+	var sum [64]byte
+	var out [n]byte
+	copy(out[:], h.Sum(sum[:0]))
+	return out
 }

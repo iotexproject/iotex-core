@@ -135,7 +135,9 @@ func (ri *ReceiptIndexer) Receipts(height uint64) ([]*action.Receipt, error) {
 	var receipts []*action.Receipt
 	for _, receiptPb := range receiptsPb.Receipts {
 		receipt := &action.Receipt{}
-		receipt.ConvertFromReceiptPb(receiptPb)
+		if err := receipt.ConvertFromReceiptPb(receiptPb); err != nil {
+			return nil, errors.Wrap(err, "failed to convert receipt proto")
+		}
 		receipts = append(receipts, receipt)
 	}
 	return receipts, nil

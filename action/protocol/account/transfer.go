@@ -101,16 +101,25 @@ func (p *Protocol) handleTransfer(ctx context.Context, elp action.Envelope, sm p
 		// send native IOTX transfers to upgraded PQ EOAs.
 		allowDirectCredit := false
 		if fCtx.EnableHegotaPQ && len(recipientAcct.CodeHash) > 0 {
-			var code protocol.SerializableBytes
+			var (
+				code            protocol.SerializableBytes
+				isErigonPrimary bool
+			)
 			if erigonSM, ok := sm.(interface {
 				Erigon() (*erigonstate.IntraBlockState, bool)
 			}); ok {
-				if intra, isErigonPrimary := erigonSM.Erigon(); isErigonPrimary && intra != nil {
+				var intra *erigonstate.IntraBlockState
+				intra, isErigonPrimary = erigonSM.Erigon()
+				if isErigonPrimary && intra != nil {
 					code = intra.GetCode(libcommon.BytesToAddress(recipientAddr.Bytes()))
 				}
 			}
-			if len(code) == 0 {
-				_, _ = sm.State(&code, protocol.NamespaceOption(state.CodeKVNameSpace), protocol.KeyOption(recipientAcct.CodeHash[:]))
+			if !isErigonPrimary {
+				if _, err := sm.State(&code, protocol.NamespaceOption(state.CodeKVNameSpace), protocol.KeyOption(recipientAcct.CodeHash[:])); err != nil {
+					if !errors.Is(err, state.ErrStateNotExist) {
+						return nil, errors.Wrapf(err, "failed to read recipient code for %s", recipientAddr.String())
+					}
+				}
 			}
 			if len(code) == 23 && code[0] == 0xef && code[1] == 0x01 && code[2] == 0x01 {
 				allowDirectCredit = true

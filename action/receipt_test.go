@@ -50,7 +50,7 @@ func TestConvert(t *testing.T) {
 	typeReceipt := receipt.ConvertToReceiptPb()
 	require.NotNil(typeReceipt)
 	receipt2 := &Receipt{}
-	receipt2.ConvertFromReceiptPb(typeReceipt)
+	require.NoError(receipt2.ConvertFromReceiptPb(typeReceipt))
 	require.Equal(receipt.Status, receipt2.Status)
 	require.Equal(receipt.BlockHeight, receipt2.BlockHeight)
 	require.Equal(receipt.ActionHash, receipt2.ActionHash)
@@ -66,7 +66,7 @@ func TestConvert(t *testing.T) {
 	typeReceipt = receipt.ConvertToReceiptPb()
 	require.NotNil(typeReceipt)
 	receipt2 = &Receipt{}
-	receipt2.ConvertFromReceiptPb(typeReceipt)
+	require.NoError(receipt2.ConvertFromReceiptPb(typeReceipt))
 	require.Equal(receipt, receipt2)
 	require.NotEqual(h, receipt.Hash())
 }

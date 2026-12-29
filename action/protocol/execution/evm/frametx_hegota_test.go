@@ -316,7 +316,7 @@ func TestHegotaPQAccountFullLifecycleE2E(t *testing.T) {
 	psTmp, err := newParams(postCtx, ecrecElp)
 	r.NoError(err)
 	evmTmp := vm.NewEVM(psTmp.context, sdb, psTmp.chainConfig, vm.Config{})
-	_, authErr := validateAuthorization(evmTmp, sdb, &auth, nil, fork)
+	_, authErr := validateAuthorization(evmTmp, sdb, &auth, nil, fork, true)
 	r.Error(authErr)
 	r.Contains(authErr.Error(), "has code")
 

@@ -40,7 +40,8 @@ interface IPQAlgorithmOracle {
 ///   (c) Direct `CREATE` standalone native PQ account (`primary.algID != 0`).
 /// - Supports sponsorable in-place key/algorithm rotation, monotonic `isHybridRequired`
 ///   lock (hybrid accounts may downgrade via 2-of-2 `downgradeToSingleKey` only
-///   while `!isHybridRequired`), emergency anchor-only `recoverDisabledLattice`
+///   while `!isHybridRequired`, or during a grace period after `DISABLED_ALG_ORACLE`
+///   retires `secondaryAlgID`), emergency anchor-only `recoverDisabledLattice`
 ///   (IIP-64 §5.3), `bumpKeyNonce()` revocation, fail-closed ERC-1271, and
 ///   EIP-8141 `validateFrame` + `execute`/`executeBatch`.
 contract IoTeXPQAccount {
@@ -91,7 +92,7 @@ contract IoTeXPQAccount {
     struct AccountStorage {
         uint16 primaryAlgID;
         uint16 secondaryAlgID; // 0x0000 for single-scheme accounts
-        bool isHybridRequired; // monotonic: false -> true only (except full-lattice emergency recovery)
+        bool isHybridRequired; // monotonic: false -> true only (cleared only on full-lattice or anchor-retirement downgrade)
         uint64 keyNonce;
         bytes32 primaryPubKeyHash;
         bytes32 secondaryPubKeyHash; // bytes32(0) for single-scheme accounts
@@ -156,6 +157,9 @@ contract IoTeXPQAccount {
 
     modifier onlyFactoryNative() {
         if (address(this) != SELF || msg.sender != deployer) revert OnlyFactory();
+        if (proofVerifier == address(0) || frameOps == address(0)) {
+            revert FrameValidationNotConfigured();
+        }
         _;
     }
 
@@ -475,6 +479,7 @@ contract IoTeXPQAccount {
         if (!PQVerifierLib.isHybridLatticeScheme(primaryAlgID)) revert InvalidAlgorithm();
         if (_isAlgorithmDisabled(primaryAlgID)) revert AlgorithmDisabled();
         if (!PQVerifierLib.isRotatableHashAnchor(secondaryAlgID)) revert AnchorRequired();
+        if (_isAlgorithmDisabled(secondaryAlgID)) revert AlgorithmDisabled();
         if (block.number > deadlineBlock) revert ExpiredDeadline();
 
         bytes32 pkHash1 = keccak256(primaryPk);
@@ -577,6 +582,7 @@ contract IoTeXPQAccount {
         if (!PQVerifierLib.isHybridLatticeScheme(newPrimaryAlgID)) revert InvalidAlgorithm();
         if (_isAlgorithmDisabled(newPrimaryAlgID)) revert AlgorithmDisabled();
         if (!PQVerifierLib.isRotatableHashAnchor(newSecondaryAlgID)) revert AnchorRequired();
+        if (_isAlgorithmDisabled(newSecondaryAlgID)) revert AlgorithmDisabled();
         if (block.number > deadlineBlock) revert ExpiredDeadline();
         if (keccak256(currentPk) != s.primaryPubKeyHash) revert PublicKeyMismatch();
 
@@ -621,7 +627,9 @@ contract IoTeXPQAccount {
     /// @notice Downgrades an unlocked (`!isHybridRequired`) 2-of-2 hybrid account
     /// back to a single rotatable PQ key, requiring valid signatures from BOTH
     /// current hybrid keys AND a PoP from the successor key.
-    /// Permanently blocked with `HybridPolicyLocked()` once `isHybridRequired` is set.
+    /// Permanently blocked with `HybridPolicyLocked()` once `isHybridRequired` is set,
+    /// unless the current Core Hash Anchor (`secondaryAlgID`) has been marked disabled
+    /// in `DISABLED_ALG_ORACLE` (grace-period migration to an enabled algorithm).
     function downgradeToSingleKey(
         uint16 newAlgID,
         bytes calldata newPk,
@@ -635,7 +643,7 @@ contract IoTeXPQAccount {
         AccountStorage storage s = _storage();
         if (s.primaryAlgID == 0) revert NotInitialized();
         if (s.secondaryAlgID == 0) revert HybridSchemeExpected();
-        if (s.isHybridRequired) revert HybridPolicyLocked();
+        if (s.isHybridRequired && !_isAlgorithmDisabled(s.secondaryAlgID)) revert HybridPolicyLocked();
         if (!PQVerifierLib.isRotatableAccountScheme(newAlgID)) revert InvalidAlgorithm();
         if (_isAlgorithmDisabled(newAlgID)) revert AlgorithmDisabled();
         if (block.number > deadlineBlock) revert ExpiredDeadline();
@@ -665,6 +673,7 @@ contract IoTeXPQAccount {
         uint64 nextNonce = s.keyNonce + 1;
         s.primaryAlgID = newAlgID;
         s.secondaryAlgID = 0;
+        s.isHybridRequired = false;
         s.primaryPubKeyHash = newPkHash;
         s.secondaryPubKeyHash = bytes32(0);
         s.keyNonce = nextNonce;
@@ -692,6 +701,7 @@ contract IoTeXPQAccount {
         if (!PQVerifierLib.isHybridLatticeScheme(newPrimary.algID)) revert InvalidAlgorithm();
         if (_isAlgorithmDisabled(newPrimary.algID)) revert AlgorithmDisabled();
         if (!PQVerifierLib.isRotatableHashAnchor(newSecondary.algID)) revert AnchorRequired();
+        if (_isAlgorithmDisabled(newSecondary.algID)) revert AlgorithmDisabled();
         if (block.number > deadlineBlock) revert ExpiredDeadline();
         if (keccak256(currentPrimaryPk) != s.primaryPubKeyHash) revert PublicKeyMismatch();
         if (keccak256(currentSecondaryPk) != s.secondaryPubKeyHash) revert PublicKeyMismatch();
@@ -759,6 +769,7 @@ contract IoTeXPQAccount {
         if (s.primaryAlgID == 0) revert NotInitialized();
         if (s.secondaryAlgID == 0) revert HybridSchemeExpected();
         if (!_isAlgorithmDisabled(s.primaryAlgID)) revert AlgorithmNotDisabled();
+        if (_isAlgorithmDisabled(s.secondaryAlgID)) revert AlgorithmDisabled();
         if (block.number > deadlineBlock) revert ExpiredDeadline();
         if (keccak256(currentSecondaryPk) != s.secondaryPubKeyHash) revert PublicKeyMismatch();
 
@@ -784,6 +795,7 @@ contract IoTeXPQAccount {
                 revert AlgorithmNotDisabled();
             }
             if (!PQVerifierLib.isRotatableHashAnchor(newPrimary.algID)) revert AnchorRequired();
+            if (_isAlgorithmDisabled(newPrimary.algID)) revert AlgorithmDisabled();
             if (lockHybridPolicy || newSecondary.pubKey.length != 0 || newSecondaryPopSig.length != 0) {
                 revert InvalidAlgorithm();
             }
@@ -794,6 +806,7 @@ contract IoTeXPQAccount {
             if (!PQVerifierLib.isHybridLatticeScheme(newPrimary.algID)) revert InvalidAlgorithm();
             if (_isAlgorithmDisabled(newPrimary.algID)) revert AlgorithmDisabled();
             if (!PQVerifierLib.isRotatableHashAnchor(newSecondary.algID)) revert AnchorRequired();
+            if (_isAlgorithmDisabled(newSecondary.algID)) revert AlgorithmDisabled();
             newPkHash2 = keccak256(newSecondary.pubKey);
             newBHash = PQVerifierLib.bundleHash(
                 newPrimary.algID,

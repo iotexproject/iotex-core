@@ -129,7 +129,9 @@ func (bd *Deserializer) receiptsFromBlockStoreProto(pb *iotextypes.BlockStore) (
 	receipts := make([]*action.Receipt, 0)
 	for _, receiptPb := range pb.GetReceipts() {
 		receipt := &action.Receipt{}
-		receipt.ConvertFromReceiptPb(receiptPb)
+		if err := receipt.ConvertFromReceiptPb(receiptPb); err != nil {
+			return nil, errors.Wrap(err, "failed to convert receipt proto")
+		}
 		receipts = append(receipts, receipt)
 	}
 

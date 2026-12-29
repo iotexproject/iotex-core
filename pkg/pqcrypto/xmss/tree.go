@@ -6,107 +6,110 @@
 package xmss
 
 import (
-	"crypto/rand"
-	"io"
-	"runtime"
+	"context"
 	"sync"
 	"sync/atomic"
 )
 
-// parallelFor assigns disjoint index ranges dynamically to a bounded set of
-// workers so heterogeneous cores never stall on straggler chunks.
-// Returning is a barrier before any parent level reads the completed children.
-func parallelFor(count, workers int, fn func(int)) {
-	if count == 0 {
-		return
-	}
-	if workers <= 0 {
-		workers = runtime.NumCPU()
-	}
-	if workers > count {
-		workers = count
-	}
-	if workers == 1 {
-		for i := range count {
-			fn(i)
-		}
-		return
-	}
-	chunk := count / (workers * 8)
-	if chunk < 1 {
-		chunk = 1
-	} else if chunk > 64 {
-		chunk = 64
-	}
-	var next atomic.Int64
-	var wg sync.WaitGroup
+// The full Merkle tree is stored flat, layer by layer from the leaves up:
+// layer j (0 = leaves, h = root) holds 2^(h-j) nodes of n bytes and starts
+// at node offset 2^(h+1) - 2^(h-j+1). For h = 16 that is 2^17-1 nodes,
+// 3,145,704 bytes. Signing reads its authentication path straight from it.
+
+// treeNodes is the number of nodes in a tree of height h.
+func (p *params) treeNodes() int { return 1<<uint(p.h+1) - 1 }
+
+// node returns the node at (layer, index) of the flat tree.
+func (p *params) node(tree []byte, layer int, index uint64) *[n]byte {
+	off := (uint64(1)<<uint(p.h+1) - uint64(1)<<uint(p.h-layer+1) + index) * n
+	return (*[n]byte)(tree[off : off+n])
+}
+
+// hashNode computes node (layer, index) from its two children on layer-1.
+func (p *params) hashNode(tree []byte, pubSeed *[n]byte, layer int, index uint64) {
+	a := address{3: addrTypeHashTree, 5: uint32(layer - 1), 6: uint32(index)}
+	*p.node(tree, layer, index) = p.thashH(p.node(tree, layer-1, 2*index), p.node(tree, layer-1, 2*index+1), pubSeed, &a)
+}
+
+// buildTree fills tree (treeNodes()*n bytes) from SK_SEED and PUB_SEED.
+//
+// The leaves are split into 2^split equal subtrees, which up to parallelism
+// goroutines build independently, each writing only its own nodes; the top
+// split layers (at most 255 nodes) are then hashed serially. buildTree
+// returns ctx.Err() if ctx is cancelled at any point before it returns,
+// after every goroutine has stopped.
+func (p *params) buildTree(ctx context.Context, tree []byte, skSeed, pubSeed *[n]byte, parallelism int) error {
+	split := min(p.h, 8)
+	jobs := 1 << uint(split)
+	sub := p.h - split // height of each subtree
+	workers := min(parallelism, jobs)
+
+	var (
+		next atomic.Int64
+		wg   sync.WaitGroup
+	)
 	for range workers {
 		wg.Go(func() {
 			for {
-				start := int(next.Add(int64(chunk))) - chunk
-				if start >= count {
+				j := uint64(next.Add(1) - 1)
+				if j >= uint64(jobs) {
 					return
 				}
-				end := start + chunk
-				if end > count {
-					end = count
+				first := j << uint(sub)
+				for i := first; i < first+1<<uint(sub); i++ {
+					if ctx.Err() != nil {
+						return
+					}
+					*p.node(tree, 0, i) = p.wotsLeaf(skSeed, pubSeed, uint32(i))
 				}
-				for i := start; i < end; i++ {
-					fn(i)
+				for layer := 1; layer <= sub; layer++ {
+					lfirst := j << uint(sub-layer)
+					for i := lfirst; i < lfirst+1<<uint(sub-layer); i++ {
+						p.hashNode(tree, pubSeed, layer, i)
+					}
 				}
 			}
 		})
 	}
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for layer := sub + 1; layer <= p.h; layer++ {
+		for i := uint64(0); i < uint64(1)<<uint(p.h-layer); i++ {
+			p.hashNode(tree, pubSeed, layer, i)
+		}
+	}
+	// A cancellation that arrived while the top layers were hashed still
+	// wins: the caller then wipes the tree instead of publishing a key.
+	return ctx.Err()
 }
 
-// GenerateTreeParallel builds a complete tree in RAM. Each seed must be N bytes.
-// Seeds must never have been used by another signer, including a closed signer.
-// Nonpositive workers selects runtime.NumCPU(). Only heights 10 and 16 are valid.
-func GenerateTreeParallel(skSeed, skPRF, pubSeed []byte, height uint32, workers int) (*RAMTreeSigner, error) {
-	oid := oidForHeight(height)
-	if oid == 0 || len(skSeed) != N || len(skPRF) != N || len(pubSeed) != N {
-		return nil, ErrInvalidParameters
+// root returns the tree root.
+func (p *params) root(tree []byte) *[n]byte { return p.node(tree, p.h, 0) }
+
+// putAuthPath writes the authentication path of leaf idx (h nodes) to dst.
+func (p *params) putAuthPath(dst []byte, tree []byte, idx uint64) {
+	for k := 0; k < p.h; k++ {
+		copy(dst[k*n:], p.node(tree, k, (idx>>uint(k))^1)[:])
 	}
-	s := &RAMTreeSigner{oid: oid, height: height, lastSignedIdx: -1}
-	copy(s.skSeed[:], skSeed)
-	copy(s.skPRF[:], skPRF)
-	copy(s.pubSeed[:], pubSeed)
-	leaves := 1 << height
-	// Heap indexing: root is node 1, leaves start at node 2^height.
-	s.tree = make([]byte, 2*leaves*N)
-	parallelFor(leaves, workers, func(i int) {
-		pk := wotsPK(s.skSeed, s.pubSeed, uint32(i))
-		leaf := lTree(&pk, s.pubSeed, uint32(i))
-		copy(s.tree[(leaves+i)*N:], leaf[:])
-	})
-	for level, count := uint32(0), leaves/2; count > 0; level, count = level+1, count/2 {
-		parallelFor(count, workers, func(i int) {
-			pos := count + i
-			var a address
-			a.set(3, 2)
-			a.set(5, level)
-			a.set(6, uint32(i))
-			parent := randHash(node(s.tree[2*pos*N:(2*pos+1)*N]), node(s.tree[(2*pos+1)*N:(2*pos+2)*N]), s.pubSeed, a)
-			copy(s.tree[pos*N:], parent[:])
-		})
-	}
-	copy(s.root[:], s.tree[N:2*N])
-	return s, nil
 }
 
-// GenerateRandomTreeParallel generates independent seeds using crypto/rand and
-// builds a fresh RAM-only signer. No key material is persisted.
-func GenerateRandomTreeParallel(height uint32, workers int) (*RAMTreeSigner, error) {
-	if oidForHeight(height) == 0 {
-		return nil, ErrInvalidParameters
+// rootFromAuthPath climbs from leaf idx to the root along auth (h nodes),
+// RFC 8391 Algorithm 13. It runs exactly h tree hashes.
+func (p *params) rootFromAuthPath(leaf *[n]byte, idx uint32, auth []byte, pubSeed *[n]byte) [n]byte {
+	a := address{3: addrTypeHashTree}
+	node := *leaf
+	for k := 0; k < p.h; k++ {
+		var sib [n]byte
+		copy(sib[:], auth[k*n:(k+1)*n])
+		a[5] = uint32(k)
+		a[6] = idx >> uint(k+1)
+		if (idx>>uint(k))&1 == 1 {
+			node = p.thashH(&sib, &node, pubSeed, &a)
+		} else {
+			node = p.thashH(&node, &sib, pubSeed, &a)
+		}
 	}
-	var seeds [3 * N]byte
-	defer clear(seeds[:])
-	// Read the random source directly so reader failures can be returned.
-	// crypto/rand.Read terminates the process on failure in Go 1.26.
-	if _, err := io.ReadFull(rand.Reader, seeds[:]); err != nil {
-		return nil, err
-	}
-	return GenerateTreeParallel(seeds[:N], seeds[N:2*N], seeds[2*N:], height, workers)
+	return node
 }

@@ -7,6 +7,7 @@ package actpool
 
 import (
 	"errors"
+	"math/big"
 	"time"
 
 	"github.com/facebookgo/clock"
@@ -82,6 +83,15 @@ func WithAdmissionValidator(v action.SealedEnvelopeValidator) func(*actPool) err
 		}
 		ap.privateValidators = append(ap.privateValidators, v)
 		ap.bundleValidators = append(ap.bundleValidators, v)
+		return nil
+	}
+}
+
+// WithBaseFeeFunc supplies the next block's EIP-1559 base fee to actpool
+// admission, validation, and Reset rechecks.
+func WithBaseFeeFunc(fn func() *big.Int) func(*actPool) error {
+	return func(ap *actPool) error {
+		ap.nextBaseFee = fn
 		return nil
 	}
 }

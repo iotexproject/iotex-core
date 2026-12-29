@@ -8,118 +8,107 @@ package xmss
 import (
 	"crypto/subtle"
 	"encoding/binary"
+
+	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto"
 )
 
-// PublicKey is an immutable XMSS public key. Its zero value is invalid.
-type PublicKey struct {
-	oid     uint32
-	root    node
-	pubSeed node
+// Verify checks that sig is a valid XMSS signature over msg under pubKey,
+// for algorithm algID (only pqcrypto.AlgXMSSSHA2_16_192 is implemented).
+// It returns nil on success. Verification is stateless and pure: the
+// public key always comes from the caller (never from the signature), and
+// the parameter set always comes from algID, never from key or signature
+// bytes.
+//
+// Every byte of pubKey and sig is treated as attacker-controlled. Checks
+// run in this fixed order and the first failure is returned:
+//
+//  1. algID is implemented, else pqcrypto.ErrUnsupportedAlg;
+//  2. len(pubKey) == PublicKeySize, else pqcrypto.ErrInvalidPublicKey;
+//  3. the public key OID is the one of algID, else ErrInvalidOID;
+//  4. len(sig) == SignatureSize, else pqcrypto.ErrInvalidSignature;
+//  5. the signature leaf index is below NumLeaves, else ErrInvalidLeafIndex;
+//  6. the root recomputed from sig equals the public key root, else
+//     pqcrypto.ErrVerifyFailed.
+//
+// No hashing happens before every check up to 5 passes. Each signature
+// therefore has exactly one accepted encoding: lengths are exact, the
+// index has a single valid 4-byte form, and every other field is a hash
+// value that a different byte string could only replace by a hash
+// collision. Errors never contain input bytes.
+//
+// Verify never panics, never allocates memory sized by its input, and its
+// work is bounded independently of the signature: at most 765 F (WOTS+
+// chains), 50 + 16 H (L-tree and authentication path) and one H_msg over
+// 76 + len(msg) bytes, which is at most 4,353 SHA-256 compressions plus
+// ceil((len(msg) + 85) / 64). Callers MUST bound len(msg) and charge for
+// it before calling Verify; nil and empty msg are equivalent.
+//
+// Heap allocation depends on the build. In a default (optimized) build,
+// Verify makes no heap allocation on any path: success, ErrVerifyFailed
+// and every structural rejection (the rejection errors are preallocated).
+// Building with inlining disabled (-gcflags=all=-l, as the repository's
+// CI and make test do) makes the fixed-size hash buffers escape: a
+// verification that reaches the hashing step then makes about 4,000 small
+// allocations (about 300 KB in total, measured with Go 1.26 on arm64),
+// bounded by the fixed number of hash calls; structural rejections still
+// allocate nothing.
+func Verify(algID uint16, pubKey, msg, sig []byte) error {
+	p, err := lookup(algID)
+	if err != nil {
+		return err
+	}
+	return p.verify(pubKey, msg, sig)
 }
 
-func parsePublicKey(pk *PublicKey, b []byte) bool {
-	if len(b) != PubKeySize {
-		return false
+// LeafIndex returns the leaf index encoded in sig, for algorithm algID,
+// after the same length and range checks as Verify. It does not verify the
+// signature. Protocols use it to compare the signature's index with a
+// separately transmitted one (IIP-66 §2 rejects inconsistent indexes).
+func LeafIndex(algID uint16, sig []byte) (uint32, error) {
+	p, err := lookup(algID)
+	if err != nil {
+		return 0, err
 	}
-	oid := binary.BigEndian.Uint32(b[:4])
-	if heightForOID(oid) == 0 {
-		return false
-	}
-	pk.oid = oid
-	copy(pk.root[:], b[4:4+N])
-	copy(pk.pubSeed[:], b[4+N:])
-	return true
+	return p.leafIndex(sig)
 }
 
-// ParsePublicKey validates the OID and exact wire length and copies the key.
-func ParsePublicKey(b []byte) (*PublicKey, error) {
-	var pk PublicKey
-	if !parsePublicKey(&pk, b) {
-		return nil, ErrInvalidPublicKey
+func (p *params) leafIndex(sig []byte) (uint32, error) {
+	if len(sig) != p.sigSize() {
+		return 0, p.errSigSize()
 	}
-	return &pk, nil
+	idx := binary.BigEndian.Uint32(sig)
+	if uint64(idx) >= p.leaves() {
+		return 0, ErrInvalidLeafIndex
+	}
+	return idx, nil
 }
 
-// Bytes returns an independent OID || root || pubSeed encoding, or nil for nil.
-func (pk *PublicKey) Bytes() []byte {
-	if pk == nil {
-		return nil
+// verify is RFC 8391 Algorithm 14 (XMSS_verify) with the input checks
+// described on Verify.
+func (p *params) verify(pubKey, msg, sig []byte) error {
+	if len(pubKey) != PublicKeySize {
+		return errPublicKeySize
 	}
-	b := make([]byte, PubKeySize)
-	binary.BigEndian.PutUint32(b, pk.oid)
-	copy(b[4:], pk.root[:])
-	copy(b[4+N:], pk.pubSeed[:])
-	return b
-}
-
-// Equal reports whether both keys are non-nil and have identical fields.
-func (pk *PublicKey) Equal(other *PublicKey) bool {
-	return pk != nil && other != nil && *pk == *other
-}
-
-// Verify verifies a signature over msg without heap allocations.
-func (pk *PublicKey) Verify(msg, sig []byte) bool { return Verify(pk, msg, sig) }
-
-// Verify rejects malformed encodings before reconstructing the WOTS+ public
-// key and authentication path according to RFC 8391 Algorithm 14.
-func Verify(pk *PublicKey, msg, sig []byte) bool {
-	if pk == nil {
-		return false
+	if binary.BigEndian.Uint32(pubKey) != p.oid {
+		return ErrInvalidOID
 	}
-	height := heightForOID(pk.oid)
-	if height == 0 || len(sig) != signatureSize(height) {
-		return false
+	idx, err := p.leafIndex(sig)
+	if err != nil {
+		return err
 	}
-	idx := binary.BigEndian.Uint32(sig[:4])
-	if idx >= 1<<height {
-		return false
+	root := (*[n]byte)(pubKey[4 : 4+n])
+	pubSeed := (*[n]byte)(pubKey[4+n:])
+	r := (*[n]byte)(sig[4 : 4+n])
+	ots := sig[4+n : 4+n+wotsLen*n]
+	auth := sig[4+n+wotsLen*n:]
+
+	digest := p.hashMessage(r, root, idx, msg)
+	var wotsPK [wotsLen][n]byte
+	p.wotsPKFromSig(&wotsPK, ots, &digest, pubSeed, idx)
+	leaf := p.lTree(&wotsPK, pubSeed, idx)
+	got := p.rootFromAuthPath(&leaf, idx, auth, pubSeed)
+	if subtle.ConstantTimeCompare(got[:], root[:]) != 1 {
+		return pqcrypto.ErrVerifyFailed
 	}
-	digest := hMsg(node(sig[4:4+N]), pk.root, idx, msg)
-	ots := wotsPKFromSig(sig[4+N:4+N+Len*N], digest, pk.pubSeed, idx)
-	value := lTree(&ots, pk.pubSeed, idx)
-	var a address
-	a.set(3, 2)
-	for level := uint32(0); level < height; level++ {
-		offset := 4 + N + Len*N + int(level)*N
-		sibling := node(sig[offset : offset+N])
-		a.set(5, level)
-		a.set(6, idx>>1)
-		if idx&1 == 0 {
-			value = randHash(value, sibling, pk.pubSeed, a)
-		} else {
-			value = randHash(sibling, value, pk.pubSeed, a)
-		}
-		idx >>= 1
-	}
-	return subtle.ConstantTimeCompare(value[:], pk.root[:]) == 1
-}
-
-// VerifyRaw parses and verifies a wire key without heap allocations.
-func VerifyRaw(pkBytes, msg, sig []byte) bool {
-	var pk PublicKey
-	return parsePublicKey(&pk, pkBytes) && Verify(&pk, msg, sig)
-}
-
-// VerifyItem describes one independent signature verification.
-type VerifyItem struct {
-	PK       *PublicKey
-	Msg, Sig []byte
-}
-
-// VerifyBatch returns one result per input in input order. Callers must not
-// modify the inputs while verification runs. Nonpositive workers uses NumCPU.
-func VerifyBatch(items []VerifyItem, workers int) []bool {
-	results := make([]bool, len(items))
-	parallelFor(len(items), workers, func(i int) { results[i] = Verify(items[i].PK, items[i].Msg, items[i].Sig) })
-	return results
-}
-
-// VerifyBatchAll reports whether every item verifies; the empty batch is true.
-func VerifyBatchAll(items []VerifyItem, workers int) bool {
-	for _, valid := range VerifyBatch(items, workers) {
-		if !valid {
-			return false
-		}
-	}
-	return true
+	return nil
 }

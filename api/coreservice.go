@@ -815,6 +815,9 @@ func (core *coreService) readContract(
 	if err != nil {
 		return "", nil, simulationError(err)
 	}
+	if err := floorDataGasShortfall(g, height+1, elp, receipt); err != nil {
+		return "", nil, simulationError(err)
+	}
 	res := iotexapi.ReadContractResponse{
 		Data:    hex.EncodeToString(retval),
 		Receipt: receipt.ConvertToReceiptPb(),
@@ -823,6 +826,25 @@ func (core *coreService) readContract(
 		core.readCache.PutIfGeneration(key, d, generation)
 	}
 	return res.Data, res.Receipt, nil
+}
+
+// floorDataGasShortfall returns the error the EVM returned, before
+// SettleFloorDataGasShortfall, for a call whose gas limit is below its EIP-7623
+// data floor, if receipt is the failed receipt the EVM settles for such a call
+// at height from that flag on. The EVM checks the floor before it runs a call
+// once Prague (Yap) is active, so under it a failed receipt for a gas limit
+// below the floor can only be that one. A contract read keeps reporting it as
+// an error: such a call can never be sent (admission and block validation
+// refuse it), and callers of eth_call only take a revert for a failure.
+func floorDataGasShortfall(g genesis.Genesis, height uint64, elp action.Envelope, receipt *action.Receipt) error {
+	if receipt == nil || receipt.Status == uint64(iotextypes.ReceiptStatus_Success) || !g.IsYap(height) {
+		return nil
+	}
+	floor, err := action.FloorDataGas(elp.Data())
+	if err != nil || elp.Gas() >= floor {
+		return nil
+	}
+	return errors.Wrapf(action.ErrFloorDataGas, "have %d, want %d", elp.Gas(), floor)
 }
 
 // ReadState reads state on blockchain
@@ -892,6 +914,11 @@ func (core *coreService) EstimateGasForAction(ctx context.Context, in *iotextype
 	if err != nil {
 		return 0, status.Error(codes.Internal, err.Error())
 	}
+	// the next block refuses a blob-carrying tx once the blob sunset is
+	// active, whatever its payload, so there is no gas to estimate for it
+	if selp.HasBlob() && core.blobDisabledForNextBlock(ctx) {
+		return 0, status.Error(codes.InvalidArgument, errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled").Error())
+	}
 	if _, ok := selp.Action().(*action.Execution); !ok {
 		gas, err := selp.IntrinsicGas()
 		if err != nil {
@@ -908,6 +935,13 @@ func (core *coreService) EstimateGasForAction(ctx context.Context, in *iotextype
 		return 0, status.Error(codes.Internal, err.Error())
 	}
 	return receipt.GasConsumed, nil
+}
+
+// blobDisabledForNextBlock reports whether the blob sunset is active for the
+// block that follows the tip
+func (core *coreService) blobDisabledForNextBlock(ctx context.Context) bool {
+	ctx = protocol.WithBlockCtx(genesis.WithGenesisContext(ctx, core.bc.Genesis()), protocol.BlockCtx{BlockHeight: core.bc.TipHeight() + 1})
+	return protocol.MustGetFeatureCtx(protocol.WithFeatureCtx(ctx)).DisableBlobAndKZG
 }
 
 // EpochMeta gets epoch metadata
@@ -2480,6 +2514,8 @@ func (core *coreService) TraceTransaction(ctx context.Context, actHash string, c
 		BlockTimeStamp: blk.Timestamp(),
 		GasLimit:       g.BlockGasLimitByHeight(blk.Height()),
 		Producer:       blk.PublicKey().Address(),
+		BaseFee:        blk.BaseFee(),
+		ExcessBlobGas:  blk.ExcessBlobGas(),
 		Simulate:       true,
 	})
 	// a trace replay: bound the scrypt precompile (see evm.WithTraceReplayCtx)
@@ -2563,19 +2599,28 @@ func (core *coreService) TraceCall(ctx context.Context,
 		return nil, nil, nil, err
 	}
 	// the tracer setup reads the chain config from the block context, so
-	// provide the next-block height and timestamp that evm.SimulateExecution
-	// runs the call at; otherwise the tracer and the execution can disagree on
-	// the fork rules right before a fork
+	// provide the next block that evm.SimulateExecution runs the call in;
+	// otherwise the tracer and the execution can disagree on the fork rules
+	// right before a fork
 	bcCtx := protocol.MustGetBlockchainCtx(ctx)
-	ctx = protocol.WithFeatureCtx(protocol.WithBlockCtx(ctx, protocol.BlockCtx{
-		BlockHeight:    bcCtx.Tip.Height + 1,
-		BlockTimeStamp: bcCtx.Tip.Timestamp.Add(g.BlockInterval),
-	}))
+	ctx = protocol.WithFeatureCtx(protocol.WithBlockCtx(ctx, traceCallBlockCtx(g, &bcCtx.Tip)))
 	elp := (&action.EnvelopeBuilder{}).SetAction(action.NewExecution(contractAddress, amount, data)).
 		SetGasLimit(gasLimit).Build()
 	return core.traceTx(ctx, new(tracers.Context), config, func(ctx context.Context) ([]byte, *action.Receipt, error) {
 		return core.simulateExecution(ctx, height, true, callerAddr, elp)
 	})
+}
+
+// traceCallBlockCtx returns the block a TraceCall runs in: the block after
+// tip, with the height, timestamp, base fee and excess blob gas that
+// evm.SimulateExecution gives it.
+func traceCallBlockCtx(g genesis.Genesis, tip *protocol.TipInfo) protocol.BlockCtx {
+	return protocol.BlockCtx{
+		BlockHeight:    tip.Height + 1,
+		BlockTimeStamp: tip.Timestamp.Add(g.BlockInterval),
+		BaseFee:        protocol.CalcBaseFee(g.Blockchain, tip),
+		ExcessBlobGas:  protocol.CalcExcessBlobGasForHeight(g.Blockchain, tip.Height+1, tip.ExcessBlobGas, tip.BlobGasUsed),
+	}
 }
 
 func (core *coreService) TraceBlockByNumber(ctx context.Context, height uint64, config *tracers.TraceConfig) ([][]byte, []*action.Receipt, any, error) {
@@ -2871,6 +2916,8 @@ func (core *coreService) traceBlock(ctx context.Context, blk *block.Block, confi
 		BlockTimeStamp: blk.Timestamp(),
 		GasLimit:       g.BlockGasLimitByHeight(blk.Height()),
 		Producer:       blk.PublicKey().Address(),
+		BaseFee:        blk.BaseFee(),
+		ExcessBlobGas:  blk.ExcessBlobGas(),
 		Simulate:       true,
 	})
 	// a trace replay: bound the scrypt precompile (see evm.WithTraceReplayCtx)

@@ -31,6 +31,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
+
+	"golang.org/x/crypto/cryptobyte"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"github.com/cloudflare/circl/sign/slhdsa"
@@ -45,6 +48,17 @@ const (
 	AlgSLHDSASHA2192s uint16 = 0x0012
 	// AlgSLHDSASHAKE192s is SLH-DSA-SHAKE-192s (NIST FIPS 205), NIST category 3.
 	AlgSLHDSASHAKE192s uint16 = 0x0022
+)
+
+// Stateful XMSS identifiers (IIP-64 §2.2, IIP-66 §2). They are consensus-only:
+// Lookup, Verify, GenerateKey and Sign in this package reject them with
+// ErrUnsupportedAlg. The implementation lives in pkg/pqcrypto/xmss.
+const (
+	// AlgXMSSSHA2_16_192 is XMSS-SHA2_16_192 (NIST SP 800-208, OID 0x0000000E).
+	AlgXMSSSHA2_16_192 uint16 = 0x0030
+	// AlgXMSSSHAKE256_16_192 is XMSS-SHAKE256_16_192 (NIST SP 800-208, OID
+	// 0x00000014). Reserved: not implemented.
+	AlgXMSSSHAKE256_16_192 uint16 = 0x0032
 )
 
 // MaxContextSize is the maximum length in bytes of a FIPS 204 / FIPS 205
@@ -263,20 +277,39 @@ func Sign(algID uint16, privKey, msg, ctx []byte) ([]byte, error) {
 // ML-DSA-65 (FIPS 204).
 
 func mldsaGenerateKey(rand io.Reader) (pub, priv []byte, err error) {
-	pk, sk, err := mldsa65.GenerateKey(rand)
-	if err != nil {
+	var seed [mldsa65.SeedSize]byte
+	defer clear(seed[:])
+	if rand == nil {
+		rand = cryptorand.Reader
+	}
+	if _, err := io.ReadFull(rand, seed[:]); err != nil {
 		return nil, nil, fmt.Errorf("pqcrypto: ML-DSA-65 key generation: %w", err)
 	}
+	pk, sk := mldsa65.NewKeyFromSeed(&seed)
+	defer func() {
+		*sk = mldsa65.PrivateKey{}
+	}()
 	return pk.Bytes(), sk.Bytes(), nil
 }
 
 func mldsaSign(priv, msg, ctx []byte) ([]byte, error) {
-	var sk mldsa65.PrivateKey
-	if err := sk.UnmarshalBinary(priv); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidPrivateKey, err)
+	if len(priv) != mldsa65.PrivateKeySize {
+		return nil, fmt.Errorf("%w: ML-DSA-65 private key must be %d bytes, got %d",
+			ErrInvalidPrivateKey, mldsa65.PrivateKeySize, len(priv))
 	}
+	var sk mldsa65.PrivateKey
+	defer func() {
+		// Best-effort clear of the unpacked secret key struct; circl's
+		// internal signing scratch buffers and Go stack copies are outside
+		// user-code control.
+		sk = mldsa65.PrivateKey{}
+	}()
+	// Unpack directly from priv to avoid UnmarshalBinary's 4,032-byte
+	// intermediate stack copy.
+	sk.Unpack((*[mldsa65.PrivateKeySize]byte)(priv))
 	sig := make([]byte, mldsa65.SignatureSize)
 	if err := mldsa65.SignTo(&sk, msg, ctx, true, sig); err != nil {
+		clear(sig)
 		return nil, fmt.Errorf("pqcrypto: ML-DSA-65 signing: %w", err)
 	}
 	return sig, nil
@@ -292,6 +325,8 @@ func mldsaVerify(pub, msg, ctx, sig []byte) bool {
 
 // SLH-DSA (FIPS 205).
 
+const slh192sPrivateKeySize = 96
+
 func newSLHDSA192sScheme(algID uint16, name string, id slhdsa.ID) *scheme {
 	return &scheme{
 		info: SchemeInfo{
@@ -300,7 +335,7 @@ func newSLHDSA192sScheme(algID uint16, name string, id slhdsa.ID) *scheme {
 			Family:         FamilyHash,
 			NISTCategory:   3,
 			PublicKeySize:  48,
-			PrivateKeySize: 96,
+			PrivateKeySize: slh192sPrivateKeySize,
 			SignatureSize:  16224,
 		},
 		keygen: func(rand io.Reader) ([]byte, []byte, error) { return slhGenerateKey(id, name, rand) },
@@ -309,15 +344,48 @@ func newSLHDSA192sScheme(algID uint16, name string, id slhdsa.ID) *scheme {
 	}
 }
 
+// marshalSLHPrivateKey serializes sk into a pre-sized buffer of exactSize bytes,
+// avoiding circl's slhdsa.PrivateKey.MarshalBinary (which starts from a 32-byte
+// cryptobyte.Builder and leaves an unwiped 32-byte prefix of SK.seed || SK.prf
+// on the heap when growing to 96 bytes).
+func marshalSLHPrivateKey(sk *slhdsa.PrivateKey, exactSize int) ([]byte, error) {
+	b := cryptobyte.NewBuilder(make([]byte, 0, exactSize))
+	if err := sk.Marshal(b); err != nil {
+		return nil, err
+	}
+	return b.Bytes()
+}
+
+// wipeSLHPrivateKey performs a best-effort wipe of the secret backing slices
+// (seed and prfKey) inside a circl slhdsa.PrivateKey before clearing the
+// struct header. Assigning slhdsa.PrivateKey{} alone only clears the slice
+// headers and leaves SK.seed and SK.prf intact on the heap.
+//
+// Like other Go-level clearing, this is best-effort: circl's internal signing
+// scratch state, UnmarshalBinary's cryptobyte cursor buffer outside seed/prfKey,
+// and Go stack copies cannot be zeroed from caller code.
+func wipeSLHPrivateKey(sk *slhdsa.PrivateKey) {
+	v := reflect.ValueOf(sk).Elem()
+	for _, name := range [...]string{"seed", "prfKey"} {
+		if f := v.FieldByName(name); f.IsValid() && f.Kind() == reflect.Slice &&
+			f.Type().Elem().Kind() == reflect.Uint8 {
+			clear(f.Bytes())
+		}
+	}
+	*sk = slhdsa.PrivateKey{}
+}
+
 func slhGenerateKey(id slhdsa.ID, name string, rand io.Reader) (pub, priv []byte, err error) {
 	pk, sk, err := slhdsa.GenerateKey(rand, id)
+	defer wipeSLHPrivateKey(&sk)
 	if err == nil {
 		pub, err = pk.MarshalBinary()
 	}
 	if err == nil {
-		priv, err = sk.MarshalBinary()
+		priv, err = marshalSLHPrivateKey(&sk, slh192sPrivateKeySize)
 	}
 	if err != nil {
+		clear(priv)
 		return nil, nil, fmt.Errorf("pqcrypto: %s key generation: %w", name, err)
 	}
 	return pub, priv, nil
@@ -325,11 +393,13 @@ func slhGenerateKey(id slhdsa.ID, name string, rand io.Reader) (pub, priv []byte
 
 func slhSign(id slhdsa.ID, name string, priv, msg, ctx []byte) ([]byte, error) {
 	sk := slhdsa.PrivateKey{ID: id}
+	defer wipeSLHPrivateKey(&sk)
 	if err := sk.UnmarshalBinary(priv); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidPrivateKey, err)
 	}
 	sig, err := slhdsa.SignRandomized(&sk, cryptorand.Reader, slhdsa.NewMessage(msg), ctx)
 	if err != nil {
+		clear(sig)
 		return nil, fmt.Errorf("pqcrypto: %s signing: %w", name, err)
 	}
 	return sig, nil

@@ -1271,7 +1271,9 @@ func wrapNativeTracerWithBudget(t *tracers.Tracer, tracerName string, config jso
 	// retains nested calls regardless of onlyTopCall.
 	isCall := tracerName == "callTracer"
 	is4byte := tracerName == "4byteTracer"
+	isERC7562 := tracerName == "erc7562Tracer"
 	var onlyTopCall, withLog, disableCode, diffMode bool
+	stackTopItemsSize := 3
 	if isCall {
 		var callOpts struct {
 			OnlyTopCall bool `json:"onlyTopCall"`
@@ -1292,6 +1294,16 @@ func wrapNativeTracerWithBudget(t *tracers.Tracer, tracerName string, config jso
 		}
 		disableCode = prestateOpts.DisableCode
 		diffMode = prestateOpts.DiffMode
+	} else if isERC7562 {
+		var erc7562Opts struct {
+			StackTopItemsSize int `json:"stackTopItemsSize"`
+		}
+		if len(config) > 0 {
+			_ = json.Unmarshal(config, &erc7562Opts)
+		}
+		if erc7562Opts.StackTopItemsSize > 0 {
+			stackTopItemsSize = erc7562Opts.StackTopItemsSize
+		}
 	}
 
 	wrapped := *t
@@ -1369,6 +1381,11 @@ func wrapNativeTracerWithBudget(t *tracers.Tracer, tracerName string, config jso
 		} else if tracerName == "prestateTracer" {
 			// Prestate retains accounts and slots, not call input.
 			cost = 256 + depth*16
+		} else if isERC7562 {
+			// erc7562Tracer allocates a callFrameWithOpcodes struct, six per-frame
+			// maps (Reads, Writes, TransientReads, TransientWrites, UsedOpcodes,
+			// ContractSize), parent Calls slice growth, and JSON marshaling overhead.
+			cost = 4096 + depth*64 + 4*len(input)
 		}
 		return charge(cost)
 	}
@@ -1393,6 +1410,9 @@ func wrapNativeTracerWithBudget(t *tracers.Tracer, tracerName string, config jso
 			currentDepth = 0
 		}
 		cost := 2 * len(output)
+		if isERC7562 {
+			cost = 4 * len(output)
+		}
 		if is4byte || (isCall && onlyTopCall && depth != 0) {
 			cost = 0
 		}
@@ -1468,6 +1488,84 @@ func wrapNativeTracerWithBudget(t *tracers.Tracer, tracerName string, config jso
 		hooks.OnNonceChangeV2 = func(addr common.Address, prev, next uint64, reason tracing.NonceChangeReason) {
 			if charge(64) {
 				hook(addr, prev, next, reason)
+			}
+		}
+	}
+	// Bound per-opcode retaining hooks (notably keccak256PreimageTracer and
+	// erc7562Tracer introduced in go-ethereum v1.17+, which retain unbounded
+	// KECCAK256 preimages / slot accesses in OnOpcodeV2).
+	chargeOpcode := func(op byte, scope tracing.OpContext) bool {
+		if aborted {
+			return false
+		}
+		if tracerName == "prestateTracer" {
+			// prestateTracer's OnOpcodeV2 only touches state via budgetTraceState
+			// and change hooks already accounted for above.
+			return true
+		}
+		opcode := vm.OpCode(op)
+		if opcode == vm.KECCAK256 {
+			// Both keccak256PreimageTracer and erc7562Tracer copy memory[offset:offset+length]
+			// into a retained Go map/slice on KECCAK256 (even before the EVM charges
+			// memory-expansion gas) and later hex-encode and JSON-marshal all unique
+			// preimages with buffer doubling (~8x-12x raw length plus per-entry map
+			// bucket and key overhead). Charge BEFORE forwarding so a memory-bomb
+			// preimage is aborted before allocation.
+			const (
+				keccakEntryOverhead = 512
+				keccakByteFactor    = 12
+			)
+			cost := keccakEntryOverhead
+			if scope != nil {
+				sd := scope.StackData()
+				if len(sd) >= 2 {
+					length := sd[len(sd)-2]
+					if !length.IsUint64() {
+						return charge(limit + 1)
+					}
+					l := length.Uint64()
+					if l > uint64(limit-keccakEntryOverhead)/keccakByteFactor {
+						return charge(limit + 1)
+					}
+					cost += keccakByteFactor * int(l)
+				}
+			}
+			return charge(cost)
+		}
+		if tracerName == "keccak256PreimageTracer" {
+			// keccak256PreimageTracer ignores all non-KECCAK256 opcodes.
+			return true
+		}
+		baseStepCost := 16
+		if isERC7562 {
+			if stackTopItemsSize > 16 {
+				return charge(limit + 1)
+			}
+			baseStepCost = 64 + max(0, stackTopItemsSize-3)*64
+		}
+		switch opcode {
+		case vm.SLOAD, vm.SSTORE, vm.TLOAD, vm.TSTORE,
+			vm.EXTCODESIZE, vm.EXTCODECOPY, vm.EXTCODEHASH, vm.BALANCE,
+			vm.CALL, vm.CALLCODE, vm.DELEGATECALL, vm.STATICCALL:
+			if isERC7562 {
+				return charge(512 + baseStepCost)
+			}
+			return charge(128)
+		default:
+			return charge(baseStepCost)
+		}
+	}
+	if hook := hooks.OnOpcode; hook != nil {
+		hooks.OnOpcode = func(pc uint64, op byte, gas, cost uint64, scope tracing.OpContext, rData []byte, depth int, err error) {
+			if chargeOpcode(op, scope) {
+				hook(pc, op, gas, cost, scope, rData, depth, err)
+			}
+		}
+	}
+	if hook := hooks.OnOpcodeV2; hook != nil {
+		hooks.OnOpcodeV2 = func(pc uint64, op byte, gas tracing.Gas, cost tracing.OpCost, scope tracing.OpContext, rData []byte, depth int, err error) {
+			if chargeOpcode(op, scope) {
+				hook(pc, op, gas, cost, scope, rData, depth, err)
 			}
 		}
 	}

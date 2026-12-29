@@ -25,7 +25,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet"
-	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto/xmss"
+	xmss "github.com/iotexproject/iotex-core/v2/pkg/bunkernet/xmss10"
 	"github.com/iotexproject/iotex-core/v2/pkg/rv64im"
 )
 

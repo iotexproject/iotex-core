@@ -219,7 +219,9 @@ func (fd *fileDAOLegacy) GetReceipts(height uint64) ([]*action.Receipt, error) {
 	var blockReceipts []*action.Receipt
 	for _, receiptPb := range receiptsPb.Receipts {
 		receipt := &action.Receipt{}
-		receipt.ConvertFromReceiptPb(receiptPb)
+		if err := receipt.ConvertFromReceiptPb(receiptPb); err != nil {
+			return nil, errors.Wrap(err, "failed to convert receipt proto")
+		}
 		blockReceipts = append(blockReceipts, receipt)
 	}
 	return blockReceipts, nil

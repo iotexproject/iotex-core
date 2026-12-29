@@ -59,9 +59,9 @@ type (
 		executionHash              hash.Hash256
 		lastAddBalanceAddr         string
 		lastAddBalanceAmount       *big.Int
-		lastAddBalanceReason       tracing.BalanceChangeReason
 		pendingSelfDestructFrom    string
 		pendingSelfDestructAmount  *big.Int
+		selfDestructSeq            selfDestructSeq
 		refund                     uint64
 		refundSnapshot             map[int]uint64
 		snapshotJournal            mutationJournal
@@ -382,6 +382,7 @@ func (stateDB *StateDBAdapter) accountCreationOpts() []state.AccountCreationOpti
 
 // CreateAccount creates an account in iotx blockchain
 func (stateDB *StateDBAdapter) CreateAccount(evmAddr common.Address) {
+	stateDB.flushSelfDestructToSelf()
 	addr, err := address.FromBytes(evmAddr.Bytes())
 	if stateDB.assertError(err, "Failed to convert evm address.", zap.Error(err)) {
 		return
@@ -404,11 +405,19 @@ func (stateDB *StateDBAdapter) CreateAccount(evmAddr common.Address) {
 
 // CreateContract creates a contract in iotx blockchain
 func (stateDB *StateDBAdapter) CreateContract(evmAddr common.Address) {
+	stateDB.flushSelfDestructToSelf()
 	// TODO(pectra): implement CreateContract
 }
 
 // SubBalance subtracts balance from account
 func (stateDB *StateDBAdapter) SubBalance(evmAddr common.Address, a256 *uint256.Int, reason tracing.BalanceChangeReason) uint256.Int {
+	if reason == tracing.BalanceDecreaseSelfdestruct {
+		if handled, balance := stateDB.selfDestructSubBalance(evmAddr, a256); handled {
+			return balance
+		}
+	} else {
+		stateDB.flushSelfDestructToSelf()
+	}
 	amount := a256.ToBig()
 	if amount.Cmp(big.NewInt(int64(0))) == 0 {
 		org, err := accountutil.Recorded(stateDB.sm, evmAddr)
@@ -441,20 +450,21 @@ func (stateDB *StateDBAdapter) SubBalance(evmAddr common.Address, a256 *uint256.
 		return *uint256.MustFromBig(state.Balance)
 	}
 	if reason == tracing.BalanceDecreaseSelfdestruct {
-		if stateDB.lastAddBalanceReason == tracing.BalanceIncreaseSelfdestruct && stateDB.lastAddBalanceAmount.Sign() > 0 {
-			stateDB.generateSelfDestructTransferLog(addr.String(), stateDB.lastAddBalanceAmount.Cmp(amount) == 0)
-			stateDB.lastAddBalanceAmount.SetUint64(0)
-			stateDB.lastAddBalanceReason = 0
-		} else {
-			stateDB.pendingSelfDestructFrom = addr.String()
-			stateDB.pendingSelfDestructAmount.SetBytes(amount.Bytes())
-		}
+		// Cancun: the transaction log is emitted by the AddBalance(beneficiary)
+		// that follows, as SelfDestruct6780 did on the previous base.
+		stateDB.pendingSelfDestructFrom = addr.String()
+		stateDB.pendingSelfDestructAmount.SetBytes(amount.Bytes())
+		stateDB.applyDeferredSelfDestructCredit()
 	}
 	return *uint256.MustFromBig(state.Balance)
 }
 
 // AddBalance adds balance to account
 func (stateDB *StateDBAdapter) AddBalance(evmAddr common.Address, a256 *uint256.Int, reason tracing.BalanceChangeReason) uint256.Int {
+	stateDB.flushSelfDestructToSelf()
+	if reason == tracing.BalanceIncreaseSelfdestruct && stateDB.deferSelfDestructCredit(evmAddr, a256) {
+		return *stateDB.GetBalance(evmAddr)
+	}
 	if stateDB.ignoreBalanceChangeTouchAccount && reason == tracing.BalanceChangeTouchAccount {
 		if a256.Sign() != 0 {
 			log.T(stateDB.ctx).Panic("Invalid non-zero amount for touch account.", zap.String("address", evmAddr.Hex()), zap.String("amount", a256.String()), stateDB.actionHashField())
@@ -464,7 +474,6 @@ func (stateDB *StateDBAdapter) AddBalance(evmAddr common.Address, a256 *uint256.
 	}
 	amount := a256.ToBig()
 	stateDB.lastAddBalanceAmount.SetUint64(0)
-	stateDB.lastAddBalanceReason = 0
 	if amount.Cmp(big.NewInt(int64(0))) == 0 {
 		org, err := accountutil.Recorded(stateDB.sm, evmAddr)
 		switch errors.Cause(err) {
@@ -507,12 +516,10 @@ func (stateDB *StateDBAdapter) AddBalance(evmAddr common.Address, a256 *uint256.
 		// keep a record of latest add balance
 		stateDB.lastAddBalanceAddr = addr.String()
 		stateDB.lastAddBalanceAmount.SetBytes(amount.Bytes())
-		stateDB.lastAddBalanceReason = reason
 		if reason == tracing.BalanceIncreaseSelfdestruct && stateDB.pendingSelfDestructAmount.Sign() > 0 {
 			stateDB.generateSelfDestructTransferLog(stateDB.pendingSelfDestructFrom, stateDB.lastAddBalanceAmount.Cmp(stateDB.pendingSelfDestructAmount) == 0)
 			stateDB.pendingSelfDestructAmount.SetUint64(0)
 			stateDB.lastAddBalanceAmount.SetUint64(0)
-			stateDB.lastAddBalanceReason = 0
 		}
 	}
 	return *uint256.MustFromBig(state.Balance)
@@ -577,6 +584,7 @@ func (stateDB *StateDBAdapter) GetNonce(evmAddr common.Address) uint64 {
 
 // SetNonce sets the nonce of account
 func (stateDB *StateDBAdapter) SetNonce(evmAddr common.Address, nonce uint64, _ tracing.NonceChangeReason) {
+	stateDB.flushSelfDestructToSelf()
 	stateDB.markContractChanged(evmAddr)
 	addr, err := address.FromBytes(evmAddr.Bytes())
 	if stateDB.assertError(err, "Failed to convert evm address.", zap.Error(err)) {
@@ -628,11 +636,22 @@ func (stateDB *StateDBAdapter) GetRefund() uint64 {
 	return stateDB.refund
 }
 
-// SelfDestruct kills the contract
-// SelfDestruct marks the account for deletion (balance has already been moved/burned by the EVM in v1.17+).
+// SelfDestruct marks the contract for deletion. See
+// evmstatedbadapter_selfdestruct.go for how the calls made by go-ethereum
+// v1.17 are mapped to the writes of the previous base.
+//
+// Before Cancun it also clears the remaining balance and always writes the
+// account, as the adapter did on the previous base. After Cancun (EIP-6780)
+// go-ethereum calls it only for a contract created in the current transaction,
+// after the balance has been moved, and it writes nothing.
 func (stateDB *StateDBAdapter) SelfDestruct(evmAddr common.Address) {
+	stateDB.flushSelfDestructToSelf()
+	if stateDB.enableCancun {
+		stateDB.selfDestruct6780(evmAddr)
+		return
+	}
+	stateDB.replaySelfDestructSelfCredit(evmAddr)
 	stateDB.markContractChanged(evmAddr)
-	stateDB.pendingSelfDestructAmount.SetUint64(0)
 	if !stateDB.Exist(evmAddr) {
 		log.T(stateDB.ctx).Debug("Account does not exist.", zap.String("address", evmAddr.Hex()))
 		return
@@ -641,23 +660,38 @@ func (stateDB *StateDBAdapter) SelfDestruct(evmAddr common.Address) {
 	if stateDB.assertError(err, "Failed to get account.", zap.Error(err), zap.String("address", evmAddr.Hex())) {
 		return
 	}
-	// If balance was not already cleared by SubBalance (e.g., direct unit-test calls),
-	// clear it and emit the legacy transfer log.
-	if s.Balance.Sign() > 0 {
-		actBalance := new(big.Int).Set(s.Balance)
-		log.T(stateDB.ctx).Info("SelfDestruct contract", zap.String("Balance", actBalance.String()))
-		err = s.SubBalance(s.Balance)
-		if stateDB.assertError(err, "Failed to clear balance.", zap.Error(err), zap.String("address", evmAddr.Hex())) {
-			return
-		}
-		_, err = stateDB.sm.PutState(s, protocol.KeyOption(evmAddr[:]))
-		if stateDB.assertError(err, "Failed to kill contract.", zap.Error(err), zap.String("address", evmAddr.Hex())) {
-			return
-		}
-		from, _ := address.FromBytes(evmAddr[:])
-		stateDB.generateSelfDestructTransferLog(from.String(), stateDB.lastAddBalanceAmount.Cmp(actBalance) == 0)
+	// clears the account balance
+	actBalance := new(big.Int).Set(s.Balance)
+	log.T(stateDB.ctx).Info("SelfDestruct contract", zap.String("Balance", actBalance.String()))
+	err = s.SubBalance(s.Balance)
+	if stateDB.assertError(err, "Failed to clear balance.", zap.Error(err), zap.String("address", evmAddr.Hex())) {
+		return
 	}
+	_, err = stateDB.sm.PutState(s, protocol.KeyOption(evmAddr[:]))
+	if stateDB.assertError(err, "Failed to kill contract.", zap.Error(err), zap.String("address", evmAddr.Hex())) {
+		return
+	}
+	// before calling SelfDestruct, EVM has transferred the contract's balance
+	// to the beneficiary; create a transaction log for it
+	from, _ := address.FromBytes(evmAddr[:])
+	stateDB.generateSelfDestructTransferLog(from.String(), stateDB.lastAddBalanceAmount.Cmp(actBalance) == 0)
 	// mark it as deleted
+	stateDB.markSelfDestructed(evmAddr)
+}
+
+// selfDestruct6780 is SelfDestruct after Cancun, matching SelfDestruct6780 of
+// the previous base: the balance has already been moved by SubBalance and
+// AddBalance (whose transaction log AddBalance emits), and the account is
+// only marked for deletion.
+func (stateDB *StateDBAdapter) selfDestruct6780(evmAddr common.Address) {
+	stateDB.applyDeferredSelfDestructCredit()
+	stateDB.replaySelfDestruct6780SelfCredit(evmAddr)
+	stateDB.selfDestructSeq = selfDestructSeq{}
+	stateDB.pendingSelfDestructAmount.SetUint64(0)
+	if !stateDB.Exist(evmAddr) {
+		log.T(stateDB.ctx).Debug("Account does not exist.", zap.String("address", evmAddr.Hex()))
+		return
+	}
 	stateDB.markSelfDestructed(evmAddr)
 }
 
@@ -668,10 +702,13 @@ func (stateDB *StateDBAdapter) HasSelfDestructed(evmAddr common.Address) bool {
 }
 
 // IsNewContract reports whether the contract at evmAddr was created during the
-// current transaction (used by EIP-6780 SELFDESTRUCT in go-ethereum v1.17+).
+// current transaction. go-ethereum v1.17 calls it only from SELFDESTRUCT after
+// Cancun (EIP-6780), so it also starts tracking that opcode's calls.
 func (stateDB *StateDBAdapter) IsNewContract(evmAddr common.Address) bool {
-	_, ok := stateDB.createdAccount[evmAddr]
-	return ok
+	stateDB.flushSelfDestructToSelf()
+	_, isNew := stateDB.createdAccount[evmAddr]
+	stateDB.beginSelfDestruct6780(evmAddr, isNew)
+	return isNew
 }
 
 // Touch is a no-op on IoTeX (used by EIP-7928 block access lists in Amsterdam+).
@@ -848,6 +885,9 @@ func (stateDB *StateDBAdapter) Empty(evmAddr common.Address) bool {
 
 // RevertToSnapshot reverts the state factory to the state at a given snapshot
 func (stateDB *StateDBAdapter) RevertToSnapshot(snapshot int) {
+	// write a pending self-destruct first so that it is reverted with the
+	// rest, as on the previous base
+	stateDB.flushSelfDestructToSelf()
 	ds, ok := stateDB.selfDestructedSnapshot[snapshot]
 	if !ok && stateDB.panicUnrecoverableError {
 		log.T(stateDB.ctx).Panic("Failed to revert to snapshot.", zap.Int("snapshot", snapshot), stateDB.actionHashField())
@@ -856,6 +896,8 @@ func (stateDB *StateDBAdapter) RevertToSnapshot(snapshot int) {
 	if stateDB.assertError(err, "state manager's Revert() failed.", zap.Error(err), zap.Int("snapshot", snapshot)) {
 		return
 	}
+	stateDB.selfDestructSeq = selfDestructSeq{}
+	stateDB.pendingSelfDestructAmount.SetUint64(0)
 	if !ok {
 		// this should not happen, b/c we save the SelfDestruct accounts on a successful return of Snapshot(), but check anyway
 		log.T(stateDB.ctx).Error("Failed to revert to snapshot.", zap.Int("snapshot", snapshot), stateDB.actionHashField())
@@ -1048,6 +1090,7 @@ func (stateDB *StateDBAdapter) cachedContractAddrs() []common.Address {
 
 // Snapshot returns the snapshot id
 func (stateDB *StateDBAdapter) Snapshot() int {
+	stateDB.flushSelfDestructToSelf()
 	// save a copy of modified contracts
 	var c contractMap
 	var revision *journalRevision
@@ -1148,6 +1191,7 @@ func (stateDB *StateDBAdapter) AddLog(evmLog *types.Log) {
 // IN_CONTRACT_TRANSFER transaction log. The log is appended to transactionLogs,
 // which is snapshotted and reverted together with the balance changes.
 func (stateDB *StateDBAdapter) AddInContractTransferLog(from, to common.Address, amount *big.Int) {
+	stateDB.flushSelfDestructToSelf()
 	if amount == nil || amount.Sign() <= 0 {
 		return
 	}
@@ -1310,6 +1354,7 @@ func (stateDB *StateDBAdapter) GetCodeSize(evmAddr common.Address) int {
 
 // SetCode sets contract's code
 func (stateDB *StateDBAdapter) SetCode(evmAddr common.Address, code []byte, _ tracing.CodeChangeReason) []byte {
+	stateDB.flushSelfDestructToSelf()
 	contract, err := stateDB.getContract(evmAddr)
 	if err != nil {
 		log.T(stateDB.ctx).Error("Failed to get contract.", zap.Error(err), zap.String("address", evmAddr.Hex()), stateDB.actionHashField())
@@ -1369,6 +1414,7 @@ func (stateDB *StateDBAdapter) GetState(evmAddr common.Address, k common.Hash) c
 
 // SetState sets state
 func (stateDB *StateDBAdapter) SetState(evmAddr common.Address, k, v common.Hash) common.Hash {
+	stateDB.flushSelfDestructToSelf()
 	contract, err := stateDB.getContract(evmAddr)
 	if err != nil {
 		log.T(stateDB.ctx).Error("Failed to get contract.", zap.Error(err), zap.String("address", evmAddr.Hex()), stateDB.actionHashField())
@@ -1412,6 +1458,7 @@ func (stateDB *StateDBAdapter) Witness() *stateless.Witness {
 
 // Finalise must be invoked at the end of a transaction
 func (stateDB *StateDBAdapter) Finalise(params.Rules) *ethbal.ConstructionBlockAccessList {
+	stateDB.flushSelfDestructToSelf()
 	return nil
 }
 
@@ -1420,6 +1467,7 @@ func (stateDB *StateDBAdapter) SetTxContext(common.Hash, int, uint32) {}
 
 // CommitContracts commits contract code to db and update pending contract account changes to trie
 func (stateDB *StateDBAdapter) CommitContracts() error {
+	stateDB.flushSelfDestructToSelf()
 	contractAddrs := make([]common.Address, 0)
 	for addr := range stateDB.cachedContract {
 		contractAddrs = append(contractAddrs, addr)
@@ -1552,4 +1600,6 @@ func (stateDB *StateDBAdapter) clear() {
 		stateDB.createdAccountSnapshot = make(map[int]*journalRevision)
 	}
 	stateDB.pendingDelegations = nil
+	stateDB.selfDestructSeq = selfDestructSeq{}
+	stateDB.pendingSelfDestructAmount.SetUint64(0)
 }

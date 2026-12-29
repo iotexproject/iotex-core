@@ -328,6 +328,8 @@ func (ws *workingSet) runActionWithReceiptCheck(
 		traceErr = evm.TraceStart(ctx, ws, selp.Envelope)
 		if traceErr != nil {
 			log.L().Error("failed to start tracing EVM execution", zap.Error(traceErr))
+		} else {
+			ctx = evm.WithNativeActionTraceFrame(ctx, selp.Envelope)
 		}
 	}
 	for _, actionHandler := range reg.All() {
@@ -1263,73 +1265,181 @@ func (ws *workingSet) pickAndRunActions(
 				return nil, errors.Wrapf(err, "failed to get bundles at height %d", ws.height)
 			}
 		}
-		actionIterator := actioniterator.NewActionIterator(pending)
-		for {
-			if deadline != nil && time.Now().After(*deadline) {
-				duration := time.Since(blkCtx.BlockTimeStamp)
-				log.L().Warn("Stop processing actions due to deadline, please consider increasing hardware", zap.Time("deadline", *deadline), zap.Duration("duration", duration), zap.Int("actions", len(executedActions)), zap.Uint64("gas", fullGas-blkCtx.GasLimit))
-				_mintAbility.WithLabelValues("saturation").Set(1)
-				break
+		const maxFailedFrameTxPrefixGasPerBlock = uint64(8_000_000)
+		var (
+			failedSenders             = make(map[string]bool)
+			failedPayers              = make(map[string]bool)
+			totalFailedFramePrefixGas uint64
+			demotedPending            = make(map[string][]*action.SealedEnvelope)
+			hitDeadline               bool
+			payerThrottler, _         = ap.(interface {
+				IsFrameTxPayerCoolingDown(*action.SealedEnvelope, uint64) bool
+				ReportFrameTxMintFailure(*action.SealedEnvelope, uint64)
+			})
+			detailedThrottler, _ = ap.(interface {
+				FrameTxPayer(*action.SealedEnvelope) address.Address
+				ReportFrameTxMintFailureWithCause(*action.SealedEnvelope, uint64, error, bool) bool
+			})
+			skippedSlot bool
+		)
+		if g, ok := genesis.ExtractGenesisContext(ctx); ok && g.BlockInterval > 0 {
+			if bcCtx, bcOk := protocol.GetBlockchainCtx(ctx); bcOk && !bcCtx.Tip.Timestamp.IsZero() {
+				skippedSlot = blkCtx.BlockTimeStamp.After(bcCtx.Tip.Timestamp.Add(2 * g.BlockInterval))
 			}
-			nextAction, ok := actionIterator.Next()
-			if !ok {
-				_mintAbility.WithLabelValues("saturation").Set(0)
-				break
-			}
-			// the live check below only rejects a nonce that is too low
-			if nonceGate.pastNext(nextAction) {
-				countMintSkip("nonce_gap", nextAction)
-				actionIterator.SkipAccount(nextAction.SenderAddress())
-				continue
-			}
-			// see mintHoldBackReason; the action stays in the pool
-			if reason := ws.mintHoldBackReason(ctxWithBlockContext, nextAction); reason != "" {
-				countMintSkip(reason, nextAction)
-				if ws.mintHoldBackSkips < _mintDropLogLimit {
-					h, _ := nextAction.Hash()
-					log.L().Info("leaving out an action held back by the mint policy", zap.Uint64("height", ws.height), log.Hex("action", h[:]), zap.Stringer("sender", nextAction.SenderAddress()), zap.String("reason", reason))
+		}
+		origPending := make(map[string][]*action.SealedEnvelope, len(pending))
+		for k, v := range pending {
+			origPending[k] = slices.Clone(v)
+		}
+		var lookupPayerFn func(*action.SealedEnvelope) address.Address
+		if detailedThrottler != nil {
+			lookupPayerFn = detailedThrottler.FrameTxPayer
+		}
+		runMintPass := func(actionIterator actioniterator.ActionIterator, inCooldownPass bool) error {
+			for {
+				if deadline != nil && time.Now().After(*deadline) {
+					duration := time.Since(blkCtx.BlockTimeStamp)
+					log.L().Warn("Stop processing actions due to deadline, please consider increasing hardware", zap.Time("deadline", *deadline), zap.Duration("duration", duration), zap.Int("actions", len(executedActions)), zap.Uint64("gas", fullGas-blkCtx.GasLimit))
+					_mintAbility.WithLabelValues("saturation").Set(1)
+					hitDeadline = true
+					break
 				}
-				ws.mintHoldBackSkips++
-				actionIterator.SkipAccount(nextAction.SenderAddress())
-				continue
-			}
-			// Unfold replaces fields on the envelope during validation; the
-			// iterator hands out the actpool's own objects, so work on a copy.
-			cloned := *nextAction
-			nextAction = &cloned
-			popAccount, deleteAction, receipt, err := ws.validateAndRun(ctxWithBlockContext, reg, nextAction, blkCtx.GasLimit, blobCnt, uint64(blobLimit), true)
-			if popAccount {
-				actionIterator.SkipAccount(nextAction.SenderAddress())
-			}
-			if deleteAction {
-				ap.DeleteAction(nextAction.SenderAddress())
-			}
-			if errors.Is(err, errMintDeadline) {
-				log.L().Warn("Stop processing actions due to deadline, please consider increasing hardware", zap.Timep("deadline", deadline), zap.Duration("duration", time.Since(blkCtx.BlockTimeStamp)), zap.Int("actions", len(executedActions)), zap.Uint64("gas", fullGas-blkCtx.GasLimit))
-				_mintAbility.WithLabelValues("saturation").Set(1)
-				break
-			}
-			if err != nil {
-				return nil, err
-			}
-			if receipt == nil {
-				continue
-			}
-			blkCtx.GasLimit = deductBlockGas(fCtx, blkCtx.GasLimit, receipt.GasConsumed)
-			if fCtx.EnableDynamicFeeTx && receipt.PriorityFee() != nil {
-				(&blkCtx.AccumulatedTips).Add(&blkCtx.AccumulatedTips, receipt.PriorityFee())
-			}
-			ctxWithBlockContext = protocol.WithBlockCtx(ctx, blkCtx)
-			nonceGate.includeAction(nextAction)
-			receipts = append(receipts, receipt)
-			executedActions = append(executedActions, nextAction)
-			blobCnt += uint64(len(nextAction.BlobHashes()))
+				nextAction, ok := actionIterator.Next()
+				if !ok {
+					_mintAbility.WithLabelValues("saturation").Set(0)
+					break
+				}
+				// the live check below only rejects a nonce that is too low
+				if nonceGate.pastNext(nextAction) {
+					countMintSkip("nonce_gap", nextAction)
+					actionIterator.SkipAccount(nextAction.SenderAddress())
+					continue
+				}
+				if nextAction.TxType() == action.FrameTxType {
+					sender := nextAction.SenderAddress()
+					var senderStr, payerStr string
+					if sender != nil {
+						senderStr = sender.String()
+					}
+					thirdPartyPayer := resolveMintFrameTxThirdPartyPayer(nextAction, lookupPayerFn)
+					if thirdPartyPayer != nil {
+						payerStr = thirdPartyPayer.String()
+					}
+					if failedSenders[senderStr] || (payerStr != "" && failedPayers[payerStr]) || totalFailedFramePrefixGas >= maxFailedFrameTxPrefixGasPerBlock {
+						countMintSkip("frametx_fail_budget", nextAction)
+						actionIterator.SkipAccount(sender)
+						continue
+					}
+					if !inCooldownPass && payerThrottler != nil && payerThrottler.IsFrameTxPayerCoolingDown(nextAction, blkCtx.BlockHeight) {
+						countMintSkip("frametx_payer_cooldown", nextAction)
+						if senderStr != "" {
+							var rem []*action.SealedEnvelope
+							for _, a := range origPending[senderStr] {
+								if a.Nonce() >= nextAction.Nonce() {
+									rem = append(rem, a)
+								}
+							}
+							if len(rem) > 0 {
+								demotedPending[senderStr] = rem
+							}
+						}
+						actionIterator.SkipAccount(sender)
+						continue
+					}
+				}
+				// see mintHoldBackReason; the action stays in the pool
+				if reason := ws.mintHoldBackReason(ctxWithBlockContext, nextAction); reason != "" {
+					countMintSkip(reason, nextAction)
+					if ws.mintHoldBackSkips < _mintDropLogLimit {
+						h, _ := nextAction.Hash()
+						log.L().Info("leaving out an action held back by the mint policy", zap.Uint64("height", ws.height), log.Hex("action", h[:]), zap.Stringer("sender", nextAction.SenderAddress()), zap.String("reason", reason))
+					}
+					ws.mintHoldBackSkips++
+					actionIterator.SkipAccount(nextAction.SenderAddress())
+					continue
+				}
+				// Unfold replaces fields on the envelope during validation; the
+				// iterator hands out the actpool's own objects, so work on a copy.
+				cloned := *nextAction
+				nextAction = &cloned
+				isFrameTx := nextAction.TxType() == action.FrameTxType
+				popAccount, deleteAction, receipt, dropErr, err := ws.validateAndRunWithDropErr(ctxWithBlockContext, reg, nextAction, blkCtx.GasLimit, blobCnt, uint64(blobLimit), true)
+				if popAccount {
+					actionIterator.SkipAccount(nextAction.SenderAddress())
+				}
+				if deleteAction {
+					if isFrameTx && receipt == nil {
+						prefixGas := frameTxPrefixGas(nextAction)
+						if prefixGas > math.MaxUint64-totalFailedFramePrefixGas {
+							totalFailedFramePrefixGas = math.MaxUint64
+						} else {
+							totalFailedFramePrefixGas += prefixGas
+						}
+						if sender := nextAction.SenderAddress(); sender != nil {
+							failedSenders[sender.String()] = true
+						}
+						thirdPartyPayer := resolveMintFrameTxThirdPartyPayer(nextAction, lookupPayerFn)
+						blamePayer := false
+						if detailedThrottler != nil {
+							blamePayer = detailedThrottler.ReportFrameTxMintFailureWithCause(nextAction, blkCtx.BlockHeight, dropErr, skippedSlot)
+						} else {
+							if ethTx, txErr := nextAction.ToEthTx(); txErr == nil {
+								if ftx, ok := ethTx.FrameTxData(); ok {
+									blamePayer = actpool.AttributeFrameTxFailure(ftx, thirdPartyPayer, dropErr)
+								}
+							}
+							if payerThrottler != nil {
+								payerThrottler.ReportFrameTxMintFailure(nextAction, blkCtx.BlockHeight)
+							} else {
+								ap.DeleteAction(nextAction.SenderAddress())
+							}
+						}
+						if blamePayer && thirdPartyPayer != nil {
+							failedPayers[thirdPartyPayer.String()] = true
+						}
+					} else {
+						ap.DeleteAction(nextAction.SenderAddress())
+					}
+				} else if isFrameTx && receipt == nil && err == nil && popAccount {
+					// Non-evicting skip (e.g. gas limit) does not penalize payer.
+				}
+				if errors.Is(err, errMintDeadline) {
+					log.L().Warn("Stop processing actions due to deadline, please consider increasing hardware", zap.Timep("deadline", deadline), zap.Duration("duration", time.Since(blkCtx.BlockTimeStamp)), zap.Int("actions", len(executedActions)), zap.Uint64("gas", fullGas-blkCtx.GasLimit))
+					_mintAbility.WithLabelValues("saturation").Set(1)
+					hitDeadline = true
+					break
+				}
+				if err != nil {
+					return err
+				}
+				if receipt == nil {
+					continue
+				}
+				blkCtx.GasLimit = deductBlockGas(fCtx, blkCtx.GasLimit, receipt.GasConsumed)
+				if fCtx.EnableDynamicFeeTx && receipt.PriorityFee() != nil {
+					(&blkCtx.AccumulatedTips).Add(&blkCtx.AccumulatedTips, receipt.PriorityFee())
+				}
+				ctxWithBlockContext = protocol.WithBlockCtx(ctx, blkCtx)
+				nonceGate.includeAction(nextAction)
+				receipts = append(receipts, receipt)
+				executedActions = append(executedActions, nextAction)
+				blobCnt += uint64(len(nextAction.BlobHashes()))
 
-			// To prevent loop all actions in act_pool, we stop processing action when remaining gas is below
-			// than certain threshold
-			if blkCtx.GasLimit < allowedBlockGasResidue {
-				_mintAbility.WithLabelValues("saturation").Set(0)
-				break
+				// To prevent loop all actions in act_pool, we stop processing action when remaining gas is below
+				// than certain threshold
+				if blkCtx.GasLimit < allowedBlockGasResidue {
+					_mintAbility.WithLabelValues("saturation").Set(0)
+					break
+				}
+			}
+			return nil
+		}
+		if err := runMintPass(actioniterator.NewActionIterator(pending), false); err != nil {
+			return nil, err
+		}
+		if !hitDeadline && len(demotedPending) > 0 && blkCtx.GasLimit >= allowedBlockGasResidue && totalFailedFramePrefixGas < maxFailedFrameTxPrefixGasPerBlock {
+			if err := runMintPass(actioniterator.NewActionIterator(demotedPending), true); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -1365,6 +1475,83 @@ func (ws *workingSet) pickAndRunActions(
 	return executedActions, ws.finalize(ctx)
 }
 
+func frameTxPrefixGas(selp *action.SealedEnvelope) uint64 {
+	if selp == nil || selp.TxType() != action.FrameTxType {
+		return 0
+	}
+	ethTx, err := selp.ToEthTx()
+	if err != nil {
+		return selp.Gas()
+	}
+	ftx, ok := ethTx.FrameTxData()
+	if !ok {
+		return selp.Gas()
+	}
+	var prefixGas uint64
+	for i := range ftx.Frames {
+		mode := ftx.Frames[i].Mode
+		if mode != types.ModeProof && mode != types.ModeVerify {
+			break
+		}
+		execGas := ftx.Frames[i].GasLimits.Execution
+		if execGas > math.MaxUint64-prefixGas {
+			return math.MaxUint64
+		}
+		prefixGas += execGas
+	}
+	if prefixGas == 0 {
+		return selp.Gas()
+	}
+	return prefixGas
+}
+
+func resolveMintFrameTxThirdPartyPayer(selp *action.SealedEnvelope, lookup func(*action.SealedEnvelope) address.Address) address.Address {
+	if selp == nil || selp.TxType() != action.FrameTxType {
+		return nil
+	}
+	sender := selp.SenderAddress()
+	if lookup != nil {
+		if p := lookup(selp); p != nil {
+			if sender != nil && address.Equal(p, sender) {
+				return nil
+			}
+			return p
+		}
+	}
+	ethTx, err := selp.ToEthTx()
+	if err != nil {
+		return nil
+	}
+	ftx, ok := ethTx.FrameTxData()
+	if !ok {
+		return nil
+	}
+	var extTarget common.Address
+	hasExt := false
+	for i := range ftx.Frames {
+		if ftx.Frames[i].Flags&types.ApprovePayment == 0 {
+			continue
+		}
+		target := ftx.Frames[i].ResolvedTarget(ftx.Sender)
+		if target == ftx.Sender {
+			return nil
+		}
+		if hasExt && target != extTarget {
+			return nil
+		}
+		extTarget = target
+		hasExt = true
+	}
+	if !hasExt {
+		return nil
+	}
+	pAddr, err := address.FromBytes(extTarget.Bytes())
+	if err != nil {
+		return nil
+	}
+	return pAddr
+}
+
 func (ws *workingSet) validateAndRun(
 	ctx context.Context,
 	reg *protocol.Registry,
@@ -1374,29 +1561,43 @@ func (ws *workingSet) validateAndRun(
 	blobLimit uint64,
 	revertAllSnapshots bool,
 ) (bool, bool, *action.Receipt, error) {
+	popAccount, deleteAction, receipt, _, err := ws.validateAndRunWithDropErr(
+		ctx, reg, nextAction, gasLimit, blobCnt, blobLimit, revertAllSnapshots,
+	)
+	return popAccount, deleteAction, receipt, err
+}
+
+func (ws *workingSet) validateAndRunWithDropErr(
+	ctx context.Context,
+	reg *protocol.Registry,
+	nextAction *action.SealedEnvelope,
+	gasLimit uint64,
+	blobCnt uint64,
+	blobLimit uint64,
+	revertAllSnapshots bool,
+) (bool, bool, *action.Receipt, error, error) {
 	if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && nextAction.HasBlob() {
-		countMintSkip("blob_disabled", nextAction)
-		return true, true, nil, nil
+		return ws.skipSunsetBlob(ctx, nextAction), false, nil, nil, nil
 	}
 	if nextAction.TxType() == action.FrameTxType && !protocol.MustGetFeatureCtx(ctx).EnableHegotaPQ {
 		countMintSkip("frametx_disabled", nextAction)
-		return true, true, nil, nil
+		return true, true, nil, action.ErrInvalidAct, nil
 	}
 	if nextAction.Gas() > gasLimit {
 		log.L().Info("action gas exceeds limit", zap.Uint64("height", ws.height), zap.Uint64("gasLimit", gasLimit), zap.Uint64("actionGas", nextAction.Gas()))
 		countMintSkip("gas_limit", nextAction)
-		return true, false, nil, nil
+		return true, false, nil, nil, nil
 	}
 	if blobCnt+uint64(len(nextAction.BlobHashes())) > uint64(blobLimit) {
 		log.L().Info("blob count exceeds limit", zap.Uint64("height", ws.height), zap.Uint64("blobCnt", blobCnt), zap.Uint64("blobLimit", blobLimit))
 		countMintSkip("blob_limit", nextAction)
-		return true, false, nil, nil
+		return true, false, nil, nil, nil
 	}
 	if container, ok := nextAction.Envelope.(action.TxContainer); ok && nextAction.TxType() != action.FrameTxType {
 		if err := container.Unfold(nextAction, ctx, ws.checkContract); err != nil {
 			log.L().Info("failed to unfold tx container", zap.Uint64("height", ws.height), zap.Error(err))
 			countMintSkip("unfold", nextAction)
-			return true, true, nil, nil
+			return true, true, nil, err, nil
 		}
 		// Unfold replaces the folded container with the native action, but
 		// admission only ran SanityCheck on the container, whose check does not
@@ -1408,34 +1609,34 @@ func (ws *workingSet) validateAndRun(
 		if err := nextAction.Envelope.SanityCheck(); err != nil && !fCtx.Tolerate(err) {
 			log.L().Info("unfolded action failed sanity check", zap.Uint64("height", ws.height), zap.Error(err))
 			countMintSkip("sanity", nextAction)
-			return true, true, nil, nil
+			return true, true, nil, err, nil
 		}
 		if intrinsicGas, err := nextAction.IntrinsicGas(); err != nil {
 			log.L().Info("failed to get unfolded action intrinsic gas", zap.Uint64("height", ws.height), zap.Error(err))
 			countMintSkip("intrinsic_gas", nextAction)
-			return true, true, nil, nil
+			return true, true, nil, err, nil
 		} else if intrinsicGas > nextAction.Gas() {
 			log.L().Info("unfolded action intrinsic gas exceeds gas limit", zap.Uint64("height", ws.height), zap.Uint64("intrinsicGas", intrinsicGas), zap.Uint64("gas", nextAction.Gas()))
 			countMintSkip("intrinsic_gas", nextAction)
-			return true, true, nil, nil
+			return true, true, nil, action.ErrIntrinsicGas, nil
 		}
 	}
+	// checked again on the unfolded action, as the sanity checks above are
 	if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && nextAction.HasBlob() {
-		countMintSkip("blob_disabled", nextAction)
-		return true, true, nil, nil
+		return ws.skipSunsetBlob(ctx, nextAction), false, nil, nil, nil
 	}
 	// a sender held back by the candidate cap below waits for the next block
 	if sender := nextAction.SenderAddress(); sender != nil && ws.mintDeferred[sender.String()] {
-		return false, false, nil, nil
+		return false, false, nil, nil, nil
 	}
 	if err := ws.txValidator.ValidateWithState(ctx, nextAction); err != nil {
 		log.L().Debug("failed to ValidateWithState", zap.Uint64("height", ws.height), zap.Error(err))
 		if !errors.Is(err, action.ErrNonceTooLow) {
 			countMintSkip("validate", nextAction)
-			return true, true, nil, nil
+			return true, true, nil, err, nil
 		}
 		countMintSkip("nonce_too_low", nextAction)
-		return false, false, nil, nil
+		return false, false, nil, nil, nil
 	}
 	// after a candidate's owner or operator changed in this block, later
 	// candidate actions, and the rest of their senders' actions, wait. This
@@ -1447,7 +1648,7 @@ func (ws *workingSet) validateAndRun(
 		if sender := nextAction.SenderAddress(); sender != nil {
 			ws.mintDeferred[sender.String()] = true
 		}
-		return false, false, nil, nil
+		return false, false, nil, nil, nil
 	}
 	actionCtx, err := withActionCtx(ctx, nextAction)
 	if err == nil {
@@ -1463,26 +1664,26 @@ func (ws *workingSet) validateAndRun(
 		log.L().Info("failed to validate tx", zap.Uint64("height", ws.height), zap.Error(err))
 		countMintSkip("validate", nextAction)
 		// without a sender there is nobody to evict
-		return true, nextAction.SenderAddress() != nil, nil, nil
+		return true, nextAction.SenderAddress() != nil, nil, err, nil
 	}
 	// a blob tx whose fee cap does not cover the parent block's blob price,
 	// and the rest of its sender's actions, wait for a later block
 	if len(nextAction.BlobHashes()) > 0 && protocol.MustGetFeatureCtx(ctx).EnableBlobTransaction {
 		if price := protocol.CalcBlobFee(protocol.MustGetBlockchainCtx(ctx).Tip.ExcessBlobGas); nextAction.BlobGasFeeCap().Cmp(price) < 0 {
 			countMintSkip("blob_fee_cap", nextAction)
-			return true, false, nil, nil
+			return true, false, nil, nil, nil
 		}
 	}
 	// a same-block stake and unstake of a native bucket, and the rest of its
 	// sender's actions, wait for a later block
 	if reason, err := staking.MintSameBlockUnstakeRisk(ws, nextAction.SenderAddress(), nextAction.Action(), protocol.MustGetBlockCtx(ctx).BlockTimeStamp); err != nil {
-		return true, false, nil, errors.Wrap(err, "failed to check a staking action during mint")
+		return true, false, nil, nil, errors.Wrap(err, "failed to check a staking action during mint")
 	} else if reason != "" {
 		countMintSkip(reason, nextAction)
 		if sender := nextAction.SenderAddress(); sender != nil {
 			ws.mintDeferred[sender.String()] = true
 		}
-		return false, false, nil, nil
+		return false, false, nil, nil, nil
 	}
 	// An action that fails says nothing about the rest of the block, so it is
 	// reverted to this snapshot and dropped on its own; runAction must not
@@ -1501,23 +1702,23 @@ func (ws *workingSet) validateAndRun(
 		if receipt.Status == uint64(iotextypes.ReceiptStatus_Success) && changesOwnerOrOperator(nextAction.Action()) {
 			ws.mintOwnerOrOpChanged = true
 		}
-		return false, false, receipt, nil
+		return false, false, receipt, nil, nil
 	case ctx.Err() != nil:
 		// neither is the sender's fault, so it is not evicted
 		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return true, false, nil, errors.Wrap(err, "mint cancelled while running an action")
+			return true, false, nil, nil, errors.Wrap(err, "mint cancelled while running an action")
 		}
 		// out of time: drop this action and seal what the draft holds, as
 		// the mint loop does when the deadline passes between actions
 		if rerr := ws.revertDuringMint(si); rerr != nil {
-			return true, false, nil, errors.Wrap(rerr, "failed to revert action at mint deadline")
+			return true, false, nil, nil, errors.Wrap(rerr, "failed to revert action at mint deadline")
 		}
 		countMintSkip("deadline", nextAction)
-		return true, false, nil, errMintDeadline
+		return true, false, nil, nil, errMintDeadline
 	case errors.Cause(err) == action.ErrGasLimit:
 		log.L().Info("runAction() failed due to gas limit", zap.Uint64("height", ws.height), zap.Error(err))
 		countMintSkip("gas_limit", nextAction)
-		return true, false, nil, nil
+		return true, false, nil, nil, nil
 	}
 	nextActionHash, _ := nextAction.Hash()
 	if ws.mintDrops < _mintDropLogLimit {
@@ -1525,7 +1726,7 @@ func (ws *workingSet) validateAndRun(
 	}
 	ws.mintDrops++
 	if rerr := ws.revertDuringMint(si); rerr != nil {
-		return true, true, nil, errors.Wrapf(rerr, "failed to revert action %x", nextActionHash)
+		return true, true, nil, err, errors.Wrapf(rerr, "failed to revert action %x", nextActionHash)
 	}
 	reason := "run_failed"
 	switch {
@@ -1535,7 +1736,45 @@ func (ws *workingSet) validateAndRun(
 		reason = "unregistered_delegate"
 	}
 	countMintSkip(reason, nextAction)
-	return true, true, nil, nil
+	return true, true, nil, err, nil
+}
+
+// skipSunsetBlob leaves selp, a blob-carrying action, out of a draft block
+// once DisableBlobAndKZG is active, and returns whether the rest of its
+// sender's actions have to be left out too. It never asks the caller to
+// evict anything from the actpool: the pool's Reset evicts blobs against
+// committed state, while evicting here would also drop the sender's valid
+// later actions.
+//
+// At the fork boundary a proposer can mint H before H-1 is committed, so the
+// pool can still hold a blob whose nonce H-1 already consumed. Such a blob is
+// skipped on its own, as an action whose nonce is too low is, so that the
+// sender's next action can still go into H. Any other blob holds back the
+// rest of its sender's actions for this block, since none of them can run
+// before it.
+func (ws *workingSet) skipSunsetBlob(ctx context.Context, selp *action.SealedEnvelope) bool {
+	sender := selp.SenderAddress()
+	if sender == nil {
+		countMintSkip("blob_disabled", selp)
+		return true
+	}
+	acc, err := accountutil.AccountState(ctx, ws, sender)
+	if err != nil {
+		// cannot tell whether the nonce is consumed: hold the sender back
+		log.L().Warn("failed to read the sender of a blob action during mint", zap.Uint64("height", ws.height), zap.Stringer("sender", sender), zap.Error(err))
+		countMintSkip("blob_disabled", selp)
+		return true
+	}
+	pendingNonce := acc.PendingNonce()
+	if protocol.MustGetFeatureCtx(ctx).UseZeroNonceForFreshAccount {
+		pendingNonce = acc.PendingNonceConsideringFreshAccount()
+	}
+	if selp.Nonce() < pendingNonce {
+		countMintSkip("blob_disabled_consumed", selp)
+		return false
+	}
+	countMintSkip("blob_disabled", selp)
+	return true
 }
 
 // _emptyCodeHash is the code hash an account keeps once its code is removed

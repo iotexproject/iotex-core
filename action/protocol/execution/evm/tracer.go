@@ -79,6 +79,22 @@ func TraceStart(ctx context.Context, ws protocol.StateManager, elp action.TxData
 	return nil
 }
 
+type nativeActionTraceFrameCtxKey struct{}
+
+// WithNativeActionTraceFrame marks ctx, when it carries a tracer and elp is
+// not an execution, as running inside the top-level frame TraceStart reported
+// for elp. An execution such an action runs (the staking contract call of a
+// MigrateStake) is then not the transaction's top-level call.
+func WithNativeActionTraceFrame(ctx context.Context, elp action.TxDataForSimulation) context.Context {
+	if vmCtx, ok := protocol.GetVMConfigCtx(ctx); !ok || vmCtx.Tracer == nil {
+		return ctx
+	}
+	if _, isExecution := elp.Action().(*action.Execution); isExecution {
+		return ctx
+	}
+	return context.WithValue(ctx, nativeActionTraceFrameCtxKey{}, struct{}{})
+}
+
 // TraceEnd ends tracing the execution of the action in the sealed envelope
 func TraceEnd(ctx context.Context, receipt *action.Receipt) {
 	vmCtx, vmCtxExist := protocol.GetVMConfigCtx(ctx)
@@ -86,11 +102,27 @@ func TraceEnd(ctx context.Context, receipt *action.Receipt) {
 		return
 	}
 	output := receipt.Output
-	vmCtx.Tracer.EmitExit(0, output, tracing.Gas{Execution: receipt.GasConsumed}, tracing.Gas{}, nil, receipt.Status != uint64(iotextypes.ReceiptStatus_Success))
+	vmCtx.Tracer.EmitExit(0, output, tracing.Gas{Execution: receipt.GasConsumed}, tracing.Gas{}, traceExitError(receipt.Status), receipt.Status != uint64(iotextypes.ReceiptStatus_Success))
 	ethReceipt := ToEthReceipt(receipt)
 	vmCtx.Tracer.EmitTxEnd(ethReceipt, nil, nil)
 	if t, ok := GetTracerCtx(ctx); ok {
 		t.CaptureTx(output, receipt)
+	}
+}
+
+// traceExitError returns the error the EVM reports for a top-level frame that
+// ends with the receipt status, for the two failures whose EVM error is fixed:
+// a revert and running out of gas. The top-level exit reported here replaces
+// the one the EVM reported, so without it a tracer that takes the failure
+// from the exit (the struct logger) reports these as successes.
+func traceExitError(status uint64) error {
+	switch status {
+	case uint64(iotextypes.ReceiptStatus_ErrExecutionReverted):
+		return vm.ErrExecutionReverted
+	case uint64(iotextypes.ReceiptStatus_ErrOutOfGas):
+		return vm.ErrOutOfGas
+	default:
+		return nil
 	}
 }
 
@@ -139,7 +171,7 @@ func newEVM(ctx context.Context, sm protocol.StateManager, execution action.TxDa
 		return nil, err
 	}
 	evm := vm.NewEVM(evmParams.context, stateDB, evmParams.chainConfig, evmParams.evmConfig)
-	evm.SetTxContext(evmParams.txCtx)
+	evm.SetTxContext(evmParams.evmTxContext())
 	setPrecompilesWithCtx(ctx, evm, evmParams.featureCtx)
 	return evm, nil
 }

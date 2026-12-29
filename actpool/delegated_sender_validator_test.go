@@ -34,12 +34,15 @@ func newCodeHashStateReader(t *testing.T, codeHashes map[int][]byte) *mock_chain
 	sf := mock_chainmanager.NewMockStateReader(gomock.NewController(t))
 	sf.EXPECT().Height().Return(uint64(1), nil).AnyTimes()
 	sf.EXPECT().State(gomock.Any(), gomock.Any()).DoAndReturn(func(s interface{}, opts ...protocol.StateOption) (uint64, error) {
-		acct, ok := s.(*state.Account)
-		require.True(t, ok)
 		cfg := &protocol.StateConfig{}
 		for _, opt := range opts {
 			opt(cfg)
 		}
+		if cfg.Namespace == state.CodeKVNameSpace {
+			return 0, state.ErrStateNotExist
+		}
+		acct, ok := s.(*state.Account)
+		require.True(t, ok)
 		require.NoError(t, acct.AddBalance(big.NewInt(1e18)))
 		for idx, codeHash := range codeHashes {
 			if bytes.Equal(cfg.Key, identityset.Address(idx).Bytes()) {
@@ -162,4 +165,54 @@ func TestDelegatedSenderRejectValidator_AdmissionOnly(t *testing.T) {
 	ctx := protocol.WithBlockCtx(context.Background(), protocol.BlockCtx{BlockHeight: 1})
 	require.Equal(action.ErrInvalidAct, errors.Cause(ap.checkSelpWithoutState(ctx, fromDelegated)))
 	require.NoError(ap.Validate(ctx, fromDelegated))
+}
+
+func TestDelegatedSenderRejectValidator_EIP7851PermanentLockMessage(t *testing.T) {
+	require := require.New(t)
+	ctx := context.Background()
+	const lockedSender, eip7702Sender = 1, 3
+
+	lockedCode := append([]byte{0xef, 0x01, 0x01}, identityset.Address(5).Bytes()...)
+	lockedHash := hash.Hash256b(lockedCode)
+	eip7702Code := append([]byte{0xef, 0x01, 0x00}, identityset.Address(5).Bytes()...)
+	eip7702Hash := hash.Hash256b(eip7702Code)
+
+	sf := mock_chainmanager.NewMockStateReader(gomock.NewController(t))
+	sf.EXPECT().Height().Return(uint64(1), nil).AnyTimes()
+	sf.EXPECT().State(gomock.Any(), gomock.Any()).DoAndReturn(func(s interface{}, opts ...protocol.StateOption) (uint64, error) {
+		cfg := &protocol.StateConfig{}
+		for _, opt := range opts {
+			opt(cfg)
+		}
+		if cfg.Namespace == state.CodeKVNameSpace {
+			if bytes.Equal(cfg.Key, lockedHash[:]) {
+				*s.(*protocol.SerializableBytes) = lockedCode
+				return 1, nil
+			}
+			if bytes.Equal(cfg.Key, eip7702Hash[:]) {
+				*s.(*protocol.SerializableBytes) = eip7702Code
+				return 1, nil
+			}
+			return 0, state.ErrStateNotExist
+		}
+		acct := s.(*state.Account)
+		require.NoError(acct.AddBalance(big.NewInt(1e18)))
+		switch {
+		case bytes.Equal(cfg.Key, identityset.Address(lockedSender).Bytes()):
+			acct.CodeHash = lockedHash[:]
+		case bytes.Equal(cfg.Key, identityset.Address(eip7702Sender).Bytes()):
+			acct.CodeHash = eip7702Hash[:]
+		}
+		return 1, nil
+	}).AnyTimes()
+
+	v := NewDelegatedSenderRejectValidator(sf)
+
+	errLocked := v.Validate(ctx, signedTransferFrom(t, lockedSender))
+	require.Equal(action.ErrInvalidAct, errors.Cause(errLocked))
+	require.ErrorContains(errLocked, "0xef0101 permanent delegation lock")
+
+	err7702 := v.Validate(ctx, signedTransferFrom(t, eip7702Sender))
+	require.Equal(action.ErrInvalidAct, errors.Cause(err7702))
+	require.ErrorContains(err7702, "EIP-7702 delegation")
 }
