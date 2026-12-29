@@ -890,8 +890,8 @@ func TestFutureVoteDeliveredAfterDelayedRoundTransition(t *testing.T) {
 	require.Equal(t, sAcceptProposalEndorsement, m.fsm.CurrentState())
 }
 
-func TestDeferredEventWakesOnStateTransition(t *testing.T) {
-	t.Parallel()
+func newDeferredWakeFixture(t *testing.T) (*ConsensusFSM, *MockContext, *clock.Mock, *ConsensusEvent) {
+	t.Helper()
 	ctx := NewMockContext(gomock.NewController(t))
 	ctx.EXPECT().EventChanSize().Return(uint(4))
 	ctx.EXPECT().Logger().Return(log.Logger("consensus")).AnyTimes()
@@ -900,10 +900,7 @@ func TestDeferredEventWakesOnStateTransition(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, m.Stop(context.Background())) })
 
-	// Start in sAcceptBlockProposal.
 	require.NoError(t, m.fsm.Handle(&ConsensusEvent{eventType: BackdoorEvent, data: sAcceptBlockProposal}))
-
-	// Early proposal vote arrives before the block proposal; deferred for 10s.
 	voteEvt := NewConsensusEvent(eReceiveProposalEndorsement, "early-vote", 1, 0, clk.Now())
 	ctx.EXPECT().IsStaleEvent(voteEvt).Return(false)
 	ctx.EXPECT().IsFutureEvent(voteEvt).Return(false)
@@ -912,6 +909,12 @@ func TestDeferredEventWakesOnStateTransition(t *testing.T) {
 	require.NoError(t, m.handle(voteEvt))
 	require.Len(t, m.delayed, 1)
 	require.Empty(t, m.evtq)
+	return m, ctx, clk, voteEvt
+}
+
+func TestDeferredEventWakesOnStateTransition(t *testing.T) {
+	t.Parallel()
+	m, ctx, clk, voteEvt := newDeferredWakeFixture(t)
 
 	// Transition sAcceptBlockProposal -> sAcceptProposalEndorsement via valid block.
 	blkEvt := NewConsensusEvent(eReceiveBlock, "block-proposal", 1, 0, clk.Now())
@@ -935,24 +938,7 @@ func TestDeferredEventWakesOnStateTransition(t *testing.T) {
 
 func TestDeferredEventDoesNotWakeWithoutStateChange(t *testing.T) {
 	t.Parallel()
-	ctx := NewMockContext(gomock.NewController(t))
-	ctx.EXPECT().EventChanSize().Return(uint(4))
-	ctx.EXPECT().Logger().Return(log.Logger("consensus")).AnyTimes()
-	clk := clock.NewMock()
-	m, err := NewConsensusFSM(ctx, clk)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, m.Stop(context.Background())) })
-
-	require.NoError(t, m.fsm.Handle(&ConsensusEvent{eventType: BackdoorEvent, data: sAcceptBlockProposal}))
-
-	// Early proposal vote deferred for 10s.
-	voteEvt := NewConsensusEvent(eReceiveProposalEndorsement, "early-vote", 1, 0, clk.Now())
-	ctx.EXPECT().IsStaleEvent(voteEvt).Return(false)
-	ctx.EXPECT().IsFutureEvent(voteEvt).Return(false)
-	ctx.EXPECT().IsStaleUnmatchedEvent(voteEvt).Return(false)
-	ctx.EXPECT().UnmatchedEventInterval(uint64(1)).Return(10 * time.Second)
-	require.NoError(t, m.handle(voteEvt))
-	require.Len(t, m.delayed, 1)
+	m, ctx, clk, voteEvt := newDeferredWakeFixture(t)
 
 	// Invalid block keeps FSM in sAcceptBlockProposal (src == dst).
 	badBlkEvt := NewConsensusEvent(eReceiveBlock, "bad-block", 1, 0, clk.Now())
