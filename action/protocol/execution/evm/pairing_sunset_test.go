@@ -8,6 +8,7 @@ package evm
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"testing"
@@ -71,8 +72,15 @@ func TestDisablePairingPrecompiles(t *testing.T) {
 		r.Equal(v.addr, _pairingPrecompileAddrs[i], v.name)
 		r.True(IsPairingPrecompile(v.addr), v.name)
 	}
-	for _, a := range []byte{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x09, 0x0a, 0x12} {
-		r.False(IsPairingPrecompile(common.BytesToAddress([]byte{a})), a)
+	for i := 0; i <= 0xff; i++ {
+		addr := common.BytesToAddress([]byte{byte(i)})
+		r.Equal(containsAddr(_pairingPrecompileAddrs, addr), IsPairingPrecompile(addr), "byte=%#x", i)
+		nonZeroPrefix := addr
+		nonZeroPrefix[0] = 0x01
+		r.False(IsPairingPrecompile(nonZeroPrefix), "non-zero high byte=%#x", i)
+		nonZeroMid := addr
+		nonZeroMid[common.AddressLength-2] = 0x01
+		r.False(IsPairingPrecompile(nonZeroMid), "non-zero mid byte=%#x", i)
 	}
 	r.False(IsPairingPrecompile(_scryptAddress))
 
@@ -420,4 +428,126 @@ func TestTraceEVMPairingSunset(t *testing.T) {
 			r.Zero(gasLeft, v.name)
 		}
 	}
+}
+
+func TestPrecompileActiveAtHeight(t *testing.T) {
+	g := genesis.TestDefault()
+	g.GreenlandBlockHeight = 10
+	g.IcelandBlockHeight = 12
+	g.OkhotskBlockHeight = 14
+	g.RedseaBlockHeight = 16
+	// Place Vanuatu before Sumatra so heights 18..19 exercise the IsSumatra
+	// merge gate required by geth's ChainConfig.Rules for Cancun/KZG.
+	g.VanuatuBlockHeight = 18
+	g.SumatraBlockHeight = 20
+	g.YapBlockHeight = 30
+
+	bn254 := _pairingPrecompileAddrs[:3]
+	bls12381 := _pairingPrecompileAddrs[3:]
+	nonSunset := []common.Address{
+		common.BytesToAddress([]byte{0x01}),
+		common.BytesToAddress([]byte{0x05}),
+		common.BytesToAddress([]byte{0x09}),
+		common.BytesToAddress([]byte{0x12}),
+		_scryptAddress,
+	}
+
+	cases := []struct {
+		name      string
+		height    uint64
+		wantBN254 bool
+		wantKZG   bool
+		wantBLS   bool
+	}{
+		{"pre_greenland", 9, false, false, false},
+		{"greenland", 10, true, false, false},
+		{"pre_vanuatu", 17, true, false, false},
+		{"vanuatu_before_sumatra", 18, true, false, false},
+		{"pre_sumatra", 19, true, false, false},
+		{"sumatra_activates_cancun", 20, true, true, false},
+		{"pre_yap", 29, true, true, false},
+		{"yap", 30, true, true, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := require.New(t)
+			ctx := pairingSunsetCtx(g, tc.height)
+			chainCfg, err := NewChainConfig(ctx)
+			r.NoError(err)
+			blkCtx := protocol.MustGetBlockCtx(ctx)
+			rules := chainCfg.Rules(new(big.Int).SetUint64(tc.height), g.IsSumatra(tc.height), uint64(blkCtx.BlockTimeStamp.Unix()))
+			active := vm.ActivePrecompiles(rules)
+
+			for _, addr := range bn254 {
+				gotPairing, err := IsPairingPrecompileAtHeight(addr, g.Blockchain, tc.height)
+				r.NoError(err, addr.Hex())
+				r.Equal(tc.wantBN254, gotPairing, addr.Hex())
+				r.Equal(tc.wantBN254, containsAddr(active, addr), addr.Hex())
+				gotKZG, err := IsKZGPrecompileAtHeight(addr, g.Blockchain, tc.height)
+				r.NoError(err, addr.Hex())
+				r.False(gotKZG, addr.Hex())
+			}
+			gotKZG, err := IsKZGPrecompileAtHeight(kzgPrecompileAddr, g.Blockchain, tc.height)
+			r.NoError(err)
+			r.Equal(tc.wantKZG, gotKZG)
+			r.Equal(tc.wantKZG, containsAddr(active, kzgPrecompileAddr))
+			gotKZGPairing, err := IsPairingPrecompileAtHeight(kzgPrecompileAddr, g.Blockchain, tc.height)
+			r.NoError(err)
+			r.False(gotKZGPairing)
+
+			for _, addr := range bls12381 {
+				gotPairing, err := IsPairingPrecompileAtHeight(addr, g.Blockchain, tc.height)
+				r.NoError(err, addr.Hex())
+				r.Equal(tc.wantBLS, gotPairing, addr.Hex())
+				r.Equal(tc.wantBLS, containsAddr(active, addr), addr.Hex())
+				gotKZG, err := IsKZGPrecompileAtHeight(addr, g.Blockchain, tc.height)
+				r.NoError(err, addr.Hex())
+				r.False(gotKZG, addr.Hex())
+			}
+			for _, addr := range nonSunset {
+				gotPairing, err := IsPairingPrecompileAtHeight(addr, g.Blockchain, tc.height)
+				r.NoError(err, addr.Hex())
+				r.False(gotPairing, addr.Hex())
+				gotKZG, err := IsKZGPrecompileAtHeight(addr, g.Blockchain, tc.height)
+				r.NoError(err, addr.Hex())
+				r.False(gotKZG, addr.Hex())
+			}
+		})
+	}
+
+	t.Run("error_propagates_fail_closed", func(t *testing.T) {
+		r := require.New(t)
+		wantErr := errors.New("block time lookup failed")
+		active, err := precompileActiveAtHeightWithTime(kzgPrecompileAddr, g.Blockchain, 30, func(uint64) (*time.Time, error) {
+			return nil, wantErr
+		})
+		r.ErrorIs(err, wantErr)
+		r.False(active)
+	})
+
+	t.Run("non_sunset_address_zero_allocs", func(t *testing.T) {
+		r := require.New(t)
+		sysAddr := common.BytesToAddress(identityset.Address(28).Bytes())
+		allocs := testing.AllocsPerRun(100, func() {
+			p, err := IsPairingPrecompileAtHeight(sysAddr, g.Blockchain, 30)
+			if err != nil || p {
+				t.Fatal("unexpected pairing match")
+			}
+			k, err := IsKZGPrecompileAtHeight(sysAddr, g.Blockchain, 30)
+			if err != nil || k {
+				t.Fatal("unexpected kzg match")
+			}
+		})
+		r.Zero(allocs)
+	})
+}
+
+func containsAddr(addrs []common.Address, target common.Address) bool {
+	for _, a := range addrs {
+		if a == target {
+			return true
+		}
+	}
+	return false
 }
