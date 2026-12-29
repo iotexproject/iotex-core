@@ -815,6 +815,9 @@ func (core *coreService) readContract(
 	if err != nil {
 		return "", nil, simulationError(err)
 	}
+	if err := floorDataGasShortfall(g, height+1, elp, receipt); err != nil {
+		return "", nil, simulationError(err)
+	}
 	res := iotexapi.ReadContractResponse{
 		Data:    hex.EncodeToString(retval),
 		Receipt: receipt.ConvertToReceiptPb(),
@@ -823,6 +826,25 @@ func (core *coreService) readContract(
 		core.readCache.PutIfGeneration(key, d, generation)
 	}
 	return res.Data, res.Receipt, nil
+}
+
+// floorDataGasShortfall returns the error the EVM returned, before
+// SettleFloorDataGasShortfall, for a call whose gas limit is below its EIP-7623
+// data floor, if receipt is the failed receipt the EVM settles for such a call
+// at height from that flag on. The EVM checks the floor before it runs a call
+// once Prague (Yap) is active, so under it a failed receipt for a gas limit
+// below the floor can only be that one. A contract read keeps reporting it as
+// an error: such a call can never be sent (admission and block validation
+// refuse it), and callers of eth_call only take a revert for a failure.
+func floorDataGasShortfall(g genesis.Genesis, height uint64, elp action.Envelope, receipt *action.Receipt) error {
+	if receipt == nil || receipt.Status == uint64(iotextypes.ReceiptStatus_Success) || !g.IsYap(height) {
+		return nil
+	}
+	floor, err := action.FloorDataGas(elp.Data())
+	if err != nil || elp.Gas() >= floor {
+		return nil
+	}
+	return errors.Wrapf(action.ErrFloorDataGas, "have %d, want %d", elp.Gas(), floor)
 }
 
 // ReadState reads state on blockchain
