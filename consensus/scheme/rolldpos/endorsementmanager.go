@@ -476,6 +476,9 @@ func loadEndorsementManager(eManagerDB db.KVStore, deserializer *block.Deseriali
 }
 
 func (m *endorsementManager) PutEndorsementManagerToDB() error {
+	if s, ok := m.eManagerDB.(statusSkippingStore); ok && s.skipStatusPersistence() {
+		return nil
+	}
 	managerProto, err := m.toProto()
 	if err != nil {
 		return err
