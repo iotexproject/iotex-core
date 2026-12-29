@@ -1387,33 +1387,42 @@
     },
 
     getBenchmarks() {
+      const fallback = buildFallbackBenchmarks();
       if (mode === 'live' && liveBenchmarks && Array.isArray(liveBenchmarks.items) && liveBenchmarks.items.length > 0) {
+        const liveNormalized = liveBenchmarks.items.map((item) => {
+          const catRaw = String(item.category || item.type || '').toLowerCase();
+          const isCanary = catRaw.includes('canary') || catRaw.includes('red') || Boolean(item.isRedTeamTarget);
+          const isChain = catRaw.includes('chain') || catRaw.includes('subnet') || String(item.id || '').toLowerCase().startsWith('0x9');
+          const category = isCanary ? 'canary' : (isChain ? 'chain' : 'cipher');
+          return {
+            id: item.id,
+            name: item.name,
+            family: item.family || item.algFamily || '',
+            category,
+            categoryLabel: category === 'canary' ? 'Canary Target' : (category === 'chain' ? 'Consensus Chain' : 'Account Cipher'),
+            pkBytes: Number(item.pkBytes ?? item.pubKeyBytes ?? 32),
+            sigOrQcBytes: Number(item.sigOrQcBytes ?? item.qcBytes ?? item.sigBytes ?? 0),
+            verifierBinBytes: Number(item.verifierBinBytes ?? item.binBytes ?? 0),
+            measuredGas: Number(item.measuredGas ?? item.verifyGas ?? item.gas ?? 0),
+            survivedBlocks: Number(item.survivedBlocks ?? 0),
+            trophyToken: item.trophyToken || '—',
+            status: item.status || 'Active',
+            isChain,
+          };
+        });
+        const seen = new Set(liveNormalized.map((x) => String(x.id || '').toLowerCase()));
+        const merged = [...liveNormalized];
+        for (const refItem of fallback.items) {
+          if (!seen.has(String(refItem.id || '').toLowerCase())) {
+            merged.push(refItem);
+          }
+        }
         return {
           ecdsaBaseline: liveBenchmarks.ecdsaBaseline || BPQ.ecdsaBaseline,
-          items: liveBenchmarks.items.map((item) => {
-            const catRaw = String(item.category || item.type || '').toLowerCase();
-            const isCanary = catRaw.includes('canary') || catRaw.includes('red') || Boolean(item.isRedTeamTarget);
-            const isChain = catRaw.includes('chain') || catRaw.includes('subnet') || String(item.id || '').toLowerCase().startsWith('0x9');
-            const category = isCanary ? 'canary' : (isChain ? 'chain' : 'cipher');
-            return {
-              id: item.id,
-              name: item.name,
-              family: item.family || item.algFamily || '',
-              category,
-              categoryLabel: category === 'canary' ? 'Canary Target' : (category === 'chain' ? 'Consensus Chain' : 'Account Cipher'),
-              pkBytes: Number(item.pkBytes ?? item.pubKeyBytes ?? 32),
-              sigOrQcBytes: Number(item.sigOrQcBytes ?? item.qcBytes ?? item.sigBytes ?? 0),
-              verifierBinBytes: Number(item.verifierBinBytes ?? item.binBytes ?? 0),
-              measuredGas: Number(item.measuredGas ?? item.verifyGas ?? item.gas ?? 0),
-              survivedBlocks: Number(item.survivedBlocks ?? 0),
-              trophyToken: item.trophyToken || '—',
-              status: item.status || 'Active',
-              isChain,
-            };
-          }),
+          items: merged,
         };
       }
-      return buildFallbackBenchmarks();
+      return fallback;
     },
 
     async connect(customUrl) {
@@ -1868,23 +1877,28 @@
 
     getSuites() {
       if (mode === 'live' && liveSnapshot?.suites?.length) {
-        return liveSnapshot.suites;
+        const seen = new Set(liveSnapshot.suites.map((s) => String(s.id || '').toLowerCase()));
+        const extras = (globalThis.EPOCH0_SEED_SNAPSHOT?.suites || []).filter(
+          (s) => !seen.has(String(s.id || '').toLowerCase()) && ['0x8010', '0x8011', '0x0013'].includes(String(s.id || '').toLowerCase()),
+        );
+        return [...liveSnapshot.suites, ...extras];
       }
-      return state.suites;
+      return state.suites?.length ? state.suites : (globalThis.EPOCH0_SEED_SNAPSHOT?.suites || BPQ.suites);
     },
 
     getSubnets() {
       if (mode === 'live' && liveSnapshot?.subnets?.length) {
         return liveSnapshot.subnets;
       }
-      return BPQ.subnets;
+      return globalThis.EPOCH0_SEED_SNAPSHOT?.subnets || BPQ.subnets;
     },
 
     getActivity() {
-      if (mode === 'live' && liveSnapshot?.activity) {
+      if (mode === 'live' && Array.isArray(liveSnapshot?.activity) && liveSnapshot.activity.length > 0) {
         return liveSnapshot.activity;
       }
-      return state.txs.slice(0, 20);
+      const seedAct = globalThis.EPOCH0_SEED_SNAPSHOT?.activity || [];
+      return seedAct.length ? seedAct : state.txs.slice(0, 20);
     },
 
     getSuiteById(id) {

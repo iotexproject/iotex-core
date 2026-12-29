@@ -32,7 +32,7 @@
         <a href="#ciphers" data-route="ciphers">Red-Team</a>
         <a href="#benchmarks" data-route="benchmarks">Benchmarks</a>
         <a href="#wallet" data-route="wallet">Signer</a>
-        <a href="#mine" data-route="mine">Worker</a>
+        <a href="#mine" data-route="mine">ECC Faucet</a>
         <a href="#docs" data-route="docs">Docs</a>
         <a id="nav-block-explorer" href="https://explorer.bunkerpq.ai" target="_blank" rel="noopener">Explorer ↗</a>
       </nav>
@@ -81,12 +81,12 @@
               <code id="quick-term-cmd">curl -sLO https://bunkerpq.ai/api/targets/0x9005/attack.py &amp;&amp; python3 attack.py</code>
             </div>
             <div class="qt-footer">
-              <span id="quick-term-hint"># zero-dep Python · &lt;1s CPU · live 0x67000C verify + ready Proof-of-Kill</span>
+              <span id="quick-term-hint"># zero-dep Python · &lt;1s local CPU · triggers live on-chain quarantine</span>
             </div>
           </div>
 
           <div class="hero-links">
-            <a id="hero-attack-cta" class="btn-primary" href="#ciphers">Attack 0x9005 Live →</a>
+            <a id="hero-attack-cta" class="btn-primary" href="#ciphers?target=0x9005">Attack 0x9005 Live →</a>
             <a class="btn-secondary" href="#docs-connect">Connect a Chain</a>
             <a class="hero-quiet-link" href="https://github.com/iotexproject/iips/blob/master/iip-67.md" target="_blank" rel="noopener">IIP-67 Spec ↗</a>
             <a class="hero-quiet-link" href="https://github.com/iotexproject/bunkernet-sdk" target="_blank" rel="noopener">Chain SDK ↗</a>
@@ -290,6 +290,30 @@
         </div>
       </div>
 
+      <section id="redteam-spotlight" class="panel redteam-spotlight" aria-label="Quick Reproduce Active Canary">
+        <div class="spotlight-head">
+          <div>
+            <div class="kicker">ACTIVE WARM-UP CANARY · QUICK REPRODUCE &amp; COMMIT-REVEAL</div>
+            <h2 id="spotlight-title"><span class="mono">0x9005</span> · Canary-Trunc16-E2 <span class="rt-badge is-open">OPEN TARGET · 50 BPQ-5 TROPHY</span></h2>
+          </div>
+          <div class="spotlight-actions">
+            <a id="spotlight-bundle-link" class="btn-ghost-sm" href="https://bunkerpq.ai/api/targets/0x9005/bundle.json" target="_blank" rel="noopener">Challenge Params (.json) ↗</a>
+            <a id="spotlight-elf-link" class="btn-ghost-sm" href="https://bunkerpq.ai/api/targets/0x9005/verifier.bin" target="_blank" rel="noopener">Verifier RV64IM ELF (.bin) ↗</a>
+            <button id="spotlight-submit-btn" type="button" class="btn-primary btn-sm">Submit Break →</button>
+          </div>
+        </div>
+        <div class="spotlight-cmd-bar">
+          <span class="qt-prompt" aria-hidden="true">$</span>
+          <code id="spotlight-cmd">curl -sLO https://bunkerpq.ai/api/targets/0x9005/attack.py &amp;&amp; python3 attack.py</code>
+          <button type="button" class="qt-copy-btn" data-copy="spotlight-cmd">Copy</button>
+        </div>
+        <div class="spotlight-steps">
+          <div class="sp-step"><strong>Step 1 · Local Forge (&lt;1s CPU)</strong><span>Grind two conflicting 16-bit QCs &amp; dry-run live on <code>0x67000C</code> (168K gas).</span></div>
+          <div class="sp-step"><strong>Step 2 · Commit Hash</strong><span>Submit <code>keccak256(proof, salt)</code> on Chain 4691 to prevent mempool front-running.</span></div>
+          <div class="sp-step"><strong>Step 3 · Reveal &amp; Quarantine</strong><span>Reveal after 2 blocks to freeze escrow and mint <code>BPQ-5</code> Proof-of-Kill trophy.</span></div>
+        </div>
+      </section>
+
       <section class="ledger-section ledger-flush" aria-label="Red-Team Targets">
         <div class="ledger-toolbar">
           <div class="tab-strip" role="tablist" aria-label="Filter targets">
@@ -339,11 +363,17 @@
       <section class="ledger-section" aria-label="Benchmark Leaderboard">
         <div class="section-bar activity-bar">
           <h2>Leaderboard</h2>
-          <div class="filter-pills" role="tablist" aria-label="Filter benchmark schemes">
-            <button type="button" class="filter-pill active" role="tab" aria-selected="true" data-bench-filter="real">Real Schemes</button>
-            <button type="button" class="filter-pill" role="tab" aria-selected="false" data-bench-filter="chain">Consensus Chains</button>
-            <button type="button" class="filter-pill" role="tab" aria-selected="false" data-bench-filter="cipher">Account Ciphers</button>
-            <button type="button" class="filter-pill" role="tab" aria-selected="false" data-bench-filter="all">Include Canaries</button>
+          <div class="bench-bar-right">
+            <div class="filter-pills" role="tablist" aria-label="Filter benchmark schemes">
+              <button type="button" class="filter-pill active" role="tab" aria-selected="true" data-bench-filter="real">Real Schemes</button>
+              <button type="button" class="filter-pill" role="tab" aria-selected="false" data-bench-filter="chain">Consensus Chains</button>
+              <button type="button" class="filter-pill" role="tab" aria-selected="false" data-bench-filter="cipher">Account Ciphers</button>
+              <button type="button" class="filter-pill" role="tab" aria-selected="false" data-bench-filter="all">Include Canaries</button>
+            </div>
+            <div class="bench-export-btns">
+              <button type="button" id="bench-copy-md" class="btn-ghost-sm">Copy Markdown</button>
+              <button type="button" id="bench-copy-latex" class="btn-ghost-sm">Copy LaTeX</button>
+            </div>
           </div>
         </div>
         <div id="benchmark-table" class="table-frame"></div>
@@ -429,14 +459,22 @@
             <div class="field-block">
               <label for="wallet-cipher">Verification Cipher</label>
               <div class="input-split">
-                <select id="wallet-cipher"></select>
+                <select id="wallet-cipher">
+                  <option value="0x8000" selected>ABC-WOTS-w16 · Pure-Hash Winternitz (~2.1 KB sig · ~342K gas) [Browser Native]</option>
+                  <option value="0x8001">ML-DSA-44 (Dilithium2) · NIST Lattice (2.4 KB sig · ~2.48M gas)</option>
+                  <option value="0x8010">Falcon-512 · Compact Lattice (666 B sig · ~1.85M gas)</option>
+                  <option value="0x8011">ML-DSA-65 (Dilithium3) · NIST Lattice (3.3 KB sig · ~3.65M gas)</option>
+                  <option value="0x9001">CompactMQ-GF256 · Multivariate (2.2 KB QC · ~4.69M gas)</option>
+                </select>
                 <button id="switch-cipher" type="button" class="btn-secondary" hidden disabled>Switch Cipher</button>
               </div>
-              <p class="field-hint">ABC-WOTS-w16 signs directly in your browser and verifies on-chain in <code>0x67000C</code>. Non-browser schemes sign via <code>bunkernet-cli</code>.</p>
+              <p class="field-hint">Run an instant walletless dry-run trace below, or deploy a live EIP-1167 smart account verified inside <code>0x67000C</code>.</p>
             </div>
 
             <div class="btn-row" id="create-account-row">
-              <button id="create-account" type="button" class="btn-primary">Create Smart Account</button>
+              <button id="signer-dryrun-btn" type="button" class="btn-primary">Generate Ephemeral Key &amp; Dry-Run Trace</button>
+              <button id="create-account" type="button" class="btn-secondary">Create Live Smart Account</button>
+              <button id="signer-quick-drip-btn" type="button" class="btn-ghost-sm">+0.5 BPQ Quick Drip</button>
             </div>
 
             <div id="cli-signer-card" class="cli-signer-card" hidden>
@@ -1361,12 +1399,12 @@ go test -v -count=1 -timeout 2m ./e2etest \
       </div>
     </section>
 
-    <!-- 06. CURVE MINER & TEST GAS (#mine) -->
+    <!-- 06. ECC FAUCET & PoUW BREAKER (#mine) -->
     <section id="view-mine" class="view" hidden>
       <div class="subpage-header">
         <div>
-          <h1 class="subpage-title">PoUW Curve Miner</h1>
-          <p class="subpage-desc">Connect MetaMask or Rabby to mint zero-value BPQ test fuel via Proof-of-Useful-Work. Grab a 1-second browser drip for deployment gas, run multi-core WebWorkers, or launch <code>bunkernet-miner v0.2.0 --gpu</code> on CUDA GPUs across <code>ECC-48</code> through <code>secp128r1</code>. <a class="docs-inline-link" href="#docs-bpq">21M release curve &amp; math</a></p>
+          <h1 class="subpage-title">PoUW ECC Breaker &amp; BPQ Faucet</h1>
+          <p class="subpage-desc">Mint post-quantum BPQ test fuel by breaking reduced-bit classical elliptic curves (<code>ECC-48</code> → <code>secp128r1</code>) live via Pollard's rho collision search—demonstrating firsthand why classical ECC must retire. <a class="docs-inline-link" href="#docs-bpq">21M release curve &amp; math</a></p>
         </div>
       </div>
 
@@ -1504,7 +1542,7 @@ go test -v -count=1 -timeout 2m ./e2etest \
         <a href="#ciphers">Red-Team</a>
         <a href="#benchmarks">Benchmarks</a>
         <a href="#wallet">Signer</a>
-        <a href="#mine">Curve Miner</a>
+        <a href="#mine">ECC Faucet</a>
         <a href="#docs">Docs</a>
         <a id="footer-block-explorer" href="https://explorer.bunkerpq.ai" target="_blank" rel="noopener">Explorer ↗</a>
         <a href="https://github.com/iotexproject/iotex-core/tree/pqai" target="_blank" rel="noopener">Hub Core ↗</a>

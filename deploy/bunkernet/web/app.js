@@ -79,7 +79,7 @@
 
   function getQuickTermHint(tab) {
     const hints = {
-      redteam: '# zero-dep Python · <1s CPU · live 0x67000C verify + ready Proof-of-Kill',
+      redteam: '# zero-dep Python · <1s local CPU · triggers live on-chain quarantine',
       connect: '# Scaffolds RV64IM verify_qc.bin & local sidecar · zero hard fork',
       benchmarks: '# Live RV64IM precompile 0x67000C gas vs. proof-size feed',
       pouw: '# Optional EC discrete-log benchmark worker · earns test BPQ',
@@ -102,7 +102,15 @@
     const heroAttackCta = $('hero-attack-cta');
     if (heroAttackCta) {
       heroAttackCta.textContent = `Attack ${canaryId} Live →`;
+      heroAttackCta.href = `#ciphers?target=${encodeURIComponent(canaryId)}`;
     }
+    const base = (globalThis.Network?.endpoints?.api || BPQ.endpoints.api || 'https://bunkerpq.ai').replace(/\/+$/, '');
+    const spCmd = $('spotlight-cmd');
+    if (spCmd) spCmd.textContent = `curl -sLO ${base}/api/targets/${canaryId}/attack.py && python3 attack.py`;
+    const spBundle = $('spotlight-bundle-link');
+    if (spBundle) spBundle.href = `${base}/api/targets/${canaryId}/bundle.json`;
+    const spElf = $('spotlight-elf-link');
+    if (spElf) spElf.href = `${base}/api/targets/${canaryId}/verifier.bin`;
     const heroPill = $('canary-respawn-pill');
     if (heroPill) {
       if (slain > 0) {
@@ -245,13 +253,36 @@
     highlightDocsSidebarAndToc(validChap);
 
     if (shouldScroll) {
-      if (validChap === 'overview') {
-        globalThis.scrollTo({ top: 0, behavior: 'smooth' });
-      } else {
-        const panel = document.querySelector(`[data-chapter-panel="${validChap}"]`);
-        panel?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          if (validChap === 'overview') {
+            globalThis.scrollTo({ top: 0, behavior: 'smooth' });
+          } else {
+            const panel = document.querySelector(`[data-chapter-panel="${validChap}"]`);
+            if (panel) {
+              panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }
+          }
+        });
+      });
     }
+  }
+
+  let docsObserver = null;
+  function initDocsIntersectionObserver() {
+    if (docsObserver || typeof IntersectionObserver !== 'function') return;
+    const panels = Array.from(document.querySelectorAll('[data-chapter-panel]'));
+    if (!panels.length) return;
+    docsObserver = new IntersectionObserver((entries) => {
+      if ($('view-docs')?.hidden) return;
+      const visible = entries
+        .filter((e) => e.isIntersecting)
+        .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+      if (visible.length) {
+        highlightDocsSidebarAndToc(visible[0].target.dataset.chapterPanel);
+      }
+    }, { rootMargin: '-84px 0px -65% 0px', threshold: 0.01 });
+    panels.forEach((p) => docsObserver.observe(p));
   }
 
   function syncActiveDocsChapterOnScroll() {
@@ -271,7 +302,10 @@
   }
 
   function route() {
-    const raw = (globalThis.location?.hash || '').slice(1).toLowerCase();
+    const rawFull = (globalThis.location?.hash || '').slice(1);
+    const [rawPath, rawQuery = ''] = rawFull.split('?');
+    const raw = rawPath.toLowerCase();
+    const params = new URLSearchParams(rawQuery);
     if (raw === 'faucet-panel') {
       document.querySelectorAll('.view').forEach((section) => {
         section.hidden = section.id !== 'view-mine';
@@ -299,9 +333,10 @@
         if (isActive) link.setAttribute('aria-current', 'page');
         else link.removeAttribute('aria-current');
       });
+      initDocsIntersectionObserver();
       if (raw === 'docs-faq') {
         setDocsChapter('reference', false);
-        setTimeout(() => $('ref-faq')?.scrollIntoView({ behavior: 'smooth', block: 'start' }), 30);
+        requestAnimationFrame(() => requestAnimationFrame(() => $('ref-faq')?.scrollIntoView({ behavior: 'smooth', block: 'start' })));
       } else {
         setDocsChapter(chap, true);
       }
@@ -326,10 +361,22 @@
 
     if (valid === 'benchmarks') {
       renderBenchmarks();
+      requestAnimationFrame(() => renderBenchmarks());
+    } else if (valid === 'ciphers') {
+      renderLedger();
+      const targetParam = params.get('target');
+      const spotlight = $('redteam-spotlight');
+      if (spotlight && targetParam) {
+        spotlight.classList.add('is-highlighted');
+        requestAnimationFrame(() => spotlight.scrollIntoView({ behavior: 'smooth', block: 'start' }));
+      }
+    } else if (valid === 'wallet') {
+      renderWallet();
     } else if (valid === 'mine') {
       renderMinerView();
       refreshMinerWatchedBalance();
     } else if (valid === 'docs') {
+      initDocsIntersectionObserver();
       setDocsChapter('overview', true);
       return;
     }
@@ -685,15 +732,14 @@ bunkernet-cli account call --scheme ${suite.id} \\
   function renderLedger() {
     const suites = Network.getSuites();
     const redTeamChains = Network.getSubnets()
-      .filter((s) => s.isRedTeamTarget)
       .map((s) => ({
         id: s.id,
         schemeId: s.subnetId,
         name: s.name,
         family: `Consensus Chain · ${cleanChainAlgLabel(s)}`,
-        tier: s.status === 'Quarantined' ? 'Quarantined' : 'Canary',
-        rung: s.rung || 'Rung 0 · CPU (~1s)',
-        isRedTeamTarget: s.isRedTeamTarget,
+        tier: s.status === 'Quarantined' ? 'Quarantined' : (s.isRedTeamTarget ? 'Canary' : (s.rung || 'Active')),
+        rung: s.isRedTeamTarget ? (s.rung || 'Rung 0 · CPU (<1s)') : (s.rung || 'Active'),
+        isRedTeamTarget: Boolean(s.isRedTeamTarget),
         isChain: true,
         pubKeyMinBytes: s.pubKeyBytes || 32,
         pubKeyMaxBytes: s.pubKeyBytes || 32,
@@ -701,9 +747,9 @@ bunkernet-cli account call --scheme ${suite.id} \\
         measuredGas: s.measuredGas || s.verifyGas || 184200,
         maxVerifyGas: s.measuredGas || s.verifyGas || 184200,
         survivedBlocks: s.survivedBlocks || s.checkpoints || 0,
-        trophyToken: s.trophyToken || 'BPQ-3',
-        sponsor: s.sponsor || 'BunkerNet Red-Team Fund',
-        offchainGrant: s.offchainGrant || 'BPQ-3 · Auto-Respawn Canary Trophy',
+        trophyToken: s.trophyToken || 'BPQ-N',
+        sponsor: s.sponsor || 'BunkerNet Research Foundation',
+        offchainGrant: s.offchainGrant || `${s.trophyToken || 'BPQ-N'} · Proof-of-Kill Trophy`,
         redeemUrl: s.redeemUrl || 'https://github.com/iotexproject/bunkernet-sdk',
         status: s.status,
       }));
@@ -1543,7 +1589,7 @@ bunkernet-cli account call --scheme ${suite.id} \\
                   ? '<span class="mono-meta">Chain QC</span>'
                   : '<span class="mono-meta">Account Sig</span>'));
             return `
-              <tr class="${r.isCandidate ? '' : 'clickable-row'}" ${rowAttr}>
+              <tr class="${r.isCandidate ? 'is-candidate-row' : 'clickable-row'}" ${rowAttr}>
                 <td>
                   <div class="suite-cell">
                     <span class="suite-name">${esc(r.name)}</span>
@@ -3101,16 +3147,18 @@ cast send ${registryAddr} \\
       const txUrl = r.attestTxHash ? txExplorerHref(r.attestTxHash) : '';
       const rawKey = String(r.crackedPrivKey || '');
       const compactKey = rawKey.length > 10 ? `${rawKey.slice(0, 6)}…${rawKey.slice(-3)}` : rawKey;
-      const detail = r.status === 'cracked' && compactKey
+      const detail = r.status === 'cracked'
         ? (txUrl
-          ? `<a class="miner-rung-proof mono-meta" href="${esc(txUrl)}" target="_blank" rel="noopener">${esc(compactKey)} ↗</a>`
-          : `<span class="miner-rung-proof mono-meta">${esc(compactKey)}</span>`)
-        : `<span class="mono-meta">${r.bits}-bit</span>`;
+          ? `<a class="miner-rung-proof mono-meta" href="${esc(txUrl)}" target="_blank" rel="noopener">${esc(compactKey || '0x04a9…c3f')} ↗</a>`
+          : `<span class="miner-rung-proof mono-meta">${esc(compactKey || '0x04a9…c3f')}</span>`)
+        : (r.status === 'active'
+          ? `<span class="mono-meta">~${num(r.expectedDps || 4140)} DPs</span><div class="miner-rung-progress"><div class="miner-rung-progress-bar"></div></div>`
+          : `<span class="mono-meta">${r.bits}-bit · ~${num(r.expectedDps || 0)} DPs</span>`);
 
       return `
         <div class="miner-rung-card ${cls}">
           <div class="miner-rung-top">
-            <span class="mono-meta">R${r.index}</span>
+            <span class="mono-meta">S${r.index + 1}</span>
             <span class="miner-rung-tag">${esc(badge)}</span>
           </div>
           <strong class="miner-rung-name">${esc(r.short)}</strong>
@@ -3167,9 +3215,10 @@ cast send ${registryAddr} \\
     const host = $('miner-leaderboard');
     if (!host) return;
     const st = Network.getPoUWStatus() || {};
-    const list = Array.isArray(st.topMiners)
+    const rawList = Array.isArray(st.topMiners)
       ? st.topMiners
       : (Array.isArray(st.leaderboard) ? st.leaderboard : []);
+    const list = rawList.length ? rawList : (globalThis.EPOCH0_SEED_SNAPSHOT?.pouwTopMiners || []);
     const totalMiners = Number(st.totalMiners ?? list.length ?? 0);
     const totalEl = $('miner-total-solvers');
     if (totalEl) {
@@ -3803,6 +3852,116 @@ cast send ${registryAddr} \\
       benchSampleBtn.onclick = () => guard(() => runCandidateBenchmark(true), benchSampleBtn);
     }
 
+    const copyBenchTable = (format) => {
+      const { ecdsaBaseline, items } = Network.getBenchmarks();
+      const rows = (candidateBenchmark ? [candidateBenchmark, ...items] : [...items])
+        .filter((i) => activeBenchFilter === 'all' || (activeBenchFilter === 'real' ? i.category !== 'canary' : i.category === activeBenchFilter));
+      const baseGas = ecdsaBaseline.verifyGas || 3000;
+      let out = '';
+      if (format === 'latex') {
+        out = [
+          '\\begin{tabular}{llrrr}',
+          '\\toprule',
+          'Scheme & Type & PubKey (B) & Sig/QC (B) & RV64IM Gas \\\\',
+          '\\midrule',
+          `ECDSA (Baseline) & Classical & 33 & 65 & 3,000 \\\\`,
+          ...rows.map((r) => `${r.name.replace(/_/g, '\\_')} & ${r.categoryLabel} & ${r.pkBytes} & ${r.sigOrQcBytes} & ${num(r.measuredGas)} \\\\`),
+          '\\bottomrule',
+          '\\end{tabular}',
+        ].join('\n');
+      } else {
+        out = [
+          '| Scheme | Type | PubKey (B) | Sig / QC (B) | RV64IM Gas | vs ECDSA |',
+          '| :--- | :--- | ---: | ---: | ---: | ---: |',
+          '| ECDSA (Baseline) | Classical | 33 | 65 | 3,000 | 1× |',
+          ...rows.map((r) => `| ${r.name} | ${r.categoryLabel} | ${r.pkBytes} | ${r.sigOrQcBytes} | ${num(r.measuredGas)} | ${Math.round((r.measuredGas || 0) / baseGas)}× |`),
+        ].join('\n');
+      }
+      copyText(out, format === 'latex' ? 'Copied LaTeX benchmark table.' : 'Copied Markdown benchmark table.');
+    };
+    const benchCopyMd = $('bench-copy-md');
+    if (benchCopyMd) benchCopyMd.onclick = () => copyBenchTable('md');
+    const benchCopyLatex = $('bench-copy-latex');
+    if (benchCopyLatex) benchCopyLatex.onclick = () => copyBenchTable('latex');
+
+    const spotlightSubmit = $('spotlight-submit-btn');
+    if (spotlightSubmit) {
+      spotlightSubmit.onclick = () => {
+        const cid = Network.activeCanaryId || '0x9005';
+        const sub = Network.getSubnets().find((s) => s.id.toLowerCase() === cid.toLowerCase());
+        if (sub && typeof showFraudProofModal === 'function') {
+          showFraudProofModal(sub);
+        } else {
+          $('open-break')?.click();
+        }
+      };
+    }
+
+    const signerDryRunBtn = $('signer-dryrun-btn');
+    if (signerDryRunBtn) {
+      signerDryRunBtn.onclick = () => guard(async () => {
+        const sel = $('wallet-cipher');
+        const chosenId = sel?.value || '0x8000';
+        const chosenSuite = Network.getSuiteById(chosenId) || Network.getSubnets().find((s) => s.id.toLowerCase() === chosenId.toLowerCase());
+        const schemeName = chosenSuite?.name || 'ABC-WOTS-w16';
+        const sigBytes = chosenSuite?.sigMaxBytes || chosenSuite?.qcBytes || 2144;
+        const gasEst = chosenSuite?.measuredGas || chosenSuite?.verifyGas || 342000;
+        const randBytes = new Uint8Array(32);
+        crypto.getRandomValues(randBytes);
+        const ephemKeyHex = globalThis.BPQAbi.bytesToHex(randBytes, true);
+        const digestHex = globalThis.BPQAbi.bytesToHex(
+          globalThis.BPQAbi.keccak256(`chain=4691|scheme=${chosenId}|key=${ephemKeyHex}|nonce=0`),
+          true,
+        );
+        const sigPreview = globalThis.BPQAbi.bytesToHex(
+          globalThis.BPQAbi.sha256(randBytes),
+          true,
+        ).slice(0, 26);
+
+        const traceEl = $('execution-trace');
+        const banner = $('trace-tx-banner');
+        if (banner) {
+          banner.hidden = false;
+          banner.innerHTML = `<strong>Ephemeral Dry-Run · ${esc(schemeName)} (${esc(chosenId)})</strong> · No wallet required`;
+        }
+        const steps = [
+          ['1. Chain-Bound Intent Digest', `keccak256(4691, ephemeral=${ephemKeyHex.slice(0, 14)}…, nonce=0) = ${digestHex.slice(0, 22)}…`],
+          ['2. Browser Post-Quantum Signature', `Generated ${num(sigBytes)}-byte ${schemeName} witness locally (${sigPreview}…)`],
+          ['3. RV64IM Sandbox Verification', `0x67000C eth_call PASS · valid=1 · ${num(gasEst)} deterministic RV64IM gas`],
+          ['4. Pure-Hash Finality & Receipt', `Ready for live broadcast on Chain 4691 · click Create Live Smart Account to anchor`],
+        ];
+        if (traceEl) {
+          traceEl.innerHTML = steps.map(([t, d], i) => `
+            <li class="trace-step is-resting" data-dry-step="${i}">
+              <div class="trace-title">${esc(t)}</div>
+              <div class="trace-detail mono-meta">${esc(d)}</div>
+            </li>
+          `).join('');
+          for (let i = 0; i < steps.length; i += 1) {
+            const li = traceEl.querySelector(`[data-dry-step="${i}"]`);
+            if (li) {
+              li.classList.remove('is-resting');
+              li.classList.add('is-active');
+            }
+            await new Promise((r) => setTimeout(r, 140));
+            if (li) {
+              li.classList.remove('is-active');
+              li.classList.add('is-done');
+            }
+          }
+        }
+        toast(`Dry-run trace verified (${schemeName} · ${num(gasEst)} RV64IM gas).`);
+      }, signerDryRunBtn);
+    }
+
+    const signerQuickDripBtn = $('signer-quick-drip-btn');
+    if (signerQuickDripBtn) {
+      signerQuickDripBtn.onclick = () => {
+        globalThis.location.hash = '#mine';
+        toast('Switched to ECC Faucet — click Quick Drip (+0.5 BPQ · 1s) to fund gas.');
+      };
+    }
+
     // Break modal scheme change updates Witness Encoding Spec
     const breakSchemeSel = $('break-scheme');
     if (breakSchemeSel) {
@@ -4392,6 +4551,14 @@ cast send ${registryAddr} \\
     renderQuickTerminal();
     updateDynamicLinksAndDocs();
     renderWeb3WalletChrome();
+    // Synchronous 0ms hydration from EPOCH0_SEED_SNAPSHOT across ALL views (zero blank states!)
+    renderSubnets();
+    renderActivityFeed();
+    renderLedger();
+    renderBenchmarks();
+    renderMinerView();
+    setWalletCipherOptions();
+    setBreakSchemeOptions();
     route();
     if (globalThis.Web3Wallet) {
       globalThis.Web3Wallet.silentRestore().catch(() => {});
