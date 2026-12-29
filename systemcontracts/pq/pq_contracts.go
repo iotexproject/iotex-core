@@ -20,8 +20,13 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi"
 )
 
-// Canonical EIP-2470 Deterministic Deployment Proxy parameters and resulting
+// Canonical Arachnid deterministic deployment proxy parameters and resulting
 // Mainnet/Testnet CREATE2 addresses (IIP-64 §10.1, salt = bytes32(0)).
+//
+// In IoTeXPQAccount, setting lockHybridPolicy (isHybridRequired) holds
+// monotonically while the Core Hash Anchor algorithm (secondaryAlgID) stays
+// enabled in the governance oracle at 0x64000c, permitting grace-period
+// downgradeToSingleKey migration only if governance disables secondaryAlgID.
 const (
 	CanonicalCreate2Deployer     = "0x4e59b44847b379578588920cA78FbF26c0B4956C"
 	CanonicalCreate2Salt         = "0x0000000000000000000000000000000000000000000000000000000000000000"

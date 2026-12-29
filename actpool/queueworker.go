@@ -464,7 +464,7 @@ func (worker *queueWorker) resetWithSharedCache(ctx context.Context, baseFeeChan
 		act    *action.SealedEnvelope
 		hash   hash.Hash256
 		urgent bool
-		tier   int // 0=needsReval, 1=watched state changed, 2=blockDep-only
+		tier   int // 0=watched state changed, 1=postponed needsReval, 2=blockDep-only
 	}
 	var allFrames []frameCandidate
 
@@ -601,17 +601,18 @@ func (worker *queueWorker) resetWithSharedCache(ctx context.Context, baseFeeChan
 		if worker.ap.frameEval != nil {
 			if dirty, tier := frameRevalTier(worker.ap, cand.hash, height, currentFP); dirty {
 				cand.tier = tier
-				cand.urgent = tier <= 1
+				cand.urgent = tier == 0
 				dirtyFrames = append(dirtyFrames, cand)
 			}
 		}
 	}
 
 	// Priority + fair round-robin scheduling across payers and senders:
-	//   Tier 0 (postponed needsReval) -> Tier 1 (watched state actually changed)
+	//   Tier 0 (watched readAccounts state actually changed)
+	//   -> Tier 1 (postponed needsReval from an earlier budget cutoff)
 	//   -> Tier 2 (periodic blockDep-only rechecks).
-	// This prevents slow valid blockDep transactions from delaying eviction of an
-	// invalidated transaction across dozens of blocks.
+	// Putting concrete watched-state changes in Tier 0 ahead of postponed slow
+	// transactions ensures invalidated transactions are evicted immediately.
 	if len(dirtyFrames) > 0 && worker.ap.frameEval != nil {
 		var ordered []frameCandidate
 		var startIdx int
@@ -819,14 +820,17 @@ func evictBlobActs(queue ActQueue) []*action.SealedEnvelope {
 
 func frameRevalTier(ap *actPool, h hash.Hash256, height uint64, currentFP func(string) (accountStateFingerprint, bool)) (bool, int) {
 	res, ok := ap.framePayerReservationByHash(h)
-	if !ok || len(res.watched) == 0 || res.needsReval {
+	if !ok || len(res.watched) == 0 {
 		return true, 0
 	}
 	for addrStr, prev := range res.watched {
 		cur, ok := currentFP(addrStr)
 		if !ok || !prev.equal(cur) {
-			return true, 1
+			return true, 0
 		}
+	}
+	if res.needsReval {
+		return true, 1
 	}
 	if res.blockDep && height > res.validatedHeight {
 		return true, 2
@@ -871,7 +875,6 @@ func evictFromNonceUp(queue ActQueue, minNonce uint64) []*action.SealedEnvelope 
 // PendingActions returns all accepted actions
 func (worker *queueWorker) PendingActions(ctx context.Context) []*pendingActions {
 	actionArr := make([]*pendingActions, 0)
-	height := worker.ap.getBlockHeight(ctx)
 
 	// Range reorders the account priority queue and the callback updates
 	// account queues, so this needs the write lock.
@@ -885,17 +888,6 @@ func (worker *queueWorker) PendingActions(ctx context.Context) []*pendingActions
 		acts := queue.UpdateQueue()
 		worker.ap.removeInvalidActs(acts)
 		pd := queue.PendingActs(ctx)
-		if len(pd) == 0 {
-			return
-		}
-		// Truncate any prefix starting at a FrameTx whose gas payer is currently
-		// in mint-failure cooldown so cooled-down payers cannot waste mint CPU.
-		for i, act := range pd {
-			if act.TxType() == action.FrameTxType && worker.ap.IsFrameTxPayerCoolingDown(act, height) {
-				pd = pd[:i]
-				break
-			}
-		}
 		if len(pd) == 0 {
 			return
 		}

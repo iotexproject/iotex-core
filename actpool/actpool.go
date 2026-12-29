@@ -11,6 +11,8 @@ import (
 	"encoding/hex"
 	"math/big"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -39,7 +41,21 @@ import (
 const (
 	// TODO: move to config
 	_numWorker = 16
+
+	// _frameTxStrikeDecayBlocks is the number of quiet blocks after which an
+	// entity's mint-time FrameTx verification failure strike counter decays by 1.
+	_frameTxStrikeDecayBlocks = uint64(16)
+
+	// _maxFrameTxStrikeEntries bounds the size of frameEntityStrikes so Sybil
+	// senders cannot grow the strike table without bound.
+	_maxFrameTxStrikeEntries = 1024
 )
+
+type frameEntityStrike struct {
+	strikes        uint64
+	lastFailHeight uint64
+	cooldownUntil  uint64
+}
 
 var (
 	_actpoolMtc = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -213,8 +229,7 @@ type actPool struct {
 	framePayerGappedCount map[string]int
 	gappedFrameCount      int
 	externalSponsorSpent  map[string]*big.Int
-	payerCooldownUntil    map[string]uint64
-	payerFailStrikes      map[string]uint64
+	frameEntityStrikes    map[string]frameEntityStrike
 	nextBaseFee           func() *big.Int
 	lastBaseFee           *big.Int
 	frameEval             frameTxAdmissionEvaluator
@@ -261,8 +276,7 @@ func NewActPool(g genesis.Genesis, sf protocol.StateReader, cfg Config, opts ...
 		framePayerExecCount:   make(map[string]int),
 		framePayerGappedCount: make(map[string]int),
 		externalSponsorSpent:  make(map[string]*big.Int),
-		payerCooldownUntil:    make(map[string]uint64),
-		payerFailStrikes:      make(map[string]uint64),
+		frameEntityStrikes:    make(map[string]frameEntityStrike),
 		jobQueue:              make([]chan workerJob, _numWorker),
 		worker:                make([]*queueWorker, _numWorker),
 	}
@@ -1015,31 +1029,196 @@ func (ap *actPool) setFrameGappedStatus(h hash.Hash256, gapped bool) {
 	ap.framePayerByHash[h] = res
 }
 
-func (ap *actPool) pruneExpiredPayerCooldowns(height uint64) {
-	ap.gasMu.Lock()
-	defer ap.gasMu.Unlock()
-	for payer, until := range ap.payerCooldownUntil {
-		if height > until {
-			delete(ap.payerCooldownUntil, payer)
-			// Decay strike counter once a payer completes its cooldown plus an extra window.
-			if height > until+16 {
-				delete(ap.payerFailStrikes, payer)
+func parseFailedFrameIndex(msg, marker string) (int, bool) {
+	pos := strings.Index(msg, marker)
+	if pos < 0 {
+		return 0, false
+	}
+	rest := msg[pos+len(marker):]
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0, false
+	}
+	idx, err := strconv.Atoi(rest[:end])
+	if err != nil {
+		return 0, false
+	}
+	return idx, true
+}
+
+func attributeFrameTxFailure(ftx *types.FrameTx, knownPayer address.Address, err error) bool {
+	if ftx == nil || knownPayer == nil || err == nil {
+		return false
+	}
+	payerEth := common.BytesToAddress(knownPayer.Bytes())
+	if payerEth == (common.Address{}) || payerEth == ftx.Sender {
+		return false
+	}
+	msg := err.Error()
+	if idx, ok := parseFailedFrameIndex(msg, "proof frame "); ok {
+		if idx >= 0 && idx < len(ftx.Frames) {
+			return ftx.Frames[idx].Mode != types.ModeProof && ftx.Frames[idx].ResolvedTarget(ftx.Sender) == payerEth
+		}
+		return false
+	}
+	if idx, ok := parseFailedFrameIndex(msg, "VERIFY frame "); ok {
+		if idx >= 0 && idx < len(ftx.Frames) {
+			return ftx.Frames[idx].ResolvedTarget(ftx.Sender) == payerEth
+		}
+		return false
+	}
+	if strings.Contains(msg, "no frame approved gas payment") {
+		payerHasPaymentFrame := false
+		senderHasPaymentFrame := false
+		for i := range ftx.Frames {
+			if ftx.Frames[i].Flags&types.ApprovePayment == 0 {
+				continue
+			}
+			t := ftx.Frames[i].ResolvedTarget(ftx.Sender)
+			if t == payerEth {
+				payerHasPaymentFrame = true
+			}
+			if t == ftx.Sender {
+				senderHasPaymentFrame = true
+			}
+		}
+		return payerHasPaymentFrame && !senderHasPaymentFrame
+	}
+	return false
+}
+
+// AttributeFrameTxFailure reports whether a mint-time FrameTx failure was caused
+// by a third-party gas payer's own VERIFY/payment frame rather than the sender.
+func AttributeFrameTxFailure(ftx *types.FrameTx, knownPayer address.Address, err error) bool {
+	return attributeFrameTxFailure(ftx, knownPayer, err)
+}
+
+func (ap *actPool) effectiveEntityStrikeLocked(entity string, currentHeight uint64) (frameEntityStrike, bool) {
+	st, ok := ap.frameEntityStrikes[entity]
+	if !ok {
+		return frameEntityStrike{}, false
+	}
+	if currentHeight > st.lastFailHeight && _frameTxStrikeDecayBlocks > 0 {
+		decayed := (currentHeight - st.lastFailHeight) / _frameTxStrikeDecayBlocks
+		if decayed > 0 {
+			if decayed >= st.strikes {
+				st.strikes = 0
+			} else {
+				st.strikes -= decayed
+				st.lastFailHeight += decayed * _frameTxStrikeDecayBlocks
 			}
 		}
 	}
+	if st.strikes == 0 && currentHeight > st.cooldownUntil {
+		delete(ap.frameEntityStrikes, entity)
+		return frameEntityStrike{}, false
+	}
+	ap.frameEntityStrikes[entity] = st
+	return st, true
 }
 
-func (ap *actPool) isPayerCoolingDownLocked(payer string, height uint64) bool {
-	if payer == "" {
+func (ap *actPool) pruneExpiredPayerCooldowns(height uint64) {
+	ap.gasMu.Lock()
+	defer ap.gasMu.Unlock()
+	for entity := range ap.frameEntityStrikes {
+		ap.effectiveEntityStrikeLocked(entity, height)
+	}
+}
+
+func (ap *actPool) isEntityCoolingDownLocked(entity string, height uint64) bool {
+	if entity == "" {
 		return false
 	}
-	until, ok := ap.payerCooldownUntil[payer]
-	return ok && height <= until
+	st, ok := ap.effectiveEntityStrikeLocked(entity, height)
+	return ok && height <= st.cooldownUntil
+}
+
+func (ap *actPool) recordEntityStrikeLocked(entity string, height uint64) {
+	if entity == "" {
+		return
+	}
+	st, exists := ap.effectiveEntityStrikeLocked(entity, height)
+	if !exists && len(ap.frameEntityStrikes) >= _maxFrameTxStrikeEntries {
+		// Prune any decayed entries at height first, then evict the entry with
+		// the smallest cooldownUntil / oldest lastFailHeight.
+		for k := range ap.frameEntityStrikes {
+			ap.effectiveEntityStrikeLocked(k, height)
+		}
+		if len(ap.frameEntityStrikes) >= _maxFrameTxStrikeEntries {
+			var victim string
+			var victimSt frameEntityStrike
+			first := true
+			for k, v := range ap.frameEntityStrikes {
+				if first ||
+					v.cooldownUntil < victimSt.cooldownUntil ||
+					(v.cooldownUntil == victimSt.cooldownUntil && v.lastFailHeight < victimSt.lastFailHeight) ||
+					(v.cooldownUntil == victimSt.cooldownUntil && v.lastFailHeight == victimSt.lastFailHeight && k < victim) {
+					victim = k
+					victimSt = v
+					first = false
+				}
+			}
+			if !first {
+				delete(ap.frameEntityStrikes, victim)
+			}
+		}
+	}
+	strikes := st.strikes + 1
+	shift := strikes - 1
+	if shift > 4 {
+		shift = 4
+	}
+	ap.frameEntityStrikes[entity] = frameEntityStrike{
+		strikes:        strikes,
+		lastFailHeight: height,
+		cooldownUntil:  height + (uint64(1) << shift),
+	}
+}
+
+// FrameTxPayer returns the authenticated (or unambiguous single-target) gas
+// payer recorded for a pooled FrameTx, or nil if unknown.
+func (ap *actPool) FrameTxPayer(act *action.SealedEnvelope) address.Address {
+	if act == nil || act.TxType() != action.FrameTxType {
+		return nil
+	}
+	if h, err := act.Hash(); err == nil {
+		ap.gasMu.Lock()
+		res, ok := ap.framePayerByHash[h]
+		ap.gasMu.Unlock()
+		if ok && res.payer != "" {
+			if addr, aerr := address.FromString(res.payer); aerr == nil {
+				return addr
+			}
+		}
+	}
+	if targets, selfAllowed, err := frameTxPaymentTargets(act); err == nil && len(targets) == 1 && !selfAllowed {
+		if addr, aerr := address.FromBytes(targets[0].Bytes()); aerr == nil {
+			return addr
+		}
+	}
+	return act.SenderAddress()
+}
+
+// FrameTxStrikes returns the current (decay-adjusted) strike count for addr at height.
+func (ap *actPool) FrameTxStrikes(addr address.Address, height uint64) uint64 {
+	if addr == nil {
+		return 0
+	}
+	ap.gasMu.Lock()
+	defer ap.gasMu.Unlock()
+	st, ok := ap.effectiveEntityStrikeLocked(addr.String(), height)
+	if !ok {
+		return 0
+	}
+	return st.strikes
 }
 
 // IsFrameTxPayerCoolingDown reports whether act is a Type 0x06 FrameTx whose
-// authenticated gas payer is currently throttled after failing verification
-// during block building.
+// blamed entity (sender or authenticated gas payer) is currently in mint-failure
+// cooldown and should be demoted behind normal priority transactions.
 func (ap *actPool) IsFrameTxPayerCoolingDown(act *action.SealedEnvelope, height uint64) bool {
 	if act == nil || act.TxType() != action.FrameTxType {
 		return false
@@ -1050,41 +1229,73 @@ func (ap *actPool) IsFrameTxPayerCoolingDown(act *action.SealedEnvelope, height 
 	}
 	ap.gasMu.Lock()
 	defer ap.gasMu.Unlock()
-	res, ok := ap.framePayerByHash[h]
-	if !ok {
-		return false
+	if sender := act.SenderAddress(); sender != nil && ap.isEntityCoolingDownLocked(sender.String(), height) {
+		return true
 	}
-	return ap.isPayerCoolingDownLocked(res.payer, height)
+	if res, ok := ap.framePayerByHash[h]; ok && res.payer != "" {
+		return ap.isEntityCoolingDownLocked(res.payer, height)
+	}
+	if targets, selfAllowed, terr := frameTxPaymentTargets(act); terr == nil && len(targets) == 1 && !selfAllowed {
+		if pAddr, aerr := address.FromBytes(targets[0].Bytes()); aerr == nil {
+			return ap.isEntityCoolingDownLocked(pAddr.String(), height)
+		}
+	}
+	return false
 }
 
 // ReportFrameTxMintFailure evicts a FrameTx that failed verification at block
-// build time without paying fees and applies exponential block-level cooldown
-// backoff (1, 2, 4, 8, 16 blocks) to its gas payer.
+// build time without cause metadata, attributing the strike to its sender.
 func (ap *actPool) ReportFrameTxMintFailure(act *action.SealedEnvelope, height uint64) {
+	ap.ReportFrameTxMintFailureWithCause(act, height, nil, false)
+}
+
+// ReportFrameTxMintFailureWithCause evicts a FrameTx that failed verification at
+// block build time without paying fees, attributes the failure specifically to
+// the responsible entity (sender vs third-party payer), and applies exponential
+// priority-demotion cooldown backoff (1, 2, 4, 8, 16 blocks). If skippedSlot is
+// true and the prefix depended on block environment (e.g. TIMESTAMP expiry), a
+// third-party payer is not penalized with a strike.
+func (ap *actPool) ReportFrameTxMintFailureWithCause(act *action.SealedEnvelope, height uint64, cause error, skippedSlot bool) bool {
 	if act == nil || act.TxType() != action.FrameTxType {
-		return
+		return false
 	}
-	payer := ""
+	var (
+		knownPayer address.Address
+		blockDep   bool
+		ftx        *types.FrameTx
+	)
+	if ethTx, err := act.ToEthTx(); err == nil {
+		ftx, _ = ethTx.FrameTxData()
+	}
 	if h, err := act.Hash(); err == nil {
 		ap.gasMu.Lock()
 		if res, ok := ap.framePayerByHash[h]; ok {
-			payer = res.payer
-		}
-		if payer == "" && act.SenderAddress() != nil {
-			payer = act.SenderAddress().String()
-		}
-		if payer != "" {
-			strikes := ap.payerFailStrikes[payer] + 1
-			ap.payerFailStrikes[payer] = strikes
-			shift := strikes - 1
-			if shift > 4 {
-				shift = 4
+			blockDep = res.blockDep
+			if res.payer != "" {
+				knownPayer, _ = address.FromString(res.payer)
 			}
-			ap.payerCooldownUntil[payer] = height + (uint64(1) << shift)
 		}
 		ap.gasMu.Unlock()
 	}
+	if knownPayer == nil {
+		if targets, selfAllowed, terr := frameTxPaymentTargets(act); terr == nil && len(targets) == 1 && !selfAllowed {
+			knownPayer, _ = address.FromBytes(targets[0].Bytes())
+		} else {
+			knownPayer = act.SenderAddress()
+		}
+	}
+	blamePayer := attributeFrameTxFailure(ftx, knownPayer, cause)
+	ap.gasMu.Lock()
+	if blamePayer && knownPayer != nil {
+		if !(skippedSlot && blockDep) {
+			ap.recordEntityStrikeLocked(knownPayer.String(), height)
+		}
+	} else if sender := act.SenderAddress(); sender != nil {
+		ap.recordEntityStrikeLocked(sender.String(), height)
+	}
+	ap.gasMu.Unlock()
 	ap.DeleteAction(act.SenderAddress())
+	return blamePayer
 }
 
 func (ap *actPool) framePayerReservationByHash(h hash.Hash256) (framePayerReservation, bool) {
@@ -1234,11 +1445,7 @@ func (ap *actPool) reserveFramePayer(ctx context.Context, h hash.Hash256, act *a
 		return errors.Wrap(action.ErrInvalidAct, "missing frame tx admission evaluation")
 	}
 	cost := frameRes.maxCost
-	height := ap.getBlockHeight(ctx)
 	checkCapsLocked := func(payer string) error {
-		if ap.isPayerCoolingDownLocked(payer, height) {
-			return errors.Wrapf(action.ErrTxPoolOverflow, "payer %s is cooling down after mint-time frame verification failure", payer)
-		}
 		samePayerReplaced := false
 		replacedWasGapped := false
 		if replacedHash != nil {

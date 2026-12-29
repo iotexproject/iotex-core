@@ -292,18 +292,18 @@ func TestRound4_P2_5_And_P2_8_PriorityEvictionUnderSlowBlockDepAndForcedNeedsRev
 	_, wasReval := revalidated.Load(postponedHash)
 	r.True(wasReval, "P2-8: postponed transaction (needsReval=true) MUST be forcibly revalidated even when watched state is unchanged")
 
-	// P1-2 payer mint-failure cooldown test:
+	// P1-2 / Round 5 P1-3 payer mint-failure cooldown demotion test:
+	// Cooldown is priority demotion during block building, NOT pool admission rejection.
 	coolIo, coolEth := makeAddr(300*16 + 3)
 	putAcct(coolIo, rich)
 	coolSelp := makeTestFrameSelp(t, coolEth, coolEth, 0, big.NewInt(1_000_000_000))
 	r.NoError(ap.Add(context.Background(), coolSelp))
 	ap.ReportFrameTxMintFailure(coolSelp, 12)
-	// Re-submitting another FrameTx paid by coolIo at height 12 (cooldown until 13) MUST be rejected!
-	err = ap.Add(context.Background(), makeTestFrameSelp(t, coolEth, coolEth, 0, big.NewInt(1_000_000_000)))
-	r.Error(err)
-	r.ErrorContains(err, "cooling down")
-	// Once height advances past cooldown (height 13 -> next block 14 > 13), payer can submit again!
+	nextCoolSelp := makeTestFrameSelp(t, coolEth, coolEth, 0, big.NewInt(1_000_000_000))
+	r.NoError(ap.Add(context.Background(), nextCoolSelp), "cooldown must demote priority, not reject actpool admission")
+	r.True(ap.IsFrameTxPayerCoolingDown(nextCoolSelp, 13), "entity must be marked cooling down during cooldown block")
+	// Once height advances past cooldown (height 13 -> next block 14 > 13), cooldown clears!
 	curHeight.Store(13)
 	ap.Reset()
-	r.NoError(ap.Add(context.Background(), makeTestFrameSelp(t, coolEth, coolEth, 0, big.NewInt(1_000_000_000))))
+	r.False(ap.IsFrameTxPayerCoolingDown(nextCoolSelp, 14))
 }

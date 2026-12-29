@@ -79,6 +79,11 @@ func (v *delegatedSenderRejectValidator) Validate(_ context.Context, selp *actio
 	}
 	if len(acc.CodeHash) > 0 && !bytes.Equal(acc.CodeHash, _emptyCodeHash[:]) {
 		_actpoolMtc.WithLabelValues("delegatedSender").Inc()
+		var code protocol.SerializableBytes
+		if _, cerr := v.sr.State(&code, protocol.NamespaceOption(state.CodeKVNameSpace), protocol.KeyOption(acc.CodeHash[:])); cerr == nil &&
+			len(code) == 23 && bytes.HasPrefix(code, []byte{0xef, 0x01, 0x01}) {
+			return errors.Wrapf(action.ErrInvalidAct, "sender %s has 0xef0101 permanent delegation lock; non-frame transactions from permanently locked accounts are rejected at admission", sender.String())
+		}
 		return errors.Wrapf(action.ErrInvalidAct, "sender %s has code (EIP-7702 delegation); actions from delegated accounts are temporarily rejected at admission", sender.String())
 	}
 	return nil

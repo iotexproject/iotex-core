@@ -196,23 +196,26 @@ func TestFrameTxGossip_PeerIsolationAndPartialBatchPreservation(t *testing.T) {
 	r.Len(localDelivered[0].GetActions(), 2, "only the invalid FrameTx must be stripped from local delivery")
 	r.Equal(tsf.Proto().GetEncoding(), localDelivered[0].GetActions()[0].GetEncoding())
 
-	// 3c. Batch containing an already-seen FrameTx alongside an ordinary transfer ->
-	//     returns ValidationIgnore (not re-forwarded) while delivering the transfer locally!
+	// 3c. Round 5 P2-5: Batch containing an already-seen FrameTx alongside a valid
+	//     ordinary transfer MUST remain forwardable (shouldIgnore == false) so
+	//     co-batched ordinary transfers keep propagating across hops, while
+	//     filterDeliveredBatch strips the already-seen FrameTx locally!
 	seenBatch := &iotextypes.Actions{
 		Actions: []*iotextypes.Action{tsf.Proto(), goodFrame},
 	}
-	r.True(batchValidator.shouldIgnoreWithPublisher("pub-seen", "mixed-batch-peer-2", seenBatch),
-		"batch with already-seen FrameTx must not be re-forwarded")
-	r.Len(localDelivered, 2)
-	r.Len(localDelivered[1].GetActions(), 1, "already-seen FrameTx stripped while transfer is delivered locally")
-	r.Equal(tsf.Proto().GetEncoding(), localDelivered[1].GetActions()[0].GetEncoding())
+	r.False(batchValidator.shouldIgnoreWithPublisher("pub-seen", "mixed-batch-peer-2", seenBatch),
+		"P2-5: batch with already-seen FrameTx + valid Transfer must remain forwardable")
+	r.Len(localDelivered, 1, "forwardable batch uses normal broadcastHandler + filterDeliveredBatch, not deliverLocal")
+	filteredSeen := batchValidator.filterDeliveredBatch(seenBatch)
+	r.Len(filteredSeen.GetActions(), 1, "already-seen FrameTx stripped while transfer is delivered locally")
+	r.Equal(tsf.Proto().GetEncoding(), filteredSeen.GetActions()[0].GetEncoding())
 
 	// 3d. Batch consisting ONLY of invalid/seen FrameTxs is ignored with zero local deliveries.
 	pureBadBatch := &iotextypes.Actions{
 		Actions: []*iotextypes.Action{badFrame, goodFrame},
 	}
 	r.True(batchValidator.shouldIgnoreWithPublisher("pub-bad", "pure-bad-peer", pureBadBatch))
-	r.Len(localDelivered, 2)
+	r.Len(localDelivered, 1)
 
 	// 4. Round 4 P1-3: Global failed-check budget shared fairly across 30 concurrent peers!
 	//    - 30 peers blasting invalid FrameTxs concurrently cannot cause 120 unpaid checks:
@@ -250,7 +253,8 @@ func TestFrameTxGossip_PeerIsolationAndPartialBatchPreservation(t *testing.T) {
 		"clean honest peer must not be starved by noisy peers")
 
 	// Finally, unleash 30 brand-new Sybil peers concurrently sending 4 invalid FrameTxs each (120 attempts):
-	// total unpaid checks across the entire burst MUST NOT exceed _frameTxGossipGlobalFailBurst (16)!
+	// since globalFailLimiter is already in the clean-peer reserve, each new Sybil peer gets at most
+	// 1 failed check before recentFailPeers throttles all 3 follow-up attempts!
 	var wg sync.WaitGroup
 	for p := 0; p < 30; p++ {
 		wg.Add(1)
@@ -263,6 +267,127 @@ func TestFrameTxGossip_PeerIsolationAndPartialBatchPreservation(t *testing.T) {
 		}(p)
 	}
 	wg.Wait()
-	r.LessOrEqual(int(unpaidChecks.Load()), _frameTxGossipGlobalFailBurst+1,
-		"P1-3: 30 peers * 4 invalid FrameTxs must be hard-capped by globalFailLimiter")
+	r.LessOrEqual(int(unpaidChecks.Load()), 19+30,
+		"each new Sybil peer must be throttled after 1 failure when global failure reserve is active")
+}
+
+func TestFrameTxGossip_Round5_P2_5_BatchForwardingAnd_P2_6_120AttackingPeers(t *testing.T) {
+	r := require.New(t)
+	senderEth := common.HexToAddress("0x3333333333333333333333333333333333333333")
+	tsf, err := action.SignedTransfer(
+		identityset.Address(2).String(),
+		identityset.PrivateKey(1),
+		1,
+		big.NewInt(100),
+		nil,
+		10_000,
+		big.NewInt(1),
+	)
+	r.NoError(err)
+
+	// --- P2-5: Batch forwarding for already-seen & over-quota vs invalid-prefix ---
+	vBatch := newFrameTxGossipValidator(1, 4689, func(selp *action.SealedEnvelope) error {
+		switch selp.Nonce() {
+		case 1:
+			return chainservice.ErrFrameTxAlreadySeen
+		case 2:
+			return action.ErrTxPoolOverflow
+		case 3:
+			return action.ErrInvalidAct
+		default:
+			return nil
+		}
+	})
+	var containedLocal []*iotextypes.Actions
+	vBatch.deliverLocal = func(_ string, b *iotextypes.Actions) {
+		containedLocal = append(containedLocal, b)
+	}
+
+	// (a) [already-seen FrameTx, valid Transfer] -> forwardable (ignore == false)
+	alreadySeenFrame := makeGossipFrameTxPB(t, 1, senderEth, 1)
+	batchSeen := &iotextypes.Actions{Actions: []*iotextypes.Action{alreadySeenFrame, tsf.Proto()}}
+	r.False(vBatch.shouldIgnoreWithPublisher("api-node", "relay-1", batchSeen),
+		"P2-5: [already-seen FrameTx, valid Transfer] must be forwardable (ignore == false)")
+	r.Empty(containedLocal)
+	r.Len(vBatch.filterDeliveredBatch(batchSeen).GetActions(), 1, "local delivery strips already-seen FrameTx")
+
+	// (b) [pool-over-quota FrameTx, valid Transfer] -> forwardable (ignore == false)
+	poolOverflowFrame := makeGossipFrameTxPB(t, 1, senderEth, 2)
+	batchPoolOverQuota := &iotextypes.Actions{Actions: []*iotextypes.Action{poolOverflowFrame, tsf.Proto()}}
+	r.False(vBatch.shouldIgnoreWithPublisher("api-node", "relay-2", batchPoolOverQuota),
+		"P2-5: [over-quota FrameTx, valid Transfer] must be forwardable (ignore == false)")
+	r.Empty(containedLocal)
+	r.Len(vBatch.filterDeliveredBatch(batchPoolOverQuota).GetActions(), 1, "local delivery strips over-quota FrameTx")
+
+	// (c) [peer-limiter-over-quota FrameTx, valid Transfer] -> forwardable (ignore == false)
+	for i := 0; i < _frameTxGossipPeerBurst; i++ {
+		r.False(vBatch.shouldIgnore("relay-saturated", makeGossipFrameTxPB(t, 1, senderEth, uint64(100+i))))
+	}
+	peerOverQuotaFrame := makeGossipFrameTxPB(t, 1, senderEth, 200)
+	batchPeerOverQuota := &iotextypes.Actions{Actions: []*iotextypes.Action{peerOverQuotaFrame, tsf.Proto()}}
+	r.False(vBatch.shouldIgnoreWithPublisher("api-node", "relay-saturated", batchPeerOverQuota),
+		"P2-5: peer-rate over-quota FrameTx co-batched with valid Transfer must remain forwardable")
+	r.Empty(containedLocal)
+	r.Len(vBatch.filterDeliveredBatch(batchPeerOverQuota).GetActions(), 1)
+
+	// (d) [invalid-prefix FrameTx, valid Transfer] -> contained (ignore == true), valid Transfer delivered locally!
+	invalidPrefixFrame := makeGossipFrameTxPB(t, 1, senderEth, 3)
+	batchInvalid := &iotextypes.Actions{Actions: []*iotextypes.Action{invalidPrefixFrame, tsf.Proto()}}
+	r.True(vBatch.shouldIgnoreWithPublisher("api-node", "relay-3", batchInvalid),
+		"P2-5: [invalid-prefix FrameTx, valid Transfer] must still be contained (ignore == true)")
+	r.Len(containedLocal, 1)
+	r.Len(containedLocal[0].GetActions(), 1)
+
+	// --- P2-6: 120 distinct attacking peers concurrently/interleaved with honest peers ---
+	const (
+		numAttackers = 120
+		txsPerAttack = 3
+		numHonest    = 30
+	)
+	vFlood := newFrameTxGossipValidator(1, 4689, func(selp *action.SealedEnvelope) error {
+		if selp.Nonce() >= 1_000_000 {
+			return nil
+		}
+		return action.ErrInvalidAct
+	})
+
+	var (
+		wg          sync.WaitGroup
+		honestAdmit atomic.Int32
+		attackAdmit atomic.Int32
+	)
+	for i := 0; i < numAttackers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			peer := fmt.Sprintf("attacker-peer-%03d", idx)
+			for j := 0; j < txsPerAttack; j++ {
+				badPB := makeGossipFrameTxPB(t, 1, senderEth, uint64(idx*10+j))
+				if !vFlood.shouldIgnore(peer, badPB) {
+					attackAdmit.Add(1)
+				}
+			}
+		}(i)
+		// Interleave honest peers concurrently throughout the 120-peer attack wave!
+		if i%4 == 0 && i/4 < numHonest {
+			hIdx := i / 4
+			wg.Add(1)
+			go func(honestIdx int) {
+				defer wg.Done()
+				goodPB := makeGossipFrameTxPB(t, 1, senderEth, uint64(1_000_000+honestIdx))
+				if !vFlood.shouldIgnore(fmt.Sprintf("honest-peer-%02d", honestIdx), goodPB) {
+					honestAdmit.Add(1)
+				}
+			}(hIdx)
+		}
+	}
+	wg.Wait()
+
+	r.Equal(int32(0), attackAdmit.Load(), "0 invalid FrameTxs may pass")
+	r.Equal(int32(numHonest), honestAdmit.Load(),
+		"P2-6: 100%% of honest peers' valid FrameTxs must pass admission under 120-peer invalid flood")
+
+	// Also verify a local RPC submission ("") passes even while globalFailLimiter is saturated.
+	localValid := makeGossipFrameTxPB(t, 1, senderEth, 2_000_000)
+	r.False(vFlood.shouldIgnore("", localValid), "local RPC submission must pass admission")
 }

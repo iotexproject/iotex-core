@@ -6,9 +6,11 @@
 package evm
 
 import (
+	"bytes"
 	"context"
 	"math/big"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
 	lru "github.com/hashicorp/golang-lru"
 	"github.com/iotexproject/go-pkgs/hash"
@@ -42,6 +45,14 @@ const (
 	// so Reset cannot be forced to scan dozens of watched accounts per tx.
 	_maxFrameTxAdmissionReadAccounts = 16
 
+	// _maxFrameTxAdmissionEcrecoverSigners caps distinct third-party signers
+	// recovered via the ecrecover precompile (0x01) during prefix admission.
+	_maxFrameTxAdmissionEcrecoverSigners = 8
+
+	// _maxFrameTxAdmissionSenderAssocSlots caps ERC-7562 STO-021 tx.sender-
+	// associated 64-byte KECCAK256 mapping slot hashes tracked per admission.
+	_maxFrameTxAdmissionSenderAssocSlots = 32
+
 	// _frameTxGossipCacheSize and _frameTxGossipCacheTTL bound the short-lived
 	// cache used to hand a gossip-validated prefix result to actpool.Add at the
 	// same (stateHeight, height, baseFee) without executing ExecuteFramePrefix twice.
@@ -49,7 +60,10 @@ const (
 	_frameTxGossipCacheTTL  = 15 * time.Second
 )
 
-var pqAlgRegistryAddress = common.HexToAddress("0x000000000000000000000000000000000064000c")
+var (
+	pqAlgRegistryAddress    = common.HexToAddress("0x000000000000000000000000000000000064000c")
+	ecrecoverPrecompileAddr = common.BytesToAddress([]byte{1})
+)
 
 type cachedFramePrefixEval struct {
 	stateHeight  uint64
@@ -393,34 +407,152 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 	precompiles := activePrecompiles(rules, ps.featureCtx)
 	ps.context.CanSetDelegation = buildCanSetDelegationHook(evalCtx, ws, ps, precompiles)
 
-	// IIP-64 §8.2 / ERC-7562 admission rule: reject PROOF/VERIFY prefixes that
-	// execute opcodes whose values differ between admission and block minting
-	// (COINBASE, PREVRANDAO/DIFFICULTY, GASLIMIT, BLOBBASEFEE, BLOBHASH) or
-	// balance opcodes (BALANCE, SELFBALANCE) that let a 1-rau transfer invalidate
-	// pooled transactions without paying fees.
+	// IIP-64 §8.2 / ERC-7562 admission rules:
+	//   - Reject PROOF/VERIFY prefixes that execute opcodes whose values differ
+	//     between admission and block minting (COINBASE, PREVRANDAO/DIFFICULTY,
+	//     GASLIMIT, BLOBBASEFEE, BLOBHASH) or balance opcodes (BALANCE, SELFBALANCE).
+	//   - OP-012: GAS is permitted ONLY immediately before CALL/CALLCODE/DELEGATECALL/STATICCALL.
+	//   - OP-020: Any call or subcall running out of gas during prefix execution
+	//     rejects admission so cold-vs-warm EIP-2929 gas probing (e.g. COINBASE warm check)
+	//     cannot pass admission and revert at block build.
+	//   - Track successful ecrecover (0x01) outputs and ERC-7562 STO-021 64-byte
+	//     KECCAK256 slot hashes associated with ftx.Sender.
 	var (
-		forbiddenOp    vm.OpCode
-		hasForbiddenOp bool
-		evmInst        *vm.EVM
-		origTracer     = ps.evmConfig.Tracer
+		forbiddenOp       vm.OpCode
+		hasForbiddenOp    bool
+		hasPrefixOOG      bool
+		evmInst           *vm.EVM
+		origTracer        = ps.evmConfig.Tracer
+		pendingGasOp      = make(map[int]bool)
+		callTargetByDepth = make(map[int]common.Address)
+		ecrecoverSigners  = make(map[common.Address]struct{})
+		senderAssocSlots  = make(map[common.Hash]struct{})
+		paddedSender      [32]byte
 	)
-	ps.evmConfig.Tracer = &tracing.Hooks{
-		OnOpcodeV2: func(pc uint64, op byte, gas tracing.Gas, cost tracing.OpCost, scope tracing.OpContext, rData []byte, depth int, err error) {
-			if origTracer != nil && origTracer.OnOpcodeV2 != nil {
-				origTracer.OnOpcodeV2(pc, op, gas, cost, scope, rData, depth, err)
+	copy(paddedSender[12:], ftx.Sender.Bytes())
+
+	var tracerHooks tracing.Hooks
+	if origTracer != nil {
+		tracerHooks = *origTracer
+		tracerHooks.OnEnterV2 = nil
+		tracerHooks.OnExitV2 = nil
+		tracerHooks.OnOpcode = nil
+	}
+	tracerHooks.OnEnter = func(depth int, typ byte, from common.Address, to common.Address, input []byte, gas uint64, value *big.Int) {
+		if origTracer != nil {
+			origTracer.EmitEnter(depth, typ, from, to, input, tracing.Gas{Execution: gas}, value)
+		}
+		pendingGasOp[depth] = false
+		callTargetByDepth[depth] = to
+	}
+	tracerHooks.OnExit = func(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
+		if origTracer != nil && origTracer.OnExit != nil {
+			origTracer.OnExit(depth, output, gasUsed, err, reverted)
+		}
+		to := callTargetByDepth[depth]
+		delete(callTargetByDepth, depth)
+		if pendingGasOp[depth] {
+			delete(pendingGasOp, depth)
+			if !hasForbiddenOp {
+				forbiddenOp = vm.GAS
+				hasForbiddenOp = true
+				if evmInst != nil {
+					evmInst.Cancel()
+				}
 			}
-			switch vm.OpCode(op) {
-			case vm.COINBASE, vm.DIFFICULTY, vm.GASLIMIT, vm.BLOBBASEFEE, vm.BLOBHASH, vm.BALANCE, vm.SELFBALANCE:
+		}
+		if errors.Is(err, vm.ErrOutOfGas) || errors.Is(err, vm.ErrCodeStoreOutOfGas) {
+			if !hasPrefixOOG {
+				hasPrefixOOG = true
+				if evmInst != nil {
+					evmInst.Cancel()
+				}
+			}
+		}
+		if to == ecrecoverPrecompileAddr && err == nil && !reverted && len(output) == 32 {
+			recovered := common.BytesToAddress(output)
+			if recovered != (common.Address{}) {
+				if _, exists := ecrecoverSigners[recovered]; !exists && len(ecrecoverSigners) < _maxFrameTxAdmissionEcrecoverSigners {
+					ecrecoverSigners[recovered] = struct{}{}
+				}
+			}
+		}
+	}
+	tracerHooks.OnOpcodeV2 = func(pc uint64, op byte, gas tracing.Gas, cost tracing.OpCost, scope tracing.OpContext, rData []byte, depth int, err error) {
+		if origTracer != nil {
+			origTracer.EmitOpcode(pc, op, gas, cost, scope, rData, depth, err)
+		}
+		// evm.Run increments evm.depth before running opcodes, so depth in
+		// OnOpcodeV2 is 1 higher than the enclosing frame's OnEnter/OnExit depth.
+		frameDepth := depth - 1
+		if frameDepth < 0 {
+			frameDepth = 0
+		}
+		opCode := vm.OpCode(op)
+		if pendingGasOp[frameDepth] {
+			pendingGasOp[frameDepth] = false
+			isCall := opCode == vm.CALL || opCode == vm.CALLCODE || opCode == vm.DELEGATECALL || opCode == vm.STATICCALL
+			if err != nil || !isCall {
 				if !hasForbiddenOp {
-					forbiddenOp = vm.OpCode(op)
+					forbiddenOp = vm.GAS
 					hasForbiddenOp = true
 					if evmInst != nil {
 						evmInst.Cancel()
 					}
 				}
+				return
 			}
-		},
+		}
+		switch opCode {
+		case vm.COINBASE, vm.DIFFICULTY, vm.GASLIMIT, vm.BLOBBASEFEE, vm.BLOBHASH, vm.BALANCE, vm.SELFBALANCE:
+			if !hasForbiddenOp {
+				forbiddenOp = opCode
+				hasForbiddenOp = true
+				if evmInst != nil {
+					evmInst.Cancel()
+				}
+			}
+			return
+		case vm.GAS:
+			if err == nil {
+				pendingGasOp[frameDepth] = true
+			}
+		case vm.KECCAK256:
+			if err == nil && scope != nil {
+				stack := scope.StackData()
+				if len(stack) >= 2 {
+					offsetWord := &stack[len(stack)-1]
+					sizeWord := &stack[len(stack)-2]
+					if sizeWord.IsUint64() && sizeWord.Uint64() == 64 && offsetWord.IsUint64() {
+						off := offsetWord.Uint64()
+						mem := scope.MemoryData()
+						var (
+							preimage []byte
+							buf      [64]byte
+						)
+						if off <= uint64(len(mem)) && uint64(len(mem))-off >= 64 {
+							preimage = mem[off : off+64]
+						} else if off <= 1024*1024 {
+							if off < uint64(len(mem)) {
+								copy(buf[:], mem[off:])
+							}
+							preimage = buf[:]
+						}
+						if len(preimage) == 64 {
+							_, nestedAssoc := senderAssocSlots[common.BytesToHash(preimage[32:64])]
+							if bytes.Equal(preimage[:32], paddedSender[:]) || nestedAssoc {
+								h := crypto.Keccak256Hash(preimage)
+								if _, exists := senderAssocSlots[h]; !exists && len(senderAssocSlots) < _maxFrameTxAdmissionSenderAssocSlots {
+									senderAssocSlots[h] = struct{}{}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 	}
+	ps.evmConfig.Tracer = &tracerHooks
 	evmInst = vm.NewEVM(ps.context, stateDB, ps.chainConfig, ps.evmConfig)
 	evmInst.SetTxContext(ps.txCtx)
 	scrypt := installScryptGuard(evmInst, "admission", ps.featureCtx)
@@ -448,10 +580,16 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 	if hasForbiddenOp {
 		return nil, nil, errors.Wrapf(action.ErrInvalidAct, "frame tx admission prefix executed forbidden opcode %s", forbiddenOp)
 	}
+	if hasPrefixOOG {
+		return nil, nil, errors.Wrap(action.ErrInvalidAct, "frame tx admission prefix call ran out of gas")
+	}
 	if scrypt.failsExecution() {
 		return nil, nil, errors.Wrap(action.ErrInvalidAct, errScryptOverBudget.Error())
 	}
 	if err != nil {
+		if errors.Is(err, vm.ErrOutOfGas) || strings.Contains(err.Error(), vm.ErrOutOfGas.Error()) {
+			return nil, nil, errors.Wrap(action.ErrInvalidAct, "frame tx admission prefix call ran out of gas")
+		}
 		if errors.Is(err, vm.ErrFrameTxCancelled) {
 			return nil, nil, errors.Wrap(action.ErrInvalidAct, "frame tx admission verification timed out")
 		}
@@ -472,7 +610,7 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 	if len(res.ReadAccounts) > _maxFrameTxAdmissionReadAccounts {
 		return nil, nil, errors.Wrapf(action.ErrInvalidAct, "frame tx prefix read %d accounts, exceeding limit %d", len(res.ReadAccounts), _maxFrameTxAdmissionReadAccounts)
 	}
-	if err := validateEntityScopedPrefixReads(ftx, res, stateDB, rules.IsBogota, precompiles); err != nil {
+	if err := validateEntityScopedPrefixReads(ftx, res, stateDB, rules.IsBogota, precompiles, ecrecoverSigners, senderAssocSlots); err != nil {
 		return nil, nil, err
 	}
 	// Reserve up to the transaction's total MaxFee cap (which is always >= res.MaxCost)
@@ -510,34 +648,25 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 // PROOF+VERIFY admission so multiple independent senders/payers cannot couple
 // their prefix validity to a shared third-party account and trigger mass unpaid
 // block-build invalidations:
-//   - Storage slot reads (SLOAD) are allowed ONLY on ftx.Sender, res.Payer, and
-//     the canonical PQAlgRegistry (0x64000c).
+//   - Storage slot reads (SLOAD) are allowed on ftx.Sender, res.Payer, the
+//     canonical PQAlgRegistry (0x64000c), and ERC-7562 STO-021 tx.sender-
+//     associated mapping slots on already-deployed non-delegated contracts
+//     (e.g. ERC-20 token balanceOf[tx.sender] and allowance[tx.sender][paymaster]).
 //   - Account reads (code/nonce/delegation/existence) are allowed ONLY on
 //     ftx.Sender, res.Payer, their 0xef0100/0xef0101 delegation targets,
-//     allowlisted PROOF targets, PQAlgRegistry (0x64000c), FrameTxEntryPoint,
-//     0x81a1, active precompiles, and already-deployed non-delegated immutable
-//     contracts whose storage is not read (e.g. EIP-1167 implementation targets
-//     like IoTeXPQAccount or FrameTxExpiryVerifier; post-Cancun EIP-6780 their
-//     code/codehash cannot change or be deleted, and BALANCE/SELFBALANCE are
-//     forbidden above). Empty/EOA third-party addresses and third-party
-//     0xef0100/0xef0101 delegated EOAs are rejected so CREATE2 deployment or
-//     SetCodeTx re-delegation cannot mass-invalidate pooled FrameTxs.
+//     addresses recovered via ecrecover (0x01) during the prefix, allowlisted
+//     PROOF targets, PQAlgRegistry (0x64000c), FrameTxEntryPoint, 0x81a1,
+//     active precompiles, and already-deployed non-delegated contracts whose
+//     storage reads (if any) satisfy STO-021 above.
 func validateEntityScopedPrefixReads(
 	ftx *types.FrameTx,
 	res *vm.FramePrefixResult,
 	stateDB vm.StateDB,
 	isBogota bool,
 	precompiles []common.Address,
+	ecrecoverSigners map[common.Address]struct{},
+	senderAssocSlots map[common.Hash]struct{},
 ) error {
-	for addr, slots := range res.ReadSlots {
-		if len(slots) == 0 {
-			continue
-		}
-		if addr != ftx.Sender && addr != res.Payer && addr != pqAlgRegistryAddress {
-			return errors.Wrapf(action.ErrInvalidAct, "frame tx prefix read storage of unassociated account %s", addr.Hex())
-		}
-	}
-
 	isAnyDelegation := func(code []byte) bool {
 		if _, ok := types.ParseDelegation(code); ok {
 			return true
@@ -546,7 +675,24 @@ func validateEntityScopedPrefixReads(
 		return ok
 	}
 
-	allowed := make(map[common.Address]struct{}, len(precompiles)+8)
+	for addr, slots := range res.ReadSlots {
+		if len(slots) == 0 {
+			continue
+		}
+		if addr != ftx.Sender && addr != res.Payer && addr != pqAlgRegistryAddress {
+			code := stateDB.GetCode(addr)
+			if len(code) == 0 || isAnyDelegation(code) {
+				return errors.Wrapf(action.ErrInvalidAct, "frame tx prefix read storage of unassociated account %s", addr.Hex())
+			}
+			for _, slot := range slots {
+				if _, ok := senderAssocSlots[slot]; !ok {
+					return errors.Wrapf(action.ErrInvalidAct, "frame tx prefix read storage of unassociated account %s", addr.Hex())
+				}
+			}
+		}
+	}
+
+	allowed := make(map[common.Address]struct{}, len(precompiles)+len(ecrecoverSigners)+8)
 	addEntityAndDelegate := func(entity common.Address) {
 		if entity == (common.Address{}) {
 			return
@@ -564,6 +710,9 @@ func validateEntityScopedPrefixReads(
 	for _, p := range precompiles {
 		allowed[p] = struct{}{}
 	}
+	for signer := range ecrecoverSigners {
+		allowed[signer] = struct{}{}
+	}
 	for i := range ftx.Frames {
 		mode := ftx.Frames[i].Mode
 		if mode != types.ModeProof {
@@ -579,10 +728,10 @@ func validateEntityScopedPrefixReads(
 		if _, ok := allowed[addr]; ok {
 			continue
 		}
-		// Permit already-deployed, non-delegated immutable contracts (such as
+		// Permit already-deployed, non-delegated contracts (such as
 		// IoTeXPQAccount implementation contracts called via EIP-1167 proxy
-		// DELEGATECALL or stateless verifiers like FrameTxExpiryVerifier) only
-		// when zero storage slots of addr were read (verified above).
+		// DELEGATECALL, stateless verifiers like FrameTxExpiryVerifier, or
+		// ERC-20 contracts whose read slots passed STO-021 above).
 		code := stateDB.GetCode(addr)
 		if len(code) > 0 && !isAnyDelegation(code) {
 			continue
