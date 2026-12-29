@@ -6,23 +6,140 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"math/big"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/mohae/deepcopy"
 
+	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
+	accountutil "github.com/iotexproject/iotex-core/v2/action/protocol/account/util"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/config"
 	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet/subnet"
 	"github.com/iotexproject/iotex-core/v2/server/itx"
+	"github.com/iotexproject/iotex-core/v2/systemcontracts/pq"
 )
+
+const canonicalArachnidRuntimeHex = "7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe03601600081602082378035828234f58015156039578182fd5b8082525050506014600cf3"
+
+var emptyCodeHashBytes = crypto.Keccak256(nil)
+
+// bunkerNetIIP64PreStatesHook idempotently ensures the canonical Arachnid
+// EIP-2470 Deterministic Deployment Proxy (0x4e59b44847b379578588920cA78FbF26c0B4956C)
+// and EIP-8141 FrameTxExpiryVerifier (0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf)
+// exist in state on the next minted block — working seamlessly both on a fresh
+// chain (Block 1) and on an already-bootstrapped persistent DB (Block 105,000+)
+// where IoTeX's 1000-Gwei EIP-1559 InitialBaseFee exceeds the 100-Gwei legacy
+// Nick's-method gas price.
+type bunkerNetIIP64PreStatesHook struct {
+	verified atomic.Bool
+}
+
+func (p *bunkerNetIIP64PreStatesHook) Name() string { return "bunkernet_iip64_prestates" }
+
+func (p *bunkerNetIIP64PreStatesHook) Register(r *protocol.Registry) error {
+	return r.Register(p.Name(), p)
+}
+
+func (p *bunkerNetIIP64PreStatesHook) ForceRegister(r *protocol.Registry) error {
+	return r.ForceRegister(p.Name(), p)
+}
+
+func (p *bunkerNetIIP64PreStatesHook) Handle(context.Context, action.Envelope, protocol.StateManager) (*action.Receipt, error) {
+	return nil, nil
+}
+
+func (p *bunkerNetIIP64PreStatesHook) Validate(context.Context, action.Envelope, protocol.StateReader) error {
+	return nil
+}
+
+func (p *bunkerNetIIP64PreStatesHook) ReadState(context.Context, protocol.StateReader, []byte, ...[]byte) ([]byte, uint64, error) {
+	return nil, 0, protocol.ErrUnimplemented
+}
+
+func hasDeployedCodeInState(sm protocol.StateManager, ethAddr common.Address) (address.Address, bool, error) {
+	ioAddr, err := address.FromBytes(ethAddr.Bytes())
+	if err != nil {
+		return nil, false, err
+	}
+	acc, err := accountutil.LoadAccount(sm, ioAddr)
+	if err != nil {
+		return ioAddr, false, nil
+	}
+	hasCode := acc != nil && acc.IsContract() && !bytes.Equal(acc.CodeHash, emptyCodeHashBytes)
+	return ioAddr, hasCode, nil
+}
+
+func (p *bunkerNetIIP64PreStatesHook) CreatePreStates(ctx context.Context, sm protocol.StateManager) error {
+	if p.verified.Load() {
+		return nil
+	}
+	var addrs []address.Address
+	var codes [][]byte
+
+	proxyIo, hasProxy, err := hasDeployedCodeInState(sm, common.HexToAddress(pq.CanonicalCreate2Deployer))
+	if err != nil {
+		return err
+	}
+	if !hasProxy {
+		addrs = append(addrs, proxyIo)
+		codes = append(codes, pq.MustDecodeHex(canonicalArachnidRuntimeHex))
+	}
+
+	expIo, hasExp, err := hasDeployedCodeInState(sm, params.FrameTxExpiryVerifier)
+	if err != nil {
+		return err
+	}
+	if !hasExp {
+		addrs = append(addrs, expIo)
+		codes = append(codes, params.FrameTxExpiryVerifierCode)
+	}
+
+	if len(addrs) == 0 {
+		p.verified.Store(true)
+		return nil
+	}
+
+	blkCtx := protocol.MustGetBlockCtx(ctx)
+	bcCtx := protocol.MustGetBlockchainCtx(ctx)
+	sysIo, err := address.FromBytes(params.SystemAddress.Bytes())
+	if err != nil {
+		return err
+	}
+	acc, err := accountutil.LoadOrCreateAccount(sm, sysIo)
+	if err != nil {
+		return err
+	}
+	sctx := protocol.WithActionCtx(ctx, protocol.ActionCtx{
+		Caller:   sysIo,
+		Nonce:    acc.PendingNonceConsideringFreshAccount(),
+		GasPrice: big.NewInt(0),
+	})
+	blkCtx.BaseFee = nil
+	blkCtx.GasLimit = math.MaxUint64
+	sctx = protocol.WithBlockCtx(sctx, blkCtx)
+	sctx = evm.WithHelperCtx(sctx, evm.HelperContext{
+		DepositGasFunc: func(context.Context, protocol.StateManager, *big.Int, ...protocol.DepositOption) ([]*action.TransactionLog, error) {
+			return nil, nil
+		},
+		GetBlockHash: bcCtx.GetBlockHash,
+		GetBlockTime: bcCtx.GetBlockTime,
+	})
+	return evm.DeploySystemContracts(sctx, sm, addrs, codes)
+}
 
 type chainSpec struct {
 	Name          string
@@ -173,6 +290,12 @@ func startPersistentChain(
 	svr, err := itx.NewServer(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("new itx server %s: %w", spec.Name, err)
+	}
+	if cs := svr.ChainService(spec.NativeChainID); cs != nil && cs.Registry() != nil {
+		hook := &bunkerNetIIP64PreStatesHook{}
+		if err := hook.Register(cs.Registry()); err != nil {
+			return nil, fmt.Errorf("register IIP-64 prestates hook on %s: %w", spec.Name, err)
+		}
 	}
 	startCtx := genesis.WithGenesisContext(context.Background(), cfg.Genesis)
 	startCtx = protocol.WithFeatureCtx(protocol.WithBlockCtx(startCtx, protocol.BlockCtx{}))

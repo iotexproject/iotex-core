@@ -7,9 +7,10 @@
 //   - BunkerNet Hub (ChainID=3, EVMNetworkID=4691, JSON-RPC :8545, gRPC :14014)
 //   - Subnet 0x9001 CompactMQ-GF256 (ChainID=3001, EVMNetworkID=46911, JSON-RPC :8555 + Unix Sidecar)
 //   - Subnet 0x9002 Alice-WOTS-Quorum (ChainID=3002, EVMNetworkID=46912, JSON-RPC :8565 + Unix Sidecar)
-//   - Idempotent Day-1 contract/cipher/subnet/PQ-ICM bootstrap
-//   - Continuous background Sidecar-signed VerifyQC checkpoint relayer
-//   - Live HTTP telemetry, faucet, sponsored relayer, and CORS JSON-RPC proxy (:8080)
+//   - Subnet 0x9003 Bob-WOTS-Quorum (ChainID=3003, EVMNetworkID=46913, JSON-RPC :8575 + Unix Sidecar)
+//   - Idempotent Day-1 contract/cipher/subnet/PQ-ICM/IIP-64 bootstrap + Auto-Respawn Canary
+//   - Continuous background Sidecar-signed VerifyQC checkpoint & bidirectional PQ-ICM relayer
+//   - Live HTTP telemetry, PoUW faucet/leaderboard/batch API, sponsored relayer, and CORS JSON-RPC proxy (:8080)
 package main
 
 import (
@@ -38,6 +39,7 @@ type stackConfig struct {
 	HubGRPCPort        int
 	Subnet9001RPCPort  int
 	Subnet9002RPCPort  int
+	Subnet9003RPCPort  int
 	APIPort            int
 	BlockInterval      time.Duration
 	CheckpointInterval time.Duration
@@ -55,6 +57,7 @@ type bunkerStack struct {
 	hub        *runningChain
 	subnet9001 *runningChain
 	subnet9002 *runningChain
+	subnet9003 *runningChain
 
 	cmqPlugin    *subnet.CompactMQPlugin
 	alicePlugin  *subnet.WOTSQuorumPlugin
@@ -66,10 +69,21 @@ type bunkerStack struct {
 	cmqSidecar   *subnet.SidecarClient
 	aliceSrv     *subnet.SidecarServer
 	aliceSidecar *subnet.SidecarClient
+	bobSrv       *subnet.SidecarServer
+	bobSidecar   *subnet.SidecarClient
 
 	deployerMu sync.Mutex
 	faucetTxMu sync.Mutex
 	relayTxMu  sync.Mutex
+
+	canaryMu          sync.Mutex
+	lastCanaryRespawn time.Time
+
+	relayerMu        sync.Mutex
+	relayerTickCount uint64
+	pqicmPulseCount  uint64
+	bobForceAnchor   bool
+	bobLeafWarned    bool
 
 	cipherBench *cipherBenchCache
 	pouw        *PoUWEngine
@@ -108,6 +122,7 @@ func main() {
 	flag.IntVar(&cfg.HubGRPCPort, "hub-grpc-port", envInt("BUNKERNET_HUB_GRPC_PORT", 14014), "Hub gRPC port")
 	flag.IntVar(&cfg.Subnet9001RPCPort, "subnet-9001-rpc-port", envInt("BUNKERNET_SUBNET_9001_RPC_PORT", 8555), "Subnet 0x9001 HTTP JSON-RPC port")
 	flag.IntVar(&cfg.Subnet9002RPCPort, "subnet-9002-rpc-port", envInt("BUNKERNET_SUBNET_9002_RPC_PORT", 8565), "Subnet 0x9002 HTTP JSON-RPC port")
+	flag.IntVar(&cfg.Subnet9003RPCPort, "subnet-9003-rpc-port", envInt("BUNKERNET_SUBNET_9003_RPC_PORT", 8575), "Subnet 0x9003 HTTP JSON-RPC port")
 	flag.IntVar(&cfg.APIPort, "api-port", envInt("BUNKERNET_API_PORT", 8080), "Live Telemetry/Faucet/Relayer HTTP API port")
 	flag.DurationVar(&cfg.BlockInterval, "block-interval", envDuration("BUNKERNET_BLOCK_INTERVAL", 2500*time.Millisecond), "Block production interval for Hub and Subnets")
 	flag.DurationVar(&cfg.CheckpointInterval, "checkpoint-interval", envDuration("BUNKERNET_CHECKPOINT_INTERVAL", 20*time.Second), "Background Sidecar checkpoint relayer interval")
@@ -116,8 +131,8 @@ func main() {
 	flag.Parse()
 
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
-	log.Printf("[bunkernet-stack] starting (data-dir=%s hub=:%d/%d s9001=:%d s9002=:%d api=:%d block=%s checkpoint=%s)",
-		cfg.DataDir, cfg.HubRPCPort, cfg.HubGRPCPort, cfg.Subnet9001RPCPort, cfg.Subnet9002RPCPort, cfg.APIPort, cfg.BlockInterval, cfg.CheckpointInterval)
+	log.Printf("[bunkernet-stack] starting (data-dir=%s hub=:%d/%d s9001=:%d s9002=:%d s9003=:%d api=:%d block=%s checkpoint=%s)",
+		cfg.DataDir, cfg.HubRPCPort, cfg.HubGRPCPort, cfg.Subnet9001RPCPort, cfg.Subnet9002RPCPort, cfg.Subnet9003RPCPort, cfg.APIPort, cfg.BlockInterval, cfg.CheckpointInterval)
 
 	if err := run(cfg); err != nil {
 		log.Fatalf("[bunkernet-stack] fatal: %v", err)
@@ -170,7 +185,15 @@ func run(cfg stackConfig) error {
 		return fmt.Errorf("start 0x9002 sidecar: %w", err)
 	}
 	defer aliceSrv.Close()
-	log.Printf("[sidecar] Unix-socket PQ consensus sidecars active: %s, %s", cmqSock, aliceSock)
+
+	bobSock := filepath.Join(sockDir, "subnet-9003-bob-wots.sock")
+	bobSrv, err := subnet.StartSidecarServer(bobSock, bobPlugin, scKeys.Bob)
+	if err != nil {
+		return fmt.Errorf("start 0x9003 sidecar: %w", err)
+	}
+	defer bobSrv.Close()
+	log.Printf("[sidecar] Unix-socket PQ consensus sidecars active: %s, %s, %s (bob XMSSHeight=%d)",
+		cmqSock, aliceSock, bobSock, bobPlugin.XMSSHeight)
 
 	// Hard-capped 21,000,000 BPQ Hub genesis ledger:
 	//   - 180,000 BPQ (0.857%) Genesis System Seed (Deployer vaults/escrows, Relayer gas, Day-1 cross-cipher actors)
@@ -235,6 +258,21 @@ func run(cfg stackConfig) error {
 	defer s9002Chain.Stop()
 	log.Printf("[chain] Subnet 0x9002 ONLINE on :%d (chainId=%s)", cfg.Subnet9002RPCPort, s9002Chain.client.ChainID)
 
+	s9003Chain, err := startPersistentChain(ctx, cfg.DataDir, chainSpec{
+		Name:          "Subnet-9003-Bob-WOTS",
+		DirName:       "subnet-9003",
+		NativeChainID: 3003,
+		EVMChainID:    46913,
+		HTTPPort:      cfg.Subnet9003RPCPort,
+		GRPCPort:      0,
+		P2PPort:       46894,
+	}, subnetFunds, cfg.BlockInterval)
+	if err != nil {
+		return fmt.Errorf("start Subnet 0x9003: %w", err)
+	}
+	defer s9003Chain.Stop()
+	log.Printf("[chain] Subnet 0x9003 ONLINE on :%d (chainId=%s)", cfg.Subnet9003RPCPort, s9003Chain.client.ChainID)
+
 	stack := &bunkerStack{
 		cfg:          cfg,
 		startedAt:    time.Now(),
@@ -243,6 +281,7 @@ func run(cfg stackConfig) error {
 		hub:          hubChain,
 		subnet9001:   s9001Chain,
 		subnet9002:   s9002Chain,
+		subnet9003:   s9003Chain,
 		cmqPlugin:    cmqPlugin,
 		alicePlugin:  alicePlugin,
 		bobPlugin:    bobPlugin,
@@ -252,6 +291,8 @@ func run(cfg stackConfig) error {
 		cmqSidecar:   subnet.DialSidecar(cmqSock),
 		aliceSrv:     aliceSrv,
 		aliceSidecar: subnet.DialSidecar(aliceSock),
+		bobSrv:       bobSrv,
+		bobSidecar:   subnet.DialSidecar(bobSock),
 		cipherBench:  newCipherBenchCache(),
 	}
 

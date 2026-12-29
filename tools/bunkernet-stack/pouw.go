@@ -1133,8 +1133,10 @@ func (e *PoUWEngine) VerifyAndSubmit(ctx context.Context, req PoUWSubmitRequest,
 		chainKey = "9001"
 	case "9002", "0x9002", "46912", "3002":
 		chainKey = "9002"
+	case "9003", "0x9003", "46913", "3003":
+		chainKey = "9003"
 	default:
-		return nil, 400, fmt.Errorf("unsupported chain (use hub, 9001, or 9002)")
+		return nil, 400, fmt.Errorf("unsupported chain (use hub, 9001, 9002, or 9003)")
 	}
 
 	now := time.Now()
@@ -1176,7 +1178,7 @@ func (e *PoUWEngine) VerifyAndSubmit(ctx context.Context, req PoUWSubmitRequest,
 		addrKey := chainKey + ":" + minerLower
 		e.mu.Lock()
 		if last, ok := e.lightByAddr[addrKey]; ok && now.Sub(last) < 20*time.Second {
-			wait := int((20*time.Second-now.Sub(last)).Seconds()) + 1
+			wait := int((20*time.Second - now.Sub(last)).Seconds()) + 1
 			e.mu.Unlock()
 			return nil, 429, fmt.Errorf("light share cooldown; retry in %ds or mine a %d-bit Standard DP with no cooldown", wait, effStdBits)
 		}
@@ -1458,12 +1460,9 @@ func (e *PoUWEngine) VerifyAndSubmit(ctx context.Context, req PoUWSubmitRequest,
 	var txHash string
 	var blockNum uint64
 	if e.stack != nil && payoutWei != nil && payoutWei.Sign() > 0 {
-		targetClient := e.stack.hub.client
-		switch chainKey {
-		case "9001":
-			targetClient = e.stack.subnet9001.client
-		case "9002":
-			targetClient = e.stack.subnet9002.client
+		targetClient := e.resolveChainClient(chainKey)
+		if targetClient == nil {
+			return nil, 503, fmt.Errorf("chain %s client unavailable", chainKey)
 		}
 
 		txCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
@@ -1630,34 +1629,8 @@ func (e *PoUWEngine) StatusPayload() map[string]any {
 		})
 	}
 
-	miners := make([]MinerStats, 0, len(e.state.Miners))
-	for _, m := range e.state.Miners {
-		miners = append(miners, *m)
-	}
-	sort.Slice(miners, func(i, j int) bool {
-		if miners[i].ShareUnits != miners[j].ShareUnits {
-			return miners[i].ShareUnits > miners[j].ShareUnits
-		}
-		return miners[i].VerifiedSteps > miners[j].VerifiedSteps
-	})
-	if len(miners) > 25 {
-		miners = miners[:25]
-	}
-	topList := make([]map[string]any, 0, len(miners))
-	for idx, m := range miners {
-		mw, _ := new(big.Int).SetString(m.MintedWei, 10)
-		topList = append(topList, map[string]any{
-			"rank":          idx + 1,
-			"address":       m.Address,
-			"standardDps":   m.StandardDPs,
-			"lightDps":      m.LightDPs,
-			"verifiedSteps": m.VerifiedSteps,
-			"totalShares":   float64(m.ShareUnits) / float64(PoUWShareUnitScale),
-			"mintedBpq":     formatWeiToBPQ(mw),
-			"tiersCracked":  m.TiersCracked,
-			"lastActiveSec": m.LastActiveSec,
-		})
-	}
+	top15, totalMiners := e.topMinersLocked(15)
+	top25, _ := e.topMinersLocked(25)
 
 	stepTable := make([]eccStepBranch, 32)
 	copy(stepTable, tier.steps[:])
@@ -1727,8 +1700,691 @@ func (e *PoUWEngine) StatusPayload() map[string]any {
 		},
 		"ladder":       ladderSummary,
 		"crackedTiers": crackedCopy,
-		"leaderboard":  topList,
+		"totalMiners":  totalMiners,
+		"topMiners":    top15,
+		"leaderboard":  top25,
 	}
+}
+
+func (e *PoUWEngine) resolveChainClient(chainKey string) *subnet.RPCClient {
+	if e.stack == nil {
+		return nil
+	}
+	switch chainKey {
+	case "hub":
+		if e.stack.hub != nil {
+			return e.stack.hub.client
+		}
+	case "9001":
+		if e.stack.subnet9001 != nil {
+			return e.stack.subnet9001.client
+		}
+	case "9002":
+		if e.stack.subnet9002 != nil {
+			return e.stack.subnet9002.client
+		}
+	case "9003":
+		if e.stack.subnet9003 != nil {
+			return e.stack.subnet9003.client
+		}
+	}
+	return nil
+}
+
+func (e *PoUWEngine) topMinersLocked(limit int) ([]map[string]any, int) {
+	total := len(e.state.Miners)
+	miners := make([]MinerStats, 0, total)
+	for _, m := range e.state.Miners {
+		miners = append(miners, *m)
+	}
+	sort.Slice(miners, func(i, j int) bool {
+		if miners[i].ShareUnits != miners[j].ShareUnits {
+			return miners[i].ShareUnits > miners[j].ShareUnits
+		}
+		if miners[i].VerifiedSteps != miners[j].VerifiedSteps {
+			return miners[i].VerifiedSteps > miners[j].VerifiedSteps
+		}
+		return strings.ToLower(miners[i].Address) < strings.ToLower(miners[j].Address)
+	})
+	if limit > 0 && len(miners) > limit {
+		miners = miners[:limit]
+	}
+	out := make([]map[string]any, 0, len(miners))
+	for idx, m := range miners {
+		mintedWeiStr := m.MintedWei
+		if mintedWeiStr == "" {
+			mintedWeiStr = "0"
+		}
+		mw, _ := new(big.Int).SetString(mintedWeiStr, 10)
+		if mw == nil {
+			mw = big.NewInt(0)
+			mintedWeiStr = "0"
+		}
+		out = append(out, map[string]any{
+			"rank":          idx + 1,
+			"address":       m.Address,
+			"standardDps":   m.StandardDPs,
+			"lightDps":      m.LightDPs,
+			"verifiedSteps": m.VerifiedSteps,
+			"shareUnits":    m.ShareUnits,
+			"totalShares":   float64(m.ShareUnits) / float64(PoUWShareUnitScale),
+			"mintedWei":     mintedWeiStr,
+			"mintedBpq":     formatWeiToBPQ(mw),
+			"tiersCracked":  m.TiersCracked,
+			"lastActiveSec": m.LastActiveSec,
+		})
+	}
+	return out, total
+}
+
+// LeaderboardPayload returns the ranked PoUW miner leaderboard sorted descending
+// by shareUnits (tie-break verifiedSteps).
+func (e *PoUWEngine) LeaderboardPayload(limit int) map[string]any {
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.refillBucketsLocked(time.Now().Unix())
+	tier := e.activeTierLocked()
+	rows, total := e.topMinersLocked(limit)
+	return map[string]any{
+		"ok":           true,
+		"totalMiners":  total,
+		"activeTierId": tier.ID,
+		"topMiners":    rows,
+		"miners":       rows,
+		"leaderboard":  rows,
+	}
+}
+
+const PoUWMaxBatchSubmissions = 32
+
+// PoUWBatchSubmitRequest is accepted by POST /api/pouw/submit-batch (up to 32 DPs per batch).
+type PoUWBatchSubmitRequest struct {
+	Miner       string              `json:"miner"`
+	Chain       string              `json:"chain,omitempty"`
+	Submissions []PoUWSubmitRequest `json:"submissions"`
+}
+
+// PoUWBatchItemResult reports per-DP verification & reward attribution inside a batch submission.
+type PoUWBatchItemResult struct {
+	Index           int                `json:"index"`
+	WalkNonce       string             `json:"walkNonce"`
+	OK              bool               `json:"ok"`
+	Accepted        bool               `json:"accepted"`
+	Error           string             `json:"error,omitempty"`
+	ZeroBits        int                `json:"zeroBits,omitempty"`
+	VerifiedSteps   uint64             `json:"verifiedSteps,omitempty"`
+	ShareUnits      uint64             `json:"shareUnits,omitempty"`
+	CreditedShares  float64            `json:"creditedShares,omitempty"`
+	MintedWei       string             `json:"mintedWei"`
+	MintedBPQ       string             `json:"mintedBpq"`
+	StoredInDPTable bool               `json:"storedInDpTable"`
+	TierCracked     bool               `json:"tierCracked"`
+	CrackedRecord   *CrackedTierRecord `json:"crackedRecord,omitempty"`
+}
+
+// PoUWBatchSubmitResult aggregates batch verification and settles a single payout transaction.
+type PoUWBatchSubmitResult struct {
+	OK                  bool                  `json:"ok"`
+	Miner               string                `json:"miner"`
+	Chain               string                `json:"chain"`
+	AcceptedCount       int                   `json:"acceptedCount"`
+	RejectedCount       int                   `json:"rejectedCount"`
+	TotalVerifiedSteps  uint64                `json:"totalVerifiedSteps"`
+	TotalShareUnits     uint64                `json:"totalShareUnits"`
+	TotalCreditedShares float64               `json:"totalCreditedShares"`
+	TotalMintedWei      string                `json:"totalMintedWei"`
+	TotalMintedBPQ      string                `json:"totalMintedBpq"`
+	TxHash              string                `json:"txHash,omitempty"`
+	BlockNumber         uint64                `json:"blockNumber,omitempty"`
+	ActiveTierID        string                `json:"activeTierId"`
+	TierCracked         bool                  `json:"tierCracked"`
+	CrackedRecord       *CrackedTierRecord    `json:"crackedRecord,omitempty"`
+	Results             []PoUWBatchItemResult `json:"results"`
+	Error               string                `json:"error,omitempty"`
+}
+
+func validateBatchCandidateWalk(
+	tier *ECCTierSpec,
+	tierSeed string,
+	effStdBits int,
+	minerLower string,
+	req PoUWSubmitRequest,
+) (walkNonce string, endA, endB, endX, endY *big.Int, zeroBits int, err error) {
+	walkNonce = strings.TrimSpace(req.WalkNonce)
+	if len(walkNonce) == 0 || len(walkNonce) > 64 {
+		return "", nil, nil, nil, nil, 0, fmt.Errorf("walkNonce must be 1..64 ASCII chars")
+	}
+	for i := 0; i < len(walkNonce); i++ {
+		if walkNonce[i] < 0x21 || walkNonce[i] > 0x7e || walkNonce[i] == '|' {
+			return walkNonce, nil, nil, nil, nil, 0, fmt.Errorf("walkNonce contains invalid character")
+		}
+	}
+	if req.Steps == 0 || req.Steps > PoUWMaxWalkSteps {
+		return walkNonce, nil, nil, nil, nil, 0, fmt.Errorf("steps must be between 1 and %d", PoUWMaxWalkSteps)
+	}
+	var okA, okB, okX, okY bool
+	endA, okA = parseHexOrDecBig(req.EndA)
+	endB, okB = parseHexOrDecBig(req.EndB)
+	endX, okX = parseHexOrDecBig(req.EndX)
+	endY, okY = parseHexOrDecBig(req.EndY)
+	if !okA || !okB || !okX || !okY {
+		return walkNonce, nil, nil, nil, nil, 0, fmt.Errorf("invalid hex/decimal big integer in endA/endB/endX/endY")
+	}
+	if endA.Sign() < 0 || endA.Cmp(tier.n) >= 0 || endB.Sign() < 0 || endB.Cmp(tier.n) >= 0 {
+		return walkNonce, nil, nil, nil, nil, 0, fmt.Errorf("endA/endB out of range [0, n)")
+	}
+	if !tier.isOnCurve(endX, endY) {
+		return walkNonce, nil, nil, nil, nil, 0, fmt.Errorf("endpoint (endX, endY) is not on curve %s", tier.Name)
+	}
+	zeroBits = trailingZeroBitsBig(endX, tier.Bits)
+	if zeroBits < effStdBits {
+		return walkNonce, nil, nil, nil, nil, zeroBits, fmt.Errorf("insufficient Distinguished Point zero bits: got %d, need >= %d", zeroBits, effStdBits)
+	}
+
+	a0, b0 := tier.deriveStartScalars(tierSeed, minerLower, walkNonce)
+	if req.Steps <= PoUWDirectReplayMaxSteps {
+		rx, ry, ra, rb, rErr := tier.replayRhoSegment(a0, b0, req.Steps)
+		if rErr != nil {
+			return walkNonce, nil, nil, nil, nil, zeroBits, fmt.Errorf("walk replay error: %w", rErr)
+		}
+		if rx.Cmp(endX) != 0 || ry.Cmp(endY) != 0 || ra.Cmp(endA) != 0 || rb.Cmp(endB) != 0 {
+			return walkNonce, nil, nil, nil, nil, zeroBits, fmt.Errorf("canonical Pollard's Rho walk mismatch against deterministic seed")
+		}
+		return walkNonce, endA, endB, endX, endY, zeroBits, nil
+	}
+
+	if strings.TrimSpace(req.CkptRoot) == "" {
+		return walkNonce, nil, nil, nil, nil, zeroBits, fmt.Errorf("ckptRoot and segmentProofs required when steps > %d", PoUWDirectReplayMaxSteps)
+	}
+	lx, ly := tier.linearPoint(endA, endB)
+	if lx == nil || lx.Cmp(endX) != 0 || ly.Cmp(endY) != 0 {
+		return walkNonce, nil, nil, nil, nil, zeroBits, fmt.Errorf("endpoint algebraic relation endA*G + endB*Q != (endX, endY)")
+	}
+
+	numSegs := ((req.Steps - 1) / PoUWCheckpointStride) + 1
+	totalLeaves := numSegs + 1
+	requiredSegs := fiatShamirAuditSegments(req.CkptRoot, endX, req.Steps, numSegs)
+
+	proofByIdx := make(map[uint64]PoUWSegmentProof, len(req.SegmentProofs))
+	for _, sp := range req.SegmentProofs {
+		proofByIdx[sp.SegIdx] = sp
+	}
+	for _, reqIdx := range requiredSegs {
+		sp, ok := proofByIdx[reqIdx]
+		if !ok {
+			return walkNonce, nil, nil, nil, nil, zeroBits, fmt.Errorf("missing Fiat-Shamir audited segment proof segIdx=%d", reqIdx)
+		}
+		sa, ok1 := parseHexOrDecBig(sp.StartA)
+		sb, ok2 := parseHexOrDecBig(sp.StartB)
+		ea, ok3 := parseHexOrDecBig(sp.EndA)
+		eb, ok4 := parseHexOrDecBig(sp.EndB)
+		if !ok1 || !ok2 || !ok3 || !ok4 {
+			return walkNonce, nil, nil, nil, nil, zeroBits, fmt.Errorf("invalid scalars in segment proof %d", reqIdx)
+		}
+		if reqIdx == 0 && (sa.Cmp(a0) != 0 || sb.Cmp(b0) != 0) {
+			return walkNonce, nil, nil, nil, nil, zeroBits, fmt.Errorf("segment 0 start scalars do not match address-bound walk seed")
+		}
+		if reqIdx == numSegs-1 && (ea.Cmp(endA) != 0 || eb.Cmp(endB) != 0) {
+			return walkNonce, nil, nil, nil, nil, zeroBits, fmt.Errorf("final segment end scalars do not match submitted (endA, endB)")
+		}
+		if !verifyMerkleProof(ckptLeafHash(reqIdx, sa, sb), reqIdx, totalLeaves, sp.ProofStart, req.CkptRoot) {
+			return walkNonce, nil, nil, nil, nil, zeroBits, fmt.Errorf("invalid Merkle proofStart at segment %d", reqIdx)
+		}
+		if !verifyMerkleProof(ckptLeafHash(reqIdx+1, ea, eb), reqIdx+1, totalLeaves, sp.ProofEnd, req.CkptRoot) {
+			return walkNonce, nil, nil, nil, nil, zeroBits, fmt.Errorf("invalid Merkle proofEnd at segment %d", reqIdx)
+		}
+		segLen := PoUWCheckpointStride
+		if reqIdx == numSegs-1 {
+			segLen = req.Steps - reqIdx*PoUWCheckpointStride
+		}
+		rx, ry, ra, rb, rErr := tier.replayRhoSegment(sa, sb, segLen)
+		if rErr != nil {
+			return walkNonce, nil, nil, nil, nil, zeroBits, fmt.Errorf("segment %d replay failed: %w", reqIdx, rErr)
+		}
+		if ra.Cmp(ea) != 0 || rb.Cmp(eb) != 0 {
+			return walkNonce, nil, nil, nil, nil, zeroBits, fmt.Errorf("segment %d canonical step transition mismatch", reqIdx)
+		}
+		if reqIdx == numSegs-1 && (rx.Cmp(endX) != 0 || ry.Cmp(endY) != 0) {
+			return walkNonce, nil, nil, nil, nil, zeroBits, fmt.Errorf("final segment endpoint mismatch")
+		}
+	}
+	return walkNonce, endA, endB, endX, endY, zeroBits, nil
+}
+
+// VerifyAndSubmitBatch validates up to 32 Standard Distinguished Points under the exact
+// same cryptographic & leaky-bucket rules as VerifyAndSubmit, aggregates total rewardWei,
+// and broadcasts a single BPQ payout transaction for the entire batch.
+func (e *PoUWEngine) VerifyAndSubmitBatch(ctx context.Context, req PoUWBatchSubmitRequest, _ string) (*PoUWBatchSubmitResult, int, error) {
+	if len(req.Submissions) == 0 {
+		return nil, 400, fmt.Errorf("submissions must contain 1..%d Distinguished Points", PoUWMaxBatchSubmissions)
+	}
+	if len(req.Submissions) > PoUWMaxBatchSubmissions {
+		return nil, 400, fmt.Errorf("batch size %d exceeds maximum of %d submissions", len(req.Submissions), PoUWMaxBatchSubmissions)
+	}
+
+	batchMinerRaw := strings.TrimSpace(req.Miner)
+	if batchMinerRaw == "" {
+		batchMinerRaw = strings.TrimSpace(req.Submissions[0].Miner)
+	}
+	if !common.IsHexAddress(batchMinerRaw) {
+		return nil, 400, fmt.Errorf("invalid 0x miner address")
+	}
+	minerAddr := common.HexToAddress(batchMinerRaw)
+	minerLower := strings.ToLower(minerAddr.Hex())
+
+	chainKey := strings.ToLower(strings.TrimSpace(req.Chain))
+	if chainKey == "" && len(req.Submissions) > 0 {
+		chainKey = strings.ToLower(strings.TrimSpace(req.Submissions[0].Chain))
+	}
+	if chainKey == "" {
+		chainKey = "hub"
+	}
+	switch chainKey {
+	case "hub", "4691", "3":
+		chainKey = "hub"
+	case "9001", "0x9001", "46911", "3001":
+		chainKey = "9001"
+	case "9002", "0x9002", "46912", "3002":
+		chainKey = "9002"
+	case "9003", "0x9003", "46913", "3003":
+		chainKey = "9003"
+	default:
+		return nil, 400, fmt.Errorf("unsupported chain (use hub, 9001, 9002, or 9003)")
+	}
+
+	now := time.Now()
+	e.mu.Lock()
+	e.refillBucketsLocked(now.Unix())
+	tier := e.activeTierLocked()
+	tp := e.ensureActiveTierProgressLocked()
+	tierSeed := tp.TierSeed
+	effStdBits := e.effectiveDpBitsLocked()
+	e.mu.Unlock()
+
+	type preverifiedItem struct {
+		valid     bool
+		errMsg    string
+		walkNonce string
+		seedKey   string
+		steps     uint64
+		zeroBits  int
+		endA      *big.Int
+		endB      *big.Int
+		endX      *big.Int
+		endY      *big.Int
+	}
+
+	pre := make([]preverifiedItem, len(req.Submissions))
+	seenInBatch := make(map[string]bool, len(req.Submissions))
+
+	for idx, sub := range req.Submissions {
+		wnRaw := strings.TrimSpace(sub.WalkNonce)
+		if sub.Miner != "" {
+			if !common.IsHexAddress(sub.Miner) || strings.ToLower(common.HexToAddress(sub.Miner).Hex()) != minerLower {
+				pre[idx] = preverifiedItem{walkNonce: wnRaw, errMsg: "submission miner does not match batch miner"}
+				continue
+			}
+		}
+		if sub.TierID != "" && !strings.EqualFold(strings.TrimSpace(sub.TierID), tier.ID) {
+			pre[idx] = preverifiedItem{
+				walkNonce: wnRaw,
+				errMsg:    fmt.Sprintf("tier mismatch: submitted %s, active tier is %s", sub.TierID, tier.ID),
+			}
+			continue
+		}
+		wn, endA, endB, endX, endY, zBits, vErr := validateBatchCandidateWalk(tier, tierSeed, effStdBits, minerLower, sub)
+		if vErr != nil {
+			pre[idx] = preverifiedItem{walkNonce: wn, zeroBits: zBits, errMsg: vErr.Error()}
+			continue
+		}
+		seedKey := fmt.Sprintf("%s|%s|%s", tier.ID, minerLower, wn)
+		if seenInBatch[seedKey] {
+			pre[idx] = preverifiedItem{walkNonce: wn, zeroBits: zBits, errMsg: "duplicate walkNonce within batch"}
+			continue
+		}
+		seenInBatch[seedKey] = true
+		pre[idx] = preverifiedItem{
+			valid:     true,
+			walkNonce: wn,
+			seedKey:   seedKey,
+			steps:     sub.Steps,
+			zeroBits:  zBits,
+			endA:      endA,
+			endB:      endB,
+			endX:      endX,
+			endY:      endY,
+		}
+	}
+
+	// Commit all accepted shares atomically under engine lock
+	e.mu.Lock()
+	now = time.Now()
+	e.refillBucketsLocked(now.Unix())
+	if e.activeTierLocked().ID != tier.ID {
+		curID := e.activeTierLocked().ID
+		e.mu.Unlock()
+		return nil, 409, fmt.Errorf("tier %s was just cracked! Active tier is now %s", tier.ID, curID)
+	}
+
+	curMintedWei, _ := new(big.Int).SetString(e.state.TotalMintedWei, 10)
+	if curMintedWei == nil {
+		curMintedWei = unit.ConvertIotxToRau(int64(PoUWBootstrapBPQ))
+	}
+	tp = e.ensureActiveTierProgressLocked()
+
+	results := make([]PoUWBatchItemResult, len(req.Submissions))
+	totalRewardWei := big.NewInt(0)
+	var (
+		acceptedCount    int
+		rejectedCount    int
+		totalSteps       uint64
+		totalShareUnits  uint64
+		batchCrackedRec  *CrackedTierRecord
+		firstRejectError string
+	)
+
+	for idx, p := range pre {
+		if !p.valid {
+			rejectedCount++
+			if firstRejectError == "" {
+				firstRejectError = p.errMsg
+			}
+			results[idx] = PoUWBatchItemResult{
+				Index:     idx,
+				WalkNonce: p.walkNonce,
+				OK:        false,
+				Accepted:  false,
+				Error:     p.errMsg,
+				ZeroBits:  p.zeroBits,
+				MintedWei: "0",
+				MintedBPQ: "0",
+			}
+			continue
+		}
+		if batchCrackedRec != nil {
+			rejectedCount++
+			msg := fmt.Sprintf("tier %s cracked earlier in batch; active tier is now %s", tier.ID, e.activeTierLocked().ID)
+			results[idx] = PoUWBatchItemResult{
+				Index:     idx,
+				WalkNonce: p.walkNonce,
+				OK:        false,
+				Accepted:  false,
+				Error:     msg,
+				ZeroBits:  p.zeroBits,
+				MintedWei: "0",
+				MintedBPQ: "0",
+			}
+			continue
+		}
+		if _, used := e.state.UsedSeeds[p.seedKey]; used {
+			rejectedCount++
+			msg := "duplicate walkNonce already claimed for this address and tier"
+			if firstRejectError == "" {
+				firstRejectError = msg
+			}
+			results[idx] = PoUWBatchItemResult{
+				Index:     idx,
+				WalkNonce: p.walkNonce,
+				OK:        false,
+				Accepted:  false,
+				Error:     msg,
+				ZeroBits:  p.zeroBits,
+				MintedWei: "0",
+				MintedBPQ: "0",
+			}
+			continue
+		}
+
+		e.state.UsedSeeds[p.seedKey] = now.Unix()
+
+		bonusBits := p.zeroBits - effStdBits
+		if bonusBits < 0 {
+			bonusBits = 0
+		}
+		if bonusBits > PoUWMaxBatchBonusBits {
+			bonusBits = PoUWMaxBatchBonusBits
+		}
+		requestedUnits := (uint64(1) << bonusBits) * PoUWShareUnitScale
+
+		var grantedUnits uint64
+		var itemWei *big.Int
+		if chainKey == "hub" {
+			if e.state.OpenBucketUnits >= requestedUnits {
+				grantedUnits = requestedUnits
+				e.state.OpenBucketUnits -= grantedUnits
+			} else if e.state.OpenBucketUnits > 0 {
+				grantedUnits = e.state.OpenBucketUnits / 2
+				if grantedUnits == 0 {
+					grantedUnits = e.state.OpenBucketUnits
+				}
+				e.state.OpenBucketUnits -= grantedUnits
+			}
+			var nextUnits uint64
+			itemWei, nextUnits = computeRewardWei(e.state.EmittedCurveUnits, grantedUnits, curMintedWei)
+			e.state.EmittedCurveUnits = nextUnits
+			curMintedWei.Add(curMintedWei, itemWei)
+			e.state.TotalMintedWei = curMintedWei.String()
+		} else {
+			grantedUnits = requestedUnits
+			itemWei = unit.ConvertIotxToRau(5)
+		}
+
+		tp.VerifiedSteps += p.steps
+		tp.VerifiedDPs++
+
+		ms, ok := e.state.Miners[minerLower]
+		if !ok {
+			ms = &MinerStats{Address: minerAddr.Hex(), MintedWei: "0"}
+			e.state.Miners[minerLower] = ms
+		}
+		ms.Address = minerAddr.Hex()
+		ms.VerifiedSteps += p.steps
+		ms.StandardDPs++
+		ms.LastActiveSec = now.Unix()
+		if chainKey == "hub" {
+			ms.ShareUnits += grantedUnits
+			prevM, _ := new(big.Int).SetString(ms.MintedWei, 10)
+			if prevM == nil {
+				prevM = big.NewInt(0)
+			}
+			prevM.Add(prevM, itemWei)
+			ms.MintedWei = prevM.String()
+		}
+
+		storedInTable := false
+		var itemCracked *CrackedTierRecord
+		if p.zeroBits >= tier.BaseDpBits {
+			storedInTable = true
+			normX := fmtHexBig(p.endX)
+			curRec := dpEntry{
+				EndXHex:   normX,
+				EndYHex:   fmtHexBig(p.endY),
+				EndAHex:   fmtHexBig(p.endA),
+				EndBHex:   fmtHexBig(p.endB),
+				Miner:     minerAddr.Hex(),
+				WalkNonce: p.walkNonce,
+				Steps:     p.steps,
+				ZeroBits:  p.zeroBits,
+				Timestamp: now.Unix(),
+			}
+
+			if prev, exists := e.dpTable[normX]; exists {
+				pa, _ := parseHexOrDecBig(prev.EndAHex)
+				pb, _ := parseHexOrDecBig(prev.EndBHex)
+				py, _ := parseHexOrDecBig(prev.EndYHex)
+				if pa != nil && pb != nil && py != nil {
+					if privD := solveCollisionKey(tier, pa, pb, py, p.endA, p.endB, p.endY); privD != nil {
+						itemCracked = &CrackedTierRecord{
+							TierIndex:        tier.Index,
+							TierID:           tier.ID,
+							TierName:         tier.Name,
+							Bits:             tier.Bits,
+							PrivateKeyHex:    fmtHexBig(privD),
+							PublicKeyQx:      tier.QxHex,
+							PublicKeyQy:      tier.QyHex,
+							CollisionX:       normX,
+							FinderPlanter:    prev.Miner,
+							FinderCollider:   minerAddr.Hex(),
+							TotalVerifiedDPs: tp.VerifiedDPs,
+							TotalSteps:       tp.VerifiedSteps,
+							CrackedAtUnix:    now.Unix(),
+						}
+						e.state.CrackedTiers = append(e.state.CrackedTiers, *itemCracked)
+						ms.TiersCracked++
+						if planterLower := strings.ToLower(prev.Miner); planterLower != minerLower {
+							if pms, ok := e.state.Miners[planterLower]; ok {
+								pms.TiersCracked++
+							}
+						}
+						if e.state.ActiveTierIndex < len(e.ladder)-1 {
+							e.state.ActiveTierIndex++
+						}
+						e.dpTable = make(map[string]dpEntry)
+						nextTP := e.ensureActiveTierProgressLocked()
+						nextTP.TierSeed = fmt.Sprintf("BunkerNet-TierSeed-v1:%s:after-%s-%d", e.activeTierLocked().ID, tier.ID, now.Unix())
+						batchCrackedRec = itemCracked
+					}
+				}
+			}
+
+			if itemCracked == nil {
+				e.dpTable[normX] = curRec
+				_ = e.appendDPEntryLocked(tier.ID, curRec)
+			}
+		}
+
+		acceptedCount++
+		totalSteps += p.steps
+		totalShareUnits += grantedUnits
+		totalRewardWei.Add(totalRewardWei, itemWei)
+
+		results[idx] = PoUWBatchItemResult{
+			Index:           idx,
+			WalkNonce:       p.walkNonce,
+			OK:              true,
+			Accepted:        true,
+			ZeroBits:        p.zeroBits,
+			VerifiedSteps:   p.steps,
+			ShareUnits:      grantedUnits,
+			CreditedShares:  float64(grantedUnits) / float64(PoUWShareUnitScale),
+			MintedWei:       itemWei.String(),
+			MintedBPQ:       formatWeiToBPQ(itemWei),
+			StoredInDPTable: storedInTable,
+			TierCracked:     itemCracked != nil,
+			CrackedRecord:   itemCracked,
+		}
+	}
+
+	activeTierAfter := e.activeTierLocked().ID
+	if acceptedCount > 0 {
+		_ = e.persistStateLocked()
+	}
+	e.mu.Unlock()
+
+	if acceptedCount == 0 {
+		return &PoUWBatchSubmitResult{
+			OK:             false,
+			Miner:          minerAddr.Hex(),
+			Chain:          chainKey,
+			AcceptedCount:  0,
+			RejectedCount:  rejectedCount,
+			TotalMintedWei: "0",
+			TotalMintedBPQ: "0",
+			ActiveTierID:   activeTierAfter,
+			Results:        results,
+			Error:          firstRejectError,
+		}, 400, nil
+	}
+
+	var txHash string
+	var blockNum uint64
+	if e.stack != nil && totalRewardWei.Sign() > 0 {
+		targetClient := e.resolveChainClient(chainKey)
+		if targetClient == nil {
+			return nil, 503, fmt.Errorf("chain %s client unavailable", chainKey)
+		}
+		txCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+
+		rcpt, txErr := e.sendPipelinedFaucetTx(txCtx, chainKey, targetClient, minerAddr, totalRewardWei)
+		if txErr != nil {
+			log.Printf("[pouw] warn: batch payout failed for %s (%s wei, %d DPs): %v",
+				minerAddr.Hex(), totalRewardWei.String(), acceptedCount, txErr)
+			return nil, 500, fmt.Errorf("PoUW batch verified (%d DPs) but payout tx failed: %w", acceptedCount, txErr)
+		}
+		if rcpt.Status != types.ReceiptStatusSuccessful {
+			return nil, 500, fmt.Errorf("PoUW batch payout tx reverted: %s", rcpt.TxHash.Hex())
+		}
+		txHash = rcpt.TxHash.Hex()
+		blockNum = rcpt.BlockNumber.Uint64()
+
+		e.stack.state.AddActivity(ActivityItem{
+			Timestamp:   time.Now().UnixMilli(),
+			Chain:       chainKey,
+			Kind:        "pouwMineBatch",
+			Summary:     fmt.Sprintf("PoUW batch drip %s BPQ (%d DPs, %d steps on %s) -> %s", formatWeiToBPQ(totalRewardWei), acceptedCount, totalSteps, tier.Name, minerAddr.Hex()),
+			TxHash:      txHash,
+			BlockNumber: blockNum,
+			GasUsed:     rcpt.GasUsed,
+		})
+
+		if batchCrackedRec != nil {
+			inscribeMsg := []byte(fmt.Sprintf("BUNKERNET_ECC_CRACKED|%s|d=%s|Qx=%s|planter=%s|collider=%s",
+				batchCrackedRec.TierID, batchCrackedRec.PrivateKeyHex, batchCrackedRec.PublicKeyQx, batchCrackedRec.FinderPlanter, batchCrackedRec.FinderCollider))
+			selfAddr := e.stack.keys.DeployerAddr
+			e.stack.deployerMu.Lock()
+			aRcpt, aErr := e.stack.hub.client.SendTx(txCtx, e.stack.keys.Deployer, &selfAddr, big.NewInt(0), 120_000, inscribeMsg)
+			e.stack.deployerMu.Unlock()
+			if aErr == nil && aRcpt.Status == types.ReceiptStatusSuccessful {
+				e.mu.Lock()
+				batchCrackedRec.AttestTxHash = aRcpt.TxHash.Hex()
+				batchCrackedRec.AttestBlock = aRcpt.BlockNumber.Uint64()
+				if n := len(e.state.CrackedTiers); n > 0 && e.state.CrackedTiers[n-1].TierID == batchCrackedRec.TierID {
+					e.state.CrackedTiers[n-1].AttestTxHash = batchCrackedRec.AttestTxHash
+					e.state.CrackedTiers[n-1].AttestBlock = batchCrackedRec.AttestBlock
+					_ = e.persistStateLocked()
+				}
+				e.mu.Unlock()
+
+				e.stack.state.AddActivity(ActivityItem{
+					Timestamp:   time.Now().UnixMilli(),
+					Chain:       "hub",
+					Kind:        "eccCracked",
+					Summary:     fmt.Sprintf("Classical curve cracked: %s private key d=%s recovered -> advancing to %s", batchCrackedRec.TierName, batchCrackedRec.PrivateKeyHex, activeTierAfter),
+					TxHash:      aRcpt.TxHash.Hex(),
+					BlockNumber: aRcpt.BlockNumber.Uint64(),
+					GasUsed:     aRcpt.GasUsed,
+				})
+				log.Printf("[pouw] *** CLASSICAL CURVE CRACKED (batch) *** %s d=%s tx=%s -> next=%s",
+					batchCrackedRec.TierName, batchCrackedRec.PrivateKeyHex, aRcpt.TxHash.Hex(), activeTierAfter)
+			}
+		}
+	}
+
+	return &PoUWBatchSubmitResult{
+		OK:                  true,
+		Miner:               minerAddr.Hex(),
+		Chain:               chainKey,
+		AcceptedCount:       acceptedCount,
+		RejectedCount:       rejectedCount,
+		TotalVerifiedSteps:  totalSteps,
+		TotalShareUnits:     totalShareUnits,
+		TotalCreditedShares: float64(totalShareUnits) / float64(PoUWShareUnitScale),
+		TotalMintedWei:      totalRewardWei.String(),
+		TotalMintedBPQ:      formatWeiToBPQ(totalRewardWei),
+		TxHash:              txHash,
+		BlockNumber:         blockNum,
+		ActiveTierID:        activeTierAfter,
+		TierCracked:         batchCrackedRec != nil,
+		CrackedRecord:       batchCrackedRec,
+		Results:             results,
+	}, 200, nil
 }
 
 // sendPipelinedFaucetTx allocates monotonically increasing Faucet nonces and broadcasts immediately

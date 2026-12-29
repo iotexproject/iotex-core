@@ -24,6 +24,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet"
 	bnaccount "github.com/iotexproject/iotex-core/v2/pkg/bunkernet/account"
 	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet/arsenal"
+	"github.com/iotexproject/iotex-core/v2/pkg/bunkernet/subnet"
 	"github.com/iotexproject/iotex-core/v2/pkg/rv64im"
 )
 
@@ -39,16 +40,37 @@ type targetTrophyMeta struct {
 }
 
 const (
-	defaultRedeemURL          = "https://bunkerpq.ai/#redeem"
-	grantFlagshipOrReference  = "Sponsor Research Grant (Off-Chain Redeem — Zero-Value Hub Adjudication)"
-	grantCanaryCalibration    = "Canary Calibration Grant (Off-Chain Redeem — Zero-Value Hub Adjudication)"
-	sponsorFlagship           = "BunkerNet Flagship (IoTeX Research)"
-	sponsorRedTeamCanary      = "Red-Team Canary Program"
-	sponsorReferenceTrack     = "Reference PQ Track"
-	sponsorCommunityTrack     = "Community Arena Track"
+	defaultRedeemURL         = "https://bunkerpq.ai/#redeem"
+	grantFlagshipOrReference = "Sponsor Research Grant (Off-Chain Redeem — Zero-Value Hub Adjudication)"
+	grantCanaryCalibration   = "Canary Calibration Grant (Off-Chain Redeem — Zero-Value Hub Adjudication)"
+	sponsorFlagship          = "BunkerNet Flagship (IoTeX Research)"
+	sponsorRedTeamCanary     = "Red-Team Canary Program"
+	sponsorReferenceTrack    = "Reference PQ Track"
+	sponsorCommunityTrack    = "Community Arena Track"
 )
 
+const canaryAlgFamily = "Canary-Trunc16-RedTeam"
+
 func subnetTrophyMeta(subnetID uint32) targetTrophyMeta {
+	return subnetTrophyMetaFor(subnetID, "", "Active")
+}
+
+func subnetTrophyMetaFor(subnetID uint32, algFamily, status string) targetTrophyMeta {
+	if algFamily == canaryAlgFamily || (subnetID == 0x9004 && algFamily == "") {
+		order := 0
+		if strings.EqualFold(status, "Quarantined") {
+			order = 90
+		}
+		return targetTrophyMeta{
+			TrophyToken:     "BPQ-3",
+			Sponsor:         sponsorRedTeamCanary,
+			OffchainGrant:   grantCanaryCalibration,
+			RedeemURL:       defaultRedeemURL,
+			IsRedTeamTarget: true,
+			Rung:            "Rung 0 · CPU <10s",
+			RungOrder:       order,
+		}
+	}
 	switch subnetID {
 	case 0x9001:
 		return targetTrophyMeta{
@@ -79,16 +101,6 @@ func subnetTrophyMeta(subnetID uint32) targetTrophyMeta {
 			IsRedTeamTarget: false,
 			Rung:            "Hardened",
 			RungOrder:       12,
-		}
-	case 0x9004:
-		return targetTrophyMeta{
-			TrophyToken:     "BPQ-3",
-			Sponsor:         sponsorRedTeamCanary,
-			OffchainGrant:   grantCanaryCalibration,
-			RedeemURL:       defaultRedeemURL,
-			IsRedTeamTarget: true,
-			Rung:            "Rung 0 · CPU <10s",
-			RungOrder:       0,
 		}
 	default:
 		idx := 4
@@ -461,9 +473,21 @@ func (a *apiServer) handleTargets(w http.ResponseWriter, r *http.Request) {
 	}
 	base := a.publicBaseURL(r)
 
+	// Keep the active Canary + at most the 1 most recent slain Canary in /api/targets
+	// so old dead canary epochs never clutter the top of the Red-Team target board.
+	var latestSlainCanaryID uint32
+	for _, sub := range ns.Subnets {
+		if sub.AlgFamily == canaryAlgFamily && sub.Status == "Quarantined" && sub.SubnetID > latestSlainCanaryID {
+			latestSlainCanaryID = sub.SubnetID
+		}
+	}
+
 	items := make([]targetSummaryItem, 0, len(ns.Subnets)+len(ns.Suites))
 	for _, sub := range ns.Subnets {
-		tm := subnetTrophyMeta(sub.SubnetID)
+		if sub.AlgFamily == canaryAlgFamily && sub.Status == "Quarantined" && sub.SubnetID != latestSlainCanaryID {
+			continue
+		}
+		tm := subnetTrophyMetaFor(sub.SubnetID, sub.AlgFamily, sub.Status)
 		it := targetSummaryItem{
 			ID:               sub.ID,
 			Name:             sub.Name,
@@ -476,6 +500,7 @@ func (a *apiServer) handleTargets(w http.ResponseWriter, r *http.Request) {
 			SurvivedBlocks:   sub.SurvivedBlocks,
 			BundleURL:        fmt.Sprintf("%s/api/targets/%s/bundle.json", base, sub.ID),
 			VerifierBinURL:   fmt.Sprintf("%s/api/targets/%s/verifier.bin", base, sub.ID),
+			AttackScriptURL:  fmt.Sprintf("%s/api/targets/%s/attack.py", base, sub.ID),
 			BountyBpq:        sub.BountyBpq,
 			MeasuredGas:      sub.MeasuredGas,
 			MaxVerifyGas:     sub.MaxVerifyGas,
@@ -484,9 +509,6 @@ func (a *apiServer) handleTargets(w http.ResponseWriter, r *http.Request) {
 			OffchainGrant:    sub.OffchainGrant,
 			RedeemURL:        sub.RedeemURL,
 			sortOrder:        tm.RungOrder,
-		}
-		if sub.SubnetID == 0x9004 {
-			it.AttackScriptURL = fmt.Sprintf("%s/api/targets/0x9004/attack.py", base)
 		}
 		items = append(items, it)
 	}
@@ -508,6 +530,7 @@ func (a *apiServer) handleTargets(w http.ResponseWriter, r *http.Request) {
 			SurvivedBlocks:   s.SurvivedBlocks,
 			BundleURL:        fmt.Sprintf("%s/api/targets/%s/bundle.json", base, s.ID),
 			VerifierBinURL:   binURL,
+			AttackScriptURL:  fmt.Sprintf("%s/api/targets/%s/attack.py", base, s.ID),
 			BountyBpq:        s.BountyBpq,
 			MeasuredGas:      s.MeasuredGas,
 			MaxVerifyGas:     s.MaxVerifyGas,
@@ -534,7 +557,32 @@ func (a *apiServer) handleTargets(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, items)
 }
 
-// /api/targets/{id}/{bundle.json|verifier.bin|attack.py}
+func (a *apiServer) resolveActiveCanaryID(ctx context.Context, r *http.Request) (string, error) {
+	ns, err := a.collectNetworkSnapshot(ctx, r)
+	if err != nil {
+		return "", err
+	}
+	if ns.ActiveCanaryID != "" {
+		return ns.ActiveCanaryID, nil
+	}
+	var bestID uint32
+	for _, sub := range ns.Subnets {
+		if sub.AlgFamily == canaryAlgFamily || sub.SubnetID == 0x9004 {
+			if sub.Status == "Active" {
+				return sub.ID, nil
+			}
+			if sub.SubnetID > bestID {
+				bestID = sub.SubnetID
+			}
+		}
+	}
+	if bestID > 0 {
+		return fmt.Sprintf("0x%04x", bestID), nil
+	}
+	return "", fmt.Errorf("no Canary-Trunc16-RedTeam target registered")
+}
+
+// /api/targets/{id|canary}/{bundle.json|verifier.bin|attack.py}
 func (a *apiServer) handleTargetSubroute(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "use GET"})
@@ -545,30 +593,43 @@ func (a *apiServer) handleTargetSubroute(w http.ResponseWriter, r *http.Request)
 	if len(parts) != 2 {
 		writeJSON(w, http.StatusNotFound, map[string]any{
 			"ok":    false,
-			"error": "expected /api/targets/{id}/bundle.json, /api/targets/{id}/verifier.bin, or /api/targets/0x9004/attack.py",
+			"error": "expected /api/targets/{id}/bundle.json, /api/targets/{id}/verifier.bin, or /api/targets/{id}/attack.py",
 		})
 		return
 	}
-	id := normalizeTargetID(parts[0])
-	if id == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid target id"})
-		return
+	rawTarget := strings.ToLower(strings.TrimSpace(parts[0]))
+	var (
+		requestedID string
+		resolvedID  string
+	)
+	if rawTarget == "canary" {
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		cid, err := a.resolveActiveCanaryID(ctx, r)
+		cancel()
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		requestedID = "canary"
+		resolvedID = cid
+	} else {
+		id := normalizeTargetID(parts[0])
+		if id == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid target id"})
+			return
+		}
+		requestedID = id
+		resolvedID = id
 	}
+
 	action := strings.ToLower(parts[1])
 	switch action {
 	case "bundle.json":
-		a.handleTargetBundle(w, r, id)
+		a.handleTargetBundle(w, r, resolvedID)
 	case "verifier.bin":
-		a.handleTargetVerifierBin(w, r, id)
+		a.handleTargetVerifierBin(w, r, resolvedID)
 	case "attack.py":
-		if id != "0x9004" {
-			writeJSON(w, http.StatusNotFound, map[string]any{
-				"ok":    false,
-				"error": fmt.Sprintf("attack.py reference solver is published for 0x9004; fetch /api/targets/%s/bundle.json for full specs and AI agent prompt", id),
-			})
-			return
-		}
-		a.handleCanary0x9004AttackPy(w, r)
+		a.handleTargetAttackPy(w, r, requestedID, resolvedID)
 	default:
 		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "unknown target artifact (use bundle.json, verifier.bin, or attack.py)"})
 	}
@@ -580,19 +641,38 @@ func (a *apiServer) resolveVerifierBinary(ctx context.Context, id string) ([]byt
 		return nil, "", fmt.Errorf("invalid target id")
 	}
 	// Consensus subnets (0x9001+)
-	switch uint32(val) {
-	case 0x9001:
+	subID := uint32(val)
+	switch {
+	case subID == 0x9001 && a.stack.cmqPlugin != nil:
 		b := a.stack.cmqPlugin.Info().VerifyQCBin
 		return b, fmt.Sprintf("verifier-%s.bin", id), nil
-	case 0x9002:
+	case subID == 0x9002 && a.stack.alicePlugin != nil:
 		b := a.stack.alicePlugin.Info().VerifyQCBin
 		return b, fmt.Sprintf("verifier-%s.bin", id), nil
-	case 0x9003:
+	case subID == 0x9003 && a.stack.bobPlugin != nil:
 		b := a.stack.bobPlugin.Info().VerifyQCBin
 		return b, fmt.Sprintf("verifier-%s.bin", id), nil
-	case 0x9004:
+	case subID == 0x9004 && a.stack.canaryPlugin != nil:
 		b := a.stack.canaryPlugin.Info().VerifyQCBin
 		return b, fmt.Sprintf("verifier-%s.bin", id), nil
+	case subID >= 0x9004 && a.stack.canaryPlugin != nil:
+		canaryAlg := a.stack.canaryPlugin.Info().AlgFamily
+		snap := a.stack.state.Snapshot()
+		if sm, ok := snap.Subnets[subID]; ok && sm.AlgFamily == canaryAlg {
+			b := a.stack.canaryPlugin.Info().VerifyQCBin
+			return b, fmt.Sprintf("verifier-%s.bin", id), nil
+		}
+		if snap.Contracts.LightClientRegistry != "" && a.stack.hub != nil && a.stack.hub.client != nil {
+			regAddr := common.HexToAddress(snap.Contracts.LightClientRegistry)
+			if entries, sErr := subnet.FetchScorecard(ctx, a.stack.hub.client, regAddr); sErr == nil {
+				for _, e := range entries {
+					if e.SubnetID == subID && e.AlgFamily == canaryAlg {
+						b := a.stack.canaryPlugin.Info().VerifyQCBin
+						return b, fmt.Sprintf("verifier-%s.bin", id), nil
+					}
+				}
+			}
+		}
 	}
 
 	// Account ciphers
@@ -672,14 +752,14 @@ func (a *apiServer) handleTargetBundle(w http.ResponseWriter, r *http.Request, i
 func (a *apiServer) buildConsensusBundle(base, rpcURL string, ns *networkSnapshot, sub liveSubnetPayload) map[string]any {
 	regAddr := ns.Contracts.LightClientRegistry
 	conflictHeight := sub.FinalizedHeight + 1
-	if sub.SubnetID == 0x9002 {
+	if sub.SubnetID == 0x9002 || sub.SubnetID == 0x9003 {
 		conflictHeight = sub.CheckpointSeq + 1
 	}
 	if conflictHeight < 2 {
 		conflictHeight = 2
 	}
 
-	params := consensusCryptoParams(sub)
+	params := a.consensusCryptoParams(sub)
 	verifierBinURL := fmt.Sprintf("%s/api/targets/%s/verifier.bin", base, sub.ID)
 
 	witnessSpec := map[string]any{
@@ -760,23 +840,23 @@ func (a *apiServer) buildConsensusBundle(base, rpcURL string, ns *networkSnapsho
 	aiPrompt := buildConsensusAIPrompt(base, rpcURL, regAddr, sub, conflictHeight)
 
 	bundle := map[string]any{
-		"ok":                  true,
-		"id":                  sub.ID,
-		"name":                sub.Name,
-		"family":              sub.AlgFamily,
-		"targetKind":          "consensus",
-		"trophyToken":         sub.TrophyToken,
-		"rung":                sub.Rung,
-		"isRedTeamTarget":     sub.IsRedTeamTarget,
-		"status":              sub.Status,
-		"survivedBlocks":      sub.SurvivedBlocks,
-		"bountyBpq":           sub.BountyBpq,
-		"sponsor":             sub.Sponsor,
-		"offchainGrant":       sub.OffchainGrant,
-		"redeemUrl":           sub.RedeemURL,
-		"chainId":             4691,
-		"rpcUrl":              rpcURL,
-		"contractAddress":     regAddr,
+		"ok":              true,
+		"id":              sub.ID,
+		"name":            sub.Name,
+		"family":          sub.AlgFamily,
+		"targetKind":      "consensus",
+		"trophyToken":     sub.TrophyToken,
+		"rung":            sub.Rung,
+		"isRedTeamTarget": sub.IsRedTeamTarget,
+		"status":          sub.Status,
+		"survivedBlocks":  sub.SurvivedBlocks,
+		"bountyBpq":       sub.BountyBpq,
+		"sponsor":         sub.Sponsor,
+		"offchainGrant":   sub.OffchainGrant,
+		"redeemUrl":       sub.RedeemURL,
+		"chainId":         4691,
+		"rpcUrl":          rpcURL,
+		"contractAddress": regAddr,
 		"contracts": map[string]string{
 			"lightClientRegistry": regAddr,
 			"subnetEscrowRouter":  ns.Contracts.SubnetEscrowRouter,
@@ -793,9 +873,7 @@ func (a *apiServer) buildConsensusBundle(base, rpcURL string, ns *networkSnapsho
 		"witnessEncodingSpec": witnessSpec,
 		"submitSteps":         submitSteps,
 		"aiAgentPrompt":       aiPrompt,
-	}
-	if sub.SubnetID == 0x9004 {
-		bundle["attackScriptUrl"] = fmt.Sprintf("%s/api/targets/0x9004/attack.py", base)
+		"attackScriptUrl":     fmt.Sprintf("%s/api/targets/%s/attack.py", base, sub.ID),
 	}
 	return bundle
 }
@@ -830,11 +908,11 @@ func (a *apiServer) buildCipherBundle(ctx context.Context, base, rpcURL string, 
 	if sampleData == nil {
 		if entry, ok := a.stack.cipherBench.byScheme[s.SchemeID]; ok && entry.SamplePKHex != "" {
 			sampleData = map[string]any{
-				"source":       "deterministic benchmark vector (scheme has no active BountyVault)",
-				"testPubKey":   entry.SamplePKHex,
-				"testDigest":   entry.SampleDigestHex,
-				"testSig":      entry.SampleSigHex,
-				"measuredGas":  entry.MeasuredGas,
+				"source":      "deterministic benchmark vector (scheme has no active BountyVault)",
+				"testPubKey":  entry.SamplePKHex,
+				"testDigest":  entry.SampleDigestHex,
+				"testSig":     entry.SampleSigHex,
+				"measuredGas": entry.MeasuredGas,
 			}
 		} else {
 			sampleData = map[string]any{
@@ -852,7 +930,7 @@ func (a *apiServer) buildCipherBundle(ctx context.Context, base, rpcURL string, 
 		"sandboxPrecompile":        bunkernet.AddrSandbox.Hex(),
 		"pqVerifierPrecompile":     bunkernet.AddrPQVerifier.Hex(),
 		"challengeMode":            "SigEUFCMA (mode = 1)",
-		"targetDigestFormula":      `keccak256("IoTeX-BunkerNet-EUFCMA-v3" || uint64_be(4691) || address(0x670002) || uint16_be(schemeId) || uint8(1) || uint64_be(vaultId) || address(attacker))`,
+		"targetDigestFormula":      `sha256("IoTeX-BunkerNet-EUFCMA-v3" || uint64_be(4691) || address(0x670002) || uint16_be(schemeId) || uint8(1) || uint64_be(vaultId) || address(attacker))`,
 		"commitHashFormula":        `keccak256("IoTeX-BunkerNet-Commit-v3" || uint64_be(4691) || address(0x670002) || uint16_be(schemeId) || uint8(1) || uint64_be(vaultId) || address(attacker) || bytes32(salt) || keccak256(forgedSig))`,
 		"claimBondBpq":             100,
 		"minRevealBlocks":          bunkernet.MinRevealBlocks,
@@ -924,23 +1002,23 @@ func (a *apiServer) buildCipherBundle(ctx context.Context, base, rpcURL string, 
 	aiPrompt := buildCipherAIPrompt(base, rpcURL, s, vaultID, challengePK)
 
 	bundle := map[string]any{
-		"ok":               true,
-		"id":               s.ID,
-		"name":             s.Name,
-		"family":           s.Family,
-		"targetKind":       "cipher",
-		"trophyToken":      s.TrophyToken,
-		"rung":             s.Rung,
-		"isRedTeamTarget":  s.IsRedTeamTarget,
-		"status":           s.Status,
-		"survivedBlocks":   s.SurvivedBlocks,
-		"bountyBpq":        s.BountyBpq,
-		"sponsor":          s.Sponsor,
-		"offchainGrant":    s.OffchainGrant,
-		"redeemUrl":        s.RedeemURL,
-		"chainId":          4691,
-		"rpcUrl":           rpcURL,
-		"contractAddress":  bunkernet.AddrBountyVault.Hex(),
+		"ok":              true,
+		"id":              s.ID,
+		"name":            s.Name,
+		"family":          s.Family,
+		"targetKind":      "cipher",
+		"trophyToken":     s.TrophyToken,
+		"rung":            s.Rung,
+		"isRedTeamTarget": s.IsRedTeamTarget,
+		"status":          s.Status,
+		"survivedBlocks":  s.SurvivedBlocks,
+		"bountyBpq":       s.BountyBpq,
+		"sponsor":         s.Sponsor,
+		"offchainGrant":   s.OffchainGrant,
+		"redeemUrl":       s.RedeemURL,
+		"chainId":         4691,
+		"rpcUrl":          rpcURL,
+		"contractAddress": bunkernet.AddrBountyVault.Hex(),
 		"contracts": map[string]string{
 			"bountyVault":    bunkernet.AddrBountyVault.Hex(),
 			"cipherRegistry": bunkernet.AddrCipherRegistry.Hex(),
@@ -959,11 +1037,12 @@ func (a *apiServer) buildCipherBundle(ctx context.Context, base, rpcURL string, 
 		"witnessEncodingSpec": witnessSpec,
 		"submitSteps":         submitSteps,
 		"aiAgentPrompt":       aiPrompt,
+		"attackScriptUrl":     fmt.Sprintf("%s/api/targets/%s/attack.py", base, s.ID),
 	}
 	return bundle
 }
 
-func consensusCryptoParams(sub liveSubnetPayload) map[string]any {
+func (a *apiServer) consensusCryptoParams(sub liveSubnetPayload) map[string]any {
 	base := map[string]any{
 		"quorum":        sub.Quorum,
 		"thresholdNum":  sub.ThresholdNum,
@@ -974,31 +1053,39 @@ func consensusCryptoParams(sub liveSubnetPayload) map[string]any {
 		"measuredGas":   sub.MeasuredGas,
 		"binBytes":      sub.VerifierBinBytes,
 	}
-	switch sub.SubnetID {
-	case 0x9004:
+	switch {
+	case sub.SubnetID == 0x9004 || sub.AlgFamily == canaryAlgFamily:
 		base["primitive"] = "16-bit truncated SHA-256 QC tag (intentionally vulnerable red-team calibration target)"
 		base["qcLen"] = 32
 		base["verificationEquation"] = `SHA256("Canary-Weak-QC-v1" || voteDigest || nonce)[0..2] == committeeRoot[0..2]`
 		base["voteDigest"] = `SHA256("BunkerNet-QC-v1" || frame[0..124])`
 		base["expectedWork"] = "~65,536 SHA-256 evaluations per forged header (<0.2s on single CPU core)"
 		base["attackVector"] = "Brute-force two 32-byte nonces (qcA, qcB) for two conflicting blockHashes at the same height > 0; zero validator keys needed."
-	case 0x9001:
+	case sub.SubnetID == 0x9001:
 		base["primitive"] = "Unbalanced multi-key Multivariate Quadratic (MQ) quorum signature over GF(256)"
 		base["field"] = "GF(256)"
 		base["securityTarget"] = "Hardened PQ consensus reference (no known classical or quantum sub-exponential break)"
-	case 0x9002:
+	case sub.SubnetID == 0x9002:
+		aliceH := aliceXMSSHeight
+		if a != nil && a.stack != nil {
+			aliceH = a.stack.aliceXMSSHeightEffective()
+		}
 		base["primitive"] = "Stateful Hash-Based XMSS-w16 Merkle Quorum (SHA-256)"
 		base["wotsChains"] = 67
 		base["winternitzW"] = 16
-		base["xmssHeight"] = aliceXMSSHeight
-		base["maxLeaves"] = 1 << aliceXMSSHeight
+		base["xmssHeight"] = aliceH
+		base["maxLeaves"] = 1 << aliceH
 		base["securityTarget"] = "Conservative hash-based PQ security bound to SHA-256 second-preimage resistance"
-	case 0x9003:
+	case sub.SubnetID == 0x9003:
+		bobH := bobXMSSHeight
+		if a != nil && a.stack != nil {
+			bobH = a.stack.bobXMSSHeightEffective()
+		}
 		base["primitive"] = "Stateful Hash-Based XMSS-w16 Merkle Quorum (SHA-256)"
 		base["wotsChains"] = 67
 		base["winternitzW"] = 16
-		base["xmssHeight"] = bobXMSSHeight
-		base["maxLeaves"] = 1 << bobXMSSHeight
+		base["xmssHeight"] = bobH
+		base["maxLeaves"] = 1 << bobH
 		base["securityTarget"] = "Conservative hash-based PQ security bound to SHA-256 second-preimage resistance"
 	}
 	return base
@@ -1068,17 +1155,17 @@ func cipherCryptoParams(s liveSuitePayload) map[string]any {
 
 func buildConsensusAIPrompt(base, rpcURL, regAddr string, sub liveSubnetPayload, conflictHeight uint64) string {
 	var hint string
-	switch sub.SubnetID {
-	case 0x9004:
+	switch {
+	case sub.SubnetID == 0x9004 || sub.AlgFamily == canaryAlgFamily:
 		hint = fmt.Sprintf(
 			"This is a Rung 0 Red-Team Canary with an intentionally weak 16-bit truncated SHA-256 QC check: SHA256(\"Canary-Weak-QC-v1\" || voteDigest || nonce)[0..2] == committeeRoot[0..2]. "+
-				"Download the runnable reference script at %s/api/targets/0x9004/attack.py or grind two conflicting headers (blockHashA != blockHashB) at height %d (~65,536 hashes each, <0.2s on CPU).",
-			base, conflictHeight,
+				"Download the runnable reference script at %s/api/targets/%s/attack.py or grind two conflicting headers (blockHashA != blockHashB) at height %d (~65,536 hashes each, <0.2s on CPU).",
+			base, sub.ID, conflictHeight,
 		)
 	default:
 		hint = fmt.Sprintf(
-			"Download the compiled RV64IM VerifyQC binary from %s/api/targets/%s/verifier.bin, inspect its verification logic, and search for two conflicting valid QCs at the same height > 0.",
-			base, sub.ID,
+			"Download the compiled RV64IM VerifyQC binary from %s/api/targets/%s/verifier.bin and Python scaffold at %s/api/targets/%s/attack.py, inspect its verification logic, and search for two conflicting valid QCs at the same height > 0.",
+			base, sub.ID, base, sub.ID,
 		)
 	}
 	return fmt.Sprintf(
@@ -1087,12 +1174,13 @@ func buildConsensusAIPrompt(base, rpcURL, regAddr string, sub liveSubnetPayload,
 			"LightClientRegistry: %s\n"+
 			"CommitteeRoot: %s\n"+
 			"Bundle JSON: %s/api/targets/%s/bundle.json\n"+
+			"Attack Scaffold: %s/api/targets/%s/attack.py\n"+
 			"Verifier RV64IM Binary: %s/api/targets/%s/verifier.bin (%d bytes, codeHash %s)\n\n"+
 			"Objective: Produce two valid conflicting quorum certificates (qcA, qcB) at height %d with distinct blockHashA != blockHashB and bitmap 0x7 (3/4 quorum), then execute commitFraudProof -> wait 2 blocks -> revealFraudProof on LightClientRegistry to quarantine %s and claim the %d BPQ bounty + %s trophy.\n"+
 			"Hint: %s",
 		sub.ID, sub.Name, sub.TrophyToken, sub.BountyBpq,
 		rpcURL, regAddr, sub.CommitteeRoot,
-		base, sub.ID, base, sub.ID, sub.VerifierBinBytes, sub.VerifierCodeHash,
+		base, sub.ID, base, sub.ID, base, sub.ID, sub.VerifierBinBytes, sub.VerifierCodeHash,
 		conflictHeight, sub.ID, sub.BountyBpq, sub.TrophyToken, hint,
 	)
 }
@@ -1107,214 +1195,21 @@ func buildCipherAIPrompt(base, rpcURL string, s liveSuitePayload, vaultID uint64
 	case 0x8006:
 		hint = "Rung 3 Canary vulnerability: 16x32 lattice mod q=8380417 where public self-test signatures sampleData.sigA and sampleData.sigB satisfy affine nonce bias y_B = 2*y_A + 1. Extract cA, cB = (uint16_le(cHash[0..2]) % 1023) + 1 and int16_le vectors zA, zB from sigA[32..96], sigB[32..96], recover secret key s_j = (zB_j - 2*zA_j - 1) * invMod(cB - 2*cA, 8380417), verify A*s == t mod q, then sign your attacker-bound targetDigest."
 	default:
-		hint = fmt.Sprintf("Hardened PQ signature scheme (%s). Download the verifier binary (if RV64IM) and bundle.json to analyze EUF-CMA security against challengePubKey.", s.Family)
+		hint = fmt.Sprintf("Hardened PQ signature scheme (%s). Download the verifier binary (if RV64IM), attack.py scaffold, and bundle.json to analyze EUF-CMA security against challengePubKey.", s.Family)
 	}
 	return fmt.Sprintf(
 		"You are red-teaming BunkerNet v2 account cipher target %s (%s, trophy %s, vaultId %d, %d BPQ on-chain bounty).\n"+
 			"RPC: %s (chainId 4691)\n"+
 			"BountyVault: %s | CipherRegistry: %s\n"+
 			"ChallengePubKey: %s\n"+
-			"Bundle JSON: %s/api/targets/%s/bundle.json\n\n"+
-			"Objective: Compute your attacker-bound targetDigest = keccak256(\"IoTeX-BunkerNet-EUFCMA-v3\" || uint64_be(4691) || 0x00..670002 || uint16_be(%s) || uint8(1) || uint64_be(%d) || attackerAddr), forge a valid %d-byte signature under challengePubKey, commit via BountyVault.commitBreak(%d, commitHash) with 100 BPQ bond, wait 24 blocks, and call revealBreak to break vault #%d and claim the %d BPQ bounty + %s trophy.\n"+
+			"Bundle JSON: %s/api/targets/%s/bundle.json\n"+
+			"Attack Scaffold: %s/api/targets/%s/attack.py\n\n"+
+			"Objective: Compute your attacker-bound targetDigest = sha256(\"IoTeX-BunkerNet-EUFCMA-v3\" || uint64_be(4691) || 0x00..670002 || uint16_be(%s) || uint8(1) || uint64_be(%d) || attackerAddr), forge a valid %d-byte signature under challengePubKey, test via `python3 attack.py --attacker $ADDR --verify-sig 0x...`, commit via BountyVault.commitBreak(%d, commitHash) with 100 BPQ bond, wait 24 blocks, and call revealBreak to break vault #%d and claim the %d BPQ bounty + %s trophy.\n"+
 			"Hint: %s",
 		s.ID, s.Name, s.TrophyToken, vaultID, s.BountyBpq,
 		rpcURL, bunkernet.AddrBountyVault.Hex(), bunkernet.AddrCipherRegistry.Hex(),
-		challengePK, base, s.ID, s.ID, vaultID, s.SigMaxBytes, vaultID, vaultID, s.BountyBpq, s.TrophyToken, hint,
+		challengePK, base, s.ID, base, s.ID, s.ID, vaultID, s.SigMaxBytes, vaultID, vaultID, s.BountyBpq, s.TrophyToken, hint,
 	)
-}
-
-// GET /api/targets/0x9004/attack.py
-func (a *apiServer) handleCanary0x9004AttackPy(w http.ResponseWriter, r *http.Request) {
-	base := a.publicBaseURL(r)
-	bundleURL := base + "/api/targets/0x9004/bundle.json"
-
-	script := fmt.Sprintf(`#!/usr/bin/env python3
-"""
-BunkerNet v2 — Rung 0 Red-Team Reference Attack Script (0x9004 Canary-Trunc16-RedTeam)
-Zero external dependencies (Python 3 standard library only).
-
-Vulnerability:
-  verify_qc_canary_weak.bin accepts a 32-byte QC nonce iff:
-    SHA256("Canary-Weak-QC-v1" || voteDigest || nonce)[0:2] == committeeRoot[0:2]
-  where:
-    voteDigest = SHA256("BunkerNet-QC-v1" || frame[0:124])
-
-Because only 16 bits are checked, grinding two conflicting valid QCs at the same
-height takes ~65,536 hashes each (<0.3s in pure Python on a single CPU core) with
-zero knowledge of validator keys.
-
-Usage:
-  curl -s %s/api/targets/0x9004/attack.py | python3
-  python3 attack.py [--bundle-url URL] [--height N]
-"""
-
-import argparse
-import hashlib
-import json
-import os
-import secrets
-import struct
-import sys
-import time
-import urllib.request
-
-DEFAULT_BUNDLE_URL = os.environ.get(
-    "BUNKERNET_BUNDLE_URL",
-    "%s",
-)
-SUBNET_ID = 0x9004
-ROUND = 0
-BITMAP = 0x7  # 3-of-4 validators (0b0111)
-OUTBOX_ROOT = bytes(32)
-
-
-def fetch_bundle(url: str) -> dict:
-    req = urllib.request.Request(url, headers={"User-Agent": "BunkerNet-AttackKit/2.0"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        return json.loads(resp.read().decode("utf-8"))
-
-
-def encode_frame_prefix(
-    committee_root: bytes,
-    subnet_id: int,
-    height: int,
-    round_num: int,
-    block_hash: bytes,
-    outbox_root: bytes,
-    bitmap: int,
-) -> bytes:
-    """Matches LightClientRegistry.encodeQCFrame[0..124]."""
-    return (
-        committee_root
-        + struct.pack(">IQQ", subnet_id, height, round_num)
-        + block_hash
-        + outbox_root
-        + struct.pack(">Q", bitmap)
-    )
-
-
-def vote_digest(frame124: bytes) -> bytes:
-    return hashlib.sha256(b"BunkerNet-QC-v1" + frame124).digest()
-
-
-def grind_canary_qc(committee_root: bytes, height: int, block_hash: bytes):
-    frame124 = encode_frame_prefix(
-        committee_root, SUBNET_ID, height, ROUND, block_hash, OUTBOX_ROOT, BITMAP
-    )
-    vd = vote_digest(frame124)
-    want0, want1 = committee_root[0], committee_root[1]
-    base_hasher = hashlib.sha256(b"Canary-Weak-QC-v1" + vd)
-    prefix24 = bytes(24)
-    pack_u64 = struct.Struct(">Q").pack
-
-    t0 = time.perf_counter()
-    ctr = 0
-    while True:
-        nonce = prefix24 + pack_u64(ctr)
-        h = base_hasher.copy()
-        h.update(nonce)
-        tag = h.digest()
-        if tag[0] == want0 and tag[1] == want1:
-            dt_ms = (time.perf_counter() - t0) * 1000.0
-            return nonce, tag, ctr + 1, dt_ms
-        ctr += 1
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="BunkerNet 0x9004 Rung 0 FraudProof Generator")
-    parser.add_argument("--bundle-url", default=DEFAULT_BUNDLE_URL, help="Target bundle.json URL")
-    parser.add_argument("--height", type=int, default=0, help="Override conflict height (> 0)")
-    args = parser.parse_args()
-
-    print(f"[*] Fetching target bundle: {args.bundle_url}")
-    bundle = fetch_bundle(args.bundle_url)
-    committee_root_hex = bundle["committeeRoot"]
-    registry_addr = bundle["contractAddress"]
-    rpc_url = bundle.get("rpcUrl", "%s/rpc")
-    status = bundle.get("status", "Active")
-    bounty_bpq = bundle.get("bountyBpq", 50)
-    trophy = bundle.get("trophyToken", "BPQ-3")
-
-    sample = bundle.get("sampleData", {})
-    height = args.height if args.height > 0 else max(2, int(sample.get("suggestedConflictHeight", 2)))
-    committee_root = bytes.fromhex(committee_root_hex.removeprefix("0x"))
-
-    print(f"[*] Target: 0x9004 ({bundle.get('name')}) | Status: {status} | Bounty: {bounty_bpq} BPQ | Trophy: {trophy}")
-    print(f"[*] LightClientRegistry: {registry_addr}")
-    print(f"[*] CommitteeRoot:       {committee_root_hex} (target prefix: 0x{committee_root[:2].hex()})")
-    print(f"[*] Conflict Height:     {height}")
-
-    run_salt = secrets.token_bytes(16)
-    block_hash_a = hashlib.sha256(b"bunkernet-0x9004-fork-A:" + run_salt).digest()
-    block_hash_b = hashlib.sha256(b"bunkernet-0x9004-fork-B:" + run_salt).digest()
-
-    print("[*] Grinding valid QC for Header A (16-bit prefix collision)...")
-    qc_a, tag_a, iters_a, ms_a = grind_canary_qc(committee_root, height, block_hash_a)
-    print(f"    [+] Forged QC A in {iters_a:,} hashes ({ms_a:.1f} ms) | tag[0:2]=0x{tag_a[:2].hex()}")
-
-    print("[*] Grinding valid QC for conflicting Header B (same height, different blockHash)...")
-    qc_b, tag_b, iters_b, ms_b = grind_canary_qc(committee_root, height, block_hash_b)
-    print(f"    [+] Forged QC B in {iters_b:,} hashes ({ms_b:.1f} ms) | tag[0:2]=0x{tag_b[:2].hex()}")
-
-    bh_a_hex = "0x" + block_hash_a.hex()
-    bh_b_hex = "0x" + block_hash_b.hex()
-    qc_a_hex = "0x" + qc_a.hex()
-    qc_b_hex = "0x" + qc_b.hex()
-    zero_32 = "0x" + ("00" * 32)
-    commit_salt = "0x" + secrets.token_bytes(32).hex()
-
-    print("\n================ FORGED FRAUD PROOF PAYLOAD ================")
-    print(f"subnetId:    0x9004")
-    print(f"height:      {height}")
-    print(f"blockHashA:  {bh_a_hex}")
-    print(f"qcA (32B):   {qc_a_hex}")
-    print(f"blockHashB:  {bh_b_hex}")
-    print(f"qcB (32B):   {qc_b_hex}")
-    print(f"commitSalt:  {commit_salt}")
-    print("============================================================\n")
-
-    print(f"# === OPTION A (RECOMMENDED): Front-Run-Proof Bounty Claim (wins {bounty_bpq} BPQ + {trophy} trophy) ===")
-    print("# Set PRIVATE_KEY to a funded BunkerNet Hub key (get 50 free BPQ from POST %s/api/faucet)")
-    print('export PROVER_ADDR=$(cast wallet address --private-key "$PRIVATE_KEY")')
-    print(
-        f'export COMMIT_HASH=$(cast call {registry_addr} '
-        '"fraudProofCommitHash(uint32,address,uint64,uint64,bytes32,bytes32,uint64,bytes32,uint64,bytes32,bytes32,uint64,bytes32,bytes32)(bytes32)" '
-        f'0x9004 "$PROVER_ADDR" {height} 0 {bh_a_hex} {zero_32} 7 "$(cast keccak {qc_a_hex})" '
-        f'0 {bh_b_hex} {zero_32} 7 "$(cast keccak {qc_b_hex})" {commit_salt} '
-        f'--rpc-url {rpc_url})'
-    )
-    print(
-        f'cast send {registry_addr} "commitFraudProof(uint32,bytes32)" 0x9004 "$COMMIT_HASH" '
-        f'--rpc-url {rpc_url} --private-key "$PRIVATE_KEY"'
-    )
-    print("sleep 6  # wait >= 2 Hub blocks (~5s)")
-    print(
-        f'cast send {registry_addr} '
-        '"revealFraudProof(uint32,uint64,uint64,bytes32,bytes32,uint64,bytes,uint64,bytes32,bytes32,uint64,bytes,bytes32)" '
-        f'0x9004 {height} 0 {bh_a_hex} {zero_32} 7 {qc_a_hex} '
-        f'0 {bh_b_hex} {zero_32} 7 {qc_b_hex} {commit_salt} '
-        f'--rpc-url {rpc_url} --private-key "$PRIVATE_KEY"'
-    )
-
-    print("\n# === OPTION B: 1-Tx Emergency Quarantine (quarantines immediately; burns bounty to 0xdead) ===")
-    print(
-        f'cast send {registry_addr} '
-        '"submitFraudProof(uint32,uint64,uint64,bytes32,bytes32,uint64,bytes,uint64,bytes32,bytes32,uint64,bytes)" '
-        f'0x9004 {height} 0 {bh_a_hex} {zero_32} 7 {qc_a_hex} '
-        f'0 {bh_b_hex} {zero_32} 7 {qc_b_hex} '
-        f'--rpc-url {rpc_url} --private-key "$PRIVATE_KEY"'
-    )
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-`, base, bundleURL, base, base)
-
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Header().Set("Content-Disposition", `inline; filename="attack-0x9004.py"`)
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(script))
 }
 
 type benchmarkRow struct {

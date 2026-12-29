@@ -37,10 +37,12 @@ export default {
       noStore = true;
       if (url.pathname === "/" || url.pathname === "" || url.pathname === "/rpc") {
         targetPath = "/rpc";
-      } else if (url.pathname === "/subnet-9001" || url.pathname === "/rpc/subnet-9001" || url.pathname === "/9001") {
+      } else if (url.pathname === "/subnet-9001" || url.pathname === "/rpc/subnet-9001" || url.pathname === "/9001" || url.pathname === "/rpc/9001") {
         targetPath = "/rpc/subnet-9001";
-      } else if (url.pathname === "/subnet-9002" || url.pathname === "/rpc/subnet-9002" || url.pathname === "/9002") {
+      } else if (url.pathname === "/subnet-9002" || url.pathname === "/rpc/subnet-9002" || url.pathname === "/9002" || url.pathname === "/rpc/9002") {
         targetPath = "/rpc/subnet-9002";
+      } else if (url.pathname === "/subnet-9003" || url.pathname === "/rpc/subnet-9003" || url.pathname === "/9003" || url.pathname === "/rpc/9003") {
+        targetPath = "/rpc/subnet-9003";
       } else {
         targetPath = url.pathname;
       }

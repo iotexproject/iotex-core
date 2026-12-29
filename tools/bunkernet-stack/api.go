@@ -16,6 +16,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -54,6 +55,19 @@ func newAPIServer(stack *bunkerStack) *apiServer {
 		relayByIP:    make(map[string][]time.Time),
 	}
 
+	chainRPC := func(fn func() *runningChain) func() string {
+		return func() string {
+			if a.stack == nil {
+				return ""
+			}
+			c := fn()
+			if c == nil {
+				return ""
+			}
+			return c.rpcURL
+		}
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", a.withCORS(a.handleRoot))
 	mux.HandleFunc("/api/health", a.withCORS(a.handleHealth))
@@ -62,16 +76,20 @@ func newAPIServer(stack *bunkerStack) *apiServer {
 	mux.HandleFunc("/api/targets/", a.withCORS(a.handleTargetSubroute))
 	mux.HandleFunc("/api/benchmarks", a.withCORS(a.handleBenchmarks))
 	mux.HandleFunc("/api/pouw/status", a.withCORS(a.handlePoUWStatus))
+	mux.HandleFunc("/api/pouw/leaderboard", a.withCORS(a.handlePoUWLeaderboard))
 	mux.HandleFunc("/api/pouw/submit", a.withCORS(a.handlePoUWSubmit))
+	mux.HandleFunc("/api/pouw/submit-batch", a.withCORS(a.handlePoUWSubmitBatch))
 	mux.HandleFunc("/api/pouw/miner.py", a.withCORS(a.handlePoUWMinerPy))
 	mux.HandleFunc("/api/pouw/miner.cu", a.withCORS(a.handlePoUWMinerCu))
 	mux.HandleFunc("/api/faucet", a.withCORS(a.handleFaucet))
 	mux.HandleFunc("/api/relay-cipher-tx", a.withCORS(a.handleRelayCipherTx))
-	mux.HandleFunc("/rpc", a.withCORS(a.makeRPCProxy(func() string { return a.stack.hub.rpcURL })))
-	mux.HandleFunc("/rpc/9001", a.withCORS(a.makeRPCProxy(func() string { return a.stack.subnet9001.rpcURL })))
-	mux.HandleFunc("/rpc/9002", a.withCORS(a.makeRPCProxy(func() string { return a.stack.subnet9002.rpcURL })))
-	mux.HandleFunc("/rpc/subnet-9001", a.withCORS(a.makeRPCProxy(func() string { return a.stack.subnet9001.rpcURL })))
-	mux.HandleFunc("/rpc/subnet-9002", a.withCORS(a.makeRPCProxy(func() string { return a.stack.subnet9002.rpcURL })))
+	mux.HandleFunc("/rpc", a.withCORS(a.makeRPCProxy(chainRPC(func() *runningChain { return a.stack.hub }))))
+	mux.HandleFunc("/rpc/9001", a.withCORS(a.makeRPCProxy(chainRPC(func() *runningChain { return a.stack.subnet9001 }))))
+	mux.HandleFunc("/rpc/9002", a.withCORS(a.makeRPCProxy(chainRPC(func() *runningChain { return a.stack.subnet9002 }))))
+	mux.HandleFunc("/rpc/9003", a.withCORS(a.makeRPCProxy(chainRPC(func() *runningChain { return a.stack.subnet9003 }))))
+	mux.HandleFunc("/rpc/subnet-9001", a.withCORS(a.makeRPCProxy(chainRPC(func() *runningChain { return a.stack.subnet9001 }))))
+	mux.HandleFunc("/rpc/subnet-9002", a.withCORS(a.makeRPCProxy(chainRPC(func() *runningChain { return a.stack.subnet9002 }))))
+	mux.HandleFunc("/rpc/subnet-9003", a.withCORS(a.makeRPCProxy(chainRPC(func() *runningChain { return a.stack.subnet9003 }))))
 
 	a.http = &http.Server{
 		Addr:              fmt.Sprintf("0.0.0.0:%d", stack.cfg.APIPort),
@@ -96,6 +114,16 @@ func (a *apiServer) Stop() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = a.http.Shutdown(ctx)
+}
+
+func (a *apiServer) invalidateNetworkCache() {
+	if a == nil {
+		return
+	}
+	a.netCacheMu.Lock()
+	a.netCache = nil
+	a.netCacheAt = time.Time{}
+	a.netCacheMu.Unlock()
 }
 
 func (a *apiServer) withCORS(next http.HandlerFunc) http.HandlerFunc {
@@ -147,6 +175,14 @@ func (a *apiServer) handleRoot(w http.ResponseWriter, r *http.Request) {
 	a.handleHealth(w, r)
 }
 
+func chainBlockHeight(ctx context.Context, c *runningChain) uint64 {
+	if c == nil || c.client == nil {
+		return 0
+	}
+	h, _ := c.client.Eth.BlockNumber(ctx)
+	return h
+}
+
 func (a *apiServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
@@ -155,17 +191,24 @@ func (a *apiServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 
-	hubH, _ := a.stack.hub.client.Eth.BlockNumber(ctx)
-	s9001H, _ := a.stack.subnet9001.client.Eth.BlockNumber(ctx)
-	s9002H, _ := a.stack.subnet9002.client.Eth.BlockNumber(ctx)
+	hubH := chainBlockHeight(ctx, a.stack.hub)
+	s9001H := chainBlockHeight(ctx, a.stack.subnet9001)
+	s9002H := chainBlockHeight(ctx, a.stack.subnet9002)
+	s9003H := chainBlockHeight(ctx, a.stack.subnet9003)
 	snap := a.stack.state.Snapshot()
 
+	healthy := hubH > 0 &&
+		(a.stack.subnet9001 == nil || s9001H > 0) &&
+		(a.stack.subnet9002 == nil || s9002H > 0) &&
+		(a.stack.subnet9003 == nil || s9003H > 0)
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":               hubH > 0 && s9001H > 0 && s9002H > 0,
+		"ok":               healthy,
 		"bootstrapped":     snap.Bootstrapped,
 		"hubHeight":        hubH,
 		"subnet9001Height": s9001H,
 		"subnet9002Height": s9002H,
+		"subnet9003Height": s9003H,
 		"uptimeSec":        int64(time.Since(a.stack.startedAt).Seconds()),
 	})
 }
@@ -265,17 +308,21 @@ type liveSubnetPayload struct {
 }
 
 type networkSnapshot struct {
-	HubHeight        uint64
-	Subnet9001Height uint64
-	Subnet9002Height uint64
-	Bootstrapped     bool
-	Contracts        DeployedContracts
-	Actors           PublicActors
-	Suites           []liveSuitePayload
-	Vaults           []liveVaultPayload
-	Subnets          []liveSubnetPayload
-	BootstrapTxs     map[string]string
-	RecentActivity   []ActivityItem
+	HubHeight         uint64
+	Subnet9001Height  uint64
+	Subnet9002Height  uint64
+	Subnet9003Height  uint64
+	Bootstrapped      bool
+	Contracts         DeployedContracts
+	IIP64Contracts    IIP64Contracts
+	ActiveCanaryID    string
+	CanaryEpochsSlain int
+	Actors            PublicActors
+	Suites            []liveSuitePayload
+	Vaults            []liveVaultPayload
+	Subnets           []liveSubnetPayload
+	BootstrapTxs      map[string]string
+	RecentActivity    []ActivityItem
 }
 
 func (a *apiServer) handleNetwork(w http.ResponseWriter, r *http.Request) {
@@ -371,9 +418,10 @@ func (a *apiServer) collectNetworkSnapshot(ctx context.Context, _ *http.Request)
 	hub := a.stack.hub.client
 	snap := a.stack.state.Snapshot()
 
-	hubH, _ := hub.Eth.BlockNumber(ctx)
-	s9001H, _ := a.stack.subnet9001.client.Eth.BlockNumber(ctx)
-	s9002H, _ := a.stack.subnet9002.client.Eth.BlockNumber(ctx)
+	hubH := chainBlockHeight(ctx, a.stack.hub)
+	s9001H := chainBlockHeight(ctx, a.stack.subnet9001)
+	s9002H := chainBlockHeight(ctx, a.stack.subnet9002)
+	s9003H := chainBlockHeight(ctx, a.stack.subnet9003)
 
 	// Build scheme metadata map from bootstrap state
 	metaByID := make(map[uint16]SchemeMeta, len(snap.Schemes))
@@ -628,7 +676,17 @@ func (a *apiServer) collectNetworkSnapshot(ctx context.Context, _ *http.Request)
 	}
 
 	// Read live Subnets from Hub LightClientRegistry + SubnetEscrowRouter
-	subnets := make([]liveSubnetPayload, 0, 4)
+	canaryAlg := "Canary-Trunc16-RedTeam"
+	if a.stack.canaryPlugin != nil {
+		canaryAlg = a.stack.canaryPlugin.Info().AlgFamily
+	}
+	var (
+		liveActiveCanaryID string
+		liveCanarySlain    int
+		hasLiveCanaryData  bool
+	)
+
+	subnets := make([]liveSubnetPayload, 0, 5)
 	if snap.Contracts.LightClientRegistry != "" {
 		regAddr := common.HexToAddress(snap.Contracts.LightClientRegistry)
 		routerAddr := common.HexToAddress(snap.Contracts.SubnetEscrowRouter)
@@ -651,6 +709,15 @@ func (a *apiServer) collectNetworkSnapshot(ctx context.Context, _ *http.Request)
 				if e.Status == "QUARANTINED" {
 					statusUI = "Quarantined"
 				}
+				if e.AlgFamily == canaryAlg {
+					hasLiveCanaryData = true
+					if statusUI == "Active" {
+						liveActiveCanaryID = fmt.Sprintf("0x%04x", e.SubnetID)
+					} else if statusUI == "Quarantined" {
+						liveCanarySlain++
+					}
+				}
+
 				var track, desc, regTx, latestTx string
 				var binBytes int
 				var verifiedBlk uint64
@@ -662,43 +729,66 @@ func (a *apiServer) collectNetworkSnapshot(ctx context.Context, _ *http.Request)
 					binBytes = sm.VerifyQCBinBytes
 					verifiedBlk = sm.VerifiedBlockHeight
 				}
+				if e.AlgFamily == canaryAlg {
+					if track == "" {
+						track = "Red-Team Canary · Open Bounty"
+					}
+					if desc == "" {
+						desc = "Intentionally weak 16-bit truncated digest consensus target with an open 50 BPQ red-team fraud proof bounty on Hub."
+					}
+				}
 				if binBytes == 0 {
-					switch e.SubnetID {
-					case 0x9001:
+					switch {
+					case e.SubnetID == 0x9001 && a.stack.cmqPlugin != nil:
 						binBytes = len(a.stack.cmqPlugin.Info().VerifyQCBin)
-					case 0x9002:
+					case e.SubnetID == 0x9002 && a.stack.alicePlugin != nil:
 						binBytes = len(a.stack.alicePlugin.Info().VerifyQCBin)
-					case 0x9003:
+					case e.SubnetID == 0x9003 && a.stack.bobPlugin != nil:
 						binBytes = len(a.stack.bobPlugin.Info().VerifyQCBin)
-					case 0x9004:
+					case (e.SubnetID == 0x9004 || e.AlgFamily == canaryAlg) && a.stack.canaryPlugin != nil:
 						binBytes = len(a.stack.canaryPlugin.Info().VerifyQCBin)
 					}
 				}
 				var maxVerifyGas uint64 = 20_000_000
-				switch e.SubnetID {
-				case 0x9001:
+				switch {
+				case e.SubnetID == 0x9001 && a.stack.cmqPlugin != nil:
 					maxVerifyGas = a.stack.cmqPlugin.Info().MaxVerifyGas
-				case 0x9002:
+				case e.SubnetID == 0x9002 && a.stack.alicePlugin != nil:
 					maxVerifyGas = a.stack.alicePlugin.Info().MaxVerifyGas
-				case 0x9003:
+				case e.SubnetID == 0x9003 && a.stack.bobPlugin != nil:
 					maxVerifyGas = a.stack.bobPlugin.Info().MaxVerifyGas
-				case 0x9004:
+				case (e.SubnetID == 0x9004 || e.AlgFamily == canaryAlg) && a.stack.canaryPlugin != nil:
 					maxVerifyGas = a.stack.canaryPlugin.Info().MaxVerifyGas
 				}
 
 				// Consistently report actual verified chain block height as finalizedHeight
-				// and live chain tip as liveHeight for both 0x9001 and 0x9002.
+				// and live chain tip as liveHeight for 0x9001, 0x9002, and 0x9003.
 				finalizedH := e.FinalizedHeight
 				liveH := e.FinalizedHeight
 				checkpointSeq := e.TotalCheckpoints
 				switch e.SubnetID {
 				case 0x9001:
-					liveH = s9001H
+					if s9001H > 0 {
+						liveH = s9001H
+					}
 				case 0x9002:
-					liveH = s9002H
+					if s9002H > 0 {
+						liveH = s9002H
+					}
 					checkpointSeq = e.FinalizedHeight // on-chain LightClientRegistry height is the XMSS leaf seq
 					if verifiedBlk == 0 {
 						verifiedBlk = parseSubnetBlkFromActivity(snap.RecentActivity, "0x9002")
+					}
+					if verifiedBlk > 0 {
+						finalizedH = verifiedBlk
+					}
+				case 0x9003:
+					if s9003H > 0 {
+						liveH = s9003H
+					}
+					checkpointSeq = e.FinalizedHeight // on-chain LightClientRegistry height is the XMSS leaf seq
+					if verifiedBlk == 0 {
+						verifiedBlk = parseSubnetBlkFromActivity(snap.RecentActivity, "0x9003")
 					}
 					if verifiedBlk > 0 {
 						finalizedH = verifiedBlk
@@ -717,7 +807,7 @@ func (a *apiServer) collectNetworkSnapshot(ctx context.Context, _ *http.Request)
 					bountyIotx = new(big.Int).Div(e.BountyBalance, unit.ConvertIotxToRau(1)).Uint64()
 				}
 				escrowFmt := formatIotx(escrow)
-				tm := subnetTrophyMeta(e.SubnetID)
+				tm := subnetTrophyMetaFor(e.SubnetID, e.AlgFamily, statusUI)
 
 				subnets = append(subnets, liveSubnetPayload{
 					ID:                     fmt.Sprintf("0x%04x", e.SubnetID),
@@ -767,18 +857,33 @@ func (a *apiServer) collectNetworkSnapshot(ctx context.Context, _ *http.Request)
 		}
 	}
 
+	iip64 := snap.IIP64Contracts
+	if iip64.Create2Deployer == "" {
+		iip64 = canonicalIIP64Contracts()
+	}
+	activeCanaryID := liveActiveCanaryID
+	canarySlain := liveCanarySlain
+	if !hasLiveCanaryData {
+		activeCanaryID = snap.ActiveCanaryID
+		canarySlain = snap.CanaryEpochsSlain
+	}
+
 	return &networkSnapshot{
-		HubHeight:        hubH,
-		Subnet9001Height: s9001H,
-		Subnet9002Height: s9002H,
-		Bootstrapped:     snap.Bootstrapped,
-		Contracts:        snap.Contracts,
-		Actors:           snap.Actors,
-		Suites:           suites,
-		Vaults:           vaults,
-		Subnets:          subnets,
-		BootstrapTxs:     snap.BootstrapTxs,
-		RecentActivity:   snap.RecentActivity,
+		HubHeight:         hubH,
+		Subnet9001Height:  s9001H,
+		Subnet9002Height:  s9002H,
+		Subnet9003Height:  s9003H,
+		Bootstrapped:      snap.Bootstrapped,
+		Contracts:         snap.Contracts,
+		IIP64Contracts:    iip64,
+		ActiveCanaryID:    activeCanaryID,
+		CanaryEpochsSlain: canarySlain,
+		Actors:            snap.Actors,
+		Suites:            suites,
+		Vaults:            vaults,
+		Subnets:           subnets,
+		BootstrapTxs:      snap.BootstrapTxs,
+		RecentActivity:    snap.RecentActivity,
 	}, nil
 }
 
@@ -804,12 +909,14 @@ func (a *apiServer) buildNetworkPayload(ctx context.Context, r *http.Request) (m
 		"hub":        fmt.Sprintf("http://%s:%d", host, a.stack.cfg.HubRPCPort),
 		"subnet9001": fmt.Sprintf("http://%s:%d", host, a.stack.cfg.Subnet9001RPCPort),
 		"subnet9002": fmt.Sprintf("http://%s:%d", host, a.stack.cfg.Subnet9002RPCPort),
+		"subnet9003": fmt.Sprintf("http://%s:%d", host, a.stack.cfg.Subnet9003RPCPort),
 	}
 	if base := strings.TrimRight(a.stack.cfg.PublicBaseURL, "/"); base != "" {
 		rpcURLs = map[string]string{
 			"hub":        base + "/rpc",
 			"subnet9001": base + "/rpc/subnet-9001",
 			"subnet9002": base + "/rpc/subnet-9002",
+			"subnet9003": base + "/rpc/subnet-9003",
 		}
 	}
 
@@ -822,20 +929,25 @@ func (a *apiServer) buildNetworkPayload(ctx context.Context, r *http.Request) (m
 		"hubHeight":             ns.HubHeight,
 		"subnet9001Height":      ns.Subnet9001Height,
 		"subnet9002Height":      ns.Subnet9002Height,
+		"subnet9003Height":      ns.Subnet9003Height,
 		"blockIntervalSec":      a.stack.cfg.BlockInterval.Seconds(),
 		"checkpointIntervalSec": a.stack.cfg.CheckpointInterval.Seconds(),
 		"uptimeSec":             int64(time.Since(a.stack.startedAt).Seconds()),
 		"bootstrapped":          ns.Bootstrapped,
 		"relayerEnabled":        true,
 		"cipherAccountFactory":  ns.Contracts.CipherAccountFactory,
+		"activeCanaryId":        ns.ActiveCanaryID,
+		"canaryEpochsSlain":     ns.CanaryEpochsSlain,
 		"rpcUrls":               rpcURLs,
 		"precompiles": map[string]string{
-			"cipherRegistry": bunkernet.AddrCipherRegistry.Hex(),
-			"bountyVault":    bunkernet.AddrBountyVault.Hex(),
-			"sandbox":        bunkernet.AddrSandbox.Hex(),
-			"pqVerifier":     bunkernet.AddrPQVerifier.Hex(),
-			"burnSink":       bunkernet.AddrBurnSink.Hex(),
+			"cipherRegistry":    bunkernet.AddrCipherRegistry.Hex(),
+			"bountyVault":       bunkernet.AddrBountyVault.Hex(),
+			"sandbox":           bunkernet.AddrSandbox.Hex(),
+			"pqVerifier":        bunkernet.AddrPQVerifier.Hex(),
+			"disabledAlgOracle": common.HexToAddress("0x000000000000000000000000000000000064000C").Hex(),
+			"burnSink":          bunkernet.AddrBurnSink.Hex(),
 		},
+		"iip64Contracts": ns.IIP64Contracts,
 		"contracts":      ns.Contracts,
 		"actors":         ns.Actors,
 		"suites":         ns.Suites,
@@ -857,6 +969,8 @@ func (a *apiServer) pouwSummary() map[string]any {
 		"supplySchedule": st["supplySchedule"],
 		"activeTier":     st["activeTier"],
 		"crackedTiers":   st["crackedTiers"],
+		"totalMiners":    st["totalMiners"],
+		"topMiners":      st["topMiners"],
 	}
 }
 
@@ -872,9 +986,31 @@ func (a *apiServer) handlePoUWStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, a.stack.pouw.StatusPayload())
 }
 
+func (a *apiServer) handlePoUWLeaderboard(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "use GET"})
+		return
+	}
+	if a.stack.pouw == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "PoUW engine initializing"})
+		return
+	}
+	limit := 50
+	if q := strings.TrimSpace(r.URL.Query().Get("limit")); q != "" {
+		if n, err := strconv.Atoi(q); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	writeJSON(w, http.StatusOK, a.stack.pouw.LeaderboardPayload(limit))
+}
+
 func (a *apiServer) handlePoUWSubmit(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "use POST"})
+		return
+	}
+	if a.stack.pouw == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "PoUW engine initializing"})
 		return
 	}
 	var req PoUWSubmitRequest
@@ -882,13 +1018,34 @@ func (a *apiServer) handlePoUWSubmit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid JSON body"})
 		return
 	}
-	// /api/pouw/submit accepts Standard DPs (and Light DPs when explicitly testing)
 	res, code, err := a.stack.pouw.VerifyAndSubmit(r.Context(), req, clientIP(r), false)
 	if err != nil {
 		writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (a *apiServer) handlePoUWSubmitBatch(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "use POST"})
+		return
+	}
+	if a.stack.pouw == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "PoUW engine initializing"})
+		return
+	}
+	var req PoUWBatchSubmitRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 2*1024*1024)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid JSON body"})
+		return
+	}
+	res, code, err := a.stack.pouw.VerifyAndSubmitBatch(r.Context(), req, clientIP(r))
+	if err != nil {
+		writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, code, res)
 }
 
 type faucetRequest struct {
@@ -1103,12 +1260,17 @@ func (a *apiServer) makeRPCProxy(targetFn func() string) http.HandlerFunc {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "use POST"})
 			return
 		}
+		targetURL := targetFn()
+		if targetURL == "" {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "chain RPC unavailable"})
+			return
+		}
 		body, err := io.ReadAll(io.LimitReader(r.Body, 2*1024*1024))
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "failed to read request body"})
 			return
 		}
-		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetFn(), bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(body))
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return

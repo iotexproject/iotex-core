@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -34,7 +35,7 @@ import (
 
 const (
 	aliceXMSSHeight uint8 = 14 // 16,384 one-time WOTS leaves (~3.8 days at 20s checkpoint interval)
-	bobXMSSHeight   uint8 = 8  // 256 one-time WOTS leaves
+	bobXMSSHeight   uint8 = 14 // 16,384 one-time WOTS leaves for fresh keygen (cached h=8 keys auto-detected)
 )
 
 type sidecarCache struct {
@@ -42,6 +43,25 @@ type sidecarCache struct {
 	Alice subnet.CommitteeKeys `json:"alice"`
 	Bob   subnet.CommitteeKeys `json:"bob"`
 	Can   subnet.CommitteeKeys `json:"canary"`
+}
+
+// extractWOTSQuorumXMSSHeight inspects the public AggregatorKey header
+// (threshold(2) || n(2) || commDepth(1) || xmssHeight(1) || leaves...)
+// to detect the actual XMSS tree height encoded in cached sidecar-keys.json.
+func extractWOTSQuorumXMSSHeight(ck subnet.CommitteeKeys) uint8 {
+	if len(ck.AggregatorKey) < 6 {
+		return 0
+	}
+	committeeN := binary.BigEndian.Uint16(ck.AggregatorKey[2:4])
+	xmssH := ck.AggregatorKey[5]
+	if committeeN == 0 || xmssH == 0 || xmssH > 16 {
+		return 0
+	}
+	expectedLen := 6 + int(committeeN)*(1<<xmssH)*32
+	if len(ck.AggregatorKey) != expectedLen {
+		return 0
+	}
+	return xmssH
 }
 
 func loadOrGenerateSidecarKeys(
@@ -60,13 +80,28 @@ func loadOrGenerateSidecarKeys(
 			sc.Alice.CommitteeRoot != (common.Hash{}) &&
 			sc.Bob.CommitteeRoot != (common.Hash{}) &&
 			sc.Can.CommitteeRoot != (common.Hash{}) {
-			log.Printf("[sidecar] loaded cached PQ committee keys from %s", cachePath)
+			if h := extractWOTSQuorumXMSSHeight(sc.Alice); h > 0 && alicePlugin != nil {
+				alicePlugin.XMSSHeight = h
+			}
+			if h := extractWOTSQuorumXMSSHeight(sc.Bob); h > 0 && bobPlugin != nil {
+				bobPlugin.XMSSHeight = h
+			}
+			var aliceH, bobH uint8
+			if alicePlugin != nil {
+				aliceH = alicePlugin.XMSSHeight
+			}
+			if bobPlugin != nil {
+				bobH = bobPlugin.XMSSHeight
+			}
+			log.Printf("[sidecar] loaded cached PQ committee keys from %s (alice XMSSHeight=%d, bob XMSSHeight=%d)",
+				cachePath, aliceH, bobH)
 			return &sc, nil
 		}
 	}
 
 	t0 := time.Now()
-	log.Printf("[sidecar] generating PQ committee keys (XMSS height=%d for 0x9002)...", alicePlugin.XMSSHeight)
+	log.Printf("[sidecar] generating PQ committee keys (XMSS height=%d for 0x9002, height=%d for 0x9003)...",
+		alicePlugin.XMSSHeight, bobPlugin.XMSSHeight)
 	cmqKeys, err := cmqPlugin.KeyGen(rk.CompactMQSeed)
 	if err != nil {
 		return nil, fmt.Errorf("cmq keygen: %w", err)
@@ -125,11 +160,27 @@ func (s *bunkerStack) isAlreadyBootstrapped(ctx context.Context) bool {
 func (s *bunkerStack) bootstrapIfNeeded(ctx context.Context) error {
 	if s.isAlreadyBootstrapped(ctx) {
 		snap := s.state.Snapshot()
-		log.Printf("[bootstrap] existing persisted state verified (LightClientRegistry=%s, EscrowRouter=%s); skipping redeploy",
+		log.Printf("[bootstrap] existing persisted state verified (LightClientRegistry=%s, EscrowRouter=%s); running idempotent post-bootstrap checks",
 			snap.Contracts.LightClientRegistry, snap.Contracts.SubnetEscrowRouter)
-		return nil
+	} else {
+		if err := s.runFreshBootstrap(ctx); err != nil {
+			return err
+		}
 	}
 
+	if err := s.ensureCanonicalIIP64Contracts(ctx); err != nil {
+		return fmt.Errorf("ensureCanonicalIIP64Contracts: %w", err)
+	}
+	if err := s.ensureSubnet9003AndEscrows(ctx); err != nil {
+		log.Printf("[bootstrap] warn: ensureSubnet9003AndEscrows: %v", err)
+	}
+	if err := s.ensureActiveCanary(ctx); err != nil {
+		log.Printf("[bootstrap] warn: ensureActiveCanary: %v", err)
+	}
+	return nil
+}
+
+func (s *bunkerStack) runFreshBootstrap(ctx context.Context) error {
 	log.Printf("[bootstrap] starting fresh BunkerNet v2 Hub + Subnets bootstrap...")
 	s.deployerMu.Lock()
 	defer s.deployerMu.Unlock()
@@ -736,27 +787,58 @@ func (s *bunkerStack) bootstrapIfNeeded(ctx context.Context) error {
 	subnetsMeta[cmqID].VerifiedBlockHeight = s9001Blk
 	recordActivity("hub", "checkpointVerified", fmt.Sprintf("0x9001 CompactMQ-GF256 checkpoint #%d verified (%d B, %d RV64 gas)", s9001Blk, len(cmqQC), cmqGas), cmqCpRcpt.TxHash.Hex(), cmqCpRcpt.BlockNumber.Uint64(), cmqGas, "0x9001", "")
 
-	// 5f. Submit initial checkpoint for 0x9003 (Bob-WOTS-Quorum)
+	// 5f. Deploy 0x9003 SubnetInboxOutbox (when live 0x9003 chain is active) & submit initial checkpoint
+	bobBlk := uint64(1)
+	bobBlkHash := common.Hash(sha256.Sum256([]byte("bob-wots-quorum-genesis-checkpoint-1")))
+	var bobOutboxRoot common.Hash
+	if s.subnet9003 != nil && s.subnet9003.client != nil {
+		s9003 := s.subnet9003.client
+		s9003BoxArgs, err := inboxABI.Pack("", bobSubID, uint16(pqcrypto.AlgSLHDSASHA2192s), rk.HubAnchorPK)
+		if err != nil {
+			return err
+		}
+		s9003BoxAddr, s9003Rcpt, err := s9003.DeployContract(ctx, rk.Deployer, append(bnc.MustDecodeHex(bnc.SubnetInboxOutboxBin), s9003BoxArgs...), unit.ConvertIotxToRau(500), 15_000_000)
+		if err != nil {
+			return fmt.Errorf("deploy SubnetInboxOutbox on 0x9003: %w", err)
+		}
+		contracts.Subnet9003InboxOutbox = s9003BoxAddr.Hex()
+		bootstrapTxs["deploySubnet9003InboxOutbox"] = s9003Rcpt.TxHash.Hex()
+		if curBlk, berr := s9003.Eth.BlockNumber(ctx); berr == nil && curBlk > 0 {
+			bobBlk = curBlk
+			if hdr, herr := s9003.Eth.HeaderByNumber(ctx, new(big.Int).SetUint64(curBlk)); herr == nil && hdr != nil {
+				bobBlkHash = hdr.Hash()
+			}
+		}
+		_, bobOutboxRoot, _ = subnet.FetchOutboxLeaves(ctx, s9003, s9003BoxAddr)
+	}
 	bobCpHdr := subnet.CheckpointHeader{
 		CommitteeRoot: s.sidecarKeys.Bob.CommitteeRoot,
 		SubnetID:      bobSubID,
 		Height:        1,
 		Round:         0,
-		BlockHash:     sha256.Sum256([]byte("bob-wots-quorum-genesis-checkpoint-1")),
-		OutboxRoot:    common.Hash{},
+		BlockHash:     bobBlkHash,
+		OutboxRoot:    bobOutboxRoot,
 		Bitmap:        0b1011,
 	}
-	bobVotes := make(map[uint16][]byte)
-	for _, idx := range []uint16{0, 1, 3} {
-		v, err := s.bobPlugin.SignVote(idx, bobCpHdr, s.sidecarKeys.Bob.ValidatorKeys[idx])
+	var bobQC []byte
+	if s.bobSidecar != nil {
+		bobQC, err = signViaSidecar(ctx, s.bobSidecar, bobCpHdr, []uint16{0, 1, 3})
+		if err != nil {
+			return fmt.Errorf("sign 0x9003 initial checkpoint via sidecar: %w", err)
+		}
+	} else {
+		bobVotes := make(map[uint16][]byte)
+		for _, idx := range []uint16{0, 1, 3} {
+			v, err := s.bobPlugin.SignVote(idx, bobCpHdr, s.sidecarKeys.Bob.ValidatorKeys[idx])
+			if err != nil {
+				return err
+			}
+			bobVotes[idx] = v
+		}
+		bobQC, err = s.bobPlugin.AggregateQC(bobCpHdr, bobVotes, s.sidecarKeys.Bob.AggregatorKey)
 		if err != nil {
 			return err
 		}
-		bobVotes[idx] = v
-	}
-	bobQC, err := s.bobPlugin.AggregateQC(bobCpHdr, bobVotes, s.sidecarKeys.Bob.AggregatorKey)
-	if err != nil {
-		return err
 	}
 	bobGas, bobCpRcpt, err := subnet.SubmitCheckpoint(ctx, hub, rk.Deployer, registryAddr, bobCpHdr, bobQC)
 	if err != nil {
@@ -764,8 +846,8 @@ func (s *bunkerStack) bootstrapIfNeeded(ctx context.Context) error {
 	}
 	bootstrapTxs["initialCheckpoint9003"] = bobCpRcpt.TxHash.Hex()
 	subnetsMeta[bobSubID].LatestCheckpointTxHash = bobCpRcpt.TxHash.Hex()
-	subnetsMeta[bobSubID].VerifiedBlockHeight = 1
-	recordActivity("hub", "checkpointVerified", fmt.Sprintf("0x9003 Bob-WOTS-Quorum checkpoint #1 verified (%d B, %d RV64 gas)", len(bobQC), bobGas), bobCpRcpt.TxHash.Hex(), bobCpRcpt.BlockNumber.Uint64(), bobGas, "0x9003", "")
+	subnetsMeta[bobSubID].VerifiedBlockHeight = bobBlk
+	recordActivity("hub", "checkpointVerified", fmt.Sprintf("0x9003 Bob-WOTS-Quorum checkpoint #1 (subnet blk #%d) verified (%d B, %d RV64 gas)", bobBlk, len(bobQC), bobGas), bobCpRcpt.TxHash.Hex(), bobCpRcpt.BlockNumber.Uint64(), bobGas, "0x9003", "")
 
 	// 5g. Submit initial checkpoint for 0x9004 (Canary-Trunc16-RedTeam) — stays ACTIVE with open 50 IOTX bounty!
 	canaryCpHdr := subnet.CheckpointHeader{
@@ -877,11 +959,546 @@ func (s *bunkerStack) bootstrapIfNeeded(ctx context.Context) error {
 		st.Schemes = schemes
 		st.Subnets = subnetsMeta
 		st.BootstrapTxs = bootstrapTxs
+		st.ActiveCanaryID = "0x9004"
 	}); err != nil {
 		return fmt.Errorf("persist state.json: %w", err)
 	}
 
 	log.Printf("[bootstrap] BunkerNet v2 bootstrap COMPLETE! State persisted to %s/state.json", s.cfg.DataDir)
+	return nil
+}
+
+func canonicalIIP64Contracts() IIP64Contracts {
+	return IIP64Contracts{
+		Create2Deployer:        pq.CanonicalCreate2Deployer,
+		PQVerifier:             bunkernet.AddrPQVerifier.Hex(),
+		DisabledAlgOracle:      common.HexToAddress("0x000000000000000000000000000000000064000C").Hex(),
+		PQProofVerifierAdapter: pq.PQProofVerifierAdapterAddr,
+		EIP8141FrameOps:        pq.EIP8141FrameOpsAddr,
+		IoTeXPQAccountImpl:     pq.IoTeXPQAccountSingletonAddr,
+		IoTeXPQAccountFactory:  pq.IoTeXPQAccountFactoryAddr,
+		FrameTxExpiryVerifier:  params.FrameTxExpiryVerifier.Hex(),
+	}
+}
+
+// ensureCanonicalIIP64Contracts idempotently deploys and verifies the 5 canonical
+// IIP-64 §10.1 contracts via the Arachnid EIP-2470 Deterministic Deployment Proxy
+// (0x4e59b44847b379578588920cA78FbF26c0B4956C, salt = bytes32(0)) so @iotexproject/pq-account-sdk
+// and ioctl pqaccount work identically on BunkerNet Chain ID 4691 and Mainnet Chain ID 4689.
+func (s *bunkerStack) ensureCanonicalIIP64Contracts(ctx context.Context) error {
+	if s.hub == nil || s.hub.client == nil {
+		return nil
+	}
+	hub := s.hub.client
+	create2Addr := common.HexToAddress(pq.CanonicalCreate2Deployer)
+	expiryAddr := params.FrameTxExpiryVerifier
+	salt := common.HexToHash(pq.CanonicalCreate2Salt)
+
+	// Wait up to 15s for bunkerNetIIP64PreStatesHook to populate EIP-2470 proxy & FrameTxExpiryVerifier
+	// on the first minted block (critical when restarting on an already-bootstrapped persistent DB).
+	var proxyCode, expiryCode []byte
+	waitDeadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		var err1, err2 error
+		proxyCode, err1 = hub.Eth.CodeAt(ctx, create2Addr, nil)
+		expiryCode, err2 = hub.Eth.CodeAt(ctx, expiryAddr, nil)
+		if err1 == nil && err2 == nil && len(proxyCode) > 0 && len(expiryCode) > 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	if len(proxyCode) == 0 {
+		return fmt.Errorf("canonical EIP-2470 proxy %s has no code on Hub", create2Addr.Hex())
+	}
+	if len(expiryCode) == 0 {
+		return fmt.Errorf("canonical FrameTxExpiryVerifier %s has no code on Hub", expiryAddr.Hex())
+	}
+	wantProxyHash := crypto.Keccak256Hash(pq.MustDecodeHex(canonicalArachnidRuntimeHex))
+	if got := crypto.Keccak256Hash(proxyCode); got != wantProxyHash {
+		return fmt.Errorf("EIP-2470 proxy %s runtime codehash mismatch: got %s want %s", create2Addr.Hex(), got.Hex(), wantProxyHash.Hex())
+	}
+	wantExpiryHash := crypto.Keccak256Hash(params.FrameTxExpiryVerifierCode)
+	if got := crypto.Keccak256Hash(expiryCode); got != wantExpiryHash {
+		return fmt.Errorf("FrameTxExpiryVerifier %s runtime codehash mismatch: got %s want %s", expiryAddr.Hex(), got.Hex(), wantExpiryHash.Hex())
+	}
+
+	adapterAddr := common.HexToAddress(pq.PQProofVerifierAdapterAddr)
+	frameOpsAddr := common.HexToAddress(pq.EIP8141FrameOpsAddr)
+	singletonAddr := common.HexToAddress(pq.IoTeXPQAccountSingletonAddr)
+	factoryAddr := common.HexToAddress(pq.IoTeXPQAccountFactoryAddr)
+
+	adapterInit := pq.MustDecodeHex(pq.PQProofVerifierAdapterBin)
+	frameOpsInit := pq.MustDecodeHex(pq.EIP8141FrameOpsBin)
+	accountInit := pq.MustDecodeHex(pq.IoTeXPQAccountBin)
+	factoryInit := pq.MustDecodeHex(pq.IoTeXPQAccountFactoryBin)
+
+	type iip64KeySpec struct {
+		AlgID  uint16 `abi:"algID"`
+		PubKey []byte `abi:"pubKey"`
+	}
+	acctCtorArgs, err := pq.IoTeXPQAccountABI().Pack(
+		"",
+		adapterAddr,
+		frameOpsAddr,
+		iip64KeySpec{},
+		iip64KeySpec{},
+		false,
+		uint64(0),
+		[]byte{},
+		[]byte{},
+	)
+	if err != nil {
+		return fmt.Errorf("pack IoTeXPQAccount ctor args: %w", err)
+	}
+	singletonFullInit := append(append([]byte(nil), accountInit...), acctCtorArgs...)
+	if gotInitHash := crypto.Keccak256Hash(singletonFullInit).Hex(); gotInitHash != pq.CanonicalAccountInitCodeHash {
+		return fmt.Errorf("IoTeXPQAccount initCodeHash mismatch: got %s want %s", gotInitHash, pq.CanonicalAccountInitCodeHash)
+	}
+
+	factoryCtorArgs, err := pq.IoTeXPQAccountFactoryABI().Pack("", adapterAddr, frameOpsAddr)
+	if err != nil {
+		return fmt.Errorf("pack IoTeXPQAccountFactory ctor args: %w", err)
+	}
+	factoryFullInit := append(append([]byte(nil), factoryInit...), factoryCtorArgs...)
+
+	type create2Spec struct {
+		name         string
+		bootstrapKey string
+		addr         common.Address
+		initCode     []byte
+		wantCodeHash common.Hash
+	}
+	// Order matters: PQProofVerifierAdapter and EIP8141FrameOps must be deployed first
+	// because IoTeXPQAccount and IoTeXPQAccountFactory verify their EXTCODEHASH in constructor.
+	specs := []create2Spec{
+		{
+			name:         "PQProofVerifierAdapter",
+			bootstrapKey: "iip64PQProofVerifierAdapter",
+			addr:         adapterAddr,
+			initCode:     adapterInit,
+			wantCodeHash: crypto.Keccak256Hash(pq.MustDecodeHex(pq.PQProofVerifierAdapterRuntimeBin)),
+		},
+		{
+			name:         "EIP8141FrameOps",
+			bootstrapKey: "iip64EIP8141FrameOps",
+			addr:         frameOpsAddr,
+			initCode:     frameOpsInit,
+			wantCodeHash: crypto.Keccak256Hash(pq.MustDecodeHex(pq.EIP8141FrameOpsRuntimeBin)),
+		},
+		{
+			name:         "IoTeXPQAccount",
+			bootstrapKey: "iip64IoTeXPQAccountSingleton",
+			addr:         singletonAddr,
+			initCode:     singletonFullInit,
+			wantCodeHash: common.HexToHash("0xd650355a3f6ad5be539786ba74068f4354931472e33bc8ec375fc58979d1b56d"),
+		},
+		{
+			name:         "IoTeXPQAccountFactory",
+			bootstrapKey: "iip64IoTeXPQAccountFactory",
+			addr:         factoryAddr,
+			initCode:     factoryFullInit,
+			wantCodeHash: common.HexToHash("0xcc5658e00f47b68fc17368ceb1d0697c1cb3803cf337d50e1eb46bcac12156d7"),
+		},
+	}
+
+	deployedTxs := make(map[string]string)
+	for _, sp := range specs {
+		predicted := crypto.CreateAddress2(create2Addr, salt, crypto.Keccak256(sp.initCode))
+		if predicted != sp.addr {
+			return fmt.Errorf("%s CREATE2 address prediction mismatch: got %s want %s", sp.name, predicted.Hex(), sp.addr.Hex())
+		}
+		code, err := hub.Eth.CodeAt(ctx, sp.addr, nil)
+		if err != nil {
+			return fmt.Errorf("CodeAt(%s %s): %w", sp.name, sp.addr.Hex(), err)
+		}
+		if len(code) == 0 {
+			payload := append(append([]byte(nil), salt.Bytes()...), sp.initCode...)
+			s.deployerMu.Lock()
+			rcpt, sendErr := hub.SendTx(ctx, s.keys.Deployer, &create2Addr, big.NewInt(0), 25_000_000, payload)
+			s.deployerMu.Unlock()
+			if sendErr != nil {
+				return fmt.Errorf("CREATE2 deploy %s (%s): %w", sp.name, sp.addr.Hex(), sendErr)
+			}
+			if rcpt.Status != types.ReceiptStatusSuccessful {
+				return fmt.Errorf("CREATE2 deploy %s (%s) reverted: tx=%s", sp.name, sp.addr.Hex(), rcpt.TxHash.Hex())
+			}
+			deployedTxs[sp.bootstrapKey] = rcpt.TxHash.Hex()
+			s.state.AddActivity(ActivityItem{
+				Timestamp:   time.Now().UnixMilli(),
+				Chain:       "hub",
+				Kind:        "deployIIP64",
+				Summary:     fmt.Sprintf("Deployed canonical IIP-64 %s at %s", sp.name, sp.addr.Hex()),
+				TxHash:      rcpt.TxHash.Hex(),
+				BlockNumber: rcpt.BlockNumber.Uint64(),
+				GasUsed:     rcpt.GasUsed,
+			})
+			log.Printf("[iip64] deployed canonical %s at %s tx=%s gas=%d", sp.name, sp.addr.Hex(), rcpt.TxHash.Hex(), rcpt.GasUsed)
+
+			code, err = hub.Eth.CodeAt(ctx, sp.addr, nil)
+			if err != nil {
+				return fmt.Errorf("re-read CodeAt(%s %s): %w", sp.name, sp.addr.Hex(), err)
+			}
+		}
+		if len(code) == 0 {
+			return fmt.Errorf("canonical %s (%s) still empty after CREATE2 deploy", sp.name, sp.addr.Hex())
+		}
+		if gotHash := crypto.Keccak256Hash(code); gotHash != sp.wantCodeHash {
+			return fmt.Errorf("canonical %s (%s) runtime codehash mismatch: got %s want %s",
+				sp.name, sp.addr.Hex(), gotHash.Hex(), sp.wantCodeHash.Hex())
+		}
+	}
+
+	iip64 := canonicalIIP64Contracts()
+	if err := s.state.Update(func(st *StackState) {
+		st.IIP64Contracts = iip64
+		if st.BootstrapTxs == nil {
+			st.BootstrapTxs = make(map[string]string)
+		}
+		for k, v := range deployedTxs {
+			st.BootstrapTxs[k] = v
+		}
+	}); err != nil {
+		return fmt.Errorf("persist iip64Contracts: %w", err)
+	}
+	if s.api != nil {
+		s.api.invalidateNetworkCache()
+	}
+	log.Printf("[iip64] verified all canonical IIP-64 §10.1 contracts (Factory=%s Singleton=%s Adapter=%s FrameOps=%s Expiry=%s)",
+		iip64.IoTeXPQAccountFactory, iip64.IoTeXPQAccountImpl, iip64.PQProofVerifierAdapter, iip64.EIP8141FrameOps, iip64.FrameTxExpiryVerifier)
+	return nil
+}
+
+func (s *bunkerStack) readSubnetEscrowBalance(ctx context.Context, routerAddr common.Address, subnetID uint32) (*big.Int, error) {
+	if routerAddr == (common.Address{}) || s.hub == nil || s.hub.client == nil {
+		return big.NewInt(0), nil
+	}
+	routerABI := bnc.SubnetEscrowRouterABI()
+	call, err := routerABI.Pack("escrowBalance", subnetID)
+	if err != nil {
+		return nil, err
+	}
+	out, err := s.hub.client.CallContract(ctx, routerAddr, call)
+	if err != nil || len(out) == 0 {
+		return big.NewInt(0), err
+	}
+	vals, err := routerABI.Unpack("escrowBalance", out)
+	if err != nil || len(vals) == 0 {
+		return big.NewInt(0), err
+	}
+	if bi, ok := vals[0].(*big.Int); ok && bi != nil {
+		return bi, nil
+	}
+	return big.NewInt(0), nil
+}
+
+// ensureSubnet9003AndEscrows idempotently deploys Subnet9003InboxOutbox on Subnet 0x9003
+// and ensures Hub escrows for 0x9001 (200 BPQ Flagship BPQ-0 firewall) and 0x9003 (>= 50 BPQ)
+// are funded even on already-bootstrapped persistent data directories.
+func (s *bunkerStack) ensureSubnet9003AndEscrows(ctx context.Context) error {
+	snap := s.state.Snapshot()
+
+	// 1. Ensure Subnet9003InboxOutbox is deployed on live s9003Chain
+	if s.subnet9003 != nil && s.subnet9003.client != nil && len(s.keys.HubAnchorPK) > 0 {
+		needDeploy := snap.Contracts.Subnet9003InboxOutbox == ""
+		if !needDeploy {
+			boxAddr := common.HexToAddress(snap.Contracts.Subnet9003InboxOutbox)
+			code, err := s.subnet9003.client.Eth.CodeAt(ctx, boxAddr, nil)
+			if err != nil || len(code) == 0 {
+				needDeploy = true
+			}
+		}
+		if needDeploy {
+			inboxABI := bnc.SubnetInboxOutboxABI()
+			args, err := inboxABI.Pack("", uint32(0x9003), uint16(pqcrypto.AlgSLHDSASHA2192s), s.keys.HubAnchorPK)
+			if err != nil {
+				return fmt.Errorf("pack 0x9003 SubnetInboxOutbox args: %w", err)
+			}
+			boxAddr, rcpt, err := s.subnet9003.client.DeployContract(
+				ctx,
+				s.keys.Deployer,
+				append(bnc.MustDecodeHex(bnc.SubnetInboxOutboxBin), args...),
+				unit.ConvertIotxToRau(500),
+				15_000_000,
+			)
+			if err != nil {
+				return fmt.Errorf("deploy 0x9003 SubnetInboxOutbox: %w", err)
+			}
+			_ = s.state.Update(func(st *StackState) {
+				st.Contracts.Subnet9003InboxOutbox = boxAddr.Hex()
+				if st.BootstrapTxs == nil {
+					st.BootstrapTxs = make(map[string]string)
+				}
+				st.BootstrapTxs["deploySubnet9003InboxOutbox"] = rcpt.TxHash.Hex()
+			})
+			s.state.AddActivity(ActivityItem{
+				Timestamp:   time.Now().UnixMilli(),
+				Chain:       "subnet-9003",
+				Kind:        "deployContract",
+				Summary:     fmt.Sprintf("Deployed SubnetInboxOutbox on 0x9003 at %s (500 BPQ liquidity)", boxAddr.Hex()),
+				TxHash:      rcpt.TxHash.Hex(),
+				BlockNumber: rcpt.BlockNumber.Uint64(),
+				GasUsed:     rcpt.GasUsed,
+				SubnetID:    "0x9003",
+			})
+			log.Printf("[bootstrap] deployed Subnet9003InboxOutbox at %s tx=%s", boxAddr.Hex(), rcpt.TxHash.Hex())
+		}
+	}
+
+	// 2. Ensure 0x9001 (200 BPQ) and 0x9003 (>= 50 BPQ) Hub Escrows on SubnetEscrowRouter
+	if s.hub == nil || s.hub.client == nil || snap.Contracts.SubnetEscrowRouter == "" || snap.Contracts.LightClientRegistry == "" {
+		return nil
+	}
+	regAddr := common.HexToAddress(snap.Contracts.LightClientRegistry)
+	routerAddr := common.HexToAddress(snap.Contracts.SubnetEscrowRouter)
+	entries, err := subnet.FetchScorecard(ctx, s.hub.client, regAddr)
+	if err != nil {
+		return fmt.Errorf("fetch scorecard for escrow check: %w", err)
+	}
+	activeByID := make(map[uint32]bool, len(entries))
+	for _, e := range entries {
+		if e.Status == "ACTIVE" {
+			activeByID[e.SubnetID] = true
+		}
+	}
+
+	routerABI := bnc.SubnetEscrowRouterABI()
+	ensureDeposit := func(subnetID uint32, recipient common.Address, minBPQ, depositBPQ int64, txKey string) error {
+		if !activeByID[subnetID] {
+			return nil
+		}
+		bal, err := s.readSubnetEscrowBalance(ctx, routerAddr, subnetID)
+		if err != nil {
+			return err
+		}
+		if bal.Cmp(unit.ConvertIotxToRau(minBPQ)) >= 0 {
+			return nil
+		}
+		depWei := unit.ConvertIotxToRau(depositBPQ)
+		deployerBal, err := s.hub.client.Eth.BalanceAt(ctx, s.keys.DeployerAddr, nil)
+		if err != nil {
+			return err
+		}
+		if deployerBal.Cmp(unit.ConvertIotxToRau(1_000)) <= 0 {
+			log.Printf("[bootstrap] skipping 0x%04x escrow top-up: Deployer balance low (%s BPQ)", subnetID, formatIotx(deployerBal))
+			return nil
+		}
+		call, err := routerABI.Pack("depositToSubnet", subnetID, recipient)
+		if err != nil {
+			return err
+		}
+		s.deployerMu.Lock()
+		rcpt, err := s.hub.client.SendTx(ctx, s.keys.Deployer, &routerAddr, depWei, 5_000_000, call)
+		s.deployerMu.Unlock()
+		if err != nil || rcpt.Status != types.ReceiptStatusSuccessful {
+			return fmt.Errorf("depositToSubnet(0x%04x) failed: err=%v", subnetID, err)
+		}
+		_ = s.state.Update(func(st *StackState) {
+			if st.BootstrapTxs == nil {
+				st.BootstrapTxs = make(map[string]string)
+			}
+			st.BootstrapTxs[txKey] = rcpt.TxHash.Hex()
+		})
+		s.state.AddActivity(ActivityItem{
+			Timestamp:   time.Now().UnixMilli(),
+			Chain:       "hub",
+			Kind:        "escrowDeposit",
+			Summary:     fmt.Sprintf("Deposited %d BPQ into 0x%04x Hub Escrow", depositBPQ, subnetID),
+			TxHash:      rcpt.TxHash.Hex(),
+			BlockNumber: rcpt.BlockNumber.Uint64(),
+			GasUsed:     rcpt.GasUsed,
+			SubnetID:    fmt.Sprintf("0x%04x", subnetID),
+		})
+		log.Printf("[bootstrap] funded 0x%04x Hub Escrow with %d BPQ tx=%s", subnetID, depositBPQ, rcpt.TxHash.Hex())
+		return nil
+	}
+
+	// If 0x9001 (Flagship BPQ-0) has 0 Hub escrow balance, deposit 200 BPQ!
+	if err := ensureDeposit(0x9001, s.keys.DeployerAddr, 1, 200, "escrowDeposit9001"); err != nil {
+		return err
+	}
+	// Ensure 0x9003 (Bob-WOTS-Quorum) has at least 50 BPQ Hub escrow (deposit 100 BPQ when < 50 BPQ)
+	if err := ensureDeposit(0x9003, s.keys.BobAddr, 50, 100, "escrowDeposit9003"); err != nil {
+		return err
+	}
+	if s.api != nil {
+		s.api.invalidateNetworkCache()
+	}
+	return nil
+}
+
+const (
+	canaryRespawnCooldown      = 15 * time.Second
+	canaryDeployerMinSafetyBPQ = 5_000
+	canaryRespawnBountyBPQ     = 50
+)
+
+// ensureActiveCanary checks Hub LightClientRegistry for an ACTIVE Rung-0 consensus
+// canary ("Canary-Trunc16-RedTeam"). Whenever the previous canary (e.g. 0x9004) has
+// been QUARANTINED by a red-teamer, it automatically spawns the next epoch (0x9005,
+// 0x9006, ...) with fresh deterministic committee keys and a 50 BPQ open bounty.
+func (s *bunkerStack) ensureActiveCanary(ctx context.Context) error {
+	if s.hub == nil || s.hub.client == nil || s.canaryPlugin == nil {
+		return nil
+	}
+	s.canaryMu.Lock()
+	defer s.canaryMu.Unlock()
+
+	snap := s.state.Snapshot()
+	if !snap.Bootstrapped || snap.Contracts.LightClientRegistry == "" {
+		return nil
+	}
+	registryAddr := common.HexToAddress(snap.Contracts.LightClientRegistry)
+	entries, err := subnet.FetchScorecard(ctx, s.hub.client, registryAddr)
+	if err != nil {
+		return fmt.Errorf("fetch scorecard: %w", err)
+	}
+
+	canaryAlg := s.canaryPlugin.Info().AlgFamily
+	var (
+		totalEpochs int
+		slainEpochs int
+		activeEntry *subnet.ScorecardEntry
+	)
+	for i := range entries {
+		e := &entries[i]
+		if e.AlgFamily != canaryAlg {
+			continue
+		}
+		totalEpochs++
+		switch e.Status {
+		case "ACTIVE":
+			if activeEntry == nil || e.SubnetID > activeEntry.SubnetID {
+				cp := *e
+				activeEntry = &cp
+			}
+		case "QUARANTINED":
+			slainEpochs++
+		}
+	}
+
+	if activeEntry != nil {
+		if _, ok := snap.Subnets[activeEntry.SubnetID]; !ok {
+			s.state.UpsertSubnetMeta(&SubnetMeta{
+				SubnetID:            activeEntry.SubnetID,
+				ID:                  fmt.Sprintf("0x%04x", activeEntry.SubnetID),
+				Name:                activeEntry.Name,
+				AlgFamily:           activeEntry.AlgFamily,
+				Track:               "Red-Team Canary · Open Bounty",
+				Description:         "Intentionally weak 16-bit truncated digest consensus target with an open 50 BPQ red-team fraud proof bounty on Hub.",
+				Quorum:              fmt.Sprintf("%d / %d", activeEntry.ThresholdNum, activeEntry.ThresholdDen),
+				VerifyQCBinBytes:    len(s.canaryPlugin.Info().VerifyQCBin),
+				CommitteeRoot:       activeEntry.CommitteeRoot.Hex(),
+				VerifiedBlockHeight: 1,
+			})
+		}
+		s.state.SetActiveCanary(activeEntry.SubnetID, slainEpochs)
+		return nil
+	}
+
+	// No ACTIVE canary exists — enforce 15s respawn cooldown and > 5,000 BPQ deployer safety floor.
+	if !s.lastCanaryRespawn.IsZero() && time.Since(s.lastCanaryRespawn) < canaryRespawnCooldown {
+		s.state.SetActiveCanary(0, slainEpochs)
+		return nil
+	}
+
+	deployerBal, err := s.hub.client.Eth.BalanceAt(ctx, s.keys.DeployerAddr, nil)
+	if err != nil {
+		return fmt.Errorf("read deployer balance: %w", err)
+	}
+	if deployerBal.Cmp(unit.ConvertIotxToRau(canaryDeployerMinSafetyBPQ)) <= 0 {
+		log.Printf("[canary] skipping auto-respawn: Deployer balance %s BPQ <= %d BPQ safety guard",
+			formatIotx(deployerBal), canaryDeployerMinSafetyBPQ)
+		s.state.SetActiveCanary(0, slainEpochs)
+		return nil
+	}
+
+	epochNum := uint64(totalEpochs + 1)
+	seedH := sha256.New()
+	seedH.Write([]byte("BunkerNet-Canary-Respawn-v1"))
+	seedH.Write(s.keys.CanarySeed)
+	var epBuf [8]byte
+	binary.BigEndian.PutUint64(epBuf[:], epochNum)
+	seedH.Write(epBuf[:])
+	epochSeed := seedH.Sum(nil)
+
+	epochKeys, err := s.canaryPlugin.KeyGen(epochSeed)
+	if err != nil {
+		return fmt.Errorf("canary epoch #%d keygen: %w", epochNum, err)
+	}
+	info := s.canaryPlugin.Info()
+	info.Name = fmt.Sprintf("Canary-Trunc16-E%d", epochNum)
+
+	s.deployerMu.Lock()
+	newID, regRcpt, err := subnet.RegisterSubnet(
+		ctx,
+		s.hub.client,
+		s.keys.Deployer,
+		registryAddr,
+		info,
+		epochKeys.CommitteeRoot,
+		unit.ConvertIotxToRau(canaryRespawnBountyBPQ),
+	)
+	if err != nil {
+		s.deployerMu.Unlock()
+		return fmt.Errorf("register respawned canary epoch #%d: %w", epochNum, err)
+	}
+
+	cpHdr := subnet.CheckpointHeader{
+		CommitteeRoot: epochKeys.CommitteeRoot,
+		SubnetID:      newID,
+		Height:        1,
+		Round:         0,
+		BlockHash:     sha256.Sum256([]byte(fmt.Sprintf("canary-trunc16-open-redteam-epoch-%d-id-0x%04x", epochNum, newID))),
+		OutboxRoot:    common.Hash{},
+		Bitmap:        0b0111,
+	}
+	canaryQC, err := subnet.ForgeCanaryWeakQC(cpHdr)
+	if err != nil {
+		s.deployerMu.Unlock()
+		return fmt.Errorf("forge initial canary QC for 0x%04x: %w", newID, err)
+	}
+	canaryGas, cpRcpt, err := subnet.SubmitCheckpoint(ctx, s.hub.client, s.keys.Deployer, registryAddr, cpHdr, canaryQC)
+	s.deployerMu.Unlock()
+	if err != nil {
+		return fmt.Errorf("submit initial canary checkpoint for 0x%04x: %w", newID, err)
+	}
+
+	s.lastCanaryRespawn = time.Now()
+	newIDHex := fmt.Sprintf("0x%04x", newID)
+	s.state.UpsertSubnetMeta(&SubnetMeta{
+		SubnetID:               newID,
+		ID:                     newIDHex,
+		Name:                   info.Name,
+		AlgFamily:              info.AlgFamily,
+		Track:                  "Red-Team Canary · Open Bounty",
+		Description:            fmt.Sprintf("Auto-respawned Epoch #%d intentionally weak 16-bit truncated digest consensus target with an open %d BPQ red-team fraud proof bounty on Hub.", epochNum, canaryRespawnBountyBPQ),
+		Quorum:                 fmt.Sprintf("%d / %d", info.ThresholdNum, info.ThresholdDen),
+		VerifyQCBinBytes:       len(info.VerifyQCBin),
+		CommitteeRoot:          epochKeys.CommitteeRoot.Hex(),
+		RegisterTxHash:         regRcpt.TxHash.Hex(),
+		LatestCheckpointTxHash: cpRcpt.TxHash.Hex(),
+		VerifiedBlockHeight:    1,
+	})
+	s.state.SetActiveCanary(newID, slainEpochs)
+	s.state.AddActivity(ActivityItem{
+		Timestamp:   time.Now().UnixMilli(),
+		Chain:       "hub",
+		Kind:        "canaryRespawn",
+		Summary:     fmt.Sprintf("Auto-respawned Red-Team Canary %s (Epoch #%d, %d BPQ open bounty)", newIDHex, epochNum, canaryRespawnBountyBPQ),
+		TxHash:      regRcpt.TxHash.Hex(),
+		BlockNumber: regRcpt.BlockNumber.Uint64(),
+		GasUsed:     regRcpt.GasUsed + canaryGas,
+		SubnetID:    newIDHex,
+	})
+	if s.api != nil {
+		s.api.invalidateNetworkCache()
+	}
+	log.Printf("[canary] auto-respawned Red-Team Canary %s (%s, Epoch #%d, %d BPQ open bounty) regTx=%s cpTx=%s",
+		newIDHex, info.Name, epochNum, canaryRespawnBountyBPQ, regRcpt.TxHash.Hex(), cpRcpt.TxHash.Hex())
 	return nil
 }
 

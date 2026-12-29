@@ -219,6 +219,19 @@ type DeployedContracts struct {
 	CipherAccountFactory  string `json:"cipherAccountFactory"`
 	Subnet9001InboxOutbox string `json:"subnet9001InboxOutbox"`
 	Subnet9002InboxOutbox string `json:"subnet9002InboxOutbox"`
+	Subnet9003InboxOutbox string `json:"subnet9003InboxOutbox,omitempty"`
+}
+
+// IIP64Contracts records canonical IIP-64 §10.1 CREATE2 addresses on BunkerNet Hub (identical to Mainnet 4689).
+type IIP64Contracts struct {
+	Create2Deployer        string `json:"create2Deployer"`
+	PQVerifier             string `json:"pqVerifier"`
+	DisabledAlgOracle      string `json:"disabledAlgOracle"`
+	PQProofVerifierAdapter string `json:"pqProofVerifierAdapter"`
+	EIP8141FrameOps        string `json:"eip8141FrameOps"`
+	IoTeXPQAccountImpl     string `json:"iotexPqAccountImpl"`
+	IoTeXPQAccountFactory  string `json:"iotexPqAccountFactory"`
+	FrameTxExpiryVerifier  string `json:"frameTxExpiryVerifier"`
 }
 
 // PublicActors records public addresses (no secrets) for observability.
@@ -280,13 +293,16 @@ type ActivityItem struct {
 
 // StackState is persisted atomically to <data-dir>/state.json.
 type StackState struct {
-	Bootstrapped   bool                   `json:"bootstrapped"`
-	Contracts      DeployedContracts      `json:"contracts"`
-	Actors         PublicActors           `json:"actors"`
-	Schemes        []SchemeMeta           `json:"schemes"`
-	Subnets        map[uint32]*SubnetMeta `json:"subnets"`
-	BootstrapTxs   map[string]string      `json:"bootstrapTxs"`
-	RecentActivity []ActivityItem         `json:"recentActivity"`
+	Bootstrapped      bool                   `json:"bootstrapped"`
+	Contracts         DeployedContracts      `json:"contracts"`
+	IIP64Contracts    IIP64Contracts         `json:"iip64Contracts"`
+	ActiveCanaryID    string                 `json:"activeCanaryId,omitempty"`
+	CanaryEpochsSlain int                    `json:"canaryEpochsSlain"`
+	Actors            PublicActors           `json:"actors"`
+	Schemes           []SchemeMeta           `json:"schemes"`
+	Subnets           map[uint32]*SubnetMeta `json:"subnets"`
+	BootstrapTxs      map[string]string      `json:"bootstrapTxs"`
+	RecentActivity    []ActivityItem         `json:"recentActivity"`
 }
 
 const maxRecentActivity = 100
@@ -372,6 +388,30 @@ func (s *StateStore) SetSubnetCheckpoint(subnetID uint32, txHash string, verifie
 
 func (s *StateStore) SetSubnetCheckpointTx(subnetID uint32, txHash string) {
 	s.SetSubnetCheckpoint(subnetID, txHash, 0)
+}
+
+func (s *StateStore) UpsertSubnetMeta(sm *SubnetMeta) {
+	if sm == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.data.Subnets == nil {
+		s.data.Subnets = make(map[uint32]*SubnetMeta)
+	}
+	cp := *sm
+	s.data.Subnets[sm.SubnetID] = &cp
+	_ = s.persistLocked()
+}
+
+func (s *StateStore) SetActiveCanary(subnetID uint32, slainCount int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if subnetID > 0 {
+		s.data.ActiveCanaryID = fmt.Sprintf("0x%04x", subnetID)
+	}
+	s.data.CanaryEpochsSlain = slainCount
+	_ = s.persistLocked()
 }
 
 func (s *StateStore) persistLocked() error {
