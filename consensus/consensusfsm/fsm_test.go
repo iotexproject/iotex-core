@@ -889,3 +889,93 @@ func TestFutureVoteDeliveredAfterDelayedRoundTransition(t *testing.T) {
 	require.NoError(t, m.handle(evt))
 	require.Equal(t, sAcceptProposalEndorsement, m.fsm.CurrentState())
 }
+
+func TestDeferredEventWakesOnStateTransition(t *testing.T) {
+	t.Parallel()
+	ctx := NewMockContext(gomock.NewController(t))
+	ctx.EXPECT().EventChanSize().Return(uint(4))
+	ctx.EXPECT().Logger().Return(log.Logger("consensus")).AnyTimes()
+	clk := clock.NewMock()
+	m, err := NewConsensusFSM(ctx, clk)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, m.Stop(context.Background())) })
+
+	// Start in sAcceptBlockProposal.
+	require.NoError(t, m.fsm.Handle(&ConsensusEvent{eventType: BackdoorEvent, data: sAcceptBlockProposal}))
+
+	// Early proposal vote arrives before the block proposal; deferred for 10s.
+	voteEvt := NewConsensusEvent(eReceiveProposalEndorsement, "early-vote", 1, 0, clk.Now())
+	ctx.EXPECT().IsStaleEvent(voteEvt).Return(false)
+	ctx.EXPECT().IsFutureEvent(voteEvt).Return(false)
+	ctx.EXPECT().IsStaleUnmatchedEvent(voteEvt).Return(false)
+	ctx.EXPECT().UnmatchedEventInterval(uint64(1)).Return(10 * time.Second)
+	require.NoError(t, m.handle(voteEvt))
+	require.Len(t, m.delayed, 1)
+	require.Empty(t, m.evtq)
+
+	// Transition sAcceptBlockProposal -> sAcceptProposalEndorsement via valid block.
+	blkEvt := NewConsensusEvent(eReceiveBlock, "block-proposal", 1, 0, clk.Now())
+	ctx.EXPECT().IsStaleEvent(blkEvt).Return(false)
+	ctx.EXPECT().IsFutureEvent(blkEvt).Return(false)
+	ctx.EXPECT().NewProposalEndorsement("block-proposal").Return("self-vote", nil)
+	ctx.EXPECT().NewConsensusEvent(eReceiveProposalEndorsement, "self-vote").Return(nil)
+	ctx.EXPECT().Broadcast("self-vote")
+	require.NoError(t, m.handle(blkEvt))
+	require.Equal(t, sAcceptProposalEndorsement, m.CurrentState())
+
+	// Without advancing clk at all, the deferred vote wakes immediately.
+	select {
+	case got := <-m.evtq:
+		require.Same(t, voteEvt, got)
+	case <-time.After(time.Second):
+		t.Fatal("deferred peer event was not woken on state transition")
+	}
+	require.Eventually(t, func() bool { return len(m.delayed) == 0 }, time.Second, time.Millisecond)
+}
+
+func TestDeferredEventDoesNotWakeWithoutStateChange(t *testing.T) {
+	t.Parallel()
+	ctx := NewMockContext(gomock.NewController(t))
+	ctx.EXPECT().EventChanSize().Return(uint(4))
+	ctx.EXPECT().Logger().Return(log.Logger("consensus")).AnyTimes()
+	clk := clock.NewMock()
+	m, err := NewConsensusFSM(ctx, clk)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, m.Stop(context.Background())) })
+
+	require.NoError(t, m.fsm.Handle(&ConsensusEvent{eventType: BackdoorEvent, data: sAcceptBlockProposal}))
+
+	// Early proposal vote deferred for 10s.
+	voteEvt := NewConsensusEvent(eReceiveProposalEndorsement, "early-vote", 1, 0, clk.Now())
+	ctx.EXPECT().IsStaleEvent(voteEvt).Return(false)
+	ctx.EXPECT().IsFutureEvent(voteEvt).Return(false)
+	ctx.EXPECT().IsStaleUnmatchedEvent(voteEvt).Return(false)
+	ctx.EXPECT().UnmatchedEventInterval(uint64(1)).Return(10 * time.Second)
+	require.NoError(t, m.handle(voteEvt))
+	require.Len(t, m.delayed, 1)
+
+	// Invalid block keeps FSM in sAcceptBlockProposal (src == dst).
+	badBlkEvt := NewConsensusEvent(eReceiveBlock, "bad-block", 1, 0, clk.Now())
+	ctx.EXPECT().IsStaleEvent(badBlkEvt).Return(false)
+	ctx.EXPECT().IsFutureEvent(badBlkEvt).Return(false)
+	ctx.EXPECT().NewProposalEndorsement("bad-block").Return(nil, errors.New("invalid proposal"))
+	require.NoError(t, m.handle(badBlkEvt))
+	require.Equal(t, sAcceptBlockProposal, m.CurrentState())
+
+	// Deferred event must stay deferred (no spurious wake / hot loop).
+	select {
+	case got := <-m.evtq:
+		t.Fatalf("unexpected wake without state transition: %v", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+	require.Len(t, m.delayed, 1)
+
+	// Advancing the mock clock still delivers it via the fallback timer.
+	clk.Add(10 * time.Second)
+	select {
+	case got := <-m.evtq:
+		require.Same(t, voteEvt, got)
+	case <-time.After(time.Second):
+		t.Fatal("deferred event was not delivered after timer expiry")
+	}
+}
