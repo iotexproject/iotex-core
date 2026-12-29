@@ -103,6 +103,11 @@ func init() {
 	assertions.MustNoError(storageRegistry.RegisterObjectStorage(state.StakingNamespace, &staking.VoteBucket{}, StakingBucketsContractIndex))
 	assertions.MustNoError(storageRegistry.RegisterObjectStorage(state.StakingNamespace, &staking.Endorsement{}, EndorsementContractIndex))
 	assertions.MustNoError(storageRegistry.RegisterObjectStorage(state.StakingNamespace, &staking.BucketIndices{}, BucketIndicesContractIndex))
+	// IIP-65 §4: register BucketGuardRecord (_bucketGuard = 9) and
+	// AnchorRingRecord (_anchorRing = 13) explicitly on BucketPoolContractIndex,
+	// the contract already deployed at genesis for state.StakingNamespace.
+	assertions.MustNoError(storageRegistry.RegisterObjectStorage(state.StakingNamespace, &staking.BucketGuardRecord{}, BucketPoolContractIndex))
+	assertions.MustNoError(storageRegistry.RegisterObjectStorage(state.StakingNamespace, &staking.AnchorRingRecord{}, BucketPoolContractIndex))
 }
 
 // GetObjectStorageRegistry returns the global object storage registry
