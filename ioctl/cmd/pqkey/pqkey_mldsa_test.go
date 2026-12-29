@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -658,4 +659,68 @@ func TestWipeSLHPrivateKey(t *testing.T) {
 			require.Equal(t, zeros, after[:secretPrefixLen], "SK.seed and SK.prf backing slices must be zeroed")
 		})
 	}
+}
+
+type recordingKeygenReader struct {
+	src       io.Reader
+	buffers   [][]byte
+	snapshots [][]byte
+}
+
+func (r *recordingKeygenReader) Read(p []byte) (int, error) {
+	n, err := r.src.Read(p)
+	if n > 0 {
+		r.buffers = append(r.buffers, p[:n])
+		r.snapshots = append(r.snapshots, bytes.Clone(p[:n]))
+	}
+	return n, err
+}
+
+func TestGenerateKeyPairCallerWipesSeedsAndGuardsMutatedSpec(t *testing.T) {
+	t.Parallel()
+
+	for _, spec := range _supportedSchemes {
+		spec := spec
+		t.Run(spec.Name+"/CallerSeedWipe", func(t *testing.T) {
+			t.Parallel()
+			rec := &recordingKeygenReader{src: rand.Reader}
+			pub, priv, err := spec.generateKeyPair(rec)
+			require.NoError(t, err)
+			defer clear(priv)
+			require.Len(t, pub, spec.PublicKeySize)
+			require.Len(t, priv, spec.PrivateKeySize)
+
+			if spec.Family == FamilyMLDSA {
+				require.Len(t, rec.buffers, 1)
+				zeros := make([]byte, len(rec.buffers[0]))
+				require.NotEqual(t, zeros, rec.snapshots[0])
+				require.Equal(t, zeros, rec.buffers[0], "ML-DSA seed buffer must be zeroed before return")
+			} else {
+				// SLH-DSA reads SK.seed (n), SK.prf (n), PK.seed (n).
+				require.Len(t, rec.buffers, 3)
+				n := spec.PublicKeySize / 2
+				zeros := make([]byte, n)
+				require.Equal(t, rec.snapshots[0], priv[:n])
+				require.Equal(t, rec.snapshots[1], priv[n:2*n])
+				require.Equal(t, zeros, rec.buffers[0], "SK.seed backing slice must be zeroed before return")
+				require.Equal(t, zeros, rec.buffers[1], "SK.prf backing slice must be zeroed before return")
+			}
+		})
+	}
+
+	t.Run("MutatedMLDSASchemeSpecNeverPanics", func(t *testing.T) {
+		t.Parallel()
+		mutated := SchemeSpec{
+			Name:           "ML-DSA-65-mutated",
+			Family:         FamilyMLDSA,
+			PrivateKeySize: 16, // mismatched with mldsa65.PrivateKeySize (4032)
+		}
+		shortPriv := make([]byte, 16)
+		require.NotPanics(t, func() {
+			_, err := mutated.Sign(shortPriv, []byte("msg"), nil, true)
+			require.ErrorIs(t, err, pqcrypto.ErrInvalidPrivateKey)
+			_, err = mutated.PublicKeyFromPrivate(shortPriv)
+			require.ErrorIs(t, err, pqcrypto.ErrInvalidPrivateKey)
+		})
+	})
 }

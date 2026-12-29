@@ -12,7 +12,7 @@
     {
       "parameterSet": "SLH-DSA-SHA2-192s",
       "origin": "NIST ACVP",
-      "license": "Public Domain (NIST)",
+      "license": "NIST software notice (17 U.S.C. § 105; not subject to US copyright)",
       "skSeed": "a534d32ffc3a89d19f8bc935493e7d76a34909faa7472143",
       "skPrf": "344b1802b66293ca2b20a4dc9ad70574955c439f0fc3e5ec",
       "pkSeed": "2cc2f1f22fd4a92132043a4615baa2ed6f42b66a34448260",
@@ -22,7 +22,7 @@
     {
       "parameterSet": "SLH-DSA-SHA2-192s",
       "origin": "NIST ACVP",
-      "license": "Public Domain (NIST)",
+      "license": "NIST software notice (17 U.S.C. § 105; not subject to US copyright)",
       "skSeed": "283b72b985a0c2545b409d2eaa277e29e283250dfe3fe5df",
       "skPrf": "38f969f4b20860e0bb15b9fb19ff1781332908b244a9dddb",
       "pkSeed": "9b5f279d1728f455202f3f7c2f2217aa6c4b5f78184810c4",
