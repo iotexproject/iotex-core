@@ -82,6 +82,49 @@ jobs:
         run: |
           make minicluster
 
+  # pkg/pqcrypto/xmss checks that `ci flow` cannot do cheaply: its -short run
+  # skips the full h = 16 tree (65,536 leaves), and -gcflags=all=-l makes
+  # building that tree about 3x slower, so the known-answer test against the
+  # reference vectors runs here with default flags. The same job runs the
+  # package's concurrency tests under the race detector, which needs Go >=
+  # 1.26.2: 1.26.0 and 1.26.1 crash in runtime.main under -race with
+  # -gcflags=all=-l. Runs in parallel with `ci flow`.
+  xmss:
+    name: xmss (h=16 vectors, race)
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      # the job only reads the code and the cache; keep no token on disk
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '1.26.4'
+          cache: false
+
+      # read-only: reuse ci flow's modules without saving a cache of its own
+      - name: Go build cache (restore only)
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            go-${{ runner.os }}-${{ hashFiles('go.sum') }}-
+            go-${{ runner.os }}-
+
+      - name: Full-height known-answer test
+        run: go test -count=1 -run '^(TestVectorsFullTree|TestStandbyThresholdFull)$' -v ./pkg/pqcrypto/xmss
+
+      - name: Race tests (short)
+        run: go test -count=1 -race -short -gcflags=all=-l ./pkg/pqcrypto/xmss
+
   # Fuzz harness for crypto/action/state codec & primitives. Each target runs
   # for 30s in its own job, in parallel, so the fuzz run takes about as long as
   # one target. The targets are listed once, in the Makefile.

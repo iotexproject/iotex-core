@@ -783,7 +783,8 @@ func getChainConfig(g genesis.Blockchain, height uint64, id uint32, getBlockTime
 		chainConfig.PragueTime = &pragueTimestamp
 	}
 	// enable Bogota (Atlantic Hegota PQ: EIP-8151, EIP-7851, EIP-8141) at AtlanticBlockHeight
-	if g.IsAtlantic(height) {
+	// once Shanghai (Sumatra), Cancun (Vanuatu), and Prague (Yap) are active.
+	if sumatraTime != nil && cancunTime != nil && pragueTime != nil && g.IsAtlantic(height) {
 		bogotaTime, err := getBlockTime(g.AtlanticBlockHeight)
 		if err != nil {
 			return nil, err
