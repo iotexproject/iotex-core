@@ -76,7 +76,7 @@ func TraceEnd(ctx context.Context, receipt *action.Receipt) {
 	}
 	output := receipt.Output
 	if vmCtx.Tracer.OnExit != nil {
-		vmCtx.Tracer.OnExit(0, output, receipt.GasConsumed, nil, receipt.Status != uint64(iotextypes.ReceiptStatus_Success))
+		vmCtx.Tracer.OnExit(0, output, receipt.GasConsumed, traceExitError(receipt.Status), receipt.Status != uint64(iotextypes.ReceiptStatus_Success))
 	}
 	ethReceipt := ToEthReceipt(receipt)
 	if vmCtx.Tracer.OnTxEnd != nil {
@@ -84,6 +84,22 @@ func TraceEnd(ctx context.Context, receipt *action.Receipt) {
 	}
 	if t, ok := GetTracerCtx(ctx); ok {
 		t.CaptureTx(output, receipt)
+	}
+}
+
+// traceExitError returns the error the EVM reports for a top-level frame that
+// ends with the receipt status, for the two failures whose EVM error is fixed:
+// a revert and running out of gas. The top-level exit reported here replaces
+// the one the EVM reported, so without it a tracer that takes the failure
+// from the exit (the struct logger) reports these as successes.
+func traceExitError(status uint64) error {
+	switch status {
+	case uint64(iotextypes.ReceiptStatus_ErrExecutionReverted):
+		return vm.ErrExecutionReverted
+	case uint64(iotextypes.ReceiptStatus_ErrOutOfGas):
+		return vm.ErrOutOfGas
+	default:
+		return nil
 	}
 }
 

@@ -809,6 +809,36 @@ func blockHeightToTime(ctx context.Context, height uint64) (*time.Time, error) {
 	return &t, nil
 }
 
+// traceFloorDataGasShortfall reports to the tracer, if any, the top-level
+// frame of a call or create that SettleFloorDataGasShortfall settles before
+// it runs. The EVM reports that frame for every call it runs, and a tracer
+// builds its result on it; this one runs out of gas at once. It only reads
+// state, and only when tracing.
+func traceFloorDataGasShortfall(evm *vm.EVM, stateDB stateDB, evmParams *Params, gas uint64) {
+	t := evm.Config.Tracer
+	if t == nil {
+		return
+	}
+	var (
+		origin = evmParams.txCtx.Origin
+		typ    = vm.CALL
+		to     common.Address
+	)
+	if evmParams.contract != nil {
+		to = *evmParams.contract
+	} else {
+		// the address the create would have used, before the nonce bump
+		typ = vm.CREATE
+		to = crypto.CreateAddress(origin, stateDB.GetNonce(origin))
+	}
+	if t.OnEnter != nil {
+		t.OnEnter(0, byte(typ), origin, to, evmParams.data, gas, evmParams.amount)
+	}
+	if t.OnExit != nil {
+		t.OnExit(0, nil, gas, vm.ErrOutOfGas, true)
+	}
+}
+
 // Error in executeInEVM is a consensus issue
 func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]byte, uint64, uint64, string, iotextypes.ReceiptStatus, error) {
 	var (
@@ -888,6 +918,7 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 				// the block being built or validated.
 				log.T(ctx).Debug("gas limit below floor data gas", zap.Uint64("gas", evmParams.gas), zap.Uint64("floorDataGas", floorDataGas),
 					log.Hex("actionHash", evmParams.actionCtx.ActionHash[:]))
+				traceFloorDataGasShortfall(evm, stateDB, evmParams, remainingGas)
 				stateDB.SetNonce(evmParams.txCtx.Origin, stateDB.GetNonce(evmParams.txCtx.Origin)+1, tracing.NonceChangeUnspecified)
 				traceGasChange(remainingGas, 0, tracing.GasChangeTxDataFloor)
 				return nil, evmParams.gas, 0, action.EmptyAddress, iotextypes.ReceiptStatus_ErrOutOfGas, nil
