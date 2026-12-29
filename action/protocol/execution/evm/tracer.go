@@ -68,6 +68,22 @@ func TraceStart(ctx context.Context, ws protocol.StateManager, elp action.TxData
 	return nil
 }
 
+type nativeActionTraceFrameCtxKey struct{}
+
+// WithNativeActionTraceFrame marks ctx, when it carries a tracer and elp is
+// not an execution, as running inside the top-level frame TraceStart reported
+// for elp. An execution such an action runs (the staking contract call of a
+// MigrateStake) is then not the transaction's top-level call.
+func WithNativeActionTraceFrame(ctx context.Context, elp action.TxDataForSimulation) context.Context {
+	if vmCtx, ok := protocol.GetVMConfigCtx(ctx); !ok || vmCtx.Tracer == nil {
+		return ctx
+	}
+	if _, isExecution := elp.Action().(*action.Execution); isExecution {
+		return ctx
+	}
+	return context.WithValue(ctx, nativeActionTraceFrameCtxKey{}, struct{}{})
+}
+
 // TraceEnd ends tracing the execution of the action in the sealed envelope
 func TraceEnd(ctx context.Context, receipt *action.Receipt) {
 	vmCtx, vmCtxExist := protocol.GetVMConfigCtx(ctx)
