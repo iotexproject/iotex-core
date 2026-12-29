@@ -2562,19 +2562,28 @@ func (core *coreService) TraceCall(ctx context.Context,
 		return nil, nil, nil, err
 	}
 	// the tracer setup reads the chain config from the block context, so
-	// provide the next-block height and timestamp that evm.SimulateExecution
-	// runs the call at; otherwise the tracer and the execution can disagree on
-	// the fork rules right before a fork
+	// provide the next block that evm.SimulateExecution runs the call in;
+	// otherwise the tracer and the execution can disagree on the fork rules
+	// right before a fork
 	bcCtx := protocol.MustGetBlockchainCtx(ctx)
-	ctx = protocol.WithFeatureCtx(protocol.WithBlockCtx(ctx, protocol.BlockCtx{
-		BlockHeight:    bcCtx.Tip.Height + 1,
-		BlockTimeStamp: bcCtx.Tip.Timestamp.Add(g.BlockInterval),
-	}))
+	ctx = protocol.WithFeatureCtx(protocol.WithBlockCtx(ctx, traceCallBlockCtx(g, &bcCtx.Tip)))
 	elp := (&action.EnvelopeBuilder{}).SetAction(action.NewExecution(contractAddress, amount, data)).
 		SetGasLimit(gasLimit).Build()
 	return core.traceTx(ctx, new(tracers.Context), config, func(ctx context.Context) ([]byte, *action.Receipt, error) {
 		return core.simulateExecution(ctx, height, true, callerAddr, elp)
 	})
+}
+
+// traceCallBlockCtx returns the block a TraceCall runs in: the block after
+// tip, with the height, timestamp, base fee and excess blob gas that
+// evm.SimulateExecution gives it.
+func traceCallBlockCtx(g genesis.Genesis, tip *protocol.TipInfo) protocol.BlockCtx {
+	return protocol.BlockCtx{
+		BlockHeight:    tip.Height + 1,
+		BlockTimeStamp: tip.Timestamp.Add(g.BlockInterval),
+		BaseFee:        protocol.CalcBaseFee(g.Blockchain, tip),
+		ExcessBlobGas:  protocol.CalcExcessBlobGasForHeight(g.Blockchain, tip.Height+1, tip.ExcessBlobGas, tip.BlobGasUsed),
+	}
 }
 
 func (core *coreService) TraceBlockByNumber(ctx context.Context, height uint64, config *tracers.TraceConfig) ([][]byte, []*action.Receipt, any, error) {

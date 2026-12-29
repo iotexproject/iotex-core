@@ -9,18 +9,23 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"encoding/hex"
+	"encoding/json"
 	"math"
 	"math/big"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/eth/tracers"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/stretchr/testify/require"
 
 	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
 	"github.com/iotexproject/iotex-core/v2/testutil"
 )
@@ -137,5 +142,74 @@ func TestTraceGasPriceOpcode(t *testing.T) {
 			require.Equal(uint64(1), receipts[1].Status)
 			require.Equal(wantRet, retvals[1])
 		})
+	}
+}
+
+// TestTraceCallBlockCtx checks that the block context TraceCall sets up before
+// the tracer is built is the block evm.SimulateExecution then runs the call
+// in, base fee and excess blob gas included, so the two cannot disagree.
+func TestTraceCallBlockCtx(t *testing.T) {
+	require := require.New(t)
+	cfg := newConfig()
+	cfg.genesis.VanuatuBlockHeight = 2 // base fee from height 2
+	testutil.NormalizeGenesisHeights(&cfg.genesis.Blockchain)
+	cfg.chain.HistoryIndexPath = t.TempDir() // TraceCall at a past height
+	bc, dao, indexer, bfIndexer, sf, ap, registry, bfIndexFile, err := setupChain(cfg)
+	require.NoError(err)
+	defer testutil.CleanupPath(bfIndexFile)
+	ctx := context.Background()
+	require.NoError(bc.Start(ctx))
+	defer func() {
+		require.NoError(bc.Stop(ctx))
+	}()
+	svr, err := newCoreService(cfg.api, bc, nil, sf, dao, indexer, bfIndexer, ap, registry)
+	require.NoError(err)
+
+	// a test-only native tracer that records the block the call runs in
+	tracerName := "testTraceCallBlockCtx"
+	var (
+		seenNumber  *big.Int
+		seenBaseFee *big.Int
+	)
+	tracers.DefaultDirectory.Register(tracerName, func(_ *tracers.Context, _ json.RawMessage, _ *params.ChainConfig) (*tracers.Tracer, error) {
+		return &tracers.Tracer{
+			Hooks: &tracing.Hooks{
+				OnTxStart: func(env *tracing.VMContext, _ *types.Transaction, _ common.Address) {
+					seenNumber, seenBaseFee = env.BlockNumber, env.BaseFee
+				},
+			},
+			GetResult: func() (json.RawMessage, error) { return json.RawMessage(`{}`), nil },
+			Stop:      func(error) {},
+		}, nil
+	}, false)
+
+	for bc.TipHeight() < 4 {
+		blk, err := bc.MintNewBlock(testutil.TimestampNow())
+		require.NoError(err)
+		require.NoError(bc.CommitBlock(blk))
+	}
+	for _, height := range []uint64{1, 2, 3, 4} {
+		seenNumber, seenBaseFee = nil, nil
+		_, receipt, _, err := svr.TraceCall(ctx,
+			identityset.Address(29), height,
+			identityset.Address(29).String(),
+			0, big.NewInt(0), testutil.TestGasLimit,
+			[]byte{}, &tracers.TraceConfig{Tracer: &tracerName})
+		require.NoError(err)
+		require.Equal(uint64(1), receipt.Status)
+
+		bctx, err := bc.ContextAtHeight(ctx, height)
+		require.NoError(err)
+		tip := protocol.MustGetBlockchainCtx(bctx).Tip
+		blkCtx := traceCallBlockCtx(cfg.genesis, &tip)
+		require.Equal(height+1, blkCtx.BlockHeight)
+		require.Equal(tip.Timestamp.Add(cfg.genesis.BlockInterval), blkCtx.BlockTimeStamp)
+		require.Equal(protocol.CalcExcessBlobGasForHeight(cfg.genesis.Blockchain, height+1, tip.ExcessBlobGas, tip.BlobGasUsed), blkCtx.ExcessBlobGas)
+		require.NotNil(seenNumber)
+		require.Equal(blkCtx.BlockHeight, seenNumber.Uint64())
+		// every height traced here runs the call in a block with a base fee
+		require.NotNil(blkCtx.BaseFee, "height %d", height)
+		require.NotNil(seenBaseFee, "height %d", height)
+		require.Zero(blkCtx.BaseFee.Cmp(seenBaseFee), "height %d", height)
 	}
 }
