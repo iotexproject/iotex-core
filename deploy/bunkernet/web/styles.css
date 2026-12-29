@@ -4184,7 +4184,7 @@ section[id],
 }
 
 .editorial-header {
-  padding: 48px 0 38px;
+  padding: 26px 0 24px;
   border-bottom: 1px solid var(--hairline-strong);
   align-items: center;
 }
@@ -4291,7 +4291,7 @@ pre {
 
 /* 4. Overview: Clean Connected Chain Cards & 3-Col Architecture Strip */
 .ledger-section {
-  padding-top: 40px;
+  padding-top: 22px;
 }
 
 .ledger-section.ledger-flush {

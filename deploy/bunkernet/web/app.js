@@ -79,7 +79,7 @@
 
   function getQuickTermHint(tab) {
     const hints = {
-      redteam: '# <1s local CPU · triggers on-chain quarantine',
+      redteam: '# zero-dep Python · <1s CPU · live 0x67000C verify + ready Proof-of-Kill',
       connect: '# Scaffolds RV64IM verify_qc.bin & local sidecar · zero hard fork',
       benchmarks: '# Live RV64IM precompile 0x67000C gas vs. proof-size feed',
       pouw: '# Optional EC discrete-log benchmark worker · earns test BPQ',
