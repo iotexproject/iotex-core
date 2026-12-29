@@ -60,8 +60,8 @@
       <div class="editorial-header">
         <div class="editorial-copy">
           <div class="kicker">BUNKERNET · CHAIN 4691 · EPOCH 0 PREVIEW</div>
-          <h1>A post-quantum hub where any chain can connect in</h1>
-          <p class="lead">BunkerNet is an independent, zero-value post-quantum R&amp;D network. Teams connect consensus chains without a hard fork, verify signatures inside a deterministic RV64IM sandbox, and expose schemes to live cryptanalysis challenges.</p>
+          <h1>Plug any chain into post-quantum signatures. Battle-test them live.</h1>
+          <p class="lead">Mount experimental PQ schemes onto a pure-hash RV64IM hub—zero hard forks required. Isolate risk behind escrow firewalls while cryptographers red-team live targets for on-chain Proof-of-Kill trophies.</p>
 
           <div class="quick-terminal" aria-label="Quick-start CLI">
             <div class="qt-header">
@@ -83,8 +83,8 @@
           </div>
 
           <div class="hero-links">
-            <a class="btn-primary" href="#ciphers">Explore Red-Team</a>
-            <a class="btn-secondary" href="#docs-connect">Connect a Chain</a>
+            <a class="btn-primary" href="#docs-connect">Connect a Chain →</a>
+            <a class="btn-secondary" href="#ciphers">Attack Live Targets</a>
             <a class="hero-quiet-link" href="#mine">Curve Miner</a>
             <a class="hero-quiet-link" href="#docs">Docs</a>
             <a class="hero-quiet-link" href="https://github.com/iotexproject/pq-account-sdk" target="_blank" rel="noopener">PQ Account SDK ↗</a>
@@ -93,34 +93,135 @@
           </div>
         </div>
 
-        <aside class="telemetry-rail" aria-label="Network telemetry">
-          <div class="rail-row">
-            <span class="rail-key">Hub Block</span>
-            <span class="rail-val" id="kpi-height">—</span>
+        <aside class="telemetry-rail target-board-rail" aria-label="Epoch 0 Sandbox Telemetry and Live Targets">
+          <div class="rail-header">
+            <span class="rail-title">EPOCH 0 · SANDBOX TELEMETRY &amp; TARGETS</span>
+            <span class="rail-live-badge">
+              <span class="pulse-dot" aria-hidden="true"></span>
+              <span id="kpi-height">Deterministic Preview</span>
+            </span>
           </div>
-          <div class="rail-row">
-            <span class="rail-key">Chain ID</span>
-            <span class="rail-val" id="kpi-chain-id">4691</span>
+
+          <div class="rail-specs">
+            <div class="rail-row">
+              <span class="rail-key">VM Precompile</span>
+              <span class="rail-val">0x67000C <span class="rail-sub">(RV64IM Deterministic)</span></span>
+            </div>
+            <div class="rail-row">
+              <span class="rail-key">Hub Consensus</span>
+              <span class="rail-val">Pure-Hash <span class="rail-sub">(Zero ECC Assumption)</span></span>
+            </div>
+            <div class="rail-row">
+              <span class="rail-key">Kill Mechanism</span>
+              <span class="rail-val">Auto-Quarantine <span class="rail-sub">(On-chain Proof)</span></span>
+            </div>
           </div>
-          <div class="rail-row">
-            <span class="rail-key">Connected Chains</span>
-            <span class="rail-val" id="kpi-subnets">—</span>
+
+          <div class="rail-targets-head">
+            <span class="rail-key">Live Red-Team Targets</span>
+            <a class="rail-all-link" href="#ciphers">Full Arena →</a>
           </div>
-          <div class="rail-row">
-            <span class="rail-key">Open Targets</span>
-            <span class="rail-val" id="kpi-bounty">—</span>
+
+          <div id="hero-target-board" class="rail-target-list">
+            <a class="rail-target-item" href="#ciphers" data-subnet-row="0x9001">
+              <div class="rt-top">
+                <span class="rt-name"><span class="mono">0x9001</span> · CompactMQ-GF256</span>
+                <span class="rt-badge is-active">ACTIVE</span>
+              </div>
+              <div class="rt-sub">Flagship · 200 BPQ Escrow · 0 Kills</div>
+            </a>
+            <a class="rail-target-item" href="#ciphers" data-subnet-row="0x9002">
+              <div class="rt-top">
+                <span class="rt-name"><span class="mono">0x9002</span> · Alice-WOTS-Quorum</span>
+                <span class="rt-badge is-active">ACTIVE</span>
+              </div>
+              <div class="rt-sub">Hash-Based XMSS · Escrow Capped · 0 Kills</div>
+            </a>
+            <a class="rail-target-item is-open" href="#ciphers" data-subnet-row="0x9005">
+              <div class="rt-top">
+                <span class="rt-name"><span class="mono">0x9005</span> · Canary-Trunc16-E2</span>
+                <span class="rt-badge is-open">OPEN TARGET</span>
+              </div>
+              <div class="rt-sub">Warm-up Canary · 50 BPQ · Auto-Respawn</div>
+            </a>
+            <a class="rail-target-item is-killed" href="#ciphers" data-subnet-row="0x9004">
+              <div class="rt-top">
+                <span class="rt-name"><span class="mono">0x9004</span> · Canary-Trunc16-E1</span>
+                <span class="rt-badge is-killed">QUARANTINED</span>
+              </div>
+              <div class="rt-sub">Slain in 168k gas · Fraud Proof Verified</div>
+            </a>
           </div>
-          <p class="rail-note">Epoch 0 preview · Zero-value R&amp;D network (state may reset)</p>
+
+          <p class="rail-note">Chain 4691 · Zero-value R&amp;D network (Epoch 0 state may reset)</p>
         </aside>
       </div>
 
-      <!-- CONNECTED CHAINS -->
-      <section class="ledger-section" id="connected-chains-section" aria-label="Connected Chains">
+      <!-- REFERENCE & CANARY PEER CHAINS -->
+      <section class="ledger-section" id="connected-chains-section" aria-label="Reference and Canary Peer Chains">
         <div class="section-bar">
-          <h2>Connected Chains</h2>
+          <h2>Reference &amp; Canary Peer Chains</h2>
           <a class="btn-secondary btn-sm" href="#docs-connect">+ Connect a Chain</a>
         </div>
-        <div id="subnets-cards" class="subnet-directory"></div>
+        <div id="subnets-cards" class="subnet-directory">
+          <article class="subnet-card" data-subnet-row="0x9001" tabindex="0" role="button">
+            <div class="subnet-card-head">
+              <div>
+                <h3>CompactMQ-GF256</h3>
+                <div class="subnet-card-meta">
+                  <span class="mono">0x9001</span><span>·</span><span>Multivariate Quadratic</span><span>·</span><span class="mono">200 BPQ escrow</span>
+                </div>
+              </div>
+              <span class="status-pill is-active"><span class="status-dot live"></span><span>Active</span></span>
+            </div>
+            <p class="subnet-card-desc">Flagship post-quantum consensus verifying compact 2.2 KB quorum certificates inside Hub RV64IM precompile 0x67000C.</p>
+            <div class="subnet-card-stats stats-3">
+              <div><span class="stat-k">Firewall</span><span class="stat-v mono">200 BPQ Cap</span></div>
+              <div><span class="stat-k">QC Size</span><span class="stat-v mono">2.2 KB</span></div>
+              <div><span class="stat-k">Verify Gas</span><span class="stat-v mono">4.69M</span></div>
+            </div>
+          </article>
+          <article class="subnet-card" data-subnet-row="0x9002" tabindex="0" role="button">
+            <div class="subnet-card-head">
+              <div>
+                <h3>Alice-WOTS-Quorum</h3>
+                <div class="subnet-card-meta">
+                  <span class="mono">0x9002</span><span>·</span><span>Hash-Based XMSS</span><span>·</span><span class="mono">75 BPQ escrow</span>
+                </div>
+              </div>
+              <span class="status-pill is-active"><span class="status-dot live"></span><span>Active</span></span>
+            </div>
+            <p class="subnet-card-desc">Conservative pure-hash Winternitz Merkle quorum running continuous checkpoints and bidirectional PQ-ICM escrow transfers.</p>
+            <div class="subnet-card-stats stats-3">
+              <div><span class="stat-k">Firewall</span><span class="stat-v mono">75 BPQ Cap</span></div>
+              <div><span class="stat-k">QC Size</span><span class="stat-v mono">7.8 KB</span></div>
+              <div><span class="stat-k">Verify Gas</span><span class="stat-v mono">11.0M</span></div>
+            </div>
+          </article>
+          <article class="subnet-card is-redteam" data-subnet-row="0x9005" tabindex="0" role="button">
+            <div class="subnet-card-head">
+              <div>
+                <h3>Canary-Trunc16-E2</h3>
+                <div class="subnet-card-meta">
+                  <span class="mono">0x9005</span><span>·</span><span>16-bit Truncated QC</span><span>·</span><span class="mono">50 BPQ open</span>
+                </div>
+              </div>
+              <span class="status-pill is-bounty"><span class="status-dot"></span><span>Open for Red-Team</span></span>
+            </div>
+            <p class="subnet-card-desc">Live auto-respawned warm-up canary target. Forge two conflicting QCs in &lt;1s CPU and trigger on-chain Auto-Quarantine.</p>
+            <div class="subnet-card-stats stats-3">
+              <div><span class="stat-k">Firewall</span><span class="stat-v mono">Armed</span></div>
+              <div><span class="stat-k">QC Size</span><span class="stat-v mono">32 B</span></div>
+              <div><span class="stat-k">Verify Gas</span><span class="stat-v mono">168K</span></div>
+            </div>
+          </article>
+          <a class="subnet-card subnet-card-cta" href="#docs-connect">
+            <div class="subnet-cta-kicker">YOUR SOVEREIGN CHAIN · ZERO HARD FORK</div>
+            <h3>Connect Your Own PQ Chain</h3>
+            <p class="subnet-card-desc">Mount any EVM or modular chain via <code>bunkernet-sdk</code>, verify custom QCs inside <code>0x67000C</code>, and isolate risk behind an escrow firewall.</p>
+            <span class="subnet-cta-btn">+ Connect Chain →</span>
+          </a>
+        </div>
       </section>
 
       <!-- HOW BUNKERNET WORKS (CLEAN 3-COLUMN ARCHITECTURE STRIP) -->

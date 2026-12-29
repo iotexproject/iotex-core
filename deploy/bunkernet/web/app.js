@@ -1121,6 +1121,45 @@ bunkernet-cli account call --scheme ${suite.id} \\
     `;
   }
 
+  function renderHeroTargetBoard(allSubnets) {
+    const board = $('hero-target-board');
+    if (!board || !Array.isArray(allSubnets) || !allSubnets.length) return;
+
+    const activeCanaryId = String(Network.activeCanaryId || '0x9004').toLowerCase();
+    const byId = new Map(allSubnets.map((s) => [String(s.id || '').toLowerCase(), s]));
+    const flagship = byId.get('0x9001') || allSubnets.find((s) => s.status === 'Active' && !s.isRedTeamTarget);
+    const refHash = byId.get('0x9002') || allSubnets.find((s) => s.status === 'Active' && !s.isRedTeamTarget && s !== flagship);
+    const liveCanary = byId.get(activeCanaryId) || allSubnets.find((s) => s.isRedTeamTarget && s.status === 'Active');
+    const slainCanary = [...allSubnets]
+      .filter((s) => s.status === 'Quarantined')
+      .sort((a, b) => Number(b.subnetId || 0) - Number(a.subnetId || 0))[0];
+
+    const picked = [flagship, refHash, liveCanary, slainCanary].filter(Boolean);
+    if (!picked.length) return;
+
+    board.innerHTML = picked.map((s) => {
+      const isKilled = s.status === 'Quarantined';
+      const isOpen = Boolean(s.isRedTeamTarget && !isKilled);
+      const itemCls = isKilled ? 'is-killed' : (isOpen ? 'is-open' : '');
+      const badgeCls = isKilled ? 'is-killed' : (isOpen ? 'is-open' : 'is-active');
+      const badgeText = isKilled ? 'QUARANTINED' : (isOpen ? 'OPEN TARGET' : 'ACTIVE');
+      const subText = isKilled
+        ? `Slain in ${fmtGasShort(s.measuredGas || s.verifyGas || 168085)} gas · Fraud Proof Verified`
+        : (isOpen
+          ? `Warm-up Canary · ${num(s.bountyBpq || s.bounty || 50)} BPQ · Auto-Respawn`
+          : `${s.id === '0x9001' ? 'Flagship' : 'Hash-Based'} · ${s.escrowBalance && s.escrowBalance !== '—' ? `${s.escrowBalance} Escrow` : 'Escrow Capped'} · 0 Kills`);
+      return `
+        <a class="rail-target-item ${itemCls}" href="#ciphers" data-subnet-row="${esc(s.id)}">
+          <div class="rt-top">
+            <span class="rt-name"><span class="mono">${esc(s.id)}</span> · ${esc(s.name)}</span>
+            <span class="rt-badge ${badgeCls}">${esc(badgeText)}</span>
+          </div>
+          <div class="rt-sub">${esc(subText)}</div>
+        </a>
+      `;
+    }).join('');
+  }
+
   function renderSubnets() {
     const el = $('subnets-cards');
     const rawAll = Network.getSubnets();
@@ -1131,6 +1170,7 @@ bunkernet-cli account call --scheme ${suite.id} \\
       if (aDead !== bDead) return aDead - bDead;
       return Number(a.subnetId || 0) - Number(b.subnetId || 0);
     });
+    renderHeroTargetBoard(all);
     const activeCount = all.filter((s) => s.status === 'Active').length;
     const quarantinedCount = all.filter((s) => s.status === 'Quarantined').length;
     const slainCanaries = Number(Network.canaryEpochsSlain || 0);
@@ -1142,11 +1182,16 @@ bunkernet-cli account call --scheme ${suite.id} \\
         : `${activeCount} active`;
     }
 
-    if (!el) return;
-    if (!all.length) {
-      el.innerHTML = '<div class="empty-cell">No connected chains registered yet.</div>';
-      return;
-    }
+    if (!el || !all.length) return;
+
+    const ctaCard = `
+      <a class="subnet-card subnet-card-cta" href="#docs-connect">
+        <div class="subnet-cta-kicker">YOUR SOVEREIGN CHAIN · ZERO HARD FORK</div>
+        <h3>Connect Your Own PQ Chain</h3>
+        <p class="subnet-card-desc">Mount any EVM or modular chain via <code>bunkernet-sdk</code>, verify custom QCs inside <code>0x67000C</code>, and isolate risk behind an escrow firewall.</p>
+        <span class="subnet-cta-btn">+ Connect Chain →</span>
+      </a>
+    `;
 
     el.innerHTML = all.map((s) => {
       const isHalted = s.status === 'Quarantined';
@@ -1156,7 +1201,7 @@ bunkernet-cli account call --scheme ${suite.id} \\
       const pillText = isHalted
         ? 'Slain · Quarantined'
         : (isTarget
-          ? `Open Target · ${s.trophyToken || 'BPQ-3'}${slainCanaries > 0 ? ` (${slainCanaries} Slain)` : ''}`
+          ? `Open for Red-Team · ${s.trophyToken || 'BPQ-3'}${slainCanaries > 0 ? ` (${slainCanaries} Slain)` : ''}`
           : 'Active');
       const ckpts = Number(s.checkpoints || 0);
 
@@ -1194,7 +1239,7 @@ bunkernet-cli account call --scheme ${suite.id} \\
           </div>
         </article>
       `;
-    }).join('');
+    }).join('') + ctaCard;
   }
 
   // --- BENCHMARKS VIEW (RV64IM WIND TUNNEL) ---
@@ -1526,9 +1571,11 @@ bunkernet-cli account call --scheme ${suite.id} \\
             lastTxs = Sandbox.state.txs;
           }
 
-          if (Number.isSafeInteger(height)) {
-            $('kpi-height').textContent = `#${num(height)}`;
-            $('ticker-height').textContent = num(height);
+          if (Number.isSafeInteger(height) && height > 0) {
+            const kpiH = $('kpi-height');
+            if (kpiH) kpiH.textContent = `Live · #${num(height)}`;
+            const tickerH = $('ticker-height');
+            if (tickerH) tickerH.textContent = num(height);
           }
 
           renderNetworkChrome();
