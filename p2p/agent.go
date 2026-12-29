@@ -263,7 +263,9 @@ var DefaultConfig = Config{
 	RpcMsgCacheSize:   10000,
 	RpcDedupCacheSize: 40000,
 	// keep offering /noise so that peers not speaking /tls/1.0.0 can connect
-	DisableNoise: false,
+	DisableNoise:          false,
+	DirectConsensusListen: "",
+	DirectConsensusPeers:  []string{},
 }
 
 // NewDummyAgent creates a dummy p2p agent
