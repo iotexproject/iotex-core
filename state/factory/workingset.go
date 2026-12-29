@@ -301,6 +301,8 @@ func (ws *workingSet) runActionWithReceiptCheck(
 		traceErr = evm.TraceStart(ctx, ws, selp.Envelope)
 		if traceErr != nil {
 			log.L().Error("failed to start tracing EVM execution", zap.Error(traceErr))
+		} else {
+			ctx = evm.WithNativeActionTraceFrame(ctx, selp.Envelope)
 		}
 	}
 	for _, actionHandler := range reg.All() {
