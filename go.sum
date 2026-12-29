@@ -589,8 +589,8 @@ github.com/influxdata/influxdb1-client v0.0.0-20220302092344-a9ab5670611c h1:qSH
 github.com/influxdata/influxdb1-client v0.0.0-20220302092344-a9ab5670611c/go.mod h1:qj24IKcXYK6Iy9ceXlo3Tc+vtHo9lIhSX5JddghvEPo=
 github.com/influxdata/line-protocol v0.0.0-20200327222509-2487e7298839 h1:W9WBk7wlPfJLvMCdtV4zPulc4uCPrlywQOmbFOhgQNU=
 github.com/influxdata/line-protocol v0.0.0-20200327222509-2487e7298839/go.mod h1:xaLFMmpvUxqXtVkUJfg9QmT88cDaCJ3ZKgdZ78oO8Qo=
-github.com/iotexproject/go-ethereum v1.7.6-0.20261229155917-73e0f12b4049 h1:spd8Zh8DNaYGOGCBwyP5OkDtEZ9/o3g/pH4xaM7rbvk=
-github.com/iotexproject/go-ethereum v1.7.6-0.20261229155917-73e0f12b4049/go.mod h1:Brv3QS9VSWQYOlznJEKm8kazJ4L7ywTsENKdIuAydQU=
+github.com/iotexproject/go-ethereum v1.7.6 h1:ls2RMB1aqNrZYaBrgkUy0OF8pY9LzYGRDfyTc1zeCpA=
+github.com/iotexproject/go-ethereum v1.7.6/go.mod h1:Brv3QS9VSWQYOlznJEKm8kazJ4L7ywTsENKdIuAydQU=
 github.com/iotexproject/go-fsm v1.0.0 h1:Zrg9JnNDUZg4Anpj6oa0Tk4+sXbHTpJzI0v5/Cj5N6A=
 github.com/iotexproject/go-fsm v1.0.0/go.mod h1:t3aYXtCCcQxyS7oduQZyuUpPnVI4ddFTwbAagHN7fT0=
 github.com/iotexproject/go-p2p v0.3.9 h1:nic94h9Q+qV5pBsxXEdpZSDq5ghzPmabJ6CqoacEDig=
