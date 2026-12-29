@@ -4745,3 +4745,38 @@ pre {
 .epoch-notice strong {
   color: var(--ink);
 }
+
+.qt-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 5px 14px 7px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.02);
+  font-family: var(--mono);
+  font-size: 11px;
+  color: #9A9891;
+}
+
+.subnet-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--hairline);
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.subnet-inspect-link {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+}
+
+.subnet-card:hover .subnet-inspect-link {
+  color: var(--ink);
+}

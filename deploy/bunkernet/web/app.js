@@ -63,7 +63,7 @@
 
   function getQuickTermCommand(tab) {
     const base = (globalThis.Network?.endpoints?.api || BPQ.endpoints.api || 'https://bunkerpq.ai').replace(/\/+$/, '');
-    const canaryId = globalThis.Network?.activeCanaryId || '0x9004';
+    const canaryId = globalThis.Network?.activeCanaryId || '0x9005';
     const wstAddr = globalThis.Web3Wallet?.getState?.()?.address;
     const sampleWallet = /^0x[0-9a-fA-F]{40}$/.test(wstAddr || '')
       ? wstAddr
@@ -77,10 +77,20 @@
     return map[tab] || map.redteam;
   }
 
+  function getQuickTermHint(tab) {
+    const hints = {
+      redteam: '# <1s local CPU · triggers on-chain quarantine',
+      connect: '# Scaffolds RV64IM verify_qc.bin & local sidecar · zero hard fork',
+      benchmarks: '# Live RV64IM precompile 0x67000C gas vs. proof-size feed',
+      pouw: '# Optional EC discrete-log benchmark worker · earns test BPQ',
+    };
+    return hints[tab] || hints.redteam;
+  }
+
   function getAttackScaffoldCommand(targetId) {
     const tid = String(targetId || '').trim();
     const url = Network.getAttackScriptUrl(tid);
-    const isCanaryChain = tid.toLowerCase() === String(Network.activeCanaryId || '0x9004').toLowerCase();
+    const isCanaryChain = tid.toLowerCase() === String(Network.activeCanaryId || '0x9005').toLowerCase();
     return isCanaryChain
       ? `curl -sLO ${url} && python3 attack.py`
       : `curl -sLO ${url} && python3 attack.py --ai-prompt`;
@@ -88,7 +98,11 @@
 
   function renderCanaryRespawnPills() {
     const slain = Number(Network.canaryEpochsSlain || 0);
-    const canaryId = Network.activeCanaryId || '0x9004';
+    const canaryId = Network.activeCanaryId || '0x9005';
+    const heroAttackCta = $('hero-attack-cta');
+    if (heroAttackCta) {
+      heroAttackCta.textContent = `Attack ${canaryId} Live →`;
+    }
     const heroPill = $('canary-respawn-pill');
     if (heroPill) {
       if (slain > 0) {
@@ -335,7 +349,7 @@
     const targetsApi = Network.endpoints.targets || `${base}/api/targets`;
     const benchmarksApi = Network.endpoints.benchmarks || `${base}/api/benchmarks`;
     const explorerBase = Network.explorerBaseUrl || BPQ.getExplorerBaseUrl();
-    const activeCanaryId = Network.activeCanaryId || '0x9004';
+    const activeCanaryId = Network.activeCanaryId || '0x9005';
     const iip64 = Network.iip64Contracts || {};
 
     const navEx = $('nav-block-explorer');
@@ -444,6 +458,8 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
     const cmd = getQuickTermCommand(activeTermTab);
     const cmdEl = $('quick-term-cmd');
     if (cmdEl) cmdEl.textContent = cmd;
+    const hintEl = $('quick-term-hint');
+    if (hintEl) hintEl.textContent = getQuickTermHint(activeTermTab);
     document.querySelectorAll('[data-term-tab]').forEach((btn) => {
       const active = btn.dataset.termTab === activeTermTab;
       btn.classList.toggle('active', active);
@@ -1125,7 +1141,7 @@ bunkernet-cli account call --scheme ${suite.id} \\
     const board = $('hero-target-board');
     if (!board || !Array.isArray(allSubnets) || !allSubnets.length) return;
 
-    const activeCanaryId = String(Network.activeCanaryId || '0x9004').toLowerCase();
+    const activeCanaryId = String(Network.activeCanaryId || '0x9005').toLowerCase();
     const byId = new Map(allSubnets.map((s) => [String(s.id || '').toLowerCase(), s]));
     const flagship = byId.get('0x9001') || allSubnets.find((s) => s.status === 'Active' && !s.isRedTeamTarget);
     const refHash = byId.get('0x9002') || allSubnets.find((s) => s.status === 'Active' && !s.isRedTeamTarget && s !== flagship);
@@ -1143,11 +1159,13 @@ bunkernet-cli account call --scheme ${suite.id} \\
       const itemCls = isKilled ? 'is-killed' : (isOpen ? 'is-open' : '');
       const badgeCls = isKilled ? 'is-killed' : (isOpen ? 'is-open' : 'is-active');
       const badgeText = isKilled ? 'QUARANTINED' : (isOpen ? 'OPEN TARGET' : 'ACTIVE');
+      const trophyLabel = s.trophyToken || (s.id === '0x9001' ? 'BPQ-1' : s.id === '0x9002' ? 'BPQ-2' : 'BPQ-N');
+      const escrowAmt = s.bountyBpq || s.bounty || (s.id === '0x9001' ? 200 : s.id === '0x9002' ? 75 : 50);
       const subText = isKilled
-        ? `Slain in ${fmtGasShort(s.measuredGas || s.verifyGas || 168085)} gas · Fraud Proof Verified`
+        ? `Slain in ${fmtGasShort(s.measuredGas || s.verifyGas || 168085)} gas · Auto-Quarantined`
         : (isOpen
-          ? `Warm-up Canary · ${num(s.bountyBpq || s.bounty || 50)} BPQ · Auto-Respawn`
-          : `${s.id === '0x9001' ? 'Flagship' : 'Hash-Based'} · ${s.escrowBalance && s.escrowBalance !== '—' ? `${s.escrowBalance} Escrow` : 'Escrow Capped'} · 0 Kills`);
+          ? `${num(escrowAmt)} ${trophyLabel} Trophy · Auto-Respawn · <1s CPU`
+          : `${num(escrowAmt)} ${trophyLabel} Trophy · Unbroken (0 Kills)`);
       return `
         <a class="rail-target-item ${itemCls}" href="#ciphers" data-subnet-row="${esc(s.id)}">
           <div class="rt-top">
@@ -1236,6 +1254,10 @@ bunkernet-cli account call --scheme ${suite.id} \\
               <span class="stat-k">Verify Gas</span>
               <span class="stat-v mono">${esc(fmtGasShort(s.measuredGas || s.verifyGas))}</span>
             </div>
+          </div>
+          <div class="subnet-card-foot">
+            <span class="mono">Precompile 0x67000C</span>
+            <span class="subnet-inspect-link">${isHalted ? 'Inspect Fraud Proof ↗' : 'Inspect RV64IM ELF ↗'}</span>
           </div>
         </article>
       `;
@@ -1575,7 +1597,7 @@ bunkernet-cli account call --scheme ${suite.id} \\
             const kpiH = $('kpi-height');
             if (kpiH) kpiH.textContent = `Live · #${num(height)}`;
             const tickerH = $('ticker-height');
-            if (tickerH) tickerH.textContent = num(height);
+            if (tickerH) tickerH.textContent = `#${num(height)}`;
           }
 
           renderNetworkChrome();
