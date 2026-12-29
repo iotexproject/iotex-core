@@ -69,6 +69,15 @@ const (
 	_candidateRewardSnapshot
 )
 
+// _bucketGuard and _anchorRing are the explicit IIP-65 state tags in
+// StakingNamespace (bucket_guard.go). Tags 6 (contractstaking.LSDVoterIndexPrefix)
+// and 7–8 (eracow.ControlPrefix / EntryPrefix) are already assigned in the same
+// namespace, and tags 10–12 remain reserved.
+const (
+	_bucketGuard = byte(9)
+	_anchorRing  = byte(13)
+)
+
 // Errors
 var (
 	ErrWithdrawnBucket      = errors.New("the bucket is already withdrawn")
@@ -549,7 +558,7 @@ func (p *Protocol) slashCandidate(
 		return errors.Errorf("amount %s is greater than staked amount %s", amount.String(), bucket.StakedAmount.String())
 	}
 	bucket.StakedAmount.Sub(bucket.StakedAmount, amount)
-	if err := csm.updateBucket(bucket.Index, bucket); err != nil {
+	if err := csm.updateBucket(bucket.Index, bucket, legacyAuth); err != nil {
 		return errors.Wrapf(err, "failed to update bucket %d", bucket.Index)
 	}
 	if err := candidate.SubVote(prevWeightedVotes); err != nil {
@@ -683,6 +692,12 @@ func (p *Protocol) CreatePreStates(ctx context.Context, sm protocol.StateManager
 		if err := backfillOwnerIndex(ctx, sm); err != nil {
 			return err
 		}
+	}
+
+	// IIP-65 §4: record (H - 1, parentBlockHash) into _anchorRing = 13 at the
+	// prologue of every block H >= QSBHeight before any action executes.
+	if err := writeAnchorRingPreState(ctx, sm); err != nil {
+		return err
 	}
 
 	if p.candBucketsIndexer == nil {
@@ -917,6 +932,16 @@ func (p *Protocol) handle(ctx context.Context, elp action.Envelope, csm Candidat
 		}
 	case *action.SetVoterRewardOptIn:
 		rLog, tLogs, err = p.handleSetVoterRewardOptIn(ctx, act, csm)
+	case *action.BindBucketGuard:
+		if err := checkGuardEnvelope(ctx, elp); err != nil {
+			return nil, err
+		}
+		rLog, tLogs, err = p.handleBindBucketGuard(ctx, act, csm)
+	case *action.GuardedBucketOp:
+		if err := checkGuardEnvelope(ctx, elp); err != nil {
+			return nil, err
+		}
+		rLog, tLogs, err = p.handleGuardedBucketOp(ctx, act, csm)
 	default:
 		return nil, nil
 	}
@@ -1072,6 +1097,10 @@ func (p *Protocol) Validate(ctx context.Context, elp action.Envelope, sr protoco
 		return p.validateCandidateDeactivate(ctx, act)
 	case *action.SetVoterRewardOptIn:
 		return p.validateSetVoterRewardOptIn(ctx, act)
+	case *action.BindBucketGuard:
+		return p.validateBindBucketGuard(ctx, elp)
+	case *action.GuardedBucketOp:
+		return p.validateGuardedBucketOp(ctx, elp, act)
 	}
 	return nil
 }
@@ -1239,6 +1268,9 @@ func (p *Protocol) ReadState(ctx context.Context, sr protocol.StateReader, metho
 		resp, height, err = stakeSR.readStateTotalStakingAmount(ctx, r.GetTotalStakingAmount())
 	case iotexapi.ReadStakingDataMethod_CONTRACT_STAKING_BUCKET_TYPES:
 		resp, height, err = stakeSR.readStateContractStakingBucketTypes(ctx, r.GetContractStakingBucketTypes())
+	case iotexapi.ReadStakingDataMethod_BUCKET_GUARD:
+		resp, err = readStateBucketGuard(sr, r.GetBucketGuard())
+		height = inputHeight
 	default:
 		err = errors.New("corresponding method isn't found")
 	}

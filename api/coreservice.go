@@ -186,6 +186,8 @@ type (
 		EstimateMigrateStakeGasConsumption(context.Context, *action.MigrateStake, address.Address) (uint64, []byte, error)
 		// EstimateGasForNonExecution  estimates action gas except execution
 		EstimateGasForNonExecution(action.Action) (uint64, error)
+		// EstimateBucketGuardGas checks native guard state and signatures before reporting gas.
+		EstimateBucketGuardGas(context.Context, action.Envelope, address.Address) (uint64, error)
 		// EstimateExecutionGasConsumption estimates gas consumption for execution action
 		EstimateExecutionGasConsumption(ctx context.Context, sc action.Envelope, callerAddr address.Address, opts ...protocol.SimulateOption) (uint64, []byte, error)
 		// LogsInBlockByHash filter logs in the block by hash
@@ -896,6 +898,17 @@ func (core *coreService) EstimateGasForAction(ctx context.Context, in *iotextype
 	// active, whatever its payload, so there is no gas to estimate for it
 	if selp.HasBlob() && core.blobDisabledForNextBlock(ctx) {
 		return 0, status.Error(codes.InvalidArgument, errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled").Error())
+	}
+	if staking.IsBucketGuardAction(selp.Action()) {
+		callerAddr := selp.SenderAddress()
+		if callerAddr == nil {
+			return 0, status.Error(codes.Internal, "failed to get address")
+		}
+		gas, err := core.EstimateBucketGuardGas(ctx, selp.Envelope, callerAddr)
+		if err != nil {
+			return 0, status.Error(codes.Internal, err.Error())
+		}
+		return gas, nil
 	}
 	if _, ok := selp.Action().(*action.Execution); !ok {
 		gas, err := selp.IntrinsicGas()
@@ -2091,6 +2104,43 @@ func (core *coreService) EstimateGasForNonExecution(actType action.Action) (uint
 		return 0, errors.Errorf("invalid action type not supported")
 	}
 	return act.IntrinsicGas()
+}
+
+// EstimateBucketGuardGas performs IIP-65's read-only preflight at the current
+// tip and reports intrinsic gas only when the native transition can succeed.
+func (core *coreService) EstimateBucketGuardGas(ctx context.Context, elp action.Envelope, caller address.Address) (uint64, error) {
+	gas, err := elp.IntrinsicGas()
+	if err != nil {
+		return 0, err
+	}
+	ctx, err = core.bc.Context(ctx)
+	if err != nil {
+		return 0, err
+	}
+	tip := protocol.MustGetBlockchainCtx(ctx).Tip
+	ctx = protocol.WithFeatureCtx(protocol.WithBlockCtx(ctx, protocol.BlockCtx{
+		BlockHeight:    tip.Height + 1,
+		BlockTimeStamp: tip.Timestamp.Add(core.bc.Genesis().BlockInterval),
+	}))
+	if !protocol.MustGetFeatureCtx(ctx).EnableAssetShelter {
+		return gas, nil
+	}
+	// A call object may omit gas; estimation supplies the native intrinsic gas.
+	elp.SetGas(gas)
+	ctx = protocol.WithActionCtx(ctx, protocol.ActionCtx{
+		Caller:       caller,
+		Nonce:        elp.Nonce(),
+		GasPrice:     elp.GasPrice(),
+		IntrinsicGas: gas,
+	})
+	p := staking.FindProtocol(core.registry)
+	if p == nil {
+		return 0, errors.New("staking protocol is unavailable")
+	}
+	if err := p.PreflightBucketGuard(ctx, elp, core.sf); err != nil {
+		return 0, err
+	}
+	return gas, nil
 }
 
 // EstimateMigrateStakeGasConsumption estimates gas consumption for migrate stake action

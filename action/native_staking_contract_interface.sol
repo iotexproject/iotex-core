@@ -49,6 +49,15 @@ interface INativeStakingContract {
         address rewardAddress,
         bytes blsPubKey
     );
+    event BucketGuard(
+        uint64 indexed bucketIndex,
+        uint64 indexed op,
+        bytes32 indexed guardKeyID,
+        uint64 generation,
+        uint64 nonce,
+        address sponsor,
+        address counterparty
+    );
 
     function candidateRegister(
         string memory name,
@@ -182,4 +191,225 @@ interface INativeStakingContract {
         uint64 bucketIndex,
         uint8[] memory data
     ) external;
+
+    // IIP-65 Asset Shelter: Quantum-Safe Staking Buckets (Scenario 1)
+    function bindBucketGuard(
+        uint64 bucketIndex,
+        uint32 algID,
+        bytes memory publicKey,
+        bytes memory acceptSig
+    ) external;
+
+    function guardedUnstake(
+        uint64 bucketIndex,
+        uint64 generation,
+        uint64 nonce,
+        uint64 deadline,
+        uint64 anchorHeight,
+        bytes32 anchorHash,
+        address sponsor,
+        bytes memory sig
+    ) external;
+
+    function guardedWithdraw(
+        uint64 bucketIndex,
+        uint64 generation,
+        uint64 nonce,
+        uint64 deadline,
+        uint64 anchorHeight,
+        bytes32 anchorHash,
+        address recipient,
+        address sponsor,
+        bytes memory sig
+    ) external;
+
+    function guardedTransfer(
+        uint64 bucketIndex,
+        uint64 generation,
+        uint64 nonce,
+        uint64 deadline,
+        uint64 anchorHeight,
+        bytes32 anchorHash,
+        address newOwner,
+        bool clearGuard,
+        uint32 newAlgID,
+        bytes memory newPublicKey,
+        bytes memory newAcceptSig,
+        address sponsor,
+        bytes memory sig
+    ) external;
+
+    function guardedChangeCandidate(
+        uint64 bucketIndex,
+        uint64 generation,
+        uint64 nonce,
+        uint64 deadline,
+        uint64 anchorHeight,
+        bytes32 anchorHash,
+        string memory candidateName,
+        address expectedCandidateID,
+        address sponsor,
+        bytes memory sig
+    ) external;
+
+    function guardedRestake(
+        uint64 bucketIndex,
+        uint64 generation,
+        uint64 nonce,
+        uint64 deadline,
+        uint64 anchorHeight,
+        bytes32 anchorHash,
+        uint32 duration,
+        bool autoStake,
+        address sponsor,
+        bytes memory sig
+    ) external;
+
+    function guardedRotate(
+        uint64 bucketIndex,
+        uint64 generation,
+        uint64 nonce,
+        uint64 deadline,
+        uint64 anchorHeight,
+        bytes32 anchorHash,
+        uint32 newAlgID,
+        bytes memory newPublicKey,
+        bytes memory newAcceptSig,
+        address sponsor,
+        bytes memory sig
+    ) external;
+
+    // IIP-65 Asset Shelter: Optional Expiring 2-of-2 Co-Signer (Scenario 2)
+    function bindBucketGuardWithCoSigner(
+        uint64 bucketIndex,
+        uint32 algID,
+        bytes memory publicKey,
+        bytes memory acceptSig,
+        uint32 coSignerAlgID,
+        bytes memory coSignerPubKey,
+        uint64 coSignerExpiryHeight,
+        bytes memory coSignerAcceptSig
+    ) external;
+
+    function guardedSetCoSigner(
+        uint64 bucketIndex,
+        uint64 generation,
+        uint64 nonce,
+        uint64 deadline,
+        uint64 anchorHeight,
+        bytes32 anchorHash,
+        uint32 coSignerAlgID,
+        bytes memory coSignerPubKey,
+        uint64 coSignerExpiryHeight,
+        bytes memory coSignerAcceptSig,
+        address sponsor,
+        bytes memory sig
+    ) external;
+
+    function guardedRenewCoSigner(
+        uint64 bucketIndex,
+        uint64 generation,
+        uint64 nonce,
+        uint64 deadline,
+        uint64 anchorHeight,
+        bytes32 anchorHash,
+        uint64 coSignerExpiryHeight,
+        address sponsor,
+        bytes memory sig,
+        bytes memory coSignerSig
+    ) external;
+
+    function guardedClearCoSigner(
+        uint64 bucketIndex,
+        uint64 generation,
+        uint64 nonce,
+        uint64 deadline,
+        uint64 anchorHeight,
+        bytes32 anchorHash,
+        address sponsor,
+        bytes memory sig,
+        bytes memory coSignerSig
+    ) external;
+
+    function guardedCoSignedUnstake(
+        uint64 bucketIndex,
+        uint64 generation,
+        uint64 nonce,
+        uint64 deadline,
+        uint64 anchorHeight,
+        bytes32 anchorHash,
+        address sponsor,
+        bytes memory sig,
+        bytes memory coSignerSig
+    ) external;
+
+    function guardedCoSignedWithdraw(
+        uint64 bucketIndex,
+        uint64 generation,
+        uint64 nonce,
+        uint64 deadline,
+        uint64 anchorHeight,
+        bytes32 anchorHash,
+        address recipient,
+        address sponsor,
+        bytes memory sig,
+        bytes memory coSignerSig
+    ) external;
+
+    function guardedCoSignedTransferClear(
+        uint64 bucketIndex,
+        uint64 generation,
+        uint64 nonce,
+        uint64 deadline,
+        uint64 anchorHeight,
+        bytes32 anchorHash,
+        address newOwner,
+        address sponsor,
+        bytes memory sig,
+        bytes memory coSignerSig
+    ) external;
+
+    function guardedCoSignedChangeCandidate(
+        uint64 bucketIndex,
+        uint64 generation,
+        uint64 nonce,
+        uint64 deadline,
+        uint64 anchorHeight,
+        bytes32 anchorHash,
+        string memory candidateName,
+        address expectedCandidateID,
+        address sponsor,
+        bytes memory sig,
+        bytes memory coSignerSig
+    ) external;
+
+    function guardedCoSignedRestake(
+        uint64 bucketIndex,
+        uint64 generation,
+        uint64 nonce,
+        uint64 deadline,
+        uint64 anchorHeight,
+        bytes32 anchorHash,
+        uint32 duration,
+        bool autoStake,
+        address sponsor,
+        bytes memory sig,
+        bytes memory coSignerSig
+    ) external;
+
+    function bucketGuard(uint64 index) external view returns (
+        bool guarded,
+        uint32 algID,
+        bytes memory publicKey,
+        uint64 generation,
+        uint64 nonce,
+        uint64 boundHeight
+    );
+
+    function bucketGuardCoSigner(uint64 index) external view returns (
+        bool active,
+        uint32 coSignerAlgID,
+        bytes memory coSignerPubKey,
+        uint64 coSignerExpiryHeight
+    );
 }

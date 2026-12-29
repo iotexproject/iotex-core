@@ -1,12 +1,15 @@
 package erigonstore
 
 import (
+	"bytes"
 	"context"
 	"math/big"
+	"reflect"
 	"testing"
 
 	libcommon "github.com/erigontech/erigon-lib/common"
 	"github.com/holiman/uint256"
+	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
@@ -201,6 +204,109 @@ func TestErigonStoreNativeState(t *testing.T) {
 		r.NoError(store.Commit(ctx, 0))
 	})
 
+	t.Run("staking.BucketGuardRecord and AnchorRingRecord", func(t *testing.T) {
+		r := require.New(t)
+		ns := state.StakingNamespace
+		guardKey := append([]byte{9}, make([]byte, 8)...) // _bucketGuard, bucket 0
+		ringKey := append([]byte{13}, 0, 0, 0, 7)         // _anchorRing, slot 7
+		write := func(f func(*ErigonWorkingSetStore)) uint64 {
+			height++
+			ctx = protocol.WithFeatureCtx(protocol.WithBlockCtx(ctx, protocol.BlockCtx{BlockHeight: height}))
+			store, err := edb.NewErigonStore(ctx, height)
+			r.NoError(err)
+			f(store)
+			r.NoError(store.FinalizeTx(ctx))
+			r.NoError(store.Commit(ctx, 0))
+			return height
+		}
+		readGuard := func(h uint64) (*staking.BucketGuardRecord, error) {
+			store, err := edb.NewErigonStoreDryrun(ctx, h+1)
+			r.NoError(err)
+			defer store.Close()
+			got := &staking.BucketGuardRecord{}
+			return got, store.GetObject(ns, guardKey, got)
+		}
+		readRing := func(h uint64) (*staking.AnchorRingRecord, error) {
+			store, err := edb.NewErigonStoreDryrun(ctx, h+1)
+			r.NoError(err)
+			defer store.Close()
+			got := &staking.AnchorRingRecord{}
+			return got, store.GetObject(ns, ringKey, got)
+		}
+
+		bound := &staking.BucketGuardRecord{}
+		bound.AlgID = 0x12
+		bound.PublicKey = bytes.Repeat([]byte{0x11}, 48)
+		bound.Generation = 1
+		bound.BoundHeight = 7
+		bound.FirstBoundHeight = 7
+		bound.CoSignerAlgID = 0x12
+		bound.CoSignerPubKey = bytes.Repeat([]byte{0x22}, 48)
+		bound.CoSignerExpiryHeight = 100
+
+		rotated := &staking.BucketGuardRecord{}
+		rotated.AlgID = 0x12
+		rotated.PublicKey = bytes.Repeat([]byte{0x33}, 48)
+		rotated.Generation = 2
+		rotated.Nonce = 1
+		rotated.BoundHeight = 9
+		rotated.FirstBoundHeight = 7
+
+		ring1 := &staking.AnchorRingRecord{
+			RecordedHeight: 7,
+			BlockHash:      hash.BytesToHash256(bytes.Repeat([]byte{0xaa}, 32)),
+		}
+		ring2 := &staking.AnchorRingRecord{
+			RecordedHeight: 7 + staking.AnchorRingSize,
+			BlockHash:      hash.BytesToHash256(bytes.Repeat([]byte{0xbb}, 32)),
+		}
+
+		hBind := write(func(s *ErigonWorkingSetStore) {
+			r.NoError(s.PutObject(ns, guardKey, bound))
+			r.NoError(s.PutObject(ns, ringKey, ring1))
+		})
+		hRotate := write(func(s *ErigonWorkingSetStore) {
+			r.NoError(s.PutObject(ns, guardKey, rotated))
+			r.NoError(s.PutObject(ns, ringKey, ring2))
+		})
+		hDelete := write(func(s *ErigonWorkingSetStore) {
+			r.NoError(s.DeleteObject(ns, guardKey, &staking.BucketGuardRecord{}))
+		})
+
+		_, err := readGuard(hBind - 1)
+		r.ErrorIs(err, state.ErrStateNotExist)
+		got, err := readGuard(hBind)
+		r.NoError(err)
+		r.Equal(bound.Guard, got.Guard)
+		gotRing, err := readRing(hBind)
+		r.NoError(err)
+		r.Equal(*ring1, *gotRing)
+
+		got, err = readGuard(hRotate)
+		r.NoError(err)
+		r.Equal(rotated.Guard, got.Guard)
+		gotRing, err = readRing(hRotate)
+		r.NoError(err)
+		r.Equal(*ring2, *gotRing)
+
+		_, err = readGuard(hDelete)
+		r.ErrorIs(err, state.ErrStateNotExist)
+	})
+
+}
+
+// TestBucketGuardAndAnchorRingRegistration pins the Erigon contract of both
+// IIP-65 §4 staking records.
+func TestBucketGuardAndAnchorRingRegistration(t *testing.T) {
+	r := require.New(t)
+	for _, obj := range []any{&staking.BucketGuardRecord{}, &staking.AnchorRingRecord{}} {
+		index, ok := GetObjectStorageRegistry().matchContractIndex(state.StakingNamespace, obj)
+		r.True(ok)
+		r.Equal(BucketPoolContractIndex, index)
+		types := GetObjectStorageRegistry().contracts[state.StakingNamespace]
+		_, explicit := types[reflect.TypeOf(obj)]
+		r.True(explicit, "%T must be registered explicitly, not through the namespace entry", obj)
+	}
 }
 
 func TestFinalizeTxClearsTransientStorage(t *testing.T) {

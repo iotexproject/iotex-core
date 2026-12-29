@@ -346,6 +346,16 @@ type (
 		// blocks would recompute different roots for them on replay. It rides
 		// Zanzibar Gamma, which is unscheduled.
 		RevertStakingStateOnFailedReceipt bool
+		// EnableAssetShelter activates IIP-65 (Asset Shelter: Quantum-Safe Staking
+		// Buckets): BindBucketGuard and GuardedBucketOp actions, _bucketGuard = 9
+		// and _anchorRing = 13 in staking state, and ErrBucketGuarded enforcement
+		// on legacy bucket mutations. Requires Zanzibar Gamma so failed receipts
+		// roll back any partial state writes (RevertStakingStateOnFailedReceipt).
+		EnableAssetShelter bool
+		// EnablePQConsensusGuard gates IIP-66 Stage A (QConGuardHeight)
+		// coordination with IIP-65 (endorsed-bucket guarding and GuardedBucketOp
+		// endorsement ops 7–9). Inactive under standalone IIP-65.
+		EnablePQConsensusGuard bool
 	}
 
 	// FeatureWithHeightCtx provides feature check functions.
@@ -544,6 +554,9 @@ func WithFeatureCtx(ctx context.Context) context.Context {
 			CorrectStakeMigrationGas:          g.IsZanzibarGamma(height),
 			CheckedBlockGasDeduction:          g.IsZanzibarGamma(height),
 			RevertStakingStateOnFailedReceipt: g.IsZanzibarGamma(height),
+			// IIP-65 Asset Shelter (WIP, unscheduled).
+			EnableAssetShelter:     g.IsToBeEnabled(height) && g.IsZanzibarGamma(height),
+			EnablePQConsensusGuard: false,
 		},
 	)
 }
@@ -559,6 +572,12 @@ func (fCtx *FeatureCtx) Tolerate(err error) bool {
 func GetFeatureCtx(ctx context.Context) (FeatureCtx, bool) {
 	fc, ok := ctx.Value(featureContextKey{}).(FeatureCtx)
 	return fc, ok
+}
+
+// WithFeatureCtxValue attaches an explicit FeatureCtx to ctx (used by tests of
+// unscheduled coordinated feature gates).
+func WithFeatureCtxValue(ctx context.Context, fc FeatureCtx) context.Context {
+	return context.WithValue(ctx, featureContextKey{}, fc)
 }
 
 // MustGetFeatureCtx must get FeatureCtx.

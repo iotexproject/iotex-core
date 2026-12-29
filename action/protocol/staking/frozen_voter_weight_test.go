@@ -74,7 +74,7 @@ func TestFrozenVoterWeightsByCandidateParity(t *testing.T) {
 	// Frozen values remain available after live buckets change.
 	updated := NewVoteBucket(identityset.Address(4), voter, big.NewInt(999), 1, time.Unix(3, 0), false)
 	updated.Index = 0
-	require.NoError(t, csm.updateBucket(0, updated))
+	require.NoError(t, csm.updateBucket(0, updated, legacyAuth))
 	require.NoError(t, cs.DeleteBucket(ctx, contract, 1))
 	require.NoError(t, cs.UpsertBucket(ctx, contract, 7, eraTestContractBucket(2, 1, 999)))
 	require.NoError(t, cs.UpdateNumOfBuckets(contract, 7))
