@@ -44,15 +44,15 @@ import (
 const (
 	AlgNone            uint16 = 0x0000
 	AlgMLDSA44         uint16 = 0x0001
-	AlgMLDSA65         uint16 = pqcrypto.AlgMLDSA65 // 0x0002
+	AlgMLDSA65         uint16 = pqcrypto.AlgMLDSA65
 	AlgMLDSA87         uint16 = 0x0003
 	AlgSLHDSASHA2128s  uint16 = 0x0010
 	AlgSLHDSASHA2128f  uint16 = 0x0011
-	AlgSLHDSASHA2192s  uint16 = pqcrypto.AlgSLHDSASHA2192s // 0x0012
+	AlgSLHDSASHA2192s  uint16 = pqcrypto.AlgSLHDSASHA2192s
 	AlgSLHDSASHA2192f  uint16 = 0x0013
 	AlgSLHDSASHA2256s  uint16 = 0x0014
 	AlgSLHDSASHA2256f  uint16 = 0x0015
-	AlgSLHDSASHAKE192s uint16 = pqcrypto.AlgSLHDSASHAKE192s // 0x0022 (reserved/inactive on Mainnet)
+	AlgSLHDSASHAKE192s uint16 = pqcrypto.AlgSLHDSASHAKE192s
 )
 
 const (
@@ -121,6 +121,20 @@ var _accountSchemes = []AccountSchemeSpec{
 	newAccountSLHSpec(AlgSLHDSASHA2192s, "SLH-DSA-SHA2-192s", []string{"sha2-192s", "slh-dsa-192s"}, 3, slhdsa.SHA2_192s, 300_000),
 }
 
+var _algDisplayNames = map[uint16]string{
+	AlgNone:            "NONE",
+	AlgMLDSA44:         "ML-DSA-44",
+	AlgMLDSA65:         "ML-DSA-65",
+	AlgMLDSA87:         "ML-DSA-87",
+	AlgSLHDSASHA2128s:  "SLH-DSA-SHA2-128s",
+	AlgSLHDSASHA2128f:  "SLH-DSA-SHA2-128f",
+	AlgSLHDSASHA2192s:  "SLH-DSA-SHA2-192s",
+	AlgSLHDSASHA2192f:  "SLH-DSA-SHA2-192f",
+	AlgSLHDSASHA2256s:  "SLH-DSA-SHA2-256s",
+	AlgSLHDSASHA2256f:  "SLH-DSA-SHA2-256f",
+	AlgSLHDSASHAKE192s: "SLH-DSA-SHAKE-192s",
+}
+
 func newAccountSLHSpec(algID uint16, name string, aliases []string, cat int, id slhdsa.ID, proofGas uint64) AccountSchemeSpec {
 	s := id.Scheme()
 	return AccountSchemeSpec{
@@ -147,6 +161,20 @@ func RotatableSchemeNames() []string {
 	return out
 }
 
+func matchSchemeByNameOrAlias(norm string) (AccountSchemeSpec, bool) {
+	for _, spec := range _accountSchemes {
+		if norm == strings.ToLower(spec.Name) {
+			return spec, true
+		}
+		for _, alias := range spec.Aliases {
+			if norm == alias {
+				return spec, true
+			}
+		}
+	}
+	return AccountSchemeSpec{}, false
+}
+
 // ParseAccountScheme resolves a canonical scheme name, short alias, or IIP-64
 // uint16 hex ID (e.g. "0x0002", "0x0012") to an AccountSchemeSpec accepted by
 // IoTeXPQAccount.
@@ -158,22 +186,13 @@ func ParseAccountScheme(name string) (AccountSchemeSpec, error) {
 			strings.Join(RotatableSchemeNames(), ", "),
 		)
 	}
-	for _, spec := range _accountSchemes {
-		if norm == strings.ToLower(spec.Name) {
-			return spec, nil
-		}
-		for _, alias := range spec.Aliases {
-			if norm == alias {
-				return spec, nil
-			}
-		}
+	if spec, ok := matchSchemeByNameOrAlias(norm); ok {
+		return spec, nil
 	}
 	if strings.HasPrefix(norm, "0x") {
 		if id, err := strconv.ParseUint(norm[2:], 16, 16); err == nil && id != 0 {
-			for _, spec := range _accountSchemes {
-				if spec.AlgID == uint16(id) {
-					return spec, nil
-				}
+			if spec, lErr := LookupAccountScheme(uint16(id)); lErr == nil {
+				return spec, nil
 			}
 		}
 	}
@@ -196,32 +215,10 @@ func LookupAccountScheme(algID uint16) (AccountSchemeSpec, error) {
 
 // FormatAlgName returns the human-readable IIP-64 scheme name for any uint16 algID.
 func FormatAlgName(algID uint16) string {
-	switch algID {
-	case AlgNone:
-		return "NONE"
-	case AlgMLDSA44:
-		return "ML-DSA-44"
-	case AlgMLDSA65:
-		return "ML-DSA-65"
-	case AlgMLDSA87:
-		return "ML-DSA-87"
-	case AlgSLHDSASHA2128s:
-		return "SLH-DSA-SHA2-128s"
-	case AlgSLHDSASHA2128f:
-		return "SLH-DSA-SHA2-128f"
-	case AlgSLHDSASHA2192s:
-		return "SLH-DSA-SHA2-192s"
-	case AlgSLHDSASHA2192f:
-		return "SLH-DSA-SHA2-192f"
-	case AlgSLHDSASHA2256s:
-		return "SLH-DSA-SHA2-256s"
-	case AlgSLHDSASHA2256f:
-		return "SLH-DSA-SHA2-256f"
-	case AlgSLHDSASHAKE192s:
-		return "SLH-DSA-SHAKE-192s"
-	default:
-		return fmt.Sprintf("UNKNOWN(0x%04x)", algID)
+	if name, ok := _algDisplayNames[algID]; ok {
+		return name
 	}
+	return fmt.Sprintf("UNKNOWN(0x%04x)", algID)
 }
 
 // IsRotatableAccountScheme mirrors PQVerifierLib.isRotatableAccountScheme(algID).
@@ -247,12 +244,12 @@ func (s AccountSchemeSpec) AlgIDHex() string {
 	return fmt.Sprintf("0x%04x", s.AlgID)
 }
 
-func wipeSLHPrivateKey(sk *slhdsa.PrivateKey) {
-	v := reflect.ValueOf(sk).Elem()
-	for _, name := range [...]string{"seed", "prfKey"} {
-		if f := v.FieldByName(name); f.IsValid() && f.Kind() == reflect.Slice &&
-			f.Type().Elem().Kind() == reflect.Uint8 {
-			clear(f.Bytes())
+func zeroizeSLHStruct(sk *slhdsa.PrivateKey) {
+	rv := reflect.Indirect(reflect.ValueOf(sk))
+	for i := 0; i < rv.NumField(); i++ {
+		fld := rv.Field(i)
+		if fld.Kind() == reflect.Slice && fld.Type().Elem().Kind() == reflect.Uint8 {
+			clear(fld.Bytes())
 		}
 	}
 	*sk = slhdsa.PrivateKey{}
@@ -305,7 +302,7 @@ func (s AccountSchemeSpec) GenerateKeyPair(r io.Reader) (pub, priv []byte, err e
 		return pk.Bytes(), sk.Bytes(), nil
 	default:
 		pk, sk, genErr := slhdsa.GenerateKey(r, s.slhID)
-		defer wipeSLHPrivateKey(&sk)
+		defer zeroizeSLHStruct(&sk)
 		if genErr == nil {
 			pub, genErr = pk.MarshalBinary()
 		}
@@ -356,7 +353,7 @@ func (s AccountSchemeSpec) PublicKeyFromPrivate(priv []byte) ([]byte, error) {
 		return pk.Bytes(), nil
 	default:
 		sk := slhdsa.PrivateKey{ID: s.slhID}
-		defer wipeSLHPrivateKey(&sk)
+		defer zeroizeSLHStruct(&sk)
 		if err := sk.UnmarshalBinary(priv); err != nil {
 			return nil, err
 		}
@@ -399,7 +396,7 @@ func (s AccountSchemeSpec) Sign(priv, msg, ctx []byte) ([]byte, error) {
 		return sig, nil
 	default:
 		sk := slhdsa.PrivateKey{ID: s.slhID}
-		defer wipeSLHPrivateKey(&sk)
+		defer zeroizeSLHStruct(&sk)
 		if err := sk.UnmarshalBinary(priv); err != nil {
 			return nil, err
 		}
@@ -412,20 +409,7 @@ func (s AccountSchemeSpec) Sign(priv, msg, ctx []byte) ([]byte, error) {
 	}
 }
 
-// Verify checks sig over msg with FIPS context ctx against pub.
-func (s AccountSchemeSpec) Verify(pub, msg, ctx, sig []byte) error {
-	if len(ctx) > pqcrypto.MaxContextSize {
-		return pqcrypto.ErrContextTooLong
-	}
-	if len(pub) != s.PublicKeySize {
-		return pqcrypto.ErrInvalidPublicKey
-	}
-	if len(sig) != s.SignatureSize {
-		return pqcrypto.ErrInvalidSignature
-	}
-	if s.AlgID == AlgMLDSA65 || s.AlgID == AlgSLHDSASHA2192s {
-		return pqcrypto.Verify(s.AlgID, pub, msg, ctx, sig)
-	}
+func (s AccountSchemeSpec) verifyLocalCircl(pub, msg, ctx, sig []byte) error {
 	switch s.AlgID {
 	case AlgMLDSA44:
 		var pk mldsa44.PublicKey
@@ -457,6 +441,23 @@ func (s AccountSchemeSpec) Verify(pub, msg, ctx, sig []byte) error {
 	}
 }
 
+// Verify checks sig over msg with FIPS context ctx against pub.
+func (s AccountSchemeSpec) Verify(pub, msg, ctx, sig []byte) error {
+	if len(ctx) > pqcrypto.MaxContextSize {
+		return pqcrypto.ErrContextTooLong
+	}
+	if len(pub) != s.PublicKeySize {
+		return pqcrypto.ErrInvalidPublicKey
+	}
+	if len(sig) != s.SignatureSize {
+		return pqcrypto.ErrInvalidSignature
+	}
+	if s.AlgID == AlgMLDSA65 || s.AlgID == AlgSLHDSASHA2192s {
+		return pqcrypto.Verify(s.AlgID, pub, msg, ctx, sig)
+	}
+	return s.verifyLocalCircl(pub, msg, ctx, sig)
+}
+
 type pqSignFunc func(spec AccountSchemeSpec, priv, msg, ctx []byte) ([]byte, error)
 
 var errSignatureWithheld = errors.New("signature withheld: verify-before-release failed")
@@ -482,42 +483,35 @@ func signAndVerify(signFn pqSignFunc, spec AccountSchemeSpec, priv, pub, msg, ct
 
 // --- PQ Keyfile loading / encryption (100% compatible with ioctl pqkey KeyFile v1) ---
 
-func keyFileAAD(schemeName, pubHex string) []byte {
-	return []byte(fmt.Sprintf("iotex-pqkey-v%d:%s:%s", keyFileVersion, schemeName, pubHex))
+func buildKeyFileAAD(schemeName, pubHex string) []byte {
+	return []byte("iotex-pqkey-v1:" + schemeName + ":" + pubHex)
 }
 
-func validateScryptParams(n, r, p int) error {
-	if n < 2 || n > 1<<20 || n&(n-1) != 0 || r < 1 || r > 32 || p < 1 || p > 16 {
-		return errors.New("invalid scrypt parameters")
+func newScryptAEAD(password string, salt []byte, cfg pqkey.ScryptConfig) (cipher.AEAD, error) {
+	powerOfTwoN := cfg.N >= 2 && cfg.N <= (1<<20) && (cfg.N&(cfg.N-1)) == 0
+	validRP := cfg.R >= 1 && cfg.R <= 32 && cfg.P >= 1 && cfg.P <= 16
+	withinMemoryCap := cfg.N*cfg.R <= (1<<21) && cfg.N*cfg.R*cfg.P <= (1<<23)
+	if !powerOfTwoN || !validRP || !withinMemoryCap {
+		return nil, errors.New("invalid or excessive scrypt KDF parameters")
 	}
-	if n*r > 1<<21 || n*r*p > 1<<23 {
-		return errors.New("scrypt parameters exceed resource limits")
-	}
-	return nil
-}
-
-func deriveAESGCM(password string, salt []byte, n, r, p int) (cipher.AEAD, error) {
-	pwBytes := []byte(password)
-	defer clear(pwBytes)
-	key, err := scrypt.Key(pwBytes, salt, n, r, p, aesKeyBytes)
+	secret := []byte(password)
+	defer clear(secret)
+	derivedKey, err := scrypt.Key(secret, salt, cfg.N, cfg.R, cfg.P, aesKeyBytes)
 	if err != nil {
 		return nil, err
 	}
-	defer clear(key)
-	block, err := aes.NewCipher(key)
+	defer clear(derivedKey)
+	aesCipher, err := aes.NewCipher(derivedKey)
 	if err != nil {
 		return nil, err
 	}
-	return cipher.NewGCM(block)
+	return cipher.NewGCM(aesCipher)
 }
 
 // EncryptAccountKeyFile encrypts an AccountSchemeSpec keypair into a pqkey.KeyFile v1 envelope.
 func EncryptAccountKeyFile(spec AccountSchemeSpec, pubBytes, privBytes []byte, password string, kdf pqkey.ScryptConfig) (*pqkey.KeyFile, error) {
 	if password == "" {
 		return nil, errors.New("password must not be empty")
-	}
-	if err := validateScryptParams(kdf.N, kdf.R, kdf.P); err != nil {
-		return nil, err
 	}
 	salt := make([]byte, scryptSaltBytes)
 	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
@@ -527,13 +521,13 @@ func EncryptAccountKeyFile(spec AccountSchemeSpec, pubBytes, privBytes []byte, p
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return nil, err
 	}
-	gcm, err := deriveAESGCM(password, salt, kdf.N, kdf.R, kdf.P)
+	gcm, err := newScryptAEAD(password, salt, kdf)
 	if err != nil {
 		return nil, err
 	}
 	pubHex := hex.EncodeToString(pubBytes)
 	fp256, fp512 := pqkey.Fingerprints(pubBytes)
-	ciphertext := gcm.Seal(nil, nonce, privBytes, keyFileAAD(spec.Name, pubHex))
+	ciphertext := gcm.Seal(nil, nonce, privBytes, buildKeyFileAAD(spec.Name, pubHex))
 	return &pqkey.KeyFile{
 		Version:           keyFileVersion,
 		Scheme:            spec.Name,
@@ -601,6 +595,25 @@ func validateAccountKeyFilePublic(kf *pqkey.KeyFile) (AccountSchemeSpec, []byte,
 	return spec, pubBytes, nil
 }
 
+func parseKeyFileCryptoEnvelope(c pqkey.KeyFileCrypto) (salt, nonce, ciphertext []byte, err error) {
+	if c.KDF != kdfScrypt || c.Cipher != cipherAESGCM {
+		return nil, nil, nil, fmt.Errorf("unsupported keyfile crypto parameters (kdf=%q, cipher=%q)", c.KDF, c.Cipher)
+	}
+	salt, err = hex.DecodeString(c.KDFParams.Salt)
+	if err != nil || len(salt) != scryptSaltBytes {
+		return nil, nil, nil, errors.New("invalid keyfile salt")
+	}
+	nonce, err = hex.DecodeString(c.Nonce)
+	if err != nil || len(nonce) != gcmNonceBytes {
+		return nil, nil, nil, errors.New("invalid keyfile nonce")
+	}
+	ciphertext, err = hex.DecodeString(c.Ciphertext)
+	if err != nil || len(ciphertext) < gcmMinTagBytes {
+		return nil, nil, nil, errors.New("invalid keyfile ciphertext")
+	}
+	return salt, nonce, ciphertext, nil
+}
+
 // DecryptAccountKeyFile decrypts a pqkey.KeyFile and verifies the derived public key.
 // The caller owns privBytes and MUST zeroize it via `defer clear(privBytes)`.
 func DecryptAccountKeyFile(kf *pqkey.KeyFile, password string) (AccountSchemeSpec, []byte, []byte, error) {
@@ -608,56 +621,32 @@ func DecryptAccountKeyFile(kf *pqkey.KeyFile, password string) (AccountSchemeSpe
 	if err != nil {
 		return AccountSchemeSpec{}, nil, nil, err
 	}
-	if kf.Crypto.KDF != kdfScrypt || kf.Crypto.Cipher != cipherAESGCM {
-		return AccountSchemeSpec{}, nil, nil, fmt.Errorf(
-			"unsupported keyfile crypto parameters (kdf=%q, cipher=%q)",
-			kf.Crypto.KDF, kf.Crypto.Cipher,
-		)
-	}
-	if err := validateScryptParams(kf.Crypto.KDFParams.N, kf.Crypto.KDFParams.R, kf.Crypto.KDFParams.P); err != nil {
+	salt, nonce, ciphertext, err := parseKeyFileCryptoEnvelope(kf.Crypto)
+	if err != nil {
 		return AccountSchemeSpec{}, nil, nil, err
 	}
-	salt, err := hex.DecodeString(kf.Crypto.KDFParams.Salt)
-	if err != nil || len(salt) != scryptSaltBytes {
-		return AccountSchemeSpec{}, nil, nil, errors.New("invalid keyfile salt")
-	}
-	nonce, err := hex.DecodeString(kf.Crypto.Nonce)
-	if err != nil || len(nonce) != gcmNonceBytes {
-		return AccountSchemeSpec{}, nil, nil, errors.New("invalid keyfile nonce")
-	}
-	ciphertext, err := hex.DecodeString(kf.Crypto.Ciphertext)
-	if err != nil || len(ciphertext) < gcmMinTagBytes {
-		return AccountSchemeSpec{}, nil, nil, errors.New("invalid keyfile ciphertext")
-	}
-	gcm, err := deriveAESGCM(password, salt, kf.Crypto.KDFParams.N, kf.Crypto.KDFParams.R, kf.Crypto.KDFParams.P)
+	gcm, err := newScryptAEAD(password, salt, pqkey.ScryptConfig{
+		N: kf.Crypto.KDFParams.N,
+		R: kf.Crypto.KDFParams.R,
+		P: kf.Crypto.KDFParams.P,
+	})
 	if err != nil {
 		return AccountSchemeSpec{}, nil, nil, fmt.Errorf("failed to derive decryption key: %w", err)
 	}
-	aad := keyFileAAD(spec.Name, strings.ToLower(strings.TrimPrefix(strings.TrimSpace(kf.PublicKey), "0x")))
-	privBytes, err := gcm.Open(nil, nonce, ciphertext, aad)
+	normPubHex := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(kf.PublicKey), "0x"))
+	privBytes, err := gcm.Open(nil, nonce, ciphertext, buildKeyFileAAD(spec.Name, normPubHex))
 	if err != nil {
 		return AccountSchemeSpec{}, nil, nil, errors.New("failed to decrypt keyfile: wrong password or corrupted ciphertext")
 	}
-	released := false
-	defer func() {
-		if !released {
-			clear(privBytes)
-		}
-	}()
-	if len(privBytes) != spec.PrivateKeySize {
-		return AccountSchemeSpec{}, nil, nil, fmt.Errorf(
-			"decrypted private key size %d does not match %s (%d bytes)",
-			len(privBytes), spec.Name, spec.PrivateKeySize,
-		)
-	}
 	derivedPub, err := spec.PublicKeyFromPrivate(privBytes)
 	if err != nil {
+		clear(privBytes)
 		return AccountSchemeSpec{}, nil, nil, fmt.Errorf("failed to unmarshal decrypted private key: %w", err)
 	}
 	if !bytes.Equal(derivedPub, pubBytes) {
+		clear(privBytes)
 		return AccountSchemeSpec{}, nil, nil, errors.New("decrypted private key does not match keyfile public key")
 	}
-	released = true
 	return spec, privBytes, pubBytes, nil
 }
 
@@ -676,10 +665,7 @@ func (k *unlockedPQKey) Close() {
 }
 
 func unlockPQKeyFile(
-	path string,
-	passwordFile string,
-	fallbackPasswordFile string,
-	label string,
+	path, passwordFile, fallbackPasswordFile, label string,
 	errOut io.Writer,
 	promptFn func() (string, error),
 ) (*unlockedPQKey, error) {
@@ -706,18 +692,40 @@ func unlockPQKeyFile(
 	}, nil
 }
 
-// readPublicKeyFromFileOrFlag loads a public key and its AccountSchemeSpec from
-// either an ioctl pqkey JSON keyfile (no password needed) or a raw/hex pubkey file + scheme.
+func loadPubKeyBytesFromFileOrHex(spec AccountSchemeSpec, pubkeyFilePath, pubkeyHex string) ([]byte, error) {
+	if pubkeyFilePath == "" {
+		decoded, decErr := decodeHexBytes(pubkeyHex)
+		if decErr != nil {
+			return nil, output.NewError(output.InputError, "invalid --pubkey hex", decErr)
+		}
+		return decoded, nil
+	}
+	raw, readErr := os.ReadFile(filepath.Clean(pubkeyFilePath))
+	if readErr != nil {
+		return nil, output.NewError(output.ReadFileError, fmt.Sprintf("failed to read pubkey file %q", pubkeyFilePath), readErr)
+	}
+	if len(raw) == spec.PublicKeySize {
+		return raw, nil
+	}
+	decoded, decErr := decodeHexBytes(string(raw))
+	if decErr != nil {
+		return nil, output.NewError(
+			output.InputError,
+			fmt.Sprintf("pubkey file %q is neither %d raw bytes nor valid hex", pubkeyFilePath, spec.PublicKeySize),
+			decErr,
+		)
+	}
+	return decoded, nil
+}
+
+// resolvePublicKeyInput loads a public key and its AccountSchemeSpec from either
+// an ioctl pqkey JSON keyfile (no password needed) or a raw/hex pubkey + scheme.
 func resolvePublicKeyInput(keyfilePath, pubkeyFilePath, pubkeyHex, schemeName string) (AccountSchemeSpec, []byte, error) {
 	sources := 0
-	if keyfilePath != "" {
-		sources++
-	}
-	if pubkeyFilePath != "" {
-		sources++
-	}
-	if pubkeyHex != "" {
-		sources++
+	for _, src := range []string{keyfilePath, pubkeyFilePath, pubkeyHex} {
+		if src != "" {
+			sources++
+		}
 	}
 	if sources == 0 {
 		return AccountSchemeSpec{}, nil, output.NewError(output.FlagError, "specify --keyfile or --pubkey-file (with --scheme)", nil)
@@ -733,14 +741,11 @@ func resolvePublicKeyInput(keyfilePath, pubkeyFilePath, pubkeyHex, schemeName st
 		}
 		if schemeName != "" {
 			explicit, sErr := ParseAccountScheme(schemeName)
-			if sErr != nil {
-				return AccountSchemeSpec{}, nil, output.NewError(output.ValidationError, sErr.Error(), nil)
-			}
-			if explicit.AlgID != spec.AlgID {
+			if sErr != nil || explicit.AlgID != spec.AlgID {
 				return AccountSchemeSpec{}, nil, output.NewError(
 					output.ValidationError,
-					fmt.Sprintf("--scheme %s does not match keyfile scheme %s", explicit.Name, spec.Name),
-					nil,
+					fmt.Sprintf("--scheme %q does not match keyfile scheme %s", schemeName, spec.Name),
+					sErr,
 				)
 			}
 		}
@@ -754,34 +759,10 @@ func resolvePublicKeyInput(keyfilePath, pubkeyFilePath, pubkeyHex, schemeName st
 	if err != nil {
 		return AccountSchemeSpec{}, nil, output.NewError(output.ValidationError, err.Error(), nil)
 	}
-
-	var pubBytes []byte
-	if pubkeyFilePath != "" {
-		raw, readErr := os.ReadFile(filepath.Clean(pubkeyFilePath))
-		if readErr != nil {
-			return AccountSchemeSpec{}, nil, output.NewError(output.ReadFileError, fmt.Sprintf("failed to read pubkey file %q", pubkeyFilePath), readErr)
-		}
-		if len(raw) == spec.PublicKeySize {
-			pubBytes = raw
-		} else {
-			decoded, decErr := decodeHexBytes(string(raw))
-			if decErr != nil {
-				return AccountSchemeSpec{}, nil, output.NewError(
-					output.InputError,
-					fmt.Sprintf("pubkey file %q is neither %d raw bytes nor valid hex", pubkeyFilePath, spec.PublicKeySize),
-					decErr,
-				)
-			}
-			pubBytes = decoded
-		}
-	} else {
-		decoded, decErr := decodeHexBytes(pubkeyHex)
-		if decErr != nil {
-			return AccountSchemeSpec{}, nil, output.NewError(output.InputError, "invalid --pubkey hex", decErr)
-		}
-		pubBytes = decoded
+	pubBytes, err := loadPubKeyBytesFromFileOrHex(spec, pubkeyFilePath, pubkeyHex)
+	if err != nil {
+		return AccountSchemeSpec{}, nil, err
 	}
-
 	if err := spec.ValidatePublicKey(pubBytes); err != nil {
 		return AccountSchemeSpec{}, nil, output.NewError(output.ValidationError, err.Error(), nil)
 	}
@@ -801,17 +782,90 @@ func wipeECDSAPrivateKey(k *ecdsa.PrivateKey) {
 	*k = ecdsa.PrivateKey{}
 }
 
-// loadECDSAPrivateKey loads a secp256k1 ECDSA private key from either:
-//  1. keyPath pointing to an Ethereum / ioctl Web3 Keystore V3 JSON file (decrypted with passwordFile or prompt),
-//  2. keyPath pointing to a 32-byte hex private key file, OR
-//  3. walletAccount (an ioctl local keystore address or alias in config.ReadConfig.Wallet).
-//
+func loadECDSAFromKeyFile(
+	keyPath, passwordFile, label string,
+	errOut io.Writer,
+	promptFn func() (string, error),
+) (*ecdsa.PrivateKey, common.Address, error) {
+	raw, err := os.ReadFile(filepath.Clean(keyPath))
+	if err != nil {
+		return nil, common.Address{}, output.NewError(output.ReadFileError, fmt.Sprintf("failed to read %s file %q", label, keyPath), err)
+	}
+	defer clear(raw)
+
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		pw, pwErr := readSecretPassword(passwordFile, label+" keystore", errOut, promptFn)
+		if pwErr != nil {
+			return nil, common.Address{}, pwErr
+		}
+		ksKey, decErr := keystore.DecryptKey(trimmed, pw)
+		if decErr != nil {
+			if ksKey != nil && ksKey.PrivateKey != nil {
+				wipeECDSAPrivateKey(ksKey.PrivateKey)
+			}
+			return nil, common.Address{}, output.NewError(output.KeystoreError, fmt.Sprintf("failed to decrypt %s keystore", label), decErr)
+		}
+		return ksKey.PrivateKey, ksKey.Address, nil
+	}
+
+	keyBytes := trimmed
+	if len(trimmed) != 32 {
+		decoded, hexErr := decodeHexBytes(string(trimmed))
+		if hexErr != nil {
+			return nil, common.Address{}, output.NewError(output.InputError, fmt.Sprintf("invalid %s file: expected Web3 keystore JSON or 32-byte hex key", label), hexErr)
+		}
+		defer clear(decoded)
+		keyBytes = decoded
+	}
+	sk, convErr := ecrypto.ToECDSA(keyBytes)
+	if convErr != nil {
+		return nil, common.Address{}, output.NewError(output.CryptoError, fmt.Sprintf("invalid %s ECDSA private key", label), convErr)
+	}
+	return sk, ecrypto.PubkeyToAddress(sk.PublicKey), nil
+}
+
+func loadECDSAFromWalletKeystore(
+	walletAccount, passwordFile, label string,
+	errOut io.Writer,
+	promptFn func() (string, error),
+) (*ecdsa.PrivateKey, common.Address, error) {
+	ethAddr, ioAddr, err := resolveIoOrEthAddress(walletAccount)
+	if err != nil {
+		return nil, common.Address{}, err
+	}
+	ks := keystore.NewKeyStore(config.ReadConfig.Wallet, keystore.StandardScryptN, keystore.StandardScryptP)
+	for _, acct := range ks.Accounts() {
+		if !bytes.Equal(acct.Address.Bytes(), ioAddr.Bytes()) {
+			continue
+		}
+		pw, pwErr := readSecretPassword(passwordFile, fmt.Sprintf("%s (%s)", label, ethAddr.Hex()), errOut, promptFn)
+		if pwErr != nil {
+			return nil, common.Address{}, pwErr
+		}
+		keyJSON, exportErr := ks.Export(acct, pw, pw)
+		if exportErr != nil {
+			return nil, common.Address{}, output.NewError(output.KeystoreError, fmt.Sprintf("failed to unlock wallet account %s", ethAddr.Hex()), exportErr)
+		}
+		defer clear(keyJSON)
+		ksKey, decErr := keystore.DecryptKey(keyJSON, pw)
+		if decErr != nil {
+			return nil, common.Address{}, output.NewError(output.KeystoreError, "failed to decrypt wallet keystore", decErr)
+		}
+		return ksKey.PrivateKey, ethAddr, nil
+	}
+	return nil, common.Address{}, output.NewError(
+		output.KeystoreError,
+		fmt.Sprintf("account %s not found in local keystore %s", ethAddr.Hex(), config.ReadConfig.Wallet),
+		nil,
+	)
+}
+
+// loadECDSAPrivateKey loads a secp256k1 ECDSA private key from a Web3 keystore JSON,
+// a 32-byte hex/raw keyfile, or the local ioctl wallet keystore.
 // The caller MUST `defer wipeECDSAPrivateKey(key)` on the returned key.
 func loadECDSAPrivateKey(
-	keyPath string,
-	walletAccount string,
-	passwordFile string,
-	label string,
+	keyPath, walletAccount, passwordFile, label string,
 	errOut io.Writer,
 	promptFn func() (string, error),
 ) (*ecdsa.PrivateKey, common.Address, error) {
@@ -821,125 +875,50 @@ func loadECDSAPrivateKey(
 	if keyPath == "" && walletAccount == "" {
 		return nil, common.Address{}, output.NewError(output.FlagError, fmt.Sprintf("missing %s ECDSA key", label), nil)
 	}
-
 	if keyPath != "" {
-		raw, err := os.ReadFile(filepath.Clean(keyPath))
-		if err != nil {
-			return nil, common.Address{}, output.NewError(output.ReadFileError, fmt.Sprintf("failed to read %s file %q", label, keyPath), err)
-		}
-		defer clear(raw)
-
-		trimmed := bytes.TrimSpace(raw)
-		if len(trimmed) > 0 && trimmed[0] == '{' {
-			pw, pwErr := readSecretPassword(passwordFile, label+" keystore", errOut, promptFn)
-			if pwErr != nil {
-				return nil, common.Address{}, pwErr
-			}
-			ksKey, decErr := keystore.DecryptKey(trimmed, pw)
-			if decErr != nil {
-				if ksKey != nil && ksKey.PrivateKey != nil {
-					wipeECDSAPrivateKey(ksKey.PrivateKey)
-				}
-				return nil, common.Address{}, output.NewError(output.KeystoreError, fmt.Sprintf("failed to decrypt %s keystore", label), decErr)
-			}
-			return ksKey.PrivateKey, ksKey.Address, nil
-		}
-
-		if len(trimmed) == 32 {
-			sk, convErr := ecrypto.ToECDSA(trimmed)
-			if convErr != nil {
-				return nil, common.Address{}, output.NewError(output.CryptoError, fmt.Sprintf("invalid 32-byte %s ECDSA private key", label), convErr)
-			}
-			return sk, ecrypto.PubkeyToAddress(sk.PublicKey), nil
-		}
-
-		privBytes, hexErr := decodeHexBytes(string(trimmed))
-		if hexErr != nil {
-			return nil, common.Address{}, output.NewError(output.InputError, fmt.Sprintf("invalid %s file: expected Web3 keystore JSON or 32-byte hex key", label), hexErr)
-		}
-		defer clear(privBytes)
-		sk, convErr := ecrypto.ToECDSA(privBytes)
-		if convErr != nil {
-			return nil, common.Address{}, output.NewError(output.CryptoError, fmt.Sprintf("invalid %s ECDSA private key", label), convErr)
-		}
-		return sk, ecrypto.PubkeyToAddress(sk.PublicKey), nil
+		return loadECDSAFromKeyFile(keyPath, passwordFile, label, errOut, promptFn)
 	}
+	return loadECDSAFromWalletKeystore(walletAccount, passwordFile, label, errOut, promptFn)
+}
 
-	// Look up account in ioctl local wallet keystore directory.
-	ethAddr, ioAddr, err := resolveIoOrEthAddress(walletAccount)
+func readPasswordFromFile(passwordFile string) (string, error) {
+	content, err := os.ReadFile(filepath.Clean(passwordFile))
 	if err != nil {
-		return nil, common.Address{}, err
+		return "", output.NewError(output.ReadFileError, "unable to open password file", err)
 	}
-	ks := keystore.NewKeyStore(config.ReadConfig.Wallet, keystore.StandardScryptN, keystore.StandardScryptP)
-	for _, acct := range ks.Accounts() {
-		if bytes.Equal(acct.Address.Bytes(), ioAddr.Bytes()) {
-			pw, pwErr := readSecretPassword(passwordFile, fmt.Sprintf("%s (%s)", label, ethAddr.Hex()), errOut, promptFn)
-			if pwErr != nil {
-				return nil, common.Address{}, pwErr
-			}
-			keyJSON, exportErr := ks.Export(acct, pw, pw)
-			if exportErr != nil {
-				return nil, common.Address{}, output.NewError(output.KeystoreError, fmt.Sprintf("failed to unlock wallet account %s", ethAddr.Hex()), exportErr)
-			}
-			defer clear(keyJSON)
-			ksKey, decErr := keystore.DecryptKey(keyJSON, pw)
-			if decErr != nil {
-				return nil, common.Address{}, output.NewError(output.KeystoreError, "failed to decrypt wallet keystore", decErr)
-			}
-			return ksKey.PrivateKey, ethAddr, nil
-		}
+	defer clear(content)
+	secret := strings.TrimSuffix(strings.TrimSuffix(string(content), "\n"), "\r")
+	if secret == "" {
+		return "", output.NewError(output.ValidationError, "empty password file", nil)
 	}
-	return nil, common.Address{}, output.NewError(output.KeystoreError, fmt.Sprintf("account %s not found in local keystore %s", ethAddr.Hex(), config.ReadConfig.Wallet), nil)
+	return secret, nil
 }
 
 func readSecretPassword(
-	passwordFile string,
-	label string,
+	passwordFile, label string,
 	errOut io.Writer,
 	promptFn func() (string, error),
 ) (string, error) {
 	if passwordFile != "" {
-		raw, err := os.ReadFile(filepath.Clean(passwordFile))
-		if err != nil {
-			return "", output.NewError(output.ReadFileError, "failed to read password file", err)
-		}
-		defer clear(raw)
-		pw := trimSingleTrailingNewline(string(raw))
-		if pw == "" {
-			return "", output.NewError(output.ValidationError, "password file must not be empty", nil)
-		}
-		return pw, nil
+		return readPasswordFromFile(passwordFile)
 	}
 	if err := output.RequireInteractive("password"); err != nil {
-		return "", output.NewError(
-			output.InputError,
-			"password required; provide a password file flag in non-interactive mode",
-			err,
-		)
+		return "", output.NewError(output.InputError, "non-interactive session requires a password file flag", err)
 	}
-	if promptFn == nil {
-		promptFn = util.ReadSecretFromStdin
+	reader := promptFn
+	if reader == nil {
+		reader = util.ReadSecretFromStdin
 	}
-	_, _ = fmt.Fprintf(errOut, "Enter password for %s: ", label)
-	pw, err := promptFn()
+	_, _ = fmt.Fprintf(errOut, "Password for %s: ", label)
+	secret, err := reader()
 	_, _ = fmt.Fprintln(errOut)
 	if err != nil {
-		return "", output.NewError(output.InputError, "failed to read password", err)
+		return "", output.NewError(output.InputError, "unable to read interactive password", err)
 	}
-	if pw == "" {
-		return "", output.NewError(output.ValidationError, "password must not be empty", nil)
+	if secret == "" {
+		return "", output.NewError(output.ValidationError, "empty password", nil)
 	}
-	return pw, nil
-}
-
-func trimSingleTrailingNewline(s string) string {
-	if strings.HasSuffix(s, "\r\n") {
-		return s[:len(s)-2]
-	}
-	if strings.HasSuffix(s, "\n") {
-		return s[:len(s)-1]
-	}
-	return s
+	return secret, nil
 }
 
 func decodeHexBytes(s string) ([]byte, error) {

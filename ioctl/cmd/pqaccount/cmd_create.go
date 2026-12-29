@@ -6,10 +6,7 @@
 package pqaccount
 
 import (
-	"context"
-	"encoding/hex"
 	"fmt"
-	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
@@ -22,37 +19,20 @@ import (
 )
 
 type createFlags struct {
-	keyfile               string
-	passwordFile          string
-	primaryKeyfile        string
-	primaryPasswordFile   string
-	secondaryKeyfile      string
-	secondaryPasswordFile string
-	lockHybrid            bool
-	salt                  string
-	factory               string
-	initCodeHash          string
-	deadlineBlock         uint64
-	deadlineBlocks        uint64
-	gasLimit              uint64
-	sponsorTxType         string
-
-	// Sponsor flags (supports both --sponsor-* and --payer-* naming)
-	sponsorECDSAKey          string
-	sponsorECDSAAccount      string
-	sponsorECDSAPasswordFile string
-	sponsorPQAccount         string
-	sponsorPQKeyfile         string
-	sponsorPQSecondaryKey    string
-	sponsorPQPasswordFile    string
-	sponsorPQSecondaryPassw  string
-
-	payer  externalPayerFlags
-	common commonTxFlags
+	keys           pqKeyBundleInput
+	salt           string
+	factory        string
+	initCodeHash   string
+	deadlineBlock  uint64
+	deadlineBlocks uint64
+	sponsor        sponsorFlags
+	common         commonTxFlags
 }
 
 func newCreateCmd(opts cmdOptions, getEndpoint func() string) *cobra.Command {
 	var f createFlags
+	f.keys.enforceHybridRoles = true
+	f.keys.roleLabel = "new account"
 
 	cmd := &cobra.Command{
 		Use:   "create (--keyfile <kf> | --primary-keyfile <kf1> --secondary-keyfile <kf2>) [--sponsor-ecdsa-key <key> | --sponsor-pq-account <addr>]",
@@ -66,316 +46,106 @@ func newCreateCmd(opts cmdOptions, getEndpoint func() string) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&f.keyfile, "keyfile", "", "path to single-key ioctl pqkey JSON keyfile")
-	cmd.Flags().StringVar(&f.passwordFile, "password-file", "", "password file for --keyfile (or fallback for --primary-keyfile / --secondary-keyfile)")
-	cmd.Flags().StringVar(&f.primaryKeyfile, "primary-keyfile", "", "path to 2-of-2 hybrid primary lattice (ML-DSA-65/87) keyfile")
-	cmd.Flags().StringVar(&f.primaryPasswordFile, "primary-password-file", "", "password file for --primary-keyfile")
-	cmd.Flags().StringVar(&f.secondaryKeyfile, "secondary-keyfile", "", "path to 2-of-2 hybrid secondary Core Hash Anchor (SLH-DSA-SHA2-192s) keyfile")
-	cmd.Flags().StringVar(&f.secondaryPasswordFile, "secondary-password-file", "", "password file for --secondary-keyfile")
-	cmd.Flags().BoolVar(&f.lockHybrid, "lock-hybrid", false, "permanently lock 2-of-2 hybrid policy (isHybridRequired = true)")
+	registerTargetKeyBundleFlags(cmd, &f.keys)
+	cmd.Flags().BoolVar(&f.keys.lockHybrid, "lock-hybrid", false, "permanently lock 2-of-2 hybrid policy (isHybridRequired = true)")
 	cmd.Flags().StringVar(&f.salt, "salt", "0x0000000000000000000000000000000000000000000000000000000000000000", "32-byte user salt (0x hex or decimal uint256)")
 	cmd.Flags().StringVar(&f.factory, "factory", CanonicalFactoryAddr.Hex(), "IoTeXPQAccountFactory contract address")
 	cmd.Flags().StringVar(&f.initCodeHash, "init-code-hash", CanonicalAccountInitCodeHash.Hex(), "pinned IoTeXPQAccount factory accountInitCodeHash")
 	cmd.Flags().Uint64Var(&f.deadlineBlock, "deadline-block", 0, "explicit PoP deadline block height (required with --offline)")
 	cmd.Flags().Uint64Var(&f.deadlineBlocks, "deadline-blocks", defaultDeadlineBlocks, "number of blocks ahead of current head for PoP deadline when online")
-	cmd.Flags().Uint64Var(&f.gasLimit, "gas-limit", 3_500_000, "EVM gas limit when deploying via --sponsor-tx-type 0x02")
-	cmd.Flags().StringVar(&f.sponsorTxType, "sponsor-tx-type", "0x06", "transaction type when using an ECDSA sponsor (0x06 FrameTx or 0x02 EIP-1559)")
 
-	cmd.Flags().StringVar(&f.sponsorECDSAKey, "sponsor-ecdsa-key", "", "sponsor ECDSA Web3 keystore JSON or 32-byte hex key file")
-	cmd.Flags().StringVar(&f.sponsorECDSAAccount, "sponsor-ecdsa-account", "", "sponsor ECDSA account in local ioctl wallet keystore")
-	cmd.Flags().StringVar(&f.sponsorECDSAPasswordFile, "sponsor-ecdsa-password-file", "", "password file for sponsor ECDSA keystore")
-	cmd.Flags().StringVar(&f.sponsorPQAccount, "sponsor-pq-account", "", "sponsor PQ account address (0x... or io1...)")
-	cmd.Flags().StringVar(&f.sponsorPQKeyfile, "sponsor-pq-keyfile", "", "sponsor PQ primary/single keyfile")
-	cmd.Flags().StringVar(&f.sponsorPQSecondaryKey, "sponsor-pq-secondary-keyfile", "", "sponsor PQ secondary anchor keyfile (for 2-of-2 hybrid sponsor)")
-	cmd.Flags().StringVar(&f.sponsorPQPasswordFile, "sponsor-pq-password-file", "", "password file for sponsor PQ primary/single keyfile")
-	cmd.Flags().StringVar(&f.sponsorPQSecondaryPassw, "sponsor-pq-secondary-password-file", "", "password file for sponsor PQ secondary keyfile")
-
-	registerExternalPayerFlags(cmd, &f.payer)
+	registerSponsorFlags(cmd, &f.sponsor, 3_500_000)
 	registerCommonTxFlags(cmd, &f.common)
 	return cmd
 }
 
-func mergeCreateSponsorFlags(f createFlags) externalPayerFlags {
-	merged := f.payer
-	if merged.payerECDSAKey == "" {
-		merged.payerECDSAKey = f.sponsorECDSAKey
+func buildFactoryDeployCalldata(
+	signFn pqSignFunc,
+	keys []*unlockedPQKey,
+	isHybrid, lockHybrid bool,
+	factoryAddr common.Address,
+	initCodeHash, userSalt common.Hash,
+	chainID, deadline uint64,
+) (predictedAddr common.Address, bundleHash common.Hash, calldata []byte, opName string, err error) {
+	factoryABI := pq.IoTeXPQAccountFactoryABI()
+	bundleHash = computeBundleHashForKeys(keys)
+
+	var fSalt common.Hash
+	if !isHybrid {
+		opName = "create_single"
+		fSalt = SingleFactorySalt(keys[0].Spec.AlgID, crypto.Keccak256Hash(keys[0].PubBytes), userSalt)
+	} else {
+		opName = "create_hybrid"
+		fSalt = HybridFactorySalt(
+			keys[0].Spec.AlgID, crypto.Keccak256Hash(keys[0].PubBytes),
+			keys[1].Spec.AlgID, crypto.Keccak256Hash(keys[1].PubBytes),
+			lockHybrid, userSalt,
+		)
 	}
-	if merged.payerECDSAAccount == "" {
-		merged.payerECDSAAccount = f.sponsorECDSAAccount
+	predictedAddr = PredictCreate2Address(factoryAddr, fSalt, initCodeHash)
+	digest := InitDigest(chainID, predictedAddr, bundleHash, isHybrid && lockHybrid, 0, deadline)
+	pops, sigErr := signDigestWithKeys(signFn, keys, digest, CtxInit)
+	if sigErr != nil {
+		return common.Address{}, common.Hash{}, nil, "", sigErr
 	}
-	if merged.payerECDSAPasswordFile == "" {
-		merged.payerECDSAPasswordFile = f.sponsorECDSAPasswordFile
+
+	if !isHybrid {
+		calldata, err = factoryABI.Pack("deploySingle", keys[0].Spec.AlgID, keys[0].PubBytes, deadline, pops[0], userSalt)
+	} else {
+		calldata, err = factoryABI.Pack(
+			"deployHybrid",
+			keys[0].Spec.AlgID, keys[0].PubBytes,
+			keys[1].Spec.AlgID, keys[1].PubBytes,
+			lockHybrid, deadline,
+			pops[0], pops[1],
+			userSalt,
+		)
 	}
-	if merged.payerPQAccount == "" {
-		merged.payerPQAccount = f.sponsorPQAccount
+	if err != nil {
+		return common.Address{}, common.Hash{}, nil, "", output.NewError(output.SerializationError, "failed to pack factory deploy calldata", err)
 	}
-	if merged.payerPQKeyfile == "" {
-		merged.payerPQKeyfile = f.sponsorPQKeyfile
-	}
-	if merged.payerPQSecondaryKeyfile == "" {
-		merged.payerPQSecondaryKeyfile = f.sponsorPQSecondaryKey
-	}
-	if merged.payerPQPasswordFile == "" {
-		merged.payerPQPasswordFile = f.sponsorPQPasswordFile
-	}
-	if merged.payerPQSecondaryPasswFile == "" {
-		merged.payerPQSecondaryPasswFile = f.sponsorPQSecondaryPassw
-	}
-	return merged
+	return predictedAddr, bundleHash, calldata, opName, nil
 }
 
 func runCreate(cmd *cobra.Command, opts cmdOptions, endpointFlag string, f createFlags) error {
-	if !common.IsHexAddress(f.factory) {
-		return output.NewError(output.AddressError, fmt.Sprintf("invalid --factory address %q", f.factory), nil)
-	}
-	factoryAddr := common.HexToAddress(f.factory)
-	initHashBytes, err := decodeHexBytes(f.initCodeHash)
-	if err != nil || len(initHashBytes) != common.HashLength {
-		return output.NewError(output.ValidationError, fmt.Sprintf("invalid --init-code-hash %q", f.initCodeHash), err)
-	}
-	initCodeHash := common.BytesToHash(initHashBytes)
-	userSalt, err := ParseUserSalt(f.salt)
+	factoryAddr, initCodeHash, userSalt, err := parseFactoryAndSalt(f.factory, f.initCodeHash, f.salt)
 	if err != nil {
-		return output.NewError(output.ValidationError, err.Error(), nil)
+		return err
 	}
+	keys, isHybrid, cleanupKeys, err := unlockPQKeyBundle(f.keys, cmd.ErrOrStderr(), opts.promptFn)
+	if err != nil {
+		return err
+	}
+	defer cleanupKeys()
 
-	isSingle := f.keyfile != ""
-	isHybrid := f.primaryKeyfile != "" || f.secondaryKeyfile != ""
-	if isSingle && isHybrid {
-		return output.NewError(output.FlagError, "specify either --keyfile (single-key) or --primary-keyfile + --secondary-keyfile (2-of-2 hybrid)", nil)
-	}
-	if !isSingle && !isHybrid {
-		return output.NewError(output.FlagError, "specify --keyfile (single-key) or --primary-keyfile + --secondary-keyfile (2-of-2 hybrid)", nil)
-	}
-	if isSingle && f.lockHybrid {
-		return output.NewError(output.FlagError, "--lock-hybrid is only valid for 2-of-2 hybrid accounts", nil)
-	}
-	if isHybrid && (f.primaryKeyfile == "" || f.secondaryKeyfile == "") {
-		return output.NewError(output.FlagError, "both --primary-keyfile and --secondary-keyfile are required for 2-of-2 hybrid accounts", nil)
-	}
-
-	sponsorFlags := mergeCreateSponsorFlags(f)
-	hasSponsor := sponsorFlags.hasExternalPayer()
-	if !f.common.offline && !hasSponsor {
-		return output.NewError(
-			output.FlagError,
-			"online create requires a sponsor (--sponsor-ecdsa-key / --payer-ecdsa-key or --sponsor-pq-account / --payer-pq-account); pass --offline to emit factory calldata only",
-			nil,
-		)
-	}
-	if f.common.offline && f.deadlineBlock == 0 {
-		return output.NewError(output.FlagError, "--deadline-block is required in --offline mode", nil)
-	}
-
-	ctx := cmd.Context()
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	var client *rpcClient
-	if !f.common.offline {
-		client, err = newRPCClient(endpointFlag, opts.httpClient)
-		if err != nil {
-			return err
-		}
-	}
-
-	// Unlock sponsor (if provided) so we know sponsorAddr for nonce resolution.
-	var sponsorAuth *FrameAuthSpec
-	cleanupSponsor := func() {}
-	if hasSponsor {
-		if !common.IsHexAddress(f.common.adapter) {
-			return output.NewError(output.AddressError, fmt.Sprintf("invalid --adapter address %q", f.common.adapter), nil)
-		}
-		sponsorAuth, cleanupSponsor, err = unlockExternalPayer(
-			sponsorFlags,
-			common.HexToAddress(f.common.adapter),
-			f.common.proofGas,
-			f.common.verifyGas,
-			cmd.ErrOrStderr(),
-			opts.promptFn,
-		)
-		if err != nil {
-			return err
-		}
+	sec, cleanupSponsor, err := prepareSponsoredExecution(cmd, opts, endpointFlag, f.sponsor, f.common, f.deadlineBlock, f.deadlineBlocks)
+	if err != nil {
+		return err
 	}
 	defer cleanupSponsor()
 
-	var sponsorAddr common.Address
-	if sponsorAuth != nil {
-		sponsorAddr = sponsorAuth.Addr
-	}
-
-	cp, err := resolveChainParams(
-		ctx, cmd, client, f.common,
-		sponsorAddr,
-		sponsorAuth != nil,
-		!f.common.offline && f.deadlineBlock == 0,
-		false,
+	predictedAddr, bundleHash, factoryData, opName, err := buildFactoryDeployCalldata(
+		opts.signFn, keys, isHybrid, f.keys.lockHybrid,
+		factoryAddr, initCodeHash, userSalt,
+		sec.chainParams.ChainID, sec.deadline,
 	)
 	if err != nil {
 		return err
 	}
-	deadline := f.deadlineBlock
-	if deadline == 0 {
-		deadline = cp.CurrentBlock + f.deadlineBlocks
-	}
-
-	factoryABI := pq.IoTeXPQAccountFactoryABI()
-	var (
-		predictedAddr common.Address
-		bundleHash    common.Hash
-		factoryData   []byte
-		opName        string
-	)
-
-	if isSingle {
-		opName = "create_single"
-		k, unlockErr := unlockPQKeyFile(f.keyfile, f.passwordFile, "", "new PQ account key", cmd.ErrOrStderr(), opts.promptFn)
-		if unlockErr != nil {
-			return unlockErr
-		}
-		defer k.Close()
-
-		pkHash := crypto.Keccak256Hash(k.PubBytes)
-		fSalt := SingleFactorySalt(k.Spec.AlgID, pkHash, userSalt)
-		predictedAddr = PredictCreate2Address(factoryAddr, fSalt, initCodeHash)
-		bundleHash = SingleBundleHash(k.Spec.AlgID, pkHash)
-		digest := InitDigest(cp.ChainID, predictedAddr, bundleHash, false, 0, deadline)
-		popSig, sigErr := signAndVerify(opts.signFn, k.Spec, k.PrivBytes, k.PubBytes, digest.Bytes(), []byte(CtxInit))
-		if sigErr != nil {
-			return output.NewError(output.CryptoError, sigErr.Error(), nil)
-		}
-		factoryData, err = factoryABI.Pack("deploySingle", k.Spec.AlgID, k.PubBytes, deadline, popSig, userSalt)
-		if err != nil {
-			return output.NewError(output.SerializationError, "failed to pack deploySingle calldata", err)
-		}
-	} else {
-		opName = "create_hybrid"
-		k1, err1 := unlockPQKeyFile(f.primaryKeyfile, f.primaryPasswordFile, f.passwordFile, "new primary PQ key", cmd.ErrOrStderr(), opts.promptFn)
-		if err1 != nil {
-			return err1
-		}
-		defer k1.Close()
-		if !IsHybridLatticeScheme(k1.Spec.AlgID) {
-			return output.NewError(output.ValidationError, fmt.Sprintf("primary hybrid key must be ML-DSA-65 or ML-DSA-87, got %s", k1.Spec.Name), nil)
-		}
-
-		k2, err2 := unlockPQKeyFile(f.secondaryKeyfile, f.secondaryPasswordFile, f.passwordFile, "new secondary anchor PQ key", cmd.ErrOrStderr(), opts.promptFn)
-		if err2 != nil {
-			return err2
-		}
-		defer k2.Close()
-		if !IsRotatableHashAnchor(k2.Spec.AlgID) {
-			return output.NewError(output.ValidationError, fmt.Sprintf("secondary hybrid anchor must be SLH-DSA-SHA2-192s, got %s", k2.Spec.Name), nil)
-		}
-
-		pkHash1 := crypto.Keccak256Hash(k1.PubBytes)
-		pkHash2 := crypto.Keccak256Hash(k2.PubBytes)
-		fSalt := HybridFactorySalt(k1.Spec.AlgID, pkHash1, k2.Spec.AlgID, pkHash2, f.lockHybrid, userSalt)
-		predictedAddr = PredictCreate2Address(factoryAddr, fSalt, initCodeHash)
-		bundleHash = BundleHash(k1.Spec.AlgID, pkHash1, k2.Spec.AlgID, pkHash2)
-		digest := InitDigest(cp.ChainID, predictedAddr, bundleHash, f.lockHybrid, 0, deadline)
-
-		pop1, sigErr1 := signAndVerify(opts.signFn, k1.Spec, k1.PrivBytes, k1.PubBytes, digest.Bytes(), []byte(CtxInit))
-		if sigErr1 != nil {
-			return output.NewError(output.CryptoError, sigErr1.Error(), nil)
-		}
-		pop2, sigErr2 := signAndVerify(opts.signFn, k2.Spec, k2.PrivBytes, k2.PubBytes, digest.Bytes(), []byte(CtxInit))
-		if sigErr2 != nil {
-			return output.NewError(output.CryptoError, sigErr2.Error(), nil)
-		}
-		factoryData, err = factoryABI.Pack(
-			"deployHybrid",
-			k1.Spec.AlgID, k1.PubBytes,
-			k2.Spec.AlgID, k2.PubBytes,
-			f.lockHybrid, deadline,
-			pop1, pop2,
-			userSalt,
-		)
-		if err != nil {
-			return output.NewError(output.SerializationError, "failed to pack deployHybrid calldata", err)
-		}
-	}
-
 	predIo, err := address.FromBytes(predictedAddr.Bytes())
 	if err != nil {
 		return output.NewError(output.AddressError, "failed to convert predicted address", err)
 	}
+
 	zeroNonce := uint64(0)
 	res := &txSubmissionResult{
 		Operation:     opName,
-		ChainID:       cp.ChainID,
+		ChainID:       sec.chainParams.ChainID,
 		Account:       predictedAddr.Hex(),
 		IoAddress:     predIo.String(),
 		KeyNonce:      &zeroNonce,
-		DeadlineBlock: &deadline,
+		DeadlineBlock: &sec.deadline,
 		BundleHash:    bundleHash.Hex(),
-		Target:        factoryAddr.Hex(),
-		Calldata:      "0x" + hex.EncodeToString(factoryData),
 	}
-
-	if sponsorAuth == nil {
-		res.TxType = "calldata_only"
-		return finalizeAndBroadcastOrPrint(ctx, cmd, opts, client, f.common, nil, res)
-	}
-
-	res.Sender = sponsorAuth.Addr.Hex()
-	res.Payer = sponsorAuth.Addr.Hex()
-	res.Nonce = &cp.Nonce
-
-	if sponsorAuth.ECDSAKey != nil && f.sponsorTxType == "0x02" {
-		gasLim := f.gasLimit
-		if f.common.execGas > 0 {
-			gasLim = f.common.execGas
-		}
-		ethTx, rawBytes, signErr := BuildAndSignEIP1559Tx(
-			cp.ChainID,
-			cp.Nonce,
-			factoryAddr,
-			big.NewInt(0),
-			gasLim,
-			cp.MaxFeePerGas,
-			cp.MaxPriorityFeePerGas,
-			factoryData,
-			sponsorAuth.ECDSAKey,
-		)
-		if signErr != nil {
-			return output.NewError(output.CryptoError, signErr.Error(), nil)
-		}
-		res.TxType = "0x02"
-		res.TxHash = ethTx.Hash().Hex()
-		return finalizeAndBroadcastOrPrint(ctx, cmd, opts, client, f.common, rawBytes, res)
-	}
-	if sponsorAuth.ECDSAKey != nil && f.sponsorTxType != "0x06" {
-		return output.NewError(output.FlagError, fmt.Sprintf("invalid --sponsor-tx-type %q (expected 0x06 or 0x02)", f.sponsorTxType), nil)
-	}
-
-	execGas := f.common.execGas
-	if execGas == 0 {
-		execGas = 5_000_000
-	}
-	ethTx, rawBytes, sigHash, frameErr := BuildAndSignFrameTx(FrameTxBuildRequest{
-		ChainID: cp.ChainID,
-		Nonce:   cp.Nonce,
-		Sender:  *sponsorAuth,
-		Calls: []SenderCallSpec{
-			{
-				Target: &factoryAddr,
-				Value:  big.NewInt(0),
-				Data:   factoryData,
-				Gas:    execGas,
-			},
-		},
-		MaxFee:               cp.MaxFee,
-		MaxFeePerGas:         cp.MaxFeePerGas,
-		MaxPriorityFeePerGas: cp.MaxPriorityFeePerGas,
-		SignFn:               opts.signFn,
-	})
-	if frameErr != nil {
-		return output.NewError(output.CryptoError, frameErr.Error(), nil)
-	}
-	res.TxType = "0x06"
-	res.TxHash = ethTx.Hash().Hex()
-	res.SigHash = sigHash.Hex()
-	return finalizeAndBroadcastOrPrint(ctx, cmd, opts, client, f.common, rawBytes, res)
+	return submitSponsoredCall(cmd, opts, sec, f.sponsor, f.common, factoryAddr, factoryData, 5_000_000, res)
 }

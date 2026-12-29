@@ -9,7 +9,6 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
-	"io"
 	"math/big"
 	"strings"
 	"time"
@@ -27,12 +26,7 @@ type sendFlags struct {
 	sender  string
 	account string
 
-	keyfile               string
-	passwordFile          string
-	primaryKeyfile        string
-	primaryPasswordFile   string
-	secondaryKeyfile      string
-	secondaryPasswordFile string
+	keys pqKeyBundleInput
 
 	to       string
 	value    string
@@ -51,6 +45,7 @@ type sendFlags struct {
 
 func newSendCmd(opts cmdOptions, getEndpoint func() string) *cobra.Command {
 	var f sendFlags
+	f.keys.roleLabel = "sender"
 
 	cmd := &cobra.Command{
 		Use:   "send --from <pq-account> (--keyfile <kf> | --primary-keyfile <kf1> --secondary-keyfile <kf2>) (--to <recipient> [--value <iotx>] [--data <0x...>] | --call <to:wei:0x...>)",
@@ -68,12 +63,7 @@ func newSendCmd(opts cmdOptions, getEndpoint func() string) *cobra.Command {
 	cmd.Flags().StringVar(&f.sender, "sender", "", "alias of --from")
 	cmd.Flags().StringVar(&f.account, "account", "", "alias of --from")
 
-	cmd.Flags().StringVar(&f.keyfile, "keyfile", "", "path to sender single-key ioctl pqkey JSON keyfile")
-	cmd.Flags().StringVar(&f.passwordFile, "password-file", "", "password file for --keyfile (or fallback for --primary-keyfile / --secondary-keyfile)")
-	cmd.Flags().StringVar(&f.primaryKeyfile, "primary-keyfile", "", "path to sender 2-of-2 hybrid primary lattice keyfile")
-	cmd.Flags().StringVar(&f.primaryPasswordFile, "primary-password-file", "", "password file for --primary-keyfile")
-	cmd.Flags().StringVar(&f.secondaryKeyfile, "secondary-keyfile", "", "path to sender 2-of-2 hybrid secondary Core Hash Anchor keyfile")
-	cmd.Flags().StringVar(&f.secondaryPasswordFile, "secondary-password-file", "", "password file for --secondary-keyfile")
+	registerTargetKeyBundleFlags(cmd, &f.keys)
 
 	cmd.Flags().StringVar(&f.to, "to", "", "target address (0x..., io1..., alias, or 'self')")
 	cmd.Flags().StringVar(&f.value, "value", "", "native IOTX transfer amount (e.g. 1.5)")
@@ -104,54 +94,9 @@ func resolveSenderAddressFlags(a, b, c string) (string, error) {
 		chosen = trimmed
 	}
 	if chosen == "" {
-		return "", output.NewError(output.FlagError, "sender PQ account address is required (--from <0x-or-io-address>)", nil)
+		return "", output.NewError(output.FlagError, "PQ account address is required (--account / --from <0x-or-io-address>)", nil)
 	}
 	return chosen, nil
-}
-
-func unlockSenderPQKeys(
-	singleKeyfile, singlePasswordFile string,
-	primaryKeyfile, primaryPasswordFile string,
-	secondaryKeyfile, secondaryPasswordFile string,
-	errOut io.Writer,
-	promptFn func() (string, error),
-) ([]*unlockedPQKey, func(), error) {
-	isSingle := singleKeyfile != ""
-	isHybrid := primaryKeyfile != "" || secondaryKeyfile != ""
-	if isSingle && isHybrid {
-		return nil, nil, output.NewError(output.FlagError, "specify either --keyfile (single-key) or --primary-keyfile + --secondary-keyfile (2-of-2 hybrid)", nil)
-	}
-	if !isSingle && !isHybrid {
-		return nil, nil, output.NewError(output.FlagError, "specify --keyfile (single-key) or --primary-keyfile + --secondary-keyfile (2-of-2 hybrid)", nil)
-	}
-	if isHybrid && (primaryKeyfile == "" || secondaryKeyfile == "") {
-		return nil, nil, output.NewError(output.FlagError, "both --primary-keyfile and --secondary-keyfile are required for 2-of-2 hybrid authentication", nil)
-	}
-
-	if isSingle {
-		k, err := unlockPQKeyFile(singleKeyfile, singlePasswordFile, "", "sender PQ key", errOut, promptFn)
-		if err != nil {
-			return nil, nil, err
-		}
-		return []*unlockedPQKey{k}, func() { k.Close() }, nil
-	}
-
-	k1, err1 := unlockPQKeyFile(primaryKeyfile, primaryPasswordFile, singlePasswordFile, "sender primary PQ key", errOut, promptFn)
-	if err1 != nil {
-		return nil, nil, err1
-	}
-	k2, err2 := unlockPQKeyFile(secondaryKeyfile, secondaryPasswordFile, singlePasswordFile, "sender secondary anchor PQ key", errOut, promptFn)
-	if err2 != nil {
-		k1.Close()
-		return nil, nil, err2
-	}
-	keys := []*unlockedPQKey{k1, k2}
-	cleanup := func() {
-		for _, k := range keys {
-			k.Close()
-		}
-	}
-	return keys, cleanup, nil
 }
 
 func verifyKeysMatchOnChainConfig(senderAddr common.Address, keys []*unlockedPQKey, cfg *OnChainPQConfig) error {
@@ -161,19 +106,10 @@ func verifyKeysMatchOnChainConfig(senderAddr common.Address, keys []*unlockedPQK
 	if !cfg.Initialized {
 		return output.NewError(output.ValidationError, fmt.Sprintf("PQ account %s is not initialized on-chain", senderAddr.Hex()), nil)
 	}
-	if cfg.IsHybrid && len(keys) != 2 {
+	if cfg.IsHybrid != (len(keys) == 2) {
 		return output.NewError(
 			output.ValidationError,
-			fmt.Sprintf("account %s is a 2-of-2 hybrid PQ account (%s + %s); provide both --primary-keyfile and --secondary-keyfile",
-				senderAddr.Hex(), cfg.PrimaryScheme, cfg.SecondaryScheme),
-			nil,
-		)
-	}
-	if !cfg.IsHybrid && len(keys) != 1 {
-		return output.NewError(
-			output.ValidationError,
-			fmt.Sprintf("account %s is a single-key PQ account (%s); provide --keyfile instead of hybrid keyfiles",
-				senderAddr.Hex(), cfg.PrimaryScheme),
+			fmt.Sprintf("key bundle arity mismatch for %s (on-chain isHybrid=%t, provided %d key(s))", senderAddr.Hex(), cfg.IsHybrid, len(keys)),
 			nil,
 		)
 	}
@@ -200,25 +136,33 @@ func verifyKeysMatchOnChainConfig(senderAddr common.Address, keys []*unlockedPQK
 	return nil
 }
 
-func parseSenderCallFlag(raw string, senderAddr common.Address, defaultExecGas uint64) (SenderCallSpec, error) {
+func resolveCallTarget(rawTo string, senderAddr common.Address) (*common.Address, string, error) {
+	trimmed := strings.TrimSpace(rawTo)
+	if trimmed == "" || strings.EqualFold(trimmed, "self") {
+		return nil, senderAddr.Hex(), nil
+	}
+	toAddr, _, err := resolveIoOrEthAddress(trimmed)
+	if err != nil {
+		return nil, "", err
+	}
+	if toAddr == senderAddr {
+		return nil, senderAddr.Hex(), nil
+	}
+	return &toAddr, toAddr.Hex(), nil
+}
+
+func parseSenderCallFlag(raw string, senderAddr common.Address, defaultExecGas uint64) (SenderCallSpec, string, error) {
 	parts := strings.SplitN(strings.TrimSpace(raw), ":", 3)
 	if len(parts) < 2 {
-		return SenderCallSpec{}, output.NewError(output.FlagError, fmt.Sprintf("invalid --call %q (expected '<to>:<valueWei>:<0xData>')", raw), nil)
+		return SenderCallSpec{}, "", output.NewError(output.FlagError, fmt.Sprintf("invalid --call %q (expected '<to>:<valueWei>:<0xData>')", raw), nil)
 	}
-	var targetPtr *common.Address
-	toPart := strings.TrimSpace(parts[0])
-	if toPart != "" && !strings.EqualFold(toPart, "self") {
-		tAddr, _, addrErr := resolveIoOrEthAddress(toPart)
-		if addrErr != nil {
-			return SenderCallSpec{}, addrErr
-		}
-		if tAddr != senderAddr {
-			targetPtr = &tAddr
-		}
+	targetPtr, targetHex, err := resolveCallTarget(parts[0], senderAddr)
+	if err != nil {
+		return SenderCallSpec{}, "", err
 	}
-	val, valErr := parseWeiQuantity(parts[1], "--call valueWei")
-	if valErr != nil {
-		return SenderCallSpec{}, valErr
+	val, err := parseWeiQuantity(parts[1], "--call valueWei")
+	if err != nil {
+		return SenderCallSpec{}, "", err
 	}
 	if val == nil {
 		val = big.NewInt(0)
@@ -227,16 +171,63 @@ func parseSenderCallFlag(raw string, senderAddr common.Address, defaultExecGas u
 	if len(parts) == 3 {
 		d, dErr := decodeHexBytes(parts[2])
 		if dErr != nil {
-			return SenderCallSpec{}, output.NewError(output.InputError, fmt.Sprintf("invalid --call data hex in %q", raw), dErr)
+			return SenderCallSpec{}, "", output.NewError(output.InputError, fmt.Sprintf("invalid --call data hex in %q", raw), dErr)
 		}
 		data = d
 	}
-	return SenderCallSpec{
-		Target: targetPtr,
-		Value:  val,
-		Data:   data,
-		Gas:    defaultExecGas,
-	}, nil
+	return SenderCallSpec{Target: targetPtr, Value: val, Data: data, Gas: defaultExecGas}, targetHex, nil
+}
+
+func buildSendCallSpecs(f sendFlags, senderAddr common.Address) ([]SenderCallSpec, string, *big.Int, []byte, error) {
+	hasSingleCall := f.to != "" || f.value != "" || f.valueWei != "" || f.data != ""
+	hasMultiCalls := len(f.calls) > 0
+	if hasSingleCall == hasMultiCalls {
+		return nil, "", nil, nil, output.NewError(output.FlagError, "specify either (--to [--value] [--data]) or repeatable --call <to>:<valueWei>:<0xData>", nil)
+	}
+
+	if hasSingleCall {
+		if strings.TrimSpace(f.to) == "" {
+			return nil, "", nil, nil, output.NewError(output.FlagError, "--to is required (use --to self to target the sender PQ account directly)", nil)
+		}
+		val, err := parseValueFlags(f.value, f.valueWei)
+		if err != nil {
+			return nil, "", nil, nil, err
+		}
+		dataBytes, err := decodeHexBytes(f.data)
+		if err != nil {
+			return nil, "", nil, nil, output.NewError(output.InputError, "invalid --data hex", err)
+		}
+		targetPtr, targetHex, err := resolveCallTarget(f.to, senderAddr)
+		if err != nil {
+			return nil, "", nil, nil, err
+		}
+		execGas := f.common.execGas
+		if execGas == 0 {
+			execGas = 100_000
+			if len(dataBytes) > 0 {
+				execGas = 500_000
+			}
+		}
+		return []SenderCallSpec{{Target: targetPtr, Value: val, Data: dataBytes, Gas: execGas}}, targetHex, val, dataBytes, nil
+	}
+
+	calls := make([]SenderCallSpec, 0, len(f.calls))
+	totalValue := big.NewInt(0)
+	var primaryTarget string
+	for _, rawCall := range f.calls {
+		c, targetHex, err := parseSenderCallFlag(rawCall, senderAddr, f.common.execGas)
+		if err != nil {
+			return nil, "", nil, nil, err
+		}
+		if primaryTarget == "" {
+			primaryTarget = targetHex
+		}
+		if c.Value != nil {
+			totalValue.Add(totalValue, c.Value)
+		}
+		calls = append(calls, c)
+	}
+	return calls, primaryTarget, totalValue, nil, nil
 }
 
 func runSend(cmd *cobra.Command, opts cmdOptions, endpointFlag string, f sendFlags) error {
@@ -248,89 +239,12 @@ func runSend(cmd *cobra.Command, opts cmdOptions, endpointFlag string, f sendFla
 	if err != nil {
 		return err
 	}
-
-	hasSingleCall := f.to != "" || f.value != "" || f.valueWei != "" || f.data != ""
-	hasMultiCalls := len(f.calls) > 0
-	if hasSingleCall && hasMultiCalls {
-		return output.NewError(output.FlagError, "specify either (--to / --value / --data) or repeatable --call flags, not both", nil)
-	}
-	if !hasSingleCall && !hasMultiCalls {
-		return output.NewError(output.FlagError, "specify --to (with optional --value / --data) or repeatable --call <to>:<valueWei>:<0xData>", nil)
-	}
-	if hasSingleCall && strings.TrimSpace(f.to) == "" {
-		return output.NewError(output.FlagError, "--to is required (use --to self to target the sender PQ account directly)", nil)
+	calls, primaryTarget, totalValue, primaryData, err := buildSendCallSpecs(f, senderAddr)
+	if err != nil {
+		return err
 	}
 
-	var (
-		calls         []SenderCallSpec
-		primaryTarget string
-		totalValue    = big.NewInt(0)
-		primaryData   []byte
-	)
-
-	if hasSingleCall {
-		val, valErr := parseValueFlags(f.value, f.valueWei)
-		if valErr != nil {
-			return valErr
-		}
-		dataBytes, dataErr := decodeHexBytes(f.data)
-		if dataErr != nil {
-			return output.NewError(output.InputError, "invalid --data hex", dataErr)
-		}
-		var targetPtr *common.Address
-		if strings.EqualFold(strings.TrimSpace(f.to), "self") {
-			primaryTarget = senderAddr.Hex()
-		} else {
-			toAddr, _, toErr := resolveIoOrEthAddress(f.to)
-			if toErr != nil {
-				return toErr
-			}
-			primaryTarget = toAddr.Hex()
-			if toAddr != senderAddr {
-				targetPtr = &toAddr
-			}
-		}
-		execGas := f.common.execGas
-		if execGas == 0 {
-			execGas = 100_000
-			if len(dataBytes) > 0 {
-				execGas = 500_000
-			}
-		}
-		calls = append(calls, SenderCallSpec{
-			Target: targetPtr,
-			Value:  val,
-			Data:   dataBytes,
-			Gas:    execGas,
-		})
-		totalValue.Add(totalValue, val)
-		primaryData = dataBytes
-	} else {
-		for _, rawCall := range f.calls {
-			c, cErr := parseSenderCallFlag(rawCall, senderAddr, f.common.execGas)
-			if cErr != nil {
-				return cErr
-			}
-			if primaryTarget == "" {
-				if c.Target == nil {
-					primaryTarget = senderAddr.Hex()
-				} else {
-					primaryTarget = c.Target.Hex()
-				}
-			}
-			if c.Value != nil {
-				totalValue.Add(totalValue, c.Value)
-			}
-			calls = append(calls, c)
-		}
-	}
-
-	keys, cleanupKeys, err := unlockSenderPQKeys(
-		f.keyfile, f.passwordFile,
-		f.primaryKeyfile, f.primaryPasswordFile,
-		f.secondaryKeyfile, f.secondaryPasswordFile,
-		cmd.ErrOrStderr(), opts.promptFn,
-	)
+	keys, _, cleanupKeys, err := unlockPQKeyBundle(f.keys, cmd.ErrOrStderr(), opts.promptFn)
 	if err != nil {
 		return err
 	}
@@ -347,30 +261,22 @@ func runSend(cmd *cobra.Command, opts cmdOptions, endpointFlag string, f sendFla
 			return err
 		}
 		if !f.skipPreflight {
-			pqCfg, ok, qErr := client.queryPQAccountConfig(ctx, senderAddr)
-			if qErr != nil {
-				return output.NewError(output.NetworkError, "failed to query sender PQ account config", qErr)
+			pqCfg, cfgErr := fetchInitializedPQConfig(ctx, client, senderAddr)
+			if cfgErr != nil {
+				return cfgErr
 			}
-			if !ok {
-				return output.NewError(
-					output.ValidationError,
-					fmt.Sprintf("sender %s does not expose IoTeXPQAccount.getAccountConfig() (pass --skip-preflight to override)", senderAddr.Hex()),
-					nil,
-				)
-			}
-			if matchErr := verifyKeysMatchOnChainConfig(senderAddr, keys, pqCfg); matchErr != nil {
-				return matchErr
+			if err := verifyKeysMatchOnChainConfig(senderAddr, keys, pqCfg); err != nil {
+				return err
 			}
 		}
 	}
 
-	cp, err := resolveChainParams(
-		ctx, cmd, client, f.common,
-		senderAddr,
-		true,
-		false,
-		!f.common.offline && f.ttl > 0,
-	)
+	cp, err := resolveChainParams(ctx, cmd, client, chainParamsQuery{
+		flags:         f.common,
+		senderAddr:    senderAddr,
+		needNonce:     true,
+		needTimestamp: !f.common.offline && f.ttl > 0,
+	})
 	if err != nil {
 		return err
 	}
@@ -379,65 +285,24 @@ func runSend(cmd *cobra.Command, opts cmdOptions, endpointFlag string, f sendFla
 		return err
 	}
 
-	payerAuth, cleanupPayer, err := unlockExternalPayer(
-		f.payer,
-		cp.AdapterAddr,
-		f.common.proofGas,
-		f.common.verifyGas,
-		cmd.ErrOrStderr(),
-		opts.promptFn,
-	)
-	if err != nil {
-		return err
-	}
-	defer cleanupPayer()
-
-	ethTx, rawBytes, sigHash, frameErr := BuildAndSignFrameTx(FrameTxBuildRequest{
-		ChainID: cp.ChainID,
-		Nonce:   cp.Nonce,
-		Sender: FrameAuthSpec{
-			Addr:      senderAddr,
-			PQKeys:    keys,
-			Adapter:   cp.AdapterAddr,
-			ProofGas:  f.common.proofGas,
-			VerifyGas: f.common.verifyGas,
-		},
-		ExternalPayer:        payerAuth,
-		ExpiryUnix:           expiryUnix,
-		Calls:                calls,
-		AtomicCalls:          f.atomic && len(calls) > 1,
-		MaxFee:               cp.MaxFee,
-		MaxFeePerGas:         cp.MaxFeePerGas,
-		MaxPriorityFeePerGas: cp.MaxPriorityFeePerGas,
-		SignFn:               opts.signFn,
-	})
-	if frameErr != nil {
-		return output.NewError(output.CryptoError, frameErr.Error(), nil)
-	}
-
-	payerHex := senderAddr.Hex()
-	if payerAuth != nil {
-		payerHex = payerAuth.Addr.Hex()
-	}
 	res := &txSubmissionResult{
 		Operation: "send",
-		ChainID:   cp.ChainID,
-		Account:   senderAddr.Hex(),
-		IoAddress: senderIo.String(),
-		TxType:    "0x06",
-		TxHash:    ethTx.Hash().Hex(),
-		SigHash:   sigHash.Hex(),
-		Sender:    senderAddr.Hex(),
-		Payer:     payerHex,
-		Nonce:     &cp.Nonce,
 		Target:    primaryTarget,
 		ValueWei:  totalValue.String(),
 	}
 	if len(primaryData) > 0 {
 		res.Calldata = "0x" + hex.EncodeToString(primaryData)
 	}
-	if expiryUnix > 0 {
-		res.ExpiryUnix = &expiryUnix
-	}
-	return finalizeAndBroadcastOrPrint(ctx, cmd, opts, client, f.common, rawBytes, res)
+	return submitSelfAuthenticatedFrameTx(ctx, cmd, opts, client, selfFrameSubmission{
+		accountAddr: senderAddr,
+		accountIo:   senderIo,
+		keys:        keys,
+		payerFlags:  f.payer,
+		commonFlags: f.common,
+		cp:          cp,
+		expiryUnix:  expiryUnix,
+		calls:       calls,
+		atomicCalls: f.atomic && len(calls) > 1,
+		result:      res,
+	})
 }

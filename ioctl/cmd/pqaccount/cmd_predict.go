@@ -126,74 +126,93 @@ func newPredictCmd(_ cmdOptions) *cobra.Command {
 	return cmd
 }
 
-func runPredict(cmd *cobra.Command, f predictFlags) error {
-	if !common.IsHexAddress(f.factory) {
-		return output.NewError(output.AddressError, fmt.Sprintf("invalid --factory address %q", f.factory), nil)
+func resolveSinglePredictSchemeFlag(cmd *cobra.Command, f predictFlags) (string, error) {
+	if !cmd.Flags().Changed("alg") {
+		return f.scheme, nil
 	}
-	factoryAddr := common.HexToAddress(f.factory)
-
-	initHashBytes, err := decodeHexBytes(f.initCodeHash)
-	if err != nil || len(initHashBytes) != common.HashLength {
-		return output.NewError(output.ValidationError, fmt.Sprintf("invalid --init-code-hash %q (expected 32-byte hex)", f.initCodeHash), err)
+	if cmd.Flags().Changed("scheme") && !strings.EqualFold(f.scheme, f.alg) {
+		return "", output.NewError(output.FlagError, "--scheme and --alg do not match", nil)
 	}
-	initCodeHash := common.BytesToHash(initHashBytes)
+	return f.alg, nil
+}
 
-	userSalt, err := ParseUserSalt(f.salt)
+func buildPredictEnvelope(
+	factoryAddr common.Address,
+	initCodeHash, userSalt, factorySalt, bundleHash common.Hash,
+	primSpec AccountSchemeSpec,
+	primPkHash common.Hash,
+	secSpec *AccountSchemeSpec,
+	secPkHash common.Hash,
+	lockHybrid bool,
+) (*predictResult, error) {
+	predAddr := PredictCreate2Address(factoryAddr, factorySalt, initCodeHash)
+	ioAddr, err := address.FromBytes(predAddr.Bytes())
 	if err != nil {
-		return output.NewError(output.ValidationError, err.Error(), nil)
+		return nil, output.NewError(output.AddressError, "failed to convert predicted address", err)
+	}
+	out := &predictResult{
+		Mode:                "single",
+		PredictedAddress:    predAddr.Hex(),
+		IoAddress:           ioAddr.String(),
+		FactoryAddress:      factoryAddr.Hex(),
+		AccountInitCodeHash: initCodeHash.Hex(),
+		UserSalt:            userSalt.Hex(),
+		FactorySalt:         factorySalt.Hex(),
+		BundleHash:          bundleHash.Hex(),
+		PrimaryAlgID:        primSpec.AlgIDHex(),
+		PrimaryScheme:       primSpec.Name,
+		PrimaryPubKeyHash:   primPkHash.Hex(),
+		PrimaryKeyHash:      KeyHashFromPubKeyHash(primSpec.AlgID, primPkHash).Hex(),
+	}
+	if secSpec != nil {
+		out.Mode = "hybrid"
+		out.IsHybrid = true
+		out.IsHybridRequired = lockHybrid
+		out.SecondaryAlgID = secSpec.AlgIDHex()
+		out.SecondaryScheme = secSpec.Name
+		out.SecondaryPubKeyHash = secPkHash.Hex()
+		out.SecondaryKeyHash = KeyHashFromPubKeyHash(secSpec.AlgID, secPkHash).Hex()
+	}
+	return out, nil
+}
+
+func runPredict(cmd *cobra.Command, f predictFlags) error {
+	factoryAddr, initCodeHash, userSalt, err := parseFactoryAndSalt(f.factory, f.initCodeHash, f.salt)
+	if err != nil {
+		return err
 	}
 
 	hasSingle := f.keyfile != "" || f.pubkeyFile != "" || f.pubkeyHex != ""
 	hasHybrid := f.primaryKeyfile != "" || f.primaryPubkeyFile != "" || f.primaryPubkeyHex != "" ||
 		f.secondaryKeyfile != "" || f.secondaryPubkeyFile != "" || f.secondaryPubkeyHex != ""
 
-	if hasSingle && hasHybrid {
-		return output.NewError(output.FlagError, "cannot mix single-key flags (--keyfile/--pubkey-file) with hybrid flags (--primary-*/--secondary-*)", nil)
-	}
-	if !hasSingle && !hasHybrid {
-		return output.NewError(output.FlagError, "specify either single-key (--keyfile or --pubkey-file + --scheme) or 2-of-2 hybrid (--primary-keyfile + --secondary-keyfile)", nil)
+	if hasSingle == hasHybrid {
+		return output.NewError(output.FlagError, "specify either single-key (--keyfile or --pubkey-file + --scheme) or 2-of-2 hybrid (--primary-* + --secondary-*)", nil)
 	}
 
 	if hasSingle {
 		if f.lockHybrid {
 			return output.NewError(output.FlagError, "--lock-hybrid is only valid for 2-of-2 hybrid accounts", nil)
 		}
-		schemeName := f.scheme
-		if cmd.Flags().Changed("alg") {
-			if cmd.Flags().Changed("scheme") && !strings.EqualFold(f.scheme, f.alg) {
-				return output.NewError(output.FlagError, "--scheme and --alg do not match", nil)
-			}
-			schemeName = f.alg
+		schemeName, sErr := resolveSinglePredictSchemeFlag(cmd, f)
+		if sErr != nil {
+			return sErr
 		}
 		spec, pubBytes, keyErr := resolvePublicKeyInput(f.keyfile, f.pubkeyFile, f.pubkeyHex, schemeName)
 		if keyErr != nil {
 			return keyErr
 		}
 		pkHash := crypto.Keccak256Hash(pubBytes)
-		kHash := KeyHashFromPubKeyHash(spec.AlgID, pkHash)
-		bHash := SingleBundleHash(spec.AlgID, pkHash)
-		fSalt := SingleFactorySalt(spec.AlgID, pkHash, userSalt)
-		predAddr := PredictCreate2Address(factoryAddr, fSalt, initCodeHash)
-		ioAddr, addrErr := address.FromBytes(predAddr.Bytes())
-		if addrErr != nil {
-			return output.NewError(output.AddressError, "failed to convert predicted address", addrErr)
+		res, bErr := buildPredictEnvelope(
+			factoryAddr, initCodeHash, userSalt,
+			SingleFactorySalt(spec.AlgID, pkHash, userSalt),
+			SingleBundleHash(spec.AlgID, pkHash),
+			spec, pkHash, nil, common.Hash{}, false,
+		)
+		if bErr != nil {
+			return bErr
 		}
-		return writeFormattedOutput(cmd.OutOrStdout(), &predictResult{
-			Mode:                "single",
-			PredictedAddress:    predAddr.Hex(),
-			IoAddress:           ioAddr.String(),
-			FactoryAddress:      factoryAddr.Hex(),
-			AccountInitCodeHash: initCodeHash.Hex(),
-			UserSalt:            userSalt.Hex(),
-			FactorySalt:         fSalt.Hex(),
-			BundleHash:          bHash.Hex(),
-			IsHybrid:            false,
-			IsHybridRequired:    false,
-			PrimaryAlgID:        spec.AlgIDHex(),
-			PrimaryScheme:       spec.Name,
-			PrimaryPubKeyHash:   pkHash.Hex(),
-			PrimaryKeyHash:      kHash.Hex(),
-		})
+		return writeFormattedOutput(cmd.OutOrStdout(), res)
 	}
 
 	primSpec, primPub, err := resolvePublicKeyInput(f.primaryKeyfile, f.primaryPubkeyFile, f.primaryPubkeyHex, f.primaryScheme)
@@ -201,55 +220,26 @@ func runPredict(cmd *cobra.Command, f predictFlags) error {
 		return err
 	}
 	if !IsHybridLatticeScheme(primSpec.AlgID) {
-		return output.NewError(
-			output.ValidationError,
-			fmt.Sprintf("primary hybrid key must be ML-DSA-65 (0x0002) or ML-DSA-87 (0x0003), got %s (%s)", primSpec.Name, primSpec.AlgIDHex()),
-			nil,
-		)
+		return output.NewError(output.ValidationError, fmt.Sprintf("primary hybrid key must be ML-DSA-65 (0x0002) or ML-DSA-87 (0x0003), got %s (%s)", primSpec.Name, primSpec.AlgIDHex()), nil)
 	}
-
 	secSpec, secPub, err := resolvePublicKeyInput(f.secondaryKeyfile, f.secondaryPubkeyFile, f.secondaryPubkeyHex, f.secondaryScheme)
 	if err != nil {
 		return err
 	}
 	if !IsRotatableHashAnchor(secSpec.AlgID) {
-		return output.NewError(
-			output.ValidationError,
-			fmt.Sprintf("secondary hybrid anchor must be SLH-DSA-SHA2-192s (0x0012), got %s (%s)", secSpec.Name, secSpec.AlgIDHex()),
-			nil,
-		)
+		return output.NewError(output.ValidationError, fmt.Sprintf("secondary hybrid anchor must be SLH-DSA-SHA2-192s (0x0012), got %s (%s)", secSpec.Name, secSpec.AlgIDHex()), nil)
 	}
 
 	pkHash1 := crypto.Keccak256Hash(primPub)
 	pkHash2 := crypto.Keccak256Hash(secPub)
-	kHash1 := KeyHashFromPubKeyHash(primSpec.AlgID, pkHash1)
-	kHash2 := KeyHashFromPubKeyHash(secSpec.AlgID, pkHash2)
-	bHash := BundleHash(primSpec.AlgID, pkHash1, secSpec.AlgID, pkHash2)
-	fSalt := HybridFactorySalt(primSpec.AlgID, pkHash1, secSpec.AlgID, pkHash2, f.lockHybrid, userSalt)
-	predAddr := PredictCreate2Address(factoryAddr, fSalt, initCodeHash)
-	ioAddr, addrErr := address.FromBytes(predAddr.Bytes())
-	if addrErr != nil {
-		return output.NewError(output.AddressError, "failed to convert predicted address", addrErr)
+	res, err := buildPredictEnvelope(
+		factoryAddr, initCodeHash, userSalt,
+		HybridFactorySalt(primSpec.AlgID, pkHash1, secSpec.AlgID, pkHash2, f.lockHybrid, userSalt),
+		BundleHash(primSpec.AlgID, pkHash1, secSpec.AlgID, pkHash2),
+		primSpec, pkHash1, &secSpec, pkHash2, f.lockHybrid,
+	)
+	if err != nil {
+		return err
 	}
-
-	return writeFormattedOutput(cmd.OutOrStdout(), &predictResult{
-		Mode:                "hybrid",
-		PredictedAddress:    predAddr.Hex(),
-		IoAddress:           ioAddr.String(),
-		FactoryAddress:      factoryAddr.Hex(),
-		AccountInitCodeHash: initCodeHash.Hex(),
-		UserSalt:            userSalt.Hex(),
-		FactorySalt:         fSalt.Hex(),
-		BundleHash:          bHash.Hex(),
-		IsHybrid:            true,
-		IsHybridRequired:    f.lockHybrid,
-		PrimaryAlgID:        primSpec.AlgIDHex(),
-		PrimaryScheme:       primSpec.Name,
-		PrimaryPubKeyHash:   pkHash1.Hex(),
-		PrimaryKeyHash:      kHash1.Hex(),
-		SecondaryAlgID:      secSpec.AlgIDHex(),
-		SecondaryScheme:     secSpec.Name,
-		SecondaryPubKeyHash: pkHash2.Hex(),
-		SecondaryKeyHash:    kHash2.Hex(),
-	})
+	return writeFormattedOutput(cmd.OutOrStdout(), res)
 }

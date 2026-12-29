@@ -63,6 +63,39 @@ type infoResult struct {
 	FrameOps            string `json:"frame_ops,omitempty"`
 }
 
+func (m *infoResult) formatPQSection() []string {
+	if m.Initialized == nil {
+		return nil
+	}
+	lines := []string{fmt.Sprintf("  PQ Initialized:       %t", *m.Initialized)}
+	if *m.Initialized {
+		hyb := m.IsHybrid != nil && *m.IsHybrid
+		hybReq := m.IsHybridRequired != nil && *m.IsHybridRequired
+		lines = append(lines,
+			fmt.Sprintf("  Key Nonce:            %d", m.KeyNonce),
+			fmt.Sprintf("  Hybrid Mode:          isHybrid=%t, isHybridRequired=%t", hyb, hybReq),
+			fmt.Sprintf("  Primary Key:          %s (%s)", m.PrimaryScheme, m.PrimaryAlgID),
+			fmt.Sprintf("  Primary PubKeyHash:   %s", m.PrimaryPubKeyHash),
+			fmt.Sprintf("  Primary KeyHash:      %s", m.PrimaryKeyHash),
+		)
+		if hyb {
+			lines = append(lines,
+				fmt.Sprintf("  Secondary Key:        %s (%s)", m.SecondaryScheme, m.SecondaryAlgID),
+				fmt.Sprintf("  Secondary PubKeyHash: %s", m.SecondaryPubKeyHash),
+				fmt.Sprintf("  Secondary KeyHash:    %s", m.SecondaryKeyHash),
+			)
+		}
+		lines = append(lines, fmt.Sprintf("  Bundle Hash:          %s", m.BundleHash))
+	}
+	if m.ProofVerifier != "" {
+		lines = append(lines, fmt.Sprintf("  Proof Verifier:       %s", m.ProofVerifier))
+	}
+	if m.FrameOps != "" {
+		lines = append(lines, fmt.Sprintf("  FrameOps Helper:      %s", m.FrameOps))
+	}
+	return lines
+}
+
 func (m *infoResult) String() string {
 	if output.Format != "" {
 		return output.FormatString(output.Result, m)
@@ -77,50 +110,18 @@ func (m *infoResult) String() string {
 		fmt.Sprintf("  Code Size / Hash:     %d B / %s", m.CodeSize, m.CodeHash),
 	}
 	if m.DelegationTarget != "" {
-		canon := false
-		if m.CanonicalSingleton != nil {
-			canon = *m.CanonicalSingleton
-		}
-		lines = append(lines,
-			fmt.Sprintf("  Delegation Indicator: %s -> %s (%s, canonicalSingleton=%t)",
-				m.DelegationPrefix, m.DelegationTarget, m.DelegationTargetIo, canon),
-		)
+		canon := m.CanonicalSingleton != nil && *m.CanonicalSingleton
+		lines = append(lines, fmt.Sprintf(
+			"  Delegation Indicator: %s -> %s (%s, canonicalSingleton=%t)",
+			m.DelegationPrefix, m.DelegationTarget, m.DelegationTargetIo, canon,
+		))
 	}
-	if m.Initialized != nil {
-		lines = append(lines,
-			fmt.Sprintf("  PQ Initialized:       %t", *m.Initialized),
-		)
-		if *m.Initialized {
-			hyb := m.IsHybrid != nil && *m.IsHybrid
-			hybReq := m.IsHybridRequired != nil && *m.IsHybridRequired
-			lines = append(lines,
-				fmt.Sprintf("  Key Nonce:            %d", m.KeyNonce),
-				fmt.Sprintf("  Hybrid Mode:          isHybrid=%t, isHybridRequired=%t", hyb, hybReq),
-				fmt.Sprintf("  Primary Key:          %s (%s)", m.PrimaryScheme, m.PrimaryAlgID),
-				fmt.Sprintf("  Primary PubKeyHash:   %s", m.PrimaryPubKeyHash),
-				fmt.Sprintf("  Primary KeyHash:      %s", m.PrimaryKeyHash),
-			)
-			if hyb {
-				lines = append(lines,
-					fmt.Sprintf("  Secondary Key:        %s (%s)", m.SecondaryScheme, m.SecondaryAlgID),
-					fmt.Sprintf("  Secondary PubKeyHash: %s", m.SecondaryPubKeyHash),
-					fmt.Sprintf("  Secondary KeyHash:    %s", m.SecondaryKeyHash),
-				)
-			}
-			lines = append(lines, fmt.Sprintf("  Bundle Hash:          %s", m.BundleHash))
-		}
-		if m.ProofVerifier != "" {
-			lines = append(lines, fmt.Sprintf("  Proof Verifier:       %s", m.ProofVerifier))
-		}
-		if m.FrameOps != "" {
-			lines = append(lines, fmt.Sprintf("  FrameOps Helper:      %s", m.FrameOps))
-		}
-	}
+	lines = append(lines, m.formatPQSection()...)
 	return strings.Join(lines, "\n")
 }
 
 func newInfoCmd(opts cmdOptions, getEndpoint func() string) *cobra.Command {
-	cmd := &cobra.Command{
+	return &cobra.Command{
 		Use:   "info <0x-or-io-address>",
 		Short: config.TranslateInLang(_infoCmdShorts, config.UILanguage),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -131,7 +132,54 @@ func newInfoCmd(opts cmdOptions, getEndpoint func() string) *cobra.Command {
 			return handleCmdError(cmd, runInfo(cmd, opts, getEndpoint(), args[0]))
 		},
 	}
-	return cmd
+}
+
+func (m *infoResult) applyOnChainPQConfig(cfg *OnChainPQConfig) {
+	initVal := cfg.Initialized
+	hybVal := cfg.IsHybrid
+	hybReqVal := cfg.IsHybridRequired
+	m.Initialized = &initVal
+	m.IsHybrid = &hybVal
+	m.IsHybridRequired = &hybReqVal
+	m.ProofVerifier = cfg.ProofVerifier
+	m.FrameOps = cfg.FrameOps
+	if !cfg.Initialized {
+		return
+	}
+	m.KeyNonce = cfg.KeyNonce
+	m.PrimaryAlgID = fmt.Sprintf("0x%04x", cfg.PrimaryAlgID)
+	m.PrimaryScheme = cfg.PrimaryScheme
+	m.PrimaryPubKeyHash = cfg.PrimaryPubKeyHash.Hex()
+	m.PrimaryKeyHash = cfg.PrimaryKeyHash.Hex()
+	m.BundleHash = cfg.BundleHash.Hex()
+	if cfg.IsHybrid {
+		m.SecondaryAlgID = fmt.Sprintf("0x%04x", cfg.SecondaryAlgID)
+		m.SecondaryScheme = cfg.SecondaryScheme
+		m.SecondaryPubKeyHash = cfg.SecondaryPubKeyHash.Hex()
+		m.SecondaryKeyHash = cfg.SecondaryKeyHash.Hex()
+	}
+}
+
+func (m *infoResult) inspectDelegatedEOA(ctx context.Context, client *rpcClient, ethAddr common.Address, code []byte, stateName, prefix string) error {
+	m.AccountState = stateName
+	target := common.BytesToAddress(code[3:23])
+	targetIo, _ := address.FromBytes(target.Bytes())
+	isCanon := target == CanonicalSingletonAddr
+	m.DelegationPrefix = prefix
+	m.DelegationTarget = target.Hex()
+	if targetIo != nil {
+		m.DelegationTargetIo = targetIo.String()
+	}
+	m.CanonicalSingleton = &isCanon
+
+	pqCfg, ok, err := client.queryPQAccountConfig(ctx, ethAddr)
+	if err != nil {
+		return output.NewError(output.NetworkError, errQueryOnChainPQConfig, err)
+	}
+	if ok {
+		m.applyOnChainPQConfig(pqCfg)
+	}
+	return nil
 }
 
 func runInfo(cmd *cobra.Command, opts cmdOptions, endpointFlag, rawAddr string) error {
@@ -182,69 +230,17 @@ func runInfo(cmd *cobra.Command, opts cmdOptions, endpointFlag, rawAddr string) 
 		CodeHash:    crypto.Keccak256Hash(code).Hex(),
 	}
 
-	populatePQConfig := func(cfg *OnChainPQConfig) {
-		initVal := cfg.Initialized
-		hybVal := cfg.IsHybrid
-		hybReqVal := cfg.IsHybridRequired
-		res.Initialized = &initVal
-		res.IsHybrid = &hybVal
-		res.IsHybridRequired = &hybReqVal
-		res.ProofVerifier = cfg.ProofVerifier
-		res.FrameOps = cfg.FrameOps
-		if cfg.Initialized {
-			res.KeyNonce = cfg.KeyNonce
-			res.PrimaryAlgID = fmt.Sprintf("0x%04x", cfg.PrimaryAlgID)
-			res.PrimaryScheme = cfg.PrimaryScheme
-			res.PrimaryPubKeyHash = cfg.PrimaryPubKeyHash.Hex()
-			res.PrimaryKeyHash = cfg.PrimaryKeyHash.Hex()
-			res.BundleHash = cfg.BundleHash.Hex()
-			if cfg.IsHybrid {
-				res.SecondaryAlgID = fmt.Sprintf("0x%04x", cfg.SecondaryAlgID)
-				res.SecondaryScheme = cfg.SecondaryScheme
-				res.SecondaryPubKeyHash = cfg.SecondaryPubKeyHash.Hex()
-				res.SecondaryKeyHash = cfg.SecondaryKeyHash.Hex()
-			}
-		}
-	}
-
 	switch {
 	case len(code) == 0:
 		res.AccountState = AccountStateLegacyEOA
-
 	case types.IsEIP7702Delegation(code):
-		res.AccountState = AccountStateEIP7702EOA
-		target := common.BytesToAddress(code[3:23])
-		targetIo, _ := address.FromBytes(target.Bytes())
-		isCanon := target == CanonicalSingletonAddr
-		res.DelegationPrefix = "0xef0100"
-		res.DelegationTarget = target.Hex()
-		if targetIo != nil {
-			res.DelegationTargetIo = targetIo.String()
+		if err := res.inspectDelegatedEOA(ctx, client, ethAddr, code, AccountStateEIP7702EOA, "0xef0100"); err != nil {
+			return err
 		}
-		res.CanonicalSingleton = &isCanon
-		if pqCfg, ok, qErr := client.queryPQAccountConfig(ctx, ethAddr); qErr != nil {
-			return output.NewError(output.NetworkError, "failed to query delegated PQ account config", qErr)
-		} else if ok {
-			populatePQConfig(pqCfg)
-		}
-
 	case types.IsEIP7851Delegation(code):
-		res.AccountState = AccountStatePQLockedEOA
-		target := common.BytesToAddress(code[3:23])
-		targetIo, _ := address.FromBytes(target.Bytes())
-		isCanon := target == CanonicalSingletonAddr
-		res.DelegationPrefix = "0xef0101"
-		res.DelegationTarget = target.Hex()
-		if targetIo != nil {
-			res.DelegationTargetIo = targetIo.String()
+		if err := res.inspectDelegatedEOA(ctx, client, ethAddr, code, AccountStatePQLockedEOA, "0xef0101"); err != nil {
+			return err
 		}
-		res.CanonicalSingleton = &isCanon
-		if pqCfg, ok, qErr := client.queryPQAccountConfig(ctx, ethAddr); qErr != nil {
-			return output.NewError(output.NetworkError, "failed to query locked PQ account config", qErr)
-		} else if ok {
-			populatePQConfig(pqCfg)
-		}
-
 	default:
 		pqCfg, ok, qErr := client.queryPQAccountConfig(ctx, ethAddr)
 		if qErr != nil {
@@ -252,11 +248,10 @@ func runInfo(cmd *cobra.Command, opts cmdOptions, endpointFlag, rawAddr string) 
 		}
 		if ok {
 			res.AccountState = AccountStateNativePQContract
-			populatePQConfig(pqCfg)
+			res.applyOnChainPQConfig(pqCfg)
 		} else {
 			res.AccountState = AccountStateOtherContract
 		}
 	}
-
 	return writeFormattedOutput(cmd.OutOrStdout(), res)
 }

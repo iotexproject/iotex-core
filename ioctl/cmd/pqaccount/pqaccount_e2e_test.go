@@ -177,61 +177,42 @@ func startAtlanticE2EHarness(t *testing.T) *atlanticE2EHarness {
 	cfg.Chain.ID = 1
 	cfg.Chain.EVMNetworkID = 4689
 	cfg.Chain.ProducerPrivKey = identityset.PrivateKey(0).HexString()
-	cfg.Chain.ChainDBPath = filepath.Join(dir, "chain.db")
-	cfg.Chain.TrieDBPath = filepath.Join(dir, "trie.db")
 	cfg.Chain.TrieDBPatchFile = ""
-	cfg.Chain.IndexDBPath = filepath.Join(dir, "index.db")
-	cfg.Chain.BloomfilterIndexDBPath = filepath.Join(dir, "bloom.db")
-	cfg.Chain.CandidateIndexDBPath = filepath.Join(dir, "cand.db")
-	cfg.Chain.StakingIndexDBPath = filepath.Join(dir, "staking.db")
-	cfg.Chain.ContractStakingIndexDBPath = filepath.Join(dir, "cstaking.db")
-	cfg.Chain.SGDIndexDBPath = filepath.Join(dir, "sgd.db")
-	cfg.Chain.BlobStoreDBPath = filepath.Join(dir, "blob.db")
+	cfg.Chain.EnableAsyncIndexWrite = false
 	cfg.ActPool.MinGasPriceStr = "0"
 	cfg.ActPool.Store = nil
-	cfg.Chain.EnableAsyncIndexWrite = false
 	cfg.Plugins[config.GatewayPlugin] = true
-	// Set non-zero HTTPPort so cs.NewAPIServer builds CoreService (we serve HTTP via httptest.NewServer).
-	cfg.API.GRPCPort = 0
-	cfg.API.WebSocketPort = 0
-	cfg.API.HTTPPort = 1
+	cfg.API.GRPCPort, cfg.API.WebSocketPort, cfg.API.HTTPPort = 0, 0, 1
+
+	for name, ptr := range map[string]*string{
+		"chain.db": &cfg.Chain.ChainDBPath, "trie.db": &cfg.Chain.TrieDBPath,
+		"index.db": &cfg.Chain.IndexDBPath, "bloom.db": &cfg.Chain.BloomfilterIndexDBPath,
+		"cand.db": &cfg.Chain.CandidateIndexDBPath, "staking.db": &cfg.Chain.StakingIndexDBPath,
+		"cstaking.db": &cfg.Chain.ContractStakingIndexDBPath, "sgd.db": &cfg.Chain.SGDIndexDBPath,
+		"blob.db": &cfg.Chain.BlobStoreDBPath,
+	} {
+		*ptr = filepath.Join(dir, name)
+	}
 
 	g := genesis.TestDefault()
-	g.PacificBlockHeight = 0
-	g.AleutianBlockHeight = 0
-	g.BeringBlockHeight = 0
-	g.CookBlockHeight = 0
-	g.DardanellesBlockHeight = 0
-	g.DaytonaBlockHeight = 0
-	g.EasterBlockHeight = 0
-	g.FairbankBlockHeight = 0
-	g.FbkMigrationBlockHeight = 0
-	g.GreenlandBlockHeight = 0
-	g.HawaiiBlockHeight = 0
-	g.IcelandBlockHeight = 0
-	g.JutlandBlockHeight = 0
-	g.KamchatkaBlockHeight = 0
-	g.LordHoweBlockHeight = 0
-	g.MidwayBlockHeight = 0
-	g.NewfoundlandBlockHeight = 0
-	g.OkhotskBlockHeight = 0
-	g.PalauBlockHeight = 0
-	g.QuebecBlockHeight = 0
-	g.RedseaBlockHeight = 0
-	g.SumatraBlockHeight = 0
-	g.TsunamiBlockHeight = 0
-	g.UpernavikBlockHeight = 0
-	g.VanuatuBlockHeight = 1
-	g.WakeBlockHeight = 1
-	g.XinguBlockHeight = 1
-	g.XinguBetaBlockHeight = 1
-	g.YapBlockHeight = 1
-	g.YapBetaBlockHeight = 1
-	g.ZanzibarBlockHeight = math.MaxUint64
-	g.ZanzibarBetaBlockHeight = math.MaxUint64
-	g.ZanzibarGammaBlockHeight = math.MaxUint64
+	for _, h := range []*uint64{
+		&g.PacificBlockHeight, &g.AleutianBlockHeight, &g.BeringBlockHeight, &g.CookBlockHeight,
+		&g.DardanellesBlockHeight, &g.DaytonaBlockHeight, &g.EasterBlockHeight, &g.FairbankBlockHeight,
+		&g.FbkMigrationBlockHeight, &g.GreenlandBlockHeight, &g.HawaiiBlockHeight, &g.IcelandBlockHeight,
+		&g.JutlandBlockHeight, &g.KamchatkaBlockHeight, &g.LordHoweBlockHeight, &g.MidwayBlockHeight,
+		&g.NewfoundlandBlockHeight, &g.OkhotskBlockHeight, &g.PalauBlockHeight, &g.QuebecBlockHeight,
+		&g.RedseaBlockHeight, &g.SumatraBlockHeight, &g.TsunamiBlockHeight, &g.UpernavikBlockHeight,
+	} {
+		*h = 0
+	}
+	for _, h := range []*uint64{
+		&g.VanuatuBlockHeight, &g.WakeBlockHeight, &g.XinguBlockHeight,
+		&g.XinguBetaBlockHeight, &g.YapBlockHeight, &g.YapBetaBlockHeight,
+	} {
+		*h = 1
+	}
+	g.ZanzibarBlockHeight, g.ZanzibarBetaBlockHeight, g.ZanzibarGammaBlockHeight = math.MaxUint64, math.MaxUint64, math.MaxUint64
 	g.AtlanticBlockHeight = 2
-	// Fund sponsor account with 1,000,000 IOTX.
 	g.InitBalanceMap[funderIo.String()] = "1000000000000000000000000"
 	cfg.Genesis = g
 

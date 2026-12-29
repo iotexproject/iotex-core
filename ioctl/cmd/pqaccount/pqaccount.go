@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/iotexproject/iotex-address/address"
 	"github.com/spf13/cobra"
 
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/pqkey"
@@ -66,6 +68,10 @@ var (
 const (
 	defaultDeadlineBlocks = uint64(1000)
 	defaultWaitTimeout    = 30 * time.Second
+
+	flagPasswordFile        = "password-file"
+	usageAliasOfAccount     = "alias of --account"
+	errQueryOnChainPQConfig = "failed to query on-chain PQ account config"
 )
 
 // PQAccountCmd represents the top-level `ioctl pqaccount` command.
@@ -94,7 +100,7 @@ func newPQAccountCmdWithOptions(opts cmdOptions) *cobra.Command {
 		Short: config.TranslateInLang(_pqaccountCmdShorts, config.UILanguage),
 	}
 	root.PersistentFlags().StringVar(&endpoint, "endpoint", "",
-		"Ethereum/IoTeX Web3 JSON-RPC HTTP(S) endpoint (defaults to ioctl config or Mainnet Babel RPC)")
+		"Ethereum/IoTeX Web3 JSON-RPC HTTPS endpoint (defaults to ioctl config or Mainnet Babel RPC)")
 
 	getEndpoint := func() string { return endpoint }
 
@@ -111,23 +117,27 @@ func newPQAccountCmdWithOptions(opts cmdOptions) *cobra.Command {
 	return root
 }
 
-func handleCmdError(cmd *cobra.Command, err error) error {
-	if err == nil {
-		return nil
+func noopCleanup() {
+	// Intentional no-op cleanup when no optional secret key was unlocked.
+}
+
+func silenceCobraCommandTree(cmd *cobra.Command) {
+	for cur := cmd; cur != nil; cur = cur.Parent() {
+		cur.SilenceErrors = true
+		cur.SilenceUsage = true
 	}
-	if output.Format != "" {
-		cmd.SilenceErrors = true
-		cmd.SilenceUsage = true
-		if root := cmd.Root(); root != nil {
-			root.SilenceErrors = true
-			root.SilenceUsage = true
-		}
-		msg := output.NewError(0, "", err).(output.ErrorMessage)
-		if _, writeErr := fmt.Fprintln(cmd.OutOrStdout(), msg.String()); writeErr != nil {
-			return fmt.Errorf("%w (failed to write formatted error: %w)", err, writeErr)
-		}
+}
+
+func handleCmdError(cmd *cobra.Command, err error) error {
+	if err == nil || output.Format == "" {
 		return err
 	}
+	silenceCobraCommandTree(cmd)
+	msg, ok := err.(output.ErrorMessage)
+	if !ok {
+		msg = output.ErrorMessage{Code: output.UndefinedError, Info: err.Error()}
+	}
+	_ = writeFormattedOutput(cmd.OutOrStdout(), &msg)
 	return err
 }
 
@@ -165,6 +175,44 @@ type txSubmissionResult struct {
 	rawOnly bool
 }
 
+func appendOptionalStringLine(lines []string, label, val string) []string {
+	if val != "" {
+		return append(lines, fmt.Sprintf("  %-15s %s", label+":", val))
+	}
+	return lines
+}
+
+func appendOptionalUint64Line(lines []string, label string, val *uint64) []string {
+	if val != nil {
+		return append(lines, fmt.Sprintf("  %-15s %d", label+":", *val))
+	}
+	return lines
+}
+
+func formatReceiptLines(rcpt *RPCReceipt) []string {
+	if rcpt == nil {
+		return nil
+	}
+	statusLabel := "SUCCESS (0x1)"
+	if rcpt.Status == 0 {
+		statusLabel = "FAILURE (0x0)"
+	}
+	lines := []string{
+		"  Receipt:",
+		fmt.Sprintf("    Status:       %s", statusLabel),
+		fmt.Sprintf("    Block Number: %d", rcpt.BlockNumber),
+		fmt.Sprintf("    Gas Used:     %d", rcpt.GasUsed),
+	}
+	if rcpt.Payer != "" {
+		lines = append(lines, fmt.Sprintf("    Payer:        %s", rcpt.Payer))
+	}
+	for _, fr := range rcpt.FrameReceipts {
+		lines = append(lines, fmt.Sprintf("    Frame[%d]:     status=%s (%d), gasUsed=%d",
+			fr.Index, fr.StatusText, fr.Status, fr.GasUsed))
+	}
+	return lines
+}
+
 func (m *txSubmissionResult) String() string {
 	if output.Format != "" {
 		return output.FormatString(output.Result, m)
@@ -181,67 +229,29 @@ func (m *txSubmissionResult) String() string {
 		fmt.Sprintf("  Account:        %s (%s)", m.Account, m.IoAddress),
 		fmt.Sprintf("  Tx Type:        %s", m.TxType),
 	}
-	if m.Sender != "" {
-		lines = append(lines, fmt.Sprintf("  Sender:         %s", m.Sender))
+	lines = appendOptionalStringLine(lines, "Sender", m.Sender)
+	lines = appendOptionalStringLine(lines, "Payer", m.Payer)
+	lines = appendOptionalUint64Line(lines, "Tx Nonce", m.Nonce)
+	lines = appendOptionalUint64Line(lines, "Key Nonce", m.KeyNonce)
+	lines = appendOptionalUint64Line(lines, "Deadline Block", m.DeadlineBlock)
+	lines = appendOptionalUint64Line(lines, "Expiry (Unix)", m.ExpiryUnix)
+	lines = appendOptionalStringLine(lines, "Bundle Hash", m.BundleHash)
+	lines = appendOptionalStringLine(lines, "Target", m.Target)
+	if m.ValueWei != "0" {
+		lines = appendOptionalStringLine(lines, "Value (wei)", m.ValueWei)
 	}
-	if m.Payer != "" {
-		lines = append(lines, fmt.Sprintf("  Payer:          %s", m.Payer))
-	}
-	if m.Nonce != nil {
-		lines = append(lines, fmt.Sprintf("  Tx Nonce:       %d", *m.Nonce))
-	}
-	if m.KeyNonce != nil {
-		lines = append(lines, fmt.Sprintf("  Key Nonce:      %d", *m.KeyNonce))
-	}
-	if m.DeadlineBlock != nil {
-		lines = append(lines, fmt.Sprintf("  Deadline Block: %d", *m.DeadlineBlock))
-	}
-	if m.ExpiryUnix != nil {
-		lines = append(lines, fmt.Sprintf("  Expiry (Unix):  %d", *m.ExpiryUnix))
-	}
-	if m.BundleHash != "" {
-		lines = append(lines, fmt.Sprintf("  Bundle Hash:    %s", m.BundleHash))
-	}
-	if m.Target != "" {
-		lines = append(lines, fmt.Sprintf("  Target:         %s", m.Target))
-	}
-	if m.ValueWei != "" && m.ValueWei != "0" {
-		lines = append(lines, fmt.Sprintf("  Value (wei):    %s", m.ValueWei))
-	}
-	if m.SigHash != "" {
-		lines = append(lines, fmt.Sprintf("  SigHash:        %s", m.SigHash))
-	}
-	if m.TxHash != "" {
-		lines = append(lines, fmt.Sprintf("  Tx Hash:        %s", m.TxHash))
-	}
+	lines = appendOptionalStringLine(lines, "SigHash", m.SigHash)
+	lines = appendOptionalStringLine(lines, "Tx Hash", m.TxHash)
 	if m.RawTx != "" && m.Mode == "offline" {
-		lines = append(lines, fmt.Sprintf("  Raw Tx:         %s", m.RawTx))
-	} else if m.Calldata != "" && m.RawTx == "" {
-		lines = append(lines, fmt.Sprintf("  Calldata:       %s", m.Calldata))
+		lines = appendOptionalStringLine(lines, "Raw Tx", m.RawTx)
+	} else if m.RawTx == "" {
+		lines = appendOptionalStringLine(lines, "Calldata", m.Calldata)
 	}
-	if m.Receipt != nil {
-		statusLabel := "SUCCESS (0x1)"
-		if m.Receipt.Status == 0 {
-			statusLabel = "FAILURE (0x0)"
-		}
-		lines = append(lines,
-			"  Receipt:",
-			fmt.Sprintf("    Status:       %s", statusLabel),
-			fmt.Sprintf("    Block Number: %d", m.Receipt.BlockNumber),
-			fmt.Sprintf("    Gas Used:     %d", m.Receipt.GasUsed),
-		)
-		if m.Receipt.Payer != "" {
-			lines = append(lines, fmt.Sprintf("    Payer:        %s", m.Receipt.Payer))
-		}
-		for _, fr := range m.Receipt.FrameReceipts {
-			lines = append(lines, fmt.Sprintf("    Frame[%d]:     status=%s (%d), gasUsed=%d",
-				fr.Index, fr.StatusText, fr.Status, fr.GasUsed))
-		}
-	}
+	lines = append(lines, formatReceiptLines(m.Receipt)...)
 	return strings.Join(lines, "\n")
 }
 
-// commonTxFlags groups shared online/offline fee, nonce, expiry, and receipt-wait flags.
+// commonTxFlags groups shared online/offline fee, nonce, gas, and receipt-wait flags.
 type commonTxFlags struct {
 	chainID              uint64
 	nonce                uint64
@@ -310,35 +320,30 @@ func unlockExternalPayer(
 	errOut io.Writer,
 	promptFn func() (string, error),
 ) (*FrameAuthSpec, func(), error) {
-	ecdsaPath := f.payerECDSAKey
-	if ecdsaPath != "" && f.payerECDSAKeyfile != "" && ecdsaPath != f.payerECDSAKeyfile {
-		return nil, nil, output.NewError(output.FlagError, "conflicting --payer-ecdsa-key and --payer-ecdsa-keyfile", nil)
-	}
-	if ecdsaPath == "" {
-		ecdsaPath = f.payerECDSAKeyfile
+	ecdsaPath, err := coalesceNonConflictingFlag(f.payerECDSAKey, f.payerECDSAKeyfile, "--payer-ecdsa-key / --payer-ecdsa-keyfile")
+	if err != nil {
+		return nil, nil, err
 	}
 	hasECDSA := ecdsaPath != "" || f.payerECDSAAccount != ""
 	hasPQ := f.payerPQAccount != "" || f.payerPQKeyfile != "" || f.payerPQSecondaryKeyfile != ""
 	if !hasECDSA && !hasPQ {
-		return nil, func() {}, nil
+		return nil, noopCleanup, nil
 	}
 	if hasECDSA && hasPQ {
 		return nil, nil, output.NewError(output.FlagError, "specify either an ECDSA external payer or a PQ external payer, not both", nil)
 	}
-
 	if hasECDSA {
-		sk, addr, err := loadECDSAPrivateKey(ecdsaPath, f.payerECDSAAccount, f.payerECDSAPasswordFile, "payer", errOut, promptFn)
-		if err != nil {
-			return nil, nil, err
+		sk, addr, loadErr := loadECDSAPrivateKey(ecdsaPath, f.payerECDSAAccount, f.payerECDSAPasswordFile, "payer", errOut, promptFn)
+		if loadErr != nil {
+			return nil, nil, loadErr
 		}
-		cleanup := func() { wipeECDSAPrivateKey(sk) }
 		return &FrameAuthSpec{
 			Addr:      addr,
 			ECDSAKey:  sk,
 			Adapter:   adapterAddr,
 			ProofGas:  proofGas,
 			VerifyGas: verifyGas,
-		}, cleanup, nil
+		}, func() { wipeECDSAPrivateKey(sk) }, nil
 	}
 
 	if f.payerPQAccount == "" || f.payerPQKeyfile == "" {
@@ -361,18 +366,435 @@ func unlockExternalPayer(
 		}
 		keys = append(keys, k2)
 	}
-	cleanup := func() {
-		for _, k := range keys {
-			k.Close()
-		}
-	}
 	return &FrameAuthSpec{
 		Addr:      payerAddr,
 		PQKeys:    keys,
 		Adapter:   adapterAddr,
 		ProofGas:  proofGas,
 		VerifyGas: verifyGas,
+	}, closeKeySliceFunc(keys), nil
+}
+
+func closeKeySliceFunc(keys []*unlockedPQKey) func() {
+	return func() {
+		for _, k := range keys {
+			k.Close()
+		}
+	}
+}
+
+func coalesceNonConflictingFlag(primary, alias, label string) (string, error) {
+	if primary != "" && alias != "" && primary != alias {
+		return "", output.NewError(output.FlagError, "conflicting "+label, nil)
+	}
+	if primary != "" {
+		return primary, nil
+	}
+	return alias, nil
+}
+
+// pqKeyBundleInput describes a single-key or 2-of-2 hybrid PQ keyfile flag group.
+type pqKeyBundleInput struct {
+	singleKeyfile         string
+	singlePasswordFile    string
+	primaryKeyfile        string
+	primaryPasswordFile   string
+	secondaryKeyfile      string
+	secondaryPasswordFile string
+	fallbackPasswordFile  string
+	lockHybrid            bool
+	enforceHybridRoles    bool
+	roleLabel             string
+}
+
+func registerTargetKeyBundleFlags(cmd *cobra.Command, b *pqKeyBundleInput) {
+	cmd.Flags().StringVar(&b.singleKeyfile, "keyfile", "", "path to single-key ioctl pqkey JSON keyfile")
+	cmd.Flags().StringVar(&b.singlePasswordFile, flagPasswordFile, "", "password file for --keyfile (or fallback for --primary-keyfile / --secondary-keyfile)")
+	cmd.Flags().StringVar(&b.primaryKeyfile, "primary-keyfile", "", "path to 2-of-2 hybrid primary lattice (ML-DSA-65/87) keyfile")
+	cmd.Flags().StringVar(&b.primaryPasswordFile, "primary-password-file", "", "password file for --primary-keyfile")
+	cmd.Flags().StringVar(&b.secondaryKeyfile, "secondary-keyfile", "", "path to 2-of-2 hybrid secondary Core Hash Anchor (SLH-DSA-SHA2-192s) keyfile")
+	cmd.Flags().StringVar(&b.secondaryPasswordFile, "secondary-password-file", "", "password file for --secondary-keyfile")
+}
+
+func unlockPQKeyBundle(
+	in pqKeyBundleInput,
+	errOut io.Writer,
+	promptFn func() (string, error),
+) (keys []*unlockedPQKey, isHybrid bool, cleanup func(), err error) {
+	hasSingle := in.singleKeyfile != ""
+	hasHybrid := in.primaryKeyfile != "" || in.secondaryKeyfile != ""
+	if hasSingle && hasHybrid {
+		return nil, false, nil, output.NewError(output.FlagError, "specify either single-key or 2-of-2 hybrid keyfiles, not both", nil)
+	}
+	if !hasSingle && !hasHybrid {
+		return nil, false, nil, output.NewError(output.FlagError, fmt.Sprintf("missing %s PQ keyfile(s)", in.roleLabel), nil)
+	}
+	if hasSingle && in.lockHybrid {
+		return nil, false, nil, output.NewError(output.FlagError, "--lock-hybrid is only valid for 2-of-2 hybrid bundles", nil)
+	}
+	if hasHybrid && (in.primaryKeyfile == "" || in.secondaryKeyfile == "") {
+		return nil, false, nil, output.NewError(output.FlagError, fmt.Sprintf("both primary and secondary keyfiles are required for %s 2-of-2 hybrid bundle", in.roleLabel), nil)
+	}
+
+	fallback := in.fallbackPasswordFile
+	if fallback == "" {
+		fallback = in.singlePasswordFile
+	}
+	if hasSingle {
+		k, uErr := unlockPQKeyFile(in.singleKeyfile, in.singlePasswordFile, fallback, in.roleLabel+" PQ key", errOut, promptFn)
+		if uErr != nil {
+			return nil, false, nil, uErr
+		}
+		return []*unlockedPQKey{k}, false, func() { k.Close() }, nil
+	}
+
+	k1, err1 := unlockPQKeyFile(in.primaryKeyfile, in.primaryPasswordFile, fallback, in.roleLabel+" primary PQ key", errOut, promptFn)
+	if err1 != nil {
+		return nil, false, nil, err1
+	}
+	if in.enforceHybridRoles && !IsHybridLatticeScheme(k1.Spec.AlgID) {
+		k1.Close()
+		return nil, false, nil, output.NewError(output.ValidationError, fmt.Sprintf("primary hybrid key must be ML-DSA-65 or ML-DSA-87, got %s", k1.Spec.Name), nil)
+	}
+	k2, err2 := unlockPQKeyFile(in.secondaryKeyfile, in.secondaryPasswordFile, fallback, in.roleLabel+" secondary anchor PQ key", errOut, promptFn)
+	if err2 != nil {
+		k1.Close()
+		return nil, false, nil, err2
+	}
+	if in.enforceHybridRoles && !IsRotatableHashAnchor(k2.Spec.AlgID) {
+		k1.Close()
+		k2.Close()
+		return nil, false, nil, output.NewError(output.ValidationError, fmt.Sprintf("secondary hybrid anchor must be SLH-DSA-SHA2-192s, got %s", k2.Spec.Name), nil)
+	}
+	pair := []*unlockedPQKey{k1, k2}
+	return pair, true, closeKeySliceFunc(pair), nil
+}
+
+func computeBundleHashForKeys(keys []*unlockedPQKey) common.Hash {
+	if len(keys) == 1 {
+		return SingleBundleHash(keys[0].Spec.AlgID, crypto.Keccak256Hash(keys[0].PubBytes))
+	}
+	return BundleHash(
+		keys[0].Spec.AlgID, crypto.Keccak256Hash(keys[0].PubBytes),
+		keys[1].Spec.AlgID, crypto.Keccak256Hash(keys[1].PubBytes),
+	)
+}
+
+func signDigestWithKeys(signFn pqSignFunc, keys []*unlockedPQKey, digest common.Hash, ctxTag string) ([][]byte, error) {
+	sigs := make([][]byte, len(keys))
+	for i, k := range keys {
+		sig, err := signAndVerify(signFn, k.Spec, k.PrivBytes, k.PubBytes, digest.Bytes(), []byte(ctxTag))
+		if err != nil {
+			return nil, output.NewError(output.CryptoError, err.Error(), nil)
+		}
+		sigs[i] = sig
+	}
+	return sigs, nil
+}
+
+// sponsorFlags groups shared external sponsor CLI flags for sponsor-driven operations (create, recover-anchor).
+type sponsorFlags struct {
+	sponsorECDSAKey          string
+	sponsorECDSAAccount      string
+	sponsorECDSAPasswordFile string
+	sponsorPQAccount         string
+	sponsorPQKeyfile         string
+	sponsorPQSecondaryKey    string
+	sponsorPQPasswordFile    string
+	sponsorPQSecondaryPassw  string
+	gasLimit                 uint64
+	sponsorTxType            string
+	payer                    externalPayerFlags
+}
+
+func registerSponsorFlags(cmd *cobra.Command, f *sponsorFlags, defaultGasLimit uint64) {
+	cmd.Flags().StringVar(&f.sponsorECDSAKey, "sponsor-ecdsa-key", "", "sponsor ECDSA Web3 keystore JSON or 32-byte hex key file")
+	cmd.Flags().StringVar(&f.sponsorECDSAAccount, "sponsor-ecdsa-account", "", "sponsor ECDSA account in local ioctl wallet keystore")
+	cmd.Flags().StringVar(&f.sponsorECDSAPasswordFile, "sponsor-ecdsa-password-file", "", "password file for sponsor ECDSA keystore")
+	cmd.Flags().StringVar(&f.sponsorPQAccount, "sponsor-pq-account", "", "sponsor PQ account address (0x... or io1...)")
+	cmd.Flags().StringVar(&f.sponsorPQKeyfile, "sponsor-pq-keyfile", "", "sponsor PQ primary/single keyfile")
+	cmd.Flags().StringVar(&f.sponsorPQSecondaryKey, "sponsor-pq-secondary-keyfile", "", "sponsor PQ secondary anchor keyfile (for 2-of-2 hybrid sponsor)")
+	cmd.Flags().StringVar(&f.sponsorPQPasswordFile, "sponsor-pq-password-file", "", "password file for sponsor PQ primary/single keyfile")
+	cmd.Flags().StringVar(&f.sponsorPQSecondaryPassw, "sponsor-pq-secondary-password-file", "", "password file for sponsor PQ secondary keyfile")
+	cmd.Flags().Uint64Var(&f.gasLimit, "gas-limit", defaultGasLimit, "EVM gas limit when submitting via --sponsor-tx-type 0x02")
+	cmd.Flags().StringVar(&f.sponsorTxType, "sponsor-tx-type", "0x06", "transaction type when using an ECDSA sponsor (0x06 FrameTx or 0x02 EIP-1559)")
+	registerExternalPayerFlags(cmd, &f.payer)
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+func (f sponsorFlags) mergedPayerFlags() externalPayerFlags {
+	return externalPayerFlags{
+		payerECDSAKey:             firstNonEmpty(f.payer.payerECDSAKey, f.sponsorECDSAKey),
+		payerECDSAKeyfile:         f.payer.payerECDSAKeyfile,
+		payerECDSAAccount:         firstNonEmpty(f.payer.payerECDSAAccount, f.sponsorECDSAAccount),
+		payerECDSAPasswordFile:    firstNonEmpty(f.payer.payerECDSAPasswordFile, f.sponsorECDSAPasswordFile),
+		payerPQAccount:            firstNonEmpty(f.payer.payerPQAccount, f.sponsorPQAccount),
+		payerPQKeyfile:            firstNonEmpty(f.payer.payerPQKeyfile, f.sponsorPQKeyfile),
+		payerPQSecondaryKeyfile:   firstNonEmpty(f.payer.payerPQSecondaryKeyfile, f.sponsorPQSecondaryKey),
+		payerPQPasswordFile:       firstNonEmpty(f.payer.payerPQPasswordFile, f.sponsorPQPasswordFile),
+		payerPQSecondaryPasswFile: firstNonEmpty(f.payer.payerPQSecondaryPasswFile, f.sponsorPQSecondaryPassw),
+	}
+}
+
+type sponsoredExecContext struct {
+	ctx         context.Context
+	client      *rpcClient
+	sponsorAuth *FrameAuthSpec
+	chainParams resolvedChainParams
+	deadline    uint64
+}
+
+func prepareSponsoredExecution(
+	cmd *cobra.Command,
+	opts cmdOptions,
+	endpointFlag string,
+	sp sponsorFlags,
+	commonFlags commonTxFlags,
+	explicitDeadline, deadlineOffset uint64,
+) (*sponsoredExecContext, func(), error) {
+	merged := sp.mergedPayerFlags()
+	hasSponsor := merged.hasExternalPayer()
+	if !commonFlags.offline && !hasSponsor {
+		return nil, nil, output.NewError(
+			output.FlagError,
+			"online submission requires an external sponsor (--sponsor-ecdsa-key / --payer-ecdsa-key or --sponsor-pq-account / --payer-pq-account); pass --offline to emit calldata only",
+			nil,
+		)
+	}
+	if commonFlags.offline && explicitDeadline == 0 {
+		return nil, nil, output.NewError(output.FlagError, "--deadline-block is required in --offline mode", nil)
+	}
+	if !common.IsHexAddress(commonFlags.adapter) {
+		return nil, nil, output.NewError(output.AddressError, fmt.Sprintf("invalid --adapter address %q", commonFlags.adapter), nil)
+	}
+
+	ctx := cmd.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var client *rpcClient
+	if !commonFlags.offline {
+		var cErr error
+		client, cErr = newRPCClient(endpointFlag, opts.httpClient)
+		if cErr != nil {
+			return nil, nil, cErr
+		}
+	}
+
+	var sponsorAuth *FrameAuthSpec
+	cleanup := noopCleanup
+	if hasSponsor {
+		var uErr error
+		sponsorAuth, cleanup, uErr = unlockExternalPayer(
+			merged,
+			common.HexToAddress(commonFlags.adapter),
+			commonFlags.proofGas,
+			commonFlags.verifyGas,
+			cmd.ErrOrStderr(),
+			opts.promptFn,
+		)
+		if uErr != nil {
+			return nil, nil, uErr
+		}
+	}
+
+	var sponsorAddr common.Address
+	if sponsorAuth != nil {
+		sponsorAddr = sponsorAuth.Addr
+	}
+	cp, err := resolveChainParams(ctx, cmd, client, chainParamsQuery{
+		flags:      commonFlags,
+		senderAddr: sponsorAddr,
+		needNonce:  sponsorAuth != nil,
+		needBlock:  !commonFlags.offline && explicitDeadline == 0,
+	})
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	deadline := explicitDeadline
+	if deadline == 0 {
+		deadline = cp.CurrentBlock + deadlineOffset
+	}
+	return &sponsoredExecContext{
+		ctx:         ctx,
+		client:      client,
+		sponsorAuth: sponsorAuth,
+		chainParams: cp,
+		deadline:    deadline,
 	}, cleanup, nil
+}
+
+func submitSponsoredCall(
+	cmd *cobra.Command,
+	opts cmdOptions,
+	sec *sponsoredExecContext,
+	sp sponsorFlags,
+	commonFlags commonTxFlags,
+	targetAddr common.Address,
+	callData []byte,
+	defaultFrameExecGas uint64,
+	res *txSubmissionResult,
+) error {
+	res.Target = targetAddr.Hex()
+	res.Calldata = "0x" + hex.EncodeToString(callData)
+	if sec.sponsorAuth == nil {
+		res.TxType = "calldata_only"
+		return finalizeAndBroadcastOrPrint(sec.ctx, cmd, opts, sec.client, commonFlags, nil, res)
+	}
+
+	res.Sender = sec.sponsorAuth.Addr.Hex()
+	res.Payer = sec.sponsorAuth.Addr.Hex()
+	res.Nonce = &sec.chainParams.Nonce
+
+	if sec.sponsorAuth.ECDSAKey != nil && sp.sponsorTxType == "0x02" {
+		gasLim := sp.gasLimit
+		if commonFlags.execGas > 0 {
+			gasLim = commonFlags.execGas
+		}
+		ethTx, rawBytes, signErr := BuildAndSignEIP1559Tx(EIP1559TxBuildRequest{
+			ChainID:              sec.chainParams.ChainID,
+			Nonce:                sec.chainParams.Nonce,
+			GasLimit:             gasLim,
+			To:                   targetAddr,
+			Value:                big.NewInt(0),
+			MaxFeePerGas:         sec.chainParams.MaxFeePerGas,
+			MaxPriorityFeePerGas: sec.chainParams.MaxPriorityFeePerGas,
+			Data:                 callData,
+			SignerKey:            sec.sponsorAuth.ECDSAKey,
+		})
+		if signErr != nil {
+			return output.NewError(output.CryptoError, signErr.Error(), nil)
+		}
+		res.TxType = "0x02"
+		res.TxHash = ethTx.Hash().Hex()
+		return finalizeAndBroadcastOrPrint(sec.ctx, cmd, opts, sec.client, commonFlags, rawBytes, res)
+	}
+	if sec.sponsorAuth.ECDSAKey != nil && sp.sponsorTxType != "0x06" {
+		return output.NewError(output.FlagError, fmt.Sprintf("invalid --sponsor-tx-type %q (expected 0x06 or 0x02)", sp.sponsorTxType), nil)
+	}
+
+	execGas := commonFlags.execGas
+	if execGas == 0 {
+		execGas = defaultFrameExecGas
+	}
+	ethTx, rawBytes, sigHash, frameErr := BuildAndSignFrameTx(FrameTxBuildRequest{
+		ChainID: sec.chainParams.ChainID,
+		Nonce:   sec.chainParams.Nonce,
+		Sender:  *sec.sponsorAuth,
+		Calls: []SenderCallSpec{
+			{
+				Target: &targetAddr,
+				Value:  big.NewInt(0),
+				Data:   callData,
+				Gas:    execGas,
+			},
+		},
+		MaxFee:               sec.chainParams.MaxFee,
+		MaxFeePerGas:         sec.chainParams.MaxFeePerGas,
+		MaxPriorityFeePerGas: sec.chainParams.MaxPriorityFeePerGas,
+		SignFn:               opts.signFn,
+	})
+	if frameErr != nil {
+		return output.NewError(output.CryptoError, frameErr.Error(), nil)
+	}
+	res.TxType = "0x06"
+	res.TxHash = ethTx.Hash().Hex()
+	res.SigHash = sigHash.Hex()
+	return finalizeAndBroadcastOrPrint(sec.ctx, cmd, opts, sec.client, commonFlags, rawBytes, res)
+}
+
+func fetchInitializedPQConfig(ctx context.Context, client *rpcClient, accountAddr common.Address) (*OnChainPQConfig, error) {
+	cfg, ok, err := client.queryPQAccountConfig(ctx, accountAddr)
+	if err != nil {
+		return nil, output.NewError(output.NetworkError, errQueryOnChainPQConfig, err)
+	}
+	if !ok || !cfg.Initialized {
+		return nil, output.NewError(output.ValidationError, fmt.Sprintf("account %s is not an initialized IoTeXPQAccount", accountAddr.Hex()), nil)
+	}
+	return cfg, nil
+}
+
+type selfFrameSubmission struct {
+	accountAddr common.Address
+	accountIo   address.Address
+	keys        []*unlockedPQKey
+	payerFlags  externalPayerFlags
+	commonFlags commonTxFlags
+	cp          resolvedChainParams
+	expiryUnix  uint64
+	calls       []SenderCallSpec
+	atomicCalls bool
+	result      *txSubmissionResult
+}
+
+func submitSelfAuthenticatedFrameTx(
+	ctx context.Context,
+	cmd *cobra.Command,
+	opts cmdOptions,
+	client *rpcClient,
+	sub selfFrameSubmission,
+) error {
+	payerAuth, cleanupPayer, err := unlockExternalPayer(
+		sub.payerFlags,
+		sub.cp.AdapterAddr,
+		sub.commonFlags.proofGas,
+		sub.commonFlags.verifyGas,
+		cmd.ErrOrStderr(),
+		opts.promptFn,
+	)
+	if err != nil {
+		return err
+	}
+	defer cleanupPayer()
+
+	ethTx, rawBytes, sigHash, frameErr := BuildAndSignFrameTx(FrameTxBuildRequest{
+		ChainID: sub.cp.ChainID,
+		Nonce:   sub.cp.Nonce,
+		Sender: FrameAuthSpec{
+			Addr:      sub.accountAddr,
+			PQKeys:    sub.keys,
+			Adapter:   sub.cp.AdapterAddr,
+			ProofGas:  sub.commonFlags.proofGas,
+			VerifyGas: sub.commonFlags.verifyGas,
+		},
+		ExternalPayer:        payerAuth,
+		ExpiryUnix:           sub.expiryUnix,
+		Calls:                sub.calls,
+		AtomicCalls:          sub.atomicCalls,
+		MaxFee:               sub.cp.MaxFee,
+		MaxFeePerGas:         sub.cp.MaxFeePerGas,
+		MaxPriorityFeePerGas: sub.cp.MaxPriorityFeePerGas,
+		SignFn:               opts.signFn,
+	})
+	if frameErr != nil {
+		return output.NewError(output.CryptoError, frameErr.Error(), nil)
+	}
+
+	payerHex := sub.accountAddr.Hex()
+	if payerAuth != nil {
+		payerHex = payerAuth.Addr.Hex()
+	}
+	sub.result.ChainID = sub.cp.ChainID
+	sub.result.Account = sub.accountAddr.Hex()
+	sub.result.IoAddress = sub.accountIo.String()
+	sub.result.TxType = "0x06"
+	sub.result.TxHash = ethTx.Hash().Hex()
+	sub.result.SigHash = sigHash.Hex()
+	sub.result.Sender = sub.accountAddr.Hex()
+	sub.result.Payer = payerHex
+	sub.result.Nonce = &sub.cp.Nonce
+	if sub.expiryUnix > 0 {
+		exp := sub.expiryUnix
+		sub.result.ExpiryUnix = &exp
+	}
+	return finalizeAndBroadcastOrPrint(ctx, cmd, opts, client, sub.commonFlags, rawBytes, sub.result)
 }
 
 func parseWeiQuantity(s, flagName string) (*big.Int, error) {
@@ -404,11 +826,7 @@ func parseValueFlags(iotxStr, weiStr string) (*big.Int, error) {
 	if iotxStr == "" || iotxStr == "0" {
 		return big.NewInt(0), nil
 	}
-	rau, err := util.StringToRau(strings.TrimSpace(iotxStr), util.IotxDecimalNum)
-	if err != nil {
-		return nil, err
-	}
-	return rau, nil
+	return util.StringToRau(strings.TrimSpace(iotxStr), util.IotxDecimalNum)
 }
 
 type resolvedChainParams struct {
@@ -422,89 +840,15 @@ type resolvedChainParams struct {
 	AdapterAddr          common.Address
 }
 
-func resolveChainParams(
-	ctx context.Context,
-	cmd *cobra.Command,
-	client *rpcClient,
-	f commonTxFlags,
-	senderAddr common.Address,
-	needNonce bool,
-	needBlock bool,
-	needTimestamp bool,
-) (resolvedChainParams, error) {
-	var out resolvedChainParams
-	if !common.IsHexAddress(f.adapter) {
-		return out, output.NewError(output.AddressError, fmt.Sprintf("invalid --adapter address %q", f.adapter), nil)
-	}
-	out.AdapterAddr = common.HexToAddress(f.adapter)
+type chainParamsQuery struct {
+	flags         commonTxFlags
+	senderAddr    common.Address
+	needNonce     bool
+	needBlock     bool
+	needTimestamp bool
+}
 
-	var err error
-	if out.MaxFee, err = parseWeiQuantity(f.maxFee, "--max-fee"); err != nil {
-		return out, err
-	}
-	if out.MaxFeePerGas, err = parseWeiQuantity(f.maxFeePerGas, "--max-fee-per-gas"); err != nil {
-		return out, err
-	}
-	if out.MaxPriorityFeePerGas, err = parseWeiQuantity(f.maxPriorityFeePerGas, "--max-priority-fee-per-gas"); err != nil {
-		return out, err
-	}
-
-	if f.offline {
-		if f.wait {
-			return out, output.NewError(output.FlagError, "--wait cannot be combined with --offline", nil)
-		}
-		if f.chainID == 0 {
-			return out, output.NewError(output.FlagError, "--chain-id is required in --offline mode", nil)
-		}
-		if needNonce && !cmd.Flags().Changed("nonce") {
-			return out, output.NewError(output.FlagError, "--nonce is required in --offline mode", nil)
-		}
-		out.ChainID = f.chainID
-		out.Nonce = f.nonce
-		if out.MaxPriorityFeePerGas == nil {
-			out.MaxPriorityFeePerGas = big.NewInt(1_000_000_000)
-		}
-		if out.MaxFeePerGas == nil {
-			out.MaxFeePerGas = big.NewInt(1_000_000_000_000)
-		}
-		return out, nil
-	}
-
-	if f.chainID != 0 {
-		out.ChainID = f.chainID
-	} else {
-		cid, cidErr := client.ChainID(ctx)
-		if cidErr != nil {
-			return out, output.NewError(output.NetworkError, "failed to query eth_chainId", cidErr)
-		}
-		out.ChainID = cid
-	}
-
-	if needBlock {
-		bn, bnErr := client.BlockNumber(ctx)
-		if bnErr != nil {
-			return out, output.NewError(output.NetworkError, "failed to query eth_blockNumber", bnErr)
-		}
-		out.CurrentBlock = bn
-	}
-	if needTimestamp {
-		ts, tsErr := client.LatestBlockTimestamp(ctx)
-		if tsErr != nil {
-			return out, output.NewError(output.NetworkError, "failed to query latest block timestamp", tsErr)
-		}
-		out.LatestTimestamp = ts
-	}
-	if needNonce {
-		if cmd.Flags().Changed("nonce") {
-			out.Nonce = f.nonce
-		} else {
-			n, nErr := client.GetTransactionCount(ctx, senderAddr, "pending")
-			if nErr != nil {
-				return out, output.NewError(output.NetworkError, "failed to query eth_getTransactionCount", nErr)
-			}
-			out.Nonce = n
-		}
-	}
+func populateOnlineChainFees(ctx context.Context, client *rpcClient, out *resolvedChainParams) {
 	if out.MaxPriorityFeePerGas == nil {
 		tip, _ := client.MaxPriorityFeePerGas(ctx)
 		if tip == nil || tip.Sign() <= 0 {
@@ -517,15 +861,110 @@ func resolveChainParams(
 		if gpErr != nil || gp.Sign() <= 0 {
 			gp = big.NewInt(1_000_000_000_000)
 		}
-		// Add headroom for EIP-1559 baseFee + tip so the transaction admits cleanly across blocks.
 		feeCap := new(big.Int).Mul(gp, big.NewInt(2))
-		minCap := new(big.Int).Add(gp, out.MaxPriorityFeePerGas)
-		if feeCap.Cmp(minCap) < 0 {
+		if minCap := new(big.Int).Add(gp, out.MaxPriorityFeePerGas); feeCap.Cmp(minCap) < 0 {
 			feeCap = minCap
 		}
 		out.MaxFeePerGas = feeCap
 	}
+}
+
+func populateOnlineChainState(ctx context.Context, cmd *cobra.Command, client *rpcClient, q chainParamsQuery, out *resolvedChainParams) error {
+	if q.flags.chainID != 0 {
+		out.ChainID = q.flags.chainID
+	} else {
+		cid, err := client.ChainID(ctx)
+		if err != nil {
+			return output.NewError(output.NetworkError, "failed to query eth_chainId", err)
+		}
+		out.ChainID = cid
+	}
+	if q.needBlock {
+		bn, err := client.BlockNumber(ctx)
+		if err != nil {
+			return output.NewError(output.NetworkError, "failed to query eth_blockNumber", err)
+		}
+		out.CurrentBlock = bn
+	}
+	if q.needTimestamp {
+		ts, err := client.LatestBlockTimestamp(ctx)
+		if err != nil {
+			return output.NewError(output.NetworkError, "failed to query latest block timestamp", err)
+		}
+		out.LatestTimestamp = ts
+	}
+	if q.needNonce {
+		if cmd.Flags().Changed("nonce") {
+			out.Nonce = q.flags.nonce
+		} else {
+			n, err := client.GetTransactionCount(ctx, q.senderAddr, "pending")
+			if err != nil {
+				return output.NewError(output.NetworkError, "failed to query eth_getTransactionCount", err)
+			}
+			out.Nonce = n
+		}
+	}
+	populateOnlineChainFees(ctx, client, out)
+	return nil
+}
+
+func resolveChainParams(
+	ctx context.Context,
+	cmd *cobra.Command,
+	client *rpcClient,
+	q chainParamsQuery,
+) (resolvedChainParams, error) {
+	var out resolvedChainParams
+	if !common.IsHexAddress(q.flags.adapter) {
+		return out, output.NewError(output.AddressError, fmt.Sprintf("invalid --adapter address %q", q.flags.adapter), nil)
+	}
+	out.AdapterAddr = common.HexToAddress(q.flags.adapter)
+
+	var err error
+	if out.MaxFee, err = parseWeiQuantity(q.flags.maxFee, "--max-fee"); err != nil {
+		return out, err
+	}
+	if out.MaxFeePerGas, err = parseWeiQuantity(q.flags.maxFeePerGas, "--max-fee-per-gas"); err != nil {
+		return out, err
+	}
+	if out.MaxPriorityFeePerGas, err = parseWeiQuantity(q.flags.maxPriorityFeePerGas, "--max-priority-fee-per-gas"); err != nil {
+		return out, err
+	}
+
+	if q.flags.offline {
+		if q.flags.wait {
+			return out, output.NewError(output.FlagError, "--wait cannot be combined with --offline", nil)
+		}
+		if q.flags.chainID == 0 {
+			return out, output.NewError(output.FlagError, "--chain-id is required in --offline mode", nil)
+		}
+		if q.needNonce && !cmd.Flags().Changed("nonce") {
+			return out, output.NewError(output.FlagError, "--nonce is required in --offline mode", nil)
+		}
+		out.ChainID = q.flags.chainID
+		out.Nonce = q.flags.nonce
+		if out.MaxPriorityFeePerGas == nil {
+			out.MaxPriorityFeePerGas = big.NewInt(1_000_000_000)
+		}
+		if out.MaxFeePerGas == nil {
+			out.MaxFeePerGas = big.NewInt(1_000_000_000_000)
+		}
+		return out, nil
+	}
+
+	if err := populateOnlineChainState(ctx, cmd, client, q, &out); err != nil {
+		return out, err
+	}
 	return out, nil
+}
+
+func firstFailedFrameSummary(rcpt *RPCReceipt) string {
+	for _, fr := range rcpt.FrameReceipts {
+		if fr.Status != 1 {
+			return fmt.Sprintf(" (frame %d %s, gasUsed=%d)", fr.Index, fr.StatusText, fr.GasUsed)
+		}
+	}
+	return ""
 }
 
 func finalizeAndBroadcastOrPrint(
@@ -565,20 +1004,12 @@ func finalizeAndBroadcastOrPrint(
 			res.Payer = rcpt.Payer
 		}
 		if rcpt.Status == 0 {
-			frameSummary := ""
-			for _, fr := range rcpt.FrameReceipts {
-				if fr.Status != 1 {
-					frameSummary = fmt.Sprintf(" (frame %d %s, gasUsed=%d)", fr.Index, fr.StatusText, fr.GasUsed)
-					break
-				}
-			}
 			return output.NewError(
 				output.APIError,
-				fmt.Sprintf("transaction %s reverted on-chain at block %d%s", txHash.Hex(), rcpt.BlockNumber, frameSummary),
+				fmt.Sprintf("transaction %s reverted on-chain at block %d%s", txHash.Hex(), rcpt.BlockNumber, firstFailedFrameSummary(rcpt)),
 				nil,
 			)
 		}
 	}
-
 	return writeFormattedOutput(cmd.OutOrStdout(), res)
 }

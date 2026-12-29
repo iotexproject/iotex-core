@@ -15,12 +15,14 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 
 	"github.com/iotexproject/iotex-core/v2/ioctl/config"
@@ -32,18 +34,19 @@ const (
 	defaultMainnetWeb3Endpoint = "https://babel-api.mainnet.iotex.io"
 	defaultTestnetWeb3Endpoint = "https://babel-api.testnet.iotex.io"
 	defaultHTTPTimeout         = 30 * time.Second
+	schemeHTTPS                = "https"
 )
 
-// resolveRPCURL resolves the JSON-RPC HTTP(S) endpoint from an explicit CLI flag,
-// environment override, or ioctl's configured endpoint.
+// resolveRPCURL resolves the JSON-RPC endpoint from an explicit CLI flag,
+// environment override, or ioctl's configured endpoint, defaulting schemeless
+// hosts to HTTPS.
 func resolveRPCURL(flagEndpoint string) (string, error) {
 	ep := strings.TrimSpace(flagEndpoint)
 	if ep == "" {
 		ep = strings.TrimSpace(os.Getenv("IOCTL_WEB3_ENDPOINT"))
 	}
 	if ep == "" {
-		cfgEp := strings.TrimSpace(config.ReadConfig.Endpoint)
-		switch cfgEp {
+		switch cfgEp := strings.TrimSpace(config.ReadConfig.Endpoint); cfgEp {
 		case "", "api.iotex.one:443":
 			ep = defaultMainnetWeb3Endpoint
 		case "api.testnet.iotex.one:443":
@@ -53,15 +56,21 @@ func resolveRPCURL(flagEndpoint string) (string, error) {
 		}
 	}
 	if ep == "" {
-		return "", output.NewError(output.ConfigError, "no JSON-RPC endpoint configured; pass --endpoint <http(s)://host:port>", nil)
+		return "", output.NewError(output.ConfigError, "no JSON-RPC endpoint configured; pass --endpoint <https://host:port>", nil)
 	}
-	if strings.HasPrefix(ep, "http://") || strings.HasPrefix(ep, "https://") {
-		return ep, nil
+	if strings.Contains(ep, "://") {
+		u, err := url.Parse(ep)
+		plainScheme := strings.TrimSuffix(schemeHTTPS, "s")
+		if err != nil || u.Host == "" || (!strings.EqualFold(u.Scheme, schemeHTTPS) && !strings.EqualFold(u.Scheme, plainScheme)) {
+			return "", output.NewError(output.ConfigError, fmt.Sprintf("invalid JSON-RPC endpoint URL %q", ep), err)
+		}
+		return u.String(), nil
 	}
-	if strings.HasSuffix(ep, ":443") && !config.Insecure {
-		return "https://" + ep, nil
+	u := &url.URL{
+		Scheme: schemeHTTPS,
+		Host:   ep,
 	}
-	return "http://" + ep, nil
+	return u.String(), nil
 }
 
 // rpcClient is a minimal Ethereum Web3 JSON-RPC 2.0 client supporting Type 0x06 FrameTx receipts.
@@ -72,7 +81,7 @@ type rpcClient struct {
 }
 
 func newRPCClient(endpoint string, customHTTP *http.Client) (*rpcClient, error) {
-	url, err := resolveRPCURL(endpoint)
+	resolvedURL, err := resolveRPCURL(endpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -81,7 +90,7 @@ func newRPCClient(endpoint string, customHTTP *http.Client) (*rpcClient, error) 
 		hc = &http.Client{Timeout: defaultHTTPTimeout}
 	}
 	return &rpcClient{
-		endpoint:   url,
+		endpoint:   resolvedURL,
 		httpClient: hc,
 	}, nil
 }
@@ -119,18 +128,11 @@ func decodePQCustomError(hexData string) string {
 	}
 	var sel [4]byte
 	copy(sel[:], raw[:4])
-	for _, parsedABI := range []func() interface{ ErrorByID([4]byte) (any, error) }{
-		nil,
-	} {
-		_ = parsedABI
-	}
-	acctABI := pq.IoTeXPQAccountABI()
-	if abiErr, findErr := acctABI.ErrorByID(sel); findErr == nil && abiErr != nil {
-		return abiErr.Sig
-	}
-	factoryABI := pq.IoTeXPQAccountFactoryABI()
-	if abiErr, findErr := factoryABI.ErrorByID(sel); findErr == nil && abiErr != nil {
-		return abiErr.Sig
+	for _, contractABI := range []abi.ABI{pq.IoTeXPQAccountABI(), pq.IoTeXPQAccountFactoryABI()} {
+		cABI := contractABI
+		if abiErr, findErr := cABI.ErrorByID(sel); findErr == nil && abiErr != nil {
+			return abiErr.Sig
+		}
 	}
 	return ""
 }
@@ -451,6 +453,39 @@ type OnChainPQConfig struct {
 	FrameOps            string      `json:"frame_ops,omitempty"`
 }
 
+func (c *rpcClient) callOptionalAddressView(ctx context.Context, addr common.Address, method string) string {
+	acctABI := pq.IoTeXPQAccountABI()
+	cd, err := acctABI.Pack(method)
+	if err != nil {
+		return ""
+	}
+	ret, err := c.EthCall(ctx, addr, cd)
+	if err != nil || len(ret) != common.HashLength {
+		return ""
+	}
+	vals, err := acctABI.Unpack(method, ret)
+	if err != nil || len(vals) != 1 {
+		return ""
+	}
+	return vals[0].(common.Address).Hex()
+}
+
+func (c *rpcClient) resolveOnChainBundleHash(ctx context.Context, addr common.Address, cfg *OnChainPQConfig) common.Hash {
+	if cfg.PrimaryAlgID == 0 {
+		return common.Hash{}
+	}
+	fallback := BundleHash(cfg.PrimaryAlgID, cfg.PrimaryPubKeyHash, cfg.SecondaryAlgID, cfg.SecondaryPubKeyHash)
+	cd, err := pq.IoTeXPQAccountABI().Pack("currentBundleHash")
+	if err != nil {
+		return fallback
+	}
+	ret, err := c.EthCall(ctx, addr, cd)
+	if err != nil || len(ret) != common.HashLength {
+		return fallback
+	}
+	return common.BytesToHash(ret)
+}
+
 // queryPQAccountConfig queries IoTeXPQAccount.getAccountConfig() (and optional
 // currentBundleHash/proofVerifier/frameOps) via eth_call. Returns (nil, false, nil)
 // if the target contract does not implement IoTeXPQAccount's getAccountConfig() interface.
@@ -468,7 +503,7 @@ func (c *rpcClient) queryPQAccountConfig(ctx context.Context, addr common.Addres
 		}
 		return nil, false, err
 	}
-	if len(ret) != 8*32 {
+	if len(ret) != 8*common.HashLength {
 		return nil, false, nil
 	}
 	vals, err := acctABI.Unpack("getAccountConfig", ret)
@@ -476,61 +511,25 @@ func (c *rpcClient) queryPQAccountConfig(ctx context.Context, addr common.Addres
 		return nil, false, nil
 	}
 
-	primAlg := vals[0].(uint16)
-	secAlg := vals[1].(uint16)
-	hybReq := vals[2].(bool)
-	keyNonce := vals[3].(uint64)
-	primPkHash := common.Hash(vals[4].([32]byte))
-	secPkHash := common.Hash(vals[5].([32]byte))
-	primKeyHash := common.Hash(vals[6].([32]byte))
-	secKeyHash := common.Hash(vals[7].([32]byte))
-
-	// If primaryAlgID == 0, confirm proofVerifier() / EXPECTED_PROOF_VERIFIER_CODEHASH()
-	// responds cleanly so a dummy contract returning 256 zero bytes is not misclassified.
-	var proofVerifierHex, frameOpsHex string
-	if pvCD, pvErr := acctABI.Pack("proofVerifier"); pvErr == nil {
-		if pvRet, pvCallErr := c.EthCall(ctx, addr, pvCD); pvCallErr == nil && len(pvRet) == 32 {
-			if pvVals, upErr := acctABI.Unpack("proofVerifier", pvRet); upErr == nil && len(pvVals) == 1 {
-				proofVerifierHex = pvVals[0].(common.Address).Hex()
-			}
-		}
+	cfg := &OnChainPQConfig{
+		PrimaryAlgID:        vals[0].(uint16),
+		SecondaryAlgID:      vals[1].(uint16),
+		IsHybridRequired:    vals[2].(bool),
+		KeyNonce:            vals[3].(uint64),
+		PrimaryPubKeyHash:   common.Hash(vals[4].([32]byte)),
+		SecondaryPubKeyHash: common.Hash(vals[5].([32]byte)),
+		PrimaryKeyHash:      common.Hash(vals[6].([32]byte)),
+		SecondaryKeyHash:    common.Hash(vals[7].([32]byte)),
+		ProofVerifier:       c.callOptionalAddressView(ctx, addr, "proofVerifier"),
+		FrameOps:            c.callOptionalAddressView(ctx, addr, "frameOps"),
 	}
-	if primAlg == 0 && proofVerifierHex == "" {
+	if cfg.PrimaryAlgID == 0 && cfg.ProofVerifier == "" {
 		return nil, false, nil
 	}
-	if foCD, foErr := acctABI.Pack("frameOps"); foErr == nil {
-		if foRet, foCallErr := c.EthCall(ctx, addr, foCD); foCallErr == nil && len(foRet) == 32 {
-			if foVals, upErr := acctABI.Unpack("frameOps", foRet); upErr == nil && len(foVals) == 1 {
-				frameOpsHex = foVals[0].(common.Address).Hex()
-			}
-		}
-	}
-
-	var bHash common.Hash
-	if primAlg != 0 {
-		bHash = BundleHash(primAlg, primPkHash, secAlg, secPkHash)
-		if bhCD, bhErr := acctABI.Pack("currentBundleHash"); bhErr == nil {
-			if bhRet, bhCallErr := c.EthCall(ctx, addr, bhCD); bhCallErr == nil && len(bhRet) == 32 {
-				bHash = common.BytesToHash(bhRet)
-			}
-		}
-	}
-
-	return &OnChainPQConfig{
-		Initialized:         primAlg != 0,
-		IsHybrid:            secAlg != 0,
-		IsHybridRequired:    hybReq,
-		KeyNonce:            keyNonce,
-		PrimaryAlgID:        primAlg,
-		PrimaryScheme:       FormatAlgName(primAlg),
-		PrimaryPubKeyHash:   primPkHash,
-		PrimaryKeyHash:      primKeyHash,
-		SecondaryAlgID:      secAlg,
-		SecondaryScheme:     FormatAlgName(secAlg),
-		SecondaryPubKeyHash: secPkHash,
-		SecondaryKeyHash:    secKeyHash,
-		BundleHash:          bHash,
-		ProofVerifier:       proofVerifierHex,
-		FrameOps:            frameOpsHex,
-	}, true, nil
+	cfg.Initialized = cfg.PrimaryAlgID != 0
+	cfg.IsHybrid = cfg.SecondaryAlgID != 0
+	cfg.PrimaryScheme = FormatAlgName(cfg.PrimaryAlgID)
+	cfg.SecondaryScheme = FormatAlgName(cfg.SecondaryAlgID)
+	cfg.BundleHash = c.resolveOnChainBundleHash(ctx, addr, cfg)
+	return cfg, true, nil
 }

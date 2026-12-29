@@ -341,6 +341,44 @@ func TestInfoAllFiveAccountClassifications(t *testing.T) {
 	pvSel := hex.EncodeToString(acctABI.Methods["proofVerifier"].ID)
 	foSel := hex.EncodeToString(acctABI.Methods["frameOps"].ID)
 
+	pvPacked, _ := acctABI.Methods["proofVerifier"].Outputs.Pack(pqaccount.CanonicalAdapterAddr)
+	foPacked, _ := acctABI.Methods["frameOps"].Outputs.Pack(pqaccount.CanonicalFrameOpsAddr)
+	lockedCfgPacked, _ := acctABI.Methods["getAccountConfig"].Outputs.Pack(
+		pqaccount.AlgMLDSA65, pqaccount.AlgSLHDSASHA2192s, true, uint64(3),
+		[32]byte(pkHash1), [32]byte(pkHash2), [32]byte(keyHash1), [32]byte(keyHash2),
+	)
+	nativeCfgPacked, _ := acctABI.Methods["getAccountConfig"].Outputs.Pack(
+		pqaccount.AlgMLDSA44, uint16(0), false, uint64(1),
+		[32]byte(pkHash1), [32]byte(pqaccount.EmptyBytesHash), [32]byte(singleKeyHash), [32]byte{},
+	)
+
+	codeResponses := map[common.Address]string{
+		legacyAddr:   "0x",
+		eip7702Addr:  "0x" + hex.EncodeToString(types.AddressToDelegation(custom7702Target)),
+		pqLockedAddr: "0x" + hex.EncodeToString(types.AddressToEIP7851Delegation(pqaccount.CanonicalSingletonAddr)),
+		nativePQAddr: "0x" + pq.IoTeXPQAccountRuntimeBin[:64],
+	}
+	callResponses := map[common.Address]map[string]string{
+		pqLockedAddr: {
+			getCfgSel:    "0x" + hex.EncodeToString(lockedCfgPacked),
+			curBundleSel: hybBundle.Hex(),
+			pvSel:        "0x" + hex.EncodeToString(pvPacked),
+			foSel:        "0x" + hex.EncodeToString(foPacked),
+		},
+		nativePQAddr: {
+			getCfgSel:    "0x" + hex.EncodeToString(nativeCfgPacked),
+			curBundleSel: singleBundle.Hex(),
+			pvSel:        "0x" + hex.EncodeToString(pvPacked),
+			foSel:        "0x" + hex.EncodeToString(foPacked),
+		},
+	}
+	staticRPCResults := map[string]string{
+		"eth_chainId":             "0x1251",
+		"eth_blockNumber":         "0x100",
+		"eth_getBalance":          "0xde0b6b3a7640000",
+		"eth_getTransactionCount": "0x5",
+	}
+
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		var rpcReq struct {
 			ID     uint64 `json:"id"`
@@ -348,96 +386,38 @@ func TestInfoAllFiveAccountClassifications(t *testing.T) {
 			Params []any  `json:"params"`
 		}
 		require.NoError(t, json.NewDecoder(req.Body).Decode(&rpcReq))
+		w.Header().Set("Content-Type", "application/json")
 		reply := func(res any) {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"jsonrpc": "2.0",
-				"id":      rpcReq.ID,
-				"result":  res,
-			})
-		}
-		replyRevert := func() {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"jsonrpc": "2.0",
-				"id":      rpcReq.ID,
-				"error":   map[string]any{"code": -32000, "message": "execution reverted"},
-			})
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": rpcReq.ID, "result": res})
 		}
 
-		switch rpcReq.Method {
-		case "eth_chainId":
-			reply("0x1251")
-		case "eth_blockNumber":
-			reply("0x100")
-		case "eth_getBalance":
-			reply("0xde0b6b3a7640000") // 1 IOTX
-		case "eth_getTransactionCount":
-			reply("0x5")
-		case "eth_getCode":
-			target := common.HexToAddress(rpcReq.Params[0].(string))
-			switch target {
-			case legacyAddr:
-				reply("0x")
-			case eip7702Addr:
-				reply("0x" + hex.EncodeToString(types.AddressToDelegation(custom7702Target)))
-			case pqLockedAddr:
-				reply("0x" + hex.EncodeToString(types.AddressToEIP7851Delegation(pqaccount.CanonicalSingletonAddr)))
-			case nativePQAddr:
-				reply("0x" + pq.IoTeXPQAccountRuntimeBin[:64])
-			default:
-				reply("0x608060405200")
+		if val, ok := staticRPCResults[rpcReq.Method]; ok {
+			reply(val)
+			return
+		}
+		if rpcReq.Method == "eth_getCode" {
+			codeHex, ok := codeResponses[common.HexToAddress(rpcReq.Params[0].(string))]
+			if !ok {
+				codeHex = "0x608060405200"
 			}
-		case "eth_call":
+			reply(codeHex)
+			return
+		}
+		if rpcReq.Method == "eth_call" {
 			callObj := rpcReq.Params[0].(map[string]any)
 			to := common.HexToAddress(callObj["to"].(string))
-			data := strings.TrimPrefix(callObj["data"].(string), "0x")
-			if to == pqLockedAddr {
-				switch data {
-				case getCfgSel:
-					out, _ := acctABI.Methods["getAccountConfig"].Outputs.Pack(
-						pqaccount.AlgMLDSA65, pqaccount.AlgSLHDSASHA2192s, true, uint64(3),
-						[32]byte(pkHash1), [32]byte(pkHash2), [32]byte(keyHash1), [32]byte(keyHash2),
-					)
-					reply("0x" + hex.EncodeToString(out))
-				case curBundleSel:
-					reply(hybBundle.Hex())
-				case pvSel:
-					out, _ := acctABI.Methods["proofVerifier"].Outputs.Pack(pqaccount.CanonicalAdapterAddr)
-					reply("0x" + hex.EncodeToString(out))
-				case foSel:
-					out, _ := acctABI.Methods["frameOps"].Outputs.Pack(pqaccount.CanonicalFrameOpsAddr)
-					reply("0x" + hex.EncodeToString(out))
-				default:
-					replyRevert()
-				}
+			sel := strings.TrimPrefix(callObj["data"].(string), "0x")
+			if outHex, ok := callResponses[to][sel]; ok {
+				reply(outHex)
 				return
 			}
-			if to == nativePQAddr {
-				switch data {
-				case getCfgSel:
-					out, _ := acctABI.Methods["getAccountConfig"].Outputs.Pack(
-						pqaccount.AlgMLDSA44, uint16(0), false, uint64(1),
-						[32]byte(pkHash1), [32]byte(pqaccount.EmptyBytesHash), [32]byte(singleKeyHash), [32]byte{},
-					)
-					reply("0x" + hex.EncodeToString(out))
-				case curBundleSel:
-					reply(singleBundle.Hex())
-				case pvSel:
-					out, _ := acctABI.Methods["proofVerifier"].Outputs.Pack(pqaccount.CanonicalAdapterAddr)
-					reply("0x" + hex.EncodeToString(out))
-				case foSel:
-					out, _ := acctABI.Methods["frameOps"].Outputs.Pack(pqaccount.CanonicalFrameOpsAddr)
-					reply("0x" + hex.EncodeToString(out))
-				default:
-					replyRevert()
-				}
-				return
-			}
-			replyRevert()
-		default:
-			t.Fatalf("unexpected RPC method %s", rpcReq.Method)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0", "id": rpcReq.ID,
+				"error": map[string]any{"code": -32000, "message": "execution reverted"},
+			})
+			return
 		}
+		t.Fatalf("unexpected RPC method %s", rpcReq.Method)
 	}))
 	defer srv.Close()
 

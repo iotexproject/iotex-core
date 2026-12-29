@@ -61,3 +61,18 @@ func TestVerifyBeforeReleaseWithholdsFaultedSignatureAndZeroizesSecrets(t *testi
 		r.Zero(w, "wipeECDSAPrivateKey must zeroize D word %d", i)
 	}
 }
+
+func TestResolveRPCURLDefaultsToHTTPS(t *testing.T) {
+	r := require.New(t)
+
+	got, err := resolveRPCURL("rpc.example.org:8545")
+	r.NoError(err)
+	r.Equal("https://rpc.example.org:8545", got)
+
+	gotHTTPS, err := resolveRPCURL("https://babel-api.mainnet.iotex.io")
+	r.NoError(err)
+	r.Equal("https://babel-api.mainnet.iotex.io", gotHTTPS)
+
+	_, err = resolveRPCURL("ftp://rpc.example.org")
+	r.Error(err)
+}
