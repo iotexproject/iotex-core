@@ -33,7 +33,7 @@ func pragueExecutionCtx(t *testing.T, gateHeight uint64, caller address.Address,
 	t.Helper()
 	g := genesis.TestDefault()
 	g.ToBeEnabledBlockHeight = gateHeight
-	height := g.YapBlockHeight + 1
+	height := pragueExecutionHeight()
 	blkCtx := protocol.BlockCtx{
 		BlockHeight:    height,
 		BlockTimeStamp: time.Unix(1700000000, 0),
@@ -71,6 +71,30 @@ func pragueExecutionCtx(t *testing.T, gateHeight uint64, caller address.Address,
 	})
 }
 
+// pragueExecutionHeight is the height pragueExecutionCtx runs an execution at
+func pragueExecutionHeight() uint64 {
+	return genesis.TestDefault().YapBlockHeight + 1
+}
+
+// nextForkGates places the next hardfork relative to pragueExecutionHeight:
+// never, one block after it, at it, and well before it. The flags are off for
+// the first two and on for the last two.
+func nextForkGates() []struct {
+	name       string
+	gateHeight uint64
+} {
+	h := pragueExecutionHeight()
+	return []struct {
+		name       string
+		gateHeight uint64
+	}{
+		{"before the next hardfork", math.MaxUint64},
+		{"one block before the next hardfork", h + 1},
+		{"at the next hardfork height", h},
+		{"from the next hardfork", 1},
+	}
+}
+
 // TestExecuteContractFloorDataGasShortfall covers an execution whose gas limit
 // covers the intrinsic gas but not the EIP-7623 data floor. Before the next
 // hardfork the EVM returns ErrFloorDataGas, which abandons the block it is in;
@@ -94,13 +118,7 @@ func TestExecuteContractFloorDataGasShortfall(t *testing.T) {
 	gasLimit := (intrinsicGas + floorDataGas) / 2
 	require.True(t, intrinsicGas <= gasLimit && gasLimit < floorDataGas)
 
-	for _, tt := range []struct {
-		name       string
-		gateHeight uint64
-	}{
-		{"before the next hardfork", math.MaxUint64},
-		{"from the next hardfork", 1},
-	} {
+	for _, tt := range nextForkGates() {
 		t.Run(tt.name, func(t *testing.T) {
 			r := require.New(t)
 			sm, err := initMockStateManager(gomock.NewController(t))
@@ -119,13 +137,15 @@ func TestExecuteContractFloorDataGasShortfall(t *testing.T) {
 			after, loadErr := accountutil.LoadAccount(sm, caller)
 			r.NoError(loadErr)
 
-			if tt.gateHeight == math.MaxUint64 {
+			if tt.gateHeight > pragueExecutionHeight() {
+				r.False(protocol.MustGetFeatureCtx(ctx).SettleFloorDataGasShortfall)
 				r.ErrorIs(err, action.ErrFloorDataGas)
 				r.Nil(receipt)
 				r.Empty(deposits)
 				r.Equal(nonce, after.PendingNonce())
 				return
 			}
+			r.True(protocol.MustGetFeatureCtx(ctx).SettleFloorDataGasShortfall)
 			r.NoError(err)
 			r.NotNil(receipt)
 			r.Equal(uint64(iotextypes.ReceiptStatus_ErrOutOfGas), receipt.Status)
@@ -151,7 +171,8 @@ func TestExecuteContractAtFloorDataGas(t *testing.T) {
 	floorDataGas, err := action.FloorDataGas(data)
 	require.NoError(t, err)
 	var receipts []*action.Receipt
-	for _, gateHeight := range []uint64{math.MaxUint64, 1} {
+	for _, gate := range nextForkGates() {
+		gateHeight := gate.gateHeight
 		r := require.New(t)
 		sm, err := initMockStateManager(gomock.NewController(t))
 		r.NoError(err)
@@ -169,5 +190,7 @@ func TestExecuteContractAtFloorDataGas(t *testing.T) {
 		r.Equal(uint64(iotextypes.ReceiptStatus_Success), receipt.Status)
 		receipts = append(receipts, receipt)
 	}
-	require.Equal(t, receipts[0], receipts[1])
+	for _, receipt := range receipts[1:] {
+		require.Equal(t, receipts[0], receipt)
+	}
 }

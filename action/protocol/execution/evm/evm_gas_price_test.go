@@ -42,6 +42,12 @@ func TestGasPriceOpcode(t *testing.T) {
 		return action.NewEnvelope(action.NewDynamicFeeTx(1, nonce, gasLimit, feeCap, tipCap, nil),
 			action.NewExecution("", big.NewInt(0), initCode))
 	}
+	// a fee cap below baseFee+tipCap: the effective price is the fee cap
+	cappedFeeCap := big.NewInt(12)
+	cappedDynamicFeeTx := func(nonce uint64) action.Envelope {
+		return action.NewEnvelope(action.NewDynamicFeeTx(1, nonce, gasLimit, cappedFeeCap, tipCap, nil),
+			action.NewExecution("", big.NewInt(0), initCode))
+	}
 	legacyTx := func(nonce uint64) action.Envelope {
 		return action.NewEnvelope(action.NewLegacyTx(1, nonce, gasLimit, feeCap),
 			action.NewExecution("", big.NewInt(0), initCode))
@@ -53,8 +59,12 @@ func TestGasPriceOpcode(t *testing.T) {
 		want       *big.Int
 	}{
 		{"dynamic fee before the next hardfork", math.MaxUint64, dynamicFeeTx, feeCap},
+		{"dynamic fee one block before the next hardfork", pragueExecutionHeight() + 1, dynamicFeeTx, feeCap},
+		{"dynamic fee at the next hardfork height", pragueExecutionHeight(), dynamicFeeTx, new(big.Int).Add(baseFee, tipCap)},
 		{"dynamic fee from the next hardfork", 1, dynamicFeeTx, new(big.Int).Add(baseFee, tipCap)},
+		{"dynamic fee capped from the next hardfork", 1, cappedDynamicFeeTx, cappedFeeCap},
 		{"legacy before the next hardfork", math.MaxUint64, legacyTx, feeCap},
+		{"legacy at the next hardfork height", pragueExecutionHeight(), legacyTx, feeCap},
 		{"legacy from the next hardfork", 1, legacyTx, feeCap},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

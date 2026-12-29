@@ -118,6 +118,8 @@ func TestExecuteContractAuthorizationChainIDAboveBit63(t *testing.T) {
 		wantDelegation bool
 	}{
 		{"before the next hardfork", math.MaxUint64, true},
+		{"one block before the next hardfork", pragueExecutionHeight() + 1, true},
+		{"at the next hardfork height", pragueExecutionHeight(), false},
 		{"from the next hardfork", 1, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
