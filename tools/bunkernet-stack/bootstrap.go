@@ -177,6 +177,9 @@ func (s *bunkerStack) bootstrapIfNeeded(ctx context.Context) error {
 	if err := s.ensureActiveCanary(ctx); err != nil {
 		log.Printf("[bootstrap] warn: ensureActiveCanary: %v", err)
 	}
+	if err := s.ensureBountyBridgeIfEnabled(ctx); err != nil {
+		return fmt.Errorf("ensureBountyBridgeIfEnabled: %w", err)
+	}
 	return nil
 }
 

@@ -83,6 +83,9 @@ func newAPIServer(stack *bunkerStack) *apiServer {
 	mux.HandleFunc("/api/pouw/miner.cu", a.withCORS(a.handlePoUWMinerCu))
 	mux.HandleFunc("/api/faucet", a.withCORS(a.handleFaucet))
 	mux.HandleFunc("/api/relay-cipher-tx", a.withCORS(a.handleRelayCipherTx))
+	if stack != nil && stack.cfg.EnableBountyBridge {
+		mux.HandleFunc("/api/bounty-bridge/status", a.withCORS(a.handleBountyBridgeStatus))
+	}
 	mux.HandleFunc("/rpc", a.withCORS(a.makeRPCProxy(chainRPC(func() *runningChain { return a.stack.hub }))))
 	mux.HandleFunc("/rpc/9001", a.withCORS(a.makeRPCProxy(chainRPC(func() *runningChain { return a.stack.subnet9001 }))))
 	mux.HandleFunc("/rpc/9002", a.withCORS(a.makeRPCProxy(chainRPC(func() *runningChain { return a.stack.subnet9002 }))))

@@ -220,6 +220,7 @@ type DeployedContracts struct {
 	Subnet9001InboxOutbox string `json:"subnet9001InboxOutbox"`
 	Subnet9002InboxOutbox string `json:"subnet9002InboxOutbox"`
 	Subnet9003InboxOutbox string `json:"subnet9003InboxOutbox,omitempty"`
+	ZcashBountyRegistry   string `json:"zcashBountyRegistry,omitempty"`
 }
 
 // IIP64Contracts records canonical IIP-64 §10.1 CREATE2 addresses on BunkerNet Hub (identical to Mainnet 4689).

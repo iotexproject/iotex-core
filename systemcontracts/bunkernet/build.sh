@@ -19,6 +19,9 @@ contracts = [
     ("LightClientRegistry", "LightClientRegistry.sol"),
     ("SubnetEscrowRouter", "SubnetEscrowRouter.sol"),
     ("SubnetInboxOutbox", "SubnetInboxOutbox.sol"),
+    ("BunkerBountyEscrow", "BunkerBountyEscrow.sol"),
+    ("ZcashBountyRegistry", "ZcashBountyRegistry.sol"),
+    ("TestERC20", "TestERC20.sol"),
 ]
 
 parts = [

@@ -45,6 +45,20 @@ type stackConfig struct {
 	CheckpointInterval time.Duration
 	PublicHost         string
 	PublicBaseURL      string
+
+	// Phase-2 Origin-Locked Bounty Bridges (feature-flagged, default false for Launch).
+	EnableBountyBridge      bool
+	IoTeXOriginRPCURL       string
+	IoTeXBountyEscrowAddr   string
+	ZcashRPCURL             string
+	ZcashRPCUser            string
+	ZcashRPCPass            string
+	ZcashFromAddress        string
+	ZcashNetwork            string
+	ZcashVaultExpiryHeight  int
+	ZcashMinDifficultyBits  string
+	FROSTGroupPubKeyHex     string
+	FROSTMLKEM768EncapKeyHx string
 }
 
 type bunkerStack struct {
@@ -85,9 +99,10 @@ type bunkerStack struct {
 	bobForceAnchor   bool
 	bobLeafWarned    bool
 
-	cipherBench *cipherBenchCache
-	pouw        *PoUWEngine
-	api         *apiServer
+	cipherBench  *cipherBenchCache
+	pouw         *PoUWEngine
+	bountyBridge *bountyBridgeRuntime
+	api          *apiServer
 }
 
 func envString(key, def string) string {
@@ -115,6 +130,15 @@ func envDuration(key string, def time.Duration) time.Duration {
 	return def
 }
 
+func envBool(key string, def bool) bool {
+	if v := os.Getenv(key); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			return b
+		}
+	}
+	return def
+}
+
 func main() {
 	var cfg stackConfig
 	flag.StringVar(&cfg.DataDir, "data-dir", envString("BUNKERNET_DATA_DIR", "/var/lib/bunkernet"), "Persistent data directory for chain DBs, keys, sockets, and state")
@@ -128,6 +152,18 @@ func main() {
 	flag.DurationVar(&cfg.CheckpointInterval, "checkpoint-interval", envDuration("BUNKERNET_CHECKPOINT_INTERVAL", 20*time.Second), "Background Sidecar checkpoint relayer interval")
 	flag.StringVar(&cfg.PublicHost, "public-host", envString("BUNKERNET_PUBLIC_HOST", ""), "Optional public hostname or IP reported in /api/network rpcUrls")
 	flag.StringVar(&cfg.PublicBaseURL, "public-base-url", envString("BUNKERNET_PUBLIC_BASE_URL", ""), "Optional public HTTPS/HTTP base URL (e.g. https://rpc.bunkerpq.ai) reported in /api/network rpcUrls")
+	flag.BoolVar(&cfg.EnableBountyBridge, "enable-bounty-bridge", envBool("BUNKERNET_ENABLE_BOUNTY_BRIDGE", false), "Enable Origin IoTeX SLH-DSA & Zcash RV64IM SPV/FROST Bounty Bridges (default false)")
+	flag.StringVar(&cfg.IoTeXOriginRPCURL, "iotex-origin-rpc-url", envString("BUNKERNET_IOTEX_ORIGIN_RPC_URL", ""), "Optional Origin IoTeX JSON-RPC URL for BunkerBountyEscrow telemetry")
+	flag.StringVar(&cfg.IoTeXBountyEscrowAddr, "iotex-bounty-escrow-addr", envString("BUNKERNET_IOTEX_BOUNTY_ESCROW_ADDR", ""), "Optional Origin IoTeX BunkerBountyEscrow contract address")
+	flag.StringVar(&cfg.ZcashRPCURL, "zcash-rpc-url", envString("BUNKERNET_ZCASH_RPC_URL", ""), "Optional zcashd/zingo JSON-RPC endpoint for FROST shielded Orchard payouts")
+	flag.StringVar(&cfg.ZcashRPCUser, "zcash-rpc-user", envString("BUNKERNET_ZCASH_RPC_USER", ""), "Optional zcashd JSON-RPC username")
+	flag.StringVar(&cfg.ZcashRPCPass, "zcash-rpc-pass", envString("BUNKERNET_ZCASH_RPC_PASS", ""), "Optional zcashd JSON-RPC password")
+	flag.StringVar(&cfg.ZcashFromAddress, "zcash-from-address", envString("BUNKERNET_ZCASH_FROM_ADDRESS", ""), "Optional Zcash vault source address for z_sendmany payouts")
+	flag.StringVar(&cfg.ZcashNetwork, "zcash-network", envString("BUNKERNET_ZCASH_NETWORK", "testnet"), "Zcash network parameter set (mainnet, testnet, or regtest)")
+	flag.IntVar(&cfg.ZcashVaultExpiryHeight, "zcash-vault-expiry-height", envInt("BUNKERNET_ZCASH_VAULT_EXPIRY_HEIGHT", 3500000), "Zcash CLTV P2SH vault sponsor refund locktime height")
+	flag.StringVar(&cfg.ZcashMinDifficultyBits, "zcash-min-difficulty-bits", envString("BUNKERNET_ZCASH_MIN_DIFFICULTY_BITS", ""), "Optional compact nBits difficulty floor for ZcashBountyRegistry (hex or uint32)")
+	flag.StringVar(&cfg.FROSTGroupPubKeyHex, "frost-group-pubkey-hex", envString("BUNKERNET_FROST_GROUP_PUBKEY_HEX", ""), "Optional 33-byte compressed FROST secp256k1 group public key hex override")
+	flag.StringVar(&cfg.FROSTMLKEM768EncapKeyHx, "frost-mlkem768-encap-key-hex", envString("BUNKERNET_FROST_MLKEM768_ENCAP_KEY_HEX", ""), "Optional 1184-byte ML-KEM-768 encapsulation key hex override")
 	flag.Parse()
 
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
