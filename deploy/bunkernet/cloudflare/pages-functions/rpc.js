@@ -1,4 +1,4 @@
-const ORIGIN = "http://136-69-193-123.sslip.io";
+const ORIGIN = "https://origin-netcup3.bunkerpq.ai";
 
 export async function onRequest(context) {
   const { request } = context;

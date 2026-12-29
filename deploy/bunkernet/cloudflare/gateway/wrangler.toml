@@ -13,4 +13,4 @@ routes = [
 ]
 
 [vars]
-ORIGIN_HOST = "http://136-69-193-123.sslip.io"
+ORIGIN_HOST = "https://origin-netcup3.bunkerpq.ai"
