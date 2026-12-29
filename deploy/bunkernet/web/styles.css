@@ -4457,3 +4457,72 @@ pre {
 #miner-leaderboard .inline-ext {
   margin-left: 0;
 }
+
+/* Auto-Respawn Canary Pill, 1-Click attack.py Action Group, CUDA CLI Rows & Epoch 0 Notice */
+.qt-header-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.respawn-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  background: var(--green-soft);
+  border: 1px solid rgba(15, 110, 67, 0.32);
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--green);
+  white-space: nowrap;
+}
+
+.row-action-group {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.drawer-code-frame {
+  margin: 0;
+}
+
+.drawer-code-frame pre {
+  font-size: 11.5px;
+  padding: 10px 12px;
+}
+
+.pouw-cli-hint {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.pouw-cli-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.epoch-notice {
+  margin: 18px 0;
+  padding: 12px 15px;
+  background: var(--surface);
+  border: 1px solid var(--hairline-strong);
+  border-left: 2px solid var(--ink-secondary);
+  border-radius: var(--radius);
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink-secondary);
+}
+
+.epoch-notice strong {
+  color: var(--ink);
+}

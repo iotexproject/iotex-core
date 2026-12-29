@@ -61,12 +61,53 @@
     return BPQ.explorerBlockUrl(blockNum, Network.meta?.explorerUrl);
   }
 
-  const QUICK_TERM_COMMANDS = {
-    redteam: 'curl -sL https://bunkerpq.ai/api/targets/0x9004/attack.py | python3',
-    pouw: 'go install github.com/iotexproject/bunkernet-miner/cmd/bunkernet-miner@latest && bunkernet-miner --wallet 0x000000000000000000000000000000000000bEEF --once',
-    benchmarks: "curl -s https://bunkerpq.ai/api/benchmarks | jq '.items[] | {id, name, bytes:.sigOrQcBytes, gas:.measuredGas, trophy:.trophyToken}'",
-    connect: 'go install github.com/iotexproject/bunkernet-sdk/cmd/bunkernet-cli@latest && bunkernet-cli init --name my-pq-chain --alg compactmq && bunkernet-cli test',
-  };
+  function getQuickTermCommand(tab) {
+    const base = (globalThis.Network?.endpoints?.api || BPQ.endpoints.api || 'https://bunkerpq.ai').replace(/\/+$/, '');
+    const canaryId = globalThis.Network?.activeCanaryId || '0x9004';
+    const wstAddr = globalThis.Web3Wallet?.getState?.()?.address;
+    const sampleWallet = /^0x[0-9a-fA-F]{40}$/.test(wstAddr || '')
+      ? wstAddr
+      : '0x000000000000000000000000000000000000bEEF';
+    const map = {
+      redteam: `curl -sLO ${base}/api/targets/${canaryId}/attack.py && python3 attack.py`,
+      pouw: `go install github.com/iotexproject/bunkernet-miner/cmd/bunkernet-miner@latest && bunkernet-miner --gpu --wallet ${sampleWallet}`,
+      benchmarks: `curl -s ${base}/api/benchmarks | jq '.items[] | {id, name, bytes:.sigOrQcBytes, gas:.measuredGas, trophy:.trophyToken}'`,
+      connect: 'go install github.com/iotexproject/bunkernet-sdk/cmd/bunkernet-cli@latest && bunkernet-cli init --name my-pq-chain --alg compactmq && bunkernet-cli test',
+    };
+    return map[tab] || map.redteam;
+  }
+
+  function getAttackScaffoldCommand(targetId) {
+    const tid = String(targetId || '').trim();
+    const url = Network.getAttackScriptUrl(tid);
+    const isCanaryChain = tid.toLowerCase() === String(Network.activeCanaryId || '0x9004').toLowerCase();
+    return isCanaryChain
+      ? `curl -sLO ${url} && python3 attack.py`
+      : `curl -sLO ${url} && python3 attack.py --ai-prompt`;
+  }
+
+  function renderCanaryRespawnPills() {
+    const slain = Number(Network.canaryEpochsSlain || 0);
+    const canaryId = Network.activeCanaryId || '0x9004';
+    const heroPill = $('canary-respawn-pill');
+    if (heroPill) {
+      if (slain > 0) {
+        heroPill.hidden = false;
+        heroPill.textContent = `Auto-Respawn Live · ${canaryId} · ${num(slain)} Slain`;
+      } else {
+        heroPill.hidden = true;
+      }
+    }
+    const rtPill = $('redteam-respawn-pill');
+    if (rtPill) {
+      if (slain > 0) {
+        rtPill.hidden = false;
+        rtPill.textContent = `Auto-Respawn Live · Active ${canaryId} · ${num(slain)} Slain`;
+      } else {
+        rtPill.hidden = true;
+      }
+    }
+  }
 
   let toastTimer = null;
   let activeTierTab = 'all';
@@ -286,10 +327,16 @@
     const hubRpc = Network.endpoints.rpc || `${base}/rpc`;
     const s9001Rpc = Network.endpoints.subnet9001Rpc || `${base}/rpc/subnet-9001`;
     const s9002Rpc = Network.endpoints.subnet9002Rpc || `${base}/rpc/subnet-9002`;
+    const sub9003 = Network.getSubnets().find((s) => s.id.toLowerCase() === '0x9003');
+    const s9003Rpc = (sub9003?.rpcPath
+      ? (/^https?:\/\//i.test(sub9003.rpcPath) ? sub9003.rpcPath : `${base}${sub9003.rpcPath}`)
+      : '') || Network.endpoints.subnet9003Rpc || `${base}/rpc/subnet-9003`;
     const networkApi = Network.endpoints.network || `${base}/api/network`;
     const targetsApi = Network.endpoints.targets || `${base}/api/targets`;
     const benchmarksApi = Network.endpoints.benchmarks || `${base}/api/benchmarks`;
     const explorerBase = Network.explorerBaseUrl || BPQ.getExplorerBaseUrl();
+    const activeCanaryId = Network.activeCanaryId || '0x9004';
+    const iip64 = Network.iip64Contracts || {};
 
     const navEx = $('nav-block-explorer');
     if (navEx) navEx.href = explorerBase;
@@ -311,11 +358,28 @@
     setTxt('doc-hub-rpc', hubRpc);
     setTxt('doc-s9001-rpc', s9001Rpc);
     setTxt('doc-s9002-rpc', s9002Rpc);
+    setTxt('doc-s9003-rpc', s9003Rpc);
     setTxt('doc-network-api', networkApi);
     setTxt('doc-targets-api', targetsApi);
     setTxt('doc-benchmarks-api', benchmarksApi);
     setTxt('doc-pouw-api', Network.endpoints?.pouwStatus || '/api/pouw/status');
     setTxt('doc-explorer-url', explorerBase);
+
+    if (iip64.pqVerifier) setTxt('doc-iip64-verifier', iip64.pqVerifier);
+    if (iip64.disabledAlgOracle) setTxt('doc-iip64-oracle', iip64.disabledAlgOracle);
+    if (iip64.pqProofVerifierAdapter) setTxt('doc-iip64-adapter', iip64.pqProofVerifierAdapter);
+    if (iip64.eip8141FrameOps) setTxt('doc-iip64-frameops', iip64.eip8141FrameOps);
+    if (iip64.iotexPqAccountImpl) setTxt('doc-iip64-impl', iip64.iotexPqAccountImpl);
+    if (iip64.iotexPqAccountFactory) setTxt('doc-iip64-factory', iip64.iotexPqAccountFactory);
+    if (iip64.frameTxExpiryVerifier) setTxt('doc-iip64-expiry', iip64.frameTxExpiryVerifier);
+
+    setTxt('docs-canary-code', `# 1. Rung 0 Auto-Respawn Canary (currently active: ${activeCanaryId}):
+curl -sLO ${base}/api/targets/${activeCanaryId}/attack.py && python3 attack.py
+
+# 2. Any Rung 1–3 or custom target (0x8004, 0x8005, 0x8006, ...):
+curl -sLO ${base}/api/targets/0x8004/attack.py
+python3 attack.py --ai-prompt            # emit self-contained AI agent prompt & forge_signature() stub
+python3 attack.py --verify-sig 0x...     # 50ms free eth_call dry-run on Hub 0x64000B / 0x67000C`);
 
     const registryAddr = Network.meta?.contracts?.lightClientRegistry
       || Network.meta?.lightClientRegistry
@@ -342,20 +406,25 @@ BUNKERNET_PRIVATE_KEY=0x... bunkernet-cli register \\
       nativeCurrency: { name: 'BPQ', symbol: 'BPQ', decimals: 18 },
       rpcUrls: [hubRpc],
       blockExplorerUrls: [explorerBase],
+      activeCanaryId,
+      iip64Contracts: iip64,
       apis: {
         network: networkApi,
         targets: targetsApi,
         benchmarks: benchmarksApi,
+        pouwLeaderboard: Network.endpoints?.pouwLeaderboard || `${base}/api/pouw/leaderboard`,
       },
       subnets: {
         '0x9001': s9001Rpc,
         '0x9002': s9002Rpc,
+        '0x9003': s9003Rpc,
       },
     }, null, 2));
 
     setTxt('foundry-code', `cast block-number --rpc-url ${hubRpc}
 cast block-number --rpc-url ${s9001Rpc}
 cast block-number --rpc-url ${s9002Rpc}
+cast block-number --rpc-url ${s9003Rpc}
 cast call 0x0000000000000000000000000000000000670001 "finalizedBlock()(uint64)" --rpc-url ${hubRpc}`);
 
     setTxt('viem-code', `import { defineChain, createPublicClient, http } from 'viem';
@@ -372,7 +441,7 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
   }
 
   function renderQuickTerminal() {
-    const cmd = QUICK_TERM_COMMANDS[activeTermTab] || QUICK_TERM_COMMANDS.redteam;
+    const cmd = getQuickTermCommand(activeTermTab);
     const cmdEl = $('quick-term-cmd');
     if (cmdEl) cmdEl.textContent = cmd;
     document.querySelectorAll('[data-term-tab]').forEach((btn) => {
@@ -380,6 +449,7 @@ const client = createPublicClient({ chain: bunkernet, transport: http() });`);
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-selected', active ? 'true' : 'false');
     });
+    renderCanaryRespawnPills();
   }
 
   function setWalletCipherOptions(preferredId) {
@@ -617,12 +687,13 @@ bunkernet-cli account call --scheme ${suite.id} \\
         survivedBlocks: s.survivedBlocks || s.checkpoints || 0,
         trophyToken: s.trophyToken || 'BPQ-3',
         sponsor: s.sponsor || 'BunkerNet Red-Team Fund',
-        offchainGrant: s.offchainGrant || 'BPQ-3 Trophy · First-Blood Grant',
+        offchainGrant: s.offchainGrant || 'BPQ-3 · Auto-Respawn Canary Trophy',
         redeemUrl: s.redeemUrl || 'https://github.com/iotexproject/bunkernet-sdk',
         status: s.status,
       }));
 
-    // Sort open red-team bounties to the top in ascending Rung order (Rung 0 -> Rung 1 -> Rung 2 -> Rung 3)
+    // Sort open red-team targets to the top in ascending Rung order (Rung 0 -> Rung 1 -> Rung 2 -> Rung 3),
+    // and sort old slain/quarantined canary epochs to the bottom so the top Red-Team target is ALWAYS live & breakable!
     const rungOrder = (x) => {
       const m = String(x.rung || '').match(/rung\s*(\d+)/i);
       return m ? Number(m[1]) : 99;
@@ -630,8 +701,8 @@ bunkernet-cli account call --scheme ${suite.id} \\
     const combined = [...redTeamChains, ...suites.map((s) => ({ ...s, isChain: false }))].sort((a, b) => {
       const rank = (x) => {
         if (x.isRedTeamTarget && x.status === 'Active') return 0;
-        if (x.status === 'Quarantined' || x.status === 'Broken') return 1;
-        if (x.tier === 'Anchor') return 2;
+        if (x.tier === 'Anchor') return 1;
+        if (x.status !== 'Quarantined' && x.status !== 'Broken') return 2;
         return 3;
       };
       const ra = rank(a);
@@ -648,7 +719,7 @@ bunkernet-cli account call --scheme ${suite.id} \\
     const hardenedCount = combined.filter((s) => !s.isRedTeamTarget).length;
 
     const openTabEl = $('tab-open-bounties');
-    if (openTabEl) openTabEl.textContent = `Open Bounties (${openRungs.length})`;
+    if (openTabEl) openTabEl.textContent = `Open Targets (${openRungs.length})`;
     const hardTabEl = $('tab-hardened');
     if (hardTabEl) hardTabEl.textContent = `Hardened & Anchor (${hardenedCount})`;
 
@@ -668,8 +739,8 @@ bunkernet-cli account call --scheme ${suite.id} \\
     const kpiBounty = $('kpi-bounty');
     if (kpiBounty) {
       kpiBounty.textContent = openRungs.length
-        ? `${openRungs.length} targets`
-        : 'All claimed';
+        ? `${openRungs.length} live`
+        : 'Respawning';
     }
 
     const tableEl = $('registry-table');
@@ -686,8 +757,8 @@ bunkernet-cli account call --scheme ${suite.id} \\
             <th>Target</th>
             <th>Rung / Tier</th>
             <th>Trophy</th>
-            <th>Sponsor &amp; Grant</th>
-            <th class="num-col">Action</th>
+            <th>Proof-of-Kill &amp; Origin</th>
+            <th class="num-col">AI Scaffold &amp; Kit</th>
           </tr>
         </thead>
         <tbody>
@@ -697,13 +768,13 @@ bunkernet-cli account call --scheme ${suite.id} \\
             const cleanTier = (!s.isRedTeamTarget && String(s.tier || '').toLowerCase() === 'canary') ? 'Active' : (s.tier || 'Active');
             const trophyCls = isHalted ? 'trophy-pill is-claimed' : (isOpenTarget ? 'trophy-pill is-open' : 'trophy-pill');
             const rungBadge = isOpenTarget
-              ? `<span class="rung-pill is-target">${esc(s.rung || 'Open Bounty')}</span>`
+              ? `<span class="rung-pill is-target">${esc(s.rung || 'Open Target')}</span>`
               : (isHalted
-                ? '<span class="tier-tag quarantined">Quarantined</span>'
+                ? '<span class="tier-tag quarantined">Slain · Quarantined</span>'
                 : `<span class="${tierTagClass(cleanTier)}">${esc(cleanTier)}</span>`);
             const rowAttr = s.isChain ? `data-subnet-row="${esc(s.id)}"` : `data-scheme-row="${esc(s.id)}"`;
             const btnAttr = s.isChain ? `data-subnet-row="${esc(s.id)}"` : `data-scheme="${esc(s.id)}"`;
-            const rawGrant = s.offchainGrant || `${s.trophyToken || 'BPQ'} Trophy · Sponsor Grant`;
+            const rawGrant = s.offchainGrant || `${s.trophyToken || 'BPQ'} · Proof-of-Kill Trophy`;
             const grantLabel = rawGrant.replace(/\s*\(Off-Chain[^)]*\)/i, '').trim() || rawGrant;
             const redeemAttrs = `data-redeem-info="1" data-redeem-trophy="${esc(s.trophyToken || 'BPQ')}" data-redeem-sponsor="${esc(s.sponsor || 'BunkerNet Research')}" data-redeem-grant="${esc(rawGrant)}" data-redeem-url="${esc(s.redeemUrl || '')}"`;
             return `
@@ -723,7 +794,10 @@ bunkernet-cli account call --scheme ${suite.id} \\
                   </div>
                 </td>
                 <td class="num-col">
-                  <button type="button" class="${isOpenTarget ? 'btn-primary btn-sm' : 'link-btn'}" ${btnAttr}>${isOpenTarget ? 'Attack Kit' : 'Inspect'}</button>
+                  <div class="row-action-group">
+                    <button type="button" class="btn-ghost-sm" data-copy-attack="${esc(s.id)}" title="Copy curl attack.py AI Agent / Cryptanalyst command">attack.py</button>
+                    <button type="button" class="${isOpenTarget ? 'btn-primary btn-sm' : 'link-btn'}" ${btnAttr}>${isOpenTarget ? 'Attack Kit' : 'Inspect'}</button>
+                  </div>
                 </td>
               </tr>
             `;
@@ -1049,14 +1123,22 @@ bunkernet-cli account call --scheme ${suite.id} \\
 
   function renderSubnets() {
     const el = $('subnets-cards');
-    const all = Network.getSubnets();
+    const rawAll = Network.getSubnets();
+    // Keep active peer chains (0x9001..0x9003) and the live active Canary ahead of old slain canary epochs
+    const all = [...rawAll].sort((a, b) => {
+      const aDead = a.status === 'Quarantined' ? 1 : 0;
+      const bDead = b.status === 'Quarantined' ? 1 : 0;
+      if (aDead !== bDead) return aDead - bDead;
+      return Number(a.subnetId || 0) - Number(b.subnetId || 0);
+    });
     const activeCount = all.filter((s) => s.status === 'Active').length;
     const quarantinedCount = all.filter((s) => s.status === 'Quarantined').length;
+    const slainCanaries = Number(Network.canaryEpochsSlain || 0);
 
     const kpiSub = $('kpi-subnets');
     if (kpiSub) {
       kpiSub.textContent = quarantinedCount > 0
-        ? `${activeCount} active · ${quarantinedCount} halted`
+        ? `${activeCount} active · ${quarantinedCount} slain`
         : `${activeCount} active`;
     }
 
@@ -1072,8 +1154,11 @@ bunkernet-cli account call --scheme ${suite.id} \\
       const cardCls = isHalted ? 'is-halted' : (isTarget ? 'is-redteam' : '');
       const pillCls = isHalted ? 'is-halted' : (isTarget ? 'is-bounty' : 'is-active');
       const pillText = isHalted
-        ? 'Quarantined'
-        : (isTarget ? `Open Bounty · ${s.trophyToken || 'BPQ-3'}` : 'Active');
+        ? 'Slain · Quarantined'
+        : (isTarget
+          ? `Open Target · ${s.trophyToken || 'BPQ-3'}${slainCanaries > 0 ? ` (${slainCanaries} Slain)` : ''}`
+          : 'Active');
+      const ckpts = Number(s.checkpoints || 0);
 
       return `
         <article class="subnet-card ${cardCls}" data-subnet-row="${esc(s.id)}" tabindex="0" role="button">
@@ -1084,6 +1169,7 @@ bunkernet-cli account call --scheme ${suite.id} \\
                 <span class="mono">${esc(s.id)}</span>
                 <span>·</span>
                 <span>${esc(cleanChainAlgLabel(s))}</span>
+                ${s.escrowBalance && s.escrowBalance !== '—' ? `<span>·</span><span class="mono">${esc(s.escrowBalance)} escrow</span>` : ''}
               </div>
             </div>
             <span class="status-pill ${pillCls}">
@@ -1094,8 +1180,8 @@ bunkernet-cli account call --scheme ${suite.id} \\
           <p class="subnet-card-desc">${esc(s.description)}</p>
           <div class="subnet-card-stats stats-3">
             <div>
-              <span class="stat-k">Block Height</span>
-              <span class="stat-v mono">#${num(s.liveHeight || s.finalizedHeight)}</span>
+              <span class="stat-k">Height · Checkpoints</span>
+              <span class="stat-v mono">#${num(s.liveHeight || s.finalizedHeight)} · ${num(ckpts)} ckpt</span>
             </div>
             <div>
               <span class="stat-k">QC Size</span>
@@ -1446,6 +1532,7 @@ bunkernet-cli account call --scheme ${suite.id} \\
           }
 
           renderNetworkChrome();
+          renderQuickTerminal();
           renderPoUWPanel();
           renderMinerView();
           renderSubnets();
@@ -1481,7 +1568,7 @@ bunkernet-cli account call --scheme ${suite.id} \\
     const isChain = bundle.targetKind === 'consensus' || bundle.type === 'consensus-chain' || String(tid).toLowerCase().startsWith('0x9');
     const bundleUrl = Network.getTargetBundleUrl(tid);
     const binUrl = bundle.verifierBinUrl || Network.getTargetVerifierUrl(tid);
-    const attackUrl = bundle.attackScriptUrl || bundle.attackStarterUrl || (String(tid).toLowerCase() === '0x9004' ? Network.getAttackScriptUrl('0x9004') : '');
+    const attackUrl = bundle.attackScriptUrl || bundle.attackStarterUrl || Network.getAttackScriptUrl(tid);
 
     let prompt;
     if (bundle.aiAgentPrompt && String(bundle.aiAgentPrompt).trim().length > 40) {
@@ -1495,42 +1582,40 @@ bunkernet-cli account call --scheme ${suite.id} \\
         : (bundle.witnessSpec || 'Fetch bundle.json for exact byte offsets and verification vectors.');
       prompt = [
         `# BunkerNet Red-Team Target Mission: ${bundle.name || tid} (${tid})`,
-        `- Trophy Token: ${bundle.trophyToken || 'BPQ-N'} (verifiable on-chain proof-of-kill; sponsor: ${bundle.sponsor || 'BunkerNet Red-Team Fund'})`,
+        `- Proof-of-Kill Trophy: ${bundle.trophyToken || 'BPQ-N'} (origin: ${bundle.sponsor || 'BunkerNet Red-Team'})`,
         `- Target Type: ${isChain ? 'Consensus Chain (Commit-Reveal Fraud Proof on LightClientRegistry)' : 'Account Cipher (Commit-Reveal Break Proof on BountyVault 0x670002)'}`,
         `- Hub RPC: ${bundle.rpcUrl || bundle.hubRpc || Network.endpoints.rpc} (Chain ID 4691)`,
+        `- Python 3 AI Agent Scaffold: ${attackUrl}`,
         `- Target Bundle JSON: ${bundleUrl}`,
         `- Verifier RV64IM Binary: ${binUrl}`,
-        attackUrl ? `- Starter Python Script: ${attackUrl}` : null,
         '',
         '## Objective',
         isChain
           ? `Forge two conflicting 128-byte CheckpointHeaders at the same (subnetId=${tid}, height) with different blockHash values such that both pass VerifyQC on the RV64IM verifier.`
-          : `Find a valid EUF-CMA forgery (or collision) against ${bundle.name || tid} (${tid}) that passes RV64IM Sandbox 0x67000C verification.`,
+          : `Implement forge_signature() in attack.py to produce a valid EUF-CMA forgery (or collision) against ${bundle.name || tid} (${tid}) that passes Hub 0x64000B / RV64IM Sandbox 0x67000C verification.`,
         '',
         '## Witness Encoding Specification',
         witnessDesc,
         '',
         '## Step-by-Step Instructions for Your Autonomous Agent',
-        `1. Fetch the full target bundle: curl -sL ${bundleUrl} > bundle.json`,
-        `2. Download verifier bytecode: curl -sL ${binUrl} -o verifier.bin`,
-        attackUrl
-          ? `3. Run the 30-second starter script: curl -sL ${attackUrl} | python3`
-          : '3. Analyze the verifier / parameters, recover the forgery witness locally, and verify via eth_call against Sandbox 0x67000C.',
-        `4. Submit on-chain to claim Trophy ${bundle.trophyToken || 'BPQ-N'}.`,
-      ].filter((line) => line !== null).join('\n');
+        `1. Pull the zero-dependency starter scaffold: curl -sLO ${attackUrl} && python3 attack.py --ai-prompt`,
+        `2. Fetch full vectors & verifier bytecode: curl -sLO ${bundleUrl} && curl -sLO ${binUrl}`,
+        '3. Fill in forge_signature() and dry-run in 50ms via free eth_call: python3 attack.py --verify-sig 0x<YourWitnessHex>',
+        `4. Execute Commit-Reveal on-chain to capture Trophy ${bundle.trophyToken || 'BPQ-N'}.`,
+      ].join('\n');
     }
 
-    await copyText(prompt, `Copied AI Agent Prompt for ${bundle.name || tid} (${bundle.trophyToken || tid})!`);
+    await copyText(prompt, `Copied AI Agent Prompt for ${bundle.name || tid} (${bundle.trophyToken || tid}).`);
   }
 
   function showRedeemModal({ trophy, sponsor, grant, url }) {
     const cleanTrophy = trophy || 'BPQ-N';
     const cleanSponsor = sponsor || 'BunkerNet Research';
-    const cleanGrant = grant || 'Sponsor Research Grant (Off-Chain Redeem)';
+    const cleanGrant = grant || `${cleanTrophy} · Proof-of-Kill Trophy`;
     const externalUrl = url && /^https?:\/\//i.test(url) && !/bunkerpq\.ai\/?#redeem/i.test(url) ? url : '';
 
-    $('redeem-kicker').textContent = `TROPHY ${cleanTrophy} · OFF-CHAIN REDEMPTION`;
-    $('redeem-title').textContent = `How ${cleanTrophy} Redemption Works`;
+    $('redeem-kicker').textContent = `TROPHY ${cleanTrophy} · ON-CHAIN PROOF-OF-KILL`;
+    $('redeem-title').textContent = `About ${cleanTrophy} Proof-of-Kill Trophies`;
     $('redeem-body').innerHTML = `
       <div class="drawer-trophy-hero">
         <div class="drawer-trophy-top">
@@ -1541,15 +1626,15 @@ bunkernet-cli account call --scheme ${suite.id} \\
       </div>
 
       <ol class="doc-list">
-        <li><strong>Zero-Value Hub Isolation:</strong> Native <code>BPQ</code> gas on Chain 4691 has zero monetary value. BunkerNet never custodies USD, USDC, or production tokens.</li>
-        <li><strong>Atomic On-Chain Proof-of-Kill:</strong> When you (or your AI Agent / GPU cluster) submit a valid Commit-Reveal BreakProof or FraudProof, the Hub deterministically verifies it inside the RV64IM sandbox and atomically awards unique Trophy <code>${esc(cleanTrophy)}</code> to your solver address.</li>
-        <li><strong>Sponsor Portal Settlement:</strong> Sign a standard EIP-191 ownership message with the address holding <code>${esc(cleanTrophy)}</code> (plus the winning Hub tx hash) on the target sponsor's grant portal to claim the sponsor's off-chain USD/USDC or token grant.</li>
-        <li><strong>For External Teams Connecting a Chain:</strong> Register your verifier on the Hub to receive your own numbered trophy (e.g. <code>BPQ-19</code>) and attach your custom <code>redeemUrl</code> + grant terms.</li>
+        <li><strong>Zero-Value Research Hub:</strong> Native <code>BPQ</code> fuel on Chain 4691 has zero monetary value. Researchers, developers, and AI/GPU hunters capture <code>BPQ-N</code> trophies for cryptographic sport, verifiable proof-of-skill, and open post-quantum research.</li>
+        <li><strong>Atomic On-Chain Proof-of-Kill:</strong> Submitting a valid Commit-Reveal BreakProof or FraudProof verifies your witness deterministically inside RV64IM precompile <code>0x67000C</code>, quarantines the broken target, and transfers unique Trophy <code>${esc(cleanTrophy)}</code> to your solver wallet.</li>
+        <li><strong>Optional Sponsor Recognition:</strong> External connected-chain sponsors may optionally recognize <code>${esc(cleanTrophy)}</code> holders at their own discretion via standard EIP-191 wallet-signature attestation.</li>
+        <li><strong>Epoch 0 Experimental Preview:</strong> BunkerNet Hub is in early launch tuning — network state and trophy ledgers may re-genesis as consensus plugins and sandbox rules evolve.</li>
       </ol>
 
       <div class="btn-row">
-        ${externalUrl ? `<a class="btn-primary" href="${esc(externalUrl)}" target="_blank" rel="noopener">Open Sponsor Portal ↗</a>` : ''}
-        <a class="btn-secondary" href="${esc(BPQ.getExplorerBaseUrl())}" target="_blank" rel="noopener">Verify On-Chain in Explorer ↗</a>
+        ${externalUrl ? `<a class="btn-primary" href="${esc(externalUrl)}" target="_blank" rel="noopener">View Target Repo ↗</a>` : ''}
+        <a class="btn-secondary" href="${esc(BPQ.getExplorerBaseUrl())}" target="_blank" rel="noopener">Inspect On-Chain in Explorer ↗</a>
         <button type="button" class="btn-ghost-sm" data-close>Close</button>
       </div>
     `;
@@ -1561,8 +1646,9 @@ bunkernet-cli account call --scheme ${suite.id} \\
     if (!s) throw new Error('Connected chain not found.');
     const registryAddr = Network.meta?.contracts?.lightClientRegistry || Network.meta?.lightClientRegistry || '<LIGHT_CLIENT_REGISTRY_ADDR>';
     const hubRpc = Network.endpoints.rpc;
-    const starterCmd = `curl -sL ${Network.getAttackScriptUrl(s.id)} | python3`;
-    const castCmd = `# Option A (Recommended — Front-Run-Proof: claims 50 BPQ + Trophy ${s.trophyToken || 'BPQ-3'})
+    const attackUrl = Network.getAttackScriptUrl(s.id);
+    const starterCmd = `curl -sLO ${attackUrl} && python3 attack.py\n# Or inspect AI prompt / 50ms eth_call pre-flight:\npython3 attack.py --ai-prompt\npython3 attack.py --verify-sig 0x...`;
+    const castCmd = `# Option A (Recommended — Anti-Frontrun Commit-Reveal: captures Trophy ${s.trophyToken || 'BPQ-3'})
 # Run Step 1 above; attack.py computes exact COMMIT_HASH and prints ready-to-run commands:
 cast send ${registryAddr} "commitFraudProof(uint32,bytes32)" ${s.id} "$COMMIT_HASH" \\
   --rpc-url ${hubRpc} --private-key "$PRIVATE_KEY"
@@ -1572,7 +1658,7 @@ cast send ${registryAddr} \\
   ${s.id} $HEIGHT 0 $BLOCK_HASH_A $OUTBOX_A 7 $QC_A 0 $BLOCK_HASH_B $OUTBOX_B 7 $QC_B $SALT \\
   --rpc-url ${hubRpc} --private-key "$PRIVATE_KEY"
 
-# Option B (1-Tx Emergency Quarantine — halts immediately; burns bounty to 0xdead)
+# Option B (1-Tx Emergency Quarantine — halts immediately; burns vault bond to 0xdead)
 cast send ${registryAddr} \\
   "submitFraudProof(uint32,uint64,uint64,bytes32,bytes32,uint64,bytes,uint64,bytes32,bytes32,uint64,bytes)" \\
   ${s.id} $HEIGHT 0 $BLOCK_HASH_A $OUTBOX_A 7 $QC_A 0 $BLOCK_HASH_B $OUTBOX_B 7 $QC_B \\
@@ -1584,14 +1670,14 @@ cast send ${registryAddr} \\
       <div class="drawer-trophy-hero">
         <div class="drawer-trophy-top">
           <span class="trophy-pill is-open">${esc(s.trophyToken || 'BPQ-3')} Proof-of-Kill</span>
-          <span class="mono-meta">${esc(s.offchainGrant || 'Sponsor Grant')}</span>
+          <span class="mono-meta">${esc(s.offchainGrant || 'Proof-of-Kill Trophy')}</span>
         </div>
-        <div class="drawer-trophy-sub">Submitting two conflicting 128-byte checkpoint headers at the same height with valid QCs quarantines <code>${esc(s.id)}</code>. Use Option A (Commit-Reveal) to claim 50 BPQ + ${esc(s.trophyToken || 'BPQ-3')}, or Option B for immediate 1-tx emergency halt.</div>
+        <div class="drawer-trophy-sub">Submitting two conflicting 128-byte checkpoint headers at the same height with valid QCs quarantines <code>${esc(s.id)}</code> and awards Trophy <code>${esc(s.trophyToken || 'BPQ-3')}</code> (auto-respawning the next Canary epoch if this is the Rung-0 Canary).</div>
       </div>
 
       <div>
         <div class="panel-head">
-          <h2>1. Run 30-Second Starter Script</h2>
+          <h2>1. Zero-Dependency Python 3 Starter (<code>attack.py</code>)</h2>
           <button type="button" class="btn-ghost-sm" data-copy="fp-starter-cmd">Copy</button>
         </div>
         <pre id="fp-starter-cmd">${esc(starterCmd)}</pre>
@@ -1616,6 +1702,7 @@ cast send ${registryAddr} \\
       </div>
 
       <div class="btn-row">
+        <a class="btn-secondary" href="${esc(attackUrl)}" target="_blank" rel="noopener">attack.py ↗</a>
         <a class="btn-secondary" href="${esc(Network.getTargetBundleUrl(s.id))}" target="_blank" rel="noopener">Bundle (.json)</a>
         <a class="btn-secondary" href="${esc(Network.getTargetVerifierUrl(s.id))}" target="_blank" rel="noopener">Verifier (.bin)</a>
         <button type="button" class="btn-primary" data-ai-prompt="${esc(s.id)}">Copy AI Prompt</button>
@@ -1649,20 +1736,30 @@ cast send ${registryAddr} \\
     const rpcDisplay = s.rpcPath
       ? (/^https?:\/\//i.test(s.rpcPath) ? s.rpcPath : `${Network.endpoints.api}${s.rpcPath}`)
       : '—';
+    const attackUrl = Network.getAttackScriptUrl(s.id);
+    const attackQuickCmd = `curl -sLO ${attackUrl}\npython3 attack.py --ai-prompt          # print target spec & forge stub\npython3 attack.py --verify-sig 0x...   # 50ms free eth_call pre-flight on 0x67000C`;
 
     const topHtml = `
       <div class="drawer-trophy-hero">
         <div class="drawer-trophy-top">
           <span class="trophy-pill ${s.isRedTeamTarget ? 'is-open' : ''}">Trophy ${esc(s.trophyToken || 'BPQ-0')}</span>
-          <button type="button" class="link-btn" data-redeem-info="1" data-redeem-trophy="${esc(s.trophyToken || 'BPQ-0')}" data-redeem-sponsor="${esc(s.sponsor || 'BunkerNet Research')}" data-redeem-grant="${esc(s.offchainGrant || 'Off-chain sponsor grant upon verified break')}" data-redeem-url="${esc(s.redeemUrl || '')}">Sponsor Redemption</button>
+          <button type="button" class="link-btn" data-redeem-info="1" data-redeem-trophy="${esc(s.trophyToken || 'BPQ-0')}" data-redeem-sponsor="${esc(s.sponsor || 'BunkerNet Research')}" data-redeem-grant="${esc(s.offchainGrant || 'On-chain proof-of-kill trophy')}" data-redeem-url="${esc(s.redeemUrl || '')}">Proof-of-Kill Info</button>
         </div>
-        <div class="drawer-trophy-sub"><strong>${esc(s.sponsor || 'BunkerNet Research')}</strong> · ${esc(s.offchainGrant || 'Off-chain sponsor grant upon verified break')}</div>
+        <div class="drawer-trophy-sub"><strong>${esc(s.sponsor || 'BunkerNet Research')}</strong> · ${esc(s.offchainGrant || 'On-chain proof-of-kill trophy')}</div>
       </div>
       <div class="drawer-kit-bar">
+        <a class="btn-ghost-sm" href="${esc(attackUrl)}" target="_blank" rel="noopener">attack.py ↗</a>
         <a class="btn-ghost-sm" href="${esc(Network.getTargetBundleUrl(s.id))}" target="_blank" rel="noopener">Bundle (.json)</a>
         <a class="btn-ghost-sm" href="${esc(Network.getTargetVerifierUrl(s.id))}" target="_blank" rel="noopener">Verifier (.bin)</a>
         <button type="button" class="btn-secondary" data-ai-prompt="${esc(s.id)}">Copy AI Prompt</button>
         <button type="button" class="btn-primary" data-fraud-proof="${esc(s.id)}">Submit Fraud Proof</button>
+      </div>
+      <div class="doc-code-frame drawer-code-frame">
+        <div class="doc-code-bar">
+          <span>AI Agent &amp; Pre-Flight Starter (<code>attack.py</code>)</span>
+          <button type="button" class="btn-ghost-sm" data-copy-attack="${esc(s.id)}">Copy CLI</button>
+        </div>
+        <pre>${esc(attackQuickCmd)}</pre>
       </div>
     `;
 
@@ -1693,20 +1790,30 @@ cast send ${registryAddr} \\
     if (!s) throw new Error('Cipher suite not found.');
     const pre = Network.precompiles;
     const txUrl = txExplorerHref(s.txHash);
+    const attackUrl = Network.getAttackScriptUrl(s.id);
+    const attackQuickCmd = `curl -sLO ${attackUrl}\npython3 attack.py --ai-prompt          # print target spec & forge_signature() stub\npython3 attack.py --verify-sig 0x...   # 50ms free eth_call pre-flight on 0x64000B / 0x67000C`;
 
     const topHtml = `
       <div class="drawer-trophy-hero">
         <div class="drawer-trophy-top">
           <span class="trophy-pill ${s.isRedTeamTarget ? 'is-open' : ''}">Trophy ${esc(s.trophyToken || 'BPQ')}</span>
-          <button type="button" class="link-btn" data-redeem-info="1" data-redeem-trophy="${esc(s.trophyToken || 'BPQ-0')}" data-redeem-sponsor="${esc(s.sponsor || 'BunkerNet Research')}" data-redeem-grant="${esc(s.offchainGrant || 'Off-chain sponsor grant upon verified break')}" data-redeem-url="${esc(s.redeemUrl || '')}">Sponsor Redemption</button>
+          <button type="button" class="link-btn" data-redeem-info="1" data-redeem-trophy="${esc(s.trophyToken || 'BPQ-0')}" data-redeem-sponsor="${esc(s.sponsor || 'BunkerNet Research')}" data-redeem-grant="${esc(s.offchainGrant || 'On-chain proof-of-kill trophy')}" data-redeem-url="${esc(s.redeemUrl || '')}">Proof-of-Kill Info</button>
         </div>
-        <div class="drawer-trophy-sub"><strong>${esc(s.sponsor || 'BunkerNet Research')}</strong> · ${esc(s.offchainGrant || 'Off-chain sponsor grant upon verified proof-of-kill')}</div>
+        <div class="drawer-trophy-sub"><strong>${esc(s.sponsor || 'BunkerNet Research')}</strong> · ${esc(s.offchainGrant || 'On-chain proof-of-kill trophy')}</div>
       </div>
       <div class="drawer-kit-bar">
+        <a class="btn-ghost-sm" href="${esc(attackUrl)}" target="_blank" rel="noopener">attack.py ↗</a>
         <a class="btn-ghost-sm" href="${esc(Network.getTargetBundleUrl(s.id))}" target="_blank" rel="noopener">Bundle (.json)</a>
         <a class="btn-ghost-sm" href="${esc(Network.getTargetVerifierUrl(s.id))}" target="_blank" rel="noopener">Verifier (.bin)</a>
         <button type="button" class="btn-secondary" data-ai-prompt="${esc(s.id)}">Copy AI Prompt</button>
         <button type="button" class="btn-primary" data-hunt="${esc(s.id)}">Submit Break Proof</button>
+      </div>
+      <div class="doc-code-frame drawer-code-frame">
+        <div class="doc-code-bar">
+          <span>AI Agent &amp; Pre-Flight Starter (<code>attack.py</code>)</span>
+          <button type="button" class="btn-ghost-sm" data-copy-attack="${esc(s.id)}">Copy CLI</button>
+        </div>
+        <pre>${esc(attackQuickCmd)}</pre>
       </div>
     `;
 
@@ -1949,6 +2056,17 @@ cast send ${registryAddr} \\
     const exp = Math.floor(Math.log10(v));
     const mant = (v / (10 ** exp)).toFixed(1);
     return `${mant}×10^${exp}`;
+  }
+
+  function fmtCompactSteps(val) {
+    const n = Number(val || 0);
+    if (!Number.isFinite(n) || n <= 0) return '0';
+    if (n >= 1e15) return `${(n / 1e15).toFixed(1)}P`;
+    if (n >= 1e12) return `${(n / 1e12).toFixed(1)}T`;
+    if (n >= 1e9) return `${(n / 1e9).toFixed(1)}B`;
+    if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
+    if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
+    return String(Math.round(n));
   }
 
   function positionSvgTooltip(wrapEl, tipEl, clientX, clientY) {
@@ -2523,11 +2641,17 @@ cast send ${registryAddr} \\
 
   function updateMinerCliSnippet(addr) {
     const clean = /^0x[0-9a-fA-F]{40}$/.test(String(addr || '').trim()) ? String(addr).trim() : '0xYourAddress';
+    if ($('miner-gpu-cmd')) {
+      $('miner-gpu-cmd').textContent = `bunkernet-miner --gpu --wallet ${clean}`;
+    }
     if ($('miner-cli-cmd')) {
       $('miner-cli-cmd').textContent = `bunkernet-miner --wallet ${clean} --workers ${HW_CORES}`;
     }
     if ($('pouw-cli-inline') && clean !== '0xYourAddress') {
-      $('pouw-cli-inline').textContent = `bunkernet-miner --wallet ${clean} --workers 4`;
+      $('pouw-cli-inline').textContent = `bunkernet-miner --gpu --wallet ${clean}`;
+    }
+    if (activeTermTab === 'pouw') {
+      renderQuickTerminal();
     }
   }
 
@@ -2974,12 +3098,29 @@ cast send ${registryAddr} \\
     const host = $('miner-leaderboard');
     if (!host) return;
     const st = Network.getPoUWStatus() || {};
-    const list = Array.isArray(st.leaderboard) ? st.leaderboard : [];
+    const list = Array.isArray(st.topMiners)
+      ? st.topMiners
+      : (Array.isArray(st.leaderboard) ? st.leaderboard : []);
+    const totalMiners = Number(st.totalMiners ?? list.length ?? 0);
+    const totalEl = $('miner-total-solvers');
+    if (totalEl) {
+      totalEl.textContent = totalMiners > 0
+        ? `${num(totalMiners)} active solver${totalMiners === 1 ? '' : 's'}`
+        : (Network.mode === 'live' ? 'Live PoUW' : 'Offline Sandbox');
+    }
+
     const wst = globalThis.Web3Wallet?.getState?.();
-    const myAddr = (minerState.address || $('miner-address')?.value?.trim() || wst?.address || '').toLowerCase();
+    const myAddrs = new Set(
+      [wst?.address, minerState.address, $('miner-address')?.value?.trim()]
+        .filter((a) => /^0x[0-9a-fA-F]{40}$/.test(String(a || '')))
+        .map((a) => String(a).toLowerCase()),
+    );
 
     if (!list.length) {
-      host.innerHTML = '<div class="empty-cell">No Distinguished Points submitted yet.</div>';
+      const emptyMsg = Network.mode !== 'live' && !Network.rpcOnline
+        ? 'Connecting to live Hub PoUW leaderboard… Run Quick Drip or bunkernet-miner --gpu to claim #1.'
+        : 'No Distinguished Points recorded yet in this epoch — run Quick Drip or bunkernet-miner --gpu to claim Rank #1.';
+      host.innerHTML = `<div class="empty-cell">${esc(emptyMsg)}</div>`;
       return;
     }
 
@@ -2987,33 +3128,36 @@ cast send ${registryAddr} \\
       <table>
         <thead>
           <tr>
-            <th>#</th>
-            <th>Miner</th>
-            <th class="num-col">DPs</th>
-            <th class="num-col">Steps</th>
-            <th class="num-col">Minted</th>
+            <th>Rank</th>
+            <th>Solver</th>
+            <th class="num-col">Verified DPs</th>
+            <th class="num-col">Curve Steps</th>
+            <th class="num-col">BPQ Minted</th>
           </tr>
         </thead>
         <tbody>
-          ${list.slice(0, 12).map((m) => {
-            const isMe = myAddr && String(m.address || '').toLowerCase() === myAddr;
-            const addrUrl = BPQ.explorerAddressUrl(m.address, Network.meta?.explorerUrl);
+          ${list.slice(0, 12).map((m, idx) => {
+            const addrStr = String(m.address || '');
+            const isMe = addrStr && myAddrs.has(addrStr.toLowerCase());
+            const addrUrl = BPQ.explorerAddressUrl(addrStr, Network.meta?.explorerUrl);
             const mintedNum = Number(m.mintedBpq);
             const mintedFmt = Number.isFinite(mintedNum)
               ? mintedNum.toLocaleString('en-US', { maximumFractionDigits: 2 })
               : String(m.mintedBpq || '0');
+            const stdDps = Number(m.standardDps || 0);
+            const lgtDps = Number(m.lightDps || 0);
             return `
               <tr class="${isMe ? 'is-me-row' : ''}">
-                <td class="mono">${num(m.rank)}</td>
+                <td class="mono">#${num(m.rank ?? (idx + 1))}</td>
                 <td class="mono">
                   ${addrUrl
-                    ? `<a class="link-btn inline-ext" href="${esc(addrUrl)}" target="_blank" rel="noopener">${esc(shortAddr(m.address))}</a>`
-                    : esc(shortAddr(m.address))}
+                    ? `<a class="link-btn inline-ext" href="${esc(addrUrl)}" target="_blank" rel="noopener">${esc(shortAddr(addrStr))}</a>`
+                    : esc(shortAddr(addrStr))}
                   ${isMe ? '<span class="you-pill">YOU</span>' : ''}
                   ${Number(m.tiersCracked || 0) > 0 ? `<span class="trophy-pill is-open">${num(m.tiersCracked)} solved</span>` : ''}
                 </td>
-                <td class="num-col">${num(m.standardDps)}${Number(m.lightDps || 0) > 0 ? ` <span class="mono-meta">(+${num(m.lightDps)})</span>` : ''}</td>
-                <td class="num-col">${esc(fmtSciSteps(m.verifiedSteps))}</td>
+                <td class="num-col">${num(stdDps)}${lgtDps > 0 ? ` <span class="mono-meta">+${num(lgtDps)}</span>` : ''}</td>
+                <td class="num-col">${esc(fmtCompactSteps(m.verifiedSteps))}</td>
                 <td class="num-col mono-strong">${esc(mintedFmt)} BPQ</td>
               </tr>
             `;
@@ -3458,6 +3602,17 @@ cast send ${registryAddr} \\
         }
         $('sandbox-probe-result').hidden = true;
         openDialog('register-modal');
+        return;
+      }
+
+      const copyAttackBtn = e.target.closest('[data-copy-attack]');
+      if (copyAttackBtn) {
+        e.stopPropagation();
+        const tid = copyAttackBtn.dataset.copyAttack;
+        guard(() => copyText(
+          getAttackScaffoldCommand(tid),
+          `Copied attack.py starter command for ${tid}.`,
+        ), copyAttackBtn);
         return;
       }
 

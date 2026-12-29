@@ -32,7 +32,7 @@
         <a href="#ciphers" data-route="ciphers">Red-Team</a>
         <a href="#benchmarks" data-route="benchmarks">Benchmarks</a>
         <a href="#wallet" data-route="wallet">Signer</a>
-        <a href="#mine" data-route="mine">CPU Miner</a>
+        <a href="#mine" data-route="mine">Curve Miner</a>
         <a href="#docs" data-route="docs">Docs</a>
         <a id="nav-block-explorer" href="https://explorer.bunkerpq.ai" target="_blank" rel="noopener">Explorer ↗</a>
       </nav>
@@ -59,9 +59,9 @@
     <section id="view-arena" class="view">
       <div class="editorial-header">
         <div class="editorial-copy">
-          <div class="kicker">BUNKERNET · CHAIN 4691</div>
+          <div class="kicker">BUNKERNET · CHAIN 4691 · EPOCH 0 PREVIEW</div>
           <h1>A post-quantum hub where any chain can connect in</h1>
-          <p class="lead">BunkerNet is an independent, zero-value post-quantum R&amp;D network. Teams connect consensus chains without a hard fork, verify signatures inside a deterministic RV64IM sandbox, and expose schemes to live cryptanalysis bounties.</p>
+          <p class="lead">BunkerNet is an independent, zero-value post-quantum R&amp;D network. Teams connect consensus chains without a hard fork, verify signatures inside a deterministic RV64IM sandbox, and expose schemes to live cryptanalysis challenges.</p>
 
           <div class="quick-terminal" aria-label="Quick-start CLI">
             <div class="qt-header">
@@ -69,22 +69,26 @@
                 <button type="button" class="qt-tab active" role="tab" aria-selected="true" data-term-tab="redteam">Red-Team Exploit</button>
                 <button type="button" class="qt-tab" role="tab" aria-selected="false" data-term-tab="connect">Connect Chain</button>
                 <button type="button" class="qt-tab" role="tab" aria-selected="false" data-term-tab="benchmarks">Benchmarks JSON</button>
-                <button type="button" class="qt-tab" role="tab" aria-selected="false" data-term-tab="pouw">CPU Miner CLI</button>
+                <button type="button" class="qt-tab" role="tab" aria-selected="false" data-term-tab="pouw">CPU / GPU Miner</button>
               </div>
-              <button type="button" id="quick-term-copy" class="qt-copy-btn">Copy</button>
+              <div class="qt-header-right">
+                <span id="canary-respawn-pill" class="respawn-pill" hidden></span>
+                <button type="button" id="quick-term-copy" class="qt-copy-btn">Copy</button>
+              </div>
             </div>
             <div class="qt-body">
               <span class="qt-prompt" aria-hidden="true">$</span>
-              <code id="quick-term-cmd">curl -sL https://bunkerpq.ai/api/targets/0x9004/attack.py | python3</code>
+              <code id="quick-term-cmd">curl -sLO https://bunkerpq.ai/api/targets/0x9004/attack.py &amp;&amp; python3 attack.py</code>
             </div>
           </div>
 
           <div class="hero-links">
             <a class="btn-primary" href="#ciphers">Explore Red-Team</a>
             <a class="btn-secondary" href="#docs-connect">Connect a Chain</a>
-            <a class="hero-quiet-link" href="#mine">CPU Miner</a>
+            <a class="hero-quiet-link" href="#mine">Curve Miner</a>
             <a class="hero-quiet-link" href="#docs">Docs</a>
-            <a class="hero-quiet-link" href="https://github.com/iotexproject/bunkernet-sdk" target="_blank" rel="noopener">SDK ↗</a>
+            <a class="hero-quiet-link" href="https://github.com/iotexproject/pq-account-sdk" target="_blank" rel="noopener">PQ Account SDK ↗</a>
+            <a class="hero-quiet-link" href="https://github.com/iotexproject/bunkernet-sdk" target="_blank" rel="noopener">Chain SDK ↗</a>
             <a class="hero-quiet-link" href="https://github.com/iotexproject/iips/blob/master/iip-67.md" target="_blank" rel="noopener">IIP-67 Spec ↗</a>
           </div>
         </div>
@@ -103,10 +107,10 @@
             <span class="rail-val" id="kpi-subnets">—</span>
           </div>
           <div class="rail-row">
-            <span class="rail-key">Open Bounties</span>
+            <span class="rail-key">Open Targets</span>
             <span class="rail-val" id="kpi-bounty">—</span>
           </div>
-          <p class="rail-note">Zero-value BPQ R&amp;D network</p>
+          <p class="rail-note">Epoch 0 preview · Zero-value R&amp;D network (state may reset)</p>
         </aside>
       </div>
 
@@ -165,7 +169,10 @@
       <div class="subpage-header">
         <div>
           <h1 class="subpage-title">Red-Team Arena</h1>
-          <p class="subpage-desc">Download any target's RV64IM verifier binary and test vectors, find a signature forgery or conflicting checkpoint, and verify your break on-chain to claim its BPQ-N proof-of-kill trophy. BPQ has zero monetary value; trophies redeem directly with each target's sponsor. <a class="docs-inline-link" href="#docs-redteam">Commit-Reveal spec</a></p>
+          <p class="subpage-desc">Pull any target's zero-dependency Python 3 <code>attack.py</code> AI/cryptanalyst scaffold, RV64IM verifier binary, and test vectors, dry-run forgeries via 50ms <code>eth_call</code> against <code>0x64000B</code> / <code>0x67000C</code>, and capture its on-chain <code>BPQ-N</code> proof-of-kill trophy. BPQ has zero monetary value; external chain sponsors may optionally recognize <code>BPQ-N</code> holders at their own discretion. <a class="docs-inline-link" href="#docs-redteam">Commit-Reveal spec</a></p>
+        </div>
+        <div class="toolbar-actions">
+          <span id="redteam-respawn-pill" class="respawn-pill" hidden></span>
         </div>
       </div>
 
@@ -173,7 +180,7 @@
         <div class="ledger-toolbar">
           <div class="tab-strip" role="tablist" aria-label="Filter targets">
             <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tier-tab="all">All Targets</button>
-            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tier-tab="RedTeam" id="tab-open-bounties">Open Bounties</button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tier-tab="RedTeam" id="tab-open-bounties">Open Targets</button>
             <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tier-tab="Hardened" id="tab-hardened">Hardened &amp; Anchor</button>
           </div>
 
@@ -530,16 +537,21 @@
 
             <h3 class="docs-h3" id="ov-start-paths">Where to Start</h3>
             <ul class="doc-list">
-              <li><strong>Cryptanalysts &amp; AI/GPU Hunters:</strong> Jump to <a class="docs-inline-link" href="#docs-redteam">Red-Team &amp; BPQ-N Trophies</a> for the Commit-Reveal protocol and a 30-second exploit against Canary Chain <code>0x9004</code>.</li>
-              <li><strong>Post-Quantum Chain &amp; Cipher Teams:</strong> Jump to <a class="docs-inline-link" href="#docs-connect">Connect a Chain &amp; SDK</a> and <a class="docs-inline-link" href="#docs-rv64im">RV64IM Sandbox Spec</a> to compile and register your verifier.</li>
-              <li><strong>BPQ Test Fuel &amp; Classical Curve Challenge:</strong> Jump to <a class="docs-inline-link" href="#docs-bpq">BPQ Fuel &amp; ECC Curves</a> for the 21M 10-year halving chart and 10-rung Pollard's Rho staircase.</li>
+              <li><strong>Cryptanalysts &amp; AI/GPU Hunters:</strong> Jump to <a class="docs-inline-link" href="#docs-redteam">Red-Team &amp; BPQ-N Trophies</a> for the Commit-Reveal protocol, auto-respawning Rung-0 Canary, and universal <code>attack.py --ai-prompt</code> scaffold.</li>
+              <li><strong>Post-Quantum Smart Account &amp; Chain Engineers:</strong> Jump to <a class="docs-inline-link" href="#docs-connect">Connect a Chain &amp; SDK</a> for <code>IIP-64 §10.1</code> <code>EIP-8141</code> post-quantum accounts (<code>@iotexproject/pq-account-sdk</code>) and <code>bunkernet-cli</code> peer chains.</li>
+              <li><strong>BPQ Test Fuel &amp; Classical Curve Challenge:</strong> Jump to <a class="docs-inline-link" href="#docs-bpq">BPQ Fuel &amp; ECC Curves</a> for the 21M 10-year halving chart, 10-rung Pollard's Rho staircase, and <code>bunkernet-miner v0.2.0 --gpu</code> CUDA solver.</li>
             </ul>
 
-            <h3 class="docs-h3" id="ov-open-source">Open-Source Repositories</h3>
+            <div class="epoch-notice">
+              <strong>Epoch 0 · Experimental Preview:</strong> BunkerNet Hub (<code>Chain ID 4691</code>) is currently in Epoch 0 launch tuning. As consensus plugins, RV64IM sandbox rules, and the PoUW curve ladder evolve, network state, PoUW progress, and zero-value <code>BPQ</code> balances may be reset (re-genesised) without notice.
+            </div>
+
+            <h3 class="docs-h3" id="ov-open-source">Open-Source Developer Stack (4 Repositories)</h3>
             <ul class="doc-list">
-              <li><strong>Hub Chain &amp; Node Engine (Server) — <a class="docs-inline-link" href="https://github.com/iotexproject/iotex-core/tree/pqai" target="_blank" rel="noopener">iotexproject/iotex-core (pqai) ↗</a>:</strong> Full node implementation powering BunkerNet Hub (Chain ID 4691, isolated zero-value R&amp;D network) and reference peer chains (<code>0x9001</code>, <code>0x9002</code>), including Hegotá EIP-7702 / EIP-8141 account support and native precompiles <code>0x64000B</code>, <code>0x670001</code>, <code>0x670002</code>, and <code>0x67000C</code> (RV64IM sandbox).</li>
-              <li><strong>Chain-Connect &amp; Sidecar SDK (Client) — <a class="docs-inline-link" href="https://github.com/iotexproject/bunkernet-sdk" target="_blank" rel="noopener">iotexproject/bunkernet-sdk ↗</a>:</strong> Standalone Go SDK and <code>bunkernet-cli</code> (zero L1 monorepo dependency), local <code>pkg/rv64im</code> execution engine, Solidity interfaces, <code>#![no_std]</code> Rust RISC-V verifier template, Python Unix-socket sidecar, and red-team starter kits.</li>
-              <li><strong>Classical ECC PoUW Solver (Client) — <a class="docs-inline-link" href="https://github.com/iotexproject/bunkernet-miner" target="_blank" rel="noopener">iotexproject/bunkernet-miner ↗</a>:</strong> Zero-dependency multi-core Montgomery-batch Pollard's Rho CPU solver (Go &amp; Python) and reference NVIDIA CUDA kernel for minting zero-value <code>BPQ</code> test fuel across <code>ECC-48</code> to <code>secp128r1</code>.</li>
+              <li><strong>1. Hub L1 &amp; CLI (<code>go-ethereum v1.7.6</code> EIP-8141 + RV64IM <code>0x67000C</code> + <code>ioctl pqaccount</code>) — <a class="docs-inline-link" href="https://github.com/iotexproject/iotex-core/tree/pqai" target="_blank" rel="noopener">iotexproject/iotex-core (pqai) ↗</a>:</strong> Node implementation powering BunkerNet Hub (<code>Chain ID 4691</code>) and reference peer chains (<code>0x9001</code>, <code>0x9002</code>, <code>0x9003</code>), native precompiles <code>0x64000B</code>, <code>0x670001</code>, <code>0x670002</code>, <code>0x67000C</code>, and <code>ioctl pqaccount</code> / <code>ioctl pqkey</code>.</li>
+              <li><strong>2. Post-Quantum Smart Account TypeScript SDK (<code>v0.2.0</code>) — <a class="docs-inline-link" href="https://github.com/iotexproject/pq-account-sdk" target="_blank" rel="noopener">iotexproject/pq-account-sdk ↗</a>:</strong> Zero-native-dependency TypeScript/JS SDK for EIP-8141 (<code>Type 0x06</code> <code>FrameTx</code>) and <code>IIP-64 §10.1</code> post-quantum accounts — build &amp; test live on BunkerNet (<code>Chain ID 4691</code>) and switch 1 line for IoTeX Mainnet <code>Atlantic</code> (<code>Chain ID 4689</code>).</li>
+              <li><strong>3. Connected-Chain CLI &amp; RV64IM Verifier SDK (<code>v0.1.0</code>) — <a class="docs-inline-link" href="https://github.com/iotexproject/bunkernet-sdk" target="_blank" rel="noopener">iotexproject/bunkernet-sdk ↗</a>:</strong> Standalone Go SDK and <code>bunkernet-cli</code>, local <code>pkg/rv64im</code> execution engine, Solidity interfaces, <code>#![no_std]</code> Rust RISC-V verifier template, and Unix-socket consensus sidecars.</li>
+              <li><strong>4. Multi-Core CPU &amp; CUDA GPU PoUW Curve Solver (<code>v0.2.0</code>) — <a class="docs-inline-link" href="https://github.com/iotexproject/bunkernet-miner" target="_blank" rel="noopener">iotexproject/bunkernet-miner ↗</a>:</strong> High-throughput Montgomery-batch Pollard's Rho CPU &amp; 1-command NVIDIA CUDA GPU solver (<code>--gpu</code> with auto-<code>nvcc</code> build + <code>--leaderboard</code>) across <code>ECC-48</code> through <code>secp128r1</code>.</li>
             </ul>
           </article>
 
@@ -723,24 +735,26 @@
               </li>
             </ol>
 
-            <h3 class="docs-h3" id="rt-trophies">3. BPQ-N Trophies &amp; Off-Chain Sponsor Settlement</h3>
+            <h3 class="docs-h3" id="rt-trophies">3. BPQ-N Proof-of-Kill Trophies &amp; Auto-Respawn</h3>
             <ul class="doc-list">
-              <li><strong>Zero-Value Hub Isolation:</strong> BunkerNet Hub never custodies USD, USDC, or mainnet assets, and native BPQ fuel has zero monetary value.</li>
-              <li><strong>Atomic Proof-of-Kill:</strong> Valid reveals atomically quarantine the broken target and transfer its unique numbered trophy (e.g. BPQ-3, BPQ-16) to the solver wallet.</li>
-              <li><strong>Direct Sponsor Settlement:</strong> External teams attach their own <code>redeemUrl</code> and grant terms. Winners sign an EIP-191 ownership message with the trophy-holding wallet to settle grants directly with the sponsor.</li>
+              <li><strong>Zero-Value Hub Isolation:</strong> BunkerNet Hub holds zero monetary value; researchers, developers, and AI/GPU hunters capture <code>BPQ-N</code> trophies for cryptographic sport, on-chain proof-of-skill, and open research.</li>
+              <li><strong>Atomic Proof-of-Kill &amp; Canary Auto-Respawn:</strong> Valid reveals atomically quarantine the broken target and transfer its numbered trophy (e.g. <code>BPQ-3</code>, <code>BPQ-16</code>) to the solver wallet. When the Rung-0 Canary is slain, the Hub automatically respawns a fresh Canary epoch so the top target is always live.</li>
+              <li><strong>Optional Sponsor Recognition:</strong> External connected-chain sponsors may optionally recognize <code>BPQ-N</code> trophy holders at their own discretion via EIP-191 wallet-signature attestation.</li>
             </ul>
 
-            <h3 class="docs-h3" id="rt-quickstart">4. 30-Second Walkthrough: Canary Chain <code>0x9004</code></h3>
+            <h3 class="docs-h3" id="rt-quickstart">4. Universal <code>attack.py</code> AI Agent &amp; Cryptanalyst Starter Kit</h3>
             <div class="doc-code-frame">
               <div class="doc-code-bar">
-                <span>Shell · Inspect bundle &amp; forge conflicting QCs</span>
+                <span>Shell · Auto-respawn Canary &amp; Rung 1–3 AI Agent scaffold</span>
                 <button type="button" class="btn-ghost-sm" data-copy="docs-canary-code">Copy</button>
               </div>
-              <pre id="docs-canary-code"># 1. Inspect the machine-readable target bundle &amp; witness layout
-curl -sL https://bunkerpq.ai/api/targets/0x9004/bundle.json | jq .
+              <pre id="docs-canary-code"># 1. Rung 0 Auto-Respawn Canary (always targets the live active Canary epoch):
+curl -sLO https://bunkerpq.ai/api/targets/canary/attack.py &amp;&amp; python3 attack.py
 
-# 2. Run the 30-second starter exploit (forges conflicting QCs &amp; prints Commit-Reveal commands)
-curl -sL https://bunkerpq.ai/api/targets/0x9004/attack.py | python3</pre>
+# 2. Any Rung 1–3 or custom target (0x8004, 0x8005, 0x8006, ...):
+curl -sLO https://bunkerpq.ai/api/targets/0x8004/attack.py
+python3 attack.py --ai-prompt            # emit self-contained AI agent prompt &amp; forge_signature() stub
+python3 attack.py --verify-sig 0x...     # 50ms free eth_call dry-run on Hub 0x64000B / 0x67000C</pre>
             </div>
           </article>
 
@@ -799,17 +813,19 @@ curl -sL https://bunkerpq.ai/api/targets/0x9004/attack.py | python3</pre>
 
             <div class="doc-code-frame">
               <div class="doc-code-bar">
-                <span>Shell · Native Go, Python &amp; CUDA workers (<a class="docs-inline-link" href="https://github.com/iotexproject/bunkernet-miner" target="_blank" rel="noopener">iotexproject/bunkernet-miner ↗</a>)</span>
+                <span>Shell · <code>bunkernet-miner v0.2.0</code> CPU &amp; 1-Command CUDA GPU (<a class="docs-inline-link" href="https://github.com/iotexproject/bunkernet-miner" target="_blank" rel="noopener">iotexproject/bunkernet-miner ↗</a>)</span>
                 <button type="button" class="btn-ghost-sm" data-copy="pouw-doc-code">Copy</button>
               </div>
-              <pre id="pouw-doc-code"># Native multi-core Go solver (fastest CPU path; prebuilt binaries at github.com/iotexproject/bunkernet-miner/releases)
+              <pre id="pouw-doc-code"># Install bunkernet-miner v0.2.0 (or grab prebuilt binaries at github.com/iotexproject/bunkernet-miner/releases)
 go install github.com/iotexproject/bunkernet-miner/cmd/bunkernet-miner@latest
-bunkernet-miner --wallet 0xYourAddr --once          # ~0.2s starter drip (+0.5 BPQ)
-bunkernet-miner --wallet 0xYourAddr --workers 8     # continuous multi-core Montgomery batch solver
 
-# Zero-dependency Python 3 fallback &amp; CUDA GPU kernel
-curl -sL https://bunkerpq.ai/api/pouw/miner.py | python3 - --wallet 0xYourAddr --workers 4
-curl -sLO https://bunkerpq.ai/api/pouw/miner.cu &amp;&amp; curl -s https://bunkerpq.ai/api/pouw/status | jq .</pre>
+# 1-command NVIDIA CUDA GPU solver (auto-builds via nvcc; ECC-48..secp128r1 on RTX 4090 / Vast.ai / RunPod)
+bunkernet-miner --gpu --wallet 0xYourAddr
+
+# Multi-core CPU solver, ~0.2s starter drip (+0.5 BPQ), and live solver leaderboard
+bunkernet-miner --wallet 0xYourAddr --workers 8
+bunkernet-miner --wallet 0xYourAddr --once
+bunkernet-miner --leaderboard</pre>
             </div>
           </article>
 
@@ -879,6 +895,90 @@ BUNKERNET_PRIVATE_KEY=0x... bunkernet-cli register \
               <li><strong>2. Positive &amp; Negative Self-Tests:</strong> Register in <code>CipherRegistry</code> (<code>0x670001</code>). Registration reverts unless your binary accepts a valid signature and rejects a mutated one.</li>
               <li><strong>3. 32-Byte PubKey-ID Cache:</strong> Call <code>registerPubKey(schemeId, pubKey)</code> once on <code>0x670001</code> to reference multi-kilobyte PQ public keys by 32-byte digest in subsequent transactions.</li>
             </ul>
+
+            <h3 class="docs-h3" id="con-iip64-accounts">IIP-64 §10.1 Post-Quantum Accounts (<code>@iotexproject/pq-account-sdk</code> &amp; <code>ioctl pqaccount</code>)</h3>
+            <p class="docs-body-p">BunkerNet Hub (<code>Chain ID 4691</code>) deploys the exact canonical <code>IIP-64 §10.1</code> <code>EIP-8141</code> (<code>Type 0x06</code> <code>FrameTx</code>) post-quantum account contracts via deterministic <code>CREATE2</code> (<code>0x4e59b44847b379578588920cA78FbF26c0B4956C</code>). Every counterfactual smart-account address and contract dependency tested on BunkerNet runs unchanged on IoTeX Mainnet <code>Atlantic</code> (<code>Chain ID 4689</code>):</p>
+
+            <div class="table-frame compact">
+              <table>
+                <thead>
+                  <tr>
+                    <th>IIP-64 §10.1 Component</th>
+                    <th>Deterministic Address (Chain 4691 &amp; 4689)</th>
+                    <th>Role</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><code>PQVerifier</code> Precompile</td>
+                    <td class="mono" id="doc-iip64-verifier">0x000000000000000000000000000000000064000B</td>
+                    <td>FIPS 204 ML-DSA &amp; FIPS 205 SLH-DSA (v<code>0x02</code>)</td>
+                  </tr>
+                  <tr>
+                    <td><code>DisabledAlgOracle</code></td>
+                    <td class="mono" id="doc-iip64-oracle">0x000000000000000000000000000000000064000C</td>
+                    <td>Governance algorithm quarantine oracle</td>
+                  </tr>
+                  <tr>
+                    <td><code>PQProofVerifierAdapter</code></td>
+                    <td class="mono" id="doc-iip64-adapter">0xcade8615ff045EB052a6997728B030CeDffD8a16</td>
+                    <td>Pure-context EIP-8141 <code>PROOF</code>-frame verifier</td>
+                  </tr>
+                  <tr>
+                    <td><code>EIP8141FrameOps</code></td>
+                    <td class="mono" id="doc-iip64-frameops">0xcBBA7F2c3475A6f17A00982f1799E5F727DE4640</td>
+                    <td>Stateless <code>TXPARAM</code> / <code>APPROVE</code> / <code>0xef0101</code> helper</td>
+                  </tr>
+                  <tr>
+                    <td><code>IoTeXPQAccount</code> Singleton</td>
+                    <td class="mono" id="doc-iip64-impl">0x4a2959b92EB2C8e0609c0839E92F655D67Cd08b7</td>
+                    <td>Single-key &amp; 2-of-2 hybrid PQ smart account</td>
+                  </tr>
+                  <tr>
+                    <td><code>IoTeXPQAccountFactory</code></td>
+                    <td class="mono" id="doc-iip64-factory">0xCddF42A2072FD6aE5d0939C2b2a3710Aaa68DD5E</td>
+                    <td>Counterfactual <code>CREATE2</code> account factory</td>
+                  </tr>
+                  <tr>
+                    <td><code>FrameTxExpiryVerifier</code></td>
+                    <td class="mono" id="doc-iip64-expiry">0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf</td>
+                    <td>Timestamp deadline verifier frame</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="doc-code-frame">
+              <div class="doc-code-bar">
+                <span>TypeScript &amp; CLI · Test on BunkerNet (4691) → Cut Over to IoTeX Mainnet (4689) (<a class="docs-inline-link" href="https://github.com/iotexproject/pq-account-sdk" target="_blank" rel="noopener">pq-account-sdk ↗</a>)</span>
+                <button type="button" class="btn-ghost-sm" data-copy="pq-account-sdk-code">Copy</button>
+              </div>
+              <pre id="pq-account-sdk-code">// npm install @iotexproject/pq-account-sdk
+import { AlgID, IOTEX_PQ_NETWORKS, buildUpgradeEOAFrameTx, generatePQKeyPair, sendRawFrameTx } from '@iotexproject/pq-account-sdk';
+
+// 1-line switch: IOTEX_PQ_NETWORKS.bunkernet (4691n) &lt;-&gt; IOTEX_PQ_NETWORKS.mainnet (4689n)
+const net = IOTEX_PQ_NETWORKS.bunkernet;
+const ml65 = generatePQKeyPair(AlgID.ML_DSA_65);
+const slh192s = generatePQKeyPair(AlgID.SLH_DSA_SHA2_192S);
+
+const tx = buildUpgradeEOAFrameTx({
+  chainId: net.chainId,
+  nonce: 0n,
+  ecdsaSecretKey: process.env.EOA_PRIVATE_KEY!,
+  init: {
+    mode: 'hybrid',
+    primarySigner: { algID: AlgID.ML_DSA_65, publicKey: ml65.publicKey, secretKey: ml65.secretKey },
+    secondarySigner: { algID: AlgID.SLH_DSA_SHA2_192S, publicKey: slh192s.publicKey, secretKey: slh192s.secretKey },
+    lockHybridPolicy: true,
+    deadlineBlock: 10_000_000n,
+  },
+  fee: { maxFeePerGas: 1_000_000_000_000n, maxPriorityFeePerGas: 10_000_000_000n },
+});
+await sendRawFrameTx(net.rpcUrl, tx.rawTxHex);
+
+// Or inspect &amp; manage via ioctl CLI (iotexproject/iotex-core pqai):
+// ioctl pqkey generate --scheme ML-DSA-65 &amp;&amp; ioctl pqaccount info 0xYourAddr --endpoint https://rpc.bunkerpq.ai</pre>
+            </div>
           </article>
 
           <!-- CHAPTER 06 -->
@@ -1005,10 +1105,11 @@ fn panic(_: &amp;core::panic::PanicInfo) -&gt; ! {
                   <div class="kv-item"><span class="kv-label">Hub JSON-RPC</span><span class="mono-meta" id="doc-hub-rpc">/rpc</span></div>
                   <div class="kv-item"><span class="kv-label">Chain 0x9001 RPC</span><span class="mono-meta" id="doc-s9001-rpc">/rpc/subnet-9001</span></div>
                   <div class="kv-item"><span class="kv-label">Chain 0x9002 RPC</span><span class="mono-meta" id="doc-s9002-rpc">/rpc/subnet-9002</span></div>
+                  <div class="kv-item"><span class="kv-label">Chain 0x9003 RPC</span><span class="mono-meta" id="doc-s9003-rpc">/rpc/subnet-9003</span></div>
                   <div class="kv-item"><span class="kv-label">Network API</span><span class="mono-meta" id="doc-network-api">/api/network</span></div>
                   <div class="kv-item"><span class="kv-label">Targets API</span><span class="mono-meta" id="doc-targets-api">/api/targets</span></div>
                   <div class="kv-item"><span class="kv-label">Benchmarks API</span><span class="mono-meta" id="doc-benchmarks-api">/api/benchmarks</span></div>
-                  <div class="kv-item"><span class="kv-label">PoUW Status API</span><span class="mono-meta" id="doc-pouw-api">/api/pouw/status</span></div>
+                  <div class="kv-item"><span class="kv-label">PoUW Status &amp; Solvers</span><span class="mono-meta" id="doc-pouw-api">/api/pouw/status</span></div>
                   <div class="kv-item"><span class="kv-label">Block Explorer</span><span class="mono-meta" id="doc-explorer-url">https://explorer.bunkerpq.ai</span></div>
                 </div>
                 <pre id="network-code" hidden></pre>
@@ -1115,8 +1216,13 @@ go test -v -count=1 -timeout 2m ./e2etest \
               </details>
 
               <details class="docs-faq-item">
-                <summary>How can an external team offer a real grant bounty if BunkerNet Hub holds zero monetary value?</summary>
-                <p>When an external team connects a chain or registers a cipher, the Hub assigns an on-chain trophy (e.g. BPQ-21) and records the team's external <code>redeemUrl</code>. If a researcher breaks the scheme, the Hub verifies the witness in <code>0x67000C</code> and transfers BPQ-21 to the breaker, who signs an EIP-191 ownership message on the sponsor's portal to settle the grant off-chain.</p>
+                <summary>What are <code>BPQ-N</code> proof-of-kill trophies?</summary>
+                <p>Every connected chain and registered cipher on BunkerNet is assigned a unique numbered on-chain trophy (e.g. <code>BPQ-3</code>, <code>BPQ-16</code>). When a cryptanalyst or AI/GPU agent submits a valid Commit-Reveal break witness verified inside <code>0x67000C</code>, the Hub atomically quarantines the broken target and transfers <code>BPQ-N</code> to the solver's wallet as permanent on-chain proof-of-skill. External connected-chain sponsors may optionally recognize <code>BPQ-N</code> holders at their own discretion.</p>
+              </details>
+
+              <details class="docs-faq-item">
+                <summary>What is Epoch 0 (Experimental Preview), and can network state or <code>BPQ</code> reset?</summary>
+                <p>BunkerNet Hub (<code>Chain ID 4691</code>) is currently in <strong>Epoch 0 (Experimental Preview)</strong>. As consensus plugins, RV64IM sandbox rules, and the PoUW curve ladder evolve during early launch tuning, network state, PoUW progress, and zero-value <code>BPQ</code> balances may be reset (re-genesised) without notice.</p>
               </details>
             </div>
           </article>
@@ -1128,10 +1234,11 @@ go test -v -count=1 -timeout 2m ./e2etest \
             <nav id="docs-on-this-page" class="docs-toc-list"></nav>
 
             <div class="docs-toc-meta">
-              <div class="docs-nav-label">Open-Source &amp; Tools</div>
+              <div class="docs-nav-label">Open-Source Stack (4 Repos)</div>
               <a class="docs-quick-link" href="https://github.com/iotexproject/iotex-core/tree/pqai" target="_blank" rel="noopener">Hub Core (iotex-core) ↗</a>
-              <a class="docs-quick-link" href="https://github.com/iotexproject/bunkernet-sdk" target="_blank" rel="noopener">SDK &amp; CLI (bunkernet-sdk) ↗</a>
-              <a class="docs-quick-link" href="https://github.com/iotexproject/bunkernet-miner" target="_blank" rel="noopener">PoUW Miner (bunkernet-miner) ↗</a>
+              <a class="docs-quick-link" href="https://github.com/iotexproject/pq-account-sdk" target="_blank" rel="noopener">PQ Account SDK (v0.2.0) ↗</a>
+              <a class="docs-quick-link" href="https://github.com/iotexproject/bunkernet-sdk" target="_blank" rel="noopener">Chain SDK (bunkernet-sdk) ↗</a>
+              <a class="docs-quick-link" href="https://github.com/iotexproject/bunkernet-miner" target="_blank" rel="noopener">PoUW Miner (v0.2.0 --gpu) ↗</a>
               <a class="docs-quick-link" href="https://explorer.bunkerpq.ai" target="_blank" rel="noopener">Blockscout ↗</a>
               <a class="docs-quick-link" href="/api/network" target="_blank" rel="noopener">/api/network JSON ↗</a>
             </div>
@@ -1140,12 +1247,12 @@ go test -v -count=1 -timeout 2m ./e2etest \
       </div>
     </section>
 
-    <!-- 06. CPU MINER & TEST GAS (#mine) -->
+    <!-- 06. CURVE MINER & TEST GAS (#mine) -->
     <section id="view-mine" class="view" hidden>
       <div class="subpage-header">
         <div>
-          <h1 class="subpage-title">Browser CPU Curve Miner</h1>
-          <p class="subpage-desc">Connect MetaMask or Rabby to mint zero-value BPQ test fuel via Proof-of-Useful-Work. Grab a 1-second starter drip for deployment gas, or run multi-core Pollard's Rho walks toward solving the active classical curve (ECC-48 to secp128r1). <a class="docs-inline-link" href="#docs-bpq">21M release curve &amp; math</a></p>
+          <h1 class="subpage-title">PoUW Curve Miner</h1>
+          <p class="subpage-desc">Connect MetaMask or Rabby to mint zero-value BPQ test fuel via Proof-of-Useful-Work. Grab a 1-second browser drip for deployment gas, run multi-core WebWorkers, or launch <code>bunkernet-miner v0.2.0 --gpu</code> on CUDA GPUs across <code>ECC-48</code> through <code>secp128r1</code>. <a class="docs-inline-link" href="#docs-bpq">21M release curve &amp; math</a></p>
         </div>
       </div>
 
@@ -1167,6 +1274,7 @@ go test -v -count=1 -timeout 2m ./e2etest \
               <option value="hub">BunkerNet Hub (Chain 4691 · BPQ)</option>
               <option value="0x9001">Chain 0x9001 (Local Gas)</option>
               <option value="0x9002">Chain 0x9002 (Local Gas)</option>
+              <option value="0x9003">Chain 0x9003 (Local Gas)</option>
             </select>
           </div>
         </div>
@@ -1245,19 +1353,26 @@ go test -v -count=1 -timeout 2m ./e2etest \
 
           <div class="panel">
             <div class="panel-head">
-              <h2>Curve-Breaker Leaderboard</h2>
+              <h2>Top Curve Solvers</h2>
+              <span class="mono-meta" id="miner-total-solvers">Live PoUW</span>
             </div>
             <div id="miner-leaderboard" class="table-frame compact"></div>
             <div class="pouw-cli-hint">
-              <span class="mono-meta">Native CLI / CUDA:</span>
-              <code id="miner-cli-cmd">bunkernet-miner --wallet 0xYourAddress --workers 8</code>
-              <button type="button" class="btn-ghost-sm" data-copy="miner-cli-cmd">Copy</button>
-              <a class="inline-ext" href="https://github.com/iotexproject/bunkernet-miner/releases" target="_blank" rel="noopener">Download ↗</a>
-              <a class="inline-ext" href="/api/pouw/miner.py" target="_blank" rel="noopener">miner.py ↗</a>
-              <a class="inline-ext" href="/api/pouw/miner.cu" target="_blank" rel="noopener">miner.cu ↗</a>
+              <div class="pouw-cli-row">
+                <span class="mono-meta">CUDA GPU (<code>v0.2.0</code>):</span>
+                <code id="miner-gpu-cmd">bunkernet-miner --gpu --wallet 0xYourAddress</code>
+                <button type="button" class="btn-ghost-sm" data-copy="miner-gpu-cmd">Copy GPU</button>
+              </div>
+              <div class="pouw-cli-row">
+                <span class="mono-meta">Multi-Core CPU:</span>
+                <code id="miner-cli-cmd">bunkernet-miner --wallet 0xYourAddress --workers 8</code>
+                <button type="button" class="btn-ghost-sm" data-copy="miner-cli-cmd">Copy CPU</button>
+                <a class="inline-ext" href="https://github.com/iotexproject/bunkernet-miner" target="_blank" rel="noopener">v0.2.0 (RTX 4090 / Vast.ai / RunPod · --leaderboard) ↗</a>
+              </div>
             </div>
           </div>
         </div>
+        <p class="ledger-footnote"><strong>Epoch 0 · Experimental Preview:</strong> BunkerNet Hub (<code>Chain ID 4691</code>) is an active R&amp;D proving ground. As consensus plugins, RV64IM sandbox rules, and the PoUW curve ladder evolve during early launch tuning, network state, PoUW progress, and zero-value <code>BPQ</code> balances may reset (re-genesis) without notice.</p>
       </section>
     </section>
   </main>
@@ -1268,18 +1383,19 @@ go test -v -count=1 -timeout 2m ./e2etest \
         <span class="brand-mark sm" aria-hidden="true"></span>
         <span>bunkerpq</span>
         <span class="footer-sep">·</span>
-        <span class="mono-meta">Chain 4691 · Zero-value post-quantum R&amp;D hub</span>
+        <span class="mono-meta">Chain 4691 · Epoch 0 Preview (genesis may reset) · Zero-value PQ R&amp;D hub</span>
       </div>
       <div class="footer-right">
         <a href="#arena">Overview</a>
         <a href="#ciphers">Red-Team</a>
         <a href="#benchmarks">Benchmarks</a>
         <a href="#wallet">Signer</a>
-        <a href="#mine">CPU Miner</a>
+        <a href="#mine">Curve Miner</a>
         <a href="#docs">Docs</a>
         <a id="footer-block-explorer" href="https://explorer.bunkerpq.ai" target="_blank" rel="noopener">Explorer ↗</a>
         <a href="https://github.com/iotexproject/iotex-core/tree/pqai" target="_blank" rel="noopener">Hub Core ↗</a>
-        <a href="https://github.com/iotexproject/bunkernet-sdk" target="_blank" rel="noopener">SDK ↗</a>
+        <a href="https://github.com/iotexproject/pq-account-sdk" target="_blank" rel="noopener">PQ Account SDK ↗</a>
+        <a href="https://github.com/iotexproject/bunkernet-sdk" target="_blank" rel="noopener">Chain SDK ↗</a>
         <a href="https://github.com/iotexproject/bunkernet-miner" target="_blank" rel="noopener">Miner ↗</a>
       </div>
     </div>
@@ -1401,12 +1517,12 @@ go test -v -count=1 -timeout 2m ./e2etest \
     <div id="fp-body" class="drawer-body"></div>
   </dialog>
 
-  <!-- BPQ-N REDEMPTION MODAL -->
+  <!-- BPQ-N PROOF-OF-KILL MODAL -->
   <dialog id="redeem-modal" class="modal">
     <div class="modal-head">
       <div>
-        <div class="kicker" id="redeem-kicker">OFF-CHAIN SPONSOR SETTLEMENT</div>
-        <h2 id="redeem-title">BPQ-N Trophy Redemption</h2>
+        <div class="kicker" id="redeem-kicker">ON-CHAIN PROOF-OF-KILL</div>
+        <h2 id="redeem-title">BPQ-N Proof-of-Kill Trophy</h2>
       </div>
       <button type="button" class="icon-close" data-close aria-label="Close">×</button>
     </div>

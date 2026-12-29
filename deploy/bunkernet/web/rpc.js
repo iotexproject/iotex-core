@@ -336,7 +336,7 @@
         bountyBpq: 10000,
         trophyToken: `BPQ-${trophyNum}`,
         sponsor: 'Community Challenger',
-        offchainGrant: `BPQ-${trophyNum} Trophy · Open Challenge`,
+        offchainGrant: `BPQ-${trophyNum} · Proof-of-Kill Trophy`,
         redeemUrl: 'https://github.com/iotexproject/iotex-core/tree/pqai',
         isRedTeamTarget: true,
         rung: 'Custom · Sandbox',
@@ -462,10 +462,12 @@
       rpc: rpcUrl,
       subnet9001Rpc: `${base}/rpc/subnet-9001`,
       subnet9002Rpc: `${base}/rpc/subnet-9002`,
+      subnet9003Rpc: `${base}/rpc/subnet-9003`,
       network: `${base}/api/network`,
       targets: `${base}/api/targets`,
       benchmarks: `${base}/api/benchmarks`,
       pouwStatus: `${base}/api/pouw/status`,
+      pouwLeaderboard: `${base}/api/pouw/leaderboard`,
       pouwSubmit: `${base}/api/pouw/submit`,
       pouwMinerPy: `${base}/api/pouw/miner.py`,
       pouwMinerCu: `${base}/api/pouw/miner.cu`,
@@ -586,14 +588,26 @@
 
     return rawList.map((item) => {
       const { id, subnetId } = toHexSubnetId(item.id ?? item.subnetIdHex ?? item.subnetId, item.subnetId);
-      const fb = FALLBACK_SUBNET_BY_ID.get(id.toLowerCase()) || null;
+      const isCanaryLike = Boolean(
+        item.isRedTeamTarget
+        || /canary|redteam/i.test(String(item.name || item.track || ''))
+        || (meta?.activeCanaryId && String(meta.activeCanaryId).toLowerCase() === id.toLowerCase())
+        || subnetId >= 0x9004,
+      );
+      const fb = FALLBACK_SUBNET_BY_ID.get(id.toLowerCase())
+        || (isCanaryLike ? FALLBACK_SUBNET_BY_ID.get('0x9004') : null)
+        || null;
       const status = normalizeSubnetStatus(item.status, item.quarantined);
       const finalizedHeight = Number(
         item.finalizedHeight ?? item.hubFinalizedHeight ?? item.height ?? item.blockHeight ?? item.latestHeight ?? fb?.finalizedHeight ?? 0,
       );
-      const topLiveHeight = id.toLowerCase() === '0x9001'
-        ? meta?.subnet9001Height
-        : (id.toLowerCase() === '0x9002' ? meta?.subnet9002Height : undefined);
+      const hexSuffix = id.replace(/^0x/i, '').toLowerCase();
+      const dynamicHeightKey = `subnet${hexSuffix}Height`;
+      const topLiveHeight = meta?.[dynamicHeightKey]
+        ?? meta?.[`subnet${hexSuffix.toUpperCase()}Height`]
+        ?? (id.toLowerCase() === '0x9001' ? meta?.subnet9001Height : undefined)
+        ?? (id.toLowerCase() === '0x9002' ? meta?.subnet9002Height : undefined)
+        ?? (id.toLowerCase() === '0x9003' ? meta?.subnet9003Height : undefined);
       const liveHeight = Number(
         item.liveHeight ?? topLiveHeight ?? item.blockHeight ?? item.nodeHeight ?? item.height ?? finalizedHeight,
       );
@@ -624,27 +638,30 @@
         || item.latestCheckpointTx
         || item.registerTxHash
         || null;
-      const defaultRpc = id.toLowerCase() === '0x9001'
+      const lowerId = id.toLowerCase();
+      const defaultRpc = lowerId === '0x9001'
         ? '/rpc/subnet-9001'
-        : (id.toLowerCase() === '0x9002' ? '/rpc/subnet-9002' : (fb?.rpcPath || ''));
+        : (lowerId === '0x9002'
+          ? '/rpc/subnet-9002'
+          : (lowerId === '0x9003' ? '/rpc/subnet-9003' : (FALLBACK_SUBNET_BY_ID.get(lowerId)?.rpcPath || '')));
 
       const isRedTeamTarget = item.isRedTeamTarget !== undefined
         ? Boolean(item.isRedTeamTarget)
-        : Boolean(fb?.isRedTeamTarget || /canary|redteam/i.test(String(item.name || item.track || '')));
+        : Boolean(fb?.isRedTeamTarget || isCanaryLike);
 
       const bountyBpq = Number(item.bountyBpq ?? item.bounty ?? fb?.bountyBpq ?? fb?.bounty ?? 0);
-      const trophyToken = item.trophyToken || fb?.trophyToken || `BPQ-${Math.max(0, subnetId - 0x9001)}`;
+      const trophyToken = item.trophyToken || (FALLBACK_SUBNET_BY_ID.has(lowerId) ? fb?.trophyToken : null) || `BPQ-${Math.max(0, subnetId - 0x9001)}`;
 
       return {
         id,
         subnetId,
-        name: item.name || fb?.name || `Chain ${id}`,
+        name: item.name || (FALLBACK_SUBNET_BY_ID.has(lowerId) ? fb?.name : null) || (isCanaryLike ? `Canary-Trunc16-${id}` : `Chain ${id}`),
         algFamily: item.algFamily || item.algorithm || item.consensus || item.scheme || fb?.algFamily || 'Post-Quantum Consensus',
         status,
         track: item.track || fb?.track || (isRedTeamTarget ? 'Red-Team Canary' : 'Track A · Live'),
         trophyToken,
         sponsor: item.sponsor || fb?.sponsor || 'BunkerNet Research Foundation',
-        offchainGrant: item.offchainGrant || fb?.offchainGrant || `${trophyToken} Trophy · Sponsor Grant`,
+        offchainGrant: item.offchainGrant || (FALLBACK_SUBNET_BY_ID.has(lowerId) ? fb?.offchainGrant : null) || `${trophyToken} · Proof-of-Kill Trophy`,
         redeemUrl: item.redeemUrl || fb?.redeemUrl || 'https://github.com/iotexproject/iotex-core/tree/pqai',
         isRedTeamTarget,
         rung: item.rung || fb?.rung || (isRedTeamTarget ? 'Rung 0 · CPU (~1s)' : 'Flagship'),
@@ -724,7 +741,7 @@
         bountyRau: 0n,
         trophyToken,
         sponsor: m.sponsor || fallback?.sponsor || 'BunkerNet Research Foundation',
-        offchainGrant: m.offchainGrant || fallback?.offchainGrant || `${trophyToken} Trophy · Sponsor Grant`,
+        offchainGrant: m.offchainGrant || fallback?.offchainGrant || `${trophyToken} · Proof-of-Kill Trophy`,
         redeemUrl: m.redeemUrl || fallback?.redeemUrl || 'https://github.com/iotexproject/iotex-core/tree/pqai',
         isRedTeamTarget,
         rung: m.rung || fallback?.rung || (isRedTeamTarget ? 'Canary · Red-Team' : tier),
@@ -878,7 +895,7 @@
         bountyRau: 0n,
         trophyToken,
         sponsor: fb?.sponsor || 'BunkerNet Research Foundation',
-        offchainGrant: fb?.offchainGrant || `${trophyToken} Trophy · Sponsor Grant`,
+        offchainGrant: fb?.offchainGrant || `${trophyToken} · Proof-of-Kill Trophy`,
         redeemUrl: fb?.redeemUrl || 'https://github.com/iotexproject/iotex-core/tree/pqai',
         isRedTeamTarget,
         rung: fb?.rung || (isRedTeamTarget ? 'Canary · Red-Team' : tier),
@@ -1260,6 +1277,26 @@
     get precompiles() {
       return currentPrecompiles();
     },
+    get iip64Contracts() {
+      return {
+        ...(BPQ.iip64Contracts || {}),
+        ...(networkMeta?.iip64Contracts || {}),
+      };
+    },
+    get activeCanaryId() {
+      const raw = String(networkMeta?.activeCanaryId || '').trim();
+      if (/^0x[0-9a-fA-F]+$/.test(raw)) {
+        return '0x' + Number(BigInt(raw)).toString(16).padStart(4, '0');
+      }
+      const liveCanary = this.getSubnets().find((s) => s.isRedTeamTarget && s.status === 'Active');
+      return liveCanary ? liveCanary.id : '0x9004';
+    },
+    get canaryEpochsSlain() {
+      if (Number.isFinite(Number(networkMeta?.canaryEpochsSlain))) {
+        return Math.max(0, Number(networkMeta.canaryEpochsSlain));
+      }
+      return this.getSubnets().filter((s) => s.isRedTeamTarget && s.status === 'Quarantined').length;
+    },
     get factoryAddress() {
       return networkMeta?.cipherAccountFactory || networkMeta?.seeded?.cipherAccountFactory || '';
     },
@@ -1310,7 +1347,8 @@
           qcBytes: sub.qcBytes,
           measuredGas: sub.measuredGas || sub.verifyGas,
           verifierBinUrl: this.getTargetVerifierUrl(sub.id),
-          attackStarterUrl: sub.id.toLowerCase() === '0x9004' ? this.getAttackScriptUrl('0x9004') : null,
+          attackScriptUrl: this.getAttackScriptUrl(sub.id),
+          attackStarterUrl: this.getAttackScriptUrl(sub.id),
           hubRpc: endpoints.rpc,
           lightClientRegistry: networkMeta?.contracts?.lightClientRegistry || networkMeta?.lightClientRegistry || '<LIGHT_CLIENT_REGISTRY>',
           submissionMethod: 'submitFraudProof(uint32 subnetId, bytes headerA, bytes qcA, bytes headerB, bytes qcB)',
@@ -1335,6 +1373,8 @@
           maxVerifyGas: suite.maxVerifyGas || suite.gas,
           codeHash: suite.codeHash,
           verifierBinUrl: this.getTargetVerifierUrl(suite.id),
+          attackScriptUrl: this.getAttackScriptUrl(suite.id),
+          attackStarterUrl: this.getAttackScriptUrl(suite.id),
           hubRpc: endpoints.rpc,
           bountyVault: currentPrecompiles().bountyVault,
           cipherRegistry: currentPrecompiles().cipherRegistry,
@@ -1477,6 +1517,8 @@
         },
         crackedTiers: [],
         ladder: [],
+        topMiners: [],
+        totalMiners: 0,
         leaderboard: [],
       };
     },
