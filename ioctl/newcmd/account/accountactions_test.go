@@ -6,8 +6,6 @@
 package account
 
 import (
-	"bytes"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -60,10 +58,6 @@ func TestNewAccountAction(t *testing.T) {
 		}
 
 		client.EXPECT().QueryAnalyser(reqData).DoAndReturn(func(reqData interface{}) (*http.Response, error) {
-			jsonData, err := json.Marshal(reqData)
-			require.NoError(err)
-			resp, err := http.Post("https://url.com", "application/json", bytes.NewBuffer(jsonData))
-			require.NoError(err)
 			timestamp := strconv.Itoa(int(timestamppb.Timestamp{Seconds: 10, Nanos: 10}.Seconds))
 			sender := reqData.(map[string]string)["address"]
 			testData := `
@@ -82,10 +76,7 @@ func TestNewAccountAction(t *testing.T) {
 				}
 			`
 			testData = fmt.Sprintf(testData, timestamp, sender)
-			stringReader := strings.NewReader(testData)
-			stringReadCloser := io.NopCloser(stringReader)
-			resp.Body = stringReadCloser
-			return resp, nil
+			return &http.Response{Body: io.NopCloser(strings.NewReader(testData))}, nil
 		}).Times(2)
 		cmd := NewAccountActions(client)
 		result, err := util.ExecuteCmd(cmd, accAddr, "0")
@@ -97,13 +88,7 @@ func TestNewAccountAction(t *testing.T) {
 	})
 
 	t.Run("empty address", func(t *testing.T) {
-		client.EXPECT().QueryAnalyser(gomock.Any()).DoAndReturn(func(reqData interface{}) (*http.Response, error) {
-			jsonData, err := json.Marshal(reqData)
-			require.NoError(err)
-			resp, err := http.Post("https://url.com", "application/json", bytes.NewBuffer(jsonData))
-			require.NoError(err)
-			return resp, nil
-		}).Times(1)
+		client.EXPECT().QueryAnalyser(gomock.Any()).Return(&http.Response{Body: http.NoBody}, nil)
 		client.EXPECT().Address(gomock.Any()).Return("", nil)
 		cmd := NewAccountActions(client)
 		_, err := util.ExecuteCmd(cmd, "", "0")
