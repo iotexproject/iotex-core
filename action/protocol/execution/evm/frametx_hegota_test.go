@@ -559,8 +559,8 @@ func TestHegotaPQAccountFullLifecycleE2E(t *testing.T) {
 		Sender:  aliceEth,
 		Fees:    types.Fees{MaxFee: uint256.NewInt(500_000_000), MaxPriorityFeePerGas: uint256.NewInt(2)},
 		Frames: []types.Frame{
-			{Mode: types.ModeProof, Target: &adapterAddr, GasLimits: types.Limits{Execution: 1_500_000}, Value: new(uint256.Int), Data: buildPQProofFrameData(pqcrypto.AlgMLDSA65, mlPK, make([]byte, mlInfo.SignatureSize))},
-			{Mode: types.ModeProof, Target: &adapterAddr, GasLimits: types.Limits{Execution: 1_500_000}, Value: new(uint256.Int), Data: buildPQProofFrameData(pqcrypto.AlgSLHDSASHA2192s, slhPK, make([]byte, slhInfo.SignatureSize))},
+			{Mode: types.ModeProof, Target: &adapterAddr, GasLimits: types.Limits{Execution: 500_000}, Value: new(uint256.Int), Data: buildPQProofFrameData(pqcrypto.AlgMLDSA65, mlPK, make([]byte, mlInfo.SignatureSize))},
+			{Mode: types.ModeProof, Target: &adapterAddr, GasLimits: types.Limits{Execution: 500_000}, Value: new(uint256.Int), Data: buildPQProofFrameData(pqcrypto.AlgSLHDSASHA2192s, slhPK, make([]byte, slhInfo.SignatureSize))},
 			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 250_000}, Value: new(uint256.Int), Data: validateCall},
 			{Mode: types.ModeSender, Target: &bobEth, GasLimits: types.Limits{Execution: 50_000}, Value: uint256.NewInt(1)},
 		},
@@ -620,8 +620,8 @@ func TestHegotaPQAccountFullLifecycleE2E(t *testing.T) {
 		Sender:  aliceEth,
 		Fees:    types.Fees{MaxFee: uint256.NewInt(500_000_000), MaxPriorityFeePerGas: uint256.NewInt(2)},
 		Frames: []types.Frame{
-			{Mode: types.ModeProof, Target: &adapterAddr, GasLimits: types.Limits{Execution: 1_500_000}, Value: new(uint256.Int), Data: buildPQProofFrameData(pqcrypto.AlgMLDSA65, mlPK, make([]byte, mlInfo.SignatureSize))},
-			{Mode: types.ModeProof, Target: &adapterAddr, GasLimits: types.Limits{Execution: 1_500_000}, Value: new(uint256.Int), Data: buildPQProofFrameData(pqcrypto.AlgSLHDSASHA2192s, slhPK, make([]byte, slhInfo.SignatureSize))},
+			{Mode: types.ModeProof, Target: &adapterAddr, GasLimits: types.Limits{Execution: 500_000}, Value: new(uint256.Int), Data: buildPQProofFrameData(pqcrypto.AlgMLDSA65, mlPK, make([]byte, mlInfo.SignatureSize))},
+			{Mode: types.ModeProof, Target: &adapterAddr, GasLimits: types.Limits{Execution: 500_000}, Value: new(uint256.Int), Data: buildPQProofFrameData(pqcrypto.AlgSLHDSASHA2192s, slhPK, make([]byte, slhInfo.SignatureSize))},
 			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 250_000}, Value: new(uint256.Int), Data: validateCall},
 			{Mode: types.ModeSender, Target: &bobEth, GasLimits: types.Limits{Execution: 50_000}, Value: uint256.NewInt(1)},
 		},

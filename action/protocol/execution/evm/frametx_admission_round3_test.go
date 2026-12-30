@@ -16,6 +16,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-address/address"
@@ -189,8 +190,11 @@ func TestFrameTxAdmissionRound3Hardening(t *testing.T) {
 	r.Error(err)
 	r.ErrorContains(err, "exceeding limit")
 
-	// 3. Must-Fix 4: ReadsBlockEnv is true for GASPRICE and TIMESTAMP, and FALSE for
-	//    a contract that contains NUMBER in an unexecuted branch (like IoTeXPQAccount.rotateKey)!
+	// 3. Must-Fix 4 + Round 6 Item A (OP-011):
+	//    - GASPRICE is now rejected per ERC-7562 OP-011.
+	//    - Canonical FrameTxExpiryVerifier sets ReadsBlockEnv=true.
+	//    - A contract that contains NUMBER only in an unexecuted branch (like
+	//      IoTeXPQAccount.rotateKey) passes admission with ReadsBlockEnv=false.
 	gasPriceCode := append([]byte{byte(vm.GASPRICE), byte(vm.POP)}, approveBothCode...)
 	gasPriceEth := common.HexToAddress("0x000000000000000000000000000000000000aa05")
 	deployAt(gasPriceEth, gasPriceCode, new(big.Int).Mul(big.NewInt(100), big.NewInt(1e18)))
@@ -199,16 +203,30 @@ func TestFrameTxAdmissionRound3Hardening(t *testing.T) {
 	deadNumberCode := append(append([]byte{}, approveBothCode...), byte(vm.NUMBER), byte(vm.POP), byte(vm.STOP))
 	deadNumberEth := common.HexToAddress("0x000000000000000000000000000000000000aa06")
 	deployAt(deadNumberEth, deadNumberCode, new(big.Int).Mul(big.NewInt(100), big.NewInt(1e18)))
+	deployAt(params.FrameTxExpiryVerifier, params.FrameTxExpiryVerifierCode, big.NewInt(0))
 
-	evalBlockDep := func(sender common.Address) bool {
+	gasPriceSelp, err := action.NewFrameTxSealedEnvelope(1, uint32(evmChainID), types.NewTx(&types.FrameTx{
+		ChainID: uint256.NewInt(evmChainID),
+		Nonce:   1,
+		Sender:  gasPriceEth,
+		Fees:    types.Fees{MaxFee: wantMaxFee, MaxPriorityFeePerGas: uint256.NewInt(1)},
+		Frames: []types.Frame{
+			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 100_000}, Value: new(uint256.Int)},
+		},
+	}))
+	r.NoError(err)
+	r.ErrorContains(val.Validate(admitCtx, gasPriceSelp), "forbidden opcode GASPRICE")
+
+	evalBlockDep := func(sender common.Address, extraFrames ...types.Frame) bool {
+		frames := append([]types.Frame{
+			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 100_000}, Value: new(uint256.Int)},
+		}, extraFrames...)
 		tx := types.NewTx(&types.FrameTx{
 			ChainID: uint256.NewInt(evmChainID),
 			Nonce:   1,
 			Sender:  sender,
 			Fees:    types.Fees{MaxFee: wantMaxFee, MaxPriorityFeePerGas: uint256.NewInt(1)},
-			Frames: []types.Frame{
-				{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 100_000}, Value: new(uint256.Int)},
-			},
+			Frames:  frames,
 		})
 		selp, err := action.NewFrameTxSealedEnvelope(1, uint32(evmChainID), tx)
 		r.NoError(err)
@@ -219,7 +237,11 @@ func TestFrameTxAdmissionRound3Hardening(t *testing.T) {
 		r.NoError(err)
 		return bd
 	}
-	r.True(evalBlockDep(gasPriceEth), "executing GASPRICE must set ReadsBlockEnv=true")
+	expTarget := params.FrameTxExpiryVerifier
+	expData := []byte{0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff}
+	r.True(evalBlockDep(deadNumberEth, types.Frame{
+		Mode: types.ModeVerify, Target: &expTarget, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: expData,
+	}), "canonical FrameTxExpiryVerifier must set ReadsBlockEnv=true")
 	r.False(evalBlockDep(deadNumberEth), "unexecuted NUMBER opcode (like IoTeXPQAccount.rotateKey) must NOT set ReadsBlockEnv=true")
 
 	// 4. P2-9: PROOF verifier allowlist — arbitrary STOP contract rejected, canonical adapter & 0x81a1 accepted!
@@ -271,44 +293,36 @@ func TestFrameTxAdmissionRound3Hardening(t *testing.T) {
 
 	// 5. Must-Fix 5: Validate (gossip) -> EvaluateFrameTxWithDetailedSnapshot (actpool.Add)
 	//    reuses cached prefix evaluation WITHOUT running ExecuteFramePrefix twice!
-	blockHashCalls := 0
 	cacheVal := NewFrameTxAdmissionValidator(
 		&countingWSProvider{sm: sm},
 		uint32(evmChainID),
 		WithAdmissionBaseFee(func() *big.Int { return baseFee }),
-		WithAdmissionBlockInfo(nil, func(uint64) (hash.Hash256, error) {
-			blockHashCalls++
-			return hash.ZeroHash256, nil
-		}),
 	)
-	bhCode := append([]byte{byte(vm.PUSH1), 1, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH), byte(vm.POP)}, approveBothCode...)
-	bhEth := common.HexToAddress("0x000000000000000000000000000000000000aa09")
-	deployAt(bhEth, bhCode, new(big.Int).Mul(big.NewInt(100), big.NewInt(1e18)))
-	bhTx := types.NewTx(&types.FrameTx{
+	cacheSelp, err := action.NewFrameTxSealedEnvelope(1, uint32(evmChainID), types.NewTx(&types.FrameTx{
 		ChainID: uint256.NewInt(evmChainID),
 		Nonce:   1,
-		Sender:  bhEth,
+		Sender:  deadNumberEth,
 		Fees:    types.Fees{MaxFee: wantMaxFee, MaxPriorityFeePerGas: uint256.NewInt(1)},
 		Frames: []types.Frame{
 			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 100_000}, Value: new(uint256.Int)},
+			{Mode: types.ModeVerify, Target: &expTarget, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: expData},
 		},
-	})
-	bhSelp, err := action.NewFrameTxSealedEnvelope(1, uint32(evmChainID), bhTx)
+	}))
 	r.NoError(err)
-	r.NoError(cacheVal.Validate(admitCtx, bhSelp))
-	r.Equal(1, blockHashCalls, "gossip Validate runs prefix once")
+	r.NoError(cacheVal.Validate(admitCtx, cacheSelp))
+	r.Equal(1, cacheVal.(*frameTxAdmissionValidator).gossipCache.Len(), "gossip Validate populates cache")
 	_, _, err = cacheVal.(interface {
 		EvaluateFrameTxWithDetailedSnapshot(
 			context.Context,
 			*action.SealedEnvelope,
 			func(protocol.StateReader, address.Address, []address.Address, bool, uint64),
 		) (address.Address, *big.Int, error)
-	}).EvaluateFrameTxWithDetailedSnapshot(admitCtx, bhSelp, func(_ protocol.StateReader, _ address.Address, _ []address.Address, bd bool, mg uint64) {
+	}).EvaluateFrameTxWithDetailedSnapshot(admitCtx, cacheSelp, func(_ protocol.StateReader, _ address.Address, _ []address.Address, bd bool, mg uint64) {
 		r.True(bd)
 		r.Positive(mg)
 	})
 	r.NoError(err)
-	r.Equal(1, blockHashCalls, "subsequent Add at same (height, baseFee) MUST reuse gossip cache without re-running ExecuteFramePrefix")
+	r.Equal(0, cacheVal.(*frameTxAdmissionValidator).gossipCache.Len(), "subsequent Add at same (height, baseFee) MUST consume gossip cache without re-running ExecuteFramePrefix")
 
 	// 6. P2-12 group 5: state-dependent MaxGas check against blkCtx.GasLimit + per-frame gasUsed!
 	tightBlockCtx := protocol.WithFeatureCtx(protocol.WithBlockCtx(

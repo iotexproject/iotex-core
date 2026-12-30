@@ -1251,7 +1251,11 @@ func (ws *workingSet) pickAndRunActions(
 				return nil, errors.Wrapf(err, "failed to get bundles at height %d", ws.height)
 			}
 		}
-		const maxFailedFrameTxPrefixGasPerBlock = uint64(8_000_000)
+		// maxDemotedFailedFramePrefixGasPerBlock caps only Pass-2 (cooling-down)
+		// FrameTx retries by actual EVM prefix gas consumed in this block.
+		// Pass-1 honest FrameTxs are NEVER globally skipped; only entities that
+		// actually failed in this block are skipped via failedSenders/failedPayers.
+		const maxDemotedFailedFramePrefixGasPerBlock = uint64(2_000_000)
 		var (
 			failedSenders             = make(map[string]bool)
 			failedPayers              = make(map[string]bool)
@@ -1311,7 +1315,7 @@ func (ws *workingSet) pickAndRunActions(
 					if thirdPartyPayer != nil {
 						payerStr = thirdPartyPayer.String()
 					}
-					if failedSenders[senderStr] || (payerStr != "" && failedPayers[payerStr]) || totalFailedFramePrefixGas >= maxFailedFrameTxPrefixGasPerBlock {
+					if failedSenders[senderStr] || (payerStr != "" && failedPayers[payerStr]) || (inCooldownPass && totalFailedFramePrefixGas >= maxDemotedFailedFramePrefixGasPerBlock) {
 						countMintSkip("frametx_fail_budget", nextAction)
 						actionIterator.SkipAccount(sender)
 						continue
@@ -1355,11 +1359,12 @@ func (ws *workingSet) pickAndRunActions(
 				}
 				if deleteAction {
 					if isFrameTx && receipt == nil {
-						prefixGas := frameTxPrefixGas(nextAction)
-						if prefixGas > math.MaxUint64-totalFailedFramePrefixGas {
-							totalFailedFramePrefixGas = math.MaxUint64
-						} else {
-							totalFailedFramePrefixGas += prefixGas
+						if actualGas, ok := evm.FrameTxFailedPrefixGas(dropErr); ok && actualGas > 0 {
+							if actualGas > math.MaxUint64-totalFailedFramePrefixGas {
+								totalFailedFramePrefixGas = math.MaxUint64
+							} else {
+								totalFailedFramePrefixGas += actualGas
+							}
 						}
 						if sender := nextAction.SenderAddress(); sender != nil {
 							failedSenders[sender.String()] = true
@@ -1423,7 +1428,7 @@ func (ws *workingSet) pickAndRunActions(
 		if err := runMintPass(actioniterator.NewActionIterator(pending), false); err != nil {
 			return nil, err
 		}
-		if !hitDeadline && len(demotedPending) > 0 && blkCtx.GasLimit >= allowedBlockGasResidue && totalFailedFramePrefixGas < maxFailedFrameTxPrefixGasPerBlock {
+		if !hitDeadline && len(demotedPending) > 0 && blkCtx.GasLimit >= allowedBlockGasResidue && totalFailedFramePrefixGas < maxDemotedFailedFramePrefixGasPerBlock {
 			if err := runMintPass(actioniterator.NewActionIterator(demotedPending), true); err != nil {
 				return nil, err
 			}

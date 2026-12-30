@@ -133,15 +133,6 @@ func TestRealFrameTxAdmissionValidatorAndFrameReceipts(t *testing.T) {
 		code = append(code, callee.Bytes()...)
 		code = append(code,
 			byte(vm.PUSH2), 0x75, 0x30, byte(vm.STATICCALL), byte(vm.POP),
-			byte(vm.PUSH1), 1, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH),
-			byte(vm.PUSH32),
-		)
-		code = append(code, prevHash[:]...)
-		okPC := byte(len(code) + 7)
-		code = append(code,
-			byte(vm.EQ), byte(vm.PUSH1), okPC, byte(vm.JUMPI),
-			byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT),
-			byte(vm.JUMPDEST),
 			byte(vm.PUSH1), byte(types.ApproveExecutionAndPayment), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.APPROVE),
 		)
 		return code
@@ -307,7 +298,7 @@ func TestRealFrameTxAdmissionValidatorAndFrameReceipts(t *testing.T) {
 		Sender:  scryptCallerEth,
 		Fees:    types.Fees{MaxFee: uint256.NewInt(5_000_000_000), MaxPriorityFeePerGas: uint256.NewInt(1)},
 		Frames: []types.Frame{
-			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 4_000_000}, Value: new(uint256.Int), Data: scryptInput},
+			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 1_500_000}, Value: new(uint256.Int), Data: scryptInput},
 		},
 	})
 	scryptSelp, err := action.NewFrameTxSealedEnvelope(1, uint32(evmChainID), scryptTx)

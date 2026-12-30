@@ -397,3 +397,25 @@ func (q *actQueue) PopActionWithLargestNonce() *action.SealedEnvelope {
 	q.updateFromNonce(itemMeta.nonce)
 	return item
 }
+
+// RemoveNonce removes only the action at nonce from the queue without wiping
+// the sender's other queued nonces.
+func (q *actQueue) RemoveNonce(nonce uint64) *action.SealedEnvelope {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	item, ok := q.items[nonce]
+	if !ok {
+		return nil
+	}
+	for i, meta := range q.ascQueue {
+		if meta.nonce == nonce {
+			heap.Remove(&q.ascQueue, i)
+			heap.Remove(&q.descQueue, meta.descIdx)
+			break
+		}
+	}
+	delete(q.items, nonce)
+	delete(q.pendingBalance, nonce)
+	q.updateFromNonce(nonce)
+	return item
+}

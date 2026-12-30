@@ -32,9 +32,9 @@ import (
 
 const (
 	// _maxFrameTxAdmissionVerifyGas caps the total PROOF + VERIFY execution gas
-	// allowed for mempool admission checks (enough for 2-of-2 SLH-DSA + ML-DSA
-	// plus paymaster verification while preventing admission CPU DoS).
-	_maxFrameTxAdmissionVerifyGas = uint64(5_000_000)
+	// allowed for mempool admission checks (enough for hybrid sender + hybrid
+	// paymaster ~0.54M and 2-of-2 PQ verification while bounding prefix CPU).
+	_maxFrameTxAdmissionVerifyGas = uint64(1_500_000)
 
 	// _frameTxAdmissionTimeout bounds wall-clock admission verification time.
 	_frameTxAdmissionTimeout = 250 * time.Millisecond
@@ -66,15 +66,16 @@ var (
 )
 
 type cachedFramePrefixEval struct {
-	stateHeight  uint64
-	height       uint64
-	baseFee      string
-	payer        address.Address
-	reserveCost  *big.Int
-	maxGas       uint64
-	readAccounts []address.Address
-	blockDep     bool
-	cachedAt     time.Time
+	stateHeight      uint64
+	height           uint64
+	baseFee          string
+	payer            address.Address
+	reserveCost      *big.Int
+	maxGas           uint64
+	readAccounts     []address.Address
+	ecrecoverSigners []address.Address
+	blockDep         bool
+	cachedAt         time.Time
 }
 
 // WorkingSetProvider supplies an isolated read-only working set for mempool
@@ -182,12 +183,14 @@ func (v *frameTxAdmissionValidator) Validate(ctx context.Context, selp *action.S
 	bfKey := baseFeeCacheKey(v.resolveBaseFee(blkCtx))
 	var (
 		reads       []address.Address
+		ecSigners   []address.Address
 		blockDep    bool
 		maxGas      uint64
 		stateHeight uint64
 	)
-	payer, reserveCost, err := v.evaluateFrameTx(ctx, selp, false, func(sr protocol.StateReader, _ address.Address, r []address.Address, bd bool, mg uint64) {
+	payer, reserveCost, err := v.evaluateFrameTx(ctx, selp, false, func(sr protocol.StateReader, _ address.Address, r []address.Address, ecs []address.Address, bd bool, mg uint64) {
 		reads = r
+		ecSigners = ecs
 		blockDep = bd
 		maxGas = mg
 		if sr != nil {
@@ -205,15 +208,16 @@ func (v *frameTxAdmissionValidator) Validate(ctx context.Context, selp *action.S
 	if v.gossipCache != nil && payer != nil && reserveCost != nil {
 		v.cacheMu.Lock()
 		v.gossipCache.Add(selpHash, &cachedFramePrefixEval{
-			stateHeight:  stateHeight,
-			height:       blkCtx.BlockHeight,
-			baseFee:      bfKey,
-			payer:        payer,
-			reserveCost:  new(big.Int).Set(reserveCost),
-			maxGas:       maxGas,
-			readAccounts: reads,
-			blockDep:     blockDep,
-			cachedAt:     time.Now(),
+			stateHeight:      stateHeight,
+			height:           blkCtx.BlockHeight,
+			baseFee:          bfKey,
+			payer:            payer,
+			reserveCost:      new(big.Int).Set(reserveCost),
+			maxGas:           maxGas,
+			readAccounts:     reads,
+			ecrecoverSigners: ecSigners,
+			blockDep:         blockDep,
+			cachedAt:         time.Now(),
 		})
 		v.cacheMu.Unlock()
 	}
@@ -248,7 +252,7 @@ func (v *frameTxAdmissionValidator) EvaluateFrameTxWithSnapshot(
 	selp *action.SealedEnvelope,
 	onSnapshot func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, blockDep bool),
 ) (address.Address, *big.Int, error) {
-	return v.evaluateFrameTx(ctx, selp, true, func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, blockDep bool, _ uint64) {
+	return v.evaluateFrameTx(ctx, selp, true, func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, _ []address.Address, blockDep bool, _ uint64) {
 		if onSnapshot != nil {
 			onSnapshot(sr, payer, readAccounts, blockDep)
 		}
@@ -263,14 +267,37 @@ func (v *frameTxAdmissionValidator) EvaluateFrameTxWithDetailedSnapshot(
 	selp *action.SealedEnvelope,
 	onSnapshot func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, blockDep bool, maxGas uint64),
 ) (address.Address, *big.Int, error) {
+	return v.evaluateFrameTx(ctx, selp, true, func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, _ []address.Address, blockDep bool, maxGas uint64) {
+		if onSnapshot != nil {
+			onSnapshot(sr, payer, readAccounts, blockDep, maxGas)
+		}
+	})
+}
+
+// EvaluateFrameTxWithFullSnapshot extends EvaluateFrameTxWithDetailedSnapshot
+// with the sorted third-party ecrecover (0x01) signer addresses accessed during
+// the prefix so actpool can cap pooled FrameTx fan-out per unstaked signer.
+func (v *frameTxAdmissionValidator) EvaluateFrameTxWithFullSnapshot(
+	ctx context.Context,
+	selp *action.SealedEnvelope,
+	onSnapshot func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, ecrecoverSigners []address.Address, blockDep bool, maxGas uint64),
+) (address.Address, *big.Int, error) {
 	return v.evaluateFrameTx(ctx, selp, true, onSnapshot)
+}
+
+// VerifyFrameTxPrefixFresh executes the PROOF+VERIFY prefix directly against
+// the current parent state, bypassing gossipCache, so actpool can determine
+// whether a mint-time payer VERIFY failure reproduces on parent state.
+func (v *frameTxAdmissionValidator) VerifyFrameTxPrefixFresh(ctx context.Context, selp *action.SealedEnvelope) error {
+	_, _, err := v.evaluateFrameTx(ctx, selp, false, nil)
+	return err
 }
 
 func (v *frameTxAdmissionValidator) evaluateFrameTx(
 	ctx context.Context,
 	selp *action.SealedEnvelope,
 	allowGossipCache bool,
-	onSnapshot func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, blockDep bool, maxGas uint64),
+	onSnapshot func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, ecrecoverSigners []address.Address, blockDep bool, maxGas uint64),
 ) (address.Address, *big.Int, error) {
 	if selp.TxType() != action.FrameTxType {
 		return nil, nil, nil
@@ -372,7 +399,7 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 		v.cacheMu.Unlock()
 		if cached != nil {
 			if onSnapshot != nil {
-				onSnapshot(ws, cached.payer, cached.readAccounts, cached.blockDep, cached.maxGas)
+				onSnapshot(ws, cached.payer, cached.readAccounts, cached.ecrecoverSigners, cached.blockDep, cached.maxGas)
 			}
 			return cached.payer, new(big.Int).Set(cached.reserveCost), nil
 		}
@@ -504,7 +531,8 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 			}
 		}
 		switch opCode {
-		case vm.COINBASE, vm.DIFFICULTY, vm.GASLIMIT, vm.BLOBBASEFEE, vm.BLOBHASH, vm.BALANCE, vm.SELFBALANCE:
+		case vm.COINBASE, vm.DIFFICULTY, vm.GASLIMIT, vm.BASEFEE, vm.BLOBBASEFEE, vm.BLOBHASH,
+			vm.BLOCKHASH, vm.NUMBER, vm.GASPRICE, vm.ORIGIN, vm.BALANCE, vm.SELFBALANCE:
 			if !hasForbiddenOp {
 				forbiddenOp = opCode
 				hasForbiddenOp = true
@@ -513,6 +541,20 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 				}
 			}
 			return
+		case vm.TIMESTAMP:
+			// ERC-7562 OP-011 / IIP-64 §8.2: TIMESTAMP is forbidden in PROOF/VERIFY
+			// frames except inside the canonical FrameTxExpiryVerifier system contract
+			// (which enforces an upper-bound deadline check TIMESTAMP <= expiry).
+			if scope == nil || scope.Address() != params.FrameTxExpiryVerifier {
+				if !hasForbiddenOp {
+					forbiddenOp = opCode
+					hasForbiddenOp = true
+					if evmInst != nil {
+						evmInst.Cancel()
+					}
+				}
+				return
+			}
 		case vm.GAS:
 			if err == nil {
 				pendingGasOp[frameDepth] = true
@@ -591,12 +633,12 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 			return nil, nil, errors.Wrap(action.ErrInvalidAct, "frame tx admission prefix call ran out of gas")
 		}
 		if errors.Is(err, vm.ErrFrameTxCancelled) {
-			return nil, nil, errors.Wrap(action.ErrInvalidAct, "frame tx admission verification timed out")
+			return nil, nil, errors.Wrap(action.ErrFrameTxAdmissionTimeout, "frame tx admission verification timed out")
 		}
 		return nil, nil, errors.Wrapf(action.ErrInvalidAct, "frame tx admission prefix verification failed: %v", err)
 	}
 	if evmInst.Cancelled() {
-		return nil, nil, errors.Wrap(action.ErrInvalidAct, "frame tx admission verification timed out")
+		return nil, nil, errors.Wrap(action.ErrFrameTxAdmissionTimeout, "frame tx admission verification timed out")
 	}
 	if stateDB.Error() != nil {
 		return nil, nil, errors.Wrapf(action.ErrInvalidAct, "frame tx admission state error: %v", stateDB.Error())
@@ -638,8 +680,26 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 			readAccounts = append(readAccounts, ioAddr)
 		}
 	}
+	ecSigners := make([]address.Address, 0, len(ecrecoverSigners))
+	if len(ecrecoverSigners) > 0 {
+		sortedSigners := make([]common.Address, 0, len(ecrecoverSigners))
+		for s := range ecrecoverSigners {
+			if s == ftx.Sender || s == res.Payer {
+				continue
+			}
+			sortedSigners = append(sortedSigners, s)
+		}
+		slices.SortFunc(sortedSigners, func(a, b common.Address) int {
+			return bytes.Compare(a.Bytes(), b.Bytes())
+		})
+		for _, s := range sortedSigners {
+			if ioAddr, aerr := address.FromBytes(s.Bytes()); aerr == nil {
+				ecSigners = append(ecSigners, ioAddr)
+			}
+		}
+	}
 	if onSnapshot != nil {
-		onSnapshot(ws, payerAddr, readAccounts, res.ReadsBlockEnv, res.MaxGas)
+		onSnapshot(ws, payerAddr, readAccounts, ecSigners, res.ReadsBlockEnv, res.MaxGas)
 	}
 	return payerAddr, reserveCost, nil
 }

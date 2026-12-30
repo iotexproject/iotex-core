@@ -940,3 +940,32 @@ func (worker *queueWorker) ResetAccount(sender address.Address) []*action.Sealed
 	}
 	return nil
 }
+
+// RemoveAction removes only the action at nonce for sender, leaving the
+// sender's remaining queued actions intact.
+func (worker *queueWorker) RemoveAction(sender address.Address, nonce uint64) *action.SealedEnvelope {
+	senderStr := sender.String()
+	worker.mu.Lock()
+	defer worker.mu.Unlock()
+	actQueue := worker.accountActs.Account(senderStr)
+	if actQueue == nil {
+		return nil
+	}
+	remover, ok := actQueue.(interface {
+		RemoveNonce(uint64) *action.SealedEnvelope
+	})
+	if !ok {
+		return nil
+	}
+	removed := remover.RemoveNonce(nonce)
+	if removed == nil {
+		return nil
+	}
+	if actQueue.Empty() {
+		worker.accountActs.PopAccount(senderStr)
+		worker.emptyAccounts.Set(senderStr, struct{}{})
+	} else {
+		worker.accountActs.FixAccount(senderStr)
+	}
+	return removed
+}

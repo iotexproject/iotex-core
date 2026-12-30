@@ -118,6 +118,12 @@ func (ap *accountPool) DeleteIfEmpty(addr string) {
 	}
 }
 
+func (ap *accountPool) FixAccount(addr string) {
+	if account, ok := ap.accounts[addr]; ok {
+		heap.Fix(&ap.priorityQueue, account.index)
+	}
+}
+
 func (aq accountPriorityQueue) Len() int { return len(aq) }
 func (aq accountPriorityQueue) Less(i, j int) bool {
 	return newEvictionRank(aq[i].actQueue).less(newEvictionRank(aq[j].actQueue))

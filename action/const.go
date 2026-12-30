@@ -48,6 +48,10 @@ var (
 	// ErrFloorDataGas is returned if the transaction is specified to use less gas
 	// than required for the data floor cost.
 	ErrFloorDataGas = errors.New("insufficient gas for floor data gas cost")
+	// ErrFrameTxAdmissionTimeout is returned when local Type 0x06 FrameTx
+	// prefix verification exceeds the wall-clock admission timeout. Callers
+	// must not penalize forwarding peers for local timeouts.
+	ErrFrameTxAdmissionTimeout = errors.New("frame tx admission verification timed out")
 )
 
 // LoadErrorDescription loads corresponding description related to the error

@@ -28,6 +28,38 @@ var (
 	_ vm.PendingDelegationStateDB = (*ErigonStateDBAdapter)(nil)
 )
 
+// FrameTxPrefixFailureError wraps a mint-time FrameTx execution error with the
+// actual EVM gas consumed before the failure so block building can account for
+// real CPU work rather than declared gas limits.
+type FrameTxPrefixFailureError struct {
+	Err     error
+	GasUsed uint64
+}
+
+func (e *FrameTxPrefixFailureError) Error() string {
+	if e == nil || e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}
+
+func (e *FrameTxPrefixFailureError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// FrameTxFailedPrefixGas extracts the actual gas consumed by a failed mint-time
+// FrameTx execution, if recorded.
+func FrameTxFailedPrefixGas(err error) (uint64, bool) {
+	var fe *FrameTxPrefixFailureError
+	if errors.As(err, &fe) {
+		return fe.GasUsed, true
+	}
+	return 0, false
+}
+
 // buildCanSetDelegationHook enforces optional IoTeX delegation policy on both
 // EIP-7851 SETSELFDELEGATE and EIP-8141 default-code SET_DELEGATE. Note that
 // core target safety (zero, self, precompile, 0x81a1, and codeless targets) is
@@ -101,6 +133,28 @@ func ExecuteFrameTx(
 	precompiles := activePrecompiles(rules, ps.featureCtx)
 	ps.context.CanSetDelegation = buildCanSetDelegationHook(ctx, sm, ps, precompiles)
 
+	var (
+		mintGasUsed uint64
+		trackGas    = isBlockProduction(ctx)
+	)
+	if trackGas {
+		origTracer := ps.evmConfig.Tracer
+		var gasHooks tracing.Hooks
+		if origTracer != nil {
+			gasHooks = *origTracer
+			gasHooks.OnExitV2 = nil
+		}
+		gasHooks.OnExit = func(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
+			if origTracer != nil && origTracer.OnExit != nil {
+				origTracer.OnExit(depth, output, gasUsed, err, reverted)
+			}
+			if depth == 0 {
+				mintGasUsed += gasUsed
+			}
+		}
+		ps.evmConfig.Tracer = &gasHooks
+	}
+
 	evm := vm.NewEVM(ps.context, stateDB, ps.chainConfig, ps.evmConfig)
 	evm.SetTxContext(ps.txCtx)
 	scrypt := guardScrypt(ctx, evm, ps.featureCtx)
@@ -115,6 +169,9 @@ func ExecuteFrameTx(
 		SkipCoinbaseFeeCredit: true,
 	})
 	if err != nil {
+		if trackGas {
+			return nil, &FrameTxPrefixFailureError{Err: err, GasUsed: mintGasUsed}
+		}
 		return nil, err
 	}
 	if scrypt.failsExecution() {

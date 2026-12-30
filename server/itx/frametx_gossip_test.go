@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -99,17 +100,18 @@ func TestFrameTxGossip_PeerIsolationAndPartialBatchPreservation(t *testing.T) {
 	r := require.New(t)
 	senderEth := common.HexToAddress("0x2222222222222222222222222222222222222222")
 
-	// 1. A single spamming peer must exhaust ONLY its own per-peer quota and NEVER
-	// drain the global limiter for honest peers (Must-fix #3).
+	// 1. A single spamming peer must exhaust ONLY its own per-peer gas quota and NEVER
+	// drain the global gas limiter for honest peers (Must-fix #3 / Round 6 Item G).
+	// Each test tx declares 50,000 prefix gas; per-peer burst is 3,000,000 gas -> 60 txs.
 	v := newFrameTxGossipValidator(1, 4689, func(*action.SealedEnvelope) error { return nil })
 	attackerAccepted := 0
-	for i := 0; i < _frameTxGossipGlobalBurst*3; i++ {
+	for i := 0; i < 120; i++ {
 		pb := makeGossipFrameTxPB(t, 1, senderEth, uint64(i))
 		if !v.shouldIgnore("attacker-peer", pb) {
 			attackerAccepted++
 		}
 	}
-	r.Equal(_frameTxGossipPeerBurst, attackerAccepted, "attacker must be capped at peer burst")
+	r.Equal(_frameTxGossipPeerGasBurst/50_000, attackerAccepted, "attacker must be capped at per-peer gas burst")
 
 	// 20 honest peers each send a distinct valid FrameTx — all 20 must succeed!
 	honestAccepted := 0
@@ -253,8 +255,8 @@ func TestFrameTxGossip_PeerIsolationAndPartialBatchPreservation(t *testing.T) {
 		"clean honest peer must not be starved by noisy peers")
 
 	// Finally, unleash 30 brand-new Sybil peers concurrently sending 4 invalid FrameTxs each (120 attempts):
-	// since globalFailLimiter is already in the clean-peer reserve, each new Sybil peer gets at most
-	// 1 failed check before recentFailPeers throttles all 3 follow-up attempts!
+	// since globalFailLimiter only has 5 tokens remaining, hard global floor caps ALL rotating Sybil peers
+	// at most 5 more unpaid checks (never 30+!).
 	var wg sync.WaitGroup
 	for p := 0; p < 30; p++ {
 		wg.Add(1)
@@ -267,8 +269,8 @@ func TestFrameTxGossip_PeerIsolationAndPartialBatchPreservation(t *testing.T) {
 		}(p)
 	}
 	wg.Wait()
-	r.LessOrEqual(int(unpaidChecks.Load()), 19+30,
-		"each new Sybil peer must be throttled after 1 failure when global failure reserve is active")
+	r.LessOrEqual(int(unpaidChecks.Load()), _frameTxGossipGlobalFailBurst+_frameTxGossipMaxConcurrentChecks,
+		"Round 6 Item F: rotating Sybil peers must be hard-capped by globalFailLimiter")
 }
 
 func TestFrameTxGossip_Round5_P2_5_BatchForwardingAnd_P2_6_120AttackingPeers(t *testing.T) {
@@ -285,7 +287,7 @@ func TestFrameTxGossip_Round5_P2_5_BatchForwardingAnd_P2_6_120AttackingPeers(t *
 	)
 	r.NoError(err)
 
-	// --- P2-5: Batch forwarding for already-seen & over-quota vs invalid-prefix ---
+	// --- Round 6 Item E: Batch forwarding for already-seen vs over-quota vs invalid-prefix ---
 	vBatch := newFrameTxGossipValidator(1, 4689, func(selp *action.SealedEnvelope) error {
 		switch selp.Nonce() {
 		case 1:
@@ -307,49 +309,56 @@ func TestFrameTxGossip_Round5_P2_5_BatchForwardingAnd_P2_6_120AttackingPeers(t *
 	alreadySeenFrame := makeGossipFrameTxPB(t, 1, senderEth, 1)
 	batchSeen := &iotextypes.Actions{Actions: []*iotextypes.Action{alreadySeenFrame, tsf.Proto()}}
 	r.False(vBatch.shouldIgnoreWithPublisher("api-node", "relay-1", batchSeen),
-		"P2-5: [already-seen FrameTx, valid Transfer] must be forwardable (ignore == false)")
+		"[already-seen FrameTx, valid Transfer] must be forwardable (ignore == false)")
 	r.Empty(containedLocal)
 	r.Len(vBatch.filterDeliveredBatch(batchSeen).GetActions(), 1, "local delivery strips already-seen FrameTx")
 
-	// (b) [pool-over-quota FrameTx, valid Transfer] -> forwardable (ignore == false)
+	// (b) [pool-over-quota FrameTx, valid Transfer] -> contained (ValidationIgnore == true) per Round 6 Item E / IIP-64 §8.2(5)!
 	poolOverflowFrame := makeGossipFrameTxPB(t, 1, senderEth, 2)
 	batchPoolOverQuota := &iotextypes.Actions{Actions: []*iotextypes.Action{poolOverflowFrame, tsf.Proto()}}
-	r.False(vBatch.shouldIgnoreWithPublisher("api-node", "relay-2", batchPoolOverQuota),
-		"P2-5: [over-quota FrameTx, valid Transfer] must be forwardable (ignore == false)")
-	r.Empty(containedLocal)
-	r.Len(vBatch.filterDeliveredBatch(batchPoolOverQuota).GetActions(), 1, "local delivery strips over-quota FrameTx")
+	r.True(vBatch.shouldIgnoreWithPublisher("api-node", "relay-2", batchPoolOverQuota),
+		"Round 6 Item E: [over-quota FrameTx, valid Transfer] MUST return ValidationIgnore (true) so unchecked FrameTx is never forwarded")
+	r.Len(containedLocal, 1, "valid Transfer in over-quota batch must still be delivered locally")
+	r.Len(containedLocal[0].GetActions(), 1)
 
-	// (c) [peer-limiter-over-quota FrameTx, valid Transfer] -> forwardable (ignore == false)
-	for i := 0; i < _frameTxGossipPeerBurst; i++ {
+	// (c) [peer-limiter-over-quota FrameTx, valid Transfer] -> contained (ValidationIgnore == true) per Round 6 Item E!
+	for i := 0; i < _frameTxGossipPeerGasBurst/50_000; i++ {
 		r.False(vBatch.shouldIgnore("relay-saturated", makeGossipFrameTxPB(t, 1, senderEth, uint64(100+i))))
 	}
 	peerOverQuotaFrame := makeGossipFrameTxPB(t, 1, senderEth, 200)
 	batchPeerOverQuota := &iotextypes.Actions{Actions: []*iotextypes.Action{peerOverQuotaFrame, tsf.Proto()}}
-	r.False(vBatch.shouldIgnoreWithPublisher("api-node", "relay-saturated", batchPeerOverQuota),
-		"P2-5: peer-rate over-quota FrameTx co-batched with valid Transfer must remain forwardable")
-	r.Empty(containedLocal)
-	r.Len(vBatch.filterDeliveredBatch(batchPeerOverQuota).GetActions(), 1)
+	r.True(vBatch.shouldIgnoreWithPublisher("api-node", "relay-saturated", batchPeerOverQuota),
+		"Round 6 Item E: peer-rate over-quota FrameTx co-batched with valid Transfer MUST return ValidationIgnore (true)")
+	r.Len(containedLocal, 2, "valid Transfer delivered locally")
+	r.Len(containedLocal[1].GetActions(), 1)
 
 	// (d) [invalid-prefix FrameTx, valid Transfer] -> contained (ignore == true), valid Transfer delivered locally!
 	invalidPrefixFrame := makeGossipFrameTxPB(t, 1, senderEth, 3)
 	batchInvalid := &iotextypes.Actions{Actions: []*iotextypes.Action{invalidPrefixFrame, tsf.Proto()}}
 	r.True(vBatch.shouldIgnoreWithPublisher("api-node", "relay-3", batchInvalid),
-		"P2-5: [invalid-prefix FrameTx, valid Transfer] must still be contained (ignore == true)")
-	r.Len(containedLocal, 1)
-	r.Len(containedLocal[0].GetActions(), 1)
+		"[invalid-prefix FrameTx, valid Transfer] must be contained (ignore == true)")
+	r.Len(containedLocal, 3)
+	r.Len(containedLocal[2].GetActions(), 1)
 
-	// --- P2-6: 120 distinct attacking peers concurrently/interleaved with honest peers ---
+	// --- Round 6 Item F: 120 rotating attacking peers are hard-capped, while proven good peers keep passing ---
 	const (
 		numAttackers = 120
 		txsPerAttack = 3
-		numHonest    = 30
+		numHonest    = 20
 	)
+	var unpaidChecks atomic.Int32
 	vFlood := newFrameTxGossipValidator(1, 4689, func(selp *action.SealedEnvelope) error {
 		if selp.Nonce() >= 1_000_000 {
 			return nil
 		}
+		unpaidChecks.Add(1)
 		return action.ErrInvalidAct
 	})
+	// Establish honest peers with an initial valid FrameTx before the rotating-ID flood.
+	for hIdx := 0; hIdx < numHonest; hIdx++ {
+		initGood := makeGossipFrameTxPB(t, 1, senderEth, uint64(1_900_000+hIdx))
+		r.False(vFlood.shouldIgnore(fmt.Sprintf("honest-peer-%02d", hIdx), initGood))
+	}
 
 	var (
 		wg          sync.WaitGroup
@@ -360,7 +369,7 @@ func TestFrameTxGossip_Round5_P2_5_BatchForwardingAnd_P2_6_120AttackingPeers(t *
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			peer := fmt.Sprintf("attacker-peer-%03d", idx)
+			peer := fmt.Sprintf("rotating-attacker-%03d", idx)
 			for j := 0; j < txsPerAttack; j++ {
 				badPB := makeGossipFrameTxPB(t, 1, senderEth, uint64(idx*10+j))
 				if !vFlood.shouldIgnore(peer, badPB) {
@@ -368,9 +377,8 @@ func TestFrameTxGossip_Round5_P2_5_BatchForwardingAnd_P2_6_120AttackingPeers(t *
 				}
 			}
 		}(i)
-		// Interleave honest peers concurrently throughout the 120-peer attack wave!
-		if i%4 == 0 && i/4 < numHonest {
-			hIdx := i / 4
+		if i%6 == 0 && i/6 < numHonest {
+			hIdx := i / 6
 			wg.Add(1)
 			go func(honestIdx int) {
 				defer wg.Done()
@@ -384,10 +392,138 @@ func TestFrameTxGossip_Round5_P2_5_BatchForwardingAnd_P2_6_120AttackingPeers(t *
 	wg.Wait()
 
 	r.Equal(int32(0), attackAdmit.Load(), "0 invalid FrameTxs may pass")
+	r.LessOrEqual(int(unpaidChecks.Load()), _frameTxGossipGlobalFailBurst+_frameTxGossipMaxConcurrentChecks,
+		"Round 6 Item F: 120 rotating attacker peers must NOT bypass globalFailLimiter")
 	r.Equal(int32(numHonest), honestAdmit.Load(),
-		"P2-6: 100%% of honest peers' valid FrameTxs must pass admission under 120-peer invalid flood")
+		"proven honest peers must pass admission even under 120 rotating-ID attacker flood")
 
 	// Also verify a local RPC submission ("") passes even while globalFailLimiter is saturated.
 	localValid := makeGossipFrameTxPB(t, 1, senderEth, 2_000_000)
 	r.False(vFlood.shouldIgnore("", localValid), "local RPC submission must pass admission")
+}
+
+func makeCustomGossipFrameTxPB(
+	t *testing.T,
+	chainID uint32,
+	sender common.Address,
+	nonce uint64,
+	prefixGas uint64,
+	maxFee uint64,
+	maxPrio uint64,
+	data []byte,
+) *iotextypes.Action {
+	t.Helper()
+	ftx := types.NewTx(&types.FrameTx{
+		ChainID: uint256.NewInt(4689),
+		Nonce:   nonce,
+		Sender:  sender,
+		Fees: types.Fees{
+			MaxFee:               uint256.NewInt(maxFee),
+			MaxPriorityFeePerGas: uint256.NewInt(maxPrio),
+		},
+		Frames: []types.Frame{
+			{
+				Mode:      types.ModeVerify,
+				Flags:     types.ApproveExecutionAndPayment,
+				GasLimits: types.Limits{Execution: prefixGas},
+				Value:     new(uint256.Int),
+				Data:      data,
+			},
+		},
+	})
+	selp, err := action.NewFrameTxSealedEnvelope(chainID, 4689, ftx)
+	require.NoError(t, err)
+	return selp.Proto()
+}
+
+// TestFrameTxGossip_Round6_Items_F_G_H covers:
+//   - Item G: (sender, nonce) dedup before prefix execution with >=10% price bump,
+//     gas-metered rate limiting, and 1.5M prefix gas cap.
+//   - Item H: ErrFrameTxAdmissionTimeout does NOT penalize the forwarding peer.
+//   - Item F: concurrency semaphore strictly bounds concurrent validate() calls to 8.
+func TestFrameTxGossip_Round6_Items_F_G_H(t *testing.T) {
+	r := require.New(t)
+	senderEth := common.HexToAddress("0x4444444444444444444444444444444444444444")
+
+	// 1. Item G: (sender, nonce) dedup + >=10% fee bump + 1.5M prefix cap + gas-metered rate.
+	var evalCalls atomic.Int32
+	vG := newFrameTxGossipValidator(1, 4689, func(*action.SealedEnvelope) error {
+		evalCalls.Add(1)
+		return nil
+	})
+
+	// 1a. Oversized prefix (> 1.5M gas) is rejected BEFORE calling validate().
+	oversizedPB := makeCustomGossipFrameTxPB(t, 1, senderEth, 0, _frameTxGossipMaxPrefixGas+1, 1_000_000, 1_000, []byte{0x01})
+	r.True(vG.shouldIgnore("peer-cap", oversizedPB), "prefix gas > 1.5M must be rejected")
+	r.Equal(int32(0), evalCalls.Load(), "oversized prefix must not invoke validate()")
+
+	// 1b. Initial (sender, nonce=0) passes and records slot.
+	tx1 := makeCustomGossipFrameTxPB(t, 1, senderEth, 0, 100_000, 1_000_000, 1_000, []byte{0x01})
+	r.False(vG.shouldIgnore("peer-1", tx1))
+	r.Equal(int32(1), evalCalls.Load())
+
+	// 1c. Same (sender, nonce=0) with different calldata and same/small-bump fee (<10%)
+	//     MUST be rejected BEFORE running prefix validation!
+	for i := 0; i < 10; i++ {
+		spam := makeCustomGossipFrameTxPB(t, 1, senderEth, 0, 100_000, 1_050_000, 1_050, []byte{0x10, byte(i)})
+		r.True(vG.shouldIgnore(fmt.Sprintf("peer-spam-%d", i), spam), "underpriced same-(sender,nonce) replacement must be dropped")
+	}
+	r.Equal(int32(1), evalCalls.Load(), "same-(sender,nonce) calldata flood must run 0 prefix checks")
+
+	// 1d. Replacement with >=10% bump on BOTH MaxFee and MaxPriorityFeePerGas IS allowed!
+	bumpOK := makeCustomGossipFrameTxPB(t, 1, senderEth, 0, 100_000, 1_100_000, 1_100, []byte{0x22})
+	r.False(vG.shouldIgnore("peer-2", bumpOK), ">=10% bumped replacement must be accepted")
+	r.Equal(int32(2), evalCalls.Load())
+
+	// 1e. Gas-metered per-peer limiter: two 1.5M-gas txs consume full 3.0M peer burst, 3rd is throttled!
+	r.False(vG.shouldIgnore("peer-heavy", makeCustomGossipFrameTxPB(t, 1, senderEth, 10, 1_500_000, 1_000_000, 1_000, nil)))
+	r.False(vG.shouldIgnore("peer-heavy", makeCustomGossipFrameTxPB(t, 1, senderEth, 11, 1_500_000, 1_000_000, 1_000, nil)))
+	r.True(vG.shouldIgnore("peer-heavy", makeCustomGossipFrameTxPB(t, 1, senderEth, 12, 1_500_000, 1_000_000, 1_000, nil)),
+		"3rd 1.5M-gas tx from same peer must exceed 3.0M per-peer gas burst")
+
+	// 2. Item H: Local admission timeout (action.ErrFrameTxAdmissionTimeout) must NOT penalize peer!
+	vTimeout := newFrameTxGossipValidator(1, 4689, func(selp *action.SealedEnvelope) error {
+		if selp.Nonce() < 100 {
+			return action.ErrFrameTxAdmissionTimeout
+		}
+		return nil
+	})
+	for i := 0; i < 5; i++ {
+		pb := makeGossipFrameTxPB(t, 1, senderEth, uint64(i))
+		r.True(vTimeout.shouldIgnore("honest-slow-peer", pb))
+	}
+	// Peer must NOT be in recentFailPeers or have exhausted peerFailLimiter: next valid tx MUST pass!
+	r.False(vTimeout.shouldIgnore("honest-slow-peer", makeGossipFrameTxPB(t, 1, senderEth, 200)),
+		"Round 6 Item H: local timeouts must not penalize honest forwarding peer")
+
+	// 3. Item F: Concurrency semaphore bounds concurrent validate() calls to _frameTxGossipMaxConcurrentChecks (8).
+	var (
+		inFlight    atomic.Int32
+		maxInFlight atomic.Int32
+		wg          sync.WaitGroup
+	)
+	vSem := newFrameTxGossipValidator(1, 4689, func(*action.SealedEnvelope) error {
+		cur := inFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+		inFlight.Add(-1)
+		return nil
+	})
+	for i := 0; i < 24; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			pb := makeGossipFrameTxPB(t, 1, senderEth, uint64(500+idx))
+			vSem.shouldIgnore(fmt.Sprintf("sem-peer-%d", idx), pb)
+		}(i)
+	}
+	wg.Wait()
+	r.LessOrEqual(int(maxInFlight.Load()), _frameTxGossipMaxConcurrentChecks,
+		"concurrent prefix evaluations must never exceed _frameTxGossipMaxConcurrentChecks")
+	r.GreaterOrEqual(int(maxInFlight.Load()), 2, "semaphore must allow concurrent execution")
 }
