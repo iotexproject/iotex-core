@@ -415,7 +415,11 @@ func (q *actQueue) RemoveNonce(nonce uint64) *action.SealedEnvelope {
 		}
 	}
 	delete(q.items, nonce)
-	delete(q.pendingBalance, nonce)
+	for k := range q.pendingBalance {
+		if k > nonce {
+			delete(q.pendingBalance, k)
+		}
+	}
 	q.updateFromNonce(nonce)
 	return item
 }

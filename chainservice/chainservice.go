@@ -103,6 +103,7 @@ type ChainService struct {
 	consensus                consensus.Consensus
 	chain                    blockchain.Blockchain
 	factory                  factory.Factory
+	blockInterval            func(uint64) time.Duration
 	blockdao                 blockdao.BlockDAO
 	p2pAgent                 p2p.Agent
 	electionCommittee        committee.Committee
@@ -690,7 +691,17 @@ func (cs *ChainService) ValidateFrameTxBroadcast(selp *action.SealedEnvelope) er
 	height := tipHeight + 1
 	var nextTS time.Time
 	if hdr, err := cs.chain.BlockHeaderByHeight(tipHeight); err == nil && hdr != nil {
-		nextTS = hdr.Timestamp().Add(g.BlockInterval)
+		interval := g.BlockInterval
+		if cs.blockInterval != nil {
+			if d := cs.blockInterval(height); d > 0 {
+				interval = d
+			}
+		} else if g.IsWake(height) {
+			interval = 2500 * time.Millisecond
+		} else if g.IsDardanelles(height) {
+			interval = 5 * time.Second
+		}
+		nextTS = hdr.Timestamp().Add(interval)
 	}
 	ctx := protocol.WithFeatureCtx(protocol.WithBlockCtx(
 		protocol.WithBlockchainCtx(

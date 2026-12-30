@@ -90,6 +90,7 @@ type frameTxAdmissionValidator struct {
 	canSetDelegation CanSetDelegationFunc
 	getTipTime       func() time.Time
 	getBlockHash     func(uint64) (hash.Hash256, error)
+	getBlockInterval func(uint64) time.Duration
 	getNextBaseFee   func() *big.Int
 	cacheMu          sync.Mutex
 	gossipCache      *lru.Cache
@@ -113,6 +114,16 @@ func WithAdmissionBlockInfo(getTipTime func() time.Time, getBlockHash func(uint6
 	return func(v *frameTxAdmissionValidator) {
 		v.getTipTime = getTipTime
 		v.getBlockHash = getBlockHash
+	}
+}
+
+// WithAdmissionBlockInterval wires the height-dependent consensus block interval
+// into FrameTx admission verification so the projected next-block timestamp
+// matches post-upgrade consensus intervals (e.g. 2.5 s after Wake) rather than
+// the legacy genesis BlockInterval (10 s).
+func WithAdmissionBlockInterval(getBlockInterval func(uint64) time.Duration) FrameTxAdmissionOption {
+	return func(v *frameTxAdmissionValidator) {
+		v.getBlockInterval = getBlockInterval
 	}
 }
 
@@ -157,6 +168,31 @@ func baseFeeCacheKey(baseFee *big.Int) string {
 		return "0"
 	}
 	return baseFee.String()
+}
+
+func (v *frameTxAdmissionValidator) blockInterval(g genesis.Genesis, height uint64) time.Duration {
+	if v.getBlockInterval != nil {
+		if d := v.getBlockInterval(height); d > 0 {
+			return d
+		}
+	}
+	return defaultAdmissionBlockInterval(g, height)
+}
+
+func defaultAdmissionBlockInterval(g genesis.Genesis, height uint64) time.Duration {
+	if g.IsWake(height) {
+		if g.BlockInterval > 0 && g.BlockInterval < 2500*time.Millisecond {
+			return g.BlockInterval
+		}
+		return 2500 * time.Millisecond
+	}
+	if g.IsDardanelles(height) {
+		if g.BlockInterval > 0 && g.BlockInterval < 5*time.Second {
+			return g.BlockInterval
+		}
+		return 5 * time.Second
+	}
+	return g.BlockInterval
 }
 
 func (v *frameTxAdmissionValidator) resolveBaseFee(blkCtx protocol.BlockCtx) *big.Int {
@@ -327,13 +363,14 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 		blkCtx.Producer, _ = address.FromString(address.ZeroAddress)
 	}
 	if blkCtx.BlockTimeStamp.IsZero() {
+		interval := v.blockInterval(g, blkCtx.BlockHeight)
 		if v.getTipTime != nil {
 			if tipTime := v.getTipTime(); !tipTime.IsZero() {
-				blkCtx.BlockTimeStamp = tipTime.Add(g.BlockInterval)
+				blkCtx.BlockTimeStamp = tipTime.Add(interval)
 			}
 		}
 		if blkCtx.BlockTimeStamp.IsZero() {
-			blkCtx.BlockTimeStamp = time.Unix(g.Timestamp, 0).Add(time.Duration(blkCtx.BlockHeight) * g.BlockInterval)
+			blkCtx.BlockTimeStamp = time.Unix(g.Timestamp, 0).Add(time.Duration(blkCtx.BlockHeight) * interval)
 		}
 	}
 	if blkCtx.GasLimit == 0 {

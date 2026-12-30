@@ -195,8 +195,8 @@ func TestRealFrameTxAdmissionValidatorAndFrameReceipts(t *testing.T) {
 	})
 
 	// 2. Real tip timestamp + FrameTxExpiryVerifier:
-	//    next block timestamp = tipTime + g.BlockInterval (~1_800_000_002).
-	//    expiry = 1_800_000_100 passes; expiry = 1_799_999_900 (in the past) fails!
+	//    Post-Wake consensus block interval is 2.5 s (even when g.BlockInterval is 10 s),
+	//    so a FrameTx expiring 6 s after tip passes admission while past expiry fails.
 	expAddr := params.FrameTxExpiryVerifier
 	makeExpiryFrame := func(ts uint64) types.Frame {
 		var b [8]byte
@@ -211,6 +211,19 @@ func TestRealFrameTxAdmissionValidatorAndFrameReceipts(t *testing.T) {
 	}
 	r.NoError(val.Validate(admitCtx, signEOAFrameTx(0, makeExpiryFrame(uint64(tipTime.Unix()+100)))))
 	r.Error(val.Validate(admitCtx, signEOAFrameTx(0, makeExpiryFrame(uint64(tipTime.Unix()-100)))))
+
+	// With legacy g.BlockInterval = 10s and Wake active at fork, a FrameTx expiring
+	// 6s after tip MUST pass FrameTxExpiryVerifier admission (projected next block
+	// is tip + 2.5s, NOT tip + 10s).
+	gMainnetInterval := g
+	gMainnetInterval.BlockInterval = 10 * time.Second
+	gMainnetInterval.WakeBlockHeight = 1
+	admitCtxMainnet := protocol.WithFeatureCtx(protocol.WithBlockCtx(
+		genesis.WithGenesisContext(context.Background(), gMainnetInterval),
+		protocol.BlockCtx{BlockHeight: fork},
+	))
+	r.NoError(val.Validate(admitCtxMainnet, signEOAFrameTx(0, makeExpiryFrame(uint64(tipTime.Unix()+6)))),
+		"FrameTx expiring 6s after tip must pass FrameTxExpiryVerifier admission post-Wake")
 
 	// 3. Real GetBlockHash + allowed PQAlgRegistry (0x64000c) ReadAccounts tracking,
 	//    while unassociated third-party oracle reads are rejected (P1-2).

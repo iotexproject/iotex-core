@@ -6,6 +6,7 @@
 package itx
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/big"
@@ -67,16 +68,21 @@ func TestActionBroadcastVerifier_FrameTxForkGating(t *testing.T) {
 	r.NoError(err)
 	r.Empty(key)
 
-	// Gossip prefix validator: accepts valid FrameTx once, then ignores duplicate
-	// by inner tx hash without re-calling validate.
+	// Gossip prefix validator: accepts valid FrameTx, does NOT mark seen before
+	// actpool accepts it, and ignores duplicate by inner tx hash once OnAdded runs.
 	validateCalls := 0
 	okValidator := newFrameTxGossipValidator(1, 4689, func(*action.SealedEnvelope) error {
 		validateCalls++
 		return nil
 	})
 	r.False(okValidator.shouldIgnore("peer-1", pb))
-	r.True(okValidator.shouldIgnore("peer-2", pb), "duplicate tx hash must be ignored")
-	r.Equal(1, validateCalls)
+	r.False(okValidator.shouldIgnore("peer-2", pb), "not yet accepted by pool so later copy must still be delivered")
+	r.Equal(2, validateCalls)
+	selp, err := okValidator.deserializer.ActionToSealedEnvelope(pb)
+	r.NoError(err)
+	okValidator.OnAdded(context.Background(), selp)
+	r.True(okValidator.shouldIgnore("peer-3", pb), "duplicate tx hash must be ignored after pool acceptance")
+	r.Equal(2, validateCalls)
 
 	// Already-in-pool sentinel causes ignore (no re-relay).
 	alreadySeenV := newFrameTxGossipValidator(1, 4689, func(*action.SealedEnvelope) error {
@@ -202,6 +208,9 @@ func TestFrameTxGossip_PeerIsolationAndPartialBatchPreservation(t *testing.T) {
 	//     ordinary transfer MUST remain forwardable (shouldIgnore == false) so
 	//     co-batched ordinary transfers keep propagating across hops, while
 	//     filterDeliveredBatch strips the already-seen FrameTx locally!
+	goodFrameSelp, err := batchValidator.deserializer.ActionToSealedEnvelope(goodFrame)
+	r.NoError(err)
+	batchValidator.OnAdded(context.Background(), goodFrameSelp)
 	seenBatch := &iotextypes.Actions{
 		Actions: []*iotextypes.Action{tsf.Proto(), goodFrame},
 	}
@@ -526,4 +535,91 @@ func TestFrameTxGossip_Round6_Items_F_G_H(t *testing.T) {
 	r.LessOrEqual(int(maxInFlight.Load()), _frameTxGossipMaxConcurrentChecks,
 		"concurrent prefix evaluations must never exceed _frameTxGossipMaxConcurrentChecks")
 	r.GreaterOrEqual(int(maxInFlight.Load()), 2, "semaphore must allow concurrent execution")
+}
+
+// TestFrameTxGossip_NotMarkedSeenBeforePoolAccept verifies that a FrameTx is
+// NOT inserted into the gossip seen cache before actpool accepts it, so later
+// copies are still delivered if an earlier delivery was not accepted.
+func TestFrameTxGossip_NotMarkedSeenBeforePoolAccept(t *testing.T) {
+	r := require.New(t)
+	senderEth := common.HexToAddress("0x5555555555555555555555555555555555555555")
+	pb := makeGossipFrameTxPB(t, 1, senderEth, 7)
+
+	calls := 0
+	v := newFrameTxGossipValidator(1, 4689, func(*action.SealedEnvelope) error {
+		calls++
+		return nil
+	})
+
+	// First gossip copy passes validation, but actpool has NOT accepted it yet.
+	r.False(v.shouldIgnore("peer-a", pb))
+	r.Equal(1, calls)
+
+	// Second copy from another peer MUST still be accepted/delivered (not marked seen).
+	r.False(v.shouldIgnore("peer-b", pb))
+	r.Equal(2, calls)
+
+	// Once actpool accepts it (OnAdded), subsequent copies ARE deduplicated as seen.
+	selp, err := v.deserializer.ActionToSealedEnvelope(pb)
+	r.NoError(err)
+	v.OnAdded(context.Background(), selp)
+	r.True(v.shouldIgnore("peer-c", pb))
+	r.Equal(2, calls)
+}
+
+// TestFrameTxGossip_RelayValidSubsetOnOverQuotaBatch verifies that a batch
+// containing 5 valid transfers + 2 over-quota FrameTxs returns ValidationIgnore
+// for the original batch while relaying a new *iotextypes.Actions containing
+// exactly the 5 valid transfers (and delivering them locally).
+func TestFrameTxGossip_RelayValidSubsetOnOverQuotaBatch(t *testing.T) {
+	r := require.New(t)
+	senderEth := common.HexToAddress("0x6666666666666666666666666666666666666666")
+
+	v := newFrameTxGossipValidator(1, 4689, func(selp *action.SealedEnvelope) error {
+		if selp.TxType() == action.FrameTxType {
+			return action.ErrTxPoolOverflow
+		}
+		return nil
+	})
+
+	var localDelivered []*iotextypes.Actions
+	var relayed []*iotextypes.Actions
+	v.deliverLocal = func(_ string, b *iotextypes.Actions) {
+		localDelivered = append(localDelivered, b)
+	}
+	v.relaySubset = func(b *iotextypes.Actions) {
+		relayed = append(relayed, b)
+	}
+
+	batch := &iotextypes.Actions{}
+	for i := uint64(1); i <= 5; i++ {
+		tsf, err := action.SignedTransfer(
+			identityset.Address(2).String(),
+			identityset.PrivateKey(1),
+			i,
+			big.NewInt(100),
+			nil,
+			10_000,
+			big.NewInt(1),
+		)
+		r.NoError(err)
+		batch.Actions = append(batch.Actions, tsf.Proto())
+	}
+	batch.Actions = append(batch.Actions,
+		makeGossipFrameTxPB(t, 1, senderEth, 1),
+		makeGossipFrameTxPB(t, 1, senderEth, 2),
+	)
+	r.Len(batch.Actions, 7)
+
+	// Original batch must return ValidationIgnore (true) so the 2 over-quota FrameTxs are not forwarded.
+	r.True(v.shouldIgnoreWithPublisher("pub-batch", "relay-peer", batch))
+
+	// All 5 valid transfers must be delivered locally AND relayed as a new *iotextypes.Actions subset.
+	r.Len(localDelivered, 1)
+	r.Len(localDelivered[0].GetActions(), 5)
+	r.Len(relayed, 1)
+	r.Len(relayed[0].GetActions(), 5)
+	for _, a := range relayed[0].GetActions() {
+		r.NotEqual(iotextypes.Encoding_TX_CONTAINER, a.GetEncoding(), "relayed subset must not include over-quota FrameTxs")
+	}
 }

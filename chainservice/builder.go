@@ -348,6 +348,14 @@ func (builder *Builder) buildActionPool() error {
 		// unauthenticated FrameTx envelopes cannot enter queues or replace
 		// legitimate pending transactions.
 		cs := builder.cs
+		consensusCfg := consensusfsm.NewConsensusConfig(
+			builder.cfg.Consensus.RollDPoS.FSM,
+			builder.cfg.DardanellesUpgrade,
+			builder.cfg.WakeUpgrade,
+			builder.cfg.Genesis,
+			builder.cfg.Consensus.RollDPoS.Delay,
+		)
+		cs.blockInterval = consensusCfg.BlockInterval
 		frameTxValidator := evm.NewFrameTxAdmissionValidator(
 			builder.cs.factory,
 			builder.cfg.Chain.EVMNetworkID,
@@ -372,6 +380,7 @@ func (builder *Builder) buildActionPool() error {
 					return hdr.HashBlock(), nil
 				},
 			),
+			evm.WithAdmissionBlockInterval(consensusCfg.BlockInterval),
 			evm.WithAdmissionBaseFee(cs.nextBlockBaseFee),
 		)
 		builder.cs.frameTxAdmission = frameTxValidator

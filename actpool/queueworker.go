@@ -217,14 +217,6 @@ func (worker *queueWorker) checkSelpWithStateAndFrame(ctx context.Context, act *
 			return errors.Wrap(action.ErrInvalidAct, "missing frame tx admission evaluation")
 		}
 		cost := frameRes.maxCost
-		if !frameRes.external {
-			senderAvail := new(big.Int).Sub(balance, worker.ap.externalSponsoredCost(act.SenderAddress().String()))
-			if senderAvail.Cmp(cost) < 0 {
-				_actpoolMtc.WithLabelValues("insufficientBalance").Inc()
-				return action.ErrInsufficientFunds
-			}
-			return nil
-		}
 		var replacedHash *hash.Hash256
 		worker.mu.RLock()
 		if q := worker.accountActs.Account(act.SenderAddress().String()); q != nil {
@@ -235,6 +227,14 @@ func (worker *queueWorker) checkSelpWithStateAndFrame(ctx context.Context, act *
 			}
 		}
 		worker.mu.RUnlock()
+		if !frameRes.external {
+			senderAvail := new(big.Int).Sub(balance, worker.ap.reservedFramePayerCost(act.SenderAddress().String(), replacedHash))
+			if senderAvail.Cmp(cost) < 0 {
+				_actpoolMtc.WithLabelValues("insufficientBalance").Inc()
+				return action.ErrInsufficientFunds
+			}
+			return nil
+		}
 		payerAddr, err := address.FromString(frameRes.payer)
 		if err != nil {
 			return errors.Wrap(action.ErrAddress, err.Error())
@@ -337,6 +337,7 @@ func (worker *queueWorker) putActionWithFrame(ctx context.Context, sender string
 		queuedExecFrames   int
 		queuedGappedFrames int
 		isGappedFrame      bool
+		promotedHashes     []hash.Hash256
 	)
 	pendingInPool := pendingNonce
 	if q := worker.accountActs.Account(sender); q != nil {
@@ -346,13 +347,24 @@ func (worker *queueWorker) putActionWithFrame(ctx context.Context, sender string
 				replacedHash = &ph
 			}
 		}
-		if act.TxType() == action.FrameTxType && replacedHash == nil {
-			for _, existing := range q.AllActs() {
-				if existing.TxType() == action.FrameTxType {
-					if existing.Nonce() > pendingInPool {
-						queuedGappedFrames++
-					} else {
-						queuedExecFrames++
+		for _, existing := range q.AllActs() {
+			if existing.TxType() == action.FrameTxType {
+				if existing.Nonce() >= pendingInPool {
+					queuedGappedFrames++
+				} else {
+					queuedExecFrames++
+				}
+			}
+		}
+		if act.Nonce() == pendingInPool {
+			for n := pendingInPool + 1; ; n++ {
+				next := q.ActionByNonce(n)
+				if next == nil {
+					break
+				}
+				if next.TxType() == action.FrameTxType {
+					if nh, herr := next.Hash(); herr == nil {
+						promotedHashes = append(promotedHashes, nh)
 					}
 				}
 			}
@@ -361,32 +373,42 @@ func (worker *queueWorker) putActionWithFrame(ctx context.Context, sender string
 	if act.TxType() == action.FrameTxType && act.Nonce() > pendingInPool {
 		isGappedFrame = true
 	}
+	newExecFrames := queuedExecFrames + len(promotedHashes)
+	if act.TxType() == action.FrameTxType && !isGappedFrame && replacedHash == nil {
+		newExecFrames++
+	}
 	if _, exists := worker.ap.allActions.Get(actHash); exists {
 		err = action.ErrExistedInPool
 		_actpoolMtc.WithLabelValues("existedAction").Inc()
-	} else if act.TxType() == action.FrameTxType && !isGappedFrame && replacedHash == nil && queuedExecFrames >= _maxFrameTxPerAccount {
+	} else if newExecFrames > _maxFrameTxPerAccount && (len(promotedHashes) > 0 || (act.TxType() == action.FrameTxType && !isGappedFrame && replacedHash == nil)) {
 		err = errors.Wrapf(action.ErrTxPoolOverflow, "account %s reached max executable frame transactions (%d)", sender, _maxFrameTxPerAccount)
 	} else if isGappedFrame && replacedHash == nil && queuedGappedFrames >= _maxGappedFrameTxPerAccount {
 		err = errors.Wrapf(action.ErrTxPoolOverflow, "account %s reached max gapped frame transactions (%d)", sender, _maxGappedFrameTxPerAccount)
-	} else if err = worker.ap.reserveFramePayer(ctx, actHash, act, confirmedBalance, replacedHash, frameRes, isGappedFrame); err == nil {
-		err = worker.accountActs.PutAction(
-			sender,
-			worker.ap,
-			pendingNonce,
-			confirmedBalance,
-			worker.ap.cfg.ActionExpiry,
-			act,
-		)
-		if err != nil {
-			worker.ap.releaseFramePayer(actHash)
-		} else if q := worker.accountActs.Account(sender); q != nil && act.TxType() == action.FrameTxType {
-			// If inserting this action filled a nonce gap, clear gapped flags on
-			// newly executable FrameTxs for this sender.
-			newPending := q.PendingNonce()
-			for _, existing := range q.AllActs() {
-				if existing.TxType() == action.FrameTxType {
-					if eh, herr := existing.Hash(); herr == nil {
-						worker.ap.setFrameGappedStatus(eh, existing.Nonce() > newPending)
+	} else {
+		var promoted []hash.Hash256
+		promoted, err = worker.ap.reserveFramePayer(ctx, actHash, act, confirmedBalance, replacedHash, frameRes, isGappedFrame, promotedHashes)
+		if err == nil {
+			err = worker.accountActs.PutAction(
+				sender,
+				worker.ap,
+				pendingNonce,
+				confirmedBalance,
+				worker.ap.cfg.ActionExpiry,
+				act,
+			)
+			if err != nil {
+				if act.TxType() == action.FrameTxType {
+					worker.ap.releaseFramePayer(actHash)
+				}
+				worker.ap.rollbackFramePromotion(promoted)
+			} else if q := worker.accountActs.Account(sender); q != nil && (act.TxType() == action.FrameTxType || len(promoted) > 0) {
+				// Reconcile gapped flags against the queue's post-Put pendingNonce.
+				newPending := q.PendingNonce()
+				for _, existing := range q.AllActs() {
+					if existing.TxType() == action.FrameTxType {
+						if eh, herr := existing.Hash(); herr == nil {
+							worker.ap.setFrameGappedStatus(eh, existing.Nonce() >= newPending)
+						}
 					}
 				}
 			}
@@ -517,7 +539,7 @@ func (worker *queueWorker) resetWithSharedCache(ctx context.Context, baseFeeChan
 				if herr != nil {
 					continue
 				}
-				worker.ap.setFrameGappedStatus(h, act.Nonce() > qPending)
+				worker.ap.setFrameGappedStatus(h, act.Nonce() >= qPending)
 				payer := from
 				if res, ok := worker.ap.framePayerReservationByHash(h); ok && res.payer != "" {
 					payer = res.payer
@@ -542,10 +564,11 @@ func (worker *queueWorker) resetWithSharedCache(ctx context.Context, baseFeeChan
 		hash  hash.Hash256
 	}
 	type refreshedState struct {
-		watched  map[string]accountStateFingerprint
-		blockDep bool
-		height   uint64
-		maxGas   uint64
+		watched          map[string]accountStateFingerprint
+		ecrecoverSigners []string
+		blockDep         bool
+		height           uint64
+		maxGas           uint64
 	}
 	evictTargets := make(map[string]evictTarget)
 	refreshedWatched := make(map[hash.Hash256]refreshedState)
@@ -697,10 +720,11 @@ func (worker *queueWorker) resetWithSharedCache(ctx context.Context, baseFeeChan
 			}
 			if !invalid {
 				refreshedWatched[cand.hash] = refreshedState{
-					watched:  frameRes.watched,
-					blockDep: frameRes.blockDep,
-					height:   frameRes.validatedHeight,
-					maxGas:   frameRes.maxGas,
+					watched:          frameRes.watched,
+					ecrecoverSigners: frameRes.ecrecoverSigners,
+					blockDep:         frameRes.blockDep,
+					height:           frameRes.validatedHeight,
+					maxGas:           frameRes.maxGas,
 				}
 			} else {
 				if prev, exists := evictTargets[cand.sender]; !exists || cand.act.Nonce() < prev.nonce {
@@ -719,7 +743,7 @@ func (worker *queueWorker) resetWithSharedCache(ctx context.Context, baseFeeChan
 	worker.mu.Lock()
 	defer worker.mu.Unlock()
 	for h, rs := range refreshedWatched {
-		worker.ap.updateFrameWatched(h, rs.watched, rs.blockDep, rs.height, rs.maxGas)
+		worker.ap.updateFrameWatched(h, rs.watched, rs.ecrecoverSigners, rs.blockDep, rs.height, rs.maxGas)
 	}
 	for _, h := range deferredHashes {
 		worker.ap.markFrameNeedsReval(h)
@@ -941,14 +965,23 @@ func (worker *queueWorker) ResetAccount(sender address.Address) []*action.Sealed
 	return nil
 }
 
-// RemoveAction removes only the action at nonce for sender, leaving the
-// sender's remaining queued actions intact.
-func (worker *queueWorker) RemoveAction(sender address.Address, nonce uint64) *action.SealedEnvelope {
+// RemoveAction removes only the action at nonce for sender if its hash matches
+// targetHash, leaving any newer replacement at the same nonce and the sender's
+// remaining queued actions intact.
+func (worker *queueWorker) RemoveAction(sender address.Address, nonce uint64, targetHash hash.Hash256) *action.SealedEnvelope {
 	senderStr := sender.String()
 	worker.mu.Lock()
 	defer worker.mu.Unlock()
 	actQueue := worker.accountActs.Account(senderStr)
 	if actQueue == nil {
+		return nil
+	}
+	existing := actQueue.ActionByNonce(nonce)
+	if existing == nil {
+		return nil
+	}
+	existingHash, err := existing.Hash()
+	if err != nil || existingHash != targetHash {
 		return nil
 	}
 	remover, ok := actQueue.(interface {

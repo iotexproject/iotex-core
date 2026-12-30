@@ -51,11 +51,11 @@ func (e round6Evaluator) VerifyFrameTxPrefixFresh(ctx context.Context, selp *act
 	return nil
 }
 
-// TestRound6_ItemC_EcrecoverThirdPartySignerFanoutCap verifies that at most
-// _maxFrameTxPerEcrecoverSigner (4) pooled FrameTxs may share the same
-// third-party ecrecover signer, preventing a single SET_DELEGATE lock from
-// invalidating dozens of pooled FrameTxs at once.
-func TestRound6_ItemC_EcrecoverThirdPartySignerFanoutCap(t *testing.T) {
+// TestRound6_ItemC_EcrecoverThirdPartySignerNoFanoutCap verifies that sharing
+// a third-party ecrecover signer across more than 4 FrameTxs is NOT rejected by
+// an ecrecover-signer cap (which would allow arbitrary accounts to exhaust a
+// signer's or paymaster's slots), while still respecting the per-payer cap.
+func TestRound6_ItemC_EcrecoverThirdPartySignerNoFanoutCap(t *testing.T) {
 	r := require.New(t)
 	ctrl := gomock.NewController(t)
 	g := genesis.TestDefault()
@@ -114,29 +114,13 @@ func TestRound6_ItemC_EcrecoverThirdPartySignerFanoutCap(t *testing.T) {
 	ap := apIface.(*actPool)
 	t.Cleanup(func() { _ = ap.Stop(context.Background()) })
 
-	// 1. Admitting _maxFrameTxPerEcrecoverSigner (4) distinct senders sharing sharedSignerIo succeeds.
-	var firstSenderIo address.Address
-	for i := 0; i < _maxFrameTxPerEcrecoverSigner; i++ {
+	// Admitting more than 4 (e.g. 6) distinct senders sharing sharedSignerIo succeeds.
+	for i := 0; i < 6; i++ {
 		sIo, sEth := makeAddr(10 + i)
-		if i == 0 {
-			firstSenderIo = sIo
-		}
 		putAcct(sIo, big.NewInt(0))
 		selp := makeTestFrameSelp(t, sEth, pmEth, 0, big.NewInt(1_000_000_000))
 		r.NoError(ap.Add(context.Background(), selp))
 	}
-
-	// 2. The 5th tx sharing sharedSignerIo MUST be rejected with ErrTxPoolOverflow!
-	fifthIo, fifthEth := makeAddr(99)
-	putAcct(fifthIo, big.NewInt(0))
-	fifthSelp := makeTestFrameSelp(t, fifthEth, pmEth, 0, big.NewInt(1_000_000_000))
-	err = ap.Add(context.Background(), fifthSelp)
-	r.ErrorIs(err, action.ErrTxPoolOverflow)
-	r.ErrorContains(err, "ecrecover signer")
-
-	// 3. Removing one existing tx frees a slot so fifthSelp can now enter!
-	ap.DeleteAction(firstSenderIo)
-	r.NoError(ap.Add(context.Background(), fifthSelp))
 }
 
 // TestRound6_ItemD_PayerVsSenderAttributionAndSingleTxEviction verifies:

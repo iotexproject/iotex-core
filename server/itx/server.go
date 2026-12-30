@@ -140,6 +140,7 @@ type frameTxGossipValidator struct {
 	approved          *lru.Cache
 	validate          func(*action.SealedEnvelope) error
 	deliverLocal      func(publisher string, batch *iotextypes.Actions)
+	relaySubset       func(batch *iotextypes.Actions)
 }
 
 func newFrameTxGossipValidator(chainID, evmNetworkID uint32, validate func(*action.SealedEnvelope) error) *frameTxGossipValidator {
@@ -464,20 +465,28 @@ func (v *frameTxGossipValidator) shouldIgnore(forwardingPeer string, msg proto.M
 	return v.shouldIgnoreWithPublisher("", forwardingPeer, msg)
 }
 
+// OnAdded implements actpool.Subscriber so a FrameTx is only marked seen in the
+// gossip dedup cache after actpool actually accepts it.
+func (v *frameTxGossipValidator) OnAdded(_ context.Context, act *action.SealedEnvelope) {
+	if v == nil || v.seen == nil || act == nil || act.TxType() != action.FrameTxType {
+		return
+	}
+	if h, err := act.Hash(); err == nil {
+		v.seen.Add(h, struct{}{})
+	}
+}
+
+// OnRemoved implements actpool.Subscriber.
+func (v *frameTxGossipValidator) OnRemoved(_ *action.SealedEnvelope) {}
+
 func (v *frameTxGossipValidator) shouldIgnoreWithPublisher(publisher, forwardingPeer string, msg proto.Message) bool {
 	if v == nil || v.validate == nil {
 		return false
 	}
 	switch pb := msg.(type) {
 	case *iotextypes.Action:
-		txHash, isFrameTx, outcome := v.validateOneFrameTx(forwardingPeer, pb)
-		if outcome != frameGossipValid {
-			return true
-		}
-		if isFrameTx && v.seen != nil {
-			v.seen.Add(txHash, struct{}{})
-		}
-		return false
+		_, _, outcome := v.validateOneFrameTx(forwardingPeer, pb)
+		return outcome != frameGossipValid
 	case *iotextypes.Actions:
 		actions := pb.GetActions()
 		if len(actions) == 0 {
@@ -500,9 +509,6 @@ func (v *frameTxGossipValidator) shouldIgnoreWithPublisher(publisher, forwarding
 			case frameGossipValid:
 				validActions = append(validActions, act)
 				if isFrameTx {
-					if v.seen != nil {
-						v.seen.Add(txHash, struct{}{})
-					}
 					validFrameHashes = append(validFrameHashes, txHash)
 				}
 			}
@@ -511,10 +517,16 @@ func (v *frameTxGossipValidator) shouldIgnoreWithPublisher(publisher, forwarding
 			return true
 		}
 		if polluted {
-			// Deliver the clean subset locally, but return ValidationIgnore so
-			// go-libp2p-pubsub does NOT re-broadcast a batch containing an invalid FrameTx.
+			cleanBatch := &iotextypes.Actions{Actions: validActions}
+			// Deliver the clean subset locally and relay the checked valid
+			// subset as a new *iotextypes.Actions message, while returning
+			// ValidationIgnore for the original batch so invalid/over-quota
+			// FrameTxs are never re-forwarded.
 			if v.deliverLocal != nil {
-				v.deliverLocal(publisher, &iotextypes.Actions{Actions: validActions})
+				v.deliverLocal(publisher, cleanBatch)
+			}
+			if v.relaySubset != nil {
+				v.relaySubset(cleanBatch)
 			}
 			return true
 		}
@@ -649,6 +661,16 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 	}
 
 	var p2pAgent p2p.Agent
+	frameGossip.relaySubset = func(cleanBatch *iotextypes.Actions) {
+		if len(cleanBatch.GetActions()) == 0 || p2pAgent == nil {
+			return
+		}
+		go func() {
+			if err := p2pAgent.BroadcastOutbound(context.Background(), cleanBatch); err != nil {
+				log.L().Debug("failed to relay clean action batch subset", zap.Error(err))
+			}
+		}()
+	}
 	switch cfg.Consensus.Scheme {
 	case config.StandaloneScheme:
 		p2pAgent = p2p.NewDummyAgent()
@@ -735,6 +757,9 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 	}
 	if err != nil {
 		return nil, errors.Wrap(err, "fail to create chain service")
+	}
+	if cs.ActionPool() != nil {
+		cs.ActionPool().AddSubscriber(frameGossip)
 	}
 	nodeStats := nodestats.NewNodeStats(rpcStats, cs.BlockSync(), p2pAgent)
 	pauseMgr := NewPauseMgr(cs.Blockchain(), cs)
