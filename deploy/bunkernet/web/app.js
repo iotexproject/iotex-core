@@ -3142,7 +3142,7 @@ cast send ${registryAddr} \\
         ? 'is-solved'
         : (r.status === 'active' ? 'is-active' : (r.isSecg ? 'is-secg' : 'is-locked'));
       const badge = r.status === 'cracked'
-        ? 'Solved'
+        ? (r.solveMethod === 'solo_kill' ? 'SOLVED · Solo Kill' : 'Solved')
         : (r.status === 'active' ? 'Active' : (r.isSecg ? 'SECG' : 'Locked'));
       const txUrl = r.attestTxHash ? txExplorerHref(r.attestTxHash) : '';
       const rawKey = String(r.crackedPrivKey || '');
@@ -3306,6 +3306,175 @@ cast send ${registryAddr} \\
     renderMinerRungStrip();
     renderMinerShareLog();
     renderMinerLeaderboard();
+    syncSoloKillPanel();
+  }
+
+  function soloKillApiBase() {
+    if (Network.endpoints?.api) return Network.endpoints.api.replace(/\/+$/, '');
+    if (globalThis.location?.origin && globalThis.location.origin.startsWith('http')) {
+      return `${globalThis.location.origin.replace(/\/+$/, '')}/api`;
+    }
+    return 'https://bunkerpq.ai/api';
+  }
+
+  async function sha256HexClient(text) {
+    const data = new TextEncoder().encode(text);
+    const buf = await globalThis.crypto.subtle.digest('SHA-256', data);
+    return '0x' + Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function canonicalScalarHex(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    try {
+      const bi = BigInt(s.startsWith('0x') || s.startsWith('0X') ? s : (/[a-fA-F]/.test(s) ? `0x${s}` : s));
+      if (bi <= 0n) return '';
+      return '0x' + bi.toString(16);
+    } catch {
+      return '';
+    }
+  }
+
+  function syncSoloKillPanel() {
+    const st = Network.getPoUWStatus() || {};
+    const active = st.activeTier || {};
+    const tierBadge = $('solo-kill-tier-badge');
+    const budgetBadge = $('solo-kill-budget-badge');
+    if (tierBadge) {
+      tierBadge.textContent = `Active: ${active.name || active.id || 'ECC-64'}`;
+    }
+    if (budgetBadge) {
+      const rem = active.tierRemainingBpq || active.tierBudgetBpq || '20700';
+      budgetBadge.textContent = `Remaining Sweep: ${num(rem)} BPQ`;
+    }
+    const proverEl = $('solo-kill-prover');
+    const minerAddrEl = $('miner-address');
+    if (proverEl && !proverEl.value.trim() && minerAddrEl && /^0x[0-9a-fA-F]{40}$/.test(minerAddrEl.value.trim())) {
+      proverEl.value = minerAddrEl.value.trim();
+    }
+    updateSoloKillHashPreview();
+  }
+
+  async function updateSoloKillHashPreview() {
+    const preview = $('solo-kill-hash-preview');
+    if (!preview) return;
+    const st = Network.getPoUWStatus() || {};
+    const tierId = (st.activeTier?.id || 'ecc-64').toLowerCase();
+    const prover = ($('solo-kill-prover')?.value || $('miner-address')?.value || '').trim().toLowerCase();
+    const dHex = canonicalScalarHex($('solo-kill-key')?.value || '');
+    const salt = $('solo-kill-salt')?.value || '';
+    if (!/^0x[0-9a-f]{40}$/.test(prover) || !dHex || !salt) {
+      preview.textContent = 'Enter valid 0x prover, private key d (hex), and salt to preview SHA-256 commitment…';
+      return;
+    }
+    if (!globalThis.crypto?.subtle) {
+      preview.textContent = `Preimage: ${tierId}:${prover}:${dHex}:${salt}`;
+      return;
+    }
+    const digest = await sha256HexClient(`${tierId}:${prover}:${dHex}:${salt}`);
+    preview.textContent = `commitHash = ${digest}`;
+  }
+
+  function showSoloKillMessage(html, isErr = false) {
+    const box = $('solo-kill-result');
+    if (!box) return;
+    box.hidden = false;
+    box.classList.toggle('is-error', isErr);
+    box.innerHTML = html;
+  }
+
+  async function handleSoloKillCommit() {
+    const st = Network.getPoUWStatus() || {};
+    const tierId = (st.activeTier?.id || 'ecc-64').toLowerCase();
+    const prover = ($('solo-kill-prover')?.value || $('miner-address')?.value || '').trim();
+    const dHex = canonicalScalarHex($('solo-kill-key')?.value || '');
+    const salt = $('solo-kill-salt')?.value || '';
+    if (!/^0x[0-9a-fA-F]{40}$/.test(prover)) {
+      showSoloKillMessage('Enter a valid <code>0x</code> prover address first.', true);
+      return;
+    }
+    if (!dHex) {
+      showSoloKillMessage('Enter a valid positive scalar <code>d</code> (hex <code>0x...</code> or decimal).', true);
+      return;
+    }
+    if (!salt) {
+      showSoloKillMessage('Enter a non-empty secret salt (or click Random).', true);
+      return;
+    }
+    const commitHash = await sha256HexClient(`${tierId}:${prover.toLowerCase()}:${dHex}:${salt}`);
+    const btn = $('solo-kill-commit-btn');
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await fetch(`${soloKillApiBase()}/pouw/commit-key`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tierId, prover, commitHash }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || `Commit failed (HTTP ${resp.status})`);
+      }
+      const delaySec = Number(data.minRevealDelaySec ?? 10);
+      showSoloKillMessage(
+        `<strong>Commitment recorded on ${esc(data.tierId)}!</strong> <code>${esc(shortHex(data.commitHash))}</code> · Wait <strong>${delaySec}s</strong>, then click <em>2. Reveal d &amp; Sweep Tier BPQ</em>.`,
+        false,
+      );
+      const cdEl = $('solo-kill-countdown');
+      if (cdEl && delaySec > 0) {
+        let left = delaySec;
+        cdEl.textContent = `Reveal unlocks in ${left}s…`;
+        const iv = setInterval(() => {
+          left -= 1;
+          if (left <= 0) {
+            clearInterval(iv);
+            cdEl.textContent = 'Reveal window unlocked — ready to reveal!';
+          } else {
+            cdEl.textContent = `Reveal unlocks in ${left}s…`;
+          }
+        }, 1000);
+      }
+    } catch (err) {
+      showSoloKillMessage(`<strong>Commit failed:</strong> ${esc(err.message)}`, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function handleSoloKillReveal() {
+    const st = Network.getPoUWStatus() || {};
+    const tierId = (st.activeTier?.id || 'ecc-64').toLowerCase();
+    const prover = ($('solo-kill-prover')?.value || $('miner-address')?.value || '').trim();
+    const dHex = canonicalScalarHex($('solo-kill-key')?.value || '');
+    const salt = $('solo-kill-salt')?.value || '';
+    if (!/^0x[0-9a-fA-F]{40}$/.test(prover) || !dHex || !salt) {
+      showSoloKillMessage('Prover address, private key <code>d</code>, and salt are required.', true);
+      return;
+    }
+    const btn = $('solo-kill-reveal-btn');
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await fetch(`${soloKillApiBase()}/pouw/reveal-key`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tierId, prover, privateKeyHex: dHex, salt }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || `Reveal failed (HTTP ${resp.status})`);
+      }
+      const txLink = data.txHash && txExplorerHref(data.txHash)
+        ? ` · <a class="inline-ext" href="${esc(txExplorerHref(data.txHash))}" target="_blank" rel="noopener">${esc(shortHex(data.txHash))} ↗</a>`
+        : '';
+      showSoloKillMessage(
+        `<strong>SOLVED · Solo Kill!</strong> Verified <code>d · G == Q</code> on <strong>${esc(data.tierName || data.tierId)}</strong> · Swept <strong>+${esc(num(data.sweptBpq))} BPQ</strong> -> advancing to <code>${esc(data.nextActiveTierId)}</code>${txLink}`,
+        false,
+      );
+      await refresh();
+    } catch (err) {
+      showSoloKillMessage(`<strong>Reveal rejected:</strong> ${esc(err.message)}`, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   }
 
   function stopCpuMiner(silent = false) {
@@ -4543,6 +4712,21 @@ cast send ${registryAddr} \\
         }
       });
     }
+
+    // Wire Algorithm-Agnostic Direct Key Recovery (Solo Kill) Commit-Reveal form
+    ['solo-kill-prover', 'solo-kill-key', 'solo-kill-salt'].forEach((id) => {
+      $(id)?.addEventListener('input', () => { updateSoloKillHashPreview(); });
+    });
+    $('solo-kill-rand-salt')?.addEventListener('click', () => {
+      const saltEl = $('solo-kill-salt');
+      if (!saltEl) return;
+      const bytes = new Uint8Array(12);
+      globalThis.crypto?.getRandomValues?.(bytes);
+      saltEl.value = 'solo-' + Array.from(bytes).map((b) => b.toString(16).padStart(2, '0')).join('');
+      updateSoloKillHashPreview();
+    });
+    $('solo-kill-commit-btn')?.addEventListener('click', () => guard(handleSoloKillCommit));
+    $('solo-kill-reveal-btn')?.addEventListener('click', () => guard(handleSoloKillReveal));
   }
 
   async function bootstrap() {

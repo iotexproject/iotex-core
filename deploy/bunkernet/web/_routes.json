@@ -5,5 +5,7 @@
     "/rpc",
     "/rpc/*"
   ],
-  "exclude": []
+  "exclude": [
+    "/rpc.js"
+  ]
 }

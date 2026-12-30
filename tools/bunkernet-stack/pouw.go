@@ -53,8 +53,10 @@ const (
 	PoUWLightDpBits          int    = 15                                    // ~32,768 EC steps (~0.6-1.2s in Browser WebWorker)
 	PoUWDirectReplayMaxSteps uint64 = 131_072
 	PoUWCheckpointStride     uint64 = 8_192
-	PoUWMaxWalkSteps         uint64 = 1 << 36 // 68.7B steps max per single segment
-	PoUWMaxBatchBonusBits    int    = 3       // up to 8x Standard Shares for a single +3 bit deep DP
+	PoUWMaxWalkSteps           uint64        = 1 << 36 // 68.7B steps max per single segment
+	PoUWMaxBatchBonusBits      int           = 3       // up to 8x Standard Shares for a single +3 bit deep DP
+	PoUWDefaultSoloRevealDelay time.Duration = 10 * time.Second
+	PoUWSoloCommitTTL          time.Duration = 24 * time.Hour
 )
 
 // ECCTierSpec defines one rung on the Classical ECC Extinction Ladder.
@@ -65,6 +67,7 @@ type ECCTierSpec struct {
 	Standard      string `json:"standard"`
 	Bits          int    `json:"bits"`
 	BaseDpBits    int    `json:"baseDpBits"`
+	TierBudgetBPQ uint64 `json:"tierBudgetBpq"`
 	ExpectedSteps string `json:"expectedSteps"`
 	ExpectedDPs   uint64 `json:"expectedDps"`
 	PHex          string `json:"p"`
@@ -119,6 +122,7 @@ func buildCanonicalLadder() []*ECCTierSpec {
 			Standard:      "CM Koblitz y² = x³ + 7 · Genesis Calibration Rung",
 			Bits:          48,
 			BaseDpBits:    14,
+			TierBudgetBPQ: 6_400,
 			ExpectedSteps: "21000000",
 			ExpectedDPs:   1280,
 			PHex:          "0xe0e87bad0e93",
@@ -138,6 +142,7 @@ func buildCanonicalLadder() []*ECCTierSpec {
 			Standard:      "CM Koblitz y² = x³ + 7 · 64-bit Prime Order",
 			Bits:          64,
 			BaseDpBits:    20,
+			TierBudgetBPQ: 20_700,
 			ExpectedSteps: "4340000000",
 			ExpectedDPs:   4140,
 			PHex:          "0xa23edfb245e6793f",
@@ -157,6 +162,7 @@ func buildCanonicalLadder() []*ECCTierSpec {
 			Standard:      "CM Koblitz y² = x³ + 7 · 72-bit Prime Order",
 			Bits:          72,
 			BaseDpBits:    23,
+			TierBudgetBPQ: 44_400,
 			ExpectedSteps: "74500000000",
 			ExpectedDPs:   8880,
 			PHex:          "0xbcd608ecd359440577",
@@ -176,6 +182,7 @@ func buildCanonicalLadder() []*ECCTierSpec {
 			Standard:      "CM Koblitz y² = x³ + 7 · Legacy Smartcard Strength",
 			Bits:          80,
 			BaseDpBits:    25,
+			TierBudgetBPQ: 181_500,
 			ExpectedSteps: "1218000000000",
 			ExpectedDPs:   36300,
 			PHex:          "0xc8bea0ea567513723243",
@@ -195,6 +202,7 @@ func buildCanonicalLadder() []*ECCTierSpec {
 			Standard:      "CM Koblitz y² = x³ + 7 · 88-bit Prime Order",
 			Bits:          88,
 			BaseDpBits:    27,
+			TierBudgetBPQ: 588_500,
 			ExpectedSteps: "15800000000000",
 			ExpectedDPs:   117700,
 			PHex:          "0x83bc98db1ce512d20d509b",
@@ -214,6 +222,7 @@ func buildCanonicalLadder() []*ECCTierSpec {
 			Standard:      "CM Koblitz y² = x³ + 7 · 96-bit Prime Order",
 			Bits:          96,
 			BaseDpBits:    29,
+			TierBudgetBPQ: 1_522_500,
 			ExpectedSteps: "327000000000000",
 			ExpectedDPs:   609000,
 			PHex:          "0xdc74039fb6a4f704b0cb3e1f",
@@ -233,6 +242,7 @@ func buildCanonicalLadder() []*ECCTierSpec {
 			Standard:      "CM Koblitz y² = x³ + 7 · 104-bit Prime Order",
 			Bits:          104,
 			BaseDpBits:    32,
+			TierBudgetBPQ: 2_472_500,
 			ExpectedSteps: "4250000000000000",
 			ExpectedDPs:   989000,
 			PHex:          "0x90d7625d6243a1af704b1bb417",
@@ -252,6 +262,7 @@ func buildCanonicalLadder() []*ECCTierSpec {
 			Standard:      "SECG SEC 2 / WTLS Historical 112-bit Standard Curve",
 			Bits:          112,
 			BaseDpBits:    35,
+			TierBudgetBPQ: 4_000_000,
 			ExpectedSteps: "83100000000000000",
 			ExpectedDPs:   2418000,
 			PHex:          "0xdb7c2abf62e35e668076bead208b",
@@ -271,6 +282,7 @@ func buildCanonicalLadder() []*ECCTierSpec {
 			Standard:      "CM Koblitz y² = x³ + 7 · 120-bit Prime Order",
 			Bits:          120,
 			BaseDpBits:    38,
+			TierBudgetBPQ: 5_500_000,
 			ExpectedSteps: "1406000000000000000",
 			ExpectedDPs:   5115000,
 			PHex:          "0xf2db3fc5c26293a6246ff9a8e8a023",
@@ -290,6 +302,7 @@ func buildCanonicalLadder() []*ECCTierSpec {
 			Standard:      "SECG SEC 2 Historical 128-bit Standard Curve",
 			Bits:          128,
 			BaseDpBits:    42,
+			TierBudgetBPQ: 6_483_500,
 			ExpectedSteps: "23100000000000000000",
 			ExpectedDPs:   5250000,
 			PHex:          "0xfffffffdffffffffffffffffffffffff",
@@ -676,6 +689,8 @@ type CrackedTierRecord struct {
 	TierID           string `json:"tierId"`
 	TierName         string `json:"tierName"`
 	Bits             int    `json:"bits"`
+	SolveMethod      string `json:"solveMethod,omitempty"`
+	SoloSweepBPQ     string `json:"soloSweepBpq,omitempty"`
 	PrivateKeyHex    string `json:"privateKeyHex"`
 	PublicKeyQx      string `json:"publicKeyQx"`
 	PublicKeyQy      string `json:"publicKeyQy"`
@@ -687,6 +702,15 @@ type CrackedTierRecord struct {
 	CrackedAtUnix    int64  `json:"crackedAtUnix"`
 	AttestTxHash     string `json:"attestTxHash,omitempty"`
 	AttestBlock      uint64 `json:"attestBlock,omitempty"`
+}
+
+// KeyCommitment records a front-running-resistant SHA-256 commitment for algorithm-agnostic Direct Key Recovery.
+type KeyCommitment struct {
+	TierID        string `json:"tierId"`
+	Prover        string `json:"prover"`
+	CommitHash    string `json:"commitHash"`
+	CommittedUnix int64  `json:"committedUnix"`
+	RevealAfter   int64  `json:"revealAfter"`
 }
 
 type MinerStats struct {
@@ -706,6 +730,7 @@ type TierProgress struct {
 	VerifiedDPs   uint64 `json:"verifiedDps"`
 	LightDPs      uint64 `json:"lightDps"`
 	VerifiedSteps uint64 `json:"verifiedSteps"`
+	MintedWei     string `json:"mintedWei,omitempty"`
 	ActivatedUnix int64  `json:"activatedUnix"`
 }
 
@@ -721,16 +746,18 @@ type pouwPersistedState struct {
 	CrackedTiers       []CrackedTierRecord      `json:"crackedTiers"`
 	Miners             map[string]*MinerStats   `json:"miners"`
 	UsedSeeds          map[string]int64         `json:"usedSeeds"`
+	KeyCommits         map[string]KeyCommitment `json:"keyCommits,omitempty"`
 }
 
 // PoUWEngine coordinates the Classical ECC Extinction Ladder, DP collision detection, and 10-year 21M BPQ emission.
 type PoUWEngine struct {
-	mu      sync.Mutex
-	stack   *bunkerStack
-	dir     string
-	ladder  []*ECCTierSpec
-	state   pouwPersistedState
-	dpTable map[string]dpEntry
+	mu              sync.Mutex
+	stack           *bunkerStack
+	dir             string
+	ladder          []*ECCTierSpec
+	state           pouwPersistedState
+	dpTable         map[string]dpEntry
+	soloRevealDelay time.Duration
 
 	lightByAddr map[string]time.Time
 	lightByIP   map[string][]time.Time
@@ -765,11 +792,13 @@ func newPoUWEngine(stack *bunkerStack, dataDir string) (*PoUWEngine, error) {
 			CrackedTiers:       []CrackedTierRecord{},
 			Miners:             make(map[string]*MinerStats),
 			UsedSeeds:          make(map[string]int64),
+			KeyCommits:         make(map[string]KeyCommitment),
 		},
-		dpTable:     make(map[string]dpEntry),
-		lightByAddr: make(map[string]time.Time),
-		lightByIP:   make(map[string][]time.Time),
-		nextNonce:   make(map[string]uint64),
+		dpTable:         make(map[string]dpEntry),
+		soloRevealDelay: PoUWDefaultSoloRevealDelay,
+		lightByAddr:     make(map[string]time.Time),
+		lightByIP:       make(map[string][]time.Time),
+		nextNonce:       make(map[string]uint64),
 	}
 
 	statePath := filepath.Join(pouwDir, "pouw-state.json")
@@ -793,6 +822,9 @@ func newPoUWEngine(stack *bunkerStack, dataDir string) (*PoUWEngine, error) {
 		}
 		if eng.state.UsedSeeds == nil {
 			eng.state.UsedSeeds = make(map[string]int64)
+		}
+		if eng.state.KeyCommits == nil {
+			eng.state.KeyCommits = make(map[string]KeyCommitment)
 		}
 	} else if !os.IsNotExist(err) {
 		return nil, err
@@ -1362,6 +1394,14 @@ func (e *PoUWEngine) VerifyAndSubmit(ctx context.Context, req PoUWSubmitRequest,
 	} else {
 		tp.LightDPs++
 	}
+	if chainKey == "hub" && payoutWei != nil && payoutWei.Sign() > 0 {
+		tm, _ := new(big.Int).SetString(tp.MintedWei, 10)
+		if tm == nil {
+			tm = big.NewInt(0)
+		}
+		tm.Add(tm, payoutWei)
+		tp.MintedWei = tm.String()
+	}
 
 	ms, ok := e.state.Miners[minerLower]
 	if !ok {
@@ -1415,6 +1455,7 @@ func (e *PoUWEngine) VerifyAndSubmit(ctx context.Context, req PoUWSubmitRequest,
 						TierID:           tier.ID,
 						TierName:         tier.Name,
 						Bits:             tier.Bits,
+						SolveMethod:      "pollard_rho",
 						PrivateKeyHex:    fmtHexBig(privD),
 						PublicKeyQx:      tier.QxHex,
 						PublicKeyQy:      tier.QyHex,
@@ -1606,26 +1647,50 @@ func (e *PoUWEngine) StatusPayload() map[string]any {
 			st = "active"
 		}
 		var itemSteps, itemDPs uint64
+		itemMintedWei := big.NewInt(0)
 		if itp, ok := e.state.TierProgressMap[item.ID]; ok {
 			itemSteps = itp.VerifiedSteps
 			itemDPs = itp.VerifiedDPs
+			if mw, ok := new(big.Int).SetString(itp.MintedWei, 10); ok && mw != nil {
+				itemMintedWei = mw
+			}
+		}
+		itemBudgetWei := unit.ConvertIotxToRau(int64(item.TierBudgetBPQ))
+		itemRemWei := new(big.Int).Sub(itemBudgetWei, itemMintedWei)
+		if itemRemWei.Sign() < 0 {
+			itemRemWei = big.NewInt(0)
+		}
+		solveMethod := ""
+		soloSweepBpq := ""
+		if cr, ok := crackedSet[item.ID]; ok {
+			solveMethod = cr.SolveMethod
+			if solveMethod == "" {
+				solveMethod = "pollard_rho"
+			}
+			soloSweepBpq = cr.SoloSweepBPQ
+			itemRemWei = big.NewInt(0)
 		}
 		ladderSummary = append(ladderSummary, map[string]any{
-			"index":          item.Index,
-			"id":             item.ID,
-			"name":           item.Name,
-			"standard":       item.Standard,
-			"bits":           item.Bits,
-			"baseDpBits":     item.BaseDpBits,
-			"expectedSteps":  item.ExpectedSteps,
-			"expectedDps":    item.ExpectedDPs,
-			"verifiedSteps":  itemSteps,
-			"verifiedDps":    itemDPs,
-			"status":         st,
-			"crackedPrivKey": privHex,
-			"attestTxHash":   attestTx,
-			"publicKeyQx":    item.QxHex,
-			"publicKeyQy":    item.QyHex,
+			"index":            item.Index,
+			"id":               item.ID,
+			"name":             item.Name,
+			"standard":         item.Standard,
+			"bits":             item.Bits,
+			"baseDpBits":       item.BaseDpBits,
+			"tierBudgetBpq":    fmt.Sprintf("%d", item.TierBudgetBPQ),
+			"tierMintedBpq":    formatWeiToBPQ(itemMintedWei),
+			"tierRemainingBpq": formatWeiToBPQ(itemRemWei),
+			"expectedSteps":    item.ExpectedSteps,
+			"expectedDps":      item.ExpectedDPs,
+			"verifiedSteps":    itemSteps,
+			"verifiedDps":      itemDPs,
+			"status":           st,
+			"solveMethod":      solveMethod,
+			"soloSweepBpq":     soloSweepBpq,
+			"crackedPrivKey":   privHex,
+			"attestTxHash":     attestTx,
+			"publicKeyQx":      item.QxHex,
+			"publicKeyQy":      item.QyHex,
 		})
 	}
 
@@ -1662,22 +1727,27 @@ func (e *PoUWEngine) StatusPayload() map[string]any {
 			"available24hBucketBpq":   formatWeiToBPQ(availWindowWei),
 		},
 		"protocol": map[string]any{
-			"algorithm":            "van Oorschot-Wiener Parallel Pollard's Rho (32-branch deterministic walk)",
+			"algorithm":            "van Oorschot-Wiener Parallel Pollard's Rho (32-branch deterministic walk) + Algorithm-Agnostic Direct Key Recovery (Commit-Reveal d*G == Q)",
 			"branchRule":           "j = ((x >> 16) ^ (x >> 29) ^ (x >> 41)) & 31",
 			"directReplayMaxSteps": PoUWDirectReplayMaxSteps,
 			"checkpointStride":     PoUWCheckpointStride,
 			"lightDpBits":          PoUWLightDpBits,
+			"soloRevealDelaySec":   int64(e.soloRevealDelay.Seconds()),
+			"soloCommitFormula":    "sha256(lower(tierId) + \":\" + lower(prover) + \":\" + lower(dHex) + \":\" + salt)",
 		},
 		"activeTier": map[string]any{
-			"index":           tier.Index,
-			"id":              tier.ID,
-			"name":            tier.Name,
-			"standard":        tier.Standard,
-			"bits":            tier.Bits,
-			"baseDpBits":      tier.BaseDpBits,
-			"effectiveDpBits": effBits,
-			"lightDpBits":     PoUWLightDpBits,
-			"tierSeed":        tp.TierSeed,
+			"index":            tier.Index,
+			"id":               tier.ID,
+			"name":             tier.Name,
+			"standard":         tier.Standard,
+			"bits":             tier.Bits,
+			"baseDpBits":       tier.BaseDpBits,
+			"effectiveDpBits":  effBits,
+			"lightDpBits":      PoUWLightDpBits,
+			"tierBudgetBpq":    fmt.Sprintf("%d", tier.TierBudgetBPQ),
+			"tierMintedBpq":    formatWeiToBPQ(parseBigOrZero(tp.MintedWei)),
+			"tierRemainingBpq": formatWeiToBPQ(remainingTierWei(tier, tp)),
+			"tierSeed":         tp.TierSeed,
 			"expectedSteps":   tier.ExpectedSteps,
 			"expectedDps":     tier.ExpectedDPs,
 			"verifiedSteps":   tp.VerifiedSteps,
@@ -2177,6 +2247,11 @@ func (e *PoUWEngine) VerifyAndSubmitBatch(ctx context.Context, req PoUWBatchSubm
 
 		tp.VerifiedSteps += p.steps
 		tp.VerifiedDPs++
+		if chainKey == "hub" && itemWei != nil && itemWei.Sign() > 0 {
+			tm := parseBigOrZero(tp.MintedWei)
+			tm.Add(tm, itemWei)
+			tp.MintedWei = tm.String()
+		}
 
 		ms, ok := e.state.Miners[minerLower]
 		if !ok {
@@ -2225,6 +2300,7 @@ func (e *PoUWEngine) VerifyAndSubmitBatch(ctx context.Context, req PoUWBatchSubm
 							TierID:           tier.ID,
 							TierName:         tier.Name,
 							Bits:             tier.Bits,
+							SolveMethod:      "pollard_rho",
 							PrivateKeyHex:    fmtHexBig(privD),
 							PublicKeyQx:      tier.QxHex,
 							PublicKeyQy:      tier.QyHex,
@@ -2440,4 +2516,427 @@ func (e *PoUWEngine) sendPipelinedFaucetTx(
 	e.nonceMu.Unlock()
 
 	return client.WaitReceipt(ctx, signed.Hash())
+}
+
+func parseBigOrZero(s string) *big.Int {
+	if s == "" {
+		return big.NewInt(0)
+	}
+	v, ok := new(big.Int).SetString(strings.TrimSpace(s), 10)
+	if !ok || v == nil || v.Sign() < 0 {
+		return big.NewInt(0)
+	}
+	return v
+}
+
+func remainingTierWei(tier *ECCTierSpec, tp *TierProgress) *big.Int {
+	if tier == nil {
+		return big.NewInt(0)
+	}
+	budgetWei := unit.ConvertIotxToRau(int64(tier.TierBudgetBPQ))
+	var mintedWei *big.Int
+	if tp != nil {
+		mintedWei = parseBigOrZero(tp.MintedWei)
+	} else {
+		mintedWei = big.NewInt(0)
+	}
+	rem := new(big.Int).Sub(budgetWei, mintedWei)
+	if rem.Sign() < 0 {
+		return big.NewInt(0)
+	}
+	return rem
+}
+
+// ComputeKeyCommitHash computes the canonical SHA-256 commitment digest for algorithm-agnostic Direct Key Recovery:
+//
+//	sha256(lower(tierId) + ":" + lower(prover) + ":" + lower(dHex) + ":" + salt)
+func ComputeKeyCommitHash(tierID, prover, dHex, salt string) string {
+	preimage := fmt.Sprintf("%s:%s:%s:%s",
+		strings.ToLower(strings.TrimSpace(tierID)),
+		strings.ToLower(strings.TrimSpace(prover)),
+		strings.ToLower(strings.TrimSpace(dHex)),
+		salt,
+	)
+	sum := sha256.Sum256([]byte(preimage))
+	return "0x" + hex.EncodeToString(sum[:])
+}
+
+func normalizeCommitHash(raw string) (string, bool) {
+	clean := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(raw), "0x"))
+	if len(clean) != 64 {
+		return "", false
+	}
+	if _, err := hex.DecodeString(clean); err != nil {
+		return "", false
+	}
+	return "0x" + clean, true
+}
+
+// PoUWCommitKeyRequest is accepted by POST /api/pouw/commit-key.
+type PoUWCommitKeyRequest struct {
+	TierID     string `json:"tierId"`
+	Prover     string `json:"prover"`
+	CommitHash string `json:"commitHash"`
+}
+
+// PoUWCommitKeyResult is returned by POST /api/pouw/commit-key.
+type PoUWCommitKeyResult struct {
+	OK                bool   `json:"ok"`
+	TierID            string `json:"tierId"`
+	Prover            string `json:"prover"`
+	CommitHash        string `json:"commitHash"`
+	CommittedUnix     int64  `json:"committedUnix"`
+	RevealAfter       int64  `json:"revealAfter"`
+	MinRevealDelaySec int64  `json:"minRevealDelaySec"`
+	Formula           string `json:"formula"`
+}
+
+// PoUWRevealKeyRequest is accepted by POST /api/pouw/reveal-key.
+type PoUWRevealKeyRequest struct {
+	TierID        string `json:"tierId"`
+	Prover        string `json:"prover"`
+	PrivateKeyHex string `json:"privateKeyHex"`
+	Salt          string `json:"salt"`
+	Chain         string `json:"chain,omitempty"`
+}
+
+// PoUWRevealKeyResult is returned by POST /api/pouw/reveal-key.
+type PoUWRevealKeyResult struct {
+	OK                 bool               `json:"ok"`
+	SolveMethod        string             `json:"solveMethod"`
+	TierID             string             `json:"tierId"`
+	TierName           string             `json:"tierName"`
+	Prover             string             `json:"prover"`
+	PrivateKeyHex      string             `json:"privateKeyHex"`
+	TierBudgetBPQ      string             `json:"tierBudgetBpq"`
+	SweptBPQ           string             `json:"sweptBpq"`
+	SweptWei           string             `json:"sweptWei"`
+	TotalMintedBPQ     string             `json:"totalMintedBpq"`
+	RemainingSupplyBPQ string             `json:"remainingSupplyBpq"`
+	TxHash             string             `json:"txHash,omitempty"`
+	BlockNumber        uint64             `json:"blockNumber,omitempty"`
+	TierCracked        bool               `json:"tierCracked"`
+	CrackedRecord      *CrackedTierRecord `json:"crackedRecord,omitempty"`
+	NextActiveTierID   string             `json:"nextActiveTierId"`
+}
+
+func (e *PoUWEngine) isTierCrackedLocked(tierID string) bool {
+	for _, cr := range e.state.CrackedTiers {
+		if strings.EqualFold(cr.TierID, tierID) {
+			return true
+		}
+	}
+	return false
+}
+
+// CommitDirectKey records a front-running-resistant commitment for algorithm-agnostic Direct Key Recovery.
+func (e *PoUWEngine) CommitDirectKey(req PoUWCommitKeyRequest) (*PoUWCommitKeyResult, int, error) {
+	if !common.IsHexAddress(req.Prover) {
+		return nil, 400, fmt.Errorf("invalid 0x prover address")
+	}
+	proverAddr := common.HexToAddress(req.Prover)
+	proverLower := strings.ToLower(proverAddr.Hex())
+
+	normHash, ok := normalizeCommitHash(req.CommitHash)
+	if !ok {
+		return nil, 400, fmt.Errorf("commitHash must be a 32-byte SHA-256 hex digest (64 hex chars)")
+	}
+
+	now := time.Now()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	tier := e.activeTierLocked()
+	if req.TierID != "" && !strings.EqualFold(strings.TrimSpace(req.TierID), tier.ID) {
+		return nil, 409, fmt.Errorf("tier mismatch: submitted %s, active tier is %s", req.TierID, tier.ID)
+	}
+	if e.isTierCrackedLocked(tier.ID) {
+		return nil, 409, fmt.Errorf("tier %s is already cracked", tier.ID)
+	}
+
+	// Prune expired commitments (>24h old)
+	cutoff := now.Add(-PoUWSoloCommitTTL).Unix()
+	for k, c := range e.state.KeyCommits {
+		if c.CommittedUnix < cutoff {
+			delete(e.state.KeyCommits, k)
+		}
+	}
+
+	commitKey := fmt.Sprintf("%s|%s|%s", strings.ToLower(tier.ID), proverLower, normHash)
+	if existing, exists := e.state.KeyCommits[commitKey]; exists {
+		return &PoUWCommitKeyResult{
+			OK:                true,
+			TierID:            existing.TierID,
+			Prover:            existing.Prover,
+			CommitHash:        existing.CommitHash,
+			CommittedUnix:     existing.CommittedUnix,
+			RevealAfter:       existing.RevealAfter,
+			MinRevealDelaySec: int64(e.soloRevealDelay.Seconds()),
+			Formula:           `sha256(lower(tierId) + ":" + lower(prover) + ":" + lower(dHex) + ":" + salt)`,
+		}, 200, nil
+	}
+
+	rec := KeyCommitment{
+		TierID:        tier.ID,
+		Prover:        proverAddr.Hex(),
+		CommitHash:    normHash,
+		CommittedUnix: now.Unix(),
+		RevealAfter:   now.Add(e.soloRevealDelay).Unix(),
+	}
+	e.state.KeyCommits[commitKey] = rec
+	_ = e.persistStateLocked()
+
+	return &PoUWCommitKeyResult{
+		OK:                true,
+		TierID:            rec.TierID,
+		Prover:            rec.Prover,
+		CommitHash:        rec.CommitHash,
+		CommittedUnix:     rec.CommittedUnix,
+		RevealAfter:       rec.RevealAfter,
+		MinRevealDelaySec: int64(e.soloRevealDelay.Seconds()),
+		Formula:           `sha256(lower(tierId) + ":" + lower(prover) + ":" + lower(dHex) + ":" + salt)`,
+	}, 200, nil
+}
+
+// RevealDirectKey verifies a previously committed private key d such that d * G == Q on the active tier's curve,
+// sweeps the remaining unminted BPQ budget of that tier (clamped by the 21M cap), marks the tier SOLVED (Solo Kill),
+// records the prover on the leaderboard, and advances to the next tier.
+func (e *PoUWEngine) RevealDirectKey(ctx context.Context, req PoUWRevealKeyRequest) (*PoUWRevealKeyResult, int, error) {
+	if !common.IsHexAddress(req.Prover) {
+		return nil, 400, fmt.Errorf("invalid 0x prover address")
+	}
+	proverAddr := common.HexToAddress(req.Prover)
+	proverLower := strings.ToLower(proverAddr.Hex())
+
+	salt := req.Salt
+	if len(salt) == 0 || len(salt) > 128 {
+		return nil, 400, fmt.Errorf("salt must be 1..128 characters")
+	}
+
+	privD, ok := parseHexOrDecBig(req.PrivateKeyHex)
+	if !ok || privD == nil || privD.Sign() <= 0 {
+		return nil, 400, fmt.Errorf("invalid privateKeyHex: expected positive hex (0x...) or decimal scalar")
+	}
+
+	e.mu.Lock()
+	tier := e.activeTierLocked()
+	if req.TierID != "" && !strings.EqualFold(strings.TrimSpace(req.TierID), tier.ID) {
+		activeID := tier.ID
+		e.mu.Unlock()
+		return nil, 409, fmt.Errorf("tier mismatch: submitted %s, active tier is %s", req.TierID, activeID)
+	}
+	if e.isTierCrackedLocked(tier.ID) {
+		e.mu.Unlock()
+		return nil, 409, fmt.Errorf("tier %s is already cracked", tier.ID)
+	}
+	if privD.Cmp(tier.n) >= 0 {
+		e.mu.Unlock()
+		return nil, 400, fmt.Errorf("privateKeyHex out of range [1, n)")
+	}
+
+	// Look up matching commitment (accept canonical minimal 0x-hex or exact trimmed raw input)
+	canonHex := fmtHexBig(privD)
+	rawLower := strings.ToLower(strings.TrimSpace(req.PrivateKeyHex))
+	hCanon := ComputeKeyCommitHash(tier.ID, proverLower, canonHex, salt)
+	hRaw := ComputeKeyCommitHash(tier.ID, proverLower, rawLower, salt)
+
+	keyCanon := fmt.Sprintf("%s|%s|%s", strings.ToLower(tier.ID), proverLower, hCanon)
+	keyRaw := fmt.Sprintf("%s|%s|%s", strings.ToLower(tier.ID), proverLower, hRaw)
+
+	commitKey := keyCanon
+	commit, found := e.state.KeyCommits[keyCanon]
+	if !found && keyRaw != keyCanon {
+		commitKey = keyRaw
+		commit, found = e.state.KeyCommits[keyRaw]
+	}
+	if !found {
+		e.mu.Unlock()
+		return nil, 400, fmt.Errorf("no matching commitment found for (tierId, prover, privateKeyHex, salt); submit POST /api/pouw/commit-key first")
+	}
+
+	now := time.Now()
+	if now.Unix() < commit.RevealAfter {
+		wait := commit.RevealAfter - now.Unix()
+		e.mu.Unlock()
+		return nil, 425, fmt.Errorf("reveal delay not satisfied; wait %ds to prevent front-running", wait)
+	}
+	e.mu.Unlock()
+
+	// Algorithm-agnostic cryptographic verification outside lock: d * G == Q
+	gx, gy := tier.scalarMul(privD, tier.gx, tier.gy)
+	if gx == nil || gy == nil || gx.Cmp(tier.qx) != 0 || gy.Cmp(tier.qy) != 0 {
+		return nil, 400, fmt.Errorf("invalid private key: d * G != Q on curve %s", tier.Name)
+	}
+
+	// Commit Solo Kill state transition atomically under lock
+	e.mu.Lock()
+	now = time.Now()
+	e.refillBucketsLocked(now.Unix())
+	if e.activeTierLocked().ID != tier.ID || e.isTierCrackedLocked(tier.ID) {
+		curID := e.activeTierLocked().ID
+		e.mu.Unlock()
+		return nil, 409, fmt.Errorf("tier %s was already cracked; active tier is now %s", tier.ID, curID)
+	}
+	if _, stillExists := e.state.KeyCommits[commitKey]; !stillExists {
+		e.mu.Unlock()
+		return nil, 409, fmt.Errorf("commitment already consumed")
+	}
+	delete(e.state.KeyCommits, commitKey)
+
+	tp := e.ensureActiveTierProgressLocked()
+	curMintedWei := parseBigOrZero(e.state.TotalMintedWei)
+	if curMintedWei.Sign() == 0 {
+		curMintedWei = unit.ConvertIotxToRau(int64(PoUWBootstrapBPQ))
+	}
+	maxCapWei := unit.ConvertIotxToRau(int64(PoUWMaxSupplyBPQ))
+	availGlobalWei := new(big.Int).Sub(maxCapWei, curMintedWei)
+	if availGlobalWei.Sign() < 0 {
+		availGlobalWei = big.NewInt(0)
+	}
+
+	sweepWei := remainingTierWei(tier, tp)
+	if sweepWei.Cmp(availGlobalWei) > 0 {
+		sweepWei.Set(availGlobalWei)
+	}
+
+	// Credit tier & global supply
+	tm := parseBigOrZero(tp.MintedWei)
+	tm.Add(tm, sweepWei)
+	tp.MintedWei = tm.String()
+
+	curMintedWei.Add(curMintedWei, sweepWei)
+	e.state.TotalMintedWei = curMintedWei.String()
+
+	// Credit leaderboard entry for Solo Kill solver
+	ms, ok := e.state.Miners[proverLower]
+	if !ok {
+		ms = &MinerStats{Address: proverAddr.Hex(), MintedWei: "0"}
+		e.state.Miners[proverLower] = ms
+	}
+	ms.Address = proverAddr.Hex()
+	ms.TiersCracked++
+	ms.LastActiveSec = now.Unix()
+	prevM := parseBigOrZero(ms.MintedWei)
+	prevM.Add(prevM, sweepWei)
+	ms.MintedWei = prevM.String()
+	// Convert swept BPQ into equivalent ShareUnits (1 Standard Share = 5 BPQ in Era 0) for leaderboard ranking
+	if sweepWei.Sign() > 0 {
+		fiveBPQ := unit.ConvertIotxToRau(5)
+		scaled := new(big.Int).Mul(sweepWei, new(big.Int).SetUint64(PoUWShareUnitScale))
+		scaled.Quo(scaled, fiveBPQ)
+		if scaled.IsUint64() {
+			ms.ShareUnits += scaled.Uint64()
+		}
+	}
+
+	crackedRec := &CrackedTierRecord{
+		TierIndex:        tier.Index,
+		TierID:           tier.ID,
+		TierName:         tier.Name,
+		Bits:             tier.Bits,
+		SolveMethod:      "solo_kill",
+		SoloSweepBPQ:     formatWeiToBPQ(sweepWei),
+		PrivateKeyHex:    canonHex,
+		PublicKeyQx:      tier.QxHex,
+		PublicKeyQy:      tier.QyHex,
+		CollisionX:       "DIRECT_KEY_RECOVERY",
+		FinderPlanter:    proverAddr.Hex(),
+		FinderCollider:   proverAddr.Hex(),
+		TotalVerifiedDPs: tp.VerifiedDPs,
+		TotalSteps:       tp.VerifiedSteps,
+		CrackedAtUnix:    now.Unix(),
+	}
+	e.state.CrackedTiers = append(e.state.CrackedTiers, *crackedRec)
+
+	if e.state.ActiveTierIndex < len(e.ladder)-1 {
+		e.state.ActiveTierIndex++
+	}
+	e.dpTable = make(map[string]dpEntry)
+	nextTP := e.ensureActiveTierProgressLocked()
+	nextTP.TierSeed = fmt.Sprintf("BunkerNet-TierSeed-v1:%s:after-%s-solo-%d", e.activeTierLocked().ID, tier.ID, now.Unix())
+
+	nextActiveID := e.activeTierLocked().ID
+	remSupplyWei := new(big.Int).Sub(maxCapWei, curMintedWei)
+	if remSupplyWei.Sign() < 0 {
+		remSupplyWei = big.NewInt(0)
+	}
+	_ = e.persistStateLocked()
+	e.mu.Unlock()
+
+	var txHash string
+	var blockNum uint64
+	if e.stack != nil {
+		txCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+
+		if sweepWei.Sign() > 0 {
+			if targetClient := e.resolveChainClient("hub"); targetClient != nil {
+				rcpt, txErr := e.sendPipelinedFaucetTx(txCtx, "hub", targetClient, proverAddr, sweepWei)
+				if txErr != nil {
+					log.Printf("[pouw] warn: solo kill payout failed for %s (%s wei): %v", proverAddr.Hex(), sweepWei.String(), txErr)
+				} else if rcpt.Status == types.ReceiptStatusSuccessful {
+					txHash = rcpt.TxHash.Hex()
+					blockNum = rcpt.BlockNumber.Uint64()
+					e.stack.state.AddActivity(ActivityItem{
+						Timestamp:   time.Now().UnixMilli(),
+						Chain:       "hub",
+						Kind:        "pouwSoloKill",
+						Summary:     fmt.Sprintf("Solo Kill Sweep: %s BPQ on %s (d*G == Q) -> %s", formatWeiToBPQ(sweepWei), tier.Name, proverAddr.Hex()),
+						TxHash:      txHash,
+						BlockNumber: blockNum,
+						GasUsed:     rcpt.GasUsed,
+					})
+				}
+			}
+		}
+
+		inscribeMsg := []byte(fmt.Sprintf("BUNKERNET_ECC_CRACKED|%s|method=solo_kill|d=%s|Qx=%s|solver=%s|sweepBpq=%s",
+			crackedRec.TierID, crackedRec.PrivateKeyHex, crackedRec.PublicKeyQx, proverAddr.Hex(), crackedRec.SoloSweepBPQ))
+		selfAddr := e.stack.keys.DeployerAddr
+		e.stack.deployerMu.Lock()
+		aRcpt, aErr := e.stack.hub.client.SendTx(txCtx, e.stack.keys.Deployer, &selfAddr, big.NewInt(0), 120_000, inscribeMsg)
+		e.stack.deployerMu.Unlock()
+		if aErr == nil && aRcpt.Status == types.ReceiptStatusSuccessful {
+			e.mu.Lock()
+			crackedRec.AttestTxHash = aRcpt.TxHash.Hex()
+			crackedRec.AttestBlock = aRcpt.BlockNumber.Uint64()
+			if n := len(e.state.CrackedTiers); n > 0 && e.state.CrackedTiers[n-1].TierID == crackedRec.TierID {
+				e.state.CrackedTiers[n-1].AttestTxHash = crackedRec.AttestTxHash
+				e.state.CrackedTiers[n-1].AttestBlock = crackedRec.AttestBlock
+				_ = e.persistStateLocked()
+			}
+			e.mu.Unlock()
+
+			e.stack.state.AddActivity(ActivityItem{
+				Timestamp:   time.Now().UnixMilli(),
+				Chain:       "hub",
+				Kind:        "eccCracked",
+				Summary:     fmt.Sprintf("SOLVED · Solo Kill: %s private key d=%s recovered by %s -> advancing to %s", crackedRec.TierName, crackedRec.PrivateKeyHex, proverAddr.Hex(), nextActiveID),
+				TxHash:      aRcpt.TxHash.Hex(),
+				BlockNumber: aRcpt.BlockNumber.Uint64(),
+				GasUsed:     aRcpt.GasUsed,
+			})
+			log.Printf("[pouw] *** SOLO KILL DIRECT KEY RECOVERY *** %s d=%s sweep=%s BPQ tx=%s -> next=%s",
+				crackedRec.TierName, crackedRec.PrivateKeyHex, crackedRec.SoloSweepBPQ, aRcpt.TxHash.Hex(), nextActiveID)
+		}
+	}
+
+	return &PoUWRevealKeyResult{
+		OK:                 true,
+		SolveMethod:        "solo_kill",
+		TierID:             tier.ID,
+		TierName:           tier.Name,
+		Prover:             proverAddr.Hex(),
+		PrivateKeyHex:      canonHex,
+		TierBudgetBPQ:      fmt.Sprintf("%d", tier.TierBudgetBPQ),
+		SweptBPQ:           formatWeiToBPQ(sweepWei),
+		SweptWei:           sweepWei.String(),
+		TotalMintedBPQ:     formatWeiToBPQ(curMintedWei),
+		RemainingSupplyBPQ: formatWeiToBPQ(remSupplyWei),
+		TxHash:             txHash,
+		BlockNumber:        blockNum,
+		TierCracked:        true,
+		CrackedRecord:      crackedRec,
+		NextActiveTierID:   nextActiveID,
+	}, 200, nil
 }

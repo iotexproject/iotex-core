@@ -76,7 +76,9 @@ func TestClassicalLadderAnd21MSchedule(t *testing.T) {
 	if len(ladder) != 10 {
 		t.Fatalf("expected 10 ladder tiers, got %d", len(ladder))
 	}
+	var sumTierBudgets uint64
 	for _, tier := range ladder {
+		sumTierBudgets += tier.TierBudgetBPQ
 		if !tier.p.ProbablyPrime(20) {
 			t.Fatalf("tier %s field p is not prime", tier.ID)
 		}
@@ -95,6 +97,9 @@ func TestClassicalLadderAnd21MSchedule(t *testing.T) {
 		if ox, _ := tier.scalarMul(tier.n, tier.qx, tier.qy); ox != nil {
 			t.Fatalf("tier %s n*Q != O", tier.ID)
 		}
+	}
+	if sumTierBudgets != PoUWMiningReserveBPQ {
+		t.Fatalf("expected sum of tier budgets = %d BPQ, got %d BPQ", PoUWMiningReserveBPQ, sumTierBudgets)
 	}
 
 	// Verify 21,000,000 BPQ geometric halving invariant
@@ -290,5 +295,130 @@ func TestPoUWSegmentedProofAndRealECC48Crack(t *testing.T) {
 	}
 	if !cracked {
 		t.Fatalf("expected ECC-48 to collide within 6000 walks")
+	}
+}
+
+func TestPoUWDirectKeyRecoveryCommitReveal(t *testing.T) {
+	dir := t.TempDir()
+	eng, err := newPoUWEngine(nil, dir)
+	if err != nil {
+		t.Fatalf("newPoUWEngine: %v", err)
+	}
+
+	// Replace tier 0 target Q with a known scalar d*G for deterministic Direct Key Recovery testing
+	tier0 := eng.ladder[0]
+	knownD := big.NewInt(0x1337c0de42)
+	qx, qy := tier0.scalarMul(knownD, tier0.gx, tier0.gy)
+	tier0.qx, tier0.qy = qx, qy
+	tier0.QxHex, tier0.QyHex = fmtHexBig(qx), fmtHexBig(qy)
+
+	prover := "0x3333333333333333333333333333333333333333"
+	salt := "secret-salt-2026"
+	dHex := fmtHexBig(knownD)
+
+	// 1. Missing commitment must be rejected
+	if _, code, err := eng.RevealDirectKey(context.Background(), PoUWRevealKeyRequest{
+		TierID:        tier0.ID,
+		Prover:        prover,
+		PrivateKeyHex: dHex,
+		Salt:          salt,
+	}); err == nil || code != 400 {
+		t.Fatalf("expected 400 for missing commitment, got code=%d err=%v", code, err)
+	}
+
+	// 2. Commit with default 10s delay -> immediate reveal must be rejected with 425
+	commitHash := ComputeKeyCommitHash(tier0.ID, prover, dHex, salt)
+	cRes, cCode, err := eng.CommitDirectKey(PoUWCommitKeyRequest{
+		TierID:     tier0.ID,
+		Prover:     prover,
+		CommitHash: commitHash,
+	})
+	if err != nil || cCode != 200 || !cRes.OK {
+		t.Fatalf("CommitDirectKey failed (code=%d): %v", cCode, err)
+	}
+	if _, code, err := eng.RevealDirectKey(context.Background(), PoUWRevealKeyRequest{
+		TierID:        tier0.ID,
+		Prover:        prover,
+		PrivateKeyHex: dHex,
+		Salt:          salt,
+	}); err == nil || code != 425 {
+		t.Fatalf("expected 425 during reveal delay window, got code=%d err=%v", code, err)
+	}
+
+	// 3. Test with 0s reveal delay in test mode
+	eng.soloRevealDelay = 0
+	// Reset existing commitment revealAfter for immediate test reveal
+	eng.mu.Lock()
+	for k, v := range eng.state.KeyCommits {
+		v.RevealAfter = 0
+		eng.state.KeyCommits[k] = v
+	}
+	eng.mu.Unlock()
+
+	// 4. Wrong salt must be rejected
+	if _, code, err := eng.RevealDirectKey(context.Background(), PoUWRevealKeyRequest{
+		TierID:        tier0.ID,
+		Prover:        prover,
+		PrivateKeyHex: dHex,
+		Salt:          "wrong-salt",
+	}); err == nil || code != 400 {
+		t.Fatalf("expected 400 for wrong salt, got code=%d err=%v", code, err)
+	}
+
+	// 5. Wrong private key d (even with a valid commitment) must be rejected
+	wrongD := "0xdeadbeef"
+	wrongHash := ComputeKeyCommitHash(tier0.ID, prover, wrongD, salt)
+	if _, code, err := eng.CommitDirectKey(PoUWCommitKeyRequest{
+		TierID:     tier0.ID,
+		Prover:     prover,
+		CommitHash: wrongHash,
+	}); err != nil || code != 200 {
+		t.Fatalf("CommitDirectKey(wrongD) failed: code=%d err=%v", code, err)
+	}
+	if _, code, err := eng.RevealDirectKey(context.Background(), PoUWRevealKeyRequest{
+		TierID:        tier0.ID,
+		Prover:        prover,
+		PrivateKeyHex: wrongD,
+		Salt:          salt,
+	}); err == nil || code != 400 {
+		t.Fatalf("expected 400 for wrong private key d*G != Q, got code=%d err=%v", code, err)
+	}
+
+	// 6. Simulate partial Pollard's Rho minting on tier0 (100 BPQ already minted), then valid Solo Kill sweeps remaining 6,300 BPQ
+	eng.mu.Lock()
+	tp0 := eng.ensureActiveTierProgressLocked()
+	tp0.MintedWei = unit.ConvertIotxToRau(100).String()
+	eng.mu.Unlock()
+
+	rRes, rCode, err := eng.RevealDirectKey(context.Background(), PoUWRevealKeyRequest{
+		TierID:        tier0.ID,
+		Prover:        prover,
+		PrivateKeyHex: dHex,
+		Salt:          salt,
+	})
+	if err != nil || rCode != 200 || !rRes.OK {
+		t.Fatalf("RevealDirectKey valid reveal failed (code=%d): %v", rCode, err)
+	}
+	if rRes.SolveMethod != "solo_kill" {
+		t.Fatalf("expected solveMethod=solo_kill, got %s", rRes.SolveMethod)
+	}
+	if rRes.SweptBPQ != "6300" {
+		t.Fatalf("expected remaining tier sweep = 6300 BPQ (6400 - 100), got %s", rRes.SweptBPQ)
+	}
+	if rRes.NextActiveTierID != "ecc-64" {
+		t.Fatalf("expected advancement to ecc-64, got %s", rRes.NextActiveTierID)
+	}
+	if rRes.CrackedRecord == nil || rRes.CrackedRecord.SolveMethod != "solo_kill" || rRes.CrackedRecord.PrivateKeyHex != dHex {
+		t.Fatalf("unexpected crackedRecord: %+v", rRes.CrackedRecord)
+	}
+
+	// Verify solver appears on leaderboard with TiersCracked == 1
+	lb := eng.LeaderboardPayload(10)
+	rows, _ := lb["leaderboard"].([]map[string]any)
+	if len(rows) != 1 || rows[0]["address"] != prover {
+		t.Fatalf("expected prover on leaderboard, got %+v", rows)
+	}
+	if rows[0]["tiersCracked"] != 1 {
+		t.Fatalf("expected tiersCracked=1, got %v", rows[0]["tiersCracked"])
 	}
 }

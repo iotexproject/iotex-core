@@ -79,6 +79,8 @@ func newAPIServer(stack *bunkerStack) *apiServer {
 	mux.HandleFunc("/api/pouw/leaderboard", a.withCORS(a.handlePoUWLeaderboard))
 	mux.HandleFunc("/api/pouw/submit", a.withCORS(a.handlePoUWSubmit))
 	mux.HandleFunc("/api/pouw/submit-batch", a.withCORS(a.handlePoUWSubmitBatch))
+	mux.HandleFunc("/api/pouw/commit-key", a.withCORS(a.handlePoUWCommitKey))
+	mux.HandleFunc("/api/pouw/reveal-key", a.withCORS(a.handlePoUWRevealKey))
 	mux.HandleFunc("/api/pouw/miner.py", a.withCORS(a.handlePoUWMinerPy))
 	mux.HandleFunc("/api/pouw/miner.cu", a.withCORS(a.handlePoUWMinerCu))
 	mux.HandleFunc("/api/faucet", a.withCORS(a.handleFaucet))
@@ -1044,6 +1046,50 @@ func (a *apiServer) handlePoUWSubmitBatch(w http.ResponseWriter, r *http.Request
 		return
 	}
 	res, code, err := a.stack.pouw.VerifyAndSubmitBatch(r.Context(), req, clientIP(r))
+	if err != nil {
+		writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, code, res)
+}
+
+func (a *apiServer) handlePoUWCommitKey(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "use POST"})
+		return
+	}
+	if a.stack.pouw == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "PoUW engine initializing"})
+		return
+	}
+	var req PoUWCommitKeyRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid JSON body"})
+		return
+	}
+	res, code, err := a.stack.pouw.CommitDirectKey(req)
+	if err != nil {
+		writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, code, res)
+}
+
+func (a *apiServer) handlePoUWRevealKey(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "use POST"})
+		return
+	}
+	if a.stack.pouw == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "PoUW engine initializing"})
+		return
+	}
+	var req PoUWRevealKeyRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid JSON body"})
+		return
+	}
+	res, code, err := a.stack.pouw.RevealDirectKey(r.Context(), req)
 	if err != nil {
 		writeJSON(w, code, map[string]any{"ok": false, "error": err.Error()})
 		return

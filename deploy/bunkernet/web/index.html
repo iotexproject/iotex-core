@@ -12,7 +12,7 @@
   <link rel="stylesheet" href="styles.css">
   <script defer src="config.js"></script>
   <script defer src="abi.js"></script>
-  <script defer src="rpc.js"></script>
+  <script defer src="network.js"></script>
   <script defer src="wallet.js"></script>
   <script defer src="web3wallet.js"></script>
   <script defer src="app.js"></script>
@@ -957,7 +957,19 @@ python3 attack.py --verify-sig 0x...     # 50ms free eth_call dry-run on Hub 0x6
               </div>
             </div>
 
-            <h3 class="docs-h3" id="bpq-governance-cli">3. Scope Boundary &amp; Native CLI / CUDA Workers</h3>
+            <h3 class="docs-h3" id="bpq-dual-track">3. Dual-Track Emission Model (Pollard's Rho + Algorithm-Agnostic Solo Kill Sweep)</h3>
+            <p>All 20,820,000 BPQ in the PoUW Curve Reserve is partitioned across the 10 classical curves under the fixed <strong>21,000,000 BPQ</strong> R&amp;D ceiling (180,000 BPQ Genesis System Seed + 20,820,000 BPQ across ECC-48 through secp128r1). Two complementary tracks compete for each rung's budget:</p>
+            <ul class="doc-list">
+              <li><strong>Track 1 — Collaborative Pollard's Rho (DP Shares):</strong> Browser, CPU, and CUDA GPU contributors submit verified Distinguished Points via <code>POST /api/pouw/submit</code> and <code>POST /api/pouw/submit-batch</code>, earning continuous BPQ per share governed by the 24-hour leaky bucket.</li>
+              <li><strong>Track 2 — Algorithm-Agnostic Direct Key Recovery (Solo Kill Sweep):</strong> Any researcher who recovers the private key <code>d</code> satisfying <code>d · G == Q</code> on the active curve—whether via AI-assisted cryptanalysis, novel algebraic attacks, custom silicon, or quantum hardware—can claim the <strong>entire remaining unminted BPQ budget of that tier</strong> without disclosing their algorithm. To prevent API/mempool front-running, Solo Kill uses a two-step Commit-Reveal flow (minimum 10s delay):
+                <ol class="doc-list">
+                  <li><code>POST /api/pouw/commit-key</code> with <code>{ tierId, prover, commitHash }</code> where <code>commitHash = sha256(lower(tierId) + ":" + lower(prover) + ":" + lower(dHex) + ":" + salt)</code>.</li>
+                  <li>After 10s, <code>POST /api/pouw/reveal-key</code> with <code>{ tierId, prover, privateKeyHex, salt }</code>. The hub verifies <code>d · G == Q</code>, sweeps the remaining unminted tier BPQ (strictly clamped by the 21M cap), marks the rung <strong>SOLVED · Solo Kill</strong>, credits the leaderboard, and advances to the next curve.</li>
+                </ol>
+              </li>
+            </ul>
+
+            <h3 class="docs-h3" id="bpq-governance-cli">4. Scope Boundary &amp; Native CLI / CUDA Workers</h3>
             <ul class="doc-list">
               <li><strong>BPQ (Hub Chain 4691):</strong> Solely governed by the 21M R&amp;D release curve above, including a reserved 10% developer floor for 1-second 0.5 BPQ starter drips.</li>
               <li><strong>BPQ-N &amp; Peer-Chain Tokens (Team-Sovereign):</strong> Connected peer chains manage their own local tokens, BPQ-N trophy terms, and off-chain redemptions independently; BunkerNet Hub never custodies external bounty funds.</li>
@@ -1489,6 +1501,62 @@ go test -v -count=1 -timeout 2m ./e2etest \
           <h2>Classical Elliptic-Curve Ladder</h2>
         </div>
         <div id="miner-rung-strip" class="miner-rung-strip"></div>
+      </section>
+
+      <section class="concepts-section" aria-label="Algorithm-Agnostic Direct Key Recovery">
+        <div class="panel solo-kill-panel">
+          <div class="panel-head solo-kill-head">
+            <div>
+              <h2>Have a Faster Algorithm? Direct Key Recovery (Solo Kill)</h2>
+              <p class="field-hint">Algorithm-agnostic Commit-Reveal (<code>d · G == Q</code>): recover the active curve's private key via AI cryptanalysis, novel math, or quantum hardware and sweep the entire remaining unminted tier BPQ budget—without disclosing your solver.</p>
+            </div>
+            <div class="solo-kill-badges">
+              <span class="rung-pill is-target" id="solo-kill-tier-badge">Active: ECC-64</span>
+              <span class="tier-tag anchor" id="solo-kill-budget-badge">Remaining Sweep: 20,700 BPQ</span>
+            </div>
+          </div>
+
+          <div class="solo-kill-tracks">
+            <div class="solo-track-card">
+              <span class="mono-meta">Track 1 · Collaborative</span>
+              <strong>Pollard's Rho DP Shares</strong>
+              <span class="field-hint">Continuous BPQ drips for browser, CPU &amp; CUDA GPU workers contributing Distinguished Points.</span>
+            </div>
+            <div class="solo-track-card is-highlight">
+              <span class="mono-meta">Track 2 · Algorithm-Agnostic</span>
+              <strong>Direct Key Recovery (Solo Kill Sweep)</strong>
+              <span class="field-hint">2-step SHA-256 Commit-Reveal (10s anti-front-run delay). Verifies <code>d · G == Q</code>, sweeps remaining tier BPQ under the 21M cap, and advances the ladder.</span>
+            </div>
+          </div>
+
+          <div class="solo-kill-form-grid">
+            <div class="field-group">
+              <label for="solo-kill-prover">Prover Address (0x)</label>
+              <input id="solo-kill-prover" type="text" placeholder="0xYourAddress (defaults to Recipient Wallet)" pattern="0x[a-fA-F0-9]{40}">
+            </div>
+            <div class="field-group">
+              <label for="solo-kill-key">Recovered Private Key <code>d</code> (hex)</label>
+              <input id="solo-kill-key" type="text" placeholder="0x... (scalar satisfying d · G == Q)">
+            </div>
+            <div class="field-group">
+              <label for="solo-kill-salt">Commit Salt <button type="button" id="solo-kill-rand-salt" class="btn-ghost-sm solo-inline-btn">Random</button></label>
+              <input id="solo-kill-salt" type="text" placeholder="secret-salt-2026">
+            </div>
+          </div>
+
+          <div class="solo-kill-hash-bar">
+            <span class="mono-meta">Formula: <code>sha256(lower(tierId) + ":" + lower(prover) + ":" + lower(dHex) + ":" + salt)</code></span>
+            <code id="solo-kill-hash-preview" class="solo-hash-code">Enter prover, d, and salt to preview SHA-256 commitment…</code>
+          </div>
+
+          <div class="solo-kill-actions">
+            <button type="button" id="solo-kill-commit-btn" class="btn-secondary">1. Commit SHA-256 Hash</button>
+            <button type="button" id="solo-kill-reveal-btn" class="btn-primary">2. Reveal d &amp; Sweep Tier BPQ</button>
+            <span class="mono-meta" id="solo-kill-countdown"></span>
+          </div>
+
+          <div id="solo-kill-result" class="faucet-result" hidden></div>
+        </div>
       </section>
 
       <section class="concepts-section" aria-label="Minted Shares and Leaderboard">

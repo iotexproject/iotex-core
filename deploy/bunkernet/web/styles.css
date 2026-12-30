@@ -2560,6 +2560,108 @@ section[id],
 }
 
 /* Signer Lab: CLI Info Card & Trace Blockscout Banner */
+/* Algorithm-Agnostic Direct Key Recovery (Solo Kill) Panel */
+.solo-kill-panel {
+  border-left: 3px solid var(--amber);
+}
+
+.solo-kill-head {
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.solo-kill-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.solo-kill-tracks {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 14px 0;
+}
+
+.solo-track-card {
+  padding: 12px 14px;
+  background: var(--surface-recessed);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.solo-track-card.is-highlight {
+  background: var(--amber-soft);
+  border-color: rgba(161, 92, 7, 0.32);
+}
+
+.solo-kill-form-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.solo-kill-form-grid .field-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.solo-kill-form-grid input {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius);
+  background: var(--surface);
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--ink);
+}
+
+.solo-inline-btn {
+  margin-left: 6px;
+  padding: 1px 6px;
+  font-size: 10.5px;
+}
+
+.solo-kill-hash-bar {
+  padding: 9px 12px;
+  background: var(--surface-recessed);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 12px;
+}
+
+.solo-hash-code {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  word-break: break-all;
+  color: var(--ink);
+}
+
+.solo-kill-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+@media (max-width: 820px) {
+  .solo-kill-tracks,
+  .solo-kill-form-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 .cli-signer-card {
   margin-top: 14px;
   padding: 14px 16px;
