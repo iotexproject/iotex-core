@@ -16,3 +16,14 @@ func syncFile(f *os.File) error {
 func syncDir(_ string) error {
 	return nil
 }
+
+func lockWALFile(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+}
+
+func unlockWALFile(f *os.File) error {
+	if f == nil {
+		return nil
+	}
+	return f.Close()
+}

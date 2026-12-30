@@ -6,6 +6,7 @@
 package rolldpos
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/consensus/scheme/rolldpos/endorsementpb"
 	"github.com/iotexproject/iotex-core/v2/db"
+	"github.com/iotexproject/iotex-core/v2/db/batch"
 	"github.com/iotexproject/iotex-core/v2/endorsement"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 )
@@ -33,6 +35,10 @@ var (
 	// _lockStateKey stores the round lock separately from _statusKey so that
 	// older binaries, which never read it, are unaffected by its presence.
 	_lockStateKey = []byte("lockState")
+	// _lockedBlockKey stores the serialized locked block alongside _lockStateKey
+	// when _statusKey persistence is skipped (fastConsensusWAL), so round locks
+	// survive restarts without re-serializing all endorsements on every block.
+	_lockedBlockKey = []byte("lockedBlock")
 	// _signedVotesKey stores the last vote this node signed per topic, so that
 	// a restart within a round cannot make it sign a different block in the
 	// same (height, round, topic)
@@ -404,6 +410,39 @@ func newEndorsementManager(eManagerDB db.KVStore, deserializer *block.Deserializ
 			break
 		}
 		m.lock = ls
+		if ls.status == _locked && len(ls.blkHash) > 0 &&
+			(m.CollectionByBlockHash(ls.blkHash) == nil || m.CollectionByBlockHash(ls.blkHash).Block() == nil) {
+			switch blkBuf, bErr := eManagerDB.Get(_eManagerNS, _lockedBlockKey); errors.Cause(bErr) {
+			case nil:
+				blkPb := &iotextypes.Block{}
+				if uErr := proto.Unmarshal(blkBuf, blkPb); uErr != nil {
+					log.L().Error("failed to unmarshal persisted locked block, starting unlocked", zap.Error(uErr))
+					m.lock = nil
+					m.lockUnreadable = true
+					break
+				}
+				blk, fErr := deserializer.FromBlockProto(blkPb)
+				if fErr != nil {
+					log.L().Error("failed to decode persisted locked block, starting unlocked", zap.Error(fErr))
+					m.lock = nil
+					m.lockUnreadable = true
+					break
+				}
+				h := blk.HashBlock()
+				if !bytes.Equal(h[:], ls.blkHash) {
+					log.L().Error("persisted locked block hash mismatch, starting unlocked")
+					m.lock = nil
+					m.lockUnreadable = true
+					break
+				}
+				m.collections[encodeToString(ls.blkHash)] = newBlockEndorsementCollection(blk)
+			case db.ErrNotExist:
+			default:
+				log.L().Error("failed to read persisted locked block, starting unlocked", zap.Error(bErr))
+				m.lock = nil
+				m.lockUnreadable = true
+			}
+		}
 	case db.ErrNotExist:
 	default:
 		m.lockStored = true
@@ -686,7 +725,36 @@ func (m *endorsementManager) Lock() *lockState {
 // SetLock records the round lock and persists it; nil clears it
 func (m *endorsementManager) SetLock(ls *lockState) error {
 	if m.eManagerDB != nil {
-		if ls == nil {
+		if s, ok := m.eManagerDB.(statusSkippingStore); ok && s.skipStatusPersistence() {
+			b := batch.NewBatch()
+			if ls == nil {
+				b.Delete(_eManagerNS, _lockStateKey, "")
+				b.Delete(_eManagerNS, _lockedBlockKey, "")
+			} else {
+				buf, err := ls.serialize()
+				if err != nil {
+					return err
+				}
+				b.Put(_eManagerNS, _lockStateKey, buf, "")
+				var blkBytes []byte
+				if ls.status == _locked && len(ls.blkHash) > 0 {
+					if c := m.CollectionByBlockHash(ls.blkHash); c != nil && c.Block() != nil {
+						blkBytes, err = proto.Marshal(c.Block().ConvertToBlockPb())
+						if err != nil {
+							return err
+						}
+					}
+				}
+				if len(blkBytes) > 0 {
+					b.Put(_eManagerNS, _lockedBlockKey, blkBytes, "")
+				} else {
+					b.Delete(_eManagerNS, _lockedBlockKey, "")
+				}
+			}
+			if err := m.eManagerDB.WriteBatch(b); err != nil {
+				return err
+			}
+		} else if ls == nil {
 			if err := m.eManagerDB.Delete(_eManagerNS, _lockStateKey); err != nil {
 				return err
 			}

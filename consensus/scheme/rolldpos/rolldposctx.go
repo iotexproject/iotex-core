@@ -113,6 +113,7 @@ type (
 		// before this start sit out the first rounds of the height it starts in
 		startupAbstention bool
 		fastConsensusWAL  bool
+		consensusDBConfig db.Config
 		// abstainHeight and abstainRound bound where this node does not sign:
 		// rounds up to abstainRound at abstainHeight; abstainHeight 0 is none
 		abstainHeight uint64
@@ -274,6 +275,7 @@ func NewRollDPoSCtx(
 		clock:             clock,
 		roundCalc:         roundCalc,
 		toleratedOvertime: toleratedOvertime,
+		consensusDBConfig: consensusDBConfig,
 	}
 	for _, opt := range opts {
 		opt(ctx)
@@ -304,6 +306,11 @@ func (ctx *rollDPoSCtx) Start(c context.Context) (err error) {
 	}
 	var eManager *endorsementManager
 	if ctx.eManagerDB != nil {
+		if !ctx.fastConsensusWAL && len(ctx.consensusDBConfig.DbPath) > 0 {
+			if err := migrateWALToBoltDB(c, ctx.consensusDBConfig); err != nil {
+				return errors.Wrap(err, "Error when migrating consensus WAL back to BoltDB")
+			}
+		}
 		if err := ctx.eManagerDB.Start(c); err != nil {
 			return errors.Wrap(err, "Error when starting the collectionDB")
 		}
