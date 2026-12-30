@@ -357,3 +357,7 @@ replace github.com/ethereum/go-ethereum/crypto/secp256k1 => github.com/erigontec
 
 // Fix for go-libutp compatibility with GCC 15+
 replace github.com/anacrolix/go-libutp => github.com/anacrolix/go-libutp v0.0.0-20251121015447-f294e5ed5b4d
+
+// Temporary: iotexproject/go-p2p#54 (WithGossipSubParams). Replace with the
+// go-p2p release tag before merging.
+replace github.com/iotexproject/go-p2p => github.com/envestcc/go-p2p v0.0.0-20261221091231-351e6e6c68b9

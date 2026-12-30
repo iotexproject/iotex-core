@@ -149,6 +149,10 @@ type (
 		// transport setting applied on restart; it needs no hardfork. Peers
 		// that only speak /noise can no longer connect to this node.
 		DisableNoise bool `yaml:"disableNoise"`
+		// GossipSub overrides GossipSub mesh parameters (d, dlo, dhi, dout,
+		// dlazy, heartbeatInterval). Unset fields keep the go-libp2p-pubsub
+		// defaults (6, 5, 12, 2, 6, 1s). See ValidateGossipSub for the bounds.
+		GossipSub p2p.GossipSubParams `yaml:"gossipSub"`
 	}
 
 	// Agent is the agent to help the blockchain node connect into the P2P networks and send/receive messages
@@ -375,6 +379,9 @@ func (p *agent) hostOptions() []p2p.Option {
 	if p.cfg.DisableNoise {
 		opts = append(opts, p2p.DisableNoise())
 	}
+	if p.cfg.GossipSub.IsSet() {
+		opts = append(opts, p2p.WithGossipSubParams(p.cfg.GossipSub))
+	}
 	return opts
 }
 
@@ -383,6 +390,13 @@ func (p *agent) Start(ctx context.Context) (err error) {
 	p2p.SetLogger(log.L())
 	if p.cfg.DisableNoise {
 		log.L().Info("p2p security transport options", zap.Bool("disableNoise", p.cfg.DisableNoise))
+	}
+	// also enforced here for callers that skip config validation
+	if err := ValidateGossipSub(p.cfg); err != nil {
+		return err
+	}
+	if p.cfg.GossipSub.IsSet() {
+		log.L().Info("p2p gossipsub overrides", zap.Any("gossipSub", p.cfg.GossipSub))
 	}
 	host, err := p2p.NewHost(ctx, p.hostOptions()...)
 	if err != nil {
@@ -493,7 +507,14 @@ func (p *agent) Start(ctx context.Context) (err error) {
 
 	// check network connectivity every 60 blocks, and reconnect in case of disconnection
 	p.reconnectTask = routine.NewRecurringTask(p.reconnect, p.reconnectTimeout)
-	return p.reconnectTask.Start(ctx)
+	if err := p.reconnectTask.Start(ctx); err != nil {
+		return err
+	}
+	// Published only once Start can no longer fail, so a failed start never
+	// replaces the metrics source of a running agent. One agent runs per node
+	// process; with several, the last started is exported.
+	_unicastStatsHost.Store(host)
+	return nil
 }
 
 func (p *agent) Stop(ctx context.Context) error {
@@ -506,7 +527,10 @@ func (p *agent) Stop(ctx context.Context) error {
 			return err
 		}
 	}
-	if err := p.host.Close(); err != nil {
+	err := p.host.Close()
+	// cleared after Close, so a scrape during shutdown still sees its drops
+	_unicastStatsHost.CompareAndSwap(p.host, nil)
+	if err != nil {
 		return errors.Wrap(err, "error when closing Agent host")
 	}
 	return nil
