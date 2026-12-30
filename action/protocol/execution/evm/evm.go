@@ -105,6 +105,10 @@ type (
 		featureCtx  protocol.FeatureCtx
 		actionCtx   protocol.ActionCtx
 		helperCtx   HelperContext
+		// evmGasPrice, when set, is the gas price the EVM reports to
+		// contracts in place of txCtx.GasPrice; txCtx.GasPrice still prices
+		// the security deposit and its refund
+		evmGasPrice *big.Int
 	}
 
 	stateDB interface {
@@ -228,8 +232,15 @@ func newParams(
 		Origin:   executorAddr,
 		GasPrice: execution.GasPrice(),
 	}
-	if g.IsVanuatu(blkCtx.BlockHeight) {
-		// enable BLOBHASH opcode
+	var evmGasPrice *big.Int
+	if featureCtx.UseEffectiveGasPriceInEVM {
+		// nil before dynamic-fee transactions are enabled, in which case the
+		// gas price is the price the sender pays
+		evmGasPrice = protocol.EffectiveGasPrice(ctx, execution)
+	}
+	// enable BLOBHASH opcode; after the blob sunset no tx carries blobs, so
+	// BLOBHASH reads zero even for one a simulation is handed
+	if g.IsVanuatu(blkCtx.BlockHeight) && !featureCtx.DisableBlobAndKZG {
 		vmTxCtx.BlobHashes = execution.BlobHashes()
 		vmTxCtx.BlobFeeCap = execution.BlobGasFeeCap()
 	}
@@ -250,7 +261,17 @@ func newParams(
 		featureCtx,
 		actionCtx,
 		helperCtx,
+		evmGasPrice,
 	}, nil
+}
+
+// evmTxContext returns the transaction context handed to the EVM
+func (ps *Params) evmTxContext() vm.TxContext {
+	txCtx := ps.txCtx
+	if ps.evmGasPrice != nil {
+		txCtx.GasPrice = new(big.Int).Set(ps.evmGasPrice)
+	}
+	return txCtx
 }
 
 func securityDeposit(ps *Params, stateDB vm.StateDB, gasLimit uint64) error {
@@ -412,7 +433,7 @@ func HandleSystemContractCall(ctx context.Context, sm protocol.StateManager, exe
 		return nil, errors.New("contract address is nil")
 	}
 	evm := vm.NewEVM(params.context, stateDB, params.chainConfig, params.evmConfig)
-	evm.SetTxContext(params.txCtx)
+	evm.SetTxContext(params.evmTxContext())
 	setPrecompiles(evm, params.featureCtx)
 	stateDB.AddAddressToAccessList(*params.contract)
 	output, _, err := evm.Call(params.txCtx.Origin, *params.contract, params.data, params.gas, uint256.MustFromBig(params.amount))
@@ -788,6 +809,38 @@ func blockHeightToTime(ctx context.Context, height uint64) (*time.Time, error) {
 	return &t, nil
 }
 
+// traceFloorDataGasShortfall reports to the tracer, if any, the top-level
+// frame of a call or create that SettleFloorDataGasShortfall settles before
+// it runs. The EVM reports that frame for every call it runs, and a tracer
+// builds its result on it; this one runs out of gas at once. Inside a native
+// action's frame (see WithNativeActionTraceFrame) the transaction already has
+// its top-level frame, and TraceEnd reports its end, so nothing is reported.
+// It only reads state, and only when tracing.
+func traceFloorDataGasShortfall(ctx context.Context, evm *vm.EVM, stateDB stateDB, evmParams *Params, gas uint64) {
+	t := evm.Config.Tracer
+	if t == nil || hasCtxMark(ctx, nativeActionTraceFrameCtxKey{}) {
+		return
+	}
+	var (
+		origin = evmParams.txCtx.Origin
+		typ    = vm.CALL
+		to     common.Address
+	)
+	if evmParams.contract != nil {
+		to = *evmParams.contract
+	} else {
+		// the address the create would have used, before the nonce bump
+		typ = vm.CREATE
+		to = crypto.CreateAddress(origin, stateDB.GetNonce(origin))
+	}
+	if t.OnEnter != nil {
+		t.OnEnter(0, byte(typ), origin, to, evmParams.data, gas, evmParams.amount)
+	}
+	if t.OnExit != nil {
+		t.OnExit(0, nil, gas, vm.ErrOutOfGas, true)
+	}
+}
+
 // Error in executeInEVM is a consensus issue
 func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]byte, uint64, uint64, string, iotextypes.ReceiptStatus, error) {
 	var (
@@ -816,7 +869,7 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 		floorDataGas uint64
 	)
 	evm := vm.NewEVM(evmParams.context, stateDB, chainConfig, evmParams.evmConfig)
-	evm.SetTxContext(evmParams.txCtx)
+	evm.SetTxContext(evmParams.evmTxContext())
 	// bound the scrypt precompile on API simulations and on blocks this node
 	// produces; block validation and sync keep the stock precompile.
 	// Both guardScrypt and setPrecompiles replace the EVM's precompile table
@@ -860,6 +913,18 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 			return nil, evmParams.gas, remainingGas, action.EmptyAddress, iotextypes.ReceiptStatus_Failure, err
 		}
 		if evmParams.gas < floorDataGas {
+			if evmParams.featureCtx.SettleFloorDataGasShortfall {
+				// The call never runs. Settle a failure receipt that consumes
+				// the whole gas limit, and bump the nonce as a failed call or
+				// create would, rather than returning an error that abandons
+				// the block being built or validated.
+				log.T(ctx).Debug("gas limit below floor data gas", zap.Uint64("gas", evmParams.gas), zap.Uint64("floorDataGas", floorDataGas),
+					log.Hex("actionHash", evmParams.actionCtx.ActionHash[:]))
+				traceFloorDataGasShortfall(ctx, evm, stateDB, evmParams, remainingGas)
+				stateDB.SetNonce(evmParams.txCtx.Origin, stateDB.GetNonce(evmParams.txCtx.Origin)+1, tracing.NonceChangeUnspecified)
+				traceGasChange(remainingGas, 0, tracing.GasChangeTxDataFloor)
+				return nil, evmParams.gas, 0, action.EmptyAddress, iotextypes.ReceiptStatus_ErrOutOfGas, nil
+			}
 			return nil, evmParams.gas, remainingGas, action.EmptyAddress, iotextypes.ReceiptStatus_Failure, errors.Wrapf(action.ErrFloorDataGas, "have %d, want %d", evmParams.gas, floorDataGas)
 		}
 	}
@@ -893,7 +958,7 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 		// Apply EIP-7702 authorizations.
 		for _, auth := range evmParams.authList {
 			// Note errors are ignored, we simply skip invalid authorizations here.
-			if err := applyAuthorization(evm, stateDB, &auth, evmParams.helperCtx.IsBlackListed, evmParams.blkCtx.BlockHeight); err != nil {
+			if err := applyAuthorization(evm, stateDB, &auth, evmParams.helperCtx.IsBlackListed, evmParams.blkCtx.BlockHeight, evmParams.featureCtx.CompareFullAuthorizationChainID); err != nil {
 				log.T(ctx).Debug("failed to apply authorization", zap.Error(err), zap.String("auth", auth.Address.String()))
 			}
 		}
@@ -1093,15 +1158,6 @@ func SimulateExecution(
 	if err != nil {
 		return nil, nil, err
 	}
-	cfg := &protocol.SimulateOptionConfig{}
-	for _, opt := range opts {
-		opt(cfg)
-	}
-	if cfg.PreOpt != nil {
-		if err := cfg.PreOpt(sm); err != nil {
-			return nil, nil, err
-		}
-	}
 	ctx = protocol.WithFeatureCtx(protocol.WithBlockCtx(
 		ctx,
 		protocol.BlockCtx{
@@ -1113,6 +1169,20 @@ func SimulateExecution(
 			ExcessBlobGas:  protocol.CalcExcessBlobGasForHeight(g.Blockchain, bcCtx.Tip.Height+1, bcCtx.Tip.ExcessBlobGas, bcCtx.Tip.BlobGasUsed),
 		},
 	))
+	// a simulation runs the tx as the next block would, which refuses a
+	// blob-carrying tx once the blob sunset is active
+	if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && txDataHasBlob(ex) {
+		return nil, nil, errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled")
+	}
+	cfg := &protocol.SimulateOptionConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
+	if cfg.PreOpt != nil {
+		if err := cfg.PreOpt(sm); err != nil {
+			return nil, nil, err
+		}
+	}
 	var (
 		retval  []byte
 		receipt *action.Receipt
@@ -1133,6 +1203,16 @@ func SimulateExecution(
 	return retval, receipt, err
 }
 
+// txDataHasBlob is action.SealedEnvelope.HasBlob for the tx data a
+// simulation is handed: a blob tx type, blob hashes or a sidecar
+func txDataHasBlob(tx action.TxData) bool {
+	if len(tx.BlobHashes()) > 0 || tx.BlobTxSidecar() != nil {
+		return true
+	}
+	typed, ok := tx.(interface{ TxType() uint32 })
+	return ok && typed.TxType() == action.BlobTxType
+}
+
 // ExtractRevertMessage extracts the revert message from the return value.
 // Returns an error if the payload is not a well-formed Error(string) revert.
 func ExtractRevertMessage(ret []byte) (string, error) {
@@ -1150,11 +1230,17 @@ func ExtractRevertMessage(ret []byte) (string, error) {
 	return string(data[64 : 64+msgLength]), nil
 }
 
-func validateAuthorization(evm *vm.EVM, sdb stateDB, auth *types.SetCodeAuthorization, isBlackListed IsBlackListedFunc, blockHeight uint64) (authority common.Address, err error) {
-	chainID := evm.ChainConfig().ChainID.Uint64()
+func validateAuthorization(evm *vm.EVM, sdb stateDB, auth *types.SetCodeAuthorization, isBlackListed IsBlackListedFunc, blockHeight uint64, compareFullChainID bool) (authority common.Address, err error) {
 	// Verify chain ID is 0 or equal to current chain ID.
-	if !auth.ChainID.IsZero() && chainID != (auth.ChainID.Uint64()) {
-		return authority, errors.Errorf("authorization chain ID %v does not match current chain ID %v", auth.ChainID, chainID)
+	if compareFullChainID {
+		if !auth.ChainID.IsZero() && auth.ChainID.CmpBig(evm.ChainConfig().ChainID) != 0 {
+			return authority, errors.Errorf("authorization chain ID %v does not match current chain ID %v", &auth.ChainID, evm.ChainConfig().ChainID)
+		}
+	} else {
+		chainID := evm.ChainConfig().ChainID.Uint64()
+		if !auth.ChainID.IsZero() && chainID != (auth.ChainID.Uint64()) {
+			return authority, errors.Errorf("authorization chain ID %v does not match current chain ID %v", auth.ChainID, chainID)
+		}
 	}
 	// Limit nonce to 2^64-1 per EIP-2681.
 	if auth.Nonce+1 < auth.Nonce {
@@ -1188,8 +1274,8 @@ func validateAuthorization(evm *vm.EVM, sdb stateDB, auth *types.SetCodeAuthoriz
 	return authority, nil
 }
 
-func applyAuthorization(evm *vm.EVM, sdb stateDB, auth *types.SetCodeAuthorization, isBlackListed IsBlackListedFunc, blockHeight uint64) error {
-	authority, err := validateAuthorization(evm, sdb, auth, isBlackListed, blockHeight)
+func applyAuthorization(evm *vm.EVM, sdb stateDB, auth *types.SetCodeAuthorization, isBlackListed IsBlackListedFunc, blockHeight uint64, compareFullChainID bool) error {
+	authority, err := validateAuthorization(evm, sdb, auth, isBlackListed, blockHeight, compareFullChainID)
 	if err != nil {
 		return err
 	}
