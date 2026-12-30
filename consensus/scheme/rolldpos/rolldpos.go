@@ -89,6 +89,10 @@ type (
 		// FastConsensusWAL selects a compact append-only WAL (fdatasync) for
 		// consensus safety records instead of multi-fsync BoltDB B-tree writes.
 		// Off by default for staged delegate rollout; forkless node-local setting.
+		// Safe downgrade order (older binaries reject unknown YAML keys):
+		//   1. Set fastConsensusWAL: false and start the new binary once so it
+		//      migrates safety records back into BoltDB and archives the WAL.
+		//   2. Stop the node, remove fastConsensusWAL from config, then downgrade.
 		FastConsensusWAL bool `yaml:"fastConsensusWAL"`
 	}
 )

@@ -755,7 +755,10 @@ func (m *endorsementManager) SetLock(ls *lockState) error {
 				return err
 			}
 		} else if ls == nil {
-			if err := m.eManagerDB.Delete(_eManagerNS, _lockStateKey); err != nil {
+			b := batch.NewBatch()
+			b.Delete(_eManagerNS, _lockStateKey, "")
+			b.Delete(_eManagerNS, _lockedBlockKey, "")
+			if err := m.eManagerDB.WriteBatch(b); err != nil {
 				return err
 			}
 		} else {
@@ -763,7 +766,10 @@ func (m *endorsementManager) SetLock(ls *lockState) error {
 			if err != nil {
 				return err
 			}
-			if err := m.eManagerDB.Put(_eManagerNS, _lockStateKey, buf); err != nil {
+			b := batch.NewBatch()
+			b.Put(_eManagerNS, _lockStateKey, buf, "")
+			b.Delete(_eManagerNS, _lockedBlockKey, "")
+			if err := m.eManagerDB.WriteBatch(b); err != nil {
 				return err
 			}
 		}
