@@ -105,15 +105,16 @@ var (
 
 // ConsensusFSM wraps over the general purpose FSM and implements the consensus logic
 type ConsensusFSM struct {
-	fsm     fsm.FSM
-	evtq    chan *ConsensusEvent
-	close   chan interface{}
-	clock   clock.Clock
-	ctx     Context
-	wg      sync.WaitGroup
-	mu      sync.Mutex
-	stopped bool
-	delayed chan struct{} // limits deferred peer events
+	fsm       fsm.FSM
+	evtq      chan *ConsensusEvent
+	close     chan interface{}
+	clock     clock.Clock
+	ctx       Context
+	wg        sync.WaitGroup
+	mu        sync.Mutex
+	stopped   bool
+	stateWake chan struct{} // closed and replaced on state transition to wake deferred peer events
+	delayed   chan struct{} // limits deferred peer events
 	// followups is used only by the event consumer.
 	followups []*ConsensusEvent
 	// prepareFailStreak counts consecutive failed prepare attempts to drive
@@ -126,11 +127,12 @@ type ConsensusFSM struct {
 func NewConsensusFSM(ctx Context, clock clock.Clock) (*ConsensusFSM, error) {
 	queueSize := ctx.EventChanSize()
 	cm := &ConsensusFSM{
-		evtq:    make(chan *ConsensusEvent, queueSize),
-		delayed: make(chan struct{}, max(4, queueSize)),
-		close:   make(chan interface{}),
-		ctx:     ctx,
-		clock:   clock,
+		evtq:      make(chan *ConsensusEvent, queueSize),
+		delayed:   make(chan struct{}, max(4, queueSize)),
+		stateWake: make(chan struct{}),
+		close:     make(chan interface{}),
+		ctx:       ctx,
+		clock:     clock,
 	}
 	b := fsm.NewBuilder().
 		AddInitialState(sPrepare).
@@ -401,6 +403,7 @@ func (m *ConsensusFSM) scheduleEvent(evt *ConsensusEvent, delay time.Duration, d
 		if m.stopped {
 			return
 		}
+		var wakeCh <-chan struct{}
 		if deferred {
 			select {
 			case m.delayed <- struct{}{}:
@@ -408,6 +411,7 @@ func (m *ConsensusFSM) scheduleEvent(evt *ConsensusEvent, delay time.Duration, d
 				_consensusEvtsMtc.WithLabelValues(string(evt.Type()), "discarded").Inc()
 				return
 			}
+			wakeCh = m.stateWake
 		}
 		timer := m.clock.Timer(delay)
 		m.wg.Add(1)
@@ -420,6 +424,11 @@ func (m *ConsensusFSM) scheduleEvent(evt *ConsensusEvent, delay time.Duration, d
 			select {
 			case <-m.close:
 			case <-timer.C:
+				select {
+				case <-m.close:
+				case m.evtq <- evt:
+				}
+			case <-wakeCh:
 				select {
 				case <-m.close:
 				case m.evtq <- evt:
@@ -455,10 +464,14 @@ func (m *ConsensusFSM) handle(evt *ConsensusEvent) error {
 	err := m.fsm.Handle(evt)
 	switch errors.Cause(err) {
 	case nil:
+		dst := m.fsm.CurrentState()
+		if dst != src {
+			m.wakeDeferred()
+		}
 		m.ctx.Logger().Debug(
 			"consensus state transition happens",
 			zap.String("src", string(src)),
-			zap.String("dst", string(m.fsm.CurrentState())),
+			zap.String("dst", string(dst)),
 			zap.String("evt", string(evt.Type())),
 		)
 		_consensusEvtsMtc.WithLabelValues(string(evt.Type()), "consumed").Inc()
@@ -489,6 +502,16 @@ func (m *ConsensusFSM) handle(evt *ConsensusEvent) error {
 		)
 	}
 	return nil
+}
+
+// wakeDeferred immediately wakes all deferred early peer events so they are
+// re-evaluated right after an FSM state transition instead of waiting out
+// UnmatchedEventInterval.
+func (m *ConsensusFSM) wakeDeferred() {
+	m.mu.Lock()
+	close(m.stateWake)
+	m.stateWake = make(chan struct{})
+	m.mu.Unlock()
 }
 
 func (m *ConsensusFSM) calibrate(evt fsm.Event) (fsm.State, error) {
