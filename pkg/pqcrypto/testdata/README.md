@@ -57,7 +57,7 @@ and retain their respective upstream licenses:
 | Count | Case | Parameter set | Upstream origin | License |
 |---:|---|---|---|---|
 | 1 | `keygen` | `ML-DSA-65` | NIST ACVP via BoringSSL | Apache-2.0 |
-| 2 | `keygen` | `SLH-DSA-SHA2-192s` | NIST ACVP | Public Domain (NIST) |
+| 2 | `keygen` | `SLH-DSA-SHA2-192s` | NIST ACVP | NIST software notice (17 U.S.C. § 105; not subject to US copyright) |
 | 1 | `verify` (valid) | `ML-DSA-65` | `pyca/cryptography` (`cryptography_vectors`) | Apache-2.0 OR BSD-3-Clause |
 | 1 | `verify` (invalid, 1,951-byte pk) | `ML-DSA-65` | Wycheproof | Apache-2.0 |
 
