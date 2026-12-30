@@ -376,28 +376,31 @@ func TestAtlanticCrossNodeMintAndValidate(t *testing.T) {
 			tightActpoolErr := nodeA.ActionPool().Add(context.Background(), tightSelp)
 			r.ErrorIs(tightActpoolErr, action.ErrInsufficientFunds, "Must-Fix 1: actpool MUST reject payer below Fees.MaxFee reservation")
 
-			// Verify production wiring of real BLOCKHASH + real tip timestamp!
-			// Deploy a rich contract that checks BLOCKHASH(tipHeight) == tipHash AND
-			// TIMESTAMP >= tipTimestamp, then APPROVEs.
+			// Verify Round 6 Item A (ERC-7562 OP-011) + production wiring:
+			// 1. Direct BLOCKHASH / TIMESTAMP / BASEFEE in a ModeVerify frame MUST be rejected
+			//    at both gossip and actpool admission.
+			// 2. Canonical FrameTxExpiryVerifier (TIMESTAMP inside params.FrameTxExpiryVerifier)
+			//    in ModeVerify + real BLOCKHASH / TIMESTAMP / BASEFEE in a ModeSender frame MUST
+			//    pass admission and execute with ReceiptStatus_Success across StateDB & Erigon.
 			tipH := nodeA.Blockchain().TipHeight()
 			tipHdr, err := nodeA.Blockchain().BlockHeaderByHeight(tipH)
 			r.NoError(err)
 			tipHash := tipHdr.HashBlock()
 			tipUnix := uint64(tipHdr.Timestamp().Unix())
-			var wireCheckCode []byte
+			var envCheckBody []byte
 			// Check BLOCKHASH(tipH) == tipHash
-			wireCheckCode = append(wireCheckCode, byte(vm.PUSH1), byte(tipH), byte(vm.BLOCKHASH), byte(vm.PUSH32))
-			wireCheckCode = append(wireCheckCode, tipHash[:]...)
-			wireCheckCode = append(wireCheckCode, byte(vm.EQ))
+			envCheckBody = append(envCheckBody, byte(vm.PUSH1), byte(tipH), byte(vm.BLOCKHASH), byte(vm.PUSH32))
+			envCheckBody = append(envCheckBody, tipHash[:]...)
+			envCheckBody = append(envCheckBody, byte(vm.EQ))
 			// Check TIMESTAMP >= tipUnix (i.e. !(TIMESTAMP < tipUnix))
-			wireCheckCode = append(wireCheckCode, byte(vm.PUSH8),
+			envCheckBody = append(envCheckBody, byte(vm.PUSH8),
 				byte(tipUnix>>56), byte(tipUnix>>48), byte(tipUnix>>40), byte(tipUnix>>32),
 				byte(tipUnix>>24), byte(tipUnix>>16), byte(tipUnix>>8), byte(tipUnix),
 				byte(vm.TIMESTAMP), byte(vm.LT), byte(vm.ISZERO), byte(vm.AND))
 			// Check BASEFEE > 0
-			wireCheckCode = append(wireCheckCode, byte(vm.BASEFEE), byte(vm.ISZERO), byte(vm.ISZERO), byte(vm.AND))
-			okJump := byte(len(wireCheckCode) + 6)
-			wireCheckCode = append(wireCheckCode,
+			envCheckBody = append(envCheckBody, byte(vm.BASEFEE), byte(vm.ISZERO), byte(vm.ISZERO), byte(vm.AND))
+			okJump := byte(len(envCheckBody) + 6)
+			wireCheckCode := append(append([]byte(nil), envCheckBody...),
 				byte(vm.PUSH1), okJump, byte(vm.JUMPI),
 				byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT),
 				byte(vm.JUMPDEST),
@@ -418,32 +421,77 @@ func TestAtlanticCrossNodeMintAndValidate(t *testing.T) {
 			})
 			wireSelp, err := action.NewFrameTxSealedEnvelope(1, 4689, wireTx)
 			r.NoError(err)
-			r.NoError(nodeA.ValidateFrameTxBroadcast(wireSelp), "production gossip wiring must supply real BLOCKHASH, tip time, and BASEFEE")
-			r.NoError(nodeA.ActionPool().Add(context.Background(), wireSelp), "production actpool wiring must supply real BLOCKHASH, tip time, and BASEFEE")
+			r.ErrorIs(nodeA.ValidateFrameTxBroadcast(wireSelp), action.ErrInvalidAct, "OP-011: direct BLOCKHASH/TIMESTAMP/BASEFEE in VERIFY must be rejected by gossip")
+			r.ErrorIs(nodeA.ActionPool().Add(context.Background(), wireSelp), action.ErrInvalidAct, "OP-011: direct BLOCKHASH/TIMESTAMP/BASEFEE in VERIFY must be rejected by actpool")
+
+			// Now verify end-to-end: clean ModeVerify + canonical FrameTxExpiryVerifier +
+			// ModeSender executing real BLOCKHASH, TIMESTAMP, and BASEFEE!
+			senderEnvCheckCode := append(append([]byte(nil), envCheckBody...),
+				byte(vm.PUSH1), okJump, byte(vm.JUMPI),
+				byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT),
+				byte(vm.JUMPDEST),
+				byte(vm.STOP),
+			)
+			envTargetContract := deployContractWithEndowment(senderEnvCheckCode, big.NewInt(0))
+			cleanVerifySender := deployContractWithEndowment(
+				[]byte{byte(vm.PUSH1), byte(types.ApproveExecutionAndPayment), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.APPROVE)},
+				new(big.Int).Mul(big.NewInt(10), big.NewInt(1e18)),
+			)
+			expAddr := params.FrameTxExpiryVerifier
+			encodeExpiry := func(ts uint64) []byte {
+				return []byte{
+					byte(ts >> 56), byte(ts >> 48), byte(ts >> 40), byte(ts >> 32),
+					byte(ts >> 24), byte(ts >> 16), byte(ts >> 8), byte(ts),
+				}
+			}
+			e2eEnvTx := types.NewTx(&types.FrameTx{
+				ChainID: uint256.NewInt(4689),
+				Nonce:   1,
+				Sender:  cleanVerifySender,
+				Fees: types.Fees{
+					MaxFee:               uint256.NewInt(1_000_000_000_000_000_000),
+					MaxPriorityFeePerGas: uint256.NewInt(1),
+				},
+				Frames: []types.Frame{
+					{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 60_000}, Value: new(uint256.Int)},
+					{Mode: types.ModeVerify, Target: &expAddr, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: encodeExpiry(tipUnix + 3600)},
+					{Mode: types.ModeSender, Target: &envTargetContract, GasLimits: types.Limits{Execution: 100_000}, Value: new(uint256.Int)},
+				},
+			})
+			e2eEnvSelp, err := action.NewFrameTxSealedEnvelope(1, 4689, e2eEnvTx)
+			r.NoError(err)
+			r.NoError(nodeA.ValidateFrameTxBroadcast(e2eEnvSelp), "FrameTxExpiryVerifier + SENDER env check must pass gossip")
+			r.NoError(nodeA.ActionPool().Add(context.Background(), e2eEnvSelp), "FrameTxExpiryVerifier + SENDER env check must pass actpool")
+			blkEnv := mintAndCrossValidate(baseTime.Add(50 * time.Second))
+			e2eEnvHash, err := e2eEnvSelp.Hash()
+			r.NoError(err)
+			foundEnvReceipt := false
+			for _, rcpt := range blkEnv.Receipts {
+				if rcpt.ActionHash == e2eEnvHash {
+					foundEnvReceipt = true
+					r.Equal(uint64(iotextypes.ReceiptStatus_Success), rcpt.Status, "SENDER frame checking real BLOCKHASH, TIMESTAMP, BASEFEE must succeed")
+				}
+			}
+			r.True(foundEnvReceipt, "FrameTx with FrameTxExpiryVerifier + SENDER env check must be mined and cross-validated")
 
 			// 6. Round 4 P2-8 mutation-proof tests for builder.go tip-time wiring AND
 			//    actpool.WithBaseFeeFunc(cs.nextBlockBaseFee) wiring:
 			//    6a. Advance tip timestamp by +2 hours (far ahead of genesis.Timestamp + height*BlockInterval!).
-			//        A FrameTx checking TIMESTAMP >= futureTipUnix passes ONLY when builder.go's
-			//        getTipTime closure is wired (fallback genesis+height*interval is ~2 hours behind!).
+			//        With canonical FrameTxExpiryVerifier:
+			//        - deadline = baseTime + 30m (after fallback genesis+height*interval, before real +2h tip)
+			//          MUST be REJECTED, proving builder.go's getTipTime closure is wired!
+			//        - deadline = futureTipUnix + 3600 MUST be ACCEPTED.
 			futureTime := baseTime.Add(2 * time.Hour)
 			blkFuture := mintAndCrossValidate(futureTime)
 			futureUnix := uint64(blkFuture.Timestamp().Unix())
-			var tipTimeOnlyCode []byte
-			tipTimeOnlyCode = append(tipTimeOnlyCode, byte(vm.PUSH8),
-				byte(futureUnix>>56), byte(futureUnix>>48), byte(futureUnix>>40), byte(futureUnix>>32),
-				byte(futureUnix>>24), byte(futureUnix>>16), byte(futureUnix>>8), byte(futureUnix),
-				byte(vm.TIMESTAMP), byte(vm.LT), byte(vm.ISZERO),
-				byte(vm.PUSH1), 18, byte(vm.JUMPI),
-				byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT),
-				byte(vm.JUMPDEST),
-				byte(vm.PUSH1), byte(types.ApproveExecutionAndPayment), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.APPROVE),
+			tipTimeSender := deployContractWithEndowment(
+				[]byte{byte(vm.PUSH1), byte(types.ApproveExecutionAndPayment), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.APPROVE)},
+				new(big.Int).Mul(big.NewInt(10), big.NewInt(1e18)),
 			)
-			tipTimeSender := deployContractWithEndowment(tipTimeOnlyCode, new(big.Int).Mul(big.NewInt(10), big.NewInt(1e18)))
 			// Mint one more block at futureTime + 10s so deployContractWithEndowment's timestamp doesn't rewind!
 			blkFuture2 := mintAndCrossValidate(futureTime.Add(10 * time.Second))
 			r.GreaterOrEqual(uint64(blkFuture2.Timestamp().Unix()), futureUnix)
-			tipTimeTx := types.NewTx(&types.FrameTx{
+			staleDeadlineTx := types.NewTx(&types.FrameTx{
 				ChainID: uint256.NewInt(4689),
 				Nonce:   1,
 				Sender:  tipTimeSender,
@@ -453,12 +501,31 @@ func TestAtlanticCrossNodeMintAndValidate(t *testing.T) {
 				},
 				Frames: []types.Frame{
 					{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 60_000}, Value: new(uint256.Int)},
+					{Mode: types.ModeVerify, Target: &expAddr, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: encodeExpiry(uint64(baseTime.Add(30 * time.Minute).Unix()))},
 				},
 			})
-			tipTimeSelp, err := action.NewFrameTxSealedEnvelope(1, 4689, tipTimeTx)
+			staleDeadlineSelp, err := action.NewFrameTxSealedEnvelope(1, 4689, staleDeadlineTx)
 			r.NoError(err)
-			r.NoError(nodeA.ActionPool().Add(context.Background(), tipTimeSelp),
-				"P2-8: builder.go getTipTime wiring must supply real tip timestamp (+2h), not genesis+height*interval fallback")
+			r.ErrorIs(nodeA.ActionPool().Add(context.Background(), staleDeadlineSelp), action.ErrInvalidAct,
+				"P2-8: builder.go getTipTime wiring must supply real tip timestamp (+2h), rejecting +30m deadline")
+
+			validDeadlineTx := types.NewTx(&types.FrameTx{
+				ChainID: uint256.NewInt(4689),
+				Nonce:   1,
+				Sender:  tipTimeSender,
+				Fees: types.Fees{
+					MaxFee:               uint256.NewInt(1_000_000_000_000_000_000),
+					MaxPriorityFeePerGas: uint256.NewInt(1),
+				},
+				Frames: []types.Frame{
+					{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 60_000}, Value: new(uint256.Int)},
+					{Mode: types.ModeVerify, Target: &expAddr, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: encodeExpiry(futureUnix + 3600)},
+				},
+			})
+			validDeadlineSelp, err := action.NewFrameTxSealedEnvelope(1, 4689, validDeadlineTx)
+			r.NoError(err)
+			r.NoError(nodeA.ActionPool().Add(context.Background(), validDeadlineSelp),
+				"FrameTxExpiryVerifier with future deadline (+3600s) must pass admission")
 
 			//    6b. Mutation-proof test for builder.go actpool.WithBaseFeeFunc(cs.nextBlockBaseFee):
 			//        Admit a gapped (nonce=2) FrameTx on a dedicated sender whose MaxFee barely covers
