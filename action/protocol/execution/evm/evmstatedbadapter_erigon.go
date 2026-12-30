@@ -3,6 +3,7 @@ package evm
 import (
 	"context"
 	"math/big"
+	"sort"
 	"time"
 
 	erigonchain "github.com/erigontech/erigon-lib/chain"
@@ -31,13 +32,18 @@ type incarnationChange struct {
 	prev uint64
 }
 
+type incarnationSnap struct {
+	id         int
+	journalLen int
+}
+
 // ErigonStateDBAdapter is an adapter for persisted both in erigon intra block state and statedb
 // reads are based on statedb
 type ErigonStateDBAdapter struct {
 	*StateDBAdapter
 	intra              *erigonstate.IntraBlockState
 	incarnationJournal []incarnationChange
-	incarnationSnaps   map[int]int
+	incarnationSnaps   []incarnationSnap
 }
 
 // ErigonStateDBAdapterDryrun is an adapter for simulation
@@ -54,9 +60,8 @@ func NewErigonStateDBAdapter(adapter *StateDBAdapter,
 		return newContractAdapter(addr, account, adapter.sm, intra, adapter.asyncContractTrie, adapter.correctPrestateForAbsentKeys)
 	}
 	a := &ErigonStateDBAdapter{
-		StateDBAdapter:   adapter,
-		intra:            intra,
-		incarnationSnaps: make(map[int]int),
+		StateDBAdapter: adapter,
+		intra:          intra,
 	}
 	// Post-Atlantic (EnableHegotaPQ), bump Erigon incarnation 0 -> 1 before
 	// writing non-empty code on an in-place upgraded EOA so archive PlainState
@@ -123,33 +128,53 @@ func (s *ErigonStateDBAdapter) CommitContracts() error {
 // RevertToSnapshot reverts the state database to the given snapshot
 func (s *ErigonStateDBAdapter) RevertToSnapshot(sn int) {
 	s.StateDBAdapter.RevertToSnapshot(sn)
-	if target, ok := s.incarnationSnaps[sn]; ok {
-		for i := len(s.incarnationJournal) - 1; i >= target; i-- {
-			ch := s.incarnationJournal[i]
-			s.intra.SetIncarnation(ch.addr, ch.prev)
+	n := len(s.incarnationSnaps)
+	if n == 0 {
+		return
+	}
+	idx := n - 1
+	if s.incarnationSnaps[idx].id != sn {
+		idx = sort.Search(n, func(i int) bool {
+			return s.incarnationSnaps[i].id >= sn
+		})
+		if idx >= n || s.incarnationSnaps[idx].id != sn {
+			return
 		}
-		s.incarnationJournal = s.incarnationJournal[:target]
-		for k := range s.incarnationSnaps {
-			if k >= sn {
-				delete(s.incarnationSnaps, k)
-			}
-		}
+	}
+	target := s.incarnationSnaps[idx].journalLen
+	for i := len(s.incarnationJournal) - 1; i >= target; i-- {
+		ch := s.incarnationJournal[i]
+		s.intra.SetIncarnation(ch.addr, ch.prev)
+	}
+	s.incarnationJournal = s.incarnationJournal[:target]
+	if s.fixRevertSnapshot {
+		s.incarnationSnaps = s.incarnationSnaps[:idx+1]
+	} else {
+		s.incarnationSnaps = s.incarnationSnaps[:idx]
 	}
 }
 
 func (s *ErigonStateDBAdapter) clear() {
 	s.StateDBAdapter.clear()
 	s.incarnationJournal = nil
-	s.incarnationSnaps = make(map[int]int)
+	s.incarnationSnaps = nil
 }
 
 // Snapshot creates a snapshot of the state database
 func (s *ErigonStateDBAdapter) Snapshot() int {
 	sn := s.StateDBAdapter.Snapshot()
-	if s.incarnationSnaps == nil {
-		s.incarnationSnaps = make(map[int]int)
+	if !s.enableHegotaPQ {
+		return sn
 	}
-	s.incarnationSnaps[sn] = len(s.incarnationJournal)
+	jLen := len(s.incarnationJournal)
+	if n := len(s.incarnationSnaps); n > 0 && s.incarnationSnaps[n-1].id == sn {
+		s.incarnationSnaps[n-1].journalLen = jLen
+		return sn
+	}
+	s.incarnationSnaps = append(s.incarnationSnaps, incarnationSnap{
+		id:         sn,
+		journalLen: jLen,
+	})
 	return sn
 }
 

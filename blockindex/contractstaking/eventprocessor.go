@@ -17,6 +17,7 @@ import (
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 
 	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/staking"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/staking/contractstaking"
 )
@@ -376,10 +377,21 @@ func newContractStakingEventProcessor(contractAddr address.Address, dirty stakin
 	}
 }
 
+func shouldProcessReceipt(ctx context.Context, receipt *action.Receipt) bool {
+	if receipt.Status == uint64(iotextypes.ReceiptStatus_Success) {
+		return true
+	}
+	if len(receipt.FrameReceipts) == 0 {
+		return false
+	}
+	fCtx, ok := protocol.GetFeatureCtx(ctx)
+	return ok && fCtx.EnableHegotaPQ
+}
+
 func (processor *contractStakingEventProcessor) ProcessReceipts(ctx context.Context, receipts ...*action.Receipt) error {
 	expectedContractAddr := processor.contractAddr.String()
 	for _, receipt := range receipts {
-		if receipt.Status != uint64(iotextypes.ReceiptStatus_Success) {
+		if !shouldProcessReceipt(ctx, receipt) {
 			continue
 		}
 		for _, log := range receipt.Logs() {

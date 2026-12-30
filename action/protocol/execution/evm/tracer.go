@@ -8,6 +8,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/holiman/uint256"
 	"github.com/pkg/errors"
 
 	"github.com/iotexproject/iotex-address/address"
@@ -61,7 +62,20 @@ func TraceStart(ctx context.Context, ws protocol.StateManager, elp action.TxData
 			return errors.New("only eth compatible action is supported for tracing")
 		}
 		if vmCtx.Tracer.OnTxStart != nil {
-			vmCtx.Tracer.OnTxStart(evm.GetVMContext(), ethTx, from)
+			if isPrestateTracerHooks(vmCtx.Tracer) {
+				// prestateTracer assumes tx.To() == nil means contract creation
+				// and never seeds FrameTx frame targets into its pre map, causing
+				// SLOAD/SSTORE in a frame target to dereference a nil account.
+				// Start it with a synthetic call tx to from, then seed every
+				// frame target (and any delegation target) via its BALANCE hook.
+				synthTx := types.NewTx(&types.LegacyTx{To: &from})
+				vmCtx.Tracer.OnTxStart(evm.GetVMContext(), synthTx, from)
+				if ftx, ok := ethTx.FrameTxData(); ok {
+					seedFrameTargetsForPrestate(evm, ftx, vmCtx.Tracer.OnOpcodeV2)
+				}
+			} else {
+				vmCtx.Tracer.OnTxStart(evm.GetVMContext(), ethTx, from)
+			}
 		}
 		return nil
 	default:
@@ -102,11 +116,62 @@ func TraceEnd(ctx context.Context, receipt *action.Receipt) {
 		return
 	}
 	output := receipt.Output
-	vmCtx.Tracer.EmitExit(0, output, tracing.Gas{Execution: receipt.GasConsumed}, tracing.Gas{}, traceExitError(receipt.Status), receipt.Status != uint64(iotextypes.ReceiptStatus_Success))
+	if len(receipt.FrameReceipts) == 0 {
+		vmCtx.Tracer.EmitExit(0, output, tracing.Gas{Execution: receipt.GasConsumed}, tracing.Gas{}, traceExitError(receipt.Status), receipt.Status != uint64(iotextypes.ReceiptStatus_Success))
+	}
 	ethReceipt := ToEthReceipt(receipt)
 	vmCtx.Tracer.EmitTxEnd(ethReceipt, nil, nil)
 	if t, ok := GetTracerCtx(ctx); ok {
 		t.CaptureTx(output, receipt)
+	}
+}
+
+func isPrestateTracerHooks(h *tracing.Hooks) bool {
+	return h != nil &&
+		h.OnTxStart != nil &&
+		h.OnTxEnd != nil &&
+		h.OnOpcodeV2 != nil &&
+		h.OnEnter == nil && h.OnEnterV2 == nil &&
+		h.OnExit == nil && h.OnExitV2 == nil
+}
+
+type prestateSeedOpContext struct {
+	stack []uint256.Int
+}
+
+func (c prestateSeedOpContext) MemoryData() []byte       { return nil }
+func (c prestateSeedOpContext) StackData() []uint256.Int { return c.stack }
+func (c prestateSeedOpContext) Caller() common.Address   { return common.Address{} }
+func (c prestateSeedOpContext) Address() common.Address  { return common.Address{} }
+func (c prestateSeedOpContext) CallValue() *uint256.Int  { return new(uint256.Int) }
+func (c prestateSeedOpContext) CallInput() []byte        { return nil }
+func (c prestateSeedOpContext) ContractCode() []byte     { return nil }
+
+func seedFrameTargetsForPrestate(evm *vm.EVM, ftx *types.FrameTx, onOpcode tracing.OpcodeHookV2) {
+	seen := make(map[common.Address]struct{}, len(ftx.Frames)+1)
+	seed := func(addr common.Address) {
+		if _, ok := seen[addr]; ok {
+			return
+		}
+		seen[addr] = struct{}{}
+		var stackVal uint256.Int
+		stackVal.SetBytes(addr.Bytes())
+		onOpcode(0, byte(vm.BALANCE), tracing.Gas{}, tracing.OpCost{}, prestateSeedOpContext{
+			stack: []uint256.Int{stackVal},
+		}, nil, 0, nil)
+	}
+	seed(ftx.Sender)
+	for i := range ftx.Frames {
+		target := ftx.Sender
+		if ftx.Frames[i].Target != nil {
+			target = *ftx.Frames[i].Target
+		}
+		seed(target)
+		if code := evm.StateDB.GetCode(target); len(code) > 0 {
+			if delegated, ok := types.ParseDelegation(code); ok {
+				seed(delegated)
+			}
+		}
 	}
 }
 
