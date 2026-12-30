@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -207,7 +208,7 @@ type (
 		syncCredits         cache.LRUCache
 		directMu            sync.RWMutex
 		directMesh          *directConsensusMesh
-		directConsensusSeen *directSeenCache
+		directConsensusSeen *consensusValidationCache
 		asyncBroadcastCh    chan asyncBroadcastItem
 		asyncBroadcastStop  context.CancelFunc
 		asyncBroadcastWG    sync.WaitGroup
@@ -515,7 +516,7 @@ func (p *agent) Start(ctx context.Context) (err error) {
 	}
 
 	if p.cfg.DirectConsensusListen != "" || len(p.cfg.DirectConsensusPeers) > 0 {
-		seen := newDirectSeenCache(_directMeshSeenCacheSize)
+		seen := newConsensusValidationCache(_directMeshSeenCacheSize, _directMeshValidationTTL)
 		mesh := newDirectConsensusMesh(
 			p.cfg.DirectConsensusListen,
 			p.cfg.DirectConsensusPeers,
@@ -643,7 +644,10 @@ func (p *agent) BroadcastOutbound(ctx context.Context, msg proto.Message) (err e
 		mesh := p.directMesh
 		asyncCh := p.asyncBroadcastCh
 		if mesh != nil {
-			mesh.Broadcast(data)
+			if dropped := mesh.Broadcast(data); dropped > 0 {
+				_p2pMsgCounter.WithLabelValues("direct_consensus", msgTypeLabel(msgType), "out", "dropped").Add(float64(dropped))
+				log.L().Warn("direct consensus mesh dropped queued frames due to slow peers", zap.Int("dropped", dropped))
+			}
 			// Publish to GossipSub asynchronously for non-validator full nodes so
 			// libp2p pubsub backpressure never stalls the single consensus FSM goroutine.
 			if asyncCh != nil {
@@ -651,6 +655,9 @@ func (p *agent) BroadcastOutbound(ctx context.Context, msg proto.Message) (err e
 				select {
 				case asyncCh <- item:
 				default:
+					_p2pMsgCounter.WithLabelValues("broadcast", msgTypeLabel(msgType), "out", "dropped").Inc()
+					p.qosMetrics.updateSendBroadcast(t, false)
+					log.L().Warn("async consensus gossip queue full, dropping oldest message")
 					select {
 					case <-asyncCh:
 					default:
@@ -658,6 +665,8 @@ func (p *agent) BroadcastOutbound(ctx context.Context, msg proto.Message) (err e
 					select {
 					case asyncCh <- item:
 					default:
+						_p2pMsgCounter.WithLabelValues("broadcast", msgTypeLabel(msgType), "out", "dropped").Inc()
+						err = errors.New("async consensus gossip queue full")
 					}
 				}
 				p.directMu.RUnlock()
@@ -801,9 +810,11 @@ func (p *agent) handleBroadcast(ctx context.Context, pid peer.ID, data []byte) (
 	p.directMu.RLock()
 	seen := p.directConsensusSeen
 	p.directMu.RUnlock()
-	if seen != nil && seen.has(msgHash) {
-		msgType = iotexrpc.MessageType_CONSENSUS
-		return nil
+	if seen != nil {
+		if entry := seen.getIfFresh(msgHash); entry != nil && !entry.claimDispatch() {
+			msgType = iotexrpc.MessageType_CONSENSUS
+			return nil
+		}
 	}
 	// Check the cache first
 	value, ok := p.caches.Pop(msgHash)
@@ -827,27 +838,64 @@ func (p *agent) handleBroadcast(ctx context.Context, pid peer.ID, data []byte) (
 		}
 		msgType = broadcast.MsgType
 	}
-	if msgType == iotexrpc.MessageType_CONSENSUS && seen != nil {
-		if !seen.markIfNew(msgHash) {
-			return nil
-		}
-	}
 	// TODO: skip signature verification for actions
 	p.broadcastInboundHandler(ctx, p.chainID, peerID, pMsg)
 	p.qosMetrics.updateRecvBroadcast(time.Now())
 	return
 }
 
+const _directPeerIDPrefix = "direct:"
+
+func directMeshPeerID(remoteAddr string) (peerID, host string) {
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil && h != "" {
+		return _directPeerIDPrefix + h, h
+	}
+	return _directPeerIDPrefix + remoteAddr, remoteAddr
+}
+
 // handleDirectConsensus validates and dispatches a CONSENSUS BroadcastMsg
 // received over the 1-hop direct delegate mesh.
 func (p *agent) handleDirectConsensus(ctx context.Context, remoteAddr string, data []byte) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.L().Error("panic recovered in direct consensus handler",
+				zap.Any("panic", r),
+				zap.String("remote", remoteAddr),
+				zap.Stack("stack"))
+		}
+	}()
+	// Never trust broadcast.PeerId (attacker-controlled payload field); key
+	// downstream identity and block checks on the socket's authenticated remote IP.
+	peerID, remoteHost := directMeshPeerID(remoteAddr)
+	if p.isPeerBlocked(peerID) || p.isPeerBlocked(remoteAddr) || p.isPeerBlocked(remoteHost) {
+		return
+	}
 	msgHash := hash.Hash256b(data)
 	p.directMu.RLock()
 	seen := p.directConsensusSeen
 	p.directMu.RUnlock()
-	if seen != nil && seen.has(msgHash) {
-		return
+	if seen != nil {
+		if entry := seen.getIfFresh(msgHash); entry != nil {
+			if !entry.valid {
+				return
+			}
+			var broadcast iotexrpc.BroadcastMsg
+			if err := proto.Unmarshal(data, &broadcast); err != nil {
+				return
+			}
+			pMsg, err := goproto.TypifyRPCMsg(broadcast.MsgType, broadcast.MsgBody)
+			if err != nil {
+				return
+			}
+			if !entry.claimDispatch() {
+				return
+			}
+			p.broadcastInboundHandler(ctx, p.chainID, peerID, pMsg)
+			p.qosMetrics.updateRecvBroadcast(time.Now())
+			return
+		}
 	}
+
 	var broadcast iotexrpc.BroadcastMsg
 	if err := proto.Unmarshal(data, &broadcast); err != nil {
 		return
@@ -862,18 +910,22 @@ func (p *agent) handleDirectConsensus(ctx context.Context, remoteAddr string, da
 	if err != nil {
 		return
 	}
-	if p.validatorBroadcastInbound != nil {
+
+	if seen != nil {
+		entry := seen.validate(msgHash, func() (bool, error) {
+			if p.validatorBroadcastInbound == nil {
+				return false, nil
+			}
+			return p.validatorBroadcastInbound(pMsg)
+		})
+		if !entry.valid || !entry.claimDispatch() {
+			return
+		}
+	} else if p.validatorBroadcastInbound != nil {
 		ignore, err := p.validatorBroadcastInbound(pMsg)
 		if err != nil || ignore {
 			return
 		}
-	}
-	if seen != nil && !seen.markIfNew(msgHash) {
-		return
-	}
-	peerID := broadcast.PeerId
-	if peerID == "" {
-		peerID = remoteAddr
 	}
 	p.broadcastInboundHandler(ctx, p.chainID, peerID, pMsg)
 	p.qosMetrics.updateRecvBroadcast(time.Now())
@@ -901,18 +953,6 @@ func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.
 	}()
 	if p.isPeerBlocked(msg.GetFrom().String()) {
 		return pubsub.ValidationReject
-	}
-	// Fast path: if this exact signed BroadcastMsg wire payload was already
-	// validated and dispatched over the 1-hop direct consensus mesh, accept
-	// without re-running protobuf decoding or signature verification so
-	// GossipSub still relays to non-validator nodes at zero duplicate CPU cost.
-	p.directMu.RLock()
-	seen := p.directConsensusSeen
-	p.directMu.RUnlock()
-	if seen != nil && (allowType == nil || allowType(iotexrpc.MessageType_CONSENSUS)) {
-		if seen.has(hash.Hash256b(msg.Data)) {
-			return pubsub.ValidationAccept
-		}
 	}
 	var broadcast iotexrpc.BroadcastMsg
 	if err := proto.Unmarshal(msg.Data, &broadcast); err != nil {
@@ -952,7 +992,35 @@ func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.
 		log.L().Debug("duplicate msg", zap.Int("type", int(broadcast.MsgType)))
 		return pubsub.ValidationIgnore
 	}
-	ignore, err := p.validatorBroadcastInbound(pMsg)
+	var ignore bool
+	if isConsensusTopicMsgType(broadcast.MsgType) {
+		p.directMu.RLock()
+		seen := p.directConsensusSeen
+		p.directMu.RUnlock()
+		if seen != nil {
+			msgHash := hash.Hash256b(msg.Data)
+			entry := seen.validate(msgHash, func() (bool, error) {
+				if p.validatorBroadcastInbound == nil {
+					return false, nil
+				}
+				return p.validatorBroadcastInbound(pMsg)
+			})
+			if errors.Is(entry.err, scheme.ErrDuplicateConsensusBroadcast) || entry.ignore {
+				return pubsub.ValidationIgnore
+			}
+			if entry.err != nil {
+				log.L().Debug("error when validating broadcast message", zap.Error(entry.err))
+				return pubsub.ValidationReject
+			}
+			// Relay each validated payload once on GossipSub; replays under new
+			// pubsub message IDs are ignored instead of being re-flooded.
+			if !entry.claimRelay() {
+				return pubsub.ValidationIgnore
+			}
+			return pubsub.ValidationAccept
+		}
+	}
+	ignore, err = p.validatorBroadcastInbound(pMsg)
 	if errors.Is(err, scheme.ErrDuplicateConsensusBroadcast) {
 		return pubsub.ValidationIgnore
 	}
@@ -1042,9 +1110,21 @@ func (p *agent) handleUnicastInbound(ctx context.Context, peerInfo peer.AddrInfo
 }
 
 func (p *agent) BlockPeer(pidStr string) {
-	pid, err := peer.Decode(pidStr)
-	if err != nil {
-		return
+	var (
+		key      string
+		pid      peer.ID
+		isLibp2p bool
+	)
+	if strings.HasPrefix(pidStr, _directPeerIDPrefix) && len(pidStr) > len(_directPeerIDPrefix) {
+		key = pidStr
+	} else {
+		var err error
+		pid, err = peer.Decode(pidStr)
+		if err != nil {
+			return
+		}
+		key = pid.String()
+		isLibp2p = true
 	}
 	p.blockedPeersMu.Lock()
 	if p.blockedPeers == nil {
@@ -1052,18 +1132,18 @@ func (p *agent) BlockPeer(pidStr string) {
 	}
 	now := time.Now()
 	// Reclaim expired bans without shortening any active ban's TTL.
-	for key, expiry := range p.blockedPeers {
+	for k, expiry := range p.blockedPeers {
 		if !now.Before(expiry) {
-			delete(p.blockedPeers, key)
+			delete(p.blockedPeers, k)
 		}
 	}
-	if _, exists := p.blockedPeers[pid.String()]; !exists && len(p.blockedPeers) >= _blockedPeerCacheSize {
-		log.L().Warn("blocked peer cache is full of active bans; skipping cached ban", zap.String("peer", pid.String()))
+	if _, exists := p.blockedPeers[key]; !exists && len(p.blockedPeers) >= _blockedPeerCacheSize {
+		log.L().Warn("blocked peer cache is full of active bans; skipping cached ban", zap.String("peer", key))
 	} else {
-		p.blockedPeers[pid.String()] = now.Add(_blockedPeerTTL)
+		p.blockedPeers[key] = now.Add(_blockedPeerTTL)
 	}
 	p.blockedPeersMu.Unlock()
-	if p.host != nil {
+	if isLibp2p && p.host != nil {
 		p.host.BlockPeer(pid)
 	}
 }
