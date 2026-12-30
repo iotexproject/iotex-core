@@ -172,6 +172,14 @@ type frameTxParentStateChecker interface {
 	VerifyFrameTxPrefixFresh(ctx context.Context, selp *action.SealedEnvelope) error
 }
 
+// frameTxParentStateCheckerWithGas is an optional extension of
+// frameTxParentStateChecker that also reports the actual EVM prefix gas
+// consumed by the parent-state replay so block building counts replay work
+// against the per-block failed-prefix gas budget.
+type frameTxParentStateCheckerWithGas interface {
+	VerifyFrameTxPrefixFreshWithGas(ctx context.Context, selp *action.SealedEnvelope) (uint64, error)
+}
+
 type accountStateFingerprint struct {
 	nonce    uint64
 	balance  *big.Int
@@ -1290,13 +1298,23 @@ func (ap *actPool) ReportFrameTxMintFailure(act *action.SealedEnvelope, height u
 // true and the prefix depended on block environment (e.g. TIMESTAMP expiry), a
 // third-party payer is not penalized with a strike.
 func (ap *actPool) ReportFrameTxMintFailureWithCause(act *action.SealedEnvelope, height uint64, cause error, skippedSlot bool) bool {
+	blamePayer, _ := ap.ReportFrameTxMintFailureWithCauseAndGas(act, height, cause, skippedSlot)
+	return blamePayer
+}
+
+// ReportFrameTxMintFailureWithCauseAndGas is like ReportFrameTxMintFailureWithCause
+// and additionally returns the actual EVM gas consumed if a parent-state replay
+// was executed, so block building can charge replay gas against its per-block
+// failed-prefix gas budget.
+func (ap *actPool) ReportFrameTxMintFailureWithCauseAndGas(act *action.SealedEnvelope, height uint64, cause error, skippedSlot bool) (bool, uint64) {
 	if act == nil || act.TxType() != action.FrameTxType {
-		return false
+		return false, 0
 	}
 	var (
 		knownPayer address.Address
 		blockDep   bool
 		ftx        *types.FrameTx
+		replayGas  uint64
 	)
 	if ethTx, err := act.ToEthTx(); err == nil {
 		ftx, _ = ethTx.FrameTxData()
@@ -1325,8 +1343,18 @@ func (ap *actPool) ReportFrameTxMintFailureWithCause(act *action.SealedEnvelope,
 	// ERC-20 balanceOf[sender] was drained by an earlier tx in the same block),
 	// attribute the failure to the sender instead.
 	if blamePayer && ap.frameEval != nil {
-		if checker, ok := ap.frameEval.(frameTxParentStateChecker); ok {
-			parentErr := checker.VerifyFrameTxPrefixFresh(ap.context(context.Background()), act)
+		var (
+			parentErr error
+			ranReplay bool
+		)
+		if checkerWithGas, ok := ap.frameEval.(frameTxParentStateCheckerWithGas); ok {
+			replayGas, parentErr = checkerWithGas.VerifyFrameTxPrefixFreshWithGas(ap.context(context.Background()), act)
+			ranReplay = true
+		} else if checker, ok := ap.frameEval.(frameTxParentStateChecker); ok {
+			parentErr = checker.VerifyFrameTxPrefixFresh(ap.context(context.Background()), act)
+			ranReplay = true
+		}
+		if ranReplay {
 			if parentErr == nil ||
 				errors.Is(parentErr, action.ErrFrameTxAdmissionTimeout) ||
 				errors.Is(parentErr, context.DeadlineExceeded) ||
@@ -1350,7 +1378,7 @@ func (ap *actPool) ReportFrameTxMintFailureWithCause(act *action.SealedEnvelope,
 	} else {
 		ap.DeleteAction(act.SenderAddress())
 	}
-	return blamePayer
+	return blamePayer, replayGas
 }
 
 func (ap *actPool) deleteSingleAction(act *action.SealedEnvelope) {

@@ -668,16 +668,24 @@ func (cs *ChainService) nextBlockBaseFee() *big.Int {
 // checks against the current state tip+1 before gossip relay approves a
 // Type 0x06 frame transaction.
 func (cs *ChainService) ValidateFrameTxBroadcast(selp *action.SealedEnvelope) error {
+	_, err := cs.ValidateFrameTxBroadcastWithGas(selp)
+	return err
+}
+
+// ValidateFrameTxBroadcastWithGas runs prefix-only EIP-8141 PROOF+VERIFY
+// admission checks against tip+1 and returns the actual EVM prefix gas consumed
+// (0 if validation exited before EVM execution) alongside any error.
+func (cs *ChainService) ValidateFrameTxBroadcastWithGas(selp *action.SealedEnvelope) (uint64, error) {
 	if selp == nil || selp.TxType() != action.FrameTxType {
-		return nil
+		return 0, nil
 	}
 	if cs.frameTxAdmission == nil || cs.chain == nil {
-		return nil
+		return 0, nil
 	}
 	if cs.actpool != nil {
 		if h, err := selp.Hash(); err == nil {
 			if _, aerr := cs.actpool.GetActionByHash(h); aerr == nil {
-				return ErrFrameTxAlreadySeen
+				return 0, ErrFrameTxAlreadySeen
 			}
 		}
 	}
@@ -717,5 +725,10 @@ func (cs *ChainService) ValidateFrameTxBroadcast(selp *action.SealedEnvelope) er
 			BaseFee:        cs.nextBlockBaseFee(),
 		},
 	))
-	return cs.frameTxAdmission.Validate(ctx, selp)
+	if vg, ok := cs.frameTxAdmission.(interface {
+		ValidateWithGas(context.Context, *action.SealedEnvelope) (uint64, error)
+	}); ok {
+		return vg.ValidateWithGas(ctx, selp)
+	}
+	return 0, cs.frameTxAdmission.Validate(ctx, selp)
 }

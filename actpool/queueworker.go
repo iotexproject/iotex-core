@@ -704,6 +704,14 @@ func (worker *queueWorker) resetWithSharedCache(ctx context.Context, baseFeeChan
 				urgentDone++
 			}
 			frameRes, err := worker.ap.evaluateFrameTxAdmission(ctx, cand.act)
+			if errors.Is(err, action.ErrFrameTxAdmissionTimeout) ||
+				errors.Is(err, context.DeadlineExceeded) ||
+				errors.Is(err, context.Canceled) {
+				// Transient revalidation timeout/cancellation must not evict a
+				// pooled FrameTx; keep it and schedule it for retry on the next block.
+				deferredHashes = append(deferredHashes, cand.hash)
+				continue
+			}
 			invalid := err != nil || frameRes == nil || frameRes.maxCost == nil || worker.ap.isBlackListed(frameRes.payer, height)
 			if !invalid {
 				if prev, ok := worker.ap.framePayerReservationByHash(cand.hash); ok && prev.payer != frameRes.payer {

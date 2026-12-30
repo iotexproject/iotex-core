@@ -208,23 +208,32 @@ func (v *frameTxAdmissionValidator) resolveBaseFee(blkCtx protocol.BlockCtx) *bi
 }
 
 func (v *frameTxAdmissionValidator) Validate(ctx context.Context, selp *action.SealedEnvelope) error {
+	_, err := v.ValidateWithGas(ctx, selp)
+	return err
+}
+
+// ValidateWithGas runs prefix-only admission verification and returns the
+// actual EVM prefix execution gas consumed (0 if validation exited before EVM
+// execution) alongside any admission error.
+func (v *frameTxAdmissionValidator) ValidateWithGas(ctx context.Context, selp *action.SealedEnvelope) (uint64, error) {
 	if selp.TxType() != action.FrameTxType {
-		return nil
+		return 0, nil
 	}
 	selpHash, err := selp.Hash()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	blkCtx := protocol.MustGetBlockCtx(ctx)
 	bfKey := baseFeeCacheKey(v.resolveBaseFee(blkCtx))
 	var (
-		reads       []address.Address
-		ecSigners   []address.Address
-		blockDep    bool
-		maxGas      uint64
-		stateHeight uint64
+		reads         []address.Address
+		ecSigners     []address.Address
+		blockDep      bool
+		maxGas        uint64
+		stateHeight   uint64
+		prefixGasUsed uint64
 	)
-	payer, reserveCost, err := v.evaluateFrameTx(ctx, selp, false, func(sr protocol.StateReader, _ address.Address, r []address.Address, ecs []address.Address, bd bool, mg uint64) {
+	payer, reserveCost, err := v.evaluateFrameTx(ctx, selp, false, &prefixGasUsed, func(sr protocol.StateReader, _ address.Address, r []address.Address, ecs []address.Address, bd bool, mg uint64) {
 		reads = r
 		ecSigners = ecs
 		blockDep = bd
@@ -239,7 +248,7 @@ func (v *frameTxAdmissionValidator) Validate(ctx context.Context, selp *action.S
 			v.gossipCache.Remove(selpHash)
 			v.cacheMu.Unlock()
 		}
-		return err
+		return prefixGasUsed, err
 	}
 	if v.gossipCache != nil && payer != nil && reserveCost != nil {
 		v.cacheMu.Lock()
@@ -257,7 +266,7 @@ func (v *frameTxAdmissionValidator) Validate(ctx context.Context, selp *action.S
 		})
 		v.cacheMu.Unlock()
 	}
-	return nil
+	return prefixGasUsed, nil
 }
 
 // EvaluateFrameTx validates only the leading PROOF+VERIFY prefix of a FrameTx
@@ -288,7 +297,7 @@ func (v *frameTxAdmissionValidator) EvaluateFrameTxWithSnapshot(
 	selp *action.SealedEnvelope,
 	onSnapshot func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, blockDep bool),
 ) (address.Address, *big.Int, error) {
-	return v.evaluateFrameTx(ctx, selp, true, func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, _ []address.Address, blockDep bool, _ uint64) {
+	return v.evaluateFrameTx(ctx, selp, true, nil, func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, _ []address.Address, blockDep bool, _ uint64) {
 		if onSnapshot != nil {
 			onSnapshot(sr, payer, readAccounts, blockDep)
 		}
@@ -303,7 +312,7 @@ func (v *frameTxAdmissionValidator) EvaluateFrameTxWithDetailedSnapshot(
 	selp *action.SealedEnvelope,
 	onSnapshot func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, blockDep bool, maxGas uint64),
 ) (address.Address, *big.Int, error) {
-	return v.evaluateFrameTx(ctx, selp, true, func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, _ []address.Address, blockDep bool, maxGas uint64) {
+	return v.evaluateFrameTx(ctx, selp, true, nil, func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, _ []address.Address, blockDep bool, maxGas uint64) {
 		if onSnapshot != nil {
 			onSnapshot(sr, payer, readAccounts, blockDep, maxGas)
 		}
@@ -318,21 +327,31 @@ func (v *frameTxAdmissionValidator) EvaluateFrameTxWithFullSnapshot(
 	selp *action.SealedEnvelope,
 	onSnapshot func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, ecrecoverSigners []address.Address, blockDep bool, maxGas uint64),
 ) (address.Address, *big.Int, error) {
-	return v.evaluateFrameTx(ctx, selp, true, onSnapshot)
+	return v.evaluateFrameTx(ctx, selp, true, nil, onSnapshot)
 }
 
 // VerifyFrameTxPrefixFresh executes the PROOF+VERIFY prefix directly against
 // the current parent state, bypassing gossipCache, so actpool can determine
 // whether a mint-time payer VERIFY failure reproduces on parent state.
 func (v *frameTxAdmissionValidator) VerifyFrameTxPrefixFresh(ctx context.Context, selp *action.SealedEnvelope) error {
-	_, _, err := v.evaluateFrameTx(ctx, selp, false, nil)
+	_, err := v.VerifyFrameTxPrefixFreshWithGas(ctx, selp)
 	return err
+}
+
+// VerifyFrameTxPrefixFreshWithGas executes the PROOF+VERIFY prefix directly
+// against the current parent state (bypassing gossipCache) and returns the
+// actual EVM gas consumed alongside any verification error.
+func (v *frameTxAdmissionValidator) VerifyFrameTxPrefixFreshWithGas(ctx context.Context, selp *action.SealedEnvelope) (uint64, error) {
+	var prefixGasUsed uint64
+	_, _, err := v.evaluateFrameTx(ctx, selp, false, &prefixGasUsed, nil)
+	return prefixGasUsed, err
 }
 
 func (v *frameTxAdmissionValidator) evaluateFrameTx(
 	ctx context.Context,
 	selp *action.SealedEnvelope,
 	allowGossipCache bool,
+	outPrefixGas *uint64,
 	onSnapshot func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, ecrecoverSigners []address.Address, blockDep bool, maxGas uint64),
 ) (address.Address, *big.Int, error) {
 	if selp.TxType() != action.FrameTxType {
@@ -513,6 +532,9 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 		if origTracer != nil && origTracer.OnExit != nil {
 			origTracer.OnExit(depth, output, gasUsed, err, reverted)
 		}
+		if depth == 0 && outPrefixGas != nil {
+			*outPrefixGas += gasUsed
+		}
 		to := callTargetByDepth[depth]
 		delete(callTargetByDepth, depth)
 		if pendingGasOp[depth] {
@@ -580,9 +602,10 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 			return
 		case vm.TIMESTAMP:
 			// ERC-7562 OP-011 / IIP-64 §8.2: TIMESTAMP is forbidden in PROOF/VERIFY
-			// frames except inside the canonical FrameTxExpiryVerifier system contract
-			// (which enforces an upper-bound deadline check TIMESTAMP <= expiry).
-			if scope == nil || scope.Address() != params.FrameTxExpiryVerifier {
+			// frames except when the canonical FrameTxExpiryVerifier system contract
+			// is invoked directly as a top-level VERIFY frame target (depth 0), never
+			// via an inner subcall whose revert could be caught and inverted.
+			if frameDepth != 0 || scope == nil || scope.Address() != params.FrameTxExpiryVerifier || callTargetByDepth[0] != params.FrameTxExpiryVerifier {
 				if !hasForbiddenOp {
 					forbiddenOp = opCode
 					hasForbiddenOp = true

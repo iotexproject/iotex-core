@@ -18,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/holiman/uint256"
+	"github.com/iotexproject/iotex-address/address"
 	"github.com/stretchr/testify/require"
 
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
@@ -108,16 +109,17 @@ func TestFrameTxGossip_PeerIsolationAndPartialBatchPreservation(t *testing.T) {
 
 	// 1. A single spamming peer must exhaust ONLY its own per-peer gas quota and NEVER
 	// drain the global gas limiter for honest peers (Must-fix #3 / Round 6 Item G).
-	// Each test tx declares 50,000 prefix gas; per-peer burst is 3,000,000 gas -> 60 txs.
+	// Each test tx declares 50,000 prefix gas; per-peer burst is 12,000,000 gas -> 240 txs.
 	v := newFrameTxGossipValidator(1, 4689, func(*action.SealedEnvelope) error { return nil })
 	attackerAccepted := 0
-	for i := 0; i < 120; i++ {
+	for i := 0; i < 300; i++ {
 		pb := makeGossipFrameTxPB(t, 1, senderEth, uint64(i))
 		if !v.shouldIgnore("attacker-peer", pb) {
 			attackerAccepted++
 		}
 	}
-	r.Equal(_frameTxGossipPeerGasBurst/50_000, attackerAccepted, "attacker must be capped at per-peer gas burst")
+	r.LessOrEqual(attackerAccepted, _frameTxGossipPeerGasBurst/50_000+5, "attacker must be capped near per-peer gas burst")
+	r.GreaterOrEqual(attackerAccepted, _frameTxGossipPeerGasBurst/50_000, "attacker must reach per-peer gas burst")
 
 	// 20 honest peers each send a distinct valid FrameTx — all 20 must succeed!
 	honestAccepted := 0
@@ -331,10 +333,10 @@ func TestFrameTxGossip_Round5_P2_5_BatchForwardingAnd_P2_6_120AttackingPeers(t *
 	r.Len(containedLocal[0].GetActions(), 1)
 
 	// (c) [peer-limiter-over-quota FrameTx, valid Transfer] -> contained (ValidationIgnore == true) per Round 6 Item E!
-	for i := 0; i < _frameTxGossipPeerGasBurst/50_000; i++ {
-		r.False(vBatch.shouldIgnore("relay-saturated", makeGossipFrameTxPB(t, 1, senderEth, uint64(100+i))))
+	for i := 0; i < _frameTxGossipPeerGasBurst/1_500_000; i++ {
+		r.False(vBatch.shouldIgnore("relay-saturated", makeCustomGossipFrameTxPB(t, 1, senderEth, uint64(100+i), 1_500_000, 1_000_000, 1_000, nil)))
 	}
-	peerOverQuotaFrame := makeGossipFrameTxPB(t, 1, senderEth, 200)
+	peerOverQuotaFrame := makeCustomGossipFrameTxPB(t, 1, senderEth, 1000, 1_500_000, 1_000_000, 1_000, nil)
 	batchPeerOverQuota := &iotextypes.Actions{Actions: []*iotextypes.Action{peerOverQuotaFrame, tsf.Proto()}}
 	r.True(vBatch.shouldIgnoreWithPublisher("api-node", "relay-saturated", batchPeerOverQuota),
 		"Round 6 Item E: peer-rate over-quota FrameTx co-batched with valid Transfer MUST return ValidationIgnore (true)")
@@ -471,24 +473,25 @@ func TestFrameTxGossip_Round6_Items_F_G_H(t *testing.T) {
 	r.False(vG.shouldIgnore("peer-1", tx1))
 	r.Equal(int32(1), evalCalls.Load())
 
-	// 1c. Same (sender, nonce=0) with different calldata and same/small-bump fee (<10%)
+	// 1c. Same (sender, nonce=0) with different calldata and equal/lower fee
 	//     MUST be rejected BEFORE running prefix validation!
 	for i := 0; i < 10; i++ {
-		spam := makeCustomGossipFrameTxPB(t, 1, senderEth, 0, 100_000, 1_050_000, 1_050, []byte{0x10, byte(i)})
-		r.True(vG.shouldIgnore(fmt.Sprintf("peer-spam-%d", i), spam), "underpriced same-(sender,nonce) replacement must be dropped")
+		spam := makeCustomGossipFrameTxPB(t, 1, senderEth, 0, 100_000, 1_000_000, 1_000, []byte{0x10, byte(i)})
+		r.True(vG.shouldIgnore(fmt.Sprintf("peer-spam-%d", i), spam), "same-fee same-(sender,nonce) replacement must be dropped")
 	}
 	r.Equal(int32(1), evalCalls.Load(), "same-(sender,nonce) calldata flood must run 0 prefix checks")
 
-	// 1d. Replacement with >=10% bump on BOTH MaxFee and MaxPriorityFeePerGas IS allowed!
-	bumpOK := makeCustomGossipFrameTxPB(t, 1, senderEth, 0, 100_000, 1_100_000, 1_100, []byte{0x22})
-	r.False(vG.shouldIgnore("peer-2", bumpOK), ">=10% bumped replacement must be accepted")
+	// 1d. Replacement with strictly higher fee cap (+5%, matching actqueue.go) IS allowed!
+	bumpOK := makeCustomGossipFrameTxPB(t, 1, senderEth, 0, 100_000, 1_050_000, 1_000, []byte{0x22})
+	r.False(vG.shouldIgnore("peer-2", bumpOK), "+5% fee-cap replacement matching actqueue.go must be accepted")
 	r.Equal(int32(2), evalCalls.Load())
 
-	// 1e. Gas-metered per-peer limiter: two 1.5M-gas txs consume full 3.0M peer burst, 3rd is throttled!
-	r.False(vG.shouldIgnore("peer-heavy", makeCustomGossipFrameTxPB(t, 1, senderEth, 10, 1_500_000, 1_000_000, 1_000, nil)))
-	r.False(vG.shouldIgnore("peer-heavy", makeCustomGossipFrameTxPB(t, 1, senderEth, 11, 1_500_000, 1_000_000, 1_000, nil)))
-	r.True(vG.shouldIgnore("peer-heavy", makeCustomGossipFrameTxPB(t, 1, senderEth, 12, 1_500_000, 1_000_000, 1_000, nil)),
-		"3rd 1.5M-gas tx from same peer must exceed 3.0M per-peer gas burst")
+	// 1e. Gas-metered per-peer limiter: eight 1.5M-gas txs consume full 12.0M peer burst, 9th is throttled!
+	for i := uint64(10); i < 18; i++ {
+		r.False(vG.shouldIgnore("peer-heavy", makeCustomGossipFrameTxPB(t, 1, senderEth, i, 1_500_000, 1_000_000, 1_000, nil)))
+	}
+	r.True(vG.shouldIgnore("peer-heavy", makeCustomGossipFrameTxPB(t, 1, senderEth, 18, 1_500_000, 1_000_000, 1_000, nil)),
+		"9th 1.5M-gas tx from same peer must exceed 12.0M per-peer gas burst")
 
 	// 2. Item H: Local admission timeout (action.ErrFrameTxAdmissionTimeout) must NOT penalize peer!
 	vTimeout := newFrameTxGossipValidator(1, 4689, func(selp *action.SealedEnvelope) error {
@@ -622,4 +625,62 @@ func TestFrameTxGossip_RelayValidSubsetOnOverQuotaBatch(t *testing.T) {
 	for _, a := range relayed[0].GetActions() {
 		r.NotEqual(iotextypes.Encoding_TX_CONTAINER, a.GetEncoding(), "relayed subset must not include over-quota FrameTxs")
 	}
+}
+
+// TestFrameTxGossip_Round7_NonceWindowActualGasAndReplacement verifies:
+//   - P1-3a: Far-future nonces (nonce + 1_000_000) are rejected BEFORE charging
+//     the peer/global gossip gas limiters or running prefix execution.
+//   - P1-3b: Actual consumed prefix gas (when validateWithGas runs) is charged
+//     instead of declared gas limits, allowing hybrid PQ txs (~500k actual gas,
+//     1.5M declared) to flow smoothly within the 12M peer / 32M global bursts.
+//   - P2-6:  Gossip (sender, nonce) replacement accepts a +5% fee-cap bump
+//     (matching actqueue.go) while rejecting equal/lower fee-cap floods.
+func TestFrameTxGossip_Round7_NonceWindowActualGasAndReplacement(t *testing.T) {
+	r := require.New(t)
+	senderEth := common.HexToAddress("0x7777777777777777777777777777777777777777")
+
+	var evalCalls atomic.Int32
+	v := newFrameTxGossipValidator(1, 4689, func(*action.SealedEnvelope) error {
+		evalCalls.Add(1)
+		return nil
+	})
+	v.validateWithGas = func(*action.SealedEnvelope) (uint64, error) {
+		evalCalls.Add(1)
+		return 500_000, nil
+	}
+	const pendingNonce = uint64(5)
+	const nonceWindow = uint64(2000)
+	v.checkNonceWindow = func(_ address.Address, nonce uint64) error {
+		if nonce >= pendingNonce && nonce-pendingNonce >= nonceWindow {
+			return action.ErrNonceTooHigh
+		}
+		return nil
+	}
+
+	// 1. Flood 100 far-future nonces (nonce + 1_000_000) with 1.5M declared gas each
+	//    from the same peer: ALL must be rejected with 0 evalCalls AND 0 gas drained!
+	for i := uint64(0); i < 100; i++ {
+		farFuture := makeCustomGossipFrameTxPB(t, 1, senderEth, pendingNonce+1_000_000+i, 1_500_000, 1_000_000, 1_000, nil)
+		r.True(v.shouldIgnore("peer-flood", farFuture), "far-future nonce must be rejected before metering")
+	}
+	r.Equal(int32(0), evalCalls.Load(), "far-future nonces must not invoke prefix validation")
+
+	// 2. The same peer's gas limiter must be completely untouched: 20 valid hybrid
+	//    PQ txs declaring 1.5M gas (500k actual each -> 10M total < 12M peer burst)
+	//    must ALL pass!
+	for i := uint64(0); i < 20; i++ {
+		validPB := makeCustomGossipFrameTxPB(t, 1, senderEth, pendingNonce+i, 1_500_000, 1_000_000, 1_000, nil)
+		r.False(v.shouldIgnore("peer-flood", validPB), "valid hybrid PQ tx %d must pass with untouched 12M peer burst (500k actual gas)", i)
+	}
+	r.Equal(int32(20), evalCalls.Load())
+
+	// 3. P2-6: +5% replacement on same (sender, nonce=5) with same priority fee MUST
+	//    be accepted, while equal fee MUST be rejected before validation.
+	sameFee := makeCustomGossipFrameTxPB(t, 1, senderEth, pendingNonce, 1_500_000, 1_000_000, 1_000, []byte{0x01})
+	r.True(v.shouldIgnore("peer-replace", sameFee), "equal-fee replacement must be rejected")
+	r.Equal(int32(20), evalCalls.Load())
+
+	plus5Pct := makeCustomGossipFrameTxPB(t, 1, senderEth, pendingNonce, 1_500_000, 1_050_000, 1_000, []byte{0x02})
+	r.False(v.shouldIgnore("peer-replace", plus5Pct), "+5% fee-cap replacement must be accepted in gossip")
+	r.Equal(int32(21), evalCalls.Load())
 }

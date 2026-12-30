@@ -85,7 +85,20 @@ var (
 // _mintDropLogLimit caps the actions a draft logs in detail when it drops
 // them for failing to run, so that a pool full of failing actions cannot
 // flood the log; the rest are counted and summed up once the draft is done.
-const _mintDropLogLimit = 16
+const (
+	_mintDropLogLimit = 16
+
+	// _maxBlockFirstPassFailedPrefixGas bounds actual failed-prefix EVM gas
+	// (including parent-state replay gas) consumed during Pass 1 of block
+	// building. Once exhausted, only entities with a prior successful FrameTx
+	// inclusion in this block continue executing; unproven entities are skipped
+	// for the remainder of the block.
+	_maxBlockFirstPassFailedPrefixGas = uint64(4_000_000)
+
+	// _maxDemotedFailedFramePrefixGasPerBlock caps Pass-2 (cooling-down)
+	// FrameTx retries by actual EVM prefix gas consumed in this block.
+	_maxDemotedFailedFramePrefixGasPerBlock = uint64(2_000_000)
+)
 
 func init() {
 	prometheus.MustRegister(_stateDBMtc)
@@ -1251,14 +1264,10 @@ func (ws *workingSet) pickAndRunActions(
 				return nil, errors.Wrapf(err, "failed to get bundles at height %d", ws.height)
 			}
 		}
-		// maxDemotedFailedFramePrefixGasPerBlock caps only Pass-2 (cooling-down)
-		// FrameTx retries by actual EVM prefix gas consumed in this block.
-		// Pass-1 honest FrameTxs are NEVER globally skipped; only entities that
-		// actually failed in this block are skipped via failedSenders/failedPayers.
-		const maxDemotedFailedFramePrefixGasPerBlock = uint64(2_000_000)
 		var (
 			failedSenders             = make(map[string]bool)
-			failedPayers              = make(map[string]bool)
+			skippedFramePayers        = make(map[string]bool)
+			succeededFrameEntities    = make(map[string]bool)
 			totalFailedFramePrefixGas uint64
 			demotedPending            = make(map[string][]*action.SealedEnvelope)
 			hitDeadline               bool
@@ -1270,11 +1279,27 @@ func (ws *workingSet) pickAndRunActions(
 				FrameTxPayer(*action.SealedEnvelope) address.Address
 				ReportFrameTxMintFailureWithCause(*action.SealedEnvelope, uint64, error, bool) bool
 			})
+			detailedThrottlerWithGas, _ = ap.(interface {
+				FrameTxPayer(*action.SealedEnvelope) address.Address
+				ReportFrameTxMintFailureWithCauseAndGas(*action.SealedEnvelope, uint64, error, bool) (bool, uint64)
+			})
 			skippedSlot bool
 		)
-		if g, ok := genesis.ExtractGenesisContext(ctx); ok && g.BlockInterval > 0 {
-			if bcCtx, bcOk := protocol.GetBlockchainCtx(ctx); bcOk && !bcCtx.Tip.Timestamp.IsZero() {
-				skippedSlot = blkCtx.BlockTimeStamp.After(bcCtx.Tip.Timestamp.Add(2 * g.BlockInterval))
+		addFailedPrefixGas := func(gas uint64) {
+			if gas == 0 {
+				return
+			}
+			if gas > math.MaxUint64-totalFailedFramePrefixGas {
+				totalFailedFramePrefixGas = math.MaxUint64
+			} else {
+				totalFailedFramePrefixGas += gas
+			}
+		}
+		if g, ok := genesis.ExtractGenesisContext(ctx); ok {
+			if interval := consensusBlockInterval(g, blkCtx.BlockHeight); interval > 0 {
+				if bcCtx, bcOk := protocol.GetBlockchainCtx(ctx); bcOk && !bcCtx.Tip.Timestamp.IsZero() {
+					skippedSlot = blkCtx.BlockTimeStamp.After(bcCtx.Tip.Timestamp.Add(2 * interval))
+				}
 			}
 		}
 		origPending := make(map[string][]*action.SealedEnvelope, len(pending))
@@ -1282,7 +1307,9 @@ func (ws *workingSet) pickAndRunActions(
 			origPending[k] = slices.Clone(v)
 		}
 		var lookupPayerFn func(*action.SealedEnvelope) address.Address
-		if detailedThrottler != nil {
+		if detailedThrottlerWithGas != nil {
+			lookupPayerFn = detailedThrottlerWithGas.FrameTxPayer
+		} else if detailedThrottler != nil {
 			lookupPayerFn = detailedThrottler.FrameTxPayer
 		}
 		runMintPass := func(actionIterator actioniterator.ActionIterator, inCooldownPass bool) error {
@@ -1315,10 +1342,24 @@ func (ws *workingSet) pickAndRunActions(
 					if thirdPartyPayer != nil {
 						payerStr = thirdPartyPayer.String()
 					}
-					if failedSenders[senderStr] || (payerStr != "" && failedPayers[payerStr]) || (inCooldownPass && totalFailedFramePrefixGas >= maxDemotedFailedFramePrefixGasPerBlock) {
+					if failedSenders[senderStr] || (payerStr != "" && skippedFramePayers[payerStr]) {
 						countMintSkip("frametx_fail_budget", nextAction)
 						actionIterator.SkipAccount(sender)
 						continue
+					}
+					if inCooldownPass && totalFailedFramePrefixGas >= _maxDemotedFailedFramePrefixGasPerBlock {
+						countMintSkip("frametx_fail_budget", nextAction)
+						actionIterator.SkipAccount(sender)
+						continue
+					}
+					if !inCooldownPass && totalFailedFramePrefixGas >= _maxBlockFirstPassFailedPrefixGas {
+						established := (senderStr != "" && succeededFrameEntities[senderStr]) ||
+							(payerStr != "" && succeededFrameEntities[payerStr])
+						if !established {
+							countMintSkip("frametx_fail_budget", nextAction)
+							actionIterator.SkipAccount(sender)
+							continue
+						}
 					}
 					if !inCooldownPass && payerThrottler != nil && payerThrottler.IsFrameTxPayerCoolingDown(nextAction, blkCtx.BlockHeight) {
 						countMintSkip("frametx_payer_cooldown", nextAction)
@@ -1360,33 +1401,40 @@ func (ws *workingSet) pickAndRunActions(
 				if deleteAction {
 					if isFrameTx && receipt == nil {
 						if actualGas, ok := evm.FrameTxFailedPrefixGas(dropErr); ok && actualGas > 0 {
-							if actualGas > math.MaxUint64-totalFailedFramePrefixGas {
-								totalFailedFramePrefixGas = math.MaxUint64
-							} else {
-								totalFailedFramePrefixGas += actualGas
-							}
+							addFailedPrefixGas(actualGas)
 						}
 						if sender := nextAction.SenderAddress(); sender != nil {
 							failedSenders[sender.String()] = true
 						}
 						thirdPartyPayer := resolveMintFrameTxThirdPartyPayer(nextAction, lookupPayerFn)
-						blamePayer := false
-						if detailedThrottler != nil {
-							blamePayer = detailedThrottler.ReportFrameTxMintFailureWithCause(nextAction, blkCtx.BlockHeight, dropErr, skippedSlot)
-						} else {
+						payerFrameFailed := false
+						if thirdPartyPayer != nil {
 							if ethTx, txErr := nextAction.ToEthTx(); txErr == nil {
 								if ftx, ok := ethTx.FrameTxData(); ok {
-									blamePayer = actpool.AttributeFrameTxFailure(ftx, thirdPartyPayer, dropErr)
+									payerFrameFailed = actpool.AttributeFrameTxFailure(ftx, thirdPartyPayer, dropErr)
 								}
 							}
+						}
+						blamePayer := false
+						if detailedThrottlerWithGas != nil {
+							var replayGas uint64
+							blamePayer, replayGas = detailedThrottlerWithGas.ReportFrameTxMintFailureWithCauseAndGas(nextAction, blkCtx.BlockHeight, dropErr, skippedSlot)
+							addFailedPrefixGas(replayGas)
+						} else if detailedThrottler != nil {
+							blamePayer = detailedThrottler.ReportFrameTxMintFailureWithCause(nextAction, blkCtx.BlockHeight, dropErr, skippedSlot)
+						} else {
+							blamePayer = payerFrameFailed
 							if payerThrottler != nil {
 								payerThrottler.ReportFrameTxMintFailure(nextAction, blkCtx.BlockHeight)
 							} else {
 								ap.DeleteAction(nextAction.SenderAddress())
 							}
 						}
-						if blamePayer && thirdPartyPayer != nil {
-							failedPayers[thirdPartyPayer.String()] = true
+						// Always skip a failing payer for the remainder of the current
+						// block, even when parent-state replay attributes cross-block
+						// strikes/cooldown to the sender.
+						if (blamePayer || payerFrameFailed) && thirdPartyPayer != nil {
+							skippedFramePayers[thirdPartyPayer.String()] = true
 						}
 					} else {
 						ap.DeleteAction(nextAction.SenderAddress())
@@ -1405,6 +1453,17 @@ func (ws *workingSet) pickAndRunActions(
 				}
 				if receipt == nil {
 					continue
+				}
+				if isFrameTx {
+					if sender := nextAction.SenderAddress(); sender != nil {
+						succeededFrameEntities[sender.String()] = true
+					}
+					if receipt.Payer != "" {
+						succeededFrameEntities[receipt.Payer] = true
+					}
+					if thirdPartyPayer := resolveMintFrameTxThirdPartyPayer(nextAction, lookupPayerFn); thirdPartyPayer != nil {
+						succeededFrameEntities[thirdPartyPayer.String()] = true
+					}
 				}
 				blkCtx.GasLimit = deductBlockGas(fCtx, blkCtx.GasLimit, receipt.GasConsumed)
 				if fCtx.EnableDynamicFeeTx && receipt.PriorityFee() != nil {
@@ -1428,7 +1487,7 @@ func (ws *workingSet) pickAndRunActions(
 		if err := runMintPass(actioniterator.NewActionIterator(pending), false); err != nil {
 			return nil, err
 		}
-		if !hitDeadline && len(demotedPending) > 0 && blkCtx.GasLimit >= allowedBlockGasResidue && totalFailedFramePrefixGas < maxDemotedFailedFramePrefixGasPerBlock {
+		if !hitDeadline && len(demotedPending) > 0 && blkCtx.GasLimit >= allowedBlockGasResidue && totalFailedFramePrefixGas < _maxDemotedFailedFramePrefixGasPerBlock {
 			if err := runMintPass(actioniterator.NewActionIterator(demotedPending), true); err != nil {
 				return nil, err
 			}
@@ -1464,6 +1523,22 @@ func (ws *workingSet) pickAndRunActions(
 	ws.receipts = receipts
 
 	return executedActions, ws.finalize(ctx)
+}
+
+func consensusBlockInterval(g genesis.Genesis, height uint64) time.Duration {
+	if g.IsWake(height) {
+		if g.BlockInterval > 0 && g.BlockInterval < 2500*time.Millisecond {
+			return g.BlockInterval
+		}
+		return 2500 * time.Millisecond
+	}
+	if g.IsDardanelles(height) {
+		if g.BlockInterval > 0 && g.BlockInterval < 5*time.Second {
+			return g.BlockInterval
+		}
+		return 5 * time.Second
+	}
+	return g.BlockInterval
 }
 
 func frameTxPrefixGas(selp *action.SealedEnvelope) uint64 {

@@ -1,0 +1,314 @@
+// Copyright (c) 2026 IoTeX Foundation
+// This source code is provided 'as is' and no warranties are given as to title or non-infringement, merchantability
+// or fitness for purpose and, to the extent permitted by law, all liability for your use of the code is disclaimed.
+// This source code is governed by Apache License 2.0 that can be found in the LICENSE file.
+
+package factory
+
+import (
+	"context"
+	"math/big"
+	"testing"
+	"time"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/holiman/uint256"
+	"github.com/iotexproject/go-pkgs/hash"
+	"github.com/iotexproject/iotex-address/address"
+	"github.com/stretchr/testify/require"
+
+	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/action/protocol"
+	"github.com/iotexproject/iotex-core/v2/actpool"
+	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
+	"github.com/iotexproject/iotex-core/v2/test/identityset"
+)
+
+func makeSponsoredFrameTx(
+	t *testing.T,
+	sender common.Address,
+	payer common.Address,
+	nonce uint64,
+	payerVerifyGas uint64,
+	tipGwei int64,
+	payerData []byte,
+) *action.SealedEnvelope {
+	t.Helper()
+	tip := new(big.Int).Mul(big.NewInt(tipGwei), big.NewInt(1_000_000_000))
+	gasPrice := new(big.Int).Add(big.NewInt(action.InitialBaseFee*4), tip)
+	maxFee := new(big.Int).Mul(gasPrice, new(big.Int).SetUint64(payerVerifyGas+120_000))
+	pCopy := payer
+	ftx := types.NewTx(&types.FrameTx{
+		ChainID: uint256.NewInt(4689),
+		Nonce:   nonce,
+		Sender:  sender,
+		Fees: types.Fees{
+			MaxFee:               uint256.MustFromBig(maxFee),
+			MaxPriorityFeePerGas: uint256.MustFromBig(tip),
+		},
+		Frames: []types.Frame{
+			{
+				Mode:      types.ModeVerify,
+				Flags:     types.ApproveExecution,
+				GasLimits: types.Limits{Execution: 60_000},
+				Value:     new(uint256.Int),
+			},
+			{
+				Mode:      types.ModeVerify,
+				Target:    &pCopy,
+				Flags:     types.ApprovePayment,
+				GasLimits: types.Limits{Execution: payerVerifyGas},
+				Value:     new(uint256.Int),
+				Data:      payerData,
+			},
+		},
+	})
+	selp, err := action.NewFrameTxSealedEnvelope(1, 4689, ftx)
+	require.NoError(t, err)
+	return selp
+}
+
+// round7ReplayActPool wraps a real actpool.ActPool and simulates a parent-state
+// replay that attributes the failure back to the sender (blamePayer=false) while
+// reporting replayGas consumed during parent-state replay.
+type round7ReplayActPool struct {
+	actpool.ActPool
+	replayGas uint64
+}
+
+func (p *round7ReplayActPool) FrameTxPayer(act *action.SealedEnvelope) address.Address {
+	if p2, ok := p.ActPool.(interface {
+		FrameTxPayer(*action.SealedEnvelope) address.Address
+	}); ok {
+		return p2.FrameTxPayer(act)
+	}
+	return nil
+}
+
+func (p *round7ReplayActPool) ReportFrameTxMintFailureWithCauseAndGas(
+	act *action.SealedEnvelope,
+	height uint64,
+	cause error,
+	skippedSlot bool,
+) (bool, uint64) {
+	p.ActPool.DeleteAction(act.SenderAddress())
+	// Parent-state replay passes -> blamePayer=false (sender blamed), but replay consumed p.replayGas.
+	return false, p.replayGas
+}
+
+// TestRound7_P1_2_FirstPassBudgetReplayGasAndAlwaysSkipFailingPayer verifies:
+//  1. Pass-1 failed-prefix actual-gas budget is capped at 4,000,000 gas
+//     (_maxBlockFirstPassFailedPrefixGas), counting parent-state replay gas too.
+//  2. Once the Pass-1 budget is exhausted, unproven entities (with no prior
+//     successful inclusion in this block) are skipped, while established honest
+//     entities (that already had a successful FrameTx in this block) CONTINUE
+//     getting included!
+//  3. A failing third-party payer is ALWAYS added to skippedFramePayers for the
+//     remainder of the current block, even when parent-state replay attributes
+//     strikes/cooldown to the sender (blamePayer == false).
+//  4. consensusBlockInterval uses post-Wake 2.5s (not legacy 10s genesis.BlockInterval).
+func TestRound7_P1_2_FirstPassBudgetReplayGasAndAlwaysSkipFailingPayer(t *testing.T) {
+	r := require.New(t)
+	r.Equal(uint64(4_000_000), _maxBlockFirstPassFailedPrefixGas)
+
+	// 4. Verify consensusBlockInterval post-Wake vs pre-Dardanelles.
+	gTest := genesis.TestDefault()
+	gTest.BlockInterval = 10 * time.Second
+	gTest.DardanellesBlockHeight = 100
+	gTest.WakeBlockHeight = 200
+	r.Equal(10*time.Second, consensusBlockInterval(gTest, 50))
+	r.Equal(5*time.Second, consensusBlockInterval(gTest, 150))
+	r.Equal(2500*time.Millisecond, consensusBlockInterval(gTest, 250))
+
+	rich := new(big.Int).Mul(big.NewInt(1_000), big.NewInt(1e18))
+
+	// gasBurnRevertCode burns ~1.17M actual gas when calldata != empty, then REVERTs;
+	// approves immediately when calldata == empty.
+	gasBurnRevertCode := []byte{
+		byte(vm.CALLDATASIZE),
+		byte(vm.ISZERO),
+		byte(vm.PUSH1), 0x16,
+		byte(vm.JUMPI),
+		byte(vm.PUSH2), 0xaf, 0xc8, // 45,000 * 26 ~= 1.17M actual gas
+		byte(vm.JUMPDEST),
+		byte(vm.PUSH1), 0x01,
+		byte(vm.SWAP1),
+		byte(vm.SUB),
+		byte(vm.DUP1),
+		byte(vm.PUSH1), 0x08,
+		byte(vm.JUMPI),
+		byte(vm.POP),
+		byte(vm.PUSH0),
+		byte(vm.PUSH0),
+		byte(vm.REVERT),
+		byte(vm.STOP),
+		byte(vm.JUMPDEST),
+		byte(vm.PUSH1), byte(types.ApproveExecutionAndPayment),
+		byte(vm.PUSH0),
+		byte(vm.PUSH0),
+		byte(vm.APPROVE),
+	}
+
+	approveExecOnly := []byte{
+		byte(vm.PUSH1), byte(types.ApproveExecution),
+		byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.APPROVE),
+	}
+	// Paymaster that reverts when calldata != empty (burning ~1.17M gas), approves payment when empty.
+	paymasterBurnOrApprove := append([]byte(nil), gasBurnRevertCode...)
+	paymasterBurnOrApprove[23] = byte(types.ApprovePayment)
+
+	establishedHonest := common.HexToAddress("0x000000000000000000000000000000000000d101")
+	unprovenHonest := common.HexToAddress("0x000000000000000000000000000000000000d102")
+	burn1 := common.HexToAddress("0x000000000000000000000000000000000000d201")
+	burn2 := common.HexToAddress("0x000000000000000000000000000000000000d202")
+	burn3 := common.HexToAddress("0x000000000000000000000000000000000000d203")
+	pmSender1 := common.HexToAddress("0x000000000000000000000000000000000000d301")
+	pmSender2 := common.HexToAddress("0x000000000000000000000000000000000000d302")
+	failingPM := common.HexToAddress("0x000000000000000000000000000000000000d401")
+
+	accounts := map[common.Address]struct {
+		code []byte
+		bal  *big.Int
+	}{
+		establishedHonest: {code: toggleApproveCode(byte(types.ApproveExecutionAndPayment)), bal: rich},
+		unprovenHonest:    {code: toggleApproveCode(byte(types.ApproveExecutionAndPayment)), bal: rich},
+		burn1:             {code: gasBurnRevertCode, bal: rich},
+		burn2:             {code: gasBurnRevertCode, bal: rich},
+		burn3:             {code: gasBurnRevertCode, bal: rich},
+		pmSender1:         {code: approveExecOnly, bal: rich},
+		pmSender2:         {code: approveExecOnly, bal: rich},
+		failingPM:         {code: paymasterBurnOrApprove, bal: rich},
+	}
+
+	h := newRound5MintHarness(t, 20_000_000, accounts)
+	ctx := context.Background()
+
+	// Scenario A: First-pass 4M actual-gas budget (including replay gas!) + established honest entity preservation.
+	// Ordering by effective GasPrice (MaxFee / Gas):
+	//   1. establishedHonest nonce 1 (tip 20,000 Gwei) -> SUCCEEDS (marks establishedHonest as established!)
+	//   2. burn1 (tip 10,000 Gwei) -> fails burning ~1.17M + 500k replayGas = ~1.67M
+	//   3. burn2 (tip  9,000 Gwei) -> fails burning ~1.17M + 500k replayGas = ~3.34M
+	//   4. burn3 (tip  8,000 Gwei) -> fails burning ~1.17M + 500k replayGas = ~5.01M (>= 4M cap!)
+	//   5. unprovenHonest nonce 1 (tip 10 Gwei) -> SKIPPED because unproven & budget >= 4M!
+	//   6. establishedHonest nonce 2 (tip 1 Gwei) -> STILL INCLUDED because establishedHonest already succeeded in this block!
+	r.NoError(h.ap.Add(ctx, makeDeclaredGasFrameTx(t, establishedHonest, 1, 60_000, 20_000, nil)))
+	r.NoError(h.ap.Add(ctx, makeDeclaredGasFrameTx(t, establishedHonest, 2, 60_000, 1, nil)))
+	r.NoError(h.ap.Add(ctx, makeDeclaredGasFrameTx(t, burn1, 1, 1_400_000, 10_000, []byte{0x01})))
+	r.NoError(h.ap.Add(ctx, makeDeclaredGasFrameTx(t, burn2, 1, 1_400_000, 9_000, []byte{0x01})))
+	r.NoError(h.ap.Add(ctx, makeDeclaredGasFrameTx(t, burn3, 1, 1_400_000, 8_000, []byte{0x01})))
+	r.NoError(h.ap.Add(ctx, makeDeclaredGasFrameTx(t, unprovenHonest, 1, 60_000, 10, nil)))
+
+	// Mint using wrapper that reports 500k replayGas on each failure (so 3 * 1.67M > 4M,
+	// whereas without replay gas 3 * 1.17M = 3.51M < 4M — proving replay gas is counted!).
+	nextHeight := h.tip.Height + 1
+	nextTS := h.tip.Timestamp.Add(5 * time.Second)
+	baseFee := protocol.CalcBaseFee(h.cfg.Genesis.Blockchain, &h.tip)
+	mintCtx := protocol.WithRegistry(
+		protocol.WithFeatureWithHeightCtx(
+			protocol.WithFeatureCtx(
+				protocol.WithBlockCtx(
+					protocol.WithBlockchainCtx(
+						genesis.WithGenesisContext(ctx, h.cfg.Genesis),
+						protocol.BlockchainCtx{
+							ChainID:      1,
+							EvmNetworkID: 4689,
+							Tip:          h.tip,
+							GetBlockHash: func(uint64) (hash.Hash256, error) { return h.tip.Hash, nil },
+							GetBlockTime: func(uint64) (time.Time, error) { return nextTS, nil },
+						},
+					),
+					protocol.BlockCtx{
+						BlockHeight:    nextHeight,
+						BlockTimeStamp: nextTS,
+						Producer:       identityset.Address(h.producer),
+						GasLimit:       h.cfg.Genesis.BlockGasLimitByHeight(nextHeight),
+						BaseFee:        baseFee,
+					},
+				),
+			),
+		),
+		h.sf.(*stateDB).registry,
+	)
+
+	replayAP := &round7ReplayActPool{ActPool: h.ap, replayGas: 500_000}
+	blk2, err := h.sf.Mint(mintCtx, replayAP, identityset.PrivateKey(h.producer))
+	r.NoError(err)
+	r.NoError(h.sf.Validate(mintCtx, blk2))
+
+	estIo, _ := address.FromBytes(establishedHonest.Bytes())
+	unpIo, _ := address.FromBytes(unprovenHonest.Bytes())
+	counts := make(map[string]int)
+	for _, a := range blk2.Actions {
+		if a.TxType() == action.FrameTxType {
+			counts[a.SenderAddress().String()]++
+		}
+	}
+	r.Equal(2, counts[estIo.String()], "established honest entity must continue getting included after Pass-1 budget exhaustion")
+	r.Equal(0, counts[unpIo.String()], "unproven entity must be skipped once Pass-1 failed-prefix gas (including replay gas) >= 4M")
+
+	// Commit blk2 so we can test Scenario B cleanly on block 3.
+	r.NoError(h.sf.PutBlock(mintCtx, blk2))
+	r.NoError(h.ap.ReceiveBlock(blk2))
+	h.tip = protocol.TipInfo{
+		Height:    blk2.Height(),
+		Hash:      blk2.HashBlock(),
+		Timestamp: blk2.Timestamp(),
+		GasUsed:   blk2.GasUsed(),
+		BaseFee:   blk2.BaseFee(),
+	}
+
+	// Scenario B: Always skip a failing payer for the remainder of the current block,
+	// even when parent-state replay returns blamePayer=false!
+	//   - pmSender1 (tip 200 Gwei) uses failingPM with reverting calldata -> fails in payer VERIFY frame;
+	//     replayAP returns blamePayer=false!
+	//   - pmSender2 (tip 100 Gwei) uses failingPM with VALID (empty) calldata -> MUST STILL BE SKIPPED
+	//     for the remainder of this block because failingPM was added to skippedFramePayers!
+	r.NoError(h.ap.Add(ctx, makeSponsoredFrameTx(t, pmSender1, failingPM, 1, 1_400_000, 10_000, []byte{0x01})))
+	r.NoError(h.ap.Add(ctx, makeSponsoredFrameTx(t, pmSender2, failingPM, 1, 100_000, 10, nil)))
+
+	nextHeight3 := h.tip.Height + 1
+	nextTS3 := h.tip.Timestamp.Add(5 * time.Second)
+	baseFee3 := protocol.CalcBaseFee(h.cfg.Genesis.Blockchain, &h.tip)
+	mintCtx3 := protocol.WithRegistry(
+		protocol.WithFeatureWithHeightCtx(
+			protocol.WithFeatureCtx(
+				protocol.WithBlockCtx(
+					protocol.WithBlockchainCtx(
+						genesis.WithGenesisContext(ctx, h.cfg.Genesis),
+						protocol.BlockchainCtx{
+							ChainID:      1,
+							EvmNetworkID: 4689,
+							Tip:          h.tip,
+							GetBlockHash: func(uint64) (hash.Hash256, error) { return h.tip.Hash, nil },
+							GetBlockTime: func(uint64) (time.Time, error) { return nextTS3, nil },
+						},
+					),
+					protocol.BlockCtx{
+						BlockHeight:    nextHeight3,
+						BlockTimeStamp: nextTS3,
+						Producer:       identityset.Address(h.producer),
+						GasLimit:       h.cfg.Genesis.BlockGasLimitByHeight(nextHeight3),
+						BaseFee:        baseFee3,
+					},
+				),
+			),
+		),
+		h.sf.(*stateDB).registry,
+	)
+
+	replayAP3 := &round7ReplayActPool{ActPool: h.ap, replayGas: 100_000}
+	blk3, err := h.sf.Mint(mintCtx3, replayAP3, identityset.PrivateKey(h.producer))
+	r.NoError(err)
+	r.NoError(h.sf.Validate(mintCtx3, blk3))
+
+	pmS2Io, _ := address.FromBytes(pmSender2.Bytes())
+	blk3Counts := make(map[string]int)
+	for _, a := range blk3.Actions {
+		if a.TxType() == action.FrameTxType {
+			blk3Counts[a.SenderAddress().String()]++
+		}
+	}
+	r.Equal(0, blk3Counts[pmS2Io.String()], "failing payer must ALWAYS be skipped for rest of block even when replay attributes strikes to sender")
+}

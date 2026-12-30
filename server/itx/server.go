@@ -22,6 +22,7 @@ import (
 	lru "github.com/hashicorp/golang-lru"
 	"github.com/iotexproject/go-pkgs/crypto"
 	"github.com/iotexproject/go-pkgs/hash"
+	"github.com/iotexproject/iotex-address/address"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
 	"golang.org/x/time/rate"
@@ -30,6 +31,7 @@ import (
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 
 	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/actpool"
 	"github.com/iotexproject/iotex-core/v2/api"
 	"github.com/iotexproject/iotex-core/v2/chainservice"
 	"github.com/iotexproject/iotex-core/v2/config"
@@ -79,14 +81,13 @@ const (
 	_frameTxGossipMinPrefixGas = uint64(21_000)
 
 	// Gas-metered gossip admission budgets per forwarding peer and globally.
-	_frameTxGossipPeerGasBurst   = 3_000_000
-	_frameTxGossipPeerGasRate    = rate.Limit(1_000_000)
-	_frameTxGossipGlobalGasBurst = 16_000_000
-	_frameTxGossipGlobalGasRate  = rate.Limit(8_000_000)
+	_frameTxGossipPeerGasBurst   = 12_000_000
+	_frameTxGossipPeerGasRate    = rate.Limit(4_000_000)
+	_frameTxGossipGlobalGasBurst = 32_000_000
+	_frameTxGossipGlobalGasRate  = rate.Limit(16_000_000)
 
-	// (sender, nonce) replacement deduplication window and required fee bump.
-	_frameTxGossipSlotTTL          = 30 * time.Second
-	_frameTxGossipPriceBumpPercent = 10
+	// (sender, nonce) replacement deduplication window.
+	_frameTxGossipSlotTTL = 30 * time.Second
 
 	// _frameTxGossipPeerFailRate and _frameTxGossipGlobalFailRate bound unpaid
 	// failed prefix verifications per peer and globally across all peers (including
@@ -116,10 +117,10 @@ type frameSlotKey struct {
 }
 
 type frameSlotEntry struct {
-	txHash         hash.Hash256
-	maxFee         *big.Int
-	maxPriorityFee *big.Int
-	seenAt         time.Time
+	txHash    hash.Hash256
+	gasFeeCap *big.Int
+	maxFee    *big.Int
+	seenAt    time.Time
 }
 
 type frameTxGossipValidator struct {
@@ -138,7 +139,9 @@ type frameTxGossipValidator struct {
 	seenSlots         *lru.Cache
 	seen              *lru.Cache
 	approved          *lru.Cache
+	checkNonceWindow  func(sender address.Address, nonce uint64) error
 	validate          func(*action.SealedEnvelope) error
+	validateWithGas   func(*action.SealedEnvelope) (uint64, error)
 	deliverLocal      func(publisher string, batch *iotextypes.Actions)
 	relaySubset       func(batch *iotextypes.Actions)
 }
@@ -183,20 +186,23 @@ func gossipFrameTxPrefixGas(ftx *types.FrameTx) uint64 {
 	return prefixGas
 }
 
-func meetsGossipPriceBump(newVal, oldVal *big.Int) bool {
-	if oldVal == nil || oldVal.Sign() <= 0 {
-		return newVal != nil && newVal.Sign() > 0
+// meetsGossipReplacementRule aligns gossip (sender, nonce) replacement with
+// actpool's actqueue.go rule: strictly higher GasFeeCap() (falling back to
+// strictly higher MaxFee when both effective fee caps round to zero).
+func meetsGossipReplacementRule(newFeeCap, oldFeeCap, newMaxFee, oldMaxFee *big.Int) bool {
+	if oldFeeCap != nil && newFeeCap != nil && (oldFeeCap.Sign() > 0 || newFeeCap.Sign() > 0) {
+		return newFeeCap.Cmp(oldFeeCap) > 0
 	}
-	if newVal == nil {
+	if oldMaxFee == nil || oldMaxFee.Sign() <= 0 {
+		return newMaxFee != nil && newMaxFee.Sign() > 0
+	}
+	if newMaxFee == nil {
 		return false
 	}
-	// Require >= 10% bump: newVal * 100 >= oldVal * 110
-	lhs := new(big.Int).Mul(newVal, big.NewInt(100))
-	rhs := new(big.Int).Mul(oldVal, big.NewInt(100+_frameTxGossipPriceBumpPercent))
-	return lhs.Cmp(rhs) >= 0
+	return newMaxFee.Cmp(oldMaxFee) > 0
 }
 
-func (v *frameTxGossipValidator) allowSlotReplacement(ftx *types.FrameTx, txHash hash.Hash256) bool {
+func (v *frameTxGossipValidator) allowSlotReplacement(selp *action.SealedEnvelope, ftx *types.FrameTx, txHash hash.Hash256) bool {
 	if v.seenSlots == nil || ftx == nil {
 		return true
 	}
@@ -215,53 +221,73 @@ func (v *frameTxGossipValidator) allowSlotReplacement(ftx *types.FrameTx, txHash
 	if entry.txHash == txHash {
 		return true
 	}
-	var newMaxFee, newMaxPrio *big.Int
+	var newFeeCap, newMaxFee *big.Int
+	if selp != nil {
+		newFeeCap = selp.GasFeeCap()
+	}
 	if ftx.Fees.MaxFee != nil {
 		newMaxFee = ftx.Fees.MaxFee.ToBig()
 	}
-	if ftx.Fees.MaxPriorityFeePerGas != nil {
-		newMaxPrio = ftx.Fees.MaxPriorityFeePerGas.ToBig()
-	}
-	return meetsGossipPriceBump(newMaxFee, entry.maxFee) && meetsGossipPriceBump(newMaxPrio, entry.maxPriorityFee)
+	return meetsGossipReplacementRule(newFeeCap, entry.gasFeeCap, newMaxFee, entry.maxFee)
 }
 
-func (v *frameTxGossipValidator) recordSlot(ftx *types.FrameTx, txHash hash.Hash256) {
+func (v *frameTxGossipValidator) recordSlot(selp *action.SealedEnvelope, ftx *types.FrameTx, txHash hash.Hash256) {
 	if v.seenSlots == nil || ftx == nil {
 		return
 	}
-	var maxFee, maxPrio *big.Int
+	var feeCap, maxFee *big.Int
+	if selp != nil {
+		feeCap = selp.GasFeeCap()
+	}
 	if ftx.Fees.MaxFee != nil {
 		maxFee = ftx.Fees.MaxFee.ToBig()
-	}
-	if ftx.Fees.MaxPriorityFeePerGas != nil {
-		maxPrio = ftx.Fees.MaxPriorityFeePerGas.ToBig()
 	}
 	key := frameSlotKey{sender: ftx.Sender, nonce: ftx.Nonce}
 	v.slotMu.Lock()
 	v.seenSlots.Add(key, frameSlotEntry{
-		txHash:         txHash,
-		maxFee:         maxFee,
-		maxPriorityFee: maxPrio,
-		seenAt:         time.Now(),
+		txHash:    txHash,
+		gasFeeCap: feeCap,
+		maxFee:    maxFee,
+		seenAt:    time.Now(),
 	})
 	v.slotMu.Unlock()
 }
 
-func (v *frameTxGossipValidator) allowPeerGas(peerKey string, gas uint64) bool {
+func (v *frameTxGossipValidator) getPeerGasLimiter(peerKey string) *rate.Limiter {
+	v.peerGasMu.Lock()
+	defer v.peerGasMu.Unlock()
+	raw, ok := v.peerGasLimiters.Get(peerKey)
+	if ok {
+		return raw.(*rate.Limiter)
+	}
+	lim := rate.NewLimiter(_frameTxGossipPeerGasRate, _frameTxGossipPeerGasBurst)
+	v.peerGasLimiters.Add(peerKey, lim)
+	return lim
+}
+
+func (v *frameTxGossipValidator) hasPeerGas(peerKey string, gas uint64) bool {
 	if peerKey == "" || peerKey == "local" || v.peerGasLimiters == nil {
 		return true
 	}
-	v.peerGasMu.Lock()
-	raw, ok := v.peerGasLimiters.Get(peerKey)
-	var lim *rate.Limiter
-	if ok {
-		lim = raw.(*rate.Limiter)
-	} else {
-		lim = rate.NewLimiter(_frameTxGossipPeerGasRate, _frameTxGossipPeerGasBurst)
-		v.peerGasLimiters.Add(peerKey, lim)
+	return v.getPeerGasLimiter(peerKey).Tokens() >= float64(gas)
+}
+
+func consumeLimiterGas(lim *rate.Limiter, gas uint64) bool {
+	now := time.Now()
+	if lim.AllowN(now, int(gas)) {
+		return true
 	}
-	v.peerGasMu.Unlock()
-	return lim.AllowN(time.Now(), int(gas))
+	if tok := int(lim.TokensAt(now)); tok > 0 {
+		lim.AllowN(now, tok)
+	}
+	return false
+}
+
+func (v *frameTxGossipValidator) consumePeerGas(peerKey string, gas uint64) bool {
+	if peerKey == "" || peerKey == "local" || v.peerGasLimiters == nil {
+		return true
+	}
+	return consumeLimiterGas(v.getPeerGasLimiter(peerKey), gas)
 }
 
 func (v *frameTxGossipValidator) isRecentFailingPeerLocked(peerKey string) bool {
@@ -396,24 +422,35 @@ func (v *frameTxGossipValidator) validateOneFrameTx(forwardingPeer string, pb *i
 	if costGas < _frameTxGossipMinPrefixGas {
 		costGas = _frameTxGossipMinPrefixGas
 	}
-	// Item G: deduplicate by (sender, nonce) before running prefix verification,
-	// requiring a >=10% fee bump for replacements so one account cannot flood
-	// distinct calldata hashes at the same (sender, nonce) for free.
-	if !v.allowSlotReplacement(ftx, txHash) {
+	// Reject far-future nonces outside the pool's nonce window BEFORE charging
+	// gossip gas limiters or running prefix execution.
+	if v.checkNonceWindow != nil {
+		if err := v.checkNonceWindow(selp.SenderAddress(), ftx.Nonce); err != nil {
+			return txHash, true, frameGossipOverQuota
+		}
+	}
+	// Deduplicate by (sender, nonce) before running prefix verification using
+	// the same strictly-higher fee-cap replacement rule as actqueue.go.
+	if !v.allowSlotReplacement(selp, ftx, txHash) {
 		return txHash, true, frameGossipOverQuota
 	}
 	peerKey := forwardingPeer
 	if peerKey == "" {
 		peerKey = "local"
 	}
+	preCheckGas := costGas
+	if v.validateWithGas != nil {
+		preCheckGas = _frameTxGossipMinPrefixGas
+	}
 	// Gas-metered rate limit by the direct forwarding libp2p peer (msg.ReceivedFrom),
-	// NOT the self-signed publisher ID (msg.GetFrom()).
-	if peerKey != "local" && !v.allowPeerGas(peerKey, costGas) {
+	// NOT the self-signed publisher ID (msg.GetFrom()). Check availability before
+	// burning prefix CPU; charge actual consumed gas (or capped estimate) after.
+	if peerKey != "local" && !v.hasPeerGas(peerKey, preCheckGas) {
 		return txHash, true, frameGossipOverQuota
 	}
 	// Avoid burning prefix CPU when the global gas budget is already exhausted,
 	// WITHOUT consuming global tokens until validation succeeds.
-	if peerKey != "local" && v.globalGasLimiter.Tokens() < float64(costGas) {
+	if peerKey != "local" && v.globalGasLimiter.Tokens() < float64(preCheckGas) {
 		return txHash, true, frameGossipOverQuota
 	}
 	// Bound concurrent prefix evaluations across goroutines and charge the
@@ -425,12 +462,28 @@ func (v *frameTxGossipValidator) validateOneFrameTx(forwardingPeer string, pb *i
 	if !v.canRunPrefixCheck(peerKey) {
 		return txHash, true, frameGossipOverQuota
 	}
-	if err := v.validate(selp); err != nil {
+	var actualGas uint64
+	if v.validateWithGas != nil {
+		actualGas, err = v.validateWithGas(selp)
+	} else {
+		err = v.validate(selp)
+	}
+	chargeGas := costGas
+	if actualGas > 0 {
+		chargeGas = actualGas
+		if chargeGas < _frameTxGossipMinPrefixGas {
+			chargeGas = _frameTxGossipMinPrefixGas
+		}
+		if chargeGas > _frameTxGossipMaxPrefixGas {
+			chargeGas = _frameTxGossipMaxPrefixGas
+		}
+	}
+	if err != nil {
 		if errors.Is(err, chainservice.ErrFrameTxAlreadySeen) || errors.Is(err, action.ErrExistedInPool) {
 			if v.seen != nil {
 				v.seen.Add(txHash, struct{}{})
 			}
-			v.recordSlot(ftx, txHash)
+			v.recordSlot(selp, ftx, txHash)
 			return txHash, true, frameGossipAlreadySeen
 		}
 		if isFrameGossipTimeoutErr(err) {
@@ -440,15 +493,22 @@ func (v *frameTxGossipValidator) validateOneFrameTx(forwardingPeer string, pb *i
 		if isFrameGossipOverQuotaErr(err) {
 			return txHash, true, frameGossipOverQuota
 		}
+		if peerKey != "local" {
+			v.consumePeerGas(peerKey, chargeGas)
+		}
 		v.recordPrefixFailure(peerKey)
 		return txHash, true, frameGossipInvalid
 	}
-	// Consume global gas budget ONLY for FrameTxs that passed validation.
-	if peerKey != "local" && !v.globalGasLimiter.AllowN(time.Now(), int(costGas)) {
+	// Charge actual consumed prefix gas (or capped estimate) to peer and global
+	// gas limiters ONLY after validation ran and succeeded.
+	if peerKey != "local" && !v.consumePeerGas(peerKey, chargeGas) {
+		return txHash, true, frameGossipOverQuota
+	}
+	if peerKey != "local" && !consumeLimiterGas(v.globalGasLimiter, chargeGas) {
 		return txHash, true, frameGossipOverQuota
 	}
 	v.recordPrefixSuccess(peerKey)
-	v.recordSlot(ftx, txHash)
+	v.recordSlot(selp, ftx, txHash)
 	return txHash, true, frameGossipValid
 }
 
@@ -653,6 +713,29 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 		}
 		return cs.ValidateFrameTxBroadcast(selp)
 	})
+	frameGossip.validateWithGas = func(selp *action.SealedEnvelope) (uint64, error) {
+		if cs == nil {
+			return 0, errors.New("chainservice not initialized")
+		}
+		return cs.ValidateFrameTxBroadcastWithGas(selp)
+	}
+	maxNonceWindow := cfg.ActPool.MaxNumActsPerAcct
+	if maxNonceWindow == 0 {
+		maxNonceWindow = actpool.DefaultConfig.MaxNumActsPerAcct
+	}
+	frameGossip.checkNonceWindow = func(sender address.Address, nonce uint64) error {
+		if cs == nil || cs.ActionPool() == nil || sender == nil {
+			return nil
+		}
+		pendingNonce, err := cs.ActionPool().GetPendingNonce(sender.String())
+		if err != nil {
+			return nil
+		}
+		if nonce >= pendingNonce && nonce-pendingNonce >= maxNonceWindow {
+			return action.ErrNonceTooHigh
+		}
+		return nil
+	}
 	frameGossip.deliverLocal = func(publisher string, cleanBatch *iotextypes.Actions) {
 		if len(cleanBatch.GetActions()) == 0 {
 			return
