@@ -33,6 +33,12 @@ type SealedEnvelope struct {
 	hash       *hash.Hash256
 }
 
+// HasBlob reports blob transactions and envelopes carrying blob data, including
+// folded transaction containers and malformed blob transactions without hashes.
+func (sealed *SealedEnvelope) HasBlob() bool {
+	return sealed.TxType() == BlobTxType || len(sealed.BlobHashes()) > 0 || sealed.BlobTxSidecar() != nil
+}
+
 // envelopeHash returns the raw hash of embedded Envelope (this is the hash to be signed)
 // an all-0 return value means the transaction is invalid
 func (sealed *SealedEnvelope) envelopeHash() (hash.Hash256, error) {
@@ -117,6 +123,9 @@ func (sealed *SealedEnvelope) SenderAddress() address.Address {
 	if cached := (*address.Address)(atomic.LoadPointer((*unsafe.Pointer)(unsafe.Pointer(&sealed.srcAddress)))); cached != nil {
 		return *cached
 	}
+	if sealed.srcPubkey == nil {
+		return nil
+	}
 	addr := sealed.srcPubkey.Address()
 	if addr != nil {
 		atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&sealed.srcAddress)), unsafe.Pointer(&addr))
@@ -141,11 +150,18 @@ func (sealed *SealedEnvelope) ToEthTx() (*types.Transaction, error) {
 	return sealed.Envelope.ToEthTx()
 }
 
+func (sealed *SealedEnvelope) senderPubKeyBytes() []byte {
+	if sealed.srcPubkey == nil {
+		return nil
+	}
+	return sealed.srcPubkey.Bytes()
+}
+
 // Proto converts it to it's proto scheme.
 func (sealed *SealedEnvelope) Proto() *iotextypes.Action {
 	return &iotextypes.Action{
 		Core:         sealed.Envelope.Proto(),
-		SenderPubKey: sealed.srcPubkey.Bytes(),
+		SenderPubKey: sealed.senderPubKeyBytes(),
 		Signature:    sealed.Signature(),
 		Encoding:     sealed.encoding,
 	}
@@ -154,7 +170,7 @@ func (sealed *SealedEnvelope) Proto() *iotextypes.Action {
 func (sealed *SealedEnvelope) protoForHash() *iotextypes.Action {
 	return &iotextypes.Action{
 		Core:         sealed.Envelope.ProtoForHash(),
-		SenderPubKey: sealed.srcPubkey.Bytes(),
+		SenderPubKey: sealed.senderPubKeyBytes(),
 		Signature:    sealed.Signature(),
 		Encoding:     sealed.encoding,
 	}

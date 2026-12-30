@@ -90,7 +90,7 @@ func init() {
 
 func claim(amount *big.Int, payload string, address address.Address) error {
 	if amount.Cmp(new(big.Int).SetInt64(0)) < 1 {
-		return output.PrintError(errors.Errorf("expect amount greater than 0, but got: %v", amount.Int64()))
+		return errors.Errorf("expect amount greater than 0, but got: %v", amount.Int64())
 	}
 	sender, err := Signer()
 	if err != nil {

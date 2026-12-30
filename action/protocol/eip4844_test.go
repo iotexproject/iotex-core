@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"context"
 	"fmt"
 	"math/big"
 	"testing"
@@ -9,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 )
 
 func TestCalcExcessBlobGas(t *testing.T) {
@@ -101,4 +103,24 @@ func TestEIP4844Params(t *testing.T) {
 	require.Equal(1, params.BlobTxMinBlobGasprice)
 	require.Equal(4096, params.BlobTxFieldElementsPerBlob)
 	require.Equal(32, params.BlobTxBytesPerFieldElement)
+}
+
+func TestCalcExcessBlobGasForHeight(t *testing.T) {
+	g := genesis.TestDefault()
+	g.VanuatuBlockHeight = 2
+	g.ToBeEnabledBlockHeight = 6
+	for _, height := range []uint64{1, 5, 6} {
+		ctx := WithFeatureCtx(WithBlockCtx(genesis.WithGenesisContext(context.Background(), g), BlockCtx{BlockHeight: height}))
+		f := MustGetFeatureCtx(ctx)
+		require.Equal(t, height >= 6, f.DisableBlobAndKZG)
+		require.Equal(t, height >= 2 && height < 6, f.EnableBlobTransaction)
+		got := CalcExcessBlobGasForHeight(g.Blockchain, height, 100, action.MaxBlobGasPerBlock)
+		if height < 6 {
+			require.Equal(t, CalcExcessBlobGas(100, action.MaxBlobGasPerBlock), got)
+			require.Positive(t, got)
+		} else {
+			require.Zero(t, got)
+			require.Equal(t, int64(1), CalcBlobFee(got).Int64())
+		}
+	}
 }

@@ -59,6 +59,9 @@ func (v *GenericValidator) Validate(ctx context.Context, selp *action.SealedEnve
 		return errors.New("failed to get address")
 	}
 	featureCtx := MustGetFeatureCtx(ctx)
+	if !action.IsSystemAction(selp) && featureCtx.DisableBlobAndKZG && selp.HasBlob() {
+		return errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled")
+	}
 	if err = selp.Envelope.SanityCheck(); err != nil && !featureCtx.Tolerate(err) {
 		return err
 	}
@@ -122,6 +125,9 @@ func (v *GenericValidator) ValidateWithState(ctx context.Context, selp *action.S
 		caller     = selp.SenderAddress()
 		featureCtx = MustGetFeatureCtx(ctx)
 	)
+	if featureCtx.DisableBlobAndKZG && selp.HasBlob() {
+		return errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled")
+	}
 	if caller == nil {
 		return errors.New("failed to get address")
 	}
