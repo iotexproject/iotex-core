@@ -8,7 +8,9 @@ package p2p
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -22,6 +24,7 @@ import (
 	pb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/time/rate"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
@@ -37,20 +40,61 @@ func freeTCPAddr(t *testing.T) string {
 	return addr
 }
 
+func makeConsensusVoteMsg(height uint64) *iotextypes.ConsensusMessage {
+	return &iotextypes.ConsensusMessage{
+		Height: height,
+		Msg: &iotextypes.ConsensusMessage_Vote{
+			Vote: &iotextypes.ConsensusVote{
+				BlockHash: make([]byte, 32),
+				Topic:     iotextypes.ConsensusVote_LOCK,
+			},
+		},
+	}
+}
+
+func makeConsensusProposalMsg(height uint64) *iotextypes.ConsensusMessage {
+	return &iotextypes.ConsensusMessage{
+		Height: height,
+		Msg: &iotextypes.ConsensusMessage_BlockProposal{
+			BlockProposal: &iotextypes.BlockProposal{
+				Block: &iotextypes.Block{
+					Header: &iotextypes.BlockHeader{
+						Core: &iotextypes.BlockHeaderCore{
+							Height: height,
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
 func makeConsensusWire(t *testing.T, height uint64, spoofedPeerID string) []byte {
 	t.Helper()
-	cmsg := &iotextypes.ConsensusMessage{Height: height}
+	return marshalConsensusBroadcast(t, makeConsensusVoteMsg(height), spoofedPeerID)
+}
+
+func marshalConsensusBroadcast(t *testing.T, cmsg *iotextypes.ConsensusMessage, peerID string) []byte {
+	t.Helper()
 	body, err := proto.Marshal(cmsg)
 	require.NoError(t, err)
 	wire, err := proto.Marshal(&iotexrpc.BroadcastMsg{
 		ChainId:   1,
-		PeerId:    spoofedPeerID,
+		PeerId:    peerID,
 		MsgType:   iotexrpc.MessageType_CONSENSUS,
 		MsgBody:   body,
 		Timestamp: timestamppb.Now(),
 	})
 	require.NoError(t, err)
 	return wire
+}
+
+func writeFramed(conn net.Conn, payload []byte) error {
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], uint32(len(payload)))
+	bufs := net.Buffers{hdr[:], payload}
+	_, err := bufs.WriteTo(conn)
+	return err
 }
 
 func TestDirectConsensusMeshFanout(t *testing.T) {
@@ -72,10 +116,11 @@ func TestDirectConsensusMeshFanout(t *testing.T) {
 		}
 		// Include one unreachable peer to verify slow/offline peers do not stall fanout.
 		peers = append(peers, "127.0.0.1:1")
-		meshes[i] = newDirectConsensusMesh(addrs[i], peers, 1<<20, func(_ context.Context, _ string, data []byte) {
+		meshes[i] = newDirectConsensusMesh(addrs[i], "", peers, 1<<20, func(_ context.Context, _ string, data []byte) directFrameStatus {
 			if string(data) == "vote-payload" {
 				received[idx].Add(1)
 			}
+			return directFrameValid
 		})
 		r.NoError(meshes[i].Start(context.Background()))
 	}
@@ -99,16 +144,33 @@ func TestDirectConsensusMeshFanout(t *testing.T) {
 func TestDirectConsensusMeshListenWithoutPeersRefused(t *testing.T) {
 	r := require.New(t)
 	listenAddr := freeTCPAddr(t)
-	mesh := newDirectConsensusMesh(listenAddr, nil, 1<<20, func(_ context.Context, _ string, _ []byte) {})
+	mesh := newDirectConsensusMesh(listenAddr, "", nil, 1<<20, func(_ context.Context, _ string, _ []byte) directFrameStatus {
+		return directFrameValid
+	})
 	r.Error(mesh.Start(context.Background()))
+}
+
+func TestDirectConsensusMeshSkipsSelfExternalHost(t *testing.T) {
+	r := require.New(t)
+	mesh := newDirectConsensusMesh(
+		"0.0.0.0:47000",
+		"203.0.113.5",
+		[]string{"203.0.113.5:47000", "203.0.113.6:47000"},
+		1<<20,
+		func(_ context.Context, _ string, _ []byte) directFrameStatus { return directFrameValid },
+	)
+	r.Len(mesh.peers, 1)
+	r.Equal("203.0.113.6:47000", mesh.peers[0].addr)
+	r.Equal(_directMeshMaxFrameSize, mesh.maxMsgSize)
 }
 
 func TestDirectConsensusMeshAllowlistRejectsUnauthorizedPeer(t *testing.T) {
 	r := require.New(t)
 	listenAddr := freeTCPAddr(t)
 	var received atomic.Int32
-	mesh := newDirectConsensusMesh(listenAddr, []string{"192.0.2.1:47000"}, 1<<20, func(_ context.Context, _ string, _ []byte) {
+	mesh := newDirectConsensusMesh(listenAddr, "", []string{"192.0.2.1:47000"}, 1<<20, func(_ context.Context, _ string, _ []byte) directFrameStatus {
 		received.Add(1)
+		return directFrameValid
 	})
 	r.NoError(mesh.Start(context.Background()))
 	t.Cleanup(func() { _ = mesh.Stop() })
@@ -117,14 +179,15 @@ func TestDirectConsensusMeshAllowlistRejectsUnauthorizedPeer(t *testing.T) {
 	r.NoError(err)
 	defer conn.Close()
 
-	payload := []byte("unauthorized")
-	var hdr [4]byte
-	binary.BigEndian.PutUint32(hdr[:], uint32(len(payload)))
-	_, _ = conn.Write(append(hdr[:], payload...))
+	_ = writeFramed(conn, []byte("unauthorized"))
 
 	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
 	_, readErr := conn.Read(make([]byte, 1))
 	r.Error(readErr)
+	var netErr net.Error
+	if errors.As(readErr, &netErr) {
+		r.False(netErr.Timeout(), "unauthorized peer must be closed immediately, not via timeout")
+	}
 	time.Sleep(50 * time.Millisecond)
 	r.Zero(received.Load())
 }
@@ -132,10 +195,12 @@ func TestDirectConsensusMeshAllowlistRejectsUnauthorizedPeer(t *testing.T) {
 func TestDirectConsensusMeshPerIPCapAndIdleTimeout(t *testing.T) {
 	r := require.New(t)
 	listenAddr := freeTCPAddr(t)
-	mesh := newDirectConsensusMesh(listenAddr, []string{"127.0.0.1:1"}, 1<<20, func(_ context.Context, _ string, _ []byte) {})
+	mesh := newDirectConsensusMesh(listenAddr, "", []string{"127.0.0.1:1"}, 1<<20, func(_ context.Context, _ string, _ []byte) directFrameStatus {
+		return directFrameValid
+	})
 	mesh.maxInbound = 10
 	mesh.maxPerIP = 2
-	mesh.idleReadTimeout = 150 * time.Millisecond
+	mesh.idleReadTimeout = 500 * time.Millisecond
 	r.NoError(mesh.Start(context.Background()))
 	t.Cleanup(func() { _ = mesh.Stop() })
 
@@ -148,16 +213,80 @@ func TestDirectConsensusMeshPerIPCapAndIdleTimeout(t *testing.T) {
 
 	r.Eventually(func() bool { return mesh.inboundConns.Load() == 2 }, time.Second, 5*time.Millisecond)
 
-	// Third concurrent connection from the same IP is rejected by maxPerIP.
+	// Third concurrent connection from the same IP is rejected immediately by maxPerIP
+	// (must fail with EOF/reset well before idleReadTimeout, not a read timeout).
+	start := time.Now()
 	c3, err := net.DialTimeout("tcp", listenAddr, time.Second)
 	r.NoError(err)
 	defer c3.Close()
-	_ = c3.SetReadDeadline(time.Now().Add(time.Second))
+	_ = c3.SetReadDeadline(time.Now().Add(2 * time.Second))
 	_, readErr := c3.Read(make([]byte, 1))
 	r.Error(readErr)
+	var netErr net.Error
+	if errors.As(readErr, &netErr) {
+		r.False(netErr.Timeout(), "excess per-IP connection must be closed immediately, not via timeout")
+	}
+	r.Less(time.Since(start), 250*time.Millisecond)
+	r.Equal(int64(2), mesh.inboundConns.Load())
 
 	// Idle connections are evicted after idleReadTimeout, freeing slots.
 	r.Eventually(func() bool { return mesh.inboundConns.Load() == 0 }, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestDirectConsensusMeshRateLimitMalformedAndIdleTimer(t *testing.T) {
+	r := require.New(t)
+	var netErr net.Error
+
+	// 1. Burst of 50 ignored frames is capped by per-connection rate limit before
+	// onMessage, and ignored frames must NOT refresh idleReadTimeout.
+	listenAddr1 := freeTCPAddr(t)
+	var onMsgCalls atomic.Int32
+	mesh1 := newDirectConsensusMesh(listenAddr1, "", []string{"127.0.0.1:1"}, 1<<20, func(_ context.Context, _ string, _ []byte) directFrameStatus {
+		onMsgCalls.Add(1)
+		return directFrameIgnored
+	})
+	mesh1.perConnRate = rate.Limit(5)
+	mesh1.perConnBurst = 5
+	mesh1.idleReadTimeout = 200 * time.Millisecond
+	r.NoError(mesh1.Start(context.Background()))
+	t.Cleanup(func() { _ = mesh1.Stop() })
+
+	c1, err := net.DialTimeout("tcp", listenAddr1, time.Second)
+	r.NoError(err)
+	defer c1.Close()
+	for i := 0; i < 50; i++ {
+		_ = writeFramed(c1, []byte("ignored-vote"))
+	}
+	// Connection must be evicted after idleReadTimeout despite receiving frames.
+	_ = c1.SetReadDeadline(time.Now().Add(time.Second))
+	_, err = c1.Read(make([]byte, 1))
+	r.Error(err)
+	if errors.As(err, &netErr) {
+		r.False(netErr.Timeout(), "connection sending only ignored frames must be closed at idleReadTimeout")
+	}
+	r.LessOrEqual(onMsgCalls.Load(), int32(10), "per-connection rate limit must bound decoding/validation calls")
+
+	// 2. Malformed frame disconnects the peer immediately (well before idleReadTimeout).
+	listenAddr2 := freeTCPAddr(t)
+	mesh2 := newDirectConsensusMesh(listenAddr2, "", []string{"127.0.0.1:1"}, 1<<20, func(_ context.Context, _ string, _ []byte) directFrameStatus {
+		return directFrameMalformed
+	})
+	mesh2.idleReadTimeout = 5 * time.Second
+	r.NoError(mesh2.Start(context.Background()))
+	t.Cleanup(func() { _ = mesh2.Stop() })
+
+	c2, err := net.DialTimeout("tcp", listenAddr2, time.Second)
+	r.NoError(err)
+	defer c2.Close()
+	start := time.Now()
+	r.NoError(writeFramed(c2, []byte("malformed")))
+	_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, err = c2.Read(make([]byte, 1))
+	r.Error(err)
+	if errors.As(err, &netErr) {
+		r.False(netErr.Timeout(), "malformed frame must disconnect immediately")
+	}
+	r.Less(time.Since(start), 500*time.Millisecond)
 }
 
 func TestDirectConsensusMeshPeerRestartResendsFrame(t *testing.T) {
@@ -168,17 +297,20 @@ func TestDirectConsensusMeshPeerRestartResendsFrame(t *testing.T) {
 	var mu sync.Mutex
 	var got []string
 	startRecv := func() *directConsensusMesh {
-		m := newDirectConsensusMesh(recvAddr, []string{sendAddr}, 1<<20, func(_ context.Context, _ string, data []byte) {
+		m := newDirectConsensusMesh(recvAddr, "", []string{sendAddr}, 1<<20, func(_ context.Context, _ string, data []byte) directFrameStatus {
 			mu.Lock()
 			got = append(got, string(data))
 			mu.Unlock()
+			return directFrameValid
 		})
 		r.NoError(m.Start(context.Background()))
 		return m
 	}
 
 	recv1 := startRecv()
-	sender := newDirectConsensusMesh(sendAddr, []string{recvAddr}, 1<<20, func(_ context.Context, _ string, _ []byte) {})
+	sender := newDirectConsensusMesh(sendAddr, "", []string{recvAddr}, 1<<20, func(_ context.Context, _ string, _ []byte) directFrameStatus {
+		return directFrameValid
+	})
 	r.NoError(sender.Start(context.Background()))
 	t.Cleanup(func() { _ = sender.Stop() })
 
@@ -191,7 +323,7 @@ func TestDirectConsensusMeshPeerRestartResendsFrame(t *testing.T) {
 		return len(got) == 1
 	}, 2*time.Second, 5*time.Millisecond)
 
-	// Restart receiver on the same address, wait briefly for EOF detection, then send 1..5.
+	// Restart receiver on the same address, then send 1..5 immediately.
 	r.NoError(recv1.Stop())
 	recv2 := startRecv()
 	t.Cleanup(func() { _ = recv2.Stop() })
@@ -215,43 +347,213 @@ func TestDirectConsensusMeshPeerRestartResendsFrame(t *testing.T) {
 	mu.Unlock()
 }
 
+type failWriteConn struct {
+	net.Conn
+}
+
+func (f *failWriteConn) Write(_ []byte) (int, error) {
+	return 0, errors.New("simulated mid-flight write failure")
+}
+
+func TestDirectConsensusMeshWriteFailureResendsFrame(t *testing.T) {
+	r := require.New(t)
+	var dialCount atomic.Int32
+	received := make(chan string, 1)
+
+	sender := newDirectConsensusMesh("", "", []string{"127.0.0.1:47000"}, 1<<20, func(_ context.Context, _ string, _ []byte) directFrameStatus {
+		return directFrameValid
+	})
+	sender.dialContext = func(_ context.Context, _, _ string) (net.Conn, error) {
+		n := dialCount.Add(1)
+		c1, c2 := net.Pipe()
+		if n == 1 {
+			// Keep server side open so watchOutboundClose does not tear it down
+			// before writeFrame runs; Write fails deterministically to exercise resend.
+			t.Cleanup(func() { _ = c2.Close() })
+			return &failWriteConn{Conn: c1}, nil
+		}
+		go func() {
+			defer c2.Close()
+			var hdr [4]byte
+			if _, err := io.ReadFull(c2, hdr[:]); err != nil {
+				return
+			}
+			sz := int(binary.BigEndian.Uint32(hdr[:]))
+			buf := make([]byte, sz)
+			if _, err := io.ReadFull(c2, buf); err != nil {
+				return
+			}
+			received <- string(buf)
+		}()
+		return c1, nil
+	}
+	r.NoError(sender.Start(context.Background()))
+	t.Cleanup(func() { _ = sender.Stop() })
+
+	r.Eventually(func() bool { return dialCount.Load() == 1 }, time.Second, 5*time.Millisecond)
+
+	sender.Broadcast([]byte("must-arrive"))
+	select {
+	case msg := <-received:
+		r.Equal("must-arrive", msg)
+	case <-time.After(2 * time.Second):
+		r.Fail("expected frame to arrive via reconnect-and-resend")
+	}
+	r.Equal(uint64(1), sender.resendCount.Load(), "write failure must trigger exactly one resend")
+	r.Equal(int32(2), dialCount.Load(), "resend must redial once")
+}
+
 func TestDirectConsensusMeshDNSRefreshRemovesStaleIPs(t *testing.T) {
 	r := require.New(t)
 	var currentIP atomic.Value
 	currentIP.Store("192.0.2.10")
+	var lookups atomic.Int32
 
-	mesh := newDirectConsensusMesh("127.0.0.1:0", []string{"delegate.example:47000"}, 1<<20, func(_ context.Context, _ string, _ []byte) {})
+	listenAddr := freeTCPAddr(t)
+	mesh := newDirectConsensusMesh(listenAddr, "", []string{"delegate.example:47000"}, 1<<20, func(_ context.Context, _ string, _ []byte) directFrameStatus {
+		return directFrameValid
+	})
+	mesh.dnsRefreshInterval = 30 * time.Millisecond
 	mesh.lookupHost = func(_ context.Context, _ string) ([]net.IPAddr, error) {
+		lookups.Add(1)
 		return []net.IPAddr{{IP: net.ParseIP(currentIP.Load().(string))}}, nil
 	}
-	mesh.ctx, mesh.cancel = context.WithCancel(context.Background())
-	defer mesh.cancel()
+	r.NoError(mesh.Start(context.Background()))
+	t.Cleanup(func() { _ = mesh.Stop() })
 
-	mesh.resolveAllowedHosts(context.Background())
 	_, ok := mesh.isAllowedRemote(&net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 1234})
 	r.True(ok)
 
-	// DNS moves to a new IP; refresh must remove the old IP and allow the new one.
-	currentIP.Store("192.0.2.20")
-	mesh.allowMu.Lock()
-	mesh.lastResolve = time.Now().Add(-time.Minute)
-	mesh.allowMu.Unlock()
+	// Unknown IP checks in accept path must NOT synchronously trigger DNS lookups.
+	beforeLookups := lookups.Load()
+	_, okUnknown := mesh.isAllowedRemote(&net.TCPAddr{IP: net.ParseIP("198.51.100.99"), Port: 1234})
+	r.False(okUnknown)
+	r.Equal(beforeLookups, lookups.Load())
 
-	_, okNew := mesh.isAllowedRemote(&net.TCPAddr{IP: net.ParseIP("192.0.2.20"), Port: 1234})
-	r.True(okNew)
-	_, okOld := mesh.isAllowedRemote(&net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 1234})
-	r.False(okOld, "stale DNS IP must be removed after refresh")
+	// DNS moves to a new IP; background refresh removes old IP and allows new one.
+	currentIP.Store("192.0.2.20")
+	r.Eventually(func() bool {
+		_, okNew := mesh.isAllowedRemote(&net.TCPAddr{IP: net.ParseIP("192.0.2.20"), Port: 1234})
+		_, okOld := mesh.isAllowedRemote(&net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 1234})
+		return okNew && !okOld
+	}, 2*time.Second, 15*time.Millisecond, "periodic DNS refresh must allow new IP and remove stale IP")
 }
 
 func TestDirectConsensusMeshDroppedCounter(t *testing.T) {
 	r := require.New(t)
-	mesh := newDirectConsensusMesh("127.0.0.1:0", []string{"192.0.2.1:47000"}, 1<<20, func(_ context.Context, _ string, _ []byte) {})
+	mesh := newDirectConsensusMesh("127.0.0.1:0", "", []string{"192.0.2.1:47000"}, 1<<20, func(_ context.Context, _ string, _ []byte) directFrameStatus {
+		return directFrameValid
+	})
 	// Do not start senderLoop so peer channel fills up.
 	for i := 0; i < _directMeshSendQueue; i++ {
 		r.Zero(mesh.Broadcast([]byte("x")))
 	}
 	r.Equal(1, mesh.Broadcast([]byte("overflow")))
 	r.Equal(uint64(1), mesh.droppedCount.Load())
+
+	// Dial failure in senderLoop also increments droppedCount.
+	unreachable := newDirectConsensusMesh("", "", []string{"127.0.0.1:1"}, 1<<20, func(_ context.Context, _ string, _ []byte) directFrameStatus {
+		return directFrameValid
+	})
+	r.NoError(unreachable.Start(context.Background()))
+	t.Cleanup(func() { _ = unreachable.Stop() })
+	unreachable.Broadcast([]byte("drop-on-dial-fail"))
+	r.Eventually(func() bool {
+		return unreachable.droppedCount.Load() >= 1
+	}, 3*time.Second, 10*time.Millisecond)
+}
+
+func TestAgentBroadcastOutboundVotesOnlyOverDirectMesh(t *testing.T) {
+	r := require.New(t)
+	peerAddr := freeTCPAddr(t)
+	localAddr := freeTCPAddr(t)
+
+	var directMu sync.Mutex
+	var directReceived []*iotextypes.ConsensusMessage
+	peerMesh := newDirectConsensusMesh(peerAddr, "", []string{localAddr}, 1<<20, func(_ context.Context, _ string, data []byte) directFrameStatus {
+		var b iotexrpc.BroadcastMsg
+		if err := proto.Unmarshal(data, &b); err != nil {
+			return directFrameMalformed
+		}
+		var cm iotextypes.ConsensusMessage
+		if err := proto.Unmarshal(b.MsgBody, &cm); err != nil {
+			return directFrameMalformed
+		}
+		directMu.Lock()
+		directReceived = append(directReceived, &cm)
+		directMu.Unlock()
+		return directFrameValid
+	})
+	r.NoError(peerMesh.Start(context.Background()))
+	t.Cleanup(func() { _ = peerMesh.Stop() })
+
+	cfg := DefaultConfig
+	cfg.Host = "127.0.0.1"
+	cfg.Port = 0
+	cfg.DirectConsensusListen = localAddr
+	cfg.DirectConsensusPeers = []string{peerAddr}
+
+	a := NewAgent(
+		cfg,
+		1,
+		hash.ZeroHash256,
+		func(_ proto.Message) (bool, error) { return false, nil },
+		func(_ context.Context, _ uint32, _ string, _ proto.Message) {},
+		nil,
+	)
+	r.NoError(a.Start(context.Background()))
+	t.Cleanup(func() { _ = a.Stop(context.Background()) })
+
+	time.Sleep(150 * time.Millisecond)
+
+	// 1. Block proposal MUST stay on GossipSub and NEVER traverse the direct mesh.
+	proposal := makeConsensusProposalMsg(10)
+	r.NoError(a.BroadcastOutbound(context.Background(), proposal))
+	time.Sleep(100 * time.Millisecond)
+	directMu.Lock()
+	r.Empty(directReceived, "block proposals must never be sent over the direct mesh")
+	directMu.Unlock()
+
+	// 2. Consensus vote MUST route over the direct mesh (and also enqueue to GossipSub).
+	vote := makeConsensusVoteMsg(10)
+	r.NoError(a.BroadcastOutbound(context.Background(), vote))
+	r.Eventually(func() bool {
+		directMu.Lock()
+		defer directMu.Unlock()
+		return len(directReceived) == 1
+	}, 2*time.Second, 5*time.Millisecond)
+
+	directMu.Lock()
+	r.NotNil(directReceived[0].GetVote(), "direct mesh must carry consensus votes")
+	r.Equal(uint64(10), directReceived[0].GetHeight())
+	directMu.Unlock()
+}
+
+func TestAgentDirectConsensusRejectsBlockProposal(t *testing.T) {
+	r := require.New(t)
+	var validateCalls atomic.Int32
+	var dispatchCalls atomic.Int32
+
+	a := NewAgent(
+		DefaultConfig,
+		1,
+		hash.ZeroHash256,
+		func(_ proto.Message) (bool, error) {
+			validateCalls.Add(1)
+			return false, nil
+		},
+		func(_ context.Context, _ uint32, _ string, _ proto.Message) {
+			dispatchCalls.Add(1)
+		},
+		nil,
+	).(*agent)
+	a.directConsensusSeen = newConsensusValidationCache(_directMeshSeenCacheSize, _directMeshValidationTTL)
+
+	proposalWire := marshalConsensusBroadcast(t, makeConsensusProposalMsg(77), "delegate")
+	status := a.handleDirectConsensus(context.Background(), "10.0.0.1:47000", proposalWire)
+	r.Equal(directFrameMalformed, status, "non-vote consensus message on direct mesh must be rejected as malformed")
+	r.Zero(validateCalls.Load())
+	r.Zero(dispatchCalls.Load())
 }
 
 func TestAgentDirectConsensusReplayRelayedOnceAndExpires(t *testing.T) {
@@ -280,7 +582,7 @@ func TestAgentDirectConsensusReplayRelayedOnceAndExpires(t *testing.T) {
 	wire := makeConsensusWire(t, 42, "spoofed-peer")
 
 	// Direct mesh receives and validates once.
-	a.handleDirectConsensus(context.Background(), "10.0.0.1:47000", wire)
+	r.Equal(directFrameValid, a.handleDirectConsensus(context.Background(), "10.0.0.1:47000", wire))
 	r.Equal(int32(1), validateCalls.Load())
 	r.Equal(int32(1), dispatchCalls.Load())
 
@@ -394,21 +696,21 @@ func TestAgentDirectConsensusSenderIdentityBlockAndPanicRecovery(t *testing.T) {
 
 	// 1. Spoofed broadcast.PeerId must never be passed downstream.
 	wire1 := makeConsensusWire(t, 100, "victim-peer-id")
-	a.handleDirectConsensus(context.Background(), "10.0.0.5:55555", wire1)
+	r.Equal(directFrameValid, a.handleDirectConsensus(context.Background(), "10.0.0.5:55555", wire1))
 	r.Equal(int32(1), dispatchCalls.Load())
 	r.Equal("direct:10.0.0.5", gotPeerID)
 
 	// 2. Blocked peer identity is rejected before validation or dispatch.
 	a.BlockPeer("direct:10.0.0.5")
 	wire2 := makeConsensusWire(t, 101, "other-peer")
-	a.handleDirectConsensus(context.Background(), "10.0.0.5:55556", wire2)
+	r.Equal(directFrameMalformed, a.handleDirectConsensus(context.Background(), "10.0.0.5:55556", wire2))
 	r.Equal(int32(1), dispatchCalls.Load())
 
 	// 3. Panic inside validator is recovered without crashing the node.
 	panicOnce.Store(true)
 	wire3 := makeConsensusWire(t, 102, "other-peer")
 	r.NotPanics(func() {
-		a.handleDirectConsensus(context.Background(), "10.0.0.6:55557", wire3)
+		r.Equal(directFrameIgnored, a.handleDirectConsensus(context.Background(), "10.0.0.6:55557", wire3))
 	})
 	r.Equal(int32(1), dispatchCalls.Load())
 }

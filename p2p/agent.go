@@ -31,6 +31,7 @@ import (
 	"github.com/iotexproject/go-pkgs/hash"
 	goproto "github.com/iotexproject/iotex-proto/golang"
 	"github.com/iotexproject/iotex-proto/golang/iotexrpc"
+	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/consensus/scheme"
@@ -151,12 +152,18 @@ type (
 		// that only speak /noise can no longer connect to this node.
 		DisableNoise bool `yaml:"disableNoise"`
 		// DirectConsensusListen is an optional TCP listen address ("host:port")
-		// for 1-hop persistent-stream consensus delivery among active delegates.
-		// Empty by default (disabled).
+		// for 1-hop persistent-stream delivery of consensus votes/endorsements
+		// among active delegates (block proposals remain on GossipSub). Empty by
+		// default (disabled).
+		// Security/rollout: plaintext TCP authenticated only by source IP (an
+		// on-path observer can link a delegate to its IP); firewall this port to
+		// configured peers. Older binaries reject unknown YAML keys on startup,
+		// so upgrade before enabling and remove these keys before downgrading.
 		DirectConsensusListen string `yaml:"directConsensusListen"`
 		// DirectConsensusPeers lists "host:port" endpoints of other delegates'
-		// DirectConsensusListen sockets for 1-hop consensus fanout and inbound
-		// IP allowlisting. Empty by default (disabled).
+		// DirectConsensusListen sockets for 1-hop vote fanout and inbound IP
+		// allowlisting. Empty by default (disabled). Required whenever
+		// DirectConsensusListen is non-empty.
 		DirectConsensusPeers []string `yaml:"directConsensusPeers"`
 	}
 
@@ -446,6 +453,16 @@ func (p *agent) Start(ctx context.Context) (err error) {
 		return p.handleBroadcast(ctx, pid, data)
 	}
 
+	// Initialize the shared vote validation cache before subscribing to
+	// GossipSub so early consensus votes arriving during startup cannot be
+	// delivered twice across GossipSub and the direct mesh.
+	enableDirectMesh := p.cfg.DirectConsensusListen != "" || len(p.cfg.DirectConsensusPeers) > 0
+	if enableDirectMesh {
+		p.directMu.Lock()
+		p.directConsensusSeen = newConsensusValidationCache(_directMeshSeenCacheSize, _directMeshValidationTTL)
+		p.directMu.Unlock()
+	}
+
 	// default topics
 	if err := host.AddBroadcastPubSub(
 		ctx,
@@ -515,15 +532,15 @@ func (p *agent) Start(ctx context.Context) (err error) {
 		return err
 	}
 
-	if p.cfg.DirectConsensusListen != "" || len(p.cfg.DirectConsensusPeers) > 0 {
-		seen := newConsensusValidationCache(_directMeshSeenCacheSize, _directMeshValidationTTL)
+	if enableDirectMesh {
 		mesh := newDirectConsensusMesh(
 			p.cfg.DirectConsensusListen,
+			p.cfg.ExternalHost,
 			p.cfg.DirectConsensusPeers,
 			p.cfg.MaxMessageSize,
-			func(mCtx context.Context, remoteAddr string, data []byte) {
+			func(mCtx context.Context, remoteAddr string, data []byte) directFrameStatus {
 				<-ready
-				p.handleDirectConsensus(mCtx, remoteAddr, data)
+				return p.handleDirectConsensus(mCtx, remoteAddr, data)
 			},
 		)
 		if err = mesh.Start(ctx); err != nil {
@@ -532,7 +549,6 @@ func (p *agent) Start(ctx context.Context) (err error) {
 		asyncCtx, asyncCancel := context.WithCancel(context.Background())
 		asyncCh := make(chan asyncBroadcastItem, 512)
 		p.directMu.Lock()
-		p.directConsensusSeen = seen
 		p.directMesh = mesh
 		p.asyncBroadcastCh = asyncCh
 		p.asyncBroadcastStop = asyncCancel
@@ -547,7 +563,16 @@ func (p *agent) Start(ctx context.Context) (err error) {
 					return
 				case item := <-asyncCh:
 					if bErr := host.Broadcast(asyncCtx, item.topic, item.data); bErr != nil {
+						_p2pMsgCounter.WithLabelValues(
+							"broadcast",
+							msgTypeLabel(iotexrpc.MessageType_CONSENSUS),
+							"out",
+							_failureStr,
+						).Inc()
 						p.qosMetrics.updateSendBroadcast(item.sent, false)
+						log.L().Warn("async consensus gossip broadcast failed",
+							zap.String("topic", item.topic),
+							zap.Error(bErr))
 					} else {
 						p.qosMetrics.updateSendBroadcast(item.sent, true)
 					}
@@ -639,17 +664,16 @@ func (p *agent) BroadcastOutbound(ctx context.Context, msg proto.Message) (err e
 	}
 	t := time.Now()
 	topic := p.messageTopic(msgType)
-	if msgType == iotexrpc.MessageType_CONSENSUS {
+	if msgType == iotexrpc.MessageType_CONSENSUS && isDirectConsensusVote(msg) {
 		p.directMu.RLock()
 		mesh := p.directMesh
 		asyncCh := p.asyncBroadcastCh
 		if mesh != nil {
 			if dropped := mesh.Broadcast(data); dropped > 0 {
-				_p2pMsgCounter.WithLabelValues("direct_consensus", msgTypeLabel(msgType), "out", "dropped").Add(float64(dropped))
 				log.L().Warn("direct consensus mesh dropped queued frames due to slow peers", zap.Int("dropped", dropped))
 			}
-			// Publish to GossipSub asynchronously for non-validator full nodes so
-			// libp2p pubsub backpressure never stalls the single consensus FSM goroutine.
+			// Publish votes to GossipSub asynchronously for non-validator full
+			// nodes so libp2p pubsub backpressure never stalls the consensus FSM.
 			if asyncCh != nil {
 				item := asyncBroadcastItem{topic: topic, data: data, sent: t}
 				select {
@@ -686,6 +710,18 @@ func (p *agent) BroadcastOutbound(ctx context.Context, msg proto.Message) (err e
 
 func isConsensusTopicMsgType(msgType iotexrpc.MessageType) bool {
 	return msgType == iotexrpc.MessageType_CONSENSUS
+}
+
+// isDirectConsensusVote reports whether msg is a RollDPoS consensus vote
+// (endorsement). Block proposals stay on GossipSub so large proposals do not
+// saturate delegate uplinks or delay consensus votes.
+func isDirectConsensusVote(msg proto.Message) bool {
+	cm, ok := msg.(*iotextypes.ConsensusMessage)
+	if !ok || cm == nil {
+		return false
+	}
+	_, isVote := cm.Msg.(*iotextypes.ConsensusMessage_Vote)
+	return isVote
 }
 
 func (p *agent) messageTopic(msgType iotexrpc.MessageType) string {
@@ -853,23 +889,46 @@ func directMeshPeerID(remoteAddr string) (peerID, host string) {
 	return _directPeerIDPrefix + remoteAddr, remoteAddr
 }
 
-// handleDirectConsensus validates and dispatches a CONSENSUS BroadcastMsg
-// received over the 1-hop direct delegate mesh.
-func (p *agent) handleDirectConsensus(ctx context.Context, remoteAddr string, data []byte) {
+// handleDirectConsensus validates and dispatches a consensus vote BroadcastMsg
+// received over the 1-hop direct delegate mesh. Non-vote frames and malformed
+// envelopes return directFrameMalformed so the reader disconnects the peer.
+func (p *agent) handleDirectConsensus(ctx context.Context, remoteAddr string, data []byte) (status directFrameStatus) {
+	status = directFrameIgnored
 	defer func() {
 		if r := recover(); r != nil {
 			log.L().Error("panic recovered in direct consensus handler",
 				zap.Any("panic", r),
 				zap.String("remote", remoteAddr),
 				zap.Stack("stack"))
+			status = directFrameIgnored
 		}
 	}()
 	// Never trust broadcast.PeerId (attacker-controlled payload field); key
 	// downstream identity and block checks on the socket's authenticated remote IP.
 	peerID, remoteHost := directMeshPeerID(remoteAddr)
 	if p.isPeerBlocked(peerID) || p.isPeerBlocked(remoteAddr) || p.isPeerBlocked(remoteHost) {
-		return
+		return directFrameMalformed
 	}
+
+	var broadcast iotexrpc.BroadcastMsg
+	if err := proto.Unmarshal(data, &broadcast); err != nil {
+		return directFrameMalformed
+	}
+	if !validEnvelopeSize(&broadcast, broadcast.Timestamp, len(data), len(broadcast.MsgBody)) {
+		return directFrameMalformed
+	}
+	if broadcast.ChainId != p.chainID || !isConsensusTopicMsgType(broadcast.MsgType) {
+		return directFrameMalformed
+	}
+	pMsg, err := goproto.TypifyRPCMsg(broadcast.MsgType, broadcast.MsgBody)
+	if err != nil {
+		return directFrameMalformed
+	}
+	// Direct mesh carries votes/endorsements only; proposals belong on GossipSub.
+	if !isDirectConsensusVote(pMsg) {
+		return directFrameMalformed
+	}
+
 	msgHash := hash.Hash256b(data)
 	p.directMu.RLock()
 	seen := p.directConsensusSeen
@@ -877,58 +936,38 @@ func (p *agent) handleDirectConsensus(ctx context.Context, remoteAddr string, da
 	if seen != nil {
 		if entry := seen.getIfFresh(msgHash); entry != nil {
 			if !entry.valid {
-				return
+				return directFrameIgnored
 			}
-			var broadcast iotexrpc.BroadcastMsg
-			if err := proto.Unmarshal(data, &broadcast); err != nil {
-				return
+			if entry.claimDispatch() {
+				p.broadcastInboundHandler(ctx, p.chainID, peerID, pMsg)
+				p.qosMetrics.updateRecvBroadcast(time.Now())
 			}
-			pMsg, err := goproto.TypifyRPCMsg(broadcast.MsgType, broadcast.MsgBody)
-			if err != nil {
-				return
-			}
-			if !entry.claimDispatch() {
-				return
-			}
-			p.broadcastInboundHandler(ctx, p.chainID, peerID, pMsg)
-			p.qosMetrics.updateRecvBroadcast(time.Now())
-			return
+			return directFrameValid
 		}
-	}
-
-	var broadcast iotexrpc.BroadcastMsg
-	if err := proto.Unmarshal(data, &broadcast); err != nil {
-		return
-	}
-	if !validEnvelopeSize(&broadcast, broadcast.Timestamp, len(data), len(broadcast.MsgBody)) {
-		return
-	}
-	if broadcast.ChainId != p.chainID || !isConsensusTopicMsgType(broadcast.MsgType) {
-		return
-	}
-	pMsg, err := goproto.TypifyRPCMsg(broadcast.MsgType, broadcast.MsgBody)
-	if err != nil {
-		return
-	}
-
-	if seen != nil {
 		entry := seen.validate(msgHash, func() (bool, error) {
 			if p.validatorBroadcastInbound == nil {
 				return false, nil
 			}
 			return p.validatorBroadcastInbound(pMsg)
 		})
-		if !entry.valid || !entry.claimDispatch() {
-			return
+		if !entry.valid {
+			return directFrameIgnored
 		}
-	} else if p.validatorBroadcastInbound != nil {
+		if entry.claimDispatch() {
+			p.broadcastInboundHandler(ctx, p.chainID, peerID, pMsg)
+			p.qosMetrics.updateRecvBroadcast(time.Now())
+		}
+		return directFrameValid
+	}
+	if p.validatorBroadcastInbound != nil {
 		ignore, err := p.validatorBroadcastInbound(pMsg)
 		if err != nil || ignore {
-			return
+			return directFrameIgnored
 		}
 	}
 	p.broadcastInboundHandler(ctx, p.chainID, peerID, pMsg)
 	p.qosMetrics.updateRecvBroadcast(time.Now())
+	return directFrameValid
 }
 
 // validEnvelopeSize bounds retained unknown fields and total encoded overhead.
@@ -993,7 +1032,7 @@ func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.
 		return pubsub.ValidationIgnore
 	}
 	var ignore bool
-	if isConsensusTopicMsgType(broadcast.MsgType) {
+	if isConsensusTopicMsgType(broadcast.MsgType) && isDirectConsensusVote(pMsg) {
 		p.directMu.RLock()
 		seen := p.directConsensusSeen
 		p.directMu.RUnlock()

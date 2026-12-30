@@ -17,24 +17,37 @@ import (
 
 	"github.com/iotexproject/go-pkgs/cache/lru"
 	"github.com/iotexproject/go-pkgs/hash"
+	"github.com/iotexproject/iotex-proto/golang/iotexrpc"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
+	"golang.org/x/time/rate"
 
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 )
 
 const (
-	_directMeshSendQueue        = 256
-	_directMeshDialTimeout      = 2 * time.Second
-	_directMeshWriteTimeout     = 2 * time.Second
-	_directMeshFrameReadTimeout = 15 * time.Second
-	_directMeshIdleReadTimeout  = 2 * time.Minute
-	_directMeshRetryInterval    = 500 * time.Millisecond
-	_directMeshDNSRefreshMin    = 30 * time.Second
-	_directMeshMinInboundCap    = 64
-	_directMeshMaxPerIPConns    = 4
-	_directMeshSeenCacheSize    = 4096
-	_directMeshValidationTTL    = 2 * time.Minute
+	_directMeshSendQueue          = 256
+	_directMeshMaxFrameSize       = 64 * 1024 // votes/endorsements only; proposals stay on GossipSub
+	_directMeshDialTimeout        = 2 * time.Second
+	_directMeshWriteTimeout       = 2 * time.Second
+	_directMeshFrameReadTimeout   = 15 * time.Second
+	_directMeshIdleReadTimeout    = 2 * time.Minute
+	_directMeshRetryInterval      = 500 * time.Millisecond
+	_directMeshDNSRefreshInterval = 30 * time.Second
+	_directMeshMinInboundCap      = 64
+	_directMeshMaxPerIPConns      = 4
+	_directMeshPerConnRate        = 200
+	_directMeshPerConnBurst       = 512
+	_directMeshSeenCacheSize      = 4096
+	_directMeshValidationTTL      = 30 * time.Second
+)
+
+type directFrameStatus int
+
+const (
+	directFrameValid directFrameStatus = iota
+	directFrameIgnored
+	directFrameMalformed
 )
 
 type directMeshPeer struct {
@@ -167,23 +180,34 @@ func (c *consensusValidationCache) validate(h hash.Hash256, fn func() (ignore bo
 }
 
 // directConsensusMesh maintains persistent TCP_NODELAY links among active
-// consensus delegates so CONSENSUS messages propagate in 1 hop (0.5 RTT)
-// instead of traversing multi-hop GossipSub (D=6) or paying multistream
-// per-message negotiation RTT.
+// consensus delegates so small consensus votes/endorsements propagate in 1 hop
+// (0.5 RTT) instead of traversing multi-hop GossipSub (D=6) or paying
+// multistream per-message negotiation RTT. Block proposals remain on GossipSub
+// so large proposals do not saturate delegate uplinks or delay votes.
 //
-// Every message carried over this mesh is an already-signed consensus
-// BroadcastMsg validated by the exact same ChainID / envelope / signature /
-// dedup checks as GossipSub ingress. Inbound connections require a non-empty
-// peer allowlist and are bounded globally and per remote IP. Non-validator
-// nodes continue receiving consensus messages via GossipSub as usual.
+// Security & rollout notes:
+//   - The transport is plaintext TCP authenticated only by source IP against
+//     the configured peer allowlist; an on-path observer can link a delegate to
+//     its IP. Operators should firewall DirectConsensusListen to peer IPs only.
+//   - Every message carried over this mesh is an already-signed consensus vote
+//     BroadcastMsg validated by the exact same ChainID / envelope / signature /
+//     dedup checks as GossipSub ingress, bounded by _directMeshMaxFrameSize and
+//     a per-connection rate limit before decoding.
+//   - Inbound connections require a non-empty peer allowlist and are bounded
+//     globally and per remote IP. Non-validator nodes continue receiving all
+//     consensus messages via GossipSub as usual.
 type directConsensusMesh struct {
-	listenAddr      string
-	maxMsgSize      int
-	maxInbound      int64
-	maxPerIP        int
-	idleReadTimeout time.Duration
-	onMessage       func(ctx context.Context, remoteAddr string, data []byte)
-	lookupHost      func(ctx context.Context, host string) ([]net.IPAddr, error)
+	listenAddr         string
+	maxMsgSize         int
+	maxInbound         int64
+	maxPerIP           int
+	idleReadTimeout    time.Duration
+	perConnRate        rate.Limit
+	perConnBurst       int
+	dnsRefreshInterval time.Duration
+	onMessage          func(ctx context.Context, remoteAddr string, data []byte) directFrameStatus
+	lookupHost         func(ctx context.Context, host string) ([]net.IPAddr, error)
+	dialContext        func(ctx context.Context, network, addr string) (net.Conn, error)
 
 	peers    []*directMeshPeer
 	listener net.Listener
@@ -193,12 +217,12 @@ type directConsensusMesh struct {
 	hostAllowedIPs   map[string][]string
 	allowedIPs       map[string]struct{}
 	allowedHosts     []string
-	lastResolve      time.Time
 
 	ipMu         sync.Mutex
 	inboundByIP  map[string]int
 	inboundConns atomic.Int64
 	droppedCount atomic.Uint64
+	resendCount  atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -207,12 +231,19 @@ type directConsensusMesh struct {
 
 func newDirectConsensusMesh(
 	listenAddr string,
+	externalHost string,
 	peerAddrs []string,
 	maxMsgSize int,
-	onMessage func(ctx context.Context, remoteAddr string, data []byte),
+	onMessage func(ctx context.Context, remoteAddr string, data []byte) directFrameStatus,
 ) *directConsensusMesh {
-	if maxMsgSize <= 0 {
-		maxMsgSize = 12 * 1024 * 1024
+	if maxMsgSize <= 0 || maxMsgSize > _directMeshMaxFrameSize {
+		maxMsgSize = _directMeshMaxFrameSize
+	}
+	selfExternalAddr := ""
+	if externalHost != "" && listenAddr != "" {
+		if _, port, err := net.SplitHostPort(listenAddr); err == nil && port != "" {
+			selfExternalAddr = net.JoinHostPort(externalHost, port)
+		}
 	}
 	seen := make(map[string]struct{}, len(peerAddrs))
 	peers := make([]*directMeshPeer, 0, len(peerAddrs))
@@ -222,7 +253,7 @@ func newDirectConsensusMesh(
 	var allowedHosts []string
 
 	for _, addr := range peerAddrs {
-		if addr == "" || addr == listenAddr {
+		if addr == "" || addr == listenAddr || (selfExternalAddr != "" && addr == selfExternalAddr) {
 			continue
 		}
 		if _, ok := seen[addr]; ok {
@@ -249,19 +280,22 @@ func newDirectConsensusMesh(
 		maxInbound = _directMeshMinInboundCap
 	}
 	return &directConsensusMesh{
-		listenAddr:       listenAddr,
-		maxMsgSize:       maxMsgSize,
-		maxInbound:       maxInbound,
-		maxPerIP:         _directMeshMaxPerIPConns,
-		idleReadTimeout:  _directMeshIdleReadTimeout,
-		onMessage:        onMessage,
-		lookupHost:       net.DefaultResolver.LookupIPAddr,
-		peers:            peers,
-		staticAllowedIPs: staticAllowedIPs,
-		hostAllowedIPs:   make(map[string][]string, len(allowedHosts)),
-		allowedIPs:       allowedIPs,
-		allowedHosts:     allowedHosts,
-		inboundByIP:      make(map[string]int),
+		listenAddr:         listenAddr,
+		maxMsgSize:         maxMsgSize,
+		maxInbound:         maxInbound,
+		maxPerIP:           _directMeshMaxPerIPConns,
+		idleReadTimeout:    _directMeshIdleReadTimeout,
+		perConnRate:        rate.Limit(_directMeshPerConnRate),
+		perConnBurst:       _directMeshPerConnBurst,
+		dnsRefreshInterval: _directMeshDNSRefreshInterval,
+		onMessage:          onMessage,
+		lookupHost:         net.DefaultResolver.LookupIPAddr,
+		peers:              peers,
+		staticAllowedIPs:   staticAllowedIPs,
+		hostAllowedIPs:     make(map[string][]string, len(allowedHosts)),
+		allowedIPs:         allowedIPs,
+		allowedHosts:       allowedHosts,
+		inboundByIP:        make(map[string]int),
 	}
 }
 
@@ -281,6 +315,10 @@ func (m *directConsensusMesh) Start(parentCtx context.Context) error {
 		m.listener = ln
 		m.wg.Add(1)
 		go m.acceptLoop()
+	}
+	if len(m.allowedHosts) > 0 && m.dnsRefreshInterval > 0 {
+		m.wg.Add(1)
+		go m.dnsRefreshLoop()
 	}
 	for _, p := range m.peers {
 		peer := p
@@ -302,6 +340,20 @@ func (m *directConsensusMesh) Stop() error {
 	}
 	m.wg.Wait()
 	return nil
+}
+
+func (m *directConsensusMesh) dnsRefreshLoop() {
+	defer m.wg.Done()
+	ticker := time.NewTicker(m.dnsRefreshInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.ctx.Done():
+			return
+		case <-ticker.C:
+			m.resolveAllowedHosts(m.ctx)
+		}
+	}
 }
 
 func (m *directConsensusMesh) resolveAllowedHosts(ctx context.Context) {
@@ -338,7 +390,6 @@ func (m *directConsensusMesh) resolveAllowedHosts(ctx context.Context) {
 		}
 	}
 	m.allowedIPs = rebuilt
-	m.lastResolve = time.Now()
 	m.allowMu.Unlock()
 }
 
@@ -357,17 +408,6 @@ func (m *directConsensusMesh) isAllowedRemote(remoteAddr net.Addr) (string, bool
 	ipStr := ip.String()
 	m.allowMu.RLock()
 	_, ok := m.allowedIPs[ipStr]
-	needRefresh := !ok && len(m.allowedHosts) > 0 && time.Since(m.lastResolve) >= _directMeshDNSRefreshMin
-	m.allowMu.RUnlock()
-	if ok {
-		return ipStr, true
-	}
-	if !needRefresh {
-		return ipStr, false
-	}
-	m.resolveAllowedHosts(m.ctx)
-	m.allowMu.RLock()
-	_, ok = m.allowedIPs[ipStr]
 	m.allowMu.RUnlock()
 	return ipStr, ok
 }
@@ -399,9 +439,22 @@ func (m *directConsensusMesh) releaseInboundSlot(ip string) {
 	m.inboundConns.Add(-1)
 }
 
-// Broadcast fans out raw BroadcastMsg bytes non-blockingly to every configured
-// direct consensus peer. Slow or offline peers drop their oldest queued frame
-// (logged and counted) rather than stalling the caller.
+func (m *directConsensusMesh) recordDrop(peerAddr, reason string) {
+	m.droppedCount.Add(1)
+	_p2pMsgCounter.WithLabelValues(
+		"direct_consensus",
+		msgTypeLabel(iotexrpc.MessageType_CONSENSUS),
+		"out",
+		"dropped",
+	).Inc()
+	log.L().Debug("direct consensus mesh dropped frame",
+		zap.String("peer", peerAddr),
+		zap.String("reason", reason))
+}
+
+// Broadcast fans out raw vote BroadcastMsg bytes non-blockingly to every
+// configured direct consensus peer. Slow or offline peers drop their oldest
+// queued frame (logged and counted) rather than stalling the caller.
 func (m *directConsensusMesh) Broadcast(data []byte) (dropped int) {
 	if m == nil || len(m.peers) == 0 {
 		return 0
@@ -411,9 +464,7 @@ func (m *directConsensusMesh) Broadcast(data []byte) (dropped int) {
 		case p.ch <- data:
 		default:
 			dropped++
-			m.droppedCount.Add(1)
-			log.L().Debug("direct consensus mesh peer queue full, dropping oldest frame",
-				zap.String("peer", p.addr))
+			m.recordDrop(p.addr, "queue_full")
 			select {
 			case <-p.ch:
 			default:
@@ -479,12 +530,24 @@ func (m *directConsensusMesh) readLoop(conn net.Conn, remoteIP string) {
 		}
 	}()
 
+	var limiter *rate.Limiter
+	if m.perConnRate > 0 && m.perConnBurst > 0 {
+		limiter = rate.NewLimiter(m.perConnRate, m.perConnBurst)
+	}
+
 	r := bufio.NewReaderSize(conn, 64*1024)
 	remote := conn.RemoteAddr().String()
 	var lenBuf [4]byte
+	var idleDeadline time.Time
+	if m.idleReadTimeout > 0 {
+		idleDeadline = time.Now().Add(m.idleReadTimeout)
+	}
 	for {
 		if m.idleReadTimeout > 0 {
-			_ = conn.SetReadDeadline(time.Now().Add(m.idleReadTimeout))
+			if !time.Now().Before(idleDeadline) {
+				return
+			}
+			_ = conn.SetReadDeadline(idleDeadline)
 		} else {
 			_ = conn.SetReadDeadline(time.Time{})
 		}
@@ -495,12 +558,31 @@ func (m *directConsensusMesh) readLoop(conn net.Conn, remoteIP string) {
 		if n <= 0 || n > m.maxMsgSize {
 			return
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(_directMeshFrameReadTimeout))
+		frameDeadline := time.Now().Add(_directMeshFrameReadTimeout)
+		if m.idleReadTimeout > 0 && idleDeadline.Before(frameDeadline) {
+			frameDeadline = idleDeadline
+		}
+		_ = conn.SetReadDeadline(frameDeadline)
 		payload := make([]byte, n)
 		if _, err := io.ReadFull(r, payload); err != nil {
 			return
 		}
-		m.onMessage(m.ctx, remote, payload)
+		// Enforce per-connection rate limit before protobuf decoding and
+		// signature verification; rate-limited frames do not extend idleDeadline.
+		if limiter != nil && !limiter.Allow() {
+			continue
+		}
+		switch m.onMessage(m.ctx, remote, payload) {
+		case directFrameValid:
+			if m.idleReadTimeout > 0 {
+				idleDeadline = time.Now().Add(m.idleReadTimeout)
+			}
+		case directFrameMalformed:
+			return
+		case directFrameIgnored:
+			// Keep connection open (e.g. duplicate/stale vote), but do not
+			// refresh idleDeadline so invalid floods cannot hold slots.
+		}
 	}
 }
 
@@ -541,8 +623,16 @@ func (m *directConsensusMesh) senderLoop(p *directMeshPeer) {
 	}
 
 	dial := func() bool {
-		dialer := net.Dialer{Timeout: _directMeshDialTimeout, LocalAddr: localAddr}
-		c, err := dialer.DialContext(m.ctx, "tcp", p.addr)
+		var (
+			c   net.Conn
+			err error
+		)
+		if m.dialContext != nil {
+			c, err = m.dialContext(m.ctx, "tcp", p.addr)
+		} else {
+			dialer := net.Dialer{Timeout: _directMeshDialTimeout, LocalAddr: localAddr}
+			c, err = dialer.DialContext(m.ctx, "tcp", p.addr)
+		}
 		if err != nil {
 			return false
 		}
@@ -581,16 +671,28 @@ func (m *directConsensusMesh) senderLoop(p *directMeshPeer) {
 				dial()
 			}
 		case data := <-p.ch:
+			if connClosed != nil {
+				select {
+				case <-connClosed:
+					closeConn()
+				default:
+				}
+			}
 			if conn == nil && !dial() {
+				m.recordDrop(p.addr, "dial_failed")
 				continue
 			}
 			if err := writeFrame(data); err != nil {
 				// Peer may have restarted mid-flight; reconnect and resend once.
 				closeConn()
-				if dial() {
-					if rErr := writeFrame(data); rErr != nil {
-						closeConn()
-					}
+				m.resendCount.Add(1)
+				if !dial() {
+					m.recordDrop(p.addr, "resend_dial_failed")
+					continue
+				}
+				if rErr := writeFrame(data); rErr != nil {
+					closeConn()
+					m.recordDrop(p.addr, "resend_failed")
 				}
 			}
 		}
