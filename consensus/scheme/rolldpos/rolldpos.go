@@ -86,14 +86,6 @@ type (
 		// this node computed for it. Off by default. It is endorsement policy
 		// only: block validation, commit and block sync are unchanged.
 		RefuseLogsBloomMismatch bool `yaml:"refuseLogsBloomMismatch"`
-		// FastConsensusWAL selects a compact append-only WAL (fdatasync) for
-		// consensus safety records instead of multi-fsync BoltDB B-tree writes.
-		// Off by default for staged delegate rollout; forkless node-local setting.
-		// Safe downgrade order (older binaries reject unknown YAML keys):
-		//   1. Set fastConsensusWAL: false and start the new binary once so it
-		//      migrates safety records back into BoltDB and archives the WAL.
-		//   2. Stop the node, remove fastConsensusWAL from config, then downgrade.
-		FastConsensusWAL bool `yaml:"fastConsensusWAL"`
 	}
 )
 
@@ -114,8 +106,6 @@ var DefaultConfig = Config{
 	EnforceRoundLock:  true,
 	// RefuseLogsBloomMismatch is off by default
 	RefuseLogsBloomMismatch: false,
-	// FastConsensusWAL is opt-in by default for staged delegate rollout
-	FastConsensusWAL: false,
 }
 
 // RollDPoS is Roll-DPoS consensus main entrance
@@ -453,7 +443,6 @@ func (b *Builder) Build() (*RollDPoS, error) {
 		WithRoundLockEnforcement(b.cfg.Consensus.EnforceRoundLock),
 		WithLogsBloomCheck(b.cfg.Consensus.RefuseLogsBloomMismatch, b.cfg.Genesis.Blockchain),
 		WithStartupAbstention(true),
-		WithFastConsensusWAL(b.cfg.Consensus.FastConsensusWAL),
 	}
 	// Premint forks a previous workingset to mint a block ahead of the committed chain tip.
 	// That path needs ws.store.KVStore(), which is nil when a secondary erigon store is wired

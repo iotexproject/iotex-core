@@ -112,8 +112,6 @@ type (
 		// startupAbstention makes a producer that cannot tell what it signed
 		// before this start sit out the first rounds of the height it starts in
 		startupAbstention bool
-		fastConsensusWAL  bool
-		consensusDBConfig db.Config
 		// abstainHeight and abstainRound bound where this node does not sign:
 		// rounds up to abstainRound at abstainHeight; abstainHeight 0 is none
 		abstainHeight uint64
@@ -198,14 +196,6 @@ func WithStartupAbstention(enabled bool) Option {
 	}
 }
 
-// WithFastConsensusWAL selects the append-only safety WAL over legacy BoltDB
-// for consensus safety persistence (forkless node-local optimization).
-func WithFastConsensusWAL(enabled bool) Option {
-	return func(ctx *rollDPoSCtx) {
-		ctx.fastConsensusWAL = enabled
-	}
-}
-
 // NewRollDPoSCtx returns a context of RollDPoSCtx
 func NewRollDPoSCtx(
 	cfg consensusfsm.ConsensusConfig,
@@ -249,6 +239,10 @@ func NewRollDPoSCtx(
 			cfg.BlockInterval(0),
 		)
 	}
+	var eManagerDB db.KVStore
+	if len(consensusDBConfig.DbPath) > 0 {
+		eManagerDB = db.NewBoltDB(consensusDBConfig)
+	}
 	roundCalc := &roundCalculator{
 		delegatesByEpochFunc: delegatesByEpochFunc,
 		proposersByEpochFunc: proposersByEpochFunc,
@@ -274,18 +268,11 @@ func NewRollDPoSCtx(
 		broadcastHandler:  broadcastHandler,
 		clock:             clock,
 		roundCalc:         roundCalc,
+		eManagerDB:        eManagerDB,
 		toleratedOvertime: toleratedOvertime,
-		consensusDBConfig: consensusDBConfig,
 	}
 	for _, opt := range opts {
 		opt(ctx)
-	}
-	if len(consensusDBConfig.DbPath) > 0 {
-		if ctx.fastConsensusWAL {
-			ctx.eManagerDB = newConsensusSafetyWAL(consensusDBConfig)
-		} else {
-			ctx.eManagerDB = db.NewBoltDB(consensusDBConfig)
-		}
 	}
 	return ctx, nil
 }
@@ -306,11 +293,6 @@ func (ctx *rollDPoSCtx) Start(c context.Context) (err error) {
 	}
 	var eManager *endorsementManager
 	if ctx.eManagerDB != nil {
-		if !ctx.fastConsensusWAL && len(ctx.consensusDBConfig.DbPath) > 0 {
-			if err := migrateWALToBoltDB(c, ctx.consensusDBConfig); err != nil {
-				return errors.Wrap(err, "Error when migrating consensus WAL back to BoltDB")
-			}
-		}
 		if err := ctx.eManagerDB.Start(c); err != nil {
 			return errors.Wrap(err, "Error when starting the collectionDB")
 		}
