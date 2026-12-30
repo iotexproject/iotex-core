@@ -90,8 +90,8 @@ const (
 
 	// _maxBlockFirstPassFailedPrefixGas bounds actual failed-prefix EVM gas
 	// (including parent-state replay gas) consumed during Pass 1 of block
-	// building. Once exhausted, only entities with a prior successful FrameTx
-	// inclusion in this block continue executing; unproven entities are skipped
+	// building. Once exhausted, only senders with a prior successful FrameTx
+	// inclusion in this block continue executing; unproven senders are skipped
 	// for the remainder of the block.
 	_maxBlockFirstPassFailedPrefixGas = uint64(4_000_000)
 
@@ -1267,7 +1267,7 @@ func (ws *workingSet) pickAndRunActions(
 		var (
 			failedSenders             = make(map[string]bool)
 			skippedFramePayers        = make(map[string]bool)
-			succeededFrameEntities    = make(map[string]bool)
+			succeededFrameSenders     = make(map[string]bool)
 			totalFailedFramePrefixGas uint64
 			demotedPending            = make(map[string][]*action.SealedEnvelope)
 			hitDeadline               bool
@@ -1353,8 +1353,7 @@ func (ws *workingSet) pickAndRunActions(
 						continue
 					}
 					if !inCooldownPass && totalFailedFramePrefixGas >= _maxBlockFirstPassFailedPrefixGas {
-						established := (senderStr != "" && succeededFrameEntities[senderStr]) ||
-							(payerStr != "" && succeededFrameEntities[payerStr])
+						established := senderStr != "" && succeededFrameSenders[senderStr]
 						if !established {
 							countMintSkip("frametx_fail_budget", nextAction)
 							actionIterator.SkipAccount(sender)
@@ -1432,8 +1431,10 @@ func (ws *workingSet) pickAndRunActions(
 						}
 						// Always skip a failing payer for the remainder of the current
 						// block, even when parent-state replay attributes cross-block
-						// strikes/cooldown to the sender.
-						if (blamePayer || payerFrameFailed) && thirdPartyPayer != nil {
+						// strikes/cooldown to the sender. Once the Pass-1 failed-prefix
+						// gas budget is exhausted, any failing sponsored tx also skips
+						// its payer for the remainder of the block.
+						if thirdPartyPayer != nil && (blamePayer || payerFrameFailed || totalFailedFramePrefixGas >= _maxBlockFirstPassFailedPrefixGas) {
 							skippedFramePayers[thirdPartyPayer.String()] = true
 						}
 					} else {
@@ -1456,13 +1457,7 @@ func (ws *workingSet) pickAndRunActions(
 				}
 				if isFrameTx {
 					if sender := nextAction.SenderAddress(); sender != nil {
-						succeededFrameEntities[sender.String()] = true
-					}
-					if receipt.Payer != "" {
-						succeededFrameEntities[receipt.Payer] = true
-					}
-					if thirdPartyPayer := resolveMintFrameTxThirdPartyPayer(nextAction, lookupPayerFn); thirdPartyPayer != nil {
-						succeededFrameEntities[thirdPartyPayer.String()] = true
+						succeededFrameSenders[sender.String()] = true
 					}
 				}
 				blkCtx.GasLimit = deductBlockGas(fCtx, blkCtx.GasLimit, receipt.GasConsumed)

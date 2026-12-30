@@ -383,13 +383,18 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 	}
 	if blkCtx.BlockTimeStamp.IsZero() {
 		interval := v.blockInterval(g, blkCtx.BlockHeight)
+		// Add one consensus interval of late-block inclusion headroom on top of
+		// the projected next block (tip + 2 * consensusInterval, i.e. tip + 5 s
+		// post-Wake = 2.5 s block interval + 2.5 s headroom) so FrameTxExpiryVerifier
+		// rejects near-expiring transactions that would pass admission and fail
+		// at block build.
 		if v.getTipTime != nil {
 			if tipTime := v.getTipTime(); !tipTime.IsZero() {
-				blkCtx.BlockTimeStamp = tipTime.Add(interval)
+				blkCtx.BlockTimeStamp = tipTime.Add(2 * interval)
 			}
 		}
 		if blkCtx.BlockTimeStamp.IsZero() {
-			blkCtx.BlockTimeStamp = time.Unix(g.Timestamp, 0).Add(time.Duration(blkCtx.BlockHeight) * interval)
+			blkCtx.BlockTimeStamp = time.Unix(g.Timestamp, 0).Add(time.Duration(blkCtx.BlockHeight+1) * interval)
 		}
 	}
 	if blkCtx.GasLimit == 0 {

@@ -684,3 +684,44 @@ func TestFrameTxGossip_Round7_NonceWindowActualGasAndReplacement(t *testing.T) {
 	r.False(v.shouldIgnore("peer-replace", plus5Pct), "+5% fee-cap replacement must be accepted in gossip")
 	r.Equal(int32(21), evalCalls.Load())
 }
+
+// TestFrameTxGossip_TimeoutChargesGasWithoutFailurePenalty verifies that
+// repeated admission timeouts from a single peer deduct declared prefix gas
+// from both the per-peer and global gas limiters so the peer is cleanly
+// throttled instead of running unboundedly, while its failure budget remains
+// completely untouched.
+func TestFrameTxGossip_TimeoutChargesGasWithoutFailurePenalty(t *testing.T) {
+	r := require.New(t)
+	senderEth := common.HexToAddress("0x8888888888888888888888888888888888888888")
+
+	var evalCalls atomic.Int32
+	v := newFrameTxGossipValidator(1, 4689, func(*action.SealedEnvelope) error {
+		evalCalls.Add(1)
+		return action.ErrFrameTxAdmissionTimeout
+	})
+	v.validateWithGas = func(*action.SealedEnvelope) (uint64, error) {
+		evalCalls.Add(1)
+		return 0, action.ErrFrameTxAdmissionTimeout
+	}
+
+	const peer = "timeout-peer"
+	const declaredGas = uint64(1_500_000)
+	// Peer gas burst is 12,000,000 (8 * 1,500,000). Sending 20 timing-out txs
+	// back-to-back must throttle once the 12M burst is drained rather than
+	// executing all 20!
+	for i := uint64(0); i < 20; i++ {
+		pb := makeCustomGossipFrameTxPB(t, 1, senderEth, i, declaredGas, 1_000_000, 1_000, nil)
+		r.True(v.shouldIgnore(peer, pb))
+	}
+	// With 12M burst and 1.5M declared gas each, at most 8-9 calls can run before
+	// peer gas limiter throttles the rest.
+	r.LessOrEqual(int(evalCalls.Load()), 10, "repeated timeouts must be throttled by peer gas limiter")
+	r.GreaterOrEqual(int(evalCalls.Load()), 8, "sanity check: initial 12M peer burst allows 8 x 1.5M prefix checks")
+
+	// Peer failure budget must remain completely untouched!
+	r.Equal(_frameTxGossipPeerFailBurst, v.peerFailLimiter.Remainings(peer),
+		"timeouts must not debit per-peer failure budget")
+	r.True(v.canRunPrefixCheck(peer), "peer failure gate must remain open after timeouts")
+	r.Less(v.globalGasLimiter.Tokens(), float64(_frameTxGossipGlobalGasBurst-8*declaredGas)+float64(_frameTxGossipGlobalGasRate),
+		"timeouts must also charge global gas limiter")
+}

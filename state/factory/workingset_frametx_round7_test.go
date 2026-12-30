@@ -312,3 +312,212 @@ func TestRound7_P1_2_FirstPassBudgetReplayGasAndAlwaysSkipFailingPayer(t *testin
 	}
 	r.Equal(0, blk3Counts[pmS2Io.String()], "failing payer must ALWAYS be skipped for rest of block even when replay attributes strikes to sender")
 }
+
+// round7CountReplayActPool wraps actpool.ActPool and counts how many failing
+// FrameTxs actually executed and triggered failure reporting.
+type round7CountReplayActPool struct {
+	actpool.ActPool
+	replayGas    uint64
+	failureCalls int
+}
+
+func (p *round7CountReplayActPool) FrameTxPayer(act *action.SealedEnvelope) address.Address {
+	if p2, ok := p.ActPool.(interface {
+		FrameTxPayer(*action.SealedEnvelope) address.Address
+	}); ok {
+		return p2.FrameTxPayer(act)
+	}
+	return nil
+}
+
+func (p *round7CountReplayActPool) ReportFrameTxMintFailureWithCauseAndGas(
+	act *action.SealedEnvelope,
+	height uint64,
+	cause error,
+	skippedSlot bool,
+) (bool, uint64) {
+	p.failureCalls++
+	p.ActPool.DeleteAction(act.SenderAddress())
+	return false, p.replayGas
+}
+
+// TestRound7_EstablishedSenderOnlyAndPayerSkipAfterBudget verifies that:
+//  1. A payer having a prior successful FrameTx inclusion in the current block
+//     does NOT exempt arbitrary new senders sponsored by that payer once the
+//     4M Pass-1 failed-prefix gas budget is reached.
+//  2. With 4 payers each succeeding 1 tx and then each sponsoring 15 failing
+//     senders (60 failing txs total), execution stops once the 4M budget is
+//     reached rather than executing all 60 failing txs.
+func TestRound7_EstablishedSenderOnlyAndPayerSkipAfterBudget(t *testing.T) {
+	r := require.New(t)
+	rich := new(big.Int).Mul(big.NewInt(1_000), big.NewInt(1e18))
+
+	// Sender contract that burns ~1.17M actual gas when calldata != empty, then REVERTs;
+	// approves execution when calldata == empty.
+	senderBurnOrApproveExec := []byte{
+		byte(vm.CALLDATASIZE),
+		byte(vm.ISZERO),
+		byte(vm.PUSH1), 0x16,
+		byte(vm.JUMPI),
+		byte(vm.PUSH2), 0xaf, 0xc8, // 45,000 * 26 ~= 1.17M actual gas
+		byte(vm.JUMPDEST),
+		byte(vm.PUSH1), 0x01,
+		byte(vm.SWAP1),
+		byte(vm.SUB),
+		byte(vm.DUP1),
+		byte(vm.PUSH1), 0x08,
+		byte(vm.JUMPI),
+		byte(vm.POP),
+		byte(vm.PUSH0),
+		byte(vm.PUSH0),
+		byte(vm.REVERT),
+		byte(vm.STOP),
+		byte(vm.JUMPDEST),
+		byte(vm.PUSH1), byte(types.ApproveExecution),
+		byte(vm.PUSH0),
+		byte(vm.PUSH0),
+		byte(vm.APPROVE),
+	}
+	approvePayOnly := []byte{
+		byte(vm.PUSH1), byte(types.ApprovePayment),
+		byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.APPROVE),
+	}
+
+	const (
+		numPayers         = 4
+		failSendersPerPay = 15
+	)
+	accounts := make(map[common.Address]struct {
+		code []byte
+		bal  *big.Int
+	})
+	payers := make([]common.Address, numPayers)
+	initSenders := make([]common.Address, numPayers)
+	failSenders := make([][]common.Address, numPayers)
+
+	for p := 0; p < numPayers; p++ {
+		payers[p] = common.HexToAddress("0x000000000000000000000000000000000000e100")
+		payers[p][19] = byte(p + 1)
+		accounts[payers[p]] = struct {
+			code []byte
+			bal  *big.Int
+		}{code: approvePayOnly, bal: rich}
+
+		initSenders[p] = common.HexToAddress("0x000000000000000000000000000000000000e200")
+		initSenders[p][19] = byte(p + 1)
+		accounts[initSenders[p]] = struct {
+			code []byte
+			bal  *big.Int
+		}{code: senderBurnOrApproveExec, bal: rich}
+
+		failSenders[p] = make([]common.Address, failSendersPerPay)
+		for s := 0; s < failSendersPerPay; s++ {
+			addr := common.HexToAddress("0x000000000000000000000000000000000000e300")
+			addr[18] = byte(0xe3 + p)
+			addr[19] = byte(s + 1)
+			failSenders[p][s] = addr
+			accounts[addr] = struct {
+				code []byte
+				bal  *big.Int
+			}{code: senderBurnOrApproveExec, bal: rich}
+		}
+	}
+
+	h := newRound5MintHarness(t, 25_000_000, accounts)
+	ctx := context.Background()
+
+	makeSenderFailSponsoredTx := func(sender, payer common.Address, nonce uint64, senderVerifyGas uint64, tipGwei int64, senderData []byte) *action.SealedEnvelope {
+		tip := new(big.Int).Mul(big.NewInt(tipGwei), big.NewInt(1_000_000_000))
+		gasPrice := new(big.Int).Add(big.NewInt(action.InitialBaseFee*4), tip)
+		maxFee := new(big.Int).Mul(gasPrice, new(big.Int).SetUint64(senderVerifyGas+120_000))
+		pCopy := payer
+		ftx := types.NewTx(&types.FrameTx{
+			ChainID: uint256.NewInt(4689),
+			Nonce:   nonce,
+			Sender:  sender,
+			Fees: types.Fees{
+				MaxFee:               uint256.MustFromBig(maxFee),
+				MaxPriorityFeePerGas: uint256.MustFromBig(tip),
+			},
+			Frames: []types.Frame{
+				{
+					Mode:      types.ModeVerify,
+					Flags:     types.ApproveExecution,
+					GasLimits: types.Limits{Execution: senderVerifyGas},
+					Value:     new(uint256.Int),
+					Data:      senderData,
+				},
+				{
+					Mode:      types.ModeVerify,
+					Target:    &pCopy,
+					Flags:     types.ApprovePayment,
+					GasLimits: types.Limits{Execution: 60_000},
+					Value:     new(uint256.Int),
+				},
+			},
+		})
+		selp, err := action.NewFrameTxSealedEnvelope(1, 4689, ftx)
+		r.NoError(err)
+		return selp
+	}
+
+	// Each of the 4 payers first succeeds 1 sponsored tx at highest tip.
+	for p := 0; p < numPayers; p++ {
+		r.NoError(h.ap.Add(ctx, makeSenderFailSponsoredTx(initSenders[p], payers[p], 1, 60_000, 50_000-int64(p), nil)))
+	}
+	// Then each payer sponsors 15 failing senders (60 failing txs total).
+	for p := 0; p < numPayers; p++ {
+		for s := 0; s < failSendersPerPay; s++ {
+			tip := int64(10_000 - p*100 - s)
+			r.NoError(h.ap.Add(ctx, makeSenderFailSponsoredTx(failSenders[p][s], payers[p], 1, 1_400_000, tip, []byte{0x01})))
+		}
+	}
+
+	nextHeight := h.tip.Height + 1
+	nextTS := h.tip.Timestamp.Add(5 * time.Second)
+	baseFee := protocol.CalcBaseFee(h.cfg.Genesis.Blockchain, &h.tip)
+	mintCtx := protocol.WithRegistry(
+		protocol.WithFeatureWithHeightCtx(
+			protocol.WithFeatureCtx(
+				protocol.WithBlockCtx(
+					protocol.WithBlockchainCtx(
+						genesis.WithGenesisContext(ctx, h.cfg.Genesis),
+						protocol.BlockchainCtx{
+							ChainID:      1,
+							EvmNetworkID: 4689,
+							Tip:          h.tip,
+							GetBlockHash: func(uint64) (hash.Hash256, error) { return h.tip.Hash, nil },
+							GetBlockTime: func(uint64) (time.Time, error) { return nextTS, nil },
+						},
+					),
+					protocol.BlockCtx{
+						BlockHeight:    nextHeight,
+						BlockTimeStamp: nextTS,
+						Producer:       identityset.Address(h.producer),
+						GasLimit:       h.cfg.Genesis.BlockGasLimitByHeight(nextHeight),
+						BaseFee:        baseFee,
+					},
+				),
+			),
+		),
+		h.sf.(*stateDB).registry,
+	)
+
+	countingAP := &round7CountReplayActPool{ActPool: h.ap, replayGas: 0}
+	blk, err := h.sf.Mint(mintCtx, countingAP, identityset.PrivateKey(h.producer))
+	r.NoError(err)
+	r.NoError(h.sf.Validate(mintCtx, blk))
+
+	// All 4 initial valid sponsored txs succeed.
+	frameIncluded := 0
+	for _, a := range blk.Actions {
+		if a.TxType() == action.FrameTxType {
+			frameIncluded++
+		}
+	}
+	r.Equal(numPayers, frameIncluded, "all 4 initial valid sponsored txs must be included")
+	// Execution MUST stop once the 4M failed-prefix gas budget is reached (~4 failing txs at ~1.17M each),
+	// NOT execute all 60 failing txs across the 4 payers!
+	r.LessOrEqual(countingAP.failureCalls, 5, "prior payer success must NOT exempt new failing senders from the 4M failed-prefix gas budget")
+	r.GreaterOrEqual(countingAP.failureCalls, 3, "sanity check: at least 3 failing txs (~1.17M each) needed to reach 4M budget")
+}

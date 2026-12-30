@@ -487,7 +487,14 @@ func (v *frameTxGossipValidator) validateOneFrameTx(forwardingPeer string, pb *i
 			return txHash, true, frameGossipAlreadySeen
 		}
 		if isFrameGossipTimeoutErr(err) {
-			// Item H: local admission timeout must NOT penalize forwarding peer.
+			// Local admission timeout must NOT debit the peer/global failure
+			// budget, but still deducts declared prefix gas (capped at
+			// _frameTxGossipMaxPrefixGas) from both peer and global gas
+			// limiters so repeated timeouts from one peer are bounded.
+			if peerKey != "local" {
+				v.consumePeerGas(peerKey, costGas)
+				consumeLimiterGas(v.globalGasLimiter, costGas)
+			}
 			return txHash, true, frameGossipOverQuota
 		}
 		if isFrameGossipOverQuotaErr(err) {

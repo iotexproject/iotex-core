@@ -212,9 +212,10 @@ func TestRealFrameTxAdmissionValidatorAndFrameReceipts(t *testing.T) {
 	r.NoError(val.Validate(admitCtx, signEOAFrameTx(0, makeExpiryFrame(uint64(tipTime.Unix()+100)))))
 	r.Error(val.Validate(admitCtx, signEOAFrameTx(0, makeExpiryFrame(uint64(tipTime.Unix()-100)))))
 
-	// With legacy g.BlockInterval = 10s and Wake active at fork, a FrameTx expiring
-	// 6s after tip MUST pass FrameTxExpiryVerifier admission (projected next block
-	// is tip + 2.5s, NOT tip + 10s).
+	// With legacy g.BlockInterval = 10s and Wake active at fork, admission checks
+	// FrameTxExpiryVerifier against tip + 2 * consensusInterval = tip + 5s (2.5s
+	// block interval + 2.5s late-block headroom): tip + 3s MUST be rejected for
+	// insufficient headroom while tip + 6s MUST pass.
 	gMainnetInterval := g
 	gMainnetInterval.BlockInterval = 10 * time.Second
 	gMainnetInterval.WakeBlockHeight = 1
@@ -222,6 +223,8 @@ func TestRealFrameTxAdmissionValidatorAndFrameReceipts(t *testing.T) {
 		genesis.WithGenesisContext(context.Background(), gMainnetInterval),
 		protocol.BlockCtx{BlockHeight: fork},
 	))
+	r.Error(val.Validate(admitCtxMainnet, signEOAFrameTx(0, makeExpiryFrame(uint64(tipTime.Unix()+3)))),
+		"FrameTx expiring 3s after tip must be rejected for insufficient late-block headroom (tip + 2*2.5s = tip + 5s)")
 	r.NoError(val.Validate(admitCtxMainnet, signEOAFrameTx(0, makeExpiryFrame(uint64(tipTime.Unix()+6)))),
 		"FrameTx expiring 6s after tip must pass FrameTxExpiryVerifier admission post-Wake")
 
