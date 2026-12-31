@@ -65,8 +65,14 @@ type roundCtx struct {
 	nextRoundStartTime time.Time
 
 	blockInLock []byte
-	proofOfLock []*endorsement.Endorsement
-	status      status
+	// lockBroadcasted records the block hash for which this node already
+	// signed and returned a LOCK endorsement in the current round (accessed
+	// exclusively by the consensus FSM goroutine in NewLockEndorsement).
+	// Prevents surplus proposal votes beyond 2/3 quorum from triggering
+	// redundant LOCK re-signings and broadcast storms.
+	lockBroadcasted []byte
+	proofOfLock     []*endorsement.Endorsement
+	status          status
 	// lockRound is the round of the polka that produced blockInLock; only
 	// meaningful while status == _locked
 	lockRound uint32
