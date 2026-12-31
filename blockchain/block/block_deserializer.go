@@ -83,6 +83,29 @@ const _parallelDecodeThreshold = 16
 
 // fromBodyProto converts protobuf to body
 func (bd *Deserializer) fromBodyProto(pbBody *iotextypes.BlockBody) (Body, error) {
+	return bd.fromBodyProtoWith(pbBody, func(deser *action.Deserializer, actPb *iotextypes.Action) (*action.SealedEnvelope, error) {
+		return deser.ActionToSealedEnvelope(actPb)
+	})
+}
+
+func decodeActionSafe(
+	deser *action.Deserializer,
+	actPb *iotextypes.Action,
+	idx int,
+	decode func(*action.Deserializer, *iotextypes.Action) (*action.SealedEnvelope, error),
+) (act *action.SealedEnvelope, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = errors.Errorf("panic deserializing action %d: %v", idx, r)
+		}
+	}()
+	return decode(deser, actPb)
+}
+
+func (bd *Deserializer) fromBodyProtoWith(
+	pbBody *iotextypes.BlockBody,
+	decode func(*action.Deserializer, *iotextypes.Action) (*action.SealedEnvelope, error),
+) (Body, error) {
 	b := Body{}
 	if pbBody == nil {
 		return b, errors.New("block body is nil")
@@ -96,7 +119,7 @@ func (bd *Deserializer) fromBodyProto(pbBody *iotextypes.BlockBody) (Body, error
 	if n < _parallelDecodeThreshold || workers <= 1 {
 		deser := (&action.Deserializer{}).SetEvmNetworkID(bd.evmNetworkID)
 		for i, actPb := range pbBody.Actions {
-			act, err := deser.ActionToSealedEnvelope(actPb)
+			act, err := decodeActionSafe(deser, actPb, i, decode)
 			if err != nil {
 				return b, errors.Wrap(err, "failed to deserialize block body")
 			}
@@ -129,7 +152,7 @@ func (bd *Deserializer) fromBodyProto(pbBody *iotextypes.BlockBody) (Body, error
 				if i >= n || int64(i) >= firstIdx.Load() {
 					return
 				}
-				act, err := deser.ActionToSealedEnvelope(pbBody.Actions[i])
+				act, err := decodeActionSafe(deser, pbBody.Actions[i], i, decode)
 				if err != nil {
 					errMu.Lock()
 					if int64(i) < firstIdx.Load() {

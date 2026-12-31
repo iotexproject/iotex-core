@@ -12,8 +12,6 @@ import (
 	"sync/atomic"
 
 	"github.com/iotexproject/go-pkgs/crypto"
-	"github.com/iotexproject/go-pkgs/hash"
-	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 )
 
 var _secp256k1PubKeyType = func() reflect.Type {
@@ -31,11 +29,9 @@ func isNativeSecp256k1PubKey(pk crypto.PublicKey) bool {
 }
 
 const (
-	// Direct-mapped lock-free tables (power of 2).
-	// 32768 recovery entries (~5.4 MiB max) cover active mempool + in-flight blocks;
-	// 16384 signed-hash entries (~2.8 MiB max) shortcut VerifySignature after loadProto.
+	// Direct-mapped lock-free table (power of 2).
+	// 32768 entries (~5.4 MiB max) cover active mempool + in-flight blocks.
 	_secp256k1RecoveryCacheSize = 32768
-	_ethSigCacheSize            = 16384
 )
 
 // secp256k1HalfN is floor(N / 2) for secp256k1's curve order N:
@@ -54,20 +50,14 @@ type verifiedSecp256k1Entry struct {
 	msgHash [32]byte
 	pubKey  [65]byte
 	sig     [65]byte
+	// recovered is true only when crypto.RecoverPubkey(msgHash, sig) == pubKey
+	// with canonical V and low-S (stronger than Verify). Verify-only entries
+	// leave recovered == false so flipped-V signatures accepted by Verify never
+	// satisfy RecoverPubkey lookups.
+	recovered bool
 }
 
-type verifiedEthSigEntry struct {
-	signedHash hash.Hash256
-	evmID      uint32
-	encoding   iotextypes.Encoding
-	pubKey     [65]byte
-	sig        [65]byte
-}
-
-var (
-	secp256k1RecoveryCache [_secp256k1RecoveryCacheSize]atomic.Pointer[verifiedSecp256k1Entry]
-	ethSigCache            [_ethSigCacheSize]atomic.Pointer[verifiedEthSigEntry]
-)
+var secp256k1RecoveryCache [_secp256k1RecoveryCacheSize]atomic.Pointer[verifiedSecp256k1Entry]
 
 func canonicalSecp256k1V(v byte) bool {
 	if v >= 27 {
@@ -97,10 +87,6 @@ func secp256k1RecoverySlot(msgHash []byte) uint64 {
 	return binary.LittleEndian.Uint64(msgHash[:8]) & (_secp256k1RecoveryCacheSize - 1)
 }
 
-func ethSigCacheSlot(signedHash hash.Hash256) uint64 {
-	return binary.LittleEndian.Uint64(signedHash[:8]) & (_ethSigCacheSize - 1)
-}
-
 // lookupRecoveredSecp256k1 returns the cached uncompressed secp256k1 public key
 // previously recovered from (msgHash, sig).
 func lookupRecoveredSecp256k1(msgHash, sig []byte) (crypto.PublicKey, bool) {
@@ -108,7 +94,7 @@ func lookupRecoveredSecp256k1(msgHash, sig []byte) (crypto.PublicKey, bool) {
 		return nil, false
 	}
 	e := secp256k1RecoveryCache[secp256k1RecoverySlot(msgHash)].Load()
-	if e == nil {
+	if e == nil || !e.recovered {
 		return nil, false
 	}
 	if !bytes.Equal(e.msgHash[:], msgHash) || !bytes.Equal(e.sig[:], sig) {
@@ -131,6 +117,21 @@ func hasVerifiedSecp256k1Recovery(msgHash, pubKey, sig []byte) bool {
 		return false
 	}
 	e := secp256k1RecoveryCache[secp256k1RecoverySlot(msgHash)].Load()
+	if e == nil || !e.recovered {
+		return false
+	}
+	return bytes.Equal(e.msgHash[:], msgHash) &&
+		bytes.Equal(e.pubKey[:], pubKey) &&
+		bytes.Equal(e.sig[:], sig)
+}
+
+// hasVerifiedSecp256k1Sig reports whether (msgHash, pubKey, sig) already passed
+// either native secp256k1 Verify or canonical RecoverPubkey == pubKey.
+func hasVerifiedSecp256k1Sig(msgHash, pubKey, sig []byte) bool {
+	if len(msgHash) != 32 || len(pubKey) != 65 || len(sig) != 65 {
+		return false
+	}
+	e := secp256k1RecoveryCache[secp256k1RecoverySlot(msgHash)].Load()
 	if e == nil {
 		return false
 	}
@@ -148,45 +149,32 @@ func putVerifiedSecp256k1Recovery(msgHash, pubKey, sig []byte) {
 	if len(msgHash) != 32 || !isCanonicalSecp256k1KeyAndSig(pubKey, sig) {
 		return
 	}
-	e := &verifiedSecp256k1Entry{}
+	e := &verifiedSecp256k1Entry{recovered: true}
 	copy(e.msgHash[:], msgHash)
 	copy(e.pubKey[:], pubKey)
 	copy(e.sig[:], sig)
 	secp256k1RecoveryCache[secp256k1RecoverySlot(msgHash)].Store(e)
 }
 
-// hasVerifiedEthSig reports whether (signedHash, encoding, evmID, pubKey, sig)
-// already passed both secp256k1 public-key recovery equality AND canonical V /
-// low-S checks (shortcutting VerifySignature without re-running ToEthTx/Keccak).
-func hasVerifiedEthSig(signedHash hash.Hash256, encoding iotextypes.Encoding, evmID uint32, pubKey, sig []byte) bool {
-	if len(pubKey) != 65 || len(sig) != 65 {
-		return false
-	}
-	e := ethSigCache[ethSigCacheSlot(signedHash)].Load()
-	if e == nil {
-		return false
-	}
-	return e.signedHash == signedHash &&
-		e.evmID == evmID &&
-		e.encoding == encoding &&
-		bytes.Equal(e.pubKey[:], pubKey) &&
-		bytes.Equal(e.sig[:], sig)
-}
-
-// putVerifiedEthSig records an Ethereum-encoded signature that passed
-// RecoverPubkey(rawHash, sig) == pubKey AND has canonical V and low-S.
-func putVerifiedEthSig(signedHash hash.Hash256, encoding iotextypes.Encoding, evmID uint32, pubKey, sig []byte) {
-	if !isCanonicalSecp256k1KeyAndSig(pubKey, sig) {
+// putVerifiedSecp256k1Sig records a (msgHash, pubKey, sig) triple that passed
+// native secp256k1PubKey.Verify(msgHash, sig). Entries stored here satisfy
+// hasVerifiedSecp256k1Sig only and never satisfy RecoverPubkey lookups.
+func putVerifiedSecp256k1Sig(msgHash, pubKey, sig []byte) {
+	if len(msgHash) != 32 || len(pubKey) != 65 || pubKey[0] != 0x04 || len(sig) != 65 {
 		return
 	}
-	e := &verifiedEthSigEntry{
-		signedHash: signedHash,
-		evmID:      evmID,
-		encoding:   encoding,
+	slot := secp256k1RecoverySlot(msgHash)
+	if cur := secp256k1RecoveryCache[slot].Load(); cur != nil && cur.recovered &&
+		bytes.Equal(cur.msgHash[:], msgHash) &&
+		bytes.Equal(cur.pubKey[:], pubKey) &&
+		bytes.Equal(cur.sig[:], sig) {
+		return
 	}
+	e := &verifiedSecp256k1Entry{}
+	copy(e.msgHash[:], msgHash)
 	copy(e.pubKey[:], pubKey)
 	copy(e.sig[:], sig)
-	ethSigCache[ethSigCacheSlot(signedHash)].Store(e)
+	secp256k1RecoveryCache[slot].Store(e)
 }
 
 // ResetSigCaches clears process-wide verified signature caches. Intended for
@@ -194,8 +182,5 @@ func putVerifiedEthSig(signedHash hash.Hash256, encoding iotextypes.Encoding, ev
 func ResetSigCaches() {
 	for i := range secp256k1RecoveryCache {
 		secp256k1RecoveryCache[i].Store(nil)
-	}
-	for i := range ethSigCache {
-		ethSigCache[i].Store(nil)
 	}
 }

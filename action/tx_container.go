@@ -288,11 +288,6 @@ func (etx *txContainer) Unfold(selp *SealedEnvelope, ctx context.Context, checke
 	if signedHash, err := rlpSignedHash(rebuilt, signer, selp.signature); err == nil && signedHash != hash.ZeroHash256 {
 		h := signedHash
 		precomputedHash = &h
-		rawHash := signer.Hash(rebuilt)
-		pubBytes := selp.srcPubkey.Bytes()
-		if bytes.Equal(pubkey.Bytes(), pubBytes) && hasVerifiedSecp256k1Recovery(rawHash[:], pubBytes, selp.signature) {
-			putVerifiedEthSig(signedHash, encoding, selp.evmNetworkID, pubBytes, selp.signature)
-		}
 	}
 	selp.Envelope = elp
 	selp.encoding = encoding

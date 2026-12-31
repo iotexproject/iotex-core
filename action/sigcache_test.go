@@ -120,8 +120,8 @@ func TestSigCacheFlippedRecoveryIDPreservesVerifyBehavior(t *testing.T) {
 	r.NoError(err)
 
 	// Flip recovery ID parity (0 <-> 1): Verify ignores sig[64] parity so
-	// VerifySignature must still succeed, and must NOT poison recovery cache
-	// with a mismatched recovery ID.
+	// VerifySignature must still succeed, cache Verify-only (recovered == false),
+	// and must NOT satisfy RecoverPubkey cache lookups.
 	flipped := *selp
 	flipped.signature = append([]byte(nil), selp.signature...)
 	flipped.signature[64] ^= 1
@@ -129,7 +129,35 @@ func TestSigCacheFlippedRecoveryIDPreservesVerifyBehavior(t *testing.T) {
 
 	h, err := flipped.envelopeHash()
 	r.NoError(err)
+	r.True(hasVerifiedSecp256k1Sig(h[:], flipped.srcPubkey.Bytes(), flipped.signature))
 	r.False(hasVerifiedSecp256k1Recovery(h[:], flipped.srcPubkey.Bytes(), flipped.signature))
+	_, ok := lookupRecoveredSecp256k1(h[:], flipped.signature)
+	r.False(ok)
+
+	// Invalid native signature must fail without populating cache.
+	bad := *selp
+	bad.signature = append([]byte(nil), selp.signature...)
+	bad.signature[0] ^= 0xff
+	r.ErrorIs(bad.VerifySignature(), ErrInvalidSender)
+	r.False(hasVerifiedSecp256k1Sig(h[:], bad.srcPubkey.Bytes(), bad.signature))
+}
+
+func TestSigCacheVerifyOnlyDoesNotDowngradeRecovered(t *testing.T) {
+	r := require.New(t)
+	ResetSigCaches()
+
+	sk := identityset.PrivateKey(0)
+	pub := sk.PublicKey().Bytes()
+	msgHash := hash.Hash256b([]byte("sigcache-no-downgrade"))
+	sig, err := sk.Sign(msgHash[:])
+	r.NoError(err)
+
+	putVerifiedSecp256k1Recovery(msgHash[:], pub, sig)
+	r.True(hasVerifiedSecp256k1Recovery(msgHash[:], pub, sig))
+	putVerifiedSecp256k1Sig(msgHash[:], pub, sig)
+	r.True(hasVerifiedSecp256k1Recovery(msgHash[:], pub, sig))
+	_, ok := lookupRecoveredSecp256k1(msgHash[:], sig)
+	r.True(ok)
 }
 
 func TestSigCacheCrossEncodingAndLoadProtoEquivalence(t *testing.T) {
@@ -148,7 +176,7 @@ func TestSigCacheCrossEncodingAndLoadProtoEquivalence(t *testing.T) {
 	)
 	r.NoError(err)
 
-	// 1. TX_CONTAINER VerifySignature populates secp256k1RecoveryCache.
+	// 1. TX_CONTAINER VerifySignature populates secp256k1RecoveryCache (recovered: true).
 	rawBytes, err := signed.MarshalBinary()
 	r.NoError(err)
 	_, sig, pub, err := ExtractTypeSigPubkey(signed)
@@ -171,8 +199,9 @@ func TestSigCacheCrossEncodingAndLoadProtoEquivalence(t *testing.T) {
 
 	rawHash := signer.Hash(signed)
 	r.True(hasVerifiedSecp256k1Recovery(rawHash[:], pub.Bytes(), sig))
+	r.True(hasVerifiedSecp256k1Sig(rawHash[:], pub.Bytes(), sig))
 
-	// 2. Unfolded ETHEREUM_EIP155 loadProto hits recovery cache and populates ethSigCache.
+	// 2. Unfolded ETHEREUM_EIP155 loadProto and VerifySignature both hit the recovery cache.
 	elp, err := (&EnvelopeBuilder{}).SetChainID(1).BuildTransfer(signed)
 	r.NoError(err)
 	eip155Pb := &iotextypes.Action{
@@ -185,14 +214,12 @@ func TestSigCacheCrossEncodingAndLoadProtoEquivalence(t *testing.T) {
 	r.NoError(err)
 	r.NoError(eip155Selp.VerifySignature())
 
-	signedHash, err := eip155Selp.Hash()
-	r.NoError(err)
-	r.True(hasVerifiedEthSig(signedHash, iotextypes.Encoding_ETHEREUM_EIP155, evmID, pub.Bytes(), sig))
+	// 3. Mutating an envelope after loadProto (e.g. SetGas) MUST cause VerifySignature
+	// to compute the fresh envelope hash and reject, even while the original hash is cached.
+	eip155Selp.SetGas(eip155Selp.Gas() + 1)
+	r.ErrorIs(eip155Selp.VerifySignature(), ErrInvalidSender)
 
-	// 3. Wrong evmID or wrong encoding or wrong sender MUST NOT hit cache.
-	r.False(hasVerifiedEthSig(signedHash, iotextypes.Encoding_ETHEREUM_EIP155, evmID+1, pub.Bytes(), sig))
-	r.False(hasVerifiedEthSig(signedHash, iotextypes.Encoding_ETHEREUM_UNPROTECTED, evmID, pub.Bytes(), sig))
-
+	// 4. Wrong sender MUST NOT hit cache.
 	wrongSenderPb := &iotextypes.Action{
 		Core:         elp.Proto(),
 		SenderPubKey: identityset.PrivateKey(2).PublicKey().Bytes(),
@@ -227,10 +254,10 @@ func TestSigCacheConcurrentAccess(t *testing.T) {
 			for iter := 0; iter < 500; iter++ {
 				i := (id + iter) % n
 				putVerifiedSecp256k1Recovery(hashes[i][:], pub, sigs[i])
+				putVerifiedSecp256k1Sig(hashes[i][:], pub, sigs[i])
 				_ = hasVerifiedSecp256k1Recovery(hashes[i][:], pub, sigs[i])
+				_ = hasVerifiedSecp256k1Sig(hashes[i][:], pub, sigs[i])
 				_, _ = lookupRecoveredSecp256k1(hashes[i][:], sigs[i])
-				putVerifiedEthSig(hashes[i], iotextypes.Encoding_ETHEREUM_EIP155, 4689, pub, sigs[i])
-				_ = hasVerifiedEthSig(hashes[i], iotextypes.Encoding_ETHEREUM_EIP155, 4689, pub, sigs[i])
 			}
 		}(g)
 	}
