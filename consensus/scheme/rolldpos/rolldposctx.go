@@ -869,14 +869,22 @@ func (ctx *rollDPoSCtx) NewLockEndorsement(
 				// unreachable while AddVoteEndorsement moves the lock on every polka
 				return nil, errors.Errorf("refuse to lock on %x while locked on %x", blkHash, ctx.round.HashOfBlockInLock())
 			}
+			if bytes.Equal(ctx.round.lockBroadcasted, blkHash) {
+				return nil, nil
+			}
 			ctx.loggerWithStats().Debug("Locked", log.Hex("block", blkHash))
-			return ctx.newEndorsement(
+			en, err := ctx.newEndorsement(
 				blkHash,
 				LOCK,
 				ctx.round.StartTime().Add(
 					ctx.AcceptBlockTTL(ctx.round.height)+ctx.AcceptProposalEndorsementTTL(ctx.round.height),
 				),
 			)
+			if err != nil {
+				return nil, err
+			}
+			ctx.round.lockBroadcasted = append([]byte(nil), blkHash...)
+			return en, nil
 		}
 		ctx.loggerWithStats().Debug("Unlocked")
 	}
