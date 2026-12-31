@@ -418,7 +418,6 @@ func (c *roundCalculator) newRound(
 		status:             _open,
 		enforceLock:        c.enforceRoundLock,
 	}
-	eManager.SetIsMarjorityFunc(round.EndorsedByMajority)
 
 	return round, nil
 }

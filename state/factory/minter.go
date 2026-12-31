@@ -44,11 +44,22 @@ func WithTimeoutOption(timeout time.Duration) MintOption {
 	}
 }
 
+// WithTimeoutFuncOption sets a height-aware timeout resolver for minting.
+// When both WithTimeoutOption (> 0) and WithTimeoutFuncOption are set, the
+// shorter positive timeout applies so minting finishes within the round's
+// block acceptance window. A zero WithTimeoutOption still disables the deadline.
+func WithTimeoutFuncOption(fn func(uint64) time.Duration) MintOption {
+	return func(m *Minter) {
+		m.timeoutFunc = fn
+	}
+}
+
 // Minter is a wrapper of Factory to mint blocks
 type Minter struct {
 	f             Factory
 	ap            actpool.ActPool
 	timeout       time.Duration
+	timeoutFunc   func(uint64) time.Duration
 	blockPreparer *blockPreparer
 	mu            sync.Mutex
 }
@@ -81,20 +92,34 @@ func (m *Minter) ReceiveBlock(blk *block.Block) error {
 	return m.blockPreparer.ReceiveBlock(blk)
 }
 
+func (m *Minter) effectiveTimeout(height uint64) time.Duration {
+	if m.timeout <= 0 {
+		return 0
+	}
+	t := m.timeout
+	if m.timeoutFunc != nil {
+		if ft := m.timeoutFunc(height); ft > 0 && ft < t {
+			t = ft
+		}
+	}
+	return t
+}
+
 func (m *Minter) mint(ctx context.Context, pk crypto.PrivateKey) (*block.Block, error) {
 	startTime := time.Now()
 
-	if m.timeout > 0 {
+	blkCtx := protocol.MustGetBlockCtx(ctx)
+	if timeout := m.effectiveTimeout(blkCtx.BlockHeight); timeout > 0 {
 		// set deadline for NewBlockBuilder
 		// ensure that minting finishes before `block start time + timeout` and that its duration does not exceed the timeout.
 		var (
 			cancel context.CancelFunc
 			now    = time.Now()
-			blkTs  = protocol.MustGetBlockCtx(ctx).BlockTimeStamp
-			ddl    = blkTs.Add(m.timeout)
+			blkTs  = blkCtx.BlockTimeStamp
+			ddl    = blkTs.Add(timeout)
 		)
 		if now.Before(blkTs) {
-			ddl = now.Add(m.timeout)
+			ddl = now.Add(timeout)
 		}
 		ctx, cancel = context.WithDeadline(ctx, ddl)
 		defer cancel()
