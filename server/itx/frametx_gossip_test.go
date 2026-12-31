@@ -334,10 +334,11 @@ func TestFrameTxGossip_Round5_P2_5_BatchForwardingAnd_P2_6_120AttackingPeers(t *
 	r.Len(containedLocal[0].GetActions(), 1)
 
 	// (c) [peer-limiter-over-quota FrameTx, valid Transfer] -> contained (ValidationIgnore == true) per Round 6 Item E!
-	for i := 0; i < _frameTxGossipPeerGasBurst/1_500_000; i++ {
-		r.False(vBatch.shouldIgnore("relay-saturated", makeCustomGossipFrameTxPB(t, 1, senderEth, uint64(100+i), 1_500_000, 1_000_000, 1_000, nil)))
+	const peerDrainGas = uint64(600_000)
+	for i := 0; i < _frameTxGossipPeerGasBurst/int(peerDrainGas); i++ {
+		r.False(vBatch.shouldIgnore("relay-saturated", makeCustomGossipFrameTxPB(t, 1, senderEth, uint64(100+i), peerDrainGas, 1_000_000, 1_000, nil)))
 	}
-	peerOverQuotaFrame := makeCustomGossipFrameTxPB(t, 1, senderEth, 1000, 1_500_000, 1_000_000, 1_000, nil)
+	peerOverQuotaFrame := makeCustomGossipFrameTxPB(t, 1, senderEth, 1000, gossipTestMaxPrefixGas, 1_000_000, 1_000, nil)
 	batchPeerOverQuota := &iotextypes.Actions{Actions: []*iotextypes.Action{peerOverQuotaFrame, tsf.Proto()}}
 	r.True(vBatch.shouldIgnoreWithPublisher("api-node", "relay-saturated", batchPeerOverQuota),
 		"Round 6 Item E: peer-rate over-quota FrameTx co-batched with valid Transfer MUST return ValidationIgnore (true)")
@@ -389,17 +390,27 @@ func TestFrameTxGossip_Round5_P2_5_BatchForwardingAnd_P2_6_120AttackingPeers(t *
 				}
 			}
 		}(i)
-		if i%6 == 0 && i/6 < numHonest {
-			hIdx := i / 6
-			wg.Add(1)
-			go func(honestIdx int) {
-				defer wg.Done()
+	}
+	// Run proven honest peers concurrently with the 120-attacker flood within the
+	// non-blocking reserved worker pool (_frameTxGossipReservedChecks) so attackers
+	// cannot starve reserved slots while concurrent honest callers don't contend
+	// past the non-blocking concurrency cap.
+	honestJobs := make(chan int, numHonest)
+	for hIdx := 0; hIdx < numHonest; hIdx++ {
+		honestJobs <- hIdx
+	}
+	close(honestJobs)
+	for w := 0; w < _frameTxGossipReservedChecks; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for honestIdx := range honestJobs {
 				goodPB := makeGossipFrameTxPB(t, 1, senderEth, uint64(1_000_000+honestIdx))
 				if !vFlood.shouldIgnore(fmt.Sprintf("honest-peer-%02d", honestIdx), goodPB) {
 					honestAdmit.Add(1)
 				}
-			}(hIdx)
-		}
+			}
+		}()
 	}
 	wg.Wait()
 

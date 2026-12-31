@@ -124,17 +124,17 @@ func TestRound6_ItemB_NoGlobalDeclaredGasSkip_PerSenderSkip_CooldownDemotion_And
 	}
 
 	// Each loop iteration: PUSH1(3)+SWAP1(3)+SUB(3)+DUP1(3)+PUSH1(3)+JUMPI(10)+JUMPDEST(1) = 26 gas.
-	// To burn >1.1M actual gas in 1.4M budget, use 45,000 iterations (0xafc8 * 26 = 1,170,000 gas).
-	gasBurnRevertCode[5] = 0xaf
-	gasBurnRevertCode[6] = 0xc8
+	// To burn ~88.4k actual gas within the 100k VERIFY admission cap, use 3,400 iterations (0x0d48 * 26 = 88,400 gas).
+	gasBurnRevertCode[5] = 0x0d
+	gasBurnRevertCode[6] = 0x48
 
 	atk1 := common.HexToAddress("0x000000000000000000000000000000000000c101")
 	atk2 := common.HexToAddress("0x000000000000000000000000000000000000c102")
 	honest1 := common.HexToAddress("0x000000000000000000000000000000000000c201")
 	honest2 := common.HexToAddress("0x000000000000000000000000000000000000c202")
 	honest3 := common.HexToAddress("0x000000000000000000000000000000000000c203")
-	burn1 := common.HexToAddress("0x000000000000000000000000000000000000c301")
-	burn2 := common.HexToAddress("0x000000000000000000000000000000000000c302")
+	const numBurnSenders = 25
+	burnSenders := make([]common.Address, numBurnSenders)
 
 	accounts := map[common.Address]struct {
 		code []byte
@@ -145,19 +145,26 @@ func TestRound6_ItemB_NoGlobalDeclaredGasSkip_PerSenderSkip_CooldownDemotion_And
 		honest1: {code: toggleApproveCode(byte(types.ApproveExecutionAndPayment)), bal: rich},
 		honest2: {code: toggleApproveCode(byte(types.ApproveExecutionAndPayment)), bal: rich},
 		honest3: {code: toggleApproveCode(byte(types.ApproveExecutionAndPayment)), bal: rich},
-		burn1:   {code: gasBurnRevertCode, bal: rich},
-		burn2:   {code: gasBurnRevertCode, bal: rich},
+	}
+	for i := 0; i < numBurnSenders; i++ {
+		addr := common.HexToAddress("0x000000000000000000000000000000000000c300")
+		addr[19] = byte(i + 1)
+		burnSenders[i] = addr
+		accounts[addr] = struct {
+			code []byte
+			bal  *big.Int
+		}{code: gasBurnRevertCode, bal: rich}
 	}
 
 	h := newRound5MintHarness(t, 20_000_000, accounts)
 	ctx := context.Background()
 
-	// 1. Two attackers declare 4.5M prefix gas each (9M > old 8M cap) with high tip (100 Gwei)
+	// 1. Two attackers declare max 100k VERIFY gas each with high tip (100 Gwei)
 	//    and fail immediately. All 3 honest FrameTxs (low tip 1 Gwei) MUST be included!
 	//    Also queue a 2nd nonce for atk1 (which would succeed if executed!) to verify per-sender skip.
-	r.NoError(h.ap.Add(ctx, makeDeclaredGasFrameTx(t, atk1, 1, 4_500_000, 100, []byte{0x01})))
+	r.NoError(h.ap.Add(ctx, makeDeclaredGasFrameTx(t, atk1, 1, 100_000, 100, []byte{0x01})))
 	r.NoError(h.ap.Add(ctx, makeDeclaredGasFrameTx(t, atk1, 2, 60_000, 100, nil)))
-	r.NoError(h.ap.Add(ctx, makeDeclaredGasFrameTx(t, atk2, 1, 4_500_000, 99, []byte{0x01})))
+	r.NoError(h.ap.Add(ctx, makeDeclaredGasFrameTx(t, atk2, 1, 100_000, 99, []byte{0x01})))
 	r.NoError(h.ap.Add(ctx, makeDeclaredGasFrameTx(t, honest1, 1, 60_000, 1, nil)))
 	r.NoError(h.ap.Add(ctx, makeDeclaredGasFrameTx(t, honest2, 1, 60_000, 1, nil)))
 	r.NoError(h.ap.Add(ctx, makeDeclaredGasFrameTx(t, honest3, 1, 60_000, 1, nil)))
@@ -202,11 +209,13 @@ func TestRound6_ItemB_NoGlobalDeclaredGasSkip_PerSenderSkip_CooldownDemotion_And
 	h.mintBlock() // height 4: atk2 fails (2 strikes -> cooldownUntil = 4+2 = 6)
 
 	// At height 5:
-	//   - burn1 and burn2 each burn ~1.17M ACTUAL prefix gas and revert (total ~2.34M > 2M Pass-2 demoted cap).
+	//   - 25 burn senders each burn ~88.5k ACTUAL prefix gas within the 100k VERIFY cap and revert
+	//     (total ~2.21M > 2M Pass-2 demoted cap, < 4M Pass-1 cap).
 	//   - honest2 (Pass 1, NOT cooling down) MUST STILL be included!
 	//   - atk2 (Pass 2, cooling down!) MUST be skipped because actual failed prefix gas >= 2M!
-	r.NoError(h.ap.Add(ctx, makeDeclaredGasFrameTx(t, burn1, 1, 1_400_000, 200, []byte{0x01})))
-	r.NoError(h.ap.Add(ctx, makeDeclaredGasFrameTx(t, burn2, 1, 1_400_000, 199, []byte{0x01})))
+	for i, burner := range burnSenders {
+		r.NoError(h.ap.Add(ctx, makeDeclaredGasFrameTx(t, burner, 1, 100_000, int64(300-i), []byte{0x01})))
+	}
 	r.NoError(h.ap.Add(ctx, makeDeclaredGasFrameTx(t, honest2, 2, 60_000, 1, nil)))
 	r.NoError(h.ap.Add(ctx, makeDeclaredGasFrameTx(t, atk2, 1, 60_000, 500, nil)))
 
