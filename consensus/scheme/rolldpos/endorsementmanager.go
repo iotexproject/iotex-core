@@ -31,14 +31,17 @@ const (
 var (
 	// ErrExpiredEndorsement indicates that the endorsement is expired
 	ErrExpiredEndorsement = errors.New("the endorsement has been replaced or expired")
-	_statusKey            = []byte("status")
+	// _statusKey stores a minimal EndorsementManager proto containing only the
+	// currently locked block, written atomically with _lockStateKey in SetLock
+	// and deleted on unlock/clear. Keeping the locked block under _statusKey
+	// (rather than a separate key) ensures round locks survive both upgrades
+	// from and downgrades to older binaries without stale keys, while avoiding
+	// _statusKey writes on RegisterBlock, AddVoteEndorsement, SetMintedBlock,
+	// and same-height Cleanup.
+	_statusKey = []byte("status")
 	// _lockStateKey stores the round lock separately from _statusKey so that
 	// older binaries, which never read it, are unaffected by its presence.
 	_lockStateKey = []byte("lockState")
-	// _lockedBlockKey stores the serialized locked block alongside _lockStateKey
-	// in the same BoltDB transaction so round locks survive restarts without
-	// persisting _statusKey (and re-serializing all endorsements) on every block.
-	_lockedBlockKey = []byte("lockedBlock")
 	// _signedVotesKey stores the last vote this node signed per topic, so that
 	// a restart within a round cannot make it sign a different block in the
 	// same (height, round, topic)
@@ -363,7 +366,6 @@ func (bc *blockEndorsementCollection) Endorsements(
 }
 
 type endorsementManager struct {
-	isMajorityFunc  EndorsedByMajorityFunc
 	eManagerDB      db.KVStore
 	collections     map[string]*blockEndorsementCollection
 	cachedMintedBlk *block.Block
@@ -454,39 +456,21 @@ func newEndorsementManager(eManagerDB db.KVStore, deserializer *block.Deserializ
 	return m, nil
 }
 
-// loadLockedBlock loads the block matching wantHash for a persisted round lock.
-// It prefers _lockedBlockKey only when its block hash matches wantHash, and
-// otherwise falls back to the legacy _statusKey (e.g. after upgrading from a
-// binary that did not write or delete _lockedBlockKey). Returning nil leaves
-// the lock record intact so restoreLock takes the existing lock-lost path.
+// loadLockedBlock loads the block matching wantHash for a persisted round lock
+// from _statusKey. Works uniformly across normal restarts, upgrades from older
+// binaries (full _statusKey), and re-upgrades after downgrades. Returning nil
+// leaves the lock record intact so restoreLock takes the existing lock-lost path.
 func loadLockedBlock(eManagerDB db.KVStore, deserializer *block.Deserializer, wantHash []byte) *block.Block {
-	switch blkBuf, err := eManagerDB.Get(_eManagerNS, _lockedBlockKey); errors.Cause(err) {
-	case nil:
-		blkPb := &iotextypes.Block{}
-		if uErr := proto.Unmarshal(blkBuf, blkPb); uErr != nil {
-			log.L().Warn("failed to unmarshal persisted locked block, falling back to legacy status", zap.Error(uErr))
-		} else if blk, fErr := deserializer.FromBlockProto(blkPb); fErr != nil {
-			log.L().Warn("failed to decode persisted locked block, falling back to legacy status", zap.Error(fErr))
-		} else if h := blk.HashBlock(); bytes.Equal(h[:], wantHash) {
-			return blk
-		} else {
-			log.L().Warn("persisted locked block hash mismatch, falling back to legacy status")
-		}
-	case db.ErrNotExist:
-	default:
-		log.L().Warn("failed to read persisted locked block, falling back to legacy status", zap.Error(err))
-	}
-
 	statusBuf, err := eManagerDB.Get(_eManagerNS, _statusKey)
 	if err != nil {
 		if errors.Cause(err) != db.ErrNotExist {
-			log.L().Warn("failed to read legacy status for locked block", zap.Error(err))
+			log.L().Warn("failed to read status for locked block", zap.Error(err))
 		}
 		return nil
 	}
 	managerProto := &endorsementpb.EndorsementManager{}
 	if err := proto.Unmarshal(statusBuf, managerProto); err != nil {
-		log.L().Warn("failed to unmarshal legacy status for locked block", zap.Error(err))
+		log.L().Warn("failed to unmarshal status for locked block", zap.Error(err))
 		return nil
 	}
 	wantEncoded := encodeToString(wantHash)
@@ -506,10 +490,6 @@ func loadLockedBlock(eManagerDB db.KVStore, deserializer *block.Deserializer, wa
 		}
 	}
 	return nil
-}
-
-func (m *endorsementManager) SetIsMarjorityFunc(isMajorityFunc EndorsedByMajorityFunc) {
-	m.isMajorityFunc = isMajorityFunc
 }
 
 func (m *endorsementManager) fromProto(managerPro *endorsementpb.EndorsementManager, deserializer *block.Deserializer) error {
@@ -679,33 +659,39 @@ func (m *endorsementManager) Lock() *lockState {
 }
 
 // SetLock records the round lock and persists it; nil clears it.
-// When locked, _lockStateKey and _lockedBlockKey are written in one atomic
-// BoltDB transaction; clearing or unlocking deletes both in one transaction.
+// When locked, _lockStateKey and a minimal _statusKey holding only the locked
+// block are written in one atomic BoltDB transaction; clearing or unlocking
+// deletes _statusKey alongside _lockStateKey in one transaction.
 func (m *endorsementManager) SetLock(ls *lockState) error {
 	if m.eManagerDB != nil {
 		b := batch.NewBatch()
 		if ls == nil {
 			b.Delete(_eManagerNS, _lockStateKey, "")
-			b.Delete(_eManagerNS, _lockedBlockKey, "")
+			b.Delete(_eManagerNS, _statusKey, "")
 		} else {
 			buf, err := ls.serialize()
 			if err != nil {
 				return err
 			}
 			b.Put(_eManagerNS, _lockStateKey, buf, "")
-			var blkBytes []byte
+			var statusBytes []byte
 			if ls.status == _locked && len(ls.blkHash) > 0 {
 				if c := m.CollectionByBlockHash(ls.blkHash); c != nil && c.Block() != nil {
-					blkBytes, err = proto.Marshal(c.Block().ConvertToBlockPb())
+					statusBytes, err = proto.Marshal(&endorsementpb.EndorsementManager{
+						BlkHash: []string{encodeToString(ls.blkHash)},
+						BlockEndorsements: []*endorsementpb.BlockEndorsementCollection{
+							{Blk: c.Block().ConvertToBlockPb()},
+						},
+					})
 					if err != nil {
 						return err
 					}
 				}
 			}
-			if len(blkBytes) > 0 {
-				b.Put(_eManagerNS, _lockedBlockKey, blkBytes, "")
+			if len(statusBytes) > 0 {
+				b.Put(_eManagerNS, _statusKey, statusBytes, "")
 			} else {
-				b.Delete(_eManagerNS, _lockedBlockKey, "")
+				b.Delete(_eManagerNS, _statusKey, "")
 			}
 		}
 		if err := m.eManagerDB.WriteBatch(b); err != nil {

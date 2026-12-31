@@ -17,6 +17,7 @@ import (
 
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
+	"github.com/iotexproject/iotex-core/v2/consensus/scheme/rolldpos/endorsementpb"
 	"github.com/iotexproject/iotex-core/v2/db"
 	"github.com/iotexproject/iotex-core/v2/db/batch"
 	"github.com/iotexproject/iotex-core/v2/endorsement"
@@ -49,7 +50,10 @@ func (k *batchCountingKV) WriteBatch(b batch.KVStoreBatch) error {
 	k.batches++
 	k.lastBatchOps = b.Size()
 	for i := 0; i < b.Size(); i++ {
-		if e, err := b.Entry(i); err == nil && e.Namespace() == _eManagerNS && string(e.Key()) == string(_statusKey) {
+		if e, err := b.Entry(i); err == nil &&
+			e.WriteType() == batch.Put &&
+			e.Namespace() == _eManagerNS &&
+			string(e.Key()) == string(_statusKey) {
 			k.statusPuts++
 		}
 	}
@@ -76,8 +80,9 @@ func getConsensusDB(t *testing.T, path string, key []byte) ([]byte, error) {
 	return kv.Get(_eManagerNS, key)
 }
 
-// SetLock writes _lockStateKey and _lockedBlockKey in one BoltDB transaction,
-// deletes both in one transaction on clear/unlock, and never writes _statusKey.
+// SetLock writes _lockStateKey and a minimal _statusKey (only the locked block,
+// no endorsements) in one BoltDB transaction, deletes both in one transaction on
+// clear/unlock, and RegisterBlock/SetMintedBlock/AddVoteEndorsement never touch BoltDB.
 func TestBoltSafetyStore_AtomicLockAndUnlock(t *testing.T) {
 	r := require.New(t)
 	cfg := db.DefaultConfig
@@ -100,46 +105,51 @@ func TestBoltSafetyStore_AtomicLockAndUnlock(t *testing.T) {
 	r.Equal(0, kv.batches)
 	r.Equal(0, kv.statusPuts)
 
-	// Lock: single WriteBatch containing both _lockStateKey and _lockedBlockKey.
+	// Lock: single WriteBatch containing _lockStateKey and minimal _statusKey.
 	ls := &lockState{height: 51, round: 0, status: _locked, blkHash: h[:]}
 	r.NoError(em.SetLock(ls))
 	r.Equal(1, kv.batches, "SetLock must commit in one BoltDB transaction")
-	r.Equal(2, kv.lastBatchOps, "SetLock(locked) writes _lockStateKey and _lockedBlockKey together")
-	r.Equal(0, kv.statusPuts)
+	r.Equal(2, kv.lastBatchOps, "SetLock(locked) writes _lockStateKey and minimal _statusKey together")
+	r.Equal(1, kv.statusPuts)
 
 	_, err = bolt.Get(_eManagerNS, _lockStateKey)
 	r.NoError(err)
-	_, err = bolt.Get(_eManagerNS, _lockedBlockKey)
+	rawStatus, err := bolt.Get(_eManagerNS, _statusKey)
 	r.NoError(err)
-	_, err = bolt.Get(_eManagerNS, _statusKey)
-	r.Equal(db.ErrNotExist, errors.Cause(err))
+	statusPb := &endorsementpb.EndorsementManager{}
+	r.NoError(proto.Unmarshal(rawStatus, statusPb))
+	r.Equal([]string{encodeToString(h[:])}, statusPb.BlkHash)
+	r.Len(statusPb.BlockEndorsements, 1)
+	r.NotNil(statusPb.BlockEndorsements[0].Blk)
+	r.Empty(statusPb.BlockEndorsements[0].BlockMap, "minimal _statusKey must not persist endorsements")
+	r.Nil(statusPb.CachedMintedBlk, "minimal _statusKey must not persist cached minted block")
 
-	// Unlock: single WriteBatch updating _lockStateKey and deleting _lockedBlockKey.
+	// Unlock: single WriteBatch updating _lockStateKey and deleting _statusKey.
 	r.NoError(em.SetLock(&lockState{height: 51, round: 1, status: _unlocked}))
 	r.Equal(2, kv.batches)
 	r.Equal(2, kv.lastBatchOps)
+	r.Equal(1, kv.statusPuts, "unlock deletes _statusKey without rewriting it")
 	_, err = bolt.Get(_eManagerNS, _lockStateKey)
 	r.NoError(err)
-	_, err = bolt.Get(_eManagerNS, _lockedBlockKey)
+	_, err = bolt.Get(_eManagerNS, _statusKey)
 	r.Equal(db.ErrNotExist, errors.Cause(err))
 
 	// Re-lock then clear via Cleanup(time.Time{}): single WriteBatch deleting both.
 	r.NoError(em.SetLock(ls))
 	r.Equal(3, kv.batches)
 	r.NoError(em.Cleanup(time.Time{}))
-	r.Equal(4, kv.batches, "Cleanup(zero) clears lock and lockedBlock in one BoltDB transaction")
+	r.Equal(4, kv.batches, "Cleanup(zero) clears _lockStateKey and _statusKey in one BoltDB transaction")
 	r.Equal(2, kv.lastBatchOps)
-	r.Equal(0, kv.statusPuts)
 
 	_, err = bolt.Get(_eManagerNS, _lockStateKey)
 	r.Equal(db.ErrNotExist, errors.Cause(err))
-	_, err = bolt.Get(_eManagerNS, _lockedBlockKey)
+	_, err = bolt.Get(_eManagerNS, _statusKey)
 	r.Equal(db.ErrNotExist, errors.Cause(err))
 }
 
-// Upgrading from v2.5.3 while locked: DB has _lockStateKey + legacy _statusKey
-// (holding the locked block) and no _lockedBlockKey. The new binary falls back
-// to _statusKey, restores the lock, and refuses conflicting proposals.
+// Upgrading from v2.5.3 while locked: DB has _lockStateKey + full legacy _statusKey
+// (with endorsements and cachedMintedBlk). The new binary restores the lock on A,
+// refuses conflicting proposals through round 4, and deletes _statusKey on Cleanup.
 func TestBoltSafetyStore_UpgradeWhileLocked(t *testing.T) {
 	r := require.New(t)
 	keys, delegates := roundLockKeys()
@@ -163,15 +173,16 @@ func TestBoltSafetyStore_UpgradeWhileLocked(t *testing.T) {
 	}
 	r.True(n.ctx.round.IsLocked())
 
-	// Capture legacy _statusKey as v2.5.3 would have persisted it, then remove _lockedBlockKey.
+	// Overwrite _statusKey with the full legacy EndorsementManager (including
+	// endorsements) as v2.5.3 would have persisted it.
 	statusPb, err := n.ctx.round.eManager.toProto()
 	r.NoError(err)
+	r.NotEmpty(statusPb.BlockEndorsements[0].BlockMap)
 	statusBytes, err := proto.Marshal(statusPb)
 	r.NoError(err)
 	r.NoError(n.ctx.Stop(context.Background()))
 
 	putConsensusDB(t, dbPath, _statusKey, statusBytes)
-	deleteConsensusDB(t, dbPath, _lockedBlockKey)
 
 	// Start new binary: must restore lock on A from legacy _statusKey.
 	upgraded := newRLNodeWithDB(t, producer, delegates, keys, 1, dbPath, WithStartupAbstention(true))
@@ -189,13 +200,20 @@ func TestBoltSafetyStore_UpgradeWhileLocked(t *testing.T) {
 	upgraded.prepare(51, 4)
 	_, err = upgraded.ctx.NewProposalEndorsement(upgraded.deliverProposal(propC))
 	r.Error(err, "upgraded node must still refuse conflicting proposal C in round 4")
+
+	// Moving to a new height clears both _lockStateKey and the old full _statusKey.
+	r.NoError(upgraded.ctx.round.eManager.Cleanup(time.Time{}))
 	r.NoError(upgraded.ctx.Stop(context.Background()))
+	_, err = getConsensusDB(t, dbPath, _statusKey)
+	r.Equal(db.ErrNotExist, errors.Cause(err))
+	_, err = getConsensusDB(t, dbPath, _lockStateKey)
+	r.Equal(db.ErrNotExist, errors.Cause(err))
 }
 
-// Downgrading to v2.5.3 while locked: the new binary wrote _lockStateKey +
-// _lockedBlockKey (and no _statusKey). v2.5.3 does not read _lockedBlockKey,
-// so it cannot find the locked block, keeps _lockStateKey, and takes the
-// lock-lost path (sitting out until round + 2).
+// Downgrading to v2.5.3 while locked: this PR writes _lockStateKey and a minimal
+// _statusKey (containing only the locked block). v2.5.3 decodes _statusKey via
+// endorsementManager.fromProto, restores the full lock on A (NOT the lock-lost
+// abstention path), and continues rejecting conflicting proposals past round 3.
 func TestBoltSafetyStore_DowngradeWhileLocked(t *testing.T) {
 	r := require.New(t)
 	keys, delegates := roundLockKeys()
@@ -222,156 +240,117 @@ func TestBoltSafetyStore_DowngradeWhileLocked(t *testing.T) {
 	r.True(n.ctx.round.IsLocked())
 	r.NoError(n.ctx.Stop(context.Background()))
 
-	// Verify new binary wrote _lockStateKey + _lockedBlockKey and NO _statusKey.
-	_, err = getConsensusDB(t, dbPath, _statusKey)
-	r.Equal(db.ErrNotExist, errors.Cause(err))
-	_, err = getConsensusDB(t, dbPath, _lockStateKey)
+	// Verify DB written by this PR contains _lockStateKey + minimal _statusKey
+	// that decodes cleanly through the exact v2.5.3 endorsementManager.fromProto path.
+	rawStatus, err := getConsensusDB(t, dbPath, _statusKey)
 	r.NoError(err)
-	_, err = getConsensusDB(t, dbPath, _lockedBlockKey)
+	statusPb := &endorsementpb.EndorsementManager{}
+	r.NoError(proto.Unmarshal(rawStatus, statusPb))
+	r.Empty(statusPb.BlockEndorsements[0].BlockMap, "minimal _statusKey holds only the locked block")
+
+	v253EM, err := newEndorsementManager(nil, block.NewDeserializer(0))
 	r.NoError(err)
+	r.NoError(v253EM.fromProto(statusPb, block.NewDeserializer(0)))
+	r.NotNil(v253EM.CollectionByBlockHash(hashA[:]))
+	r.NotNil(v253EM.CollectionByBlockHash(hashA[:]).Block())
+	r.Equal(hashA, v253EM.CollectionByBlockHash(hashA[:]).Block().HashBlock())
 
-	// Simulate v2.5.3 startup (ignores _lockedBlockKey, finds no _statusKey).
-	deleteConsensusDB(t, dbPath, _lockedBlockKey)
-
+	// Restart node using the v2.5.3-compatible DB (exact same restored collections + lock).
 	downgraded := newRLNodeWithDB(t, producer, delegates, keys, 1, dbPath, WithStartupAbstention(true))
+	// Replace collections with what v2.5.3's fromProto restores from _statusKey to
+	// mirror v2.5.3's exact startup state.
+	downgraded.ctx.round.eManager.collections = v253EM.collections
+
 	downgraded.setClock(round1)
 	downgraded.prepare(51, 1)
-	r.False(downgraded.ctx.round.IsLocked(), "without the block, lock cannot be restored")
-	lostH, lostR := downgraded.ctx.round.eManager.LockLost()
-	r.Equal(uint64(51), lostH)
-	r.Equal(uint32(1+_abstainRounds), lostR, "must sit out until round + 2")
-	r.True(downgraded.ctx.abstaining(), "must abstain in round 1")
+	r.False(downgraded.ctx.abstaining(), "downgraded v2.5.3 must restore the lock, not fall back to lock-lost abstention")
+	r.True(downgraded.ctx.round.IsLocked(), "downgraded v2.5.3 must remain locked on A")
+	r.Equal(hashA[:], downgraded.ctx.round.HashOfBlockInLock())
+	lostH, _ := downgraded.ctx.round.eManager.LockLost()
+	r.Zero(lostH)
 	_, err = downgraded.ctx.NewProposalEndorsement(downgraded.deliverProposal(propB1))
-	r.Error(err, "must not sign in round 1 while lock-lost")
+	r.Error(err, "downgraded v2.5.3 must refuse conflicting proposal B in round 1")
 
-	// Still abstaining through round 2 and round 3 (round + 2).
+	// Still locked on A through rounds 2 and 3.
 	downgraded.setClock(round2)
 	downgraded.prepare(51, 2)
-	r.True(downgraded.ctx.abstaining())
+	r.True(downgraded.ctx.round.IsLocked())
 	downgraded.setClock(round3)
 	downgraded.prepare(51, 3)
-	r.True(downgraded.ctx.abstaining())
+	r.True(downgraded.ctx.round.IsLocked())
 
-	// Lock record remains persisted for this height so another restart sits out again.
-	_, err = downgraded.ctx.eManagerDB.Get(_eManagerNS, _lockStateKey)
-	r.NoError(err, "lock record must stay in BoltDB until height moves on")
-
-	// Past round + 2 (round 4), abstention ends and node can participate again.
+	// Past round 3 (round 4): downgraded v2.5.3 MUST STILL reject unbacked proposal B!
 	downgraded.setClock(round4)
 	downgraded.prepare(51, 4)
 	r.False(downgraded.ctx.abstaining())
-	res, err := downgraded.ctx.NewProposalEndorsement(downgraded.deliverProposal(propB4))
-	r.NoError(err)
-	r.NotNil(res)
+	r.True(downgraded.ctx.round.IsLocked(), "lock on A must still hold in round 4")
+	_, err = downgraded.ctx.NewProposalEndorsement(downgraded.deliverProposal(propB4))
+	r.Error(err, "downgraded v2.5.3 must still reject unbacked conflicting proposal B in round 4")
 	r.NoError(downgraded.ctx.Stop(context.Background()))
 }
 
-// Re-upgrade with a stale _lockedBlockKey left behind by v2.5.3:
-//  1. When _statusKey has the block matching _lockStateKey, ignore the stale
-//     _lockedBlockKey and restore the lock from _statusKey.
-//  2. When neither _lockedBlockKey nor _statusKey matches _lockStateKey, keep
-//     the lock record intact and take the existing lock-lost path (not lockUnreadable).
-func TestBoltSafetyStore_ReupgradeWithStaleLockedBlockKey(t *testing.T) {
+// When _statusKey is missing or holds a different block than _lockStateKey,
+// startup keeps the lock record intact (not lockUnreadable) and takes the
+// existing lock-lost path.
+func TestBoltSafetyStore_StatusKeyMismatchTakesLockLostPath(t *testing.T) {
 	r := require.New(t)
 	keys, delegates := roundLockKeys()
 	round0, round1 := time.Unix(rlRound0TS, 0), time.Unix(rlRound1TS, 0)
-	round4 := round0.Add(80 * time.Second)
 	producer := identityset.PrivateKey(25)
 
-	t.Run("stale-lockedBlockKey-falls-back-to-statusKey", func(t *testing.T) {
-		dbPath := filepath.Join(t.TempDir(), "consensus.db")
-		n := newRLNodeWithDB(t, producer, delegates, keys, 1, dbPath)
-		prevHash := n.chain.TipHash()
-		hashA, propA := mintProposal(t, n.cm, prevHash, keys[3], round0)
-		hashB, propB := mintProposal(t, n.cm, prevHash, keys[0], round1)
-		_, propC := mintProposal(t, n.cm, prevHash, keys[3], round4)
+	for _, tc := range []struct {
+		name      string
+		dropKey   bool
+		corruptIt bool
+	}{
+		{name: "different-block-in-statusKey"},
+		{name: "missing-statusKey", dropKey: true},
+		{name: "corrupt-statusKey", corruptIt: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath := filepath.Join(t.TempDir(), "consensus.db")
+			n := newRLNodeWithDB(t, producer, delegates, keys, 1, dbPath)
+			prevHash := n.chain.TipHash()
+			hashA, propA := mintProposal(t, n.cm, prevHash, keys[3], round0)
+			hashB, _ := mintProposal(t, n.cm, prevHash, keys[0], round1)
 
-		// Step 1: New binary locks on A (writes _lockStateKey(A) + _lockedBlockKey(A)).
-		n.setClock(round0)
-		n.prepare(51, 0)
-		_, err := n.ctx.NewProposalEndorsement(n.deliverProposal(propA))
-		r.NoError(err)
-		for _, idx := range []int{0, 2, 3} {
-			n.feedVote(keys, idx, hashA[:], PROPOSAL, round0)
-		}
-		r.True(n.ctx.round.IsLocked())
-		r.NoError(n.ctx.Stop(context.Background()))
+			// Lock on A so _signedVotesKey and minimal _statusKey(A) exist.
+			n.setClock(round0)
+			n.prepare(51, 0)
+			_, err := n.ctx.NewProposalEndorsement(n.deliverProposal(propA))
+			r.NoError(err)
+			for _, idx := range []int{0, 2, 3} {
+				n.feedVote(keys, idx, hashA[:], PROPOSAL, round0)
+			}
+			r.NoError(n.ctx.Stop(context.Background()))
 
-		staleLockedBlkA, err := getConsensusDB(t, dbPath, _lockedBlockKey)
-		r.NoError(err)
+			// Point _lockStateKey to B while _statusKey still holds A (or is missing/corrupt).
+			polB := proposalPOL(t, keys, []int{0, 2, 3}, hashB[:], round0)
+			lsB := &lockState{height: 51, round: 0, status: _locked, blkHash: hashB[:], proofOfLock: polB}
+			lsBBytes, err := lsB.serialize()
+			r.NoError(err)
+			putConsensusDB(t, dbPath, _lockStateKey, lsBBytes)
+			if tc.dropKey {
+				deleteConsensusDB(t, dbPath, _statusKey)
+			} else if tc.corruptIt {
+				putConsensusDB(t, dbPath, _statusKey, []byte{0xff, 0x01, 0x02})
+			}
 
-		// Step 2: Downgrade to v2.5.3 which locks on B, writing _lockStateKey(B) + _statusKey(B)
-		// while leaving the stale _lockedBlockKey(A) untouched.
-		blkB := n.deliverProposal(propB).Document().(*blockProposal).block
-		polB := proposalPOL(t, keys, []int{0, 2, 3}, hashB[:], round1)
-		lsB := &lockState{height: 51, round: 1, status: _locked, blkHash: hashB[:], proofOfLock: polB}
-		lsBBytes, err := lsB.serialize()
-		r.NoError(err)
-
-		emTmp, err := newEndorsementManager(nil, block.NewDeserializer(0))
-		r.NoError(err)
-		r.NoError(emTmp.RegisterBlock(blkB))
-		statusPb, err := emTmp.toProto()
-		r.NoError(err)
-		statusBytes, err := proto.Marshal(statusPb)
-		r.NoError(err)
-
-		putConsensusDB(t, dbPath, _lockStateKey, lsBBytes)
-		putConsensusDB(t, dbPath, _statusKey, statusBytes)
-		putConsensusDB(t, dbPath, _lockedBlockKey, staleLockedBlkA)
-
-		// Step 3: Re-upgrade to new binary. Must detect _lockedBlockKey hash mismatch,
-		// fall back to _statusKey, restore lock on B, and refuse unbacked proposal C in round 4.
-		re := newRLNodeWithDB(t, producer, delegates, keys, 1, dbPath, WithStartupAbstention(true))
-		re.setClock(round4)
-		re.prepare(51, 4)
-		r.False(re.ctx.abstaining())
-		r.True(re.ctx.round.IsLocked(), "must restore lock on B via _statusKey fallback")
-		r.Equal(hashB[:], re.ctx.round.HashOfBlockInLock())
-		r.NotNil(re.ctx.round.Block(hashB[:]))
-		_, err = re.ctx.NewProposalEndorsement(re.deliverProposal(propC))
-		r.Error(err, "locked on B: must refuse unbacked proposal C in round 4")
-		r.NoError(re.ctx.Stop(context.Background()))
-	})
-
-	t.Run("neither-matches-keeps-lock-and-takes-lock-lost-path", func(t *testing.T) {
-		dbPath := filepath.Join(t.TempDir(), "consensus.db")
-		n := newRLNodeWithDB(t, producer, delegates, keys, 1, dbPath)
-		prevHash := n.chain.TipHash()
-		hashA, propA := mintProposal(t, n.cm, prevHash, keys[3], round0)
-		hashB, _ := mintProposal(t, n.cm, prevHash, keys[0], round1)
-
-		// Lock on A so _signedVotesKey and _lockedBlockKey(A) exist.
-		n.setClock(round0)
-		n.prepare(51, 0)
-		_, err := n.ctx.NewProposalEndorsement(n.deliverProposal(propA))
-		r.NoError(err)
-		for _, idx := range []int{0, 2, 3} {
-			n.feedVote(keys, idx, hashA[:], PROPOSAL, round0)
-		}
-		r.NoError(n.ctx.Stop(context.Background()))
-
-		// Overwrite _lockStateKey to point to B while _lockedBlockKey still holds A and no _statusKey exists.
-		polB := proposalPOL(t, keys, []int{0, 2, 3}, hashB[:], round0)
-		lsB := &lockState{height: 51, round: 0, status: _locked, blkHash: hashB[:], proofOfLock: polB}
-		lsBBytes, err := lsB.serialize()
-		r.NoError(err)
-		putConsensusDB(t, dbPath, _lockStateKey, lsBBytes)
-
-		re := newRLNodeWithDB(t, producer, delegates, keys, 1, dbPath, WithStartupAbstention(true))
-		r.False(re.ctx.round.eManager.lockUnreadable, "mismatch must not be treated as unreadable lock")
-		r.NotNil(re.ctx.round.eManager.Lock(), "lock record must be kept")
-		re.setClock(round1)
-		re.prepare(51, 1)
-		r.False(re.ctx.round.IsLocked())
-		lostH, lostR := re.ctx.round.eManager.LockLost()
-		r.Equal(uint64(51), lostH)
-		r.Equal(uint32(1+_abstainRounds), lostR)
-		r.True(re.ctx.abstaining())
-		_, err = re.ctx.eManagerDB.Get(_eManagerNS, _lockStateKey)
-		r.NoError(err, "lock record must remain in BoltDB until height moves on")
-		r.NoError(re.ctx.Stop(context.Background()))
-	})
+			re := newRLNodeWithDB(t, producer, delegates, keys, 1, dbPath, WithStartupAbstention(true))
+			r.False(re.ctx.round.eManager.lockUnreadable, "mismatch must not be treated as unreadable lock")
+			r.NotNil(re.ctx.round.eManager.Lock(), "lock record must be kept")
+			re.setClock(round1)
+			re.prepare(51, 1)
+			r.False(re.ctx.round.IsLocked())
+			lostH, lostR := re.ctx.round.eManager.LockLost()
+			r.Equal(uint64(51), lostH)
+			r.Equal(uint32(1+_abstainRounds), lostR)
+			r.True(re.ctx.abstaining())
+			_, err = re.ctx.eManagerDB.Get(_eManagerNS, _lockStateKey)
+			r.NoError(err, "lock record must remain in BoltDB until height moves on")
+			r.NoError(re.ctx.Stop(context.Background()))
+		})
+	}
 }
 
 // Multi-node restart mid-height: endorsements collected in memory are not
