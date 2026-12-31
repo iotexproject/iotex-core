@@ -939,21 +939,62 @@ func (ctx *rollDPoSCtx) NewPreCommitEndorsement(
 }
 
 func (ctx *rollDPoSCtx) Commit(msg interface{}) (bool, error) {
+	pendingBlock, roundStartTime, committed, err := ctx.commitLocked(msg)
+	if err != nil || !committed {
+		return committed, err
+	}
+	if pendingBlock == nil {
+		// the height is already committed, e.g. by block sync, so the round is done
+		return true, nil
+	}
+	// Run epoch prefetch, proto serialization, and P2P block broadcast outside
+	// ctx.mutex so concurrent consensus readers/Prepare(H+1) are not blocked.
+	ctx.roundCalc.warmNextEpochOnCommit(pendingBlock.Height())
+	if blkProto := pendingBlock.ConvertToBlockPb(); blkProto != nil {
+		if err := ctx.broadcastHandler(blkProto); err != nil {
+			ctx.Logger().Error(
+				"error when broadcasting blkProto",
+				zap.Error(err),
+				zap.Uint64("block", pendingBlock.Height()),
+			)
+		}
+	} else {
+		ctx.Logger().Panic(
+			"error when converting a block into a proto msg",
+			zap.Uint64("block", pendingBlock.Height()),
+		)
+	}
+
+	_consensusDurationMtc.WithLabelValues().Set(float64(time.Since(roundStartTime)))
+	if pendingBlock.Height() > 1 {
+		prevBlkProposeTime, err := ctx.chain.BlockProposeTime(pendingBlock.Height() - 1)
+		if err != nil {
+			ctx.Logger().Error("Error when getting the previous block header.",
+				zap.Error(err),
+				zap.Uint64("height", pendingBlock.Height()-1),
+			)
+		}
+		_blockIntervalMtc.WithLabelValues().Set(float64(pendingBlock.Timestamp().Sub(prevBlkProposeTime)))
+	}
+	return true, nil
+}
+
+func (ctx *rollDPoSCtx) commitLocked(msg interface{}) (*block.Block, time.Time, bool, error) {
 	ctx.mutex.Lock()
 	defer ctx.mutex.Unlock()
 	blkHash, err := ctx.verifyVote(msg, []ConsensusVoteTopic{COMMIT})
 	switch errors.Cause(err) {
 	case ErrInsufficientEndorsements:
-		return false, nil
+		return nil, time.Time{}, false, nil
 	case nil:
 		ctx.loggerWithStats().Debug("Ready to commit")
 	default:
-		return false, err
+		return nil, time.Time{}, false, err
 	}
 	// this is redudant check for now, as we only accept endorsements of the received blocks
 	pendingBlock := ctx.round.Block(blkHash)
 	if pendingBlock == nil {
-		return false, nil
+		return nil, time.Time{}, false, nil
 	}
 	if ctx.round.Height()%100 == 0 {
 		ctx.logger().Info("consensus reached", zap.Uint64("blockHeight", ctx.round.Height()))
@@ -967,52 +1008,24 @@ func (ctx *rollDPoSCtx) Commit(msg interface{}) (bool, error) {
 			ctx.AcceptBlockTTL(ctx.round.height)+ctx.AcceptProposalEndorsementTTL(ctx.round.height)+ctx.AcceptLockEndorsementTTL(ctx.round.height),
 		),
 	); err != nil {
-		return false, errors.Wrap(err, "failed to add endorsements to block")
+		return nil, time.Time{}, false, errors.Wrap(err, "failed to add endorsements to block")
 	}
 
-	// Commit and broadcast the pending block
+	// Commit the pending block
 	if err := ctx.chain.CommitBlock(pendingBlock); err != nil {
 		switch {
 		case errors.Is(err, blockchain.ErrInvalidTipHeight):
 			// the height is already committed, e.g. by block sync, so the round is done
-			return true, nil
+			return nil, time.Time{}, true, nil
 		case errors.Is(err, blockchain.ErrPaused):
 			ctx.logger().Info("chain is paused, block will not be committed")
-			return false, nil
+			return nil, time.Time{}, false, nil
 		default:
 			log.L().Error("error when committing the block", zap.Error(err))
-			return false, errors.Wrap(err, "error when committing a block")
+			return nil, time.Time{}, false, errors.Wrap(err, "error when committing a block")
 		}
 	}
-	ctx.roundCalc.warmNextEpochOnCommit(pendingBlock.Height())
-	// Broadcast the committed block to the network
-	if blkProto := pendingBlock.ConvertToBlockPb(); blkProto != nil {
-		if err := ctx.broadcastHandler(blkProto); err != nil {
-			ctx.logger().Error(
-				"error when broadcasting blkProto",
-				zap.Error(err),
-				zap.Uint64("block", pendingBlock.Height()),
-			)
-		}
-	} else {
-		ctx.logger().Panic(
-			"error when converting a block into a proto msg",
-			zap.Uint64("block", pendingBlock.Height()),
-		)
-	}
-
-	_consensusDurationMtc.WithLabelValues().Set(float64(time.Since(ctx.round.roundStartTime)))
-	if pendingBlock.Height() > 1 {
-		prevBlkProposeTime, err := ctx.chain.BlockProposeTime(pendingBlock.Height() - 1)
-		if err != nil {
-			ctx.logger().Error("Error when getting the previous block header.",
-				zap.Error(err),
-				zap.Uint64("height", pendingBlock.Height()-1),
-			)
-		}
-		_blockIntervalMtc.WithLabelValues().Set(float64(pendingBlock.Timestamp().Sub(prevBlkProposeTime)))
-	}
-	return true, nil
+	return pendingBlock, ctx.round.roundStartTime, true, nil
 }
 
 func (ctx *rollDPoSCtx) encodeAndBroadcast(ecm *EndorsedConsensusMessage) error {

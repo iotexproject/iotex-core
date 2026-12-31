@@ -183,12 +183,42 @@ func (r *RollDPoS) HandleConsensusMsg(msg *iotextypes.ConsensusMessage) error {
 	if err := checkProposalFooterEmpty(msg); err != nil {
 		return err
 	}
-	if err := r.authenticateConsensusMessage(msg); err != nil {
-		// Preserve the existing treatment of votes arriving after commit on
-		// non-archive nodes, which cannot fork the preceding state anymore.
-		if msg.GetVote() != nil && errors.Is(err, factory.ErrNotSupported) {
-			return nil
+	// Votes are tiny and cheap to decode: parse, verify signature, and check
+	// endorser eligibility once instead of running authenticateConsensusMessage
+	// followed by a duplicate LoadProto + VerifyEndorsedDocument + CheckVoteEndorser.
+	if pb := msg.GetVote(); pb != nil {
+		en := &endorsement.Endorsement{}
+		if err := en.LoadProto(msg.GetEndorsement()); err != nil {
+			return err
 		}
+		vote := &ConsensusVote{}
+		if err := vote.LoadProto(pb); err != nil {
+			return err
+		}
+		if !endorsement.VerifyEndorsement(vote, en) {
+			return errors.New("failed to verify signature in endorsement")
+		}
+		if err := r.ctx.CheckVoteEndorser(msg.Height, vote, en); err != nil {
+			// Preserve the existing treatment of votes arriving after commit on
+			// non-archive nodes, which cannot fork the preceding state anymore.
+			if errors.Is(err, factory.ErrNotSupported) {
+				log.L().Debug("failed to verify vote", zap.Error(err))
+				return nil
+			}
+			return err
+		}
+		endorsedMessage := NewEndorsedConsensusMessage(msg.Height, vote, en)
+		switch vote.Topic() {
+		case PROPOSAL:
+			r.cfsm.ProduceReceiveProposalEndorsementEvent(endorsedMessage)
+		case LOCK:
+			r.cfsm.ProduceReceiveLockEndorsementEvent(endorsedMessage)
+		case COMMIT:
+			r.cfsm.ProduceReceivePreCommitEndorsementEvent(endorsedMessage)
+		}
+		return nil
+	}
+	if err := r.authenticateConsensusMessage(msg); err != nil {
 		return err
 	}
 	endorsedMessage := &EndorsedConsensusMessage{}
@@ -205,26 +235,6 @@ func (r *RollDPoS) HandleConsensusMsg(msg *iotextypes.ConsensusMessage) error {
 			return errors.Wrap(err, "failed to verify block proposal")
 		}
 		r.cfsm.ProduceReceiveBlockEvent(endorsedMessage)
-		return nil
-	case *ConsensusVote:
-		if err := r.ctx.CheckVoteEndorser(endorsedMessage.Height(), consensusMessage, en); err != nil {
-			// When an endorsement for a block is received after the block has already been committed,
-			// the system will attempt to fork at the previous block, which is not supported in non-archive mode.
-			// This situation is possible and can be safely ignored.
-			if errors.Is(err, factory.ErrNotSupported) {
-				log.L().Debug("failed to verify vote", zap.Error(err))
-				return nil
-			}
-			return errors.Wrapf(err, "failed to verify vote")
-		}
-		switch consensusMessage.Topic() {
-		case PROPOSAL:
-			r.cfsm.ProduceReceiveProposalEndorsementEvent(endorsedMessage)
-		case LOCK:
-			r.cfsm.ProduceReceiveLockEndorsementEvent(endorsedMessage)
-		case COMMIT:
-			r.cfsm.ProduceReceivePreCommitEndorsementEvent(endorsedMessage)
-		}
 		return nil
 	// TODO: response block by hash, requestBlock.BlockHash
 	default:
