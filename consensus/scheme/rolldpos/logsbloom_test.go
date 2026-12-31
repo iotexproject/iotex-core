@@ -500,7 +500,7 @@ func TestLogsBloomRoundBudget(t *testing.T) {
 	r.ErrorIs(err, errLogsBloomMismatch)
 	r.Equal(1, cc.validated)
 	r.Equal(blocks0+1, n.ctx.round.eManager.SizeWithBlock())
-	r.Equal(puts0+1, kv.puts, "registering the refused block writes the consensus DB once")
+	r.Equal(puts0, kv.puts, "registering the refused block does not write the consensus DB")
 
 	// the same proposer re-signs the block with other blooms, and sends the
 	// honest block and a repeat of the refused one: all dropped unexecuted
@@ -518,7 +518,7 @@ func TestLogsBloomRoundBudget(t *testing.T) {
 	}
 	r.Equal(1, cc.validated, "nothing else of the round is executed")
 	r.Equal(blocks0+1, n.ctx.round.eManager.SizeWithBlock(), "nothing else of the round is stored")
-	r.Equal(puts0+1, kv.puts, "nothing else of the round is written")
+	r.Equal(puts0, kv.puts, "nothing else of the round is written")
 	r.Equal(refused0+1, refusedCount(t))
 	r.Equal(firstHash[:], n.ctx.round.bloomRefused)
 
@@ -680,7 +680,7 @@ func TestLogsBloomKnownBlockReplay(t *testing.T) {
 	// z, x and y each validated once, then registered and known
 	r.Equal(3, cc.validated)
 	r.Equal(blocks0+3, n.ctx.round.eManager.SizeWithBlock())
-	r.Equal(puts0+3, kv.puts)
+	r.Equal(puts0, kv.puts)
 	r.Equal(refused0+3, refusedCount(t))
 	r.False(n.ctx.round.IsLocked())
 	r.Len(n.ctx.round.bloomRefusedBlocks, 3)
