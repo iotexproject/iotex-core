@@ -204,6 +204,18 @@ func (builder *Builder) buildFactory(forTest bool) error {
 	return nil
 }
 
+// consensusBlockInterval is the single source of the height-dependent
+// consensus block interval for FrameTx admission and block building.
+func (builder *Builder) consensusBlockInterval() func(uint64) time.Duration {
+	return consensusfsm.NewConsensusConfig(
+		builder.cfg.Consensus.RollDPoS.FSM,
+		builder.cfg.DardanellesUpgrade,
+		builder.cfg.WakeUpgrade,
+		builder.cfg.Genesis,
+		builder.cfg.Consensus.RollDPoS.Delay,
+	).BlockInterval
+}
+
 func (builder *Builder) createFactory(forTest bool) (factory.Factory, error) {
 	var dao db.KVStore
 	var err error
@@ -214,11 +226,15 @@ func (builder *Builder) createFactory(forTest bool) (factory.Factory, error) {
 	factoryDBCfg := builder.cfg.DB
 	factoryDBCfg.DBType = builder.cfg.Chain.FactoryDBType
 	if forTest {
-		return factory.NewStateDB(factoryCfg, db.NewMemKVStore(), append([]factory.StateDBOption{factory.RegistryStateDBOption(builder.cs.registry)}, builder.factoryOpts...)...)
+		return factory.NewStateDB(factoryCfg, db.NewMemKVStore(), append([]factory.StateDBOption{
+			factory.RegistryStateDBOption(builder.cs.registry),
+			factory.BlockIntervalStateDBOption(builder.consensusBlockInterval()),
+		}, builder.factoryOpts...)...)
 	}
 	opts := []factory.StateDBOption{
 		factory.RegistryStateDBOption(builder.cs.registry),
 		factory.DefaultPatchOption(),
+		factory.BlockIntervalStateDBOption(builder.consensusBlockInterval()),
 	}
 	opts = append(opts, builder.factoryOpts...)
 	if builder.cfg.Chain.EnableStateDBCaching {
@@ -348,27 +364,12 @@ func (builder *Builder) buildActionPool() error {
 		// unauthenticated FrameTx envelopes cannot enter queues or replace
 		// legitimate pending transactions.
 		cs := builder.cs
-		consensusCfg := consensusfsm.NewConsensusConfig(
-			builder.cfg.Consensus.RollDPoS.FSM,
-			builder.cfg.DardanellesUpgrade,
-			builder.cfg.WakeUpgrade,
-			builder.cfg.Genesis,
-			builder.cfg.Consensus.RollDPoS.Delay,
-		)
-		cs.blockInterval = consensusCfg.BlockInterval
 		frameTxValidator := evm.NewFrameTxAdmissionValidator(
 			builder.cs.factory,
 			builder.cfg.Chain.EVMNetworkID,
+			evm.WithAdmissionParent(cs.frameTxParent),
 			evm.WithAdmissionBlockInfo(
-				func() time.Time {
-					if cs.chain == nil {
-						return time.Time{}
-					}
-					if hdr, err := cs.chain.BlockHeaderByHeight(cs.chain.TipHeight()); err == nil && hdr != nil {
-						return hdr.Timestamp()
-					}
-					return time.Time{}
-				},
+				nil,
 				func(h uint64) (hash.Hash256, error) {
 					if cs.chain == nil {
 						return hash.ZeroHash256, nil
@@ -380,13 +381,13 @@ func (builder *Builder) buildActionPool() error {
 					return hdr.HashBlock(), nil
 				},
 			),
-			evm.WithAdmissionBlockInterval(consensusCfg.BlockInterval),
-			evm.WithAdmissionBaseFee(cs.nextBlockBaseFee),
+			evm.WithAdmissionBlockInterval(builder.consensusBlockInterval()),
 		)
 		builder.cs.frameTxAdmission = frameTxValidator
 		options = append(options,
 			actpool.WithPrivateValidator(frameTxValidator),
 			actpool.WithBaseFeeFunc(cs.nextBlockBaseFee),
+			actpool.WithFrameTxParent(cs.frameTxParent),
 		)
 		ac, err := actpool.NewActPool(builder.cfg.Genesis, builder.cs.factory, builder.cfg.ActPool, options...)
 		if err != nil {

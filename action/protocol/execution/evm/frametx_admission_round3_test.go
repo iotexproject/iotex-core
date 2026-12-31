@@ -181,7 +181,8 @@ func TestFrameTxAdmissionRound3Hardening(t *testing.T) {
 		Sender:  readManyEth,
 		Fees:    types.Fees{MaxFee: wantMaxFee, MaxPriorityFeePerGas: uint256.NewInt(1)},
 		Frames: []types.Frame{
-			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 500_000}, Value: new(uint256.Int)},
+			// 18 cold EXTCODESIZE reads use ~47k
+			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 60_000}, Value: new(uint256.Int)},
 		},
 	})
 	readManySelp, err := action.NewFrameTxSealedEnvelope(1, uint32(evmChainID), readManyTx)
@@ -219,7 +220,7 @@ func TestFrameTxAdmissionRound3Hardening(t *testing.T) {
 
 	evalBlockDep := func(sender common.Address, extraFrames ...types.Frame) bool {
 		frames := append([]types.Frame{
-			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 100_000}, Value: new(uint256.Int)},
+			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 40_000}, Value: new(uint256.Int)},
 		}, extraFrames...)
 		tx := types.NewTx(&types.FrameTx{
 			ChainID: uint256.NewInt(evmChainID),
@@ -240,7 +241,7 @@ func TestFrameTxAdmissionRound3Hardening(t *testing.T) {
 	expTarget := params.FrameTxExpiryVerifier
 	expData := []byte{0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff}
 	r.True(evalBlockDep(deadNumberEth, types.Frame{
-		Mode: types.ModeVerify, Target: &expTarget, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: expData,
+		Mode: types.ModeVerify, Target: &expTarget, GasLimits: types.Limits{Execution: 5_000}, Value: new(uint256.Int), Data: expData,
 	}), "canonical FrameTxExpiryVerifier must set ReadsBlockEnv=true")
 	r.False(evalBlockDep(deadNumberEth), "unexecuted NUMBER opcode (like IoTeXPQAccount.rotateKey) must NOT set ReadsBlockEnv=true")
 
@@ -280,7 +281,8 @@ func TestFrameTxAdmissionRound3Hardening(t *testing.T) {
 		Sender:  deadNumberEth,
 		Fees:    types.Fees{MaxFee: wantMaxFee, MaxPriorityFeePerGas: uint256.NewInt(1)},
 		Frames: []types.Frame{
-			{Mode: types.ModeProof, Target: &adapterEth, GasLimits: types.Limits{Execution: 1_000_000}, Value: new(uint256.Int), Data: buildPQProofFrameData(pqcrypto.AlgMLDSA65, mlPK, make([]byte, mlInfo.SignatureSize))},
+			// ML-DSA-65 through the adapter uses ~9.5k
+			{Mode: types.ModeProof, Target: &adapterEth, GasLimits: types.Limits{Execution: 20_000}, Value: new(uint256.Int), Data: buildPQProofFrameData(pqcrypto.AlgMLDSA65, mlPK, make([]byte, mlInfo.SignatureSize))},
 			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int)},
 		},
 	}
@@ -304,8 +306,8 @@ func TestFrameTxAdmissionRound3Hardening(t *testing.T) {
 		Sender:  deadNumberEth,
 		Fees:    types.Fees{MaxFee: wantMaxFee, MaxPriorityFeePerGas: uint256.NewInt(1)},
 		Frames: []types.Frame{
-			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 100_000}, Value: new(uint256.Int)},
-			{Mode: types.ModeVerify, Target: &expTarget, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: expData},
+			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 40_000}, Value: new(uint256.Int)},
+			{Mode: types.ModeVerify, Target: &expTarget, GasLimits: types.Limits{Execution: 5_000}, Value: new(uint256.Int), Data: expData},
 		},
 	}))
 	r.NoError(err)

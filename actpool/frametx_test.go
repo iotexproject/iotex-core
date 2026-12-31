@@ -125,7 +125,7 @@ func TestFrameTxActPoolAdmission(t *testing.T) {
 		// Funded sender can submit self-paying FrameTx at next nonce.
 		balances[senderAddr.String()] = big.NewInt(1e18)
 		ap.Reset()
-		selfPayNext := buildTestFrameTx(t, senderEth, nonce, nil)
+		selfPayNext := buildTestFrameTx(t, senderEth, nonce+1, nil)
 		r.NoError(ap.Add(context.Background(), selfPayNext))
 	})
 

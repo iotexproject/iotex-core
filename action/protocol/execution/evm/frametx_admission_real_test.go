@@ -186,6 +186,17 @@ func TestRealFrameTxAdmissionValidatorAndFrameReceipts(t *testing.T) {
 		return selp
 	}
 
+	// A real signed EOA prefix includes native PROOF and fast VERIFY work.
+	// The dependency reports the PROOF declaration and the VERIFY receipt,
+	// so the metered charge covers both while refunding unused VERIFY gas.
+	metered := val.(interface {
+		ValidateWithGas(context.Context, *action.SealedEnvelope) (uint64, error)
+	})
+	proofAndVerifyGas, err := metered.ValidateWithGas(admitCtx, signEOAFrameTx(0))
+	r.NoError(err)
+	r.Greater(proofAndVerifyGas, uint64(20_000))
+	r.Less(proofAndVerifyGas, uint64(70_000))
+
 	// 1. Queued future nonce gap >= 2 (state nonce is 0, tx nonce is 5!) must pass WITHOUT panicking!
 	r.NotPanics(func() {
 		payer, maxCost, _, err := rse.EvaluateFrameTxWithReads(admitCtx, signEOAFrameTx(5))

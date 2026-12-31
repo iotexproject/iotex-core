@@ -103,7 +103,6 @@ type ChainService struct {
 	consensus                consensus.Consensus
 	chain                    blockchain.Blockchain
 	factory                  factory.Factory
-	blockInterval            func(uint64) time.Duration
 	blockdao                 blockdao.BlockDAO
 	p2pAgent                 p2p.Agent
 	electionCommittee        committee.Committee
@@ -636,6 +635,11 @@ func (cs *ChainService) ValidateBlockBroadcast(pbBlock *iotextypes.Block) error 
 	return nil
 }
 
+// ErrFrameTxNotAcceptedByPool is returned by ValidateFrameTxBroadcastWithGas
+// when the local actpool's relay policy declines a FrameTx. Pool policy and
+// pending transactions can differ across nodes, so this does not debit a peer.
+var ErrFrameTxNotAcceptedByPool = errors.New("frame tx would not be accepted by the local pool")
+
 // ErrFrameTxAlreadySeen signals that a gossiped FrameTx is already present in
 // actpool and should be ignored rather than re-relayed.
 var ErrFrameTxAlreadySeen = errors.New("frame tx already in pool")
@@ -664,67 +668,165 @@ func (cs *ChainService) nextBlockBaseFee() *big.Int {
 	return new(big.Int).SetUint64(action.InitialBaseFee)
 }
 
-// ValidateFrameTxBroadcast runs prefix-only EIP-8141 PROOF+VERIFY admission
-// checks against the current state tip+1 before gossip relay approves a
-// Type 0x06 frame transaction.
+// FrameTxBroadcastVersion identifies one observed parent and its pool reset.
+type FrameTxBroadcastVersion struct {
+	ParentHash     hash.Hash256
+	ParentHeight   uint64
+	PoolGeneration uint64
+}
+
+func (cs *ChainService) frameTxParent() (protocol.TipInfo, error) {
+	if cs == nil || cs.chain == nil || cs.blockdao == nil || cs.factory == nil {
+		return protocol.TipInfo{}, action.ErrFrameTxStateChanged
+	}
+	height, err := cs.factory.Height()
+	if err != nil {
+		return protocol.TipInfo{}, action.ErrFrameTxStateChanged
+	}
+	parent := protocol.TipInfo{Height: height}
+	if height == 0 {
+		g := cs.chain.Genesis()
+		parent.Hash, parent.Timestamp = g.Hash(), time.Unix(g.Timestamp, 0)
+	} else {
+		hdr, err := cs.blockdao.HeaderByHeight(height)
+		if err != nil || hdr == nil || hdr.Height() != height {
+			return protocol.TipInfo{}, action.ErrFrameTxStateChanged
+		}
+		tipHash, err := cs.blockdao.GetBlockHash(height)
+		if err != nil || tipHash != hdr.HashBlock() {
+			return protocol.TipInfo{}, action.ErrFrameTxStateChanged
+		}
+		parent.Hash, parent.Timestamp = tipHash, hdr.Timestamp()
+		parent.BaseFee, parent.GasUsed = hdr.BaseFee(), hdr.GasUsed()
+	}
+
+	// Check both sides after reading the header. Neither observation
+	// participates in block storage, state commit or indexer recovery.
+	tip, tipErr := cs.blockdao.Height()
+	stateHeight, stateErr := cs.factory.Height()
+	if tipErr != nil || stateErr != nil || tip != height || stateHeight != height {
+		return protocol.TipInfo{}, action.ErrFrameTxStateChanged
+	}
+	return parent, nil
+}
+
+func (cs *ChainService) frameTxBroadcastVersion(parent protocol.TipInfo) (FrameTxBroadcastVersion, error) {
+	version := FrameTxBroadcastVersion{ParentHash: parent.Hash, ParentHeight: parent.Height}
+	stable := true
+	if pool, ok := cs.actpool.(interface{ FrameTxRelayPoolVersion() (uint64, bool) }); ok {
+		version.PoolGeneration, stable = pool.FrameTxRelayPoolVersion()
+	}
+	if !stable {
+		return FrameTxBroadcastVersion{}, action.ErrFrameTxStateChanged
+	}
+	return version, nil
+}
+
+// FrameTxBroadcastState supplies the exact version a relay check may cache.
+func (cs *ChainService) FrameTxBroadcastState() (FrameTxBroadcastVersion, error) {
+	if cs != nil && cs.frameTxAdmission == nil {
+		if cs.blockdao == nil {
+			return FrameTxBroadcastVersion{}, nil
+		}
+		height, err := cs.blockdao.Height()
+		if err != nil {
+			return FrameTxBroadcastVersion{}, nil
+		}
+		parentHash, _ := cs.blockdao.GetBlockHash(height)
+		return FrameTxBroadcastVersion{ParentHeight: height, ParentHash: parentHash}, nil
+	}
+	parent, err := cs.frameTxParent()
+	if err != nil {
+		return FrameTxBroadcastVersion{}, err
+	}
+	return cs.frameTxBroadcastVersion(parent)
+}
+
+// ValidateFrameTxBroadcast runs the admission checks on a stable parent.
 func (cs *ChainService) ValidateFrameTxBroadcast(selp *action.SealedEnvelope) error {
 	_, err := cs.ValidateFrameTxBroadcastWithGas(selp)
 	return err
 }
 
-// ValidateFrameTxBroadcastWithGas runs prefix-only EIP-8141 PROOF+VERIFY
-// admission checks against tip+1 and returns the actual EVM prefix gas consumed
-// (0 if validation exited before EVM execution) alongside any error.
+// ValidateFrameTxBroadcastWithGas returns metered prefix work and the relay decision.
 func (cs *ChainService) ValidateFrameTxBroadcastWithGas(selp *action.SealedEnvelope) (uint64, error) {
-	if selp == nil || selp.TxType() != action.FrameTxType {
+	if selp == nil || selp.TxType() != action.FrameTxType || cs == nil || cs.frameTxAdmission == nil || cs.chain == nil {
 		return 0, nil
 	}
-	if cs.frameTxAdmission == nil || cs.chain == nil {
+	version, err := cs.FrameTxBroadcastState()
+	if err != nil {
+		return 0, err
+	}
+	return cs.ValidateFrameTxBroadcastAt(selp, version)
+}
+
+// ValidateFrameTxBroadcastAt checks one version and makes any intervening
+// parent or pool Reset change retryable, including on rejected transactions.
+func (cs *ChainService) ValidateFrameTxBroadcastAt(selp *action.SealedEnvelope, expected FrameTxBroadcastVersion) (gas uint64, resultErr error) {
+	if selp == nil || selp.TxType() != action.FrameTxType || cs == nil || cs.frameTxAdmission == nil || cs.chain == nil {
 		return 0, nil
 	}
+	parent, err := cs.frameTxParent()
+	if err != nil {
+		return 0, err
+	}
+	actual, err := cs.frameTxBroadcastVersion(parent)
+	if err != nil || actual != expected {
+		return 0, action.ErrFrameTxStateChanged
+	}
+	defer func() {
+		current, err := cs.FrameTxBroadcastState()
+		if err != nil || current != expected {
+			resultErr = action.ErrFrameTxStateChanged
+		}
+	}()
+
 	if cs.actpool != nil {
 		if h, err := selp.Hash(); err == nil {
-			if _, aerr := cs.actpool.GetActionByHash(h); aerr == nil {
+			if _, err := cs.actpool.GetActionByHash(h); err == nil {
 				return 0, ErrFrameTxAlreadySeen
 			}
 		}
-	}
-	g := cs.chain.Genesis()
-	tipHeight := cs.chain.TipHeight()
-	if cs.factory != nil {
-		if sfHeight, err := cs.factory.Height(); err == nil {
-			tipHeight = sfHeight
-		}
-	}
-	height := tipHeight + 1
-	var nextTS time.Time
-	if hdr, err := cs.chain.BlockHeaderByHeight(tipHeight); err == nil && hdr != nil {
-		interval := g.BlockInterval
-		if cs.blockInterval != nil {
-			if d := cs.blockInterval(height); d > 0 {
-				interval = d
+		if pool, ok := cs.actpool.(interface {
+			CheckFrameTxReplacement(*action.SealedEnvelope) error
+		}); ok {
+			if err := pool.CheckFrameTxReplacement(selp); err != nil {
+				return 0, errors.Wrap(ErrFrameTxNotAcceptedByPool, err.Error())
 			}
-		} else if g.IsWake(height) {
-			interval = 2500 * time.Millisecond
-		} else if g.IsDardanelles(height) {
-			interval = 5 * time.Second
 		}
-		nextTS = hdr.Timestamp().Add(interval)
 	}
+
+	g := cs.chain.Genesis()
 	ctx := protocol.WithFeatureCtx(protocol.WithBlockCtx(
 		protocol.WithBlockchainCtx(
 			genesis.WithGenesisContext(context.Background(), g),
 			protocol.BlockchainCtx{
+				Tip:          parent,
 				ChainID:      cs.chain.ChainID(),
 				EvmNetworkID: cs.chain.EvmNetworkID(),
 			},
 		),
-		protocol.BlockCtx{
-			BlockHeight:    height,
-			BlockTimeStamp: nextTS,
-			BaseFee:        cs.nextBlockBaseFee(),
-		},
+		protocol.BlockCtx{BlockHeight: parent.Height + 1},
 	))
+	if vr, ok := cs.frameTxAdmission.(interface {
+		ValidateForRelay(context.Context, *action.SealedEnvelope) (uint64, address.Address, *big.Int, error)
+	}); ok {
+		gas, payer, cost, err := vr.ValidateForRelay(ctx, selp)
+		if err != nil {
+			return gas, err
+		}
+		if pc, ok := cs.actpool.(interface {
+			CheckFrameTxAcceptable(context.Context, *action.SealedEnvelope, address.Address, *big.Int) error
+		}); ok {
+			if perr := pc.CheckFrameTxAcceptable(ctx, selp, payer, cost); perr != nil {
+				if errors.Is(perr, action.ErrExistedInPool) {
+					return gas, ErrFrameTxAlreadySeen
+				}
+				return gas, errors.Wrap(ErrFrameTxNotAcceptedByPool, perr.Error())
+			}
+		}
+		return gas, nil
+	}
 	if vg, ok := cs.frameTxAdmission.(interface {
 		ValidateWithGas(context.Context, *action.SealedEnvelope) (uint64, error)
 	}); ok {

@@ -10,13 +10,46 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
+	"github.com/iotexproject/iotex-core/v2/actpool"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
+	"github.com/iotexproject/iotex-core/v2/chainservice"
 	"github.com/iotexproject/iotex-core/v2/config"
 	"github.com/iotexproject/iotex-core/v2/pkg/probe"
+	"github.com/iotexproject/iotex-core/v2/test/identityset"
+	"github.com/iotexproject/iotex-core/v2/test/mock/mock_chainmanager"
 	"github.com/iotexproject/iotex-core/v2/testutil"
 )
+
+func TestNewServerFrameTxRelayWithoutEvaluator(t *testing.T) {
+	r := require.New(t)
+	cfg, cleanup := newConfig(t)
+	defer cleanup()
+	cfg.ActPool.Store = nil
+	reader := mock_chainmanager.NewMockStateReader(gomock.NewController(t))
+	reader.EXPECT().Height().Return(uint64(0), nil).AnyTimes()
+	custom, err := actpool.NewActPool(cfg.Genesis, reader, cfg.ActPool)
+	r.NoError(err)
+	srv, err := NewServer(cfg, func(b *chainservice.Builder) { b.SetActionPool(custom) })
+	r.NoError(err)
+	ctx := context.Background()
+	r.NoError(srv.Start(ctx))
+	defer func() { r.NoError(srv.Stop(ctx)) }()
+	cs := srv.rootChainService
+	r.Same(custom, cs.ActionPool())
+	sender := common.BytesToAddress(identityset.Address(1).Bytes())
+	pb := makeCustomGossipFrameTxPB(t, cfg.Chain.ID, sender, 1, 50_000, 1_000_000, 1, nil)
+	validator := newFrameTxGossipValidator(cfg.Chain.ID, cfg.Chain.EVMNetworkID, cs.ValidateFrameTxBroadcast)
+	validator.getVersion = cs.FrameTxBroadcastState
+	validator.validateAt = cs.ValidateFrameTxBroadcastAt
+	r.False(validator.shouldIgnore("relay", pb))
+	gas, err := cs.ValidateFrameTxBroadcastAt(nil, chainservice.FrameTxBroadcastVersion{})
+	r.NoError(err)
+	r.Zero(gas)
+}
 
 func TestStop(t *testing.T) {
 	require := require.New(t)

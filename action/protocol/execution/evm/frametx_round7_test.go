@@ -114,7 +114,7 @@ func TestRound7_P1_1_ExpiryVerifierTopLevelVerifyTargetOnly(t *testing.T) {
 				Sender:  sender,
 				Fees:    types.Fees{MaxFee: maxFee, MaxPriorityFeePerGas: uint256.NewInt(1)},
 				Frames: []types.Frame{
-					{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 150_000}, Value: new(uint256.Int)},
+					{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 60_000}, Value: new(uint256.Int)},
 				},
 			}))
 			r.NoError(err)

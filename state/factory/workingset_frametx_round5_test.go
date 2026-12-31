@@ -200,16 +200,15 @@ func newRound5MintHarness(t *testing.T, blockGasLimit uint64, accounts map[commo
 	}
 }
 
-func (h *round5MintHarness) mintBlock() *block.Block {
+func (h *round5MintHarness) nextBlockContext(parent context.Context, ts time.Time) context.Context {
 	nextHeight := h.tip.Height + 1
-	ts := time.Unix(h.cfg.Genesis.Timestamp+int64(nextHeight)*5, 0)
 	baseFee := protocol.CalcBaseFee(h.cfg.Genesis.Blockchain, &h.tip)
-	ctx := protocol.WithRegistry(
+	return protocol.WithRegistry(
 		protocol.WithFeatureWithHeightCtx(
 			protocol.WithFeatureCtx(
 				protocol.WithBlockCtx(
 					protocol.WithBlockchainCtx(
-						genesis.WithGenesisContext(context.Background(), h.cfg.Genesis),
+						genesis.WithGenesisContext(parent, h.cfg.Genesis),
 						protocol.BlockchainCtx{
 							ChainID:      1,
 							EvmNetworkID: 4689,
@@ -230,6 +229,12 @@ func (h *round5MintHarness) mintBlock() *block.Block {
 		),
 		h.sf.(*stateDB).registry,
 	)
+}
+
+func (h *round5MintHarness) mintBlock() *block.Block {
+	nextHeight := h.tip.Height + 1
+	ts := time.Unix(h.cfg.Genesis.Timestamp+int64(nextHeight)*5, 0)
+	ctx := h.nextBlockContext(context.Background(), ts)
 	blk, err := h.sf.Mint(ctx, h.ap, identityset.PrivateKey(h.producer))
 	h.r.NoError(err)
 	h.r.NoError(h.sf.Validate(ctx, blk))
@@ -294,7 +299,7 @@ func makeMintFrameTx(
 			{
 				Mode:      types.ModeVerify,
 				Flags:     types.ApproveExecution,
-				GasLimits: types.Limits{Execution: 60_000},
+				GasLimits: types.Limits{Execution: 45_000},
 				Value:     new(uint256.Int),
 				Data:      senderData,
 			},
@@ -302,7 +307,7 @@ func makeMintFrameTx(
 				Mode:      types.ModeVerify,
 				Target:    &p,
 				Flags:     types.ApprovePayment,
-				GasLimits: types.Limits{Execution: 60_000},
+				GasLimits: types.Limits{Execution: 45_000},
 				Value:     new(uint256.Int),
 				Data:      payerData,
 			},

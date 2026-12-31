@@ -43,8 +43,8 @@ func init() {
 type blockProductionCtxKey struct{}
 
 // WithBlockProductionCtx marks ctx as running an action for a draft block the
-// node is producing. It only labels what observeOriginWrittenBack reports; it
-// changes no result.
+// node is producing. It enables local execution observations, including the
+// gas charge for a FrameTx that the draft discards.
 func WithBlockProductionCtx(ctx context.Context) context.Context {
 	return context.WithValue(ctx, blockProductionCtxKey{}, struct{}{})
 }

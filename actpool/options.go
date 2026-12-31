@@ -13,6 +13,7 @@ import (
 	"github.com/facebookgo/clock"
 
 	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/action/protocol"
 )
 
 // ActQueueOption is the option for actQueue.
@@ -92,6 +93,15 @@ func WithAdmissionValidator(v action.SealedEnvelopeValidator) func(*actPool) err
 func WithBaseFeeFunc(fn func() *big.Int) func(*actPool) error {
 	return func(ap *actPool) error {
 		ap.nextBaseFee = fn
+		return nil
+	}
+}
+
+// WithFrameTxParent supplies the observed parent for local admission,
+// pool revalidation and mint replay.
+func WithFrameTxParent(parent func() (protocol.TipInfo, error)) func(*actPool) error {
+	return func(ap *actPool) error {
+		ap.frameTxParent = parent
 		return nil
 	}
 }

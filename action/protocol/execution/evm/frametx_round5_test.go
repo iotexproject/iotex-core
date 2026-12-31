@@ -358,7 +358,7 @@ func TestRound5_P2_8_EcrecoverThirdPartySignerAndSTO021ERC20Paymaster(t *testing
 			{
 				Mode:      types.ModeVerify,
 				Flags:     types.ApproveExecutionAndPayment,
-				GasLimits: types.Limits{Execution: 120_000},
+				GasLimits: types.Limits{Execution: 30_000}, // one ecrecover, ~6.2k used
 				Value:     new(uint256.Int),
 				Data:      ecrecInput[:],
 			},
@@ -537,8 +537,8 @@ func TestRound5_P2_8_EcrecoverThirdPartySignerAndSTO021ERC20Paymaster(t *testing
 		Sender:  userSender,
 		Fees:    types.Fees{MaxFee: maxFee, MaxPriorityFeePerGas: uint256.NewInt(1)},
 		Frames: []types.Frame{
-			{Mode: types.ModeVerify, Flags: types.ApproveExecution, GasLimits: types.Limits{Execution: 40_000}, Value: new(uint256.Int)},
-			{Mode: types.ModeVerify, Target: &erc20Paymaster, Flags: types.ApprovePayment, GasLimits: types.Limits{Execution: 150_000}, Value: new(uint256.Int)},
+			{Mode: types.ModeVerify, Flags: types.ApproveExecution, GasLimits: types.Limits{Execution: 20_000}, Value: new(uint256.Int)},
+			{Mode: types.ModeVerify, Target: &erc20Paymaster, Flags: types.ApprovePayment, GasLimits: types.Limits{Execution: 60_000}, Value: new(uint256.Int)},
 		},
 	}))
 	r.NoError(err)
@@ -571,8 +571,8 @@ func TestRound5_P2_8_EcrecoverThirdPartySignerAndSTO021ERC20Paymaster(t *testing
 		Sender:  userSender,
 		Fees:    types.Fees{MaxFee: maxFee, MaxPriorityFeePerGas: uint256.NewInt(1)},
 		Frames: []types.Frame{
-			{Mode: types.ModeVerify, Flags: types.ApproveExecution, GasLimits: types.Limits{Execution: 40_000}, Value: new(uint256.Int)},
-			{Mode: types.ModeVerify, Target: &badOtherUserPM, Flags: types.ApprovePayment, GasLimits: types.Limits{Execution: 150_000}, Value: new(uint256.Int)},
+			{Mode: types.ModeVerify, Flags: types.ApproveExecution, GasLimits: types.Limits{Execution: 20_000}, Value: new(uint256.Int)},
+			{Mode: types.ModeVerify, Target: &badOtherUserPM, Flags: types.ApprovePayment, GasLimits: types.Limits{Execution: 60_000}, Value: new(uint256.Int)},
 		},
 	}))
 	r.NoError(err)
@@ -589,8 +589,8 @@ func TestRound5_P2_8_EcrecoverThirdPartySignerAndSTO021ERC20Paymaster(t *testing
 		Sender:  userSender,
 		Fees:    types.Fees{MaxFee: maxFee, MaxPriorityFeePerGas: uint256.NewInt(1)},
 		Frames: []types.Frame{
-			{Mode: types.ModeVerify, Flags: types.ApproveExecution, GasLimits: types.Limits{Execution: 40_000}, Value: new(uint256.Int)},
-			{Mode: types.ModeVerify, Target: &badSupplyPM, Flags: types.ApprovePayment, GasLimits: types.Limits{Execution: 150_000}, Value: new(uint256.Int)},
+			{Mode: types.ModeVerify, Flags: types.ApproveExecution, GasLimits: types.Limits{Execution: 20_000}, Value: new(uint256.Int)},
+			{Mode: types.ModeVerify, Target: &badSupplyPM, Flags: types.ApprovePayment, GasLimits: types.Limits{Execution: 60_000}, Value: new(uint256.Int)},
 		},
 	}))
 	r.NoError(err)

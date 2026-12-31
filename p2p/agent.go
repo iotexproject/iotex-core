@@ -9,12 +9,14 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/ethereum/go-ethereum/core/types"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multiaddr"
@@ -30,6 +32,7 @@ import (
 	"github.com/iotexproject/go-pkgs/hash"
 	goproto "github.com/iotexproject/iotex-proto/golang"
 	"github.com/iotexproject/iotex-proto/golang/iotexrpc"
+	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/consensus/scheme"
@@ -195,6 +198,8 @@ type (
 		bootNodeAddr                []multiaddr.Multiaddr
 		reconnectTimeout            time.Duration
 		reconnectTask               *routine.RecurringTask
+		connectedPeerTask           *routine.RecurringTask
+		connectedPeerObserver       func(map[string]time.Time)
 		qosMetrics                  *Qos
 		unifiedTopic                atomic.Bool
 		isUnifiedTopic              func(height uint64) bool
@@ -376,6 +381,23 @@ func (p *agent) duplicateActions(msg *iotexrpc.BroadcastMsg) bool {
 	return false
 }
 
+// FrameTxs have their own version-scoped deduplication after decoding and
+// admission. A relay can retry the same payload after a temporary refusal.
+func containsFrameTx(msg proto.Message) bool {
+	isFrame := func(act *iotextypes.Action) bool {
+		raw := act.GetCore().GetTxContainer().GetRaw()
+		return act.GetEncoding() == iotextypes.Encoding_TX_CONTAINER && len(raw) > 0 && raw[0] == types.FrameTxType
+	}
+	switch msg := msg.(type) {
+	case *iotextypes.Action:
+		return isFrame(msg)
+	case *iotextypes.Actions:
+		return slices.ContainsFunc(msg.GetActions(), isFrame)
+	default:
+		return false
+	}
+}
+
 // hostOptions returns the go-p2p host options derived from the agent config.
 func (p *agent) hostOptions() []p2p.Option {
 	opts := []p2p.Option{
@@ -521,7 +543,10 @@ func (p *agent) Start(ctx context.Context) (err error) {
 
 	// check network connectivity every 60 blocks, and reconnect in case of disconnection
 	p.reconnectTask = routine.NewRecurringTask(p.reconnect, p.reconnectTimeout)
-	return p.reconnectTask.Start(ctx)
+	if err := p.reconnectTask.Start(ctx); err != nil {
+		return err
+	}
+	return p.startConnectedPeerObserver(ctx)
 }
 
 func (p *agent) Stop(ctx context.Context) error {
@@ -529,6 +554,13 @@ func (p *agent) Stop(ctx context.Context) error {
 		return ErrAgentNotStarted
 	}
 	log.L().Info("p2p is shutting down.", zap.Error(ctx.Err()))
+	if p.connectedPeerTask != nil {
+		if err := p.connectedPeerTask.Stop(ctx); err != nil {
+			return err
+		}
+		p.connectedPeerTask = nil
+		p.connectedPeerObserver(nil)
+	}
 	if p.reconnectTask != nil {
 		if err := p.reconnectTask.Stop(ctx); err != nil {
 			return err
@@ -795,7 +827,7 @@ func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.
 		return pubsub.ValidationReject
 	}
 	// dedup message
-	if p.duplicateActions(&broadcast) {
+	if !containsFrameTx(pMsg) && p.duplicateActions(&broadcast) {
 		log.L().Debug("duplicate msg", zap.Int("type", int(broadcast.MsgType)))
 		return pubsub.ValidationIgnore
 	}
