@@ -7,7 +7,9 @@ package block
 
 import (
 	"context"
+	"runtime"
 	"sync"
+	"sync/atomic"
 
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/pkg/errors"
@@ -51,18 +53,55 @@ func (v *validator) validateActions(
 	actions []*action.SealedEnvelope,
 	errChan chan error,
 ) {
-	var wg sync.WaitGroup
-	for _, selp := range actions {
-		wg.Add(1)
-		go func(s *action.SealedEnvelope) {
-			defer wg.Done()
+	n := len(actions)
+	if n == 0 {
+		return
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if n <= 4 || workers <= 1 {
+		for _, selp := range actions {
 			for _, sev := range v.validators {
-				if err := sev.Validate(ctx, s); err != nil {
+				if err := sev.Validate(ctx, selp); err != nil {
 					errChan <- err
 					return
 				}
 			}
-		}(selp)
+		}
+		return
+	}
+	if workers > n {
+		workers = n
+	}
+	if workers > 16 {
+		workers = 16
+	}
+	var (
+		nextIdx atomic.Int64
+		stop    atomic.Bool
+		wg      sync.WaitGroup
+	)
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				if stop.Load() {
+					return
+				}
+				i := int(nextIdx.Add(1) - 1)
+				if i >= n {
+					return
+				}
+				s := actions[i]
+				for _, sev := range v.validators {
+					if err := sev.Validate(ctx, s); err != nil {
+						stop.Store(true)
+						errChan <- err
+						return
+					}
+				}
+			}
+		}()
 	}
 	wg.Wait()
 }

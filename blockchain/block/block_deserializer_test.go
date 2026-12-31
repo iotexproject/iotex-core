@@ -135,3 +135,25 @@ func TestBlockDuplicateFooterEndorsements(t *testing.T) {
 		require.Len(t, blk.Endorsements(), n)
 	}
 }
+
+func TestParallelBodyDecodeDeterministicError(t *testing.T) {
+	r := require.New(t)
+	bd := &Deserializer{}
+
+	pb := proto.Clone(&_pbBlock).(*iotextypes.Block)
+	pb.Body.Actions = make([]*iotextypes.Action, 64)
+	for i := range pb.Body.Actions {
+		pb.Body.Actions[i] = _pbBlock.Body.Actions[0]
+	}
+	// Put two distinct failures at index 5 (short signature) and index 40 (nil action).
+	badSig := proto.Clone(_pbBlock.Body.Actions[0]).(*iotextypes.Action)
+	badSig.Signature = []byte{1, 2, 3}
+	pb.Body.Actions[5] = badSig
+	pb.Body.Actions[40] = nil
+
+	for iter := 0; iter < 50; iter++ {
+		_, err := bd.FromBlockProto(pb)
+		r.Error(err)
+		r.ErrorContains(err, "invalid signature length = 3")
+	}
+}

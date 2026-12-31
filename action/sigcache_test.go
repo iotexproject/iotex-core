@@ -1,0 +1,238 @@
+// Copyright (c) 2026 IoTeX Foundation
+// This source code is provided 'as is' and no warranties are given as to title or non-infringement, merchantability
+// or fitness for purpose and, to the extent permitted by law, all liability for your use of the code is disclaimed.
+// This source code is governed by Apache License 2.0 that can be found in the LICENSE file.
+
+package action
+
+import (
+	"math/big"
+	"sync"
+	"testing"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	ethcrypto "github.com/ethereum/go-ethereum/crypto"
+	"github.com/iotexproject/go-pkgs/crypto"
+	"github.com/iotexproject/go-pkgs/hash"
+	"github.com/iotexproject/iotex-proto/golang/iotextypes"
+	"github.com/stretchr/testify/require"
+
+	"github.com/iotexproject/iotex-core/v2/test/identityset"
+)
+
+func TestSigCacheScalarBoundaries(t *testing.T) {
+	r := require.New(t)
+
+	// Zero S is rejected.
+	r.False(isLowSecp256k1S(make([]byte, 32)))
+
+	// S = 1 is accepted.
+	one := make([]byte, 32)
+	one[31] = 1
+	r.True(isLowSecp256k1S(one))
+
+	// Exact floor(N/2) is accepted.
+	halfN := new(big.Int).Rsh(ethcrypto.S256().Params().N, 1)
+	halfNBytes := make([]byte, 32)
+	halfN.FillBytes(halfNBytes)
+	r.Equal(secp256k1HalfN[:], halfNBytes)
+	r.True(isLowSecp256k1S(halfNBytes))
+
+	// floor(N/2) + 1 is rejected (matches secp256k1 VerifySignature high-S rejection).
+	overHalf := new(big.Int).Add(halfN, big.NewInt(1))
+	overHalfBytes := make([]byte, 32)
+	overHalf.FillBytes(overHalfBytes)
+	r.False(isLowSecp256k1S(overHalfBytes))
+
+	// Canonical V values.
+	for _, v := range []byte{0, 1, 27, 28} {
+		r.True(canonicalSecp256k1V(v), "v=%d", v)
+	}
+	for _, v := range []byte{2, 3, 26, 29, 35, 255} {
+		r.False(canonicalSecp256k1V(v), "v=%d", v)
+	}
+}
+
+func TestSigCacheHighSAndNonCanonicalVNotCached(t *testing.T) {
+	r := require.New(t)
+	ResetSigCaches()
+
+	sk := identityset.PrivateKey(0)
+	pub := sk.PublicKey().Bytes()
+	msgHash := hash.Hash256b([]byte("sigcache-high-s-test"))
+	sig, err := sk.Sign(msgHash[:])
+	r.NoError(err)
+	r.Len(sig, 65)
+	r.True(sk.PublicKey().Verify(msgHash[:], sig))
+
+	// Craft high-S malleable signature: s' = N - s, v' = v ^ 1.
+	n := ethcrypto.S256().Params().N
+	s := new(big.Int).SetBytes(sig[32:64])
+	highS := new(big.Int).Sub(n, s)
+	highSig := make([]byte, 65)
+	copy(highSig[:32], sig[:32])
+	highS.FillBytes(highSig[32:64])
+	highSig[64] = sig[64] ^ 1
+
+	// RecoverPubkey accepts high-S, while VerifySignature rejects it.
+	rec, err := crypto.RecoverPubkey(msgHash[:], highSig)
+	r.NoError(err)
+	r.Equal(pub, rec.Bytes())
+	r.False(sk.PublicKey().Verify(msgHash[:], highSig))
+
+	// Cache MUST refuse to store high-S or non-canonical V.
+	putVerifiedSecp256k1Recovery(msgHash[:], pub, highSig)
+	r.False(hasVerifiedSecp256k1Recovery(msgHash[:], pub, highSig))
+
+	badVSig := append([]byte(nil), sig...)
+	badVSig[64] = 2
+	putVerifiedSecp256k1Recovery(msgHash[:], pub, badVSig)
+	r.False(hasVerifiedSecp256k1Recovery(msgHash[:], pub, badVSig))
+
+	// Canonical valid signature is cached and lookup matches exact (hash, pub, sig).
+	putVerifiedSecp256k1Recovery(msgHash[:], pub, sig)
+	r.True(hasVerifiedSecp256k1Recovery(msgHash[:], pub, sig))
+	gotPub, ok := lookupRecoveredSecp256k1(msgHash[:], sig)
+	r.True(ok)
+	r.Equal(pub, gotPub.Bytes())
+
+	// Wrong pubkey, wrong hash, or mutated signature must miss.
+	otherPub := identityset.PrivateKey(1).PublicKey().Bytes()
+	r.False(hasVerifiedSecp256k1Recovery(msgHash[:], otherPub, sig))
+	mutSig := append([]byte(nil), sig...)
+	mutSig[0] ^= 0xff
+	r.False(hasVerifiedSecp256k1Recovery(msgHash[:], pub, mutSig))
+	mutHash := msgHash
+	mutHash[31] ^= 0x01
+	r.False(hasVerifiedSecp256k1Recovery(mutHash[:], pub, sig))
+}
+
+func TestSigCacheFlippedRecoveryIDPreservesVerifyBehavior(t *testing.T) {
+	r := require.New(t)
+	ResetSigCaches()
+
+	sk := identityset.PrivateKey(0)
+	elp := (&EnvelopeBuilder{}).SetChainID(1).SetNonce(1).SetGasLimit(21000).
+		SetGasPrice(big.NewInt(1)).
+		SetAction(NewTransfer(big.NewInt(1), identityset.Address(1).String(), nil)).Build()
+	selp, err := Sign(elp, sk)
+	r.NoError(err)
+
+	// Flip recovery ID parity (0 <-> 1): Verify ignores sig[64] parity so
+	// VerifySignature must still succeed, and must NOT poison recovery cache
+	// with a mismatched recovery ID.
+	flipped := *selp
+	flipped.signature = append([]byte(nil), selp.signature...)
+	flipped.signature[64] ^= 1
+	r.NoError(flipped.VerifySignature())
+
+	h, err := flipped.envelopeHash()
+	r.NoError(err)
+	r.False(hasVerifiedSecp256k1Recovery(h[:], flipped.srcPubkey.Bytes(), flipped.signature))
+}
+
+func TestSigCacheCrossEncodingAndLoadProtoEquivalence(t *testing.T) {
+	r := require.New(t)
+	ResetSigCaches()
+
+	const evmID uint32 = 4689
+	sk := identityset.PrivateKey(0)
+	ecdsaSK, err := ethcrypto.ToECDSA(sk.Bytes())
+	r.NoError(err)
+	to := common.BytesToAddress(identityset.Address(1).Bytes())
+	signer := types.NewEIP155Signer(big.NewInt(int64(evmID)))
+	signed, err := types.SignTx(
+		types.NewTransaction(1, to, big.NewInt(10), 100000, big.NewInt(1_000_000_000_000), []byte("hello")),
+		signer, ecdsaSK,
+	)
+	r.NoError(err)
+
+	// 1. TX_CONTAINER VerifySignature populates secp256k1RecoveryCache.
+	rawBytes, err := signed.MarshalBinary()
+	r.NoError(err)
+	_, sig, pub, err := ExtractTypeSigPubkey(signed)
+	r.NoError(err)
+	ResetSigCaches()
+
+	containerPb := &iotextypes.Action{
+		Core: &iotextypes.ActionCore{
+			ChainID: 1,
+			Action:  &iotextypes.ActionCore_TxContainer{TxContainer: &iotextypes.TxContainer{Raw: rawBytes}},
+		},
+		SenderPubKey: pub.Bytes(),
+		Signature:    sig,
+		Encoding:     iotextypes.Encoding_TX_CONTAINER,
+	}
+	deser := (&Deserializer{}).SetEvmNetworkID(evmID)
+	containerSelp, err := deser.ActionToSealedEnvelope(containerPb)
+	r.NoError(err)
+	r.NoError(containerSelp.VerifySignature())
+
+	rawHash := signer.Hash(signed)
+	r.True(hasVerifiedSecp256k1Recovery(rawHash[:], pub.Bytes(), sig))
+
+	// 2. Unfolded ETHEREUM_EIP155 loadProto hits recovery cache and populates ethSigCache.
+	elp, err := (&EnvelopeBuilder{}).SetChainID(1).BuildTransfer(signed)
+	r.NoError(err)
+	eip155Pb := &iotextypes.Action{
+		Core:         elp.Proto(),
+		SenderPubKey: pub.Bytes(),
+		Signature:    sig,
+		Encoding:     iotextypes.Encoding_ETHEREUM_EIP155,
+	}
+	eip155Selp, err := deser.ActionToSealedEnvelope(eip155Pb)
+	r.NoError(err)
+	r.NoError(eip155Selp.VerifySignature())
+
+	signedHash, err := eip155Selp.Hash()
+	r.NoError(err)
+	r.True(hasVerifiedEthSig(signedHash, iotextypes.Encoding_ETHEREUM_EIP155, evmID, pub.Bytes(), sig))
+
+	// 3. Wrong evmID or wrong encoding or wrong sender MUST NOT hit cache.
+	r.False(hasVerifiedEthSig(signedHash, iotextypes.Encoding_ETHEREUM_EIP155, evmID+1, pub.Bytes(), sig))
+	r.False(hasVerifiedEthSig(signedHash, iotextypes.Encoding_ETHEREUM_UNPROTECTED, evmID, pub.Bytes(), sig))
+
+	wrongSenderPb := &iotextypes.Action{
+		Core:         elp.Proto(),
+		SenderPubKey: identityset.PrivateKey(2).PublicKey().Bytes(),
+		Signature:    sig,
+		Encoding:     iotextypes.Encoding_ETHEREUM_EIP155,
+	}
+	_, err = deser.ActionToSealedEnvelope(wrongSenderPb)
+	r.ErrorIs(err, ErrInvalidSender)
+}
+
+func TestSigCacheConcurrentAccess(t *testing.T) {
+	r := require.New(t)
+	ResetSigCaches()
+
+	sk := identityset.PrivateKey(0)
+	pub := sk.PublicKey().Bytes()
+	const n = 64
+	hashes := make([][32]byte, n)
+	sigs := make([][]byte, n)
+	for i := 0; i < n; i++ {
+		hashes[i] = hash.Hash256b([]byte{byte(i), byte(i >> 8), 0x42})
+		sig, err := sk.Sign(hashes[i][:])
+		r.NoError(err)
+		sigs[i] = sig
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for iter := 0; iter < 500; iter++ {
+				i := (id + iter) % n
+				putVerifiedSecp256k1Recovery(hashes[i][:], pub, sigs[i])
+				_ = hasVerifiedSecp256k1Recovery(hashes[i][:], pub, sigs[i])
+				_, _ = lookupRecoveredSecp256k1(hashes[i][:], sigs[i])
+				putVerifiedEthSig(hashes[i], iotextypes.Encoding_ETHEREUM_EIP155, 4689, pub, sigs[i])
+				_ = hasVerifiedEthSig(hashes[i], iotextypes.Encoding_ETHEREUM_EIP155, 4689, pub, sigs[i])
+			}
+		}(g)
+	}
+	wg.Wait()
+}
