@@ -41,15 +41,20 @@ type verifiedEndorsementSigEntry struct {
 
 var endorsementSigCache [_endorsementSigCacheSize]atomic.Pointer[verifiedEndorsementSigEntry]
 
-func endorsementSigSlot(msgHash []byte) uint64 {
-	return binary.LittleEndian.Uint64(msgHash[:8]) & (_endorsementSigCacheSize - 1)
+func endorsementSigSlot(msgHash, pubKey, sig []byte) uint64 {
+	// All delegates endorsing the same (blockHash, topic, timestamp) share msgHash,
+	// so mix signer pubkey and signature bytes into the slot index to avoid
+	// same-round endorsements evicting each other.
+	return (binary.LittleEndian.Uint64(msgHash[:8]) ^
+		binary.LittleEndian.Uint64(pubKey[1:9]) ^
+		binary.LittleEndian.Uint64(sig[:8])) & (_endorsementSigCacheSize - 1)
 }
 
 func hasVerifiedEndorsementSig(msgHash, pubKey, sig []byte) bool {
 	if len(msgHash) != 32 || len(pubKey) != 65 || len(sig) != 65 {
 		return false
 	}
-	e := endorsementSigCache[endorsementSigSlot(msgHash)].Load()
+	e := endorsementSigCache[endorsementSigSlot(msgHash, pubKey, sig)].Load()
 	if e == nil {
 		return false
 	}
@@ -69,7 +74,7 @@ func putVerifiedEndorsementSig(msgHash, pubKey, sig []byte) {
 	copy(e.msgHash[:], msgHash)
 	copy(e.pubKey[:], pubKey)
 	copy(e.sig[:], sig)
-	endorsementSigCache[endorsementSigSlot(msgHash)].Store(e)
+	endorsementSigCache[endorsementSigSlot(msgHash, pubKey, sig)].Store(e)
 }
 
 // resetEndorsementSigCache clears the endorsement signature cache (tests only).

@@ -45,6 +45,34 @@ func TestVerifyEndorsementSigCache(t *testing.T) {
 	r.False(VerifyEndorsement(testDocument{}, badSig))
 }
 
+func TestVerifyEndorsementSigCacheSameDocMultipleSigners(t *testing.T) {
+	r := require.New(t)
+	resetEndorsementSigCache()
+
+	// All 24 delegates endorsing the exact same (doc, ts) share the same msgHash;
+	// every delegate's endorsement must remain cached instead of overwriting one slot.
+	const numDelegates = 24
+	ts := time.Unix(1700000100, 0)
+	h, err := hashDocWithTime(testDocument{}, ts)
+	r.NoError(err)
+
+	ens := make([]*Endorsement, numDelegates)
+	for i := 0; i < numDelegates; i++ {
+		e, err := Endorse(testDocument{}, ts, identityset.PrivateKey(i))
+		r.NoError(err)
+		ens[i] = e[0]
+		r.True(VerifyEndorsement(testDocument{}, ens[i]))
+	}
+
+	hits := 0
+	for i, en := range ens {
+		if hasVerifiedEndorsementSig(h, identityset.PrivateKey(i).PublicKey().Bytes(), en.Signature()) {
+			hits++
+		}
+	}
+	r.Equal(numDelegates, hits)
+}
+
 func TestVerifyEndorsementSigCacheConcurrent(t *testing.T) {
 	r := require.New(t)
 	resetEndorsementSigCache()

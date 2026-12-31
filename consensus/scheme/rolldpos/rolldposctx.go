@@ -947,9 +947,8 @@ func (ctx *rollDPoSCtx) Commit(msg interface{}) (bool, error) {
 		// the height is already committed, e.g. by block sync, so the round is done
 		return true, nil
 	}
-	// Run epoch prefetch, proto serialization, and P2P block broadcast outside
-	// ctx.mutex so concurrent consensus readers/Prepare(H+1) are not blocked.
-	ctx.roundCalc.warmNextEpochOnCommit(pendingBlock.Height())
+	// Run proto serialization and P2P block broadcast outside ctx.mutex so
+	// concurrent consensus readers/Prepare(H+1) are not blocked.
 	if blkProto := pendingBlock.ConvertToBlockPb(); blkProto != nil {
 		if err := ctx.broadcastHandler(blkProto); err != nil {
 			ctx.Logger().Error(
@@ -1025,6 +1024,9 @@ func (ctx *rollDPoSCtx) commitLocked(msg interface{}) (*block.Block, time.Time, 
 			return nil, time.Time{}, false, errors.Wrap(err, "error when committing a block")
 		}
 	}
+	// Warm the next epoch's known delegates before releasing ctx.mutex so gossip
+	// admission never sees a window at an epoch boundary where new delegates are unknown.
+	ctx.roundCalc.warmNextEpochOnCommit(pendingBlock.Height())
 	return pendingBlock, ctx.round.roundStartTime, true, nil
 }
 
