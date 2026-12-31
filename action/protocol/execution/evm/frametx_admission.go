@@ -8,6 +8,8 @@ package evm
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"math"
 	"math/big"
 	"slices"
 	"strings"
@@ -36,6 +38,25 @@ const (
 	// paymaster ~0.54M and 2-of-2 PQ verification while bounding prefix CPU).
 	_maxFrameTxAdmissionVerifyGas = uint64(1_500_000)
 
+	// _maxFrameTxAdmissionVerifyFrameGas caps the declared execution gas summed
+	// over the VERIFY frames of the leading PROOF/VERIFY prefix (sender and
+	// payer VERIFY frames, including an expiry verifier frame). Measured worst
+	// case is about 48k: a two-key PQ account sender (~15.9k) plus an ERC-20
+	// paymaster paying for a new sender (~32.5k, of which 25k creates the
+	// account); an expiry verifier frame is ~2.7k. The cap leaves about 2x
+	// headroom. It applies to declared gas because the EVM bounds each frame
+	// by its declared gas, while the gas actually used at admission can differ
+	// from the gas used in the block.
+	_maxFrameTxAdmissionVerifyFrameGas = uint64(100_000)
+
+	// _maxFrameTxAdmissionProofFrameGas caps the declared execution gas summed
+	// over the PROOF frames of the prefix. A hybrid sender plus a hybrid payer
+	// carries two SLH-DSA-192s (262,061 each through the PQ proof verifier
+	// adapter, cold access included) and two ML-DSA-65 (9,479 each) proofs,
+	// 543,080 in total; the cap leaves about 10% headroom, which also covers
+	// ML-DSA-87.
+	_maxFrameTxAdmissionProofFrameGas = uint64(600_000)
+
 	// _frameTxAdmissionTimeout bounds wall-clock admission verification time.
 	_frameTxAdmissionTimeout = 250 * time.Millisecond
 
@@ -54,8 +75,8 @@ const (
 	_maxFrameTxAdmissionSenderAssocSlots = 32
 
 	// _frameTxGossipCacheSize and _frameTxGossipCacheTTL bound the short-lived
-	// cache used to hand a gossip-validated prefix result to actpool.Add at the
-	// same (stateHeight, height, baseFee) without executing ExecuteFramePrefix twice.
+	// cache of completed prefix results for relay retries and actpool.Add.
+	// Entries are usable only at the same parent and validation context.
 	_frameTxGossipCacheSize = 1024
 	_frameTxGossipCacheTTL  = 15 * time.Second
 )
@@ -66,6 +87,7 @@ var (
 )
 
 type cachedFramePrefixEval struct {
+	parentHash       hash.Hash256
 	stateHeight      uint64
 	height           uint64
 	baseFee          string
@@ -75,6 +97,7 @@ type cachedFramePrefixEval struct {
 	readAccounts     []address.Address
 	ecrecoverSigners []address.Address
 	blockDep         bool
+	blockTime        time.Time
 	cachedAt         time.Time
 }
 
@@ -88,6 +111,7 @@ type frameTxAdmissionValidator struct {
 	wsProvider       WorkingSetProvider
 	evmNetworkID     uint32
 	canSetDelegation CanSetDelegationFunc
+	getParent        func() (protocol.TipInfo, error)
 	getTipTime       func() time.Time
 	getBlockHash     func(uint64) (hash.Hash256, error)
 	getBlockInterval func(uint64) time.Duration
@@ -115,6 +139,11 @@ func WithAdmissionBlockInfo(getTipTime func() time.Time, getBlockHash func(uint6
 		v.getTipTime = getTipTime
 		v.getBlockHash = getBlockHash
 	}
+}
+
+// WithAdmissionParent ties admission time, base fee and workspace to the observed parent.
+func WithAdmissionParent(parent func() (protocol.TipInfo, error)) FrameTxAdmissionOption {
+	return func(v *frameTxAdmissionValidator) { v.getParent = parent }
 }
 
 // WithAdmissionBlockInterval wires the height-dependent consensus block interval
@@ -176,10 +205,11 @@ func (v *frameTxAdmissionValidator) blockInterval(g genesis.Genesis, height uint
 			return d
 		}
 	}
-	return defaultAdmissionBlockInterval(g, height)
+	return DefaultFrameTxAdmissionBlockInterval(g, height)
 }
 
-func defaultAdmissionBlockInterval(g genesis.Genesis, height uint64) time.Duration {
+// DefaultFrameTxAdmissionBlockInterval is the fallback for direct construction.
+func DefaultFrameTxAdmissionBlockInterval(g genesis.Genesis, height uint64) time.Duration {
 	if g.IsWake(height) {
 		if g.BlockInterval > 0 && g.BlockInterval < 2500*time.Millisecond {
 			return g.BlockInterval
@@ -193,6 +223,86 @@ func defaultAdmissionBlockInterval(g genesis.Genesis, height uint64) time.Durati
 		return 5 * time.Second
 	}
 	return g.BlockInterval
+}
+
+// projectedBlockTime is the block time admission checks a FrameTx against
+// when the caller gives none: the tip time plus two consensus intervals, i.e.
+// the next block plus one interval of headroom for a late block. Local
+// submissions and gossip both use it, so a gossip result reused by the pool
+// was checked against the same time.
+func (v *frameTxAdmissionValidator) projectedBlockTime(g genesis.Genesis, height uint64) time.Time {
+	interval := v.blockInterval(g, height)
+	if v.getTipTime != nil {
+		if tipTime := v.getTipTime(); !tipTime.IsZero() {
+			return tipTime.Add(2 * interval)
+		}
+	}
+	return time.Unix(g.Timestamp, 0).Add(time.Duration(height+1) * interval)
+}
+
+// checkFrameTxExpiry compares the expiry verifier frame of the prefix with
+// blockTime the way FrameTxExpiryVerifier does (expired when TIMESTAMP is
+// greater than the 8-byte expiry), without running the EVM.
+func checkFrameTxExpiry(ftx *types.FrameTx, blockTime time.Time) error {
+	ts := blockTime.Unix()
+	if ts < 0 {
+		ts = 0
+	}
+	for i := range ftx.Frames {
+		f := &ftx.Frames[i]
+		if f.Mode != types.ModeProof && f.Mode != types.ModeVerify {
+			return nil
+		}
+		if !f.IsExpiryVerifier() || len(f.Data) != params.FrameTxExpiryDataLen {
+			continue
+		}
+		if expiry := binary.BigEndian.Uint64(f.Data); uint64(ts) > expiry {
+			return errors.Wrapf(action.ErrFrameTxExpired, "expiry %d, block time %d", expiry, ts)
+		}
+	}
+	return nil
+}
+
+func (v *frameTxAdmissionValidator) admissionContext(ctx context.Context) (context.Context, error) {
+	blk := protocol.MustGetBlockCtx(ctx)
+	g := genesis.MustExtractGenesisContext(ctx)
+	if v.getParent == nil {
+		if blk.BlockTimeStamp.IsZero() {
+			blk.BlockTimeStamp = v.projectedBlockTime(g, blk.BlockHeight)
+		}
+		blk.BaseFee = v.resolveBaseFee(blk)
+		return protocol.WithBlockCtx(ctx, blk), nil
+	}
+	parent, err := v.getParent()
+	if err != nil {
+		return ctx, err
+	}
+	bc, _ := protocol.GetBlockchainCtx(ctx)
+	if blk.BlockHeight != parent.Height+1 || (bc.Tip.Hash != hash.ZeroHash256 && bc.Tip.Hash != parent.Hash) {
+		return ctx, action.ErrFrameTxStateChanged
+	}
+	bc.Tip = parent
+	blk.BlockTimeStamp = parent.Timestamp.Add(2 * v.blockInterval(g, blk.BlockHeight))
+	switch {
+	case blk.BlockHeight < g.VanuatuBlockHeight:
+		blk.BaseFee = nil
+	case blk.BlockHeight == g.VanuatuBlockHeight:
+		blk.BaseFee = new(big.Int).SetUint64(action.InitialBaseFee)
+	case parent.BaseFee != nil:
+		blk.BaseFee = protocol.CalcBaseFee(g.Blockchain, &parent)
+	default:
+		return ctx, action.ErrFrameTxStateChanged
+	}
+	return protocol.WithBlockCtx(protocol.WithBlockchainCtx(ctx, bc), blk), nil
+}
+
+func (v *frameTxAdmissionValidator) parentStillCurrent(ctx context.Context) bool {
+	if v.getParent == nil {
+		return true
+	}
+	selected := protocol.MustGetBlockchainCtx(ctx).Tip
+	parent, err := v.getParent()
+	return err == nil && selected.Hash == parent.Hash && selected.Height == parent.Height
 }
 
 func (v *frameTxAdmissionValidator) resolveBaseFee(blkCtx protocol.BlockCtx) *big.Int {
@@ -213,18 +323,31 @@ func (v *frameTxAdmissionValidator) Validate(ctx context.Context, selp *action.S
 }
 
 // ValidateWithGas runs prefix-only admission verification and returns the
-// actual EVM prefix execution gas consumed (0 if validation exited before EVM
-// execution) alongside any admission error.
+// metered prefix gas alongside any admission error. Completed prefixes use
+// VM receipt accounting. Incomplete executions retain their declared gas.
 func (v *frameTxAdmissionValidator) ValidateWithGas(ctx context.Context, selp *action.SealedEnvelope) (uint64, error) {
+	gas, _, _, err := v.ValidateForRelay(ctx, selp)
+	return gas, err
+}
+
+// ValidateForRelay is ValidateWithGas that also returns the authenticated
+// payer and the escrow the pool reserves for it, so gossip can ask the pool
+// whether it would take the transaction.
+func (v *frameTxAdmissionValidator) ValidateForRelay(ctx context.Context, selp *action.SealedEnvelope) (uint64, address.Address, *big.Int, error) {
 	if selp.TxType() != action.FrameTxType {
-		return 0, nil
+		return 0, nil, nil, nil
 	}
 	selpHash, err := selp.Hash()
 	if err != nil {
-		return 0, err
+		return 0, nil, nil, err
+	}
+	ctx, err = v.admissionContext(ctx)
+	if err != nil {
+		return 0, nil, nil, err
 	}
 	blkCtx := protocol.MustGetBlockCtx(ctx)
-	bfKey := baseFeeCacheKey(v.resolveBaseFee(blkCtx))
+	bcCtx, _ := protocol.GetBlockchainCtx(ctx)
+	bfKey := baseFeeCacheKey(blkCtx.BaseFee)
 	var (
 		reads         []address.Address
 		ecSigners     []address.Address
@@ -233,7 +356,7 @@ func (v *frameTxAdmissionValidator) ValidateWithGas(ctx context.Context, selp *a
 		stateHeight   uint64
 		prefixGasUsed uint64
 	)
-	payer, reserveCost, err := v.evaluateFrameTx(ctx, selp, false, &prefixGasUsed, func(sr protocol.StateReader, _ address.Address, r []address.Address, ecs []address.Address, bd bool, mg uint64) {
+	payer, reserveCost, err := v.evaluateFrameTx(ctx, selp, v.getParent != nil, &prefixGasUsed, func(sr protocol.StateReader, _ address.Address, r []address.Address, ecs []address.Address, bd bool, mg uint64) {
 		reads = r
 		ecSigners = ecs
 		blockDep = bd
@@ -242,18 +365,17 @@ func (v *frameTxAdmissionValidator) ValidateWithGas(ctx context.Context, selp *a
 			stateHeight, _ = sr.Height()
 		}
 	})
+	if !v.parentStillCurrent(ctx) {
+		return prefixGasUsed, nil, nil, action.ErrFrameTxStateChanged
+	}
 	if err != nil {
-		if v.gossipCache != nil {
-			v.cacheMu.Lock()
-			v.gossipCache.Remove(selpHash)
-			v.cacheMu.Unlock()
-		}
-		return prefixGasUsed, err
+		return prefixGasUsed, nil, nil, err
 	}
 	if v.gossipCache != nil && payer != nil && reserveCost != nil {
 		v.cacheMu.Lock()
 		v.gossipCache.Add(selpHash, &cachedFramePrefixEval{
 			stateHeight:      stateHeight,
+			parentHash:       bcCtx.Tip.Hash,
 			height:           blkCtx.BlockHeight,
 			baseFee:          bfKey,
 			payer:            payer,
@@ -262,11 +384,12 @@ func (v *frameTxAdmissionValidator) ValidateWithGas(ctx context.Context, selp *a
 			readAccounts:     reads,
 			ecrecoverSigners: ecSigners,
 			blockDep:         blockDep,
+			blockTime:        blkCtx.BlockTimeStamp,
 			cachedAt:         time.Now(),
 		})
 		v.cacheMu.Unlock()
 	}
-	return prefixGasUsed, nil
+	return prefixGasUsed, payer, reserveCost, nil
 }
 
 // EvaluateFrameTx validates only the leading PROOF+VERIFY prefix of a FrameTx
@@ -340,7 +463,7 @@ func (v *frameTxAdmissionValidator) VerifyFrameTxPrefixFresh(ctx context.Context
 
 // VerifyFrameTxPrefixFreshWithGas executes the PROOF+VERIFY prefix directly
 // against the current parent state (bypassing gossipCache) and returns the
-// actual EVM gas consumed alongside any verification error.
+// metered gas alongside any verification error.
 func (v *frameTxAdmissionValidator) VerifyFrameTxPrefixFreshWithGas(ctx context.Context, selp *action.SealedEnvelope) (uint64, error) {
 	var prefixGasUsed uint64
 	_, _, err := v.evaluateFrameTx(ctx, selp, false, &prefixGasUsed, nil)
@@ -353,9 +476,12 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 	allowGossipCache bool,
 	outPrefixGas *uint64,
 	onSnapshot func(sr protocol.StateReader, payer address.Address, readAccounts []address.Address, ecrecoverSigners []address.Address, blockDep bool, maxGas uint64),
-) (address.Address, *big.Int, error) {
+) (payer address.Address, cost *big.Int, resultErr error) {
 	if selp.TxType() != action.FrameTxType {
 		return nil, nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
 	fCtx := protocol.MustGetFeatureCtx(ctx)
 	if !fCtx.EnableHegotaPQ {
@@ -375,33 +501,30 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 	if len(ftx.BlobVersionedHashes) > 0 {
 		return nil, nil, errors.Wrap(action.ErrInvalidAct, "blob hashes are not allowed in frame transactions")
 	}
+	if err := CheckFrameTxPrefixGasCaps(ftx); err != nil {
+		return nil, nil, err
+	}
 
+	ctx, err = v.admissionContext(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() {
+		if !v.parentStillCurrent(ctx) {
+			payer, cost, resultErr = nil, nil, action.ErrFrameTxStateChanged
+		}
+	}()
 	g := genesis.MustExtractGenesisContext(ctx)
 	blkCtx := protocol.MustGetBlockCtx(ctx)
+	parent, _ := protocol.GetBlockchainCtx(ctx)
 	if blkCtx.Producer == nil {
 		blkCtx.Producer, _ = address.FromString(address.ZeroAddress)
 	}
-	if blkCtx.BlockTimeStamp.IsZero() {
-		interval := v.blockInterval(g, blkCtx.BlockHeight)
-		// Add one consensus interval of late-block inclusion headroom on top of
-		// the projected next block (tip + 2 * consensusInterval, i.e. tip + 5 s
-		// post-Wake = 2.5 s block interval + 2.5 s headroom) so FrameTxExpiryVerifier
-		// rejects near-expiring transactions that would pass admission and fail
-		// at block build.
-		if v.getTipTime != nil {
-			if tipTime := v.getTipTime(); !tipTime.IsZero() {
-				blkCtx.BlockTimeStamp = tipTime.Add(2 * interval)
-			}
-		}
-		if blkCtx.BlockTimeStamp.IsZero() {
-			blkCtx.BlockTimeStamp = time.Unix(g.Timestamp, 0).Add(time.Duration(blkCtx.BlockHeight+1) * interval)
-		}
+	if err := checkFrameTxExpiry(ftx, blkCtx.BlockTimeStamp); err != nil {
+		return nil, nil, err
 	}
 	if blkCtx.GasLimit == 0 {
 		blkCtx.GasLimit = g.BlockGasLimitByHeight(blkCtx.BlockHeight)
-	}
-	if bf := v.resolveBaseFee(blkCtx); bf != nil {
-		blkCtx.BaseFee = bf
 	}
 
 	selpHash, err := selp.Hash()
@@ -415,11 +538,24 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 			return hash.ZeroHash256, nil
 		}
 	}
+	var historicalHashErr error
+	if v.getParent != nil {
+		historicalHash := baseGetBlockHash
+		baseGetBlockHash = func(height uint64) (hash.Hash256, error) {
+			if height == parent.Tip.Height {
+				return parent.Tip.Hash, nil
+			}
+			h, err := historicalHash(height)
+			if err != nil {
+				historicalHashErr = err
+			}
+			return h, err
+		}
+	}
 
 	evalCtx := protocol.WithBlockCtx(ctx, blkCtx)
-	evalCtx = protocol.WithBlockchainCtx(evalCtx, protocol.BlockchainCtx{
-		EvmNetworkID: v.evmNetworkID,
-	})
+	parent.EvmNetworkID = v.evmNetworkID
+	evalCtx = protocol.WithBlockchainCtx(evalCtx, parent)
 	evalCtx = protocol.WithActionCtx(evalCtx, protocol.ActionCtx{
 		Caller:     selp.SenderAddress(),
 		ActionHash: selpHash,
@@ -435,10 +571,13 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 
 	ws, err := v.wsProvider.WorkingSet(evalCtx)
 	if err != nil {
-		return nil, nil, errors.Wrap(err, "failed to open read-only working set for frame tx admission")
+		return nil, nil, errors.Wrapf(action.ErrFrameTxStateChanged, "open FrameTx working set: %v", err)
 	}
 	defer ws.Close()
-	wsHeight, _ := ws.Height()
+	wsHeight, err := ws.Height()
+	if err != nil || (v.getParent != nil && wsHeight != blkCtx.BlockHeight) {
+		return nil, nil, action.ErrFrameTxStateChanged
+	}
 
 	// Reuse a freshly validated gossip result only when BOTH the exact underlying
 	// state height (ws.Height()) and (blockHeight, baseFee) match, eliminating any
@@ -448,11 +587,17 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 		var cached *cachedFramePrefixEval
 		v.cacheMu.Lock()
 		if raw, ok := v.gossipCache.Get(selpHash); ok {
-			v.gossipCache.Remove(selpHash)
+			if v.getParent == nil {
+				// Without a parent identity this is a one-use handoff
+				// from gossip to Add, as in standalone validation.
+				v.gossipCache.Remove(selpHash)
+			}
 			if entry, ok := raw.(*cachedFramePrefixEval); ok &&
 				entry.stateHeight == wsHeight &&
+				entry.parentHash == parent.Tip.Hash &&
 				entry.height == blkCtx.BlockHeight &&
 				entry.baseFee == bfKey &&
+				entry.blockTime.Equal(blkCtx.BlockTimeStamp) &&
 				time.Since(entry.cachedAt) <= _frameTxGossipCacheTTL {
 				cached = entry
 			}
@@ -468,7 +613,23 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 
 	stateDB, err := prepareSimulateStateDB(evalCtx, ws)
 	if err != nil {
-		return nil, nil, errors.Wrap(err, "failed to prepare simulation stateDB for frame tx admission")
+		return nil, nil, errors.Wrapf(action.ErrFrameTxStateChanged, "prepare FrameTx simulation state: %v", err)
+	}
+
+	// The read-only admission path reports failed state reads to its caller.
+	// Consensus and other EVM callers keep their configured error policy.
+	stateError := stateDB.Error
+	switch db := stateDB.(type) {
+	case *StateDBAdapter:
+		db.panicUnrecoverableError = false
+	case *ErigonStateDBAdapterDryrun:
+		db.panicUnrecoverableError = false
+		stateError = func() error {
+			if err := db.Error(); err != nil {
+				return err
+			}
+			return db.intra.Error()
+		}
 	}
 
 	// IIP-64 §8.2 mempool rule: PROOF frames in admitted FrameTxs may only target
@@ -479,7 +640,11 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 			continue
 		}
 		target := ftx.Frames[i].ResolvedTarget(ftx.Sender)
-		if !types.IsLowFloorProofTarget(target, stateDB.GetCodeHash) {
+		allowed := types.IsLowFloorProofTarget(target, stateDB.GetCodeHash)
+		if err := stateError(); err != nil {
+			return nil, nil, errors.Wrapf(action.ErrFrameTxStateChanged, "read PROOF verifier: %v", err)
+		}
+		if !allowed {
 			return nil, nil, errors.Wrapf(action.ErrInvalidAct, "PROOF frame %d target %s is not an allowed verifier", i, target.Hex())
 		}
 	}
@@ -536,9 +701,6 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 	tracerHooks.OnExit = func(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
 		if origTracer != nil && origTracer.OnExit != nil {
 			origTracer.OnExit(depth, output, gasUsed, err, reverted)
-		}
-		if depth == 0 && outPrefixGas != nil {
-			*outPrefixGas += gasUsed
 		}
 		to := callTargetByDepth[depth]
 		delete(callTargetByDepth, depth)
@@ -667,23 +829,56 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 		setPrecompiles(evmInst, ps.featureCtx)
 	}
 
-	timer := time.AfterFunc(_frameTxAdmissionTimeout, evmInst.Cancel)
-	defer timer.Stop()
-
-	// Pass ExpectedNonce for queued future nonces (gap >= 2) so ExecuteFramePrefix
-	// validates tx.Nonce against the queued nonce without mutating StateDBAdapter
-	// (which enforces strict sequential SetNonce transitions).
+	confirmedNonce := stateDB.GetNonce(ftx.Sender)
+	if err := stateError(); err != nil {
+		return nil, nil, errors.Wrapf(action.ErrFrameTxStateChanged, "read FrameTx nonce: %v", err)
+	}
+	// Queued and replacement transactions can be evaluated at their own nonce
+	// when it is at or ahead of this workspace's confirmed nonce.
+	if ftx.Nonce < confirmedNonce {
+		return nil, nil, errors.Wrapf(action.ErrNonceTooLow, "frame tx nonce %d, confirmed %d", ftx.Nonce, confirmedNonce)
+	}
 	var expectedNoncePtr *uint64
-	if confirmedNonce := stateDB.GetNonce(ftx.Sender); ftx.Nonce > confirmedNonce {
+	if ftx.Nonce > confirmedNonce {
 		exp := ftx.Nonce
 		expectedNoncePtr = &exp
 	}
 
+	execCtx, cancel := context.WithTimeout(ctx, _frameTxAdmissionTimeout)
+	defer cancel()
+	if err := execCtx.Err(); err != nil {
+		return nil, nil, err
+	}
+	stop := context.AfterFunc(execCtx, evmInst.Cancel)
+	defer stop()
+	if outPrefixGas != nil {
+		// v1.7.6 provides no partial result on failure. The tracer omits
+		// native PROOF and fast VERIFY work, so reserve both declarations.
+		verifyGas, proofGas := FrameTxPrefixDeclaredGas(ftx)
+		*outPrefixGas = verifyGas + proofGas
+	}
 	res, err := vm.ExecuteFramePrefix(evmInst, ftx, precompiles, vm.FrameExecConfig{
 		SkipCoinbaseFeeCredit: true,
 		MaxPrefixGas:          _maxFrameTxAdmissionVerifyGas,
 		ExpectedNonce:         expectedNoncePtr,
 	})
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if execCtx.Err() != nil {
+		return nil, nil, action.ErrFrameTxAdmissionTimeout
+	}
+	if err == nil && res != nil && outPrefixGas != nil && res.PrefixGasUsed <= *outPrefixGas {
+		// Successful results accumulate VERIFY receipts, including fast
+		// execution, plus the declared reservation for every PROOF.
+		*outPrefixGas = res.PrefixGasUsed
+	}
+	if historicalHashErr != nil {
+		return nil, nil, errors.Wrapf(action.ErrFrameTxStateChanged, "read FrameTx block hash: %v", historicalHashErr)
+	}
+	if stateErr := stateError(); stateErr != nil {
+		return nil, nil, errors.Wrapf(action.ErrFrameTxStateChanged, "read FrameTx prefix state: %v", stateErr)
+	}
 	if hasForbiddenOp {
 		return nil, nil, errors.Wrapf(action.ErrInvalidAct, "frame tx admission prefix executed forbidden opcode %s", forbiddenOp)
 	}
@@ -705,9 +900,6 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 	if evmInst.Cancelled() {
 		return nil, nil, errors.Wrap(action.ErrFrameTxAdmissionTimeout, "frame tx admission verification timed out")
 	}
-	if stateDB.Error() != nil {
-		return nil, nil, errors.Wrapf(action.ErrInvalidAct, "frame tx admission state error: %v", stateDB.Error())
-	}
 	if res.Payer == (common.Address{}) {
 		return nil, nil, errors.Wrap(action.ErrInvalidAct, "frame tx admission produced empty payer")
 	}
@@ -717,8 +909,12 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 	if len(res.ReadAccounts) > _maxFrameTxAdmissionReadAccounts {
 		return nil, nil, errors.Wrapf(action.ErrInvalidAct, "frame tx prefix read %d accounts, exceeding limit %d", len(res.ReadAccounts), _maxFrameTxAdmissionReadAccounts)
 	}
-	if err := validateEntityScopedPrefixReads(ftx, res, stateDB, rules.IsBogota, precompiles, ecrecoverSigners, senderAssocSlots); err != nil {
-		return nil, nil, err
+	scopeErr := validateEntityScopedPrefixReads(ftx, res, stateDB, rules.IsBogota, precompiles, ecrecoverSigners, senderAssocSlots)
+	if err := stateError(); err != nil {
+		return nil, nil, errors.Wrapf(action.ErrFrameTxStateChanged, "read FrameTx entity state: %v", err)
+	}
+	if scopeErr != nil {
+		return nil, nil, scopeErr
 	}
 	// Reserve up to the transaction's total MaxFee cap (which is always >= res.MaxCost)
 	// so a tight-balance payer cannot pass admission at a low baseFee and fail at block
@@ -729,7 +925,11 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 			reserveCost = maxFeeBig
 		}
 	}
-	if payerBal := stateDB.GetBalance(res.Payer).ToBig(); payerBal.Cmp(reserveCost) < 0 {
+	payerBal := stateDB.GetBalance(res.Payer).ToBig()
+	if err := stateError(); err != nil {
+		return nil, nil, errors.Wrapf(action.ErrFrameTxStateChanged, "read FrameTx payer balance: %v", err)
+	}
+	if payerBal.Cmp(reserveCost) < 0 {
 		return nil, nil, action.ErrInsufficientFunds
 	}
 	payerAddr, err := address.FromBytes(res.Payer.Bytes())
@@ -767,6 +967,44 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 		onSnapshot(ws, payerAddr, readAccounts, ecSigners, res.ReadsBlockEnv, res.MaxGas)
 	}
 	return payerAddr, reserveCost, nil
+}
+
+// FrameTxPrefixDeclaredGas returns the declared execution gas of the VERIFY
+// frames and of the PROOF frames in the leading PROOF/VERIFY prefix of ftx,
+// saturating at MaxUint64.
+func FrameTxPrefixDeclaredGas(ftx *types.FrameTx) (verifyGas, proofGas uint64) {
+	add := func(sum, gas uint64) uint64 {
+		if gas > math.MaxUint64-sum {
+			return math.MaxUint64
+		}
+		return sum + gas
+	}
+	for i := range ftx.Frames {
+		switch ftx.Frames[i].Mode {
+		case types.ModeVerify:
+			verifyGas = add(verifyGas, ftx.Frames[i].GasLimits.Execution)
+		case types.ModeProof:
+			proofGas = add(proofGas, ftx.Frames[i].GasLimits.Execution)
+		default:
+			return verifyGas, proofGas
+		}
+	}
+	return verifyGas, proofGas
+}
+
+// CheckFrameTxPrefixGasCaps rejects a FrameTx whose prefix declares more
+// VERIFY or PROOF gas than mempool admission allows. It applies to mempool
+// and gossip admission and local block production. Block validation follows
+// the consensus gas rules.
+func CheckFrameTxPrefixGasCaps(ftx *types.FrameTx) error {
+	verifyGas, proofGas := FrameTxPrefixDeclaredGas(ftx)
+	if verifyGas > _maxFrameTxAdmissionVerifyFrameGas {
+		return errors.Wrapf(action.ErrInvalidAct, "frame tx declares %d VERIFY gas, above the admission cap %d", verifyGas, _maxFrameTxAdmissionVerifyFrameGas)
+	}
+	if proofGas > _maxFrameTxAdmissionProofFrameGas {
+		return errors.Wrapf(action.ErrInvalidAct, "frame tx declares %d PROOF gas, above the admission cap %d", proofGas, _maxFrameTxAdmissionProofFrameGas)
+	}
+	return nil
 }
 
 // validateEntityScopedPrefixReads enforces ERC-7562-style entity scoping on

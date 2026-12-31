@@ -251,9 +251,10 @@ func TestRound4_P1_2_AdmissionBlocksForbiddenOpcodesAndSharedState(t *testing.T)
 		Sender:  delSender,
 		Fees:    types.Fees{MaxFee: maxFee, MaxPriorityFeePerGas: uint256.NewInt(1)},
 		Frames: []types.Frame{
-			{Mode: types.ModeVerify, Target: &expTarget, GasLimits: types.Limits{Execution: 40_000}, Value: new(uint256.Int), Data: []byte{0, 0, 0, 0, 0x7f, 0xff, 0xff, 0xff}},
-			{Mode: types.ModeVerify, Flags: types.ApproveExecution, GasLimits: types.Limits{Execution: 80_000}, Value: new(uint256.Int)},
-			{Mode: types.ModeVerify, Target: &delPayer, Flags: types.ApprovePayment, GasLimits: types.Limits{Execution: 60_000}, Value: new(uint256.Int)},
+			// declared VERIFY gas sums to 65k, within the admission cap
+			{Mode: types.ModeVerify, Target: &expTarget, GasLimits: types.Limits{Execution: 5_000}, Value: new(uint256.Int), Data: []byte{0, 0, 0, 0, 0x7f, 0xff, 0xff, 0xff}},
+			{Mode: types.ModeVerify, Flags: types.ApproveExecution, GasLimits: types.Limits{Execution: 40_000}, Value: new(uint256.Int)},
+			{Mode: types.ModeVerify, Target: &delPayer, Flags: types.ApprovePayment, GasLimits: types.Limits{Execution: 20_000}, Value: new(uint256.Int)},
 		},
 	}))
 	r.NoError(err)

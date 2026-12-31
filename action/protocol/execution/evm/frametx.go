@@ -7,6 +7,7 @@ package evm
 
 import (
 	"context"
+	"math"
 	"math/big"
 	"slices"
 
@@ -29,8 +30,8 @@ var (
 )
 
 // FrameTxPrefixFailureError wraps a mint-time FrameTx execution error with the
-// actual EVM gas consumed before the failure so block building can account for
-// real CPU work rather than declared gas limits.
+// producer gas budget consumed before the failure. Completed frames use their
+// receipts and a started frame missing its receipt uses its declaration.
 type FrameTxPrefixFailureError struct {
 	Err     error
 	GasUsed uint64
@@ -50,14 +51,39 @@ func (e *FrameTxPrefixFailureError) Unwrap() error {
 	return e.Err
 }
 
-// FrameTxFailedPrefixGas extracts the actual gas consumed by a failed mint-time
-// FrameTx execution, if recorded.
+// FrameTxFailedPrefixGas extracts the local gas charge for failed FrameTx work.
 func FrameTxFailedPrefixGas(err error) (uint64, bool) {
 	var fe *FrameTxPrefixFailureError
 	if errors.As(err, &fe) {
 		return fe.GasUsed, true
 	}
 	return 0, false
+}
+
+type frameMintGasKey struct{}
+
+// WithFrameTxMintGasObserver records work if the producer must discard the
+// transaction after execution, including on a recoverable backend panic.
+func WithFrameTxMintGasObserver(ctx context.Context, record func(uint64)) context.Context {
+	return context.WithValue(ctx, frameMintGasKey{}, record)
+}
+
+// mintFrameGas uses v1.7.6 frame receipts, which include native execution.
+// An abort can truncate the current receipt. Only stages observed starting
+// via ClearTransientStorage are eligible for a declaration fallback.
+func mintFrameGas(fc *vm.FrameContext, lastStarted int) uint64 {
+	var total uint64
+	for i, frame := range fc.Frames[:lastStarted+1] {
+		gas := frame.GasLimits.Execution
+		if i < len(fc.Receipts) && fc.Receipts[i].GasUsed <= gas {
+			gas = fc.Receipts[i].GasUsed
+		}
+		if gas > math.MaxUint64-total {
+			return math.MaxUint64
+		}
+		total += gas
+	}
+	return total
 }
 
 // buildCanSetDelegationHook enforces optional IoTeX delegation policy on both
@@ -96,7 +122,7 @@ func ExecuteFrameTx(
 	ctx context.Context,
 	sm protocol.StateManager,
 	elp action.Envelope,
-) (*action.Receipt, error) {
+) (_ *action.Receipt, resultErr error) {
 	fCtx := protocol.MustGetFeatureCtx(ctx)
 	if !fCtx.EnableHegotaPQ {
 		return nil, errors.Wrap(action.ErrInvalidAct, "EIP-8141 frame transaction is not active")
@@ -117,11 +143,34 @@ func ExecuteFrameTx(
 	if err != nil {
 		return nil, err
 	}
+	trackGas := isBlockProduction(ctx)
+	var erigonReadErr func() error
+	var adapter *StateDBAdapter
+	if trackGas {
+		switch db := stateDB.(type) {
+		case *StateDBAdapter:
+			adapter = db
+		case *ErigonStateDBAdapter:
+			adapter = db.StateDBAdapter
+			erigonReadErr = db.intra.Error
+		}
+	}
+	checkStateRead := func() error {
+		if erigonReadErr != nil {
+			if err := erigonReadErr(); err != nil {
+				return errors.Wrapf(action.ErrFrameTxStateChanged, "read mint FrameTx Erigon state: %v", err)
+			}
+		}
+		return nil
+	}
 	ps, err := newParams(ctx, elp)
 	if err != nil {
 		return nil, err
 	}
 	stateMaxGas, err := types.FrameTxMaxGasForState(ftx.Frames, ftx.Sender, stateDB.GetCodeHash)
+	if readErr := checkStateRead(); readErr != nil {
+		return nil, readErr
+	}
 	if err != nil {
 		return nil, errors.Wrap(action.ErrInvalidAct, err.Error())
 	}
@@ -133,28 +182,6 @@ func ExecuteFrameTx(
 	precompiles := activePrecompiles(rules, ps.featureCtx)
 	ps.context.CanSetDelegation = buildCanSetDelegationHook(ctx, sm, ps, precompiles)
 
-	var (
-		mintGasUsed uint64
-		trackGas    = isBlockProduction(ctx)
-	)
-	if trackGas {
-		origTracer := ps.evmConfig.Tracer
-		var gasHooks tracing.Hooks
-		if origTracer != nil {
-			gasHooks = *origTracer
-			gasHooks.OnExitV2 = nil
-		}
-		gasHooks.OnExit = func(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
-			if origTracer != nil && origTracer.OnExit != nil {
-				origTracer.OnExit(depth, output, gasUsed, err, reverted)
-			}
-			if depth == 0 {
-				mintGasUsed += gasUsed
-			}
-		}
-		ps.evmConfig.Tracer = &gasHooks
-	}
-
 	evm := vm.NewEVM(ps.context, stateDB, ps.chainConfig, ps.evmConfig)
 	evm.SetTxContext(ps.txCtx)
 	scrypt := guardScrypt(ctx, evm, ps.featureCtx)
@@ -165,13 +192,35 @@ func ExecuteFrameTx(
 		tc.register(evm.Cancel)
 	}
 
+	if adapter != nil {
+		var frame *vm.FrameContext
+		var lastStarted int
+		adapter.onFrameStart = func() {
+			if current := evm.TxContext.FrameContext; current != nil {
+				frame, lastStarted = current, current.CurrentFrame
+			}
+		}
+		defer func() {
+			if frame == nil {
+				return
+			}
+			gas := mintFrameGas(frame, lastStarted)
+			if record, ok := ctx.Value(frameMintGasKey{}).(func(uint64)); ok {
+				record(gas)
+			}
+			if resultErr != nil {
+				resultErr = &FrameTxPrefixFailureError{Err: resultErr, GasUsed: gas}
+			}
+		}()
+	}
+
 	res, err := vm.ExecuteFrameTx(evm, ftx, precompiles, vm.FrameExecConfig{
 		SkipCoinbaseFeeCredit: true,
 	})
+	if readErr := checkStateRead(); readErr != nil {
+		return nil, readErr
+	}
 	if err != nil {
-		if trackGas {
-			return nil, &FrameTxPrefixFailureError{Err: err, GasUsed: mintGasUsed}
-		}
 		return nil, err
 	}
 	if scrypt.failsExecution() {
@@ -213,6 +262,9 @@ func ExecuteFrameTx(
 		}
 	}
 
+	if readErr := checkStateRead(); readErr != nil {
+		return nil, readErr
+	}
 	status := uint64(iotextypes.ReceiptStatus_Failure)
 	if res.Status == 1 {
 		status = uint64(iotextypes.ReceiptStatus_Success)

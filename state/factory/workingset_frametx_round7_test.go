@@ -21,6 +21,7 @@ import (
 
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
 	"github.com/iotexproject/iotex-core/v2/actpool"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
@@ -521,3 +522,6 @@ func TestRound7_EstablishedSenderOnlyAndPayerSkipAfterBudget(t *testing.T) {
 	r.LessOrEqual(countingAP.failureCalls, 5, "prior payer success must NOT exempt new failing senders from the 4M failed-prefix gas budget")
 	r.GreaterOrEqual(countingAP.failureCalls, 3, "sanity check: at least 3 failing txs (~1.17M each) needed to reach 4M budget")
 }
+
+// Preserve the baseline test declarations after the interval helper moved.
+var consensusBlockInterval = evm.DefaultFrameTxAdmissionBlockInterval

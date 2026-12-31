@@ -125,35 +125,13 @@ func (q *actQueue) Put(act *action.SealedEnvelope) error {
 
 	if cost, err := q.senderCost(act); err != nil {
 		return err
-	} else if q.getPendingBalanceAtNonce(nonce).Cmp(cost) < 0 {
-		return action.ErrInsufficientFunds
+	} else if err := q.checkSenderBalanceLocked(nonce, cost); err != nil {
+		return err
 	}
 
 	if actInPool, exist := q.items[nonce]; exist {
-		// act of higher gas price can cut in line
-		if nonce < q.pendingNonce && act.GasFeeCap().Cmp(actInPool.GasFeeCap()) != 1 {
-			return errors.Wrapf(action.ErrReplaceUnderpriced, "gas fee cap %s < %s", act.GasFeeCap(), actInPool.GasFeeCap())
-		}
-		// 2x bumps in gas price are allowed for blob tx
-		isPrevBlobTx, isBlobTx := len(actInPool.BlobHashes()) > 0, len(act.BlobHashes()) > 0
-		if isPrevBlobTx {
-			if !isBlobTx {
-				return errors.Wrap(action.ErrReplaceUnderpriced, "blob tx can only replace blob tx")
-			}
-			var (
-				priceBump        = big.NewInt(2)
-				minGasFeeCap     = new(big.Int).Mul(actInPool.GasFeeCap(), priceBump)
-				minGasTipCap     = new(big.Int).Mul(actInPool.GasTipCap(), priceBump)
-				minBlobGasFeeCap = new(big.Int).Mul(actInPool.BlobGasFeeCap(), priceBump)
-			)
-			switch {
-			case act.GasFeeCap().Cmp(minGasFeeCap) < 0:
-				return errors.Wrapf(action.ErrReplaceUnderpriced, "gas fee cap %s < %s", act.GasFeeCap(), minGasFeeCap)
-			case act.GasTipCap().Cmp(minGasTipCap) < 0:
-				return errors.Wrapf(action.ErrReplaceUnderpriced, "gas tip cap %s < %s", act.GasTipCap(), minGasTipCap)
-			case act.BlobGasFeeCap().Cmp(minBlobGasFeeCap) < 0:
-				return errors.Wrapf(action.ErrReplaceUnderpriced, "blob gas fee cap %s < %s", act.BlobGasFeeCap(), minBlobGasFeeCap)
-			}
+		if err := checkActionReplacement(actInPool, act, q.pendingNonce); err != nil {
+			return err
 		}
 		// update action in q.items and q.index
 		q.items[nonce] = act
@@ -173,6 +151,61 @@ func (q *actQueue) Put(act *action.SealedEnvelope) error {
 	q.items[nonce] = act
 	if nonce == q.pendingNonce {
 		q.updateFromNonce(q.pendingNonce)
+	}
+	return nil
+}
+
+// checkActionReplacement is shared by queue insertion and the relay check.
+func checkActionReplacement(actInPool, act *action.SealedEnvelope, pendingNonce uint64) error {
+	// act of higher gas price can cut in line
+	if act.TxType() == action.FrameTxType && actInPool.TxType() == action.FrameTxType {
+		if err := checkFrameTxReplacement(actInPool, act); err != nil {
+			return err
+		}
+	} else if act.Nonce() < pendingNonce && act.GasFeeCap().Cmp(actInPool.GasFeeCap()) != 1 {
+		return errors.Wrapf(action.ErrReplaceUnderpriced, "gas fee cap %s < %s", act.GasFeeCap(), actInPool.GasFeeCap())
+	}
+	// 2x bumps in gas price are allowed for blob tx
+	isPrevBlobTx, isBlobTx := len(actInPool.BlobHashes()) > 0, len(act.BlobHashes()) > 0
+	if isPrevBlobTx {
+		if !isBlobTx {
+			return errors.Wrap(action.ErrReplaceUnderpriced, "blob tx can only replace blob tx")
+		}
+		var (
+			priceBump        = big.NewInt(2)
+			minGasFeeCap     = new(big.Int).Mul(actInPool.GasFeeCap(), priceBump)
+			minGasTipCap     = new(big.Int).Mul(actInPool.GasTipCap(), priceBump)
+			minBlobGasFeeCap = new(big.Int).Mul(actInPool.BlobGasFeeCap(), priceBump)
+		)
+		switch {
+		case act.GasFeeCap().Cmp(minGasFeeCap) < 0:
+			return errors.Wrapf(action.ErrReplaceUnderpriced, "gas fee cap %s < %s", act.GasFeeCap(), minGasFeeCap)
+		case act.GasTipCap().Cmp(minGasTipCap) < 0:
+			return errors.Wrapf(action.ErrReplaceUnderpriced, "gas tip cap %s < %s", act.GasTipCap(), minGasTipCap)
+		case act.BlobGasFeeCap().Cmp(minBlobGasFeeCap) < 0:
+			return errors.Wrapf(action.ErrReplaceUnderpriced, "blob gas fee cap %s < %s", act.BlobGasFeeCap(), minBlobGasFeeCap)
+		}
+	}
+	return nil
+}
+
+func (q *actQueue) checkSenderBalanceLocked(nonce uint64, cost *big.Int) error {
+	if q.getPendingBalanceAtNonce(nonce).Cmp(cost) < 0 {
+		return action.ErrInsufficientFunds
+	}
+	return nil
+}
+
+// checkFrameInsertion checks the queue rules using the authenticated cost
+// which insertion will reserve before calling Put.
+func (q *actQueue) checkFrameInsertion(act *action.SealedEnvelope, senderCost *big.Int) error {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	if err := q.checkSenderBalanceLocked(act.Nonce(), senderCost); err != nil {
+		return err
+	}
+	if prev := q.items[act.Nonce()]; prev != nil {
+		return checkActionReplacement(prev, act, q.pendingNonce)
 	}
 	return nil
 }

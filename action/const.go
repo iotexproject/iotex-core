@@ -52,6 +52,13 @@ var (
 	// prefix verification exceeds the wall-clock admission timeout. Callers
 	// must not penalize forwarding peers for local timeouts.
 	ErrFrameTxAdmissionTimeout = errors.New("frame tx admission verification timed out")
+	// ErrFrameTxStateChanged asks admission to retry on a stable local parent.
+	ErrFrameTxStateChanged = errors.New("frame tx admission state changed")
+	// ErrFrameTxExpired is returned when a Type 0x06 FrameTx's expiry
+	// verifier frame would reject the block time admission checks against.
+	// It reflects the local view of the chain tip, so gossip treats it as a
+	// stale transaction rather than a failure of the forwarding peer.
+	ErrFrameTxExpired = errors.New("frame tx expires before the projected block time")
 )
 
 // LoadErrorDescription loads corresponding description related to the error

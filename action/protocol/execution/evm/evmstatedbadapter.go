@@ -101,6 +101,7 @@ type (
 		suicideTxLogMismatchPanic  bool
 		zeroNonceForFreshAccount   bool
 		panicUnrecoverableError    bool
+		onFrameStart               func()
 		enableCancun               bool
 		enableHegotaPQ             bool
 		fixRevertSnapshot          bool
@@ -790,6 +791,9 @@ func (stateDB *StateDBAdapter) Prepare(rules params.Rules, sender, coinbase comm
 // ClearTransientStorage discards all EIP-1153 transient storage (used between
 // EIP-8141 frames).
 func (stateDB *StateDBAdapter) ClearTransientStorage() {
+	if stateDB.onFrameStart != nil {
+		stateDB.onFrameStart()
+	}
 	if stateDB.transientStorage != nil {
 		stateDB.transientStorage = newTransientStorage()
 	}

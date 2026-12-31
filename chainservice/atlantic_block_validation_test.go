@@ -8,6 +8,7 @@ package chainservice
 import (
 	"bytes"
 	"context"
+	"errors"
 	"math"
 	"math/big"
 	"path/filepath"
@@ -454,7 +455,7 @@ func TestAtlanticCrossNodeMintAndValidate(t *testing.T) {
 				},
 				Frames: []types.Frame{
 					{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 60_000}, Value: new(uint256.Int)},
-					{Mode: types.ModeVerify, Target: &expAddr, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: encodeExpiry(tipUnix + 3600)},
+					{Mode: types.ModeVerify, Target: &expAddr, GasLimits: types.Limits{Execution: 5_000}, Value: new(uint256.Int), Data: encodeExpiry(tipUnix + 3600)},
 					{Mode: types.ModeSender, Target: &envTargetContract, GasLimits: types.Limits{Execution: 100_000}, Value: new(uint256.Int)},
 				},
 			})
@@ -501,12 +502,12 @@ func TestAtlanticCrossNodeMintAndValidate(t *testing.T) {
 				},
 				Frames: []types.Frame{
 					{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 60_000}, Value: new(uint256.Int)},
-					{Mode: types.ModeVerify, Target: &expAddr, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: encodeExpiry(uint64(baseTime.Add(30 * time.Minute).Unix()))},
+					{Mode: types.ModeVerify, Target: &expAddr, GasLimits: types.Limits{Execution: 5_000}, Value: new(uint256.Int), Data: encodeExpiry(uint64(baseTime.Add(30 * time.Minute).Unix()))},
 				},
 			})
 			staleDeadlineSelp, err := action.NewFrameTxSealedEnvelope(1, 4689, staleDeadlineTx)
 			r.NoError(err)
-			r.ErrorIs(nodeA.ActionPool().Add(context.Background(), staleDeadlineSelp), action.ErrInvalidAct,
+			r.ErrorIs(nodeA.ActionPool().Add(context.Background(), staleDeadlineSelp), action.ErrFrameTxExpired,
 				"P2-8: builder.go getTipTime wiring must supply real tip timestamp (+2h), rejecting +30m deadline")
 
 			validDeadlineTx := types.NewTx(&types.FrameTx{
@@ -519,7 +520,7 @@ func TestAtlanticCrossNodeMintAndValidate(t *testing.T) {
 				},
 				Frames: []types.Frame{
 					{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 60_000}, Value: new(uint256.Int)},
-					{Mode: types.ModeVerify, Target: &expAddr, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: encodeExpiry(futureUnix + 3600)},
+					{Mode: types.ModeVerify, Target: &expAddr, GasLimits: types.Limits{Execution: 5_000}, Value: new(uint256.Int), Data: encodeExpiry(futureUnix + 3600)},
 				},
 			})
 			validDeadlineSelp, err := action.NewFrameTxSealedEnvelope(1, 4689, validDeadlineTx)
@@ -589,9 +590,10 @@ func TestAtlanticCrossNodeMintAndValidate(t *testing.T) {
 			newBF := nodeA.nextBlockBaseFee()
 			r.Greater(newBF.Cmp(curBF), 0, "nextBlockBaseFee must rise after >50%% full block")
 
-			_, err = nodeA.ActionPool().GetActionByHash(tightPoolHash)
-			r.ErrorIs(err, action.ErrNotFound,
-				"P2-8: builder.go actpool.WithBaseFeeFunc must evict pooled FrameTx whose MaxFee falls below risen nextBlockBaseFee")
+			r.Eventually(func() bool {
+				_, err := nodeA.ActionPool().GetActionByHash(tightPoolHash)
+				return errors.Is(err, action.ErrNotFound)
+			}, 2*time.Second, 10*time.Millisecond, "background revalidation evicts the FrameTx whose MaxFee no longer covers the base fee")
 		})
 	}
 }
