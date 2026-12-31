@@ -120,6 +120,7 @@ type RollDPoS struct {
 	voteBroadcasts      *lru.Cache
 	voteBroadcastCounts map[voteBroadcastBucket]int
 	voteBroadcastTimes  map[voteBroadcastIdentity][]time.Time
+	lastVoteSweep       time.Time
 }
 
 // Start starts RollDPoS consensus
@@ -800,17 +801,36 @@ func (r *RollDPoS) limitVoteBroadcast(msg *iotextypes.ConsensusMessage, en *endo
 		}
 	}
 	// Expiry is local ingress bookkeeping and does not affect chain state.
-	for identity, times := range r.voteBroadcastTimes {
+	// Prune the current identity eagerly, and sweep the full map periodically
+	// (or when the bucket is at capacity) instead of O(N) scanning on every vote.
+	if times := r.voteBroadcastTimes[key]; len(times) > 0 {
 		i := 0
 		for i < len(times) && now.Sub(times[i]) >= voteBroadcastWindow {
 			i++
 		}
 		if i == len(times) {
-			r.voteBroadcasts.Remove(identity)
+			r.voteBroadcasts.Remove(key)
 		} else if i > 0 {
-			r.voteBroadcastCounts[identity.voteBroadcastBucket] -= i
-			r.voteBroadcastTimes[identity] = times[i:]
+			r.voteBroadcastCounts[key.voteBroadcastBucket] -= i
+			r.voteBroadcastTimes[key] = times[i:]
 		}
+	}
+	if r.lastVoteSweep.IsZero() || now.Before(r.lastVoteSweep) ||
+		now.Sub(r.lastVoteSweep) >= voteDuplicateTTL ||
+		r.voteBroadcastCounts[key.voteBroadcastBucket] >= maxVotesPerDelegateTopic {
+		for identity, times := range r.voteBroadcastTimes {
+			i := 0
+			for i < len(times) && now.Sub(times[i]) >= voteBroadcastWindow {
+				i++
+			}
+			if i == len(times) {
+				r.voteBroadcasts.Remove(identity)
+			} else if i > 0 {
+				r.voteBroadcastCounts[identity.voteBroadcastBucket] -= i
+				r.voteBroadcastTimes[identity] = times[i:]
+			}
+		}
+		r.lastVoteSweep = now
 	}
 	times := r.voteBroadcastTimes[key]
 	if len(times) > 0 && now.Sub(times[len(times)-1]) < voteDuplicateTTL {
