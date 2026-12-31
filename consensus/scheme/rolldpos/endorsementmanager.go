@@ -6,6 +6,7 @@
 package rolldpos
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/consensus/scheme/rolldpos/endorsementpb"
 	"github.com/iotexproject/iotex-core/v2/db"
+	"github.com/iotexproject/iotex-core/v2/db/batch"
 	"github.com/iotexproject/iotex-core/v2/endorsement"
 	"github.com/iotexproject/iotex-core/v2/pkg/log"
 )
@@ -29,7 +31,14 @@ const (
 var (
 	// ErrExpiredEndorsement indicates that the endorsement is expired
 	ErrExpiredEndorsement = errors.New("the endorsement has been replaced or expired")
-	_statusKey            = []byte("status")
+	// _statusKey stores a minimal EndorsementManager proto containing only the
+	// currently locked block, written atomically with _lockStateKey in SetLock
+	// and deleted on unlock/clear. Keeping the locked block under _statusKey
+	// (rather than a separate key) ensures round locks survive both upgrades
+	// from and downgrades to older binaries without stale keys, while avoiding
+	// _statusKey writes on RegisterBlock, AddVoteEndorsement, SetMintedBlock,
+	// and same-height Cleanup.
+	_statusKey = []byte("status")
 	// _lockStateKey stores the round lock separately from _statusKey so that
 	// older binaries, which never read it, are unaffected by its presence.
 	_lockStateKey = []byte("lockState")
@@ -357,7 +366,6 @@ func (bc *blockEndorsementCollection) Endorsements(
 }
 
 type endorsementManager struct {
-	isMajorityFunc  EndorsedByMajorityFunc
 	eManagerDB      db.KVStore
 	collections     map[string]*blockEndorsementCollection
 	cachedMintedBlk *block.Block
@@ -389,9 +397,12 @@ type endorsementManager struct {
 }
 
 func newEndorsementManager(eManagerDB db.KVStore, deserializer *block.Deserializer) (*endorsementManager, error) {
-	m, err := loadEndorsementManager(eManagerDB, deserializer)
-	if err != nil || eManagerDB == nil {
-		return m, err
+	m := &endorsementManager{
+		eManagerDB:  eManagerDB,
+		collections: map[string]*blockEndorsementCollection{},
+	}
+	if eManagerDB == nil {
+		return m, nil
 	}
 	switch buf, err := eManagerDB.Get(_eManagerNS, _lockStateKey); errors.Cause(err) {
 	case nil:
@@ -404,6 +415,11 @@ func newEndorsementManager(eManagerDB db.KVStore, deserializer *block.Deserializ
 			break
 		}
 		m.lock = ls
+		if ls.status == _locked && len(ls.blkHash) > 0 && deserializer != nil {
+			if blk := loadLockedBlock(eManagerDB, deserializer, ls.blkHash); blk != nil {
+				m.collections[encodeToString(ls.blkHash)] = newBlockEndorsementCollection(blk)
+			}
+		}
 	case db.ErrNotExist:
 	default:
 		m.lockStored = true
@@ -440,59 +456,40 @@ func newEndorsementManager(eManagerDB db.KVStore, deserializer *block.Deserializ
 	return m, nil
 }
 
-func loadEndorsementManager(eManagerDB db.KVStore, deserializer *block.Deserializer) (*endorsementManager, error) {
-	if eManagerDB == nil {
-		return &endorsementManager{
-			eManagerDB:      nil,
-			collections:     map[string]*blockEndorsementCollection{},
-			cachedMintedBlk: nil,
-		}, nil
-	}
-	bytes, err := eManagerDB.Get(_eManagerNS, _statusKey)
-	switch errors.Cause(err) {
-	case nil:
-		// Get from DB
-		manager := &endorsementManager{eManagerDB: eManagerDB}
-		managerProto := &endorsementpb.EndorsementManager{}
-		if err = proto.Unmarshal(bytes, managerProto); err != nil {
-			return nil, err
+// loadLockedBlock loads the block matching wantHash for a persisted round lock
+// from _statusKey. Works uniformly across normal restarts, upgrades from older
+// binaries (full _statusKey), and re-upgrades after downgrades. Returning nil
+// leaves the lock record intact so restoreLock takes the existing lock-lost path.
+func loadLockedBlock(eManagerDB db.KVStore, deserializer *block.Deserializer, wantHash []byte) *block.Block {
+	statusBuf, err := eManagerDB.Get(_eManagerNS, _statusKey)
+	if err != nil {
+		if errors.Cause(err) != db.ErrNotExist {
+			log.L().Warn("failed to read status for locked block", zap.Error(err))
 		}
-		if err = manager.fromProto(managerProto, deserializer); err != nil {
-			return nil, err
+		return nil
+	}
+	managerProto := &endorsementpb.EndorsementManager{}
+	if err := proto.Unmarshal(statusBuf, managerProto); err != nil {
+		log.L().Warn("failed to unmarshal status for locked block", zap.Error(err))
+		return nil
+	}
+	wantEncoded := encodeToString(wantHash)
+	for i, bcPb := range managerProto.BlockEndorsements {
+		if bcPb == nil || bcPb.Blk == nil {
+			continue
 		}
-		manager.eManagerDB = eManagerDB
-		return manager, nil
-	case db.ErrNotExist:
-		// If DB doesn't have any information
-		log.L().Info("First initializing DB")
-		return &endorsementManager{
-			eManagerDB:      eManagerDB,
-			collections:     map[string]*blockEndorsementCollection{},
-			cachedMintedBlk: nil,
-		}, nil
-	default:
-		return nil, err
-	}
-}
-
-func (m *endorsementManager) PutEndorsementManagerToDB() error {
-	managerProto, err := m.toProto()
-	if err != nil {
-		return err
-	}
-	valBytes, err := proto.Marshal(managerProto)
-	if err != nil {
-		return err
-	}
-	err = m.eManagerDB.Put(_eManagerNS, _statusKey, valBytes)
-	if err != nil {
-		return err
+		if i < len(managerProto.BlkHash) && managerProto.BlkHash[i] != wantEncoded {
+			continue
+		}
+		blk, err := deserializer.FromBlockProto(bcPb.Blk)
+		if err != nil {
+			continue
+		}
+		if h := blk.HashBlock(); bytes.Equal(h[:], wantHash) {
+			return blk
+		}
 	}
 	return nil
-}
-
-func (m *endorsementManager) SetIsMarjorityFunc(isMajorityFunc EndorsedByMajorityFunc) {
-	m.isMajorityFunc = isMajorityFunc
 }
 
 func (m *endorsementManager) fromProto(managerPro *endorsementpb.EndorsementManager, deserializer *block.Deserializer) error {
@@ -560,10 +557,6 @@ func (m *endorsementManager) RegisterBlock(blk *block.Block) error {
 		return c.SetBlock(blk)
 	}
 	m.collections[encodedBlockHash] = newBlockEndorsementCollection(blk)
-
-	if m.eManagerDB != nil {
-		return m.PutEndorsementManagerToDB()
-	}
 	return nil
 }
 
@@ -571,10 +564,6 @@ func (m *endorsementManager) AddVoteEndorsement(
 	vote *ConsensusVote,
 	en *endorsement.Endorsement,
 ) error {
-	var beforeVote, afterVote bool
-	if m.isMajorityFunc != nil {
-		beforeVote = m.isMajorityFunc(vote.BlockHash(), []ConsensusVoteTopic{vote.Topic()})
-	}
 	encoded := encodeToString(vote.BlockHash())
 	c, exists := m.collections[encoded]
 	if !exists {
@@ -584,22 +573,11 @@ func (m *endorsementManager) AddVoteEndorsement(
 		return err
 	}
 	m.collections[encoded] = c
-
-	if m.eManagerDB != nil && m.isMajorityFunc != nil {
-		afterVote = m.isMajorityFunc(vote.BlockHash(), []ConsensusVoteTopic{vote.Topic()})
-		if !beforeVote && afterVote {
-			//put into DB only it changes the status of consensus
-			return m.PutEndorsementManagerToDB()
-		}
-	}
 	return nil
 }
 
 func (m *endorsementManager) SetMintedBlock(blk *block.Block) error {
 	m.cachedMintedBlk = blk
-	if m.eManagerDB != nil {
-		return m.PutEndorsementManagerToDB()
-	}
 	return nil
 }
 
@@ -680,21 +658,44 @@ func (m *endorsementManager) Lock() *lockState {
 	return m.lock
 }
 
-// SetLock records the round lock and persists it; nil clears it
+// SetLock records the round lock and persists it; nil clears it.
+// When locked, _lockStateKey and a minimal _statusKey holding only the locked
+// block are written in one atomic BoltDB transaction; clearing or unlocking
+// deletes _statusKey alongside _lockStateKey in one transaction.
 func (m *endorsementManager) SetLock(ls *lockState) error {
 	if m.eManagerDB != nil {
+		b := batch.NewBatch()
 		if ls == nil {
-			if err := m.eManagerDB.Delete(_eManagerNS, _lockStateKey); err != nil {
-				return err
-			}
+			b.Delete(_eManagerNS, _lockStateKey, "")
+			b.Delete(_eManagerNS, _statusKey, "")
 		} else {
 			buf, err := ls.serialize()
 			if err != nil {
 				return err
 			}
-			if err := m.eManagerDB.Put(_eManagerNS, _lockStateKey, buf); err != nil {
-				return err
+			b.Put(_eManagerNS, _lockStateKey, buf, "")
+			var statusBytes []byte
+			if ls.status == _locked && len(ls.blkHash) > 0 {
+				if c := m.CollectionByBlockHash(ls.blkHash); c != nil && c.Block() != nil {
+					statusBytes, err = proto.Marshal(&endorsementpb.EndorsementManager{
+						BlkHash: []string{encodeToString(ls.blkHash)},
+						BlockEndorsements: []*endorsementpb.BlockEndorsementCollection{
+							{Blk: c.Block().ConvertToBlockPb()},
+						},
+					})
+					if err != nil {
+						return err
+					}
+				}
 			}
+			if len(statusBytes) > 0 {
+				b.Put(_eManagerNS, _statusKey, statusBytes, "")
+			} else {
+				b.Delete(_eManagerNS, _statusKey, "")
+			}
+		}
+		if err := m.eManagerDB.WriteBatch(b); err != nil {
+			return err
 		}
 		m.lockStored = ls != nil
 	}
@@ -724,9 +725,6 @@ func (m *endorsementManager) Cleanup(timestamp time.Time) error {
 			// in case that the cached minted block is outdated, clean up
 			m.cachedMintedBlk = nil
 		}
-	}
-	if m.eManagerDB != nil {
-		return m.PutEndorsementManagerToDB()
 	}
 	return nil
 }
