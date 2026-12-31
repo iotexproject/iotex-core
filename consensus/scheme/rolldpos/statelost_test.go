@@ -14,6 +14,7 @@ import (
 
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/iotexproject/iotex-core/v2/db"
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
@@ -324,11 +325,17 @@ func TestStartupAbstentionUnreadableLockKeepsNoEndorsements(t *testing.T) {
 		n.feedVote(keys, idx, hashA[:], COMMIT, round0)
 	}
 	require.NotNil(n.ctx.round.Block(hashA[:]))
+	statusPb, err := n.ctx.round.eManager.toProto()
+	require.NoError(err)
+	statusBytes, err := proto.Marshal(statusPb)
+	require.NoError(err)
 	require.NoError(n.ctx.Stop(context.Background()))
+	// Seed a legacy _statusKey (as written by older binaries) alongside an
+	// unreadable _lockStateKey; neither blocks nor endorsements are restored.
+	putConsensusDB(t, dbPath, _statusKey, statusBytes)
 	putConsensusDB(t, dbPath, _lockStateKey, []byte{0xff})
 
 	r := newRLNodeWithDB(t, identityset.PrivateKey(25), delegates, keys, 1, dbPath, WithStartupAbstention(true))
-	require.NotNil(r.ctx.round.eManager.collections[encodeToString(hashA[:])], "the status record held A")
 	r.setClock(round0)
 	r.prepare(51, 0)
 	require.True(r.ctx.abstaining())
@@ -338,20 +345,7 @@ func TestStartupAbstentionUnreadableLockKeepsNoEndorsements(t *testing.T) {
 	require.NoError(err, "the unreadable lock record is kept for this height")
 }
 
-// failingStatusKV fails writes of the endorsement status while fail is set
-type failingStatusKV struct {
-	db.KVStore
-	fail bool
-}
-
-func (kv *failingStatusKV) Put(ns string, key, value []byte) error {
-	if kv.fail && string(key) == string(_statusKey) {
-		return errors.New("injected write failure")
-	}
-	return kv.KVStore.Put(ns, key, value)
-}
-
-// A Prepare retried at the first height after a failed write still keeps the
+// A Prepare retried at the first height after a failure still keeps the
 // unreadable lock record.
 func TestStartupAbstentionUnreadableLockSurvivesRetriedPrepare(t *testing.T) {
 	require := require.New(t)
@@ -361,12 +355,11 @@ func TestStartupAbstentionUnreadableLockSurvivesRetriedPrepare(t *testing.T) {
 	putConsensusDB(t, dbPath, _lockStateKey, []byte{0xff})
 
 	n := newRLNodeWithDB(t, identityset.PrivateKey(25), delegates, keys, 1, dbPath, WithStartupAbstention(true))
-	kv := &failingStatusKV{KVStore: n.ctx.round.eManager.eManagerDB, fail: true}
-	n.ctx.round.eManager.eManagerDB = kv
-	n.setClock(time.Unix(rlRound0TS, 0))
+	// A clock before the chain tip makes UpdateRound fail before moving off height 0.
+	n.setClock(time.Unix(1, 0))
 	require.Error(n.ctx.Prepare())
 	require.Zero(n.ctx.round.Height(), "the failed Prepare did not move on")
-	kv.fail = false
+	n.setClock(time.Unix(rlRound0TS, 0))
 	n.prepare(51, 0)
 	require.True(n.ctx.abstaining())
 	require.NoError(n.ctx.Stop(context.Background()))
