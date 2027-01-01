@@ -11,24 +11,38 @@ import (
 	"testing"
 	"time"
 
+	"github.com/iotexproject/go-pkgs/crypto"
 	"github.com/stretchr/testify/require"
 
 	"github.com/iotexproject/iotex-core/v2/endorsement"
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
 )
 
-func TestProposalRecordsSigningAndRefusesConflictingMintAfterRestart(t *testing.T) {
+func newProposalSigningTestNode(t *testing.T, dbName string) (*rlNode, []crypto.PrivateKey, time.Time) {
+	t.Helper()
 	r := require.New(t)
 	keys, delegates := roundLockKeys()
-	producer := identityset.PrivateKey(25)
 	round0 := time.Unix(rlRound0TS, 0)
-
 	// Delegate 3 is the proposer at height 51, round 0 (same fixture as safety_store_test.go).
-	dbPath := filepath.Join(t.TempDir(), "consensus.db")
-	node := newRLNodeWithDB(t, producer, delegates, keys, 3, dbPath)
+	node := newRLNodeWithDB(t, identityset.PrivateKey(25), delegates, keys, 3, filepath.Join(t.TempDir(), dbName))
+	t.Cleanup(func() { r.NoError(node.ctx.Stop(context.Background())) })
 	node.setClock(round0)
 	node.prepare(51, 0)
 	r.True(node.ctx.round.enforceLock)
+	return node, keys, round0
+}
+
+func assertProposalSkipped(t *testing.T, node *rlNode, msg string) {
+	t.Helper()
+	r := require.New(t)
+	got, err := node.ctx.Proposal()
+	r.NoError(err)
+	r.True(got == nil, msg)
+}
+
+func TestProposalRecordsSigningAndRefusesConflictingMintAfterRestart(t *testing.T) {
+	r := require.New(t)
+	node, _, _ := newProposalSigningTestNode(t, "consensus.db")
 
 	// 1. First Proposal() mints a block and records PROPOSAL signing in eManager.
 	msg, err := node.ctx.Proposal()
@@ -56,38 +70,20 @@ func TestProposalRecordsSigningAndRefusesConflictingMintAfterRestart(t *testing.
 	//    conflicting proposal in the same (height, round) and return untyped
 	//    (nil, nil) so ConsensusFSM proceeds to vote without busy-looping.
 	r.NoError(node.ctx.round.SetMintedBlock(nil))
-	msg3, err := node.ctx.Proposal()
-	r.NoError(err)
-	r.True(msg3 == nil, "Proposal() must return untyped nil interface when skipping proposal")
+	assertProposalSkipped(t, node, "Proposal() must return untyped nil interface when skipping proposal")
 	r.Nil(node.ctx.round.CachedMintedBlock(), "must not mint a second block after persisted PROPOSAL")
-
-	r.NoError(node.ctx.Stop(context.Background()))
 }
 
 func TestProposalRefusesMintAfterPersistedEmptyProposalVote(t *testing.T) {
 	r := require.New(t)
-	keys, delegates := roundLockKeys()
-	producer := identityset.PrivateKey(25)
-	round0 := time.Unix(rlRound0TS, 0)
-
-	dbPath := filepath.Join(t.TempDir(), "consensus-empty.db")
-	node := newRLNodeWithDB(t, producer, delegates, keys, 3, dbPath)
-	node.setClock(round0)
-	node.prepare(51, 0)
-	r.True(node.ctx.round.enforceLock)
+	node, _, _ := newProposalSigningTestNode(t, "consensus-empty.db")
 
 	// Persist an empty-block PROPOSAL(nil) vote for (height=51, round=0).
-	r.NoError(node.ctx.round.eManager.RecordSignedVote(PROPOSAL, &signedVote{
-		height:  51,
-		round:   0,
-		blkHash: nil,
-	}))
+	r.NoError(node.ctx.round.eManager.RecordSignedVote(PROPOSAL, &signedVote{height: 51, round: 0}))
 	r.Nil(node.ctx.round.CachedMintedBlock())
 
 	// Proposal() must skip proposing cleanly (untyped nil, nil) without minting.
-	msg, err := node.ctx.Proposal()
-	r.NoError(err)
-	r.True(msg == nil, "Proposal() must return untyped nil interface when skipping proposal")
+	assertProposalSkipped(t, node, "Proposal() must return untyped nil interface when skipping proposal")
 	r.Nil(node.ctx.round.CachedMintedBlock(), "must not mint a block after persisted PROPOSAL(nil) vote")
 
 	// checkBeforeMintProposal itself returns an error when enforceLock is true,
@@ -95,21 +91,11 @@ func TestProposalRefusesMintAfterPersistedEmptyProposalVote(t *testing.T) {
 	r.Error(node.ctx.round.checkBeforeMintProposal())
 	node.ctx.round.enforceLock = false
 	r.NoError(node.ctx.round.checkBeforeMintProposal())
-
-	r.NoError(node.ctx.Stop(context.Background()))
 }
 
 func TestProposalSkipsCleanlyOnConflictingPersistedVoteForLockedOrCachedBlock(t *testing.T) {
 	r := require.New(t)
-	keys, delegates := roundLockKeys()
-	producer := identityset.PrivateKey(25)
-	round0 := time.Unix(rlRound0TS, 0)
-
-	dbPath := filepath.Join(t.TempDir(), "consensus-locked-conflict.db")
-	node := newRLNodeWithDB(t, producer, delegates, keys, 3, dbPath)
-	node.setClock(round0)
-	node.prepare(51, 0)
-	r.True(node.ctx.round.enforceLock)
+	node, keys, round0 := newProposalSigningTestNode(t, "consensus-locked-conflict.db")
 
 	// Mint and cache a block in round 0, then register it in the endorsement manager.
 	msg, err := node.ctx.Proposal()
@@ -121,15 +107,9 @@ func TestProposalSkipsCleanlyOnConflictingPersistedVoteForLockedOrCachedBlock(t 
 
 	// Case 1: Unlocked round with CachedMintedBlock() != nil and a conflicting
 	// persisted PROPOSAL(nil) vote must return untyped (nil, nil) without error.
-	r.NoError(node.ctx.round.eManager.RecordSignedVote(PROPOSAL, &signedVote{
-		height:  51,
-		round:   0,
-		blkHash: nil,
-	}))
+	r.NoError(node.ctx.round.eManager.RecordSignedVote(PROPOSAL, &signedVote{height: 51, round: 0}))
 	r.NotNil(node.ctx.round.CachedMintedBlock())
-	msgCached, err := node.ctx.Proposal()
-	r.NoError(err)
-	r.True(msgCached == nil, "Proposal() must return untyped nil interface on conflicting cached block")
+	assertProposalSkipped(t, node, "Proposal() must return untyped nil interface on conflicting cached block")
 
 	// Case 2: Locked round with a valid ProofOfLock and a conflicting persisted
 	// PROPOSAL(nil) vote must return untyped (nil, nil) without error.
@@ -140,10 +120,5 @@ func TestProposalSkipsCleanlyOnConflictingPersistedVoteForLockedOrCachedBlock(t 
 	r.NoError(node.ctx.round.lockOn(blkHash[:], 0, pol))
 	r.True(node.ctx.round.IsLocked())
 	r.True(node.ctx.round.hasValidProofOfLock())
-
-	msgLocked, err := node.ctx.Proposal()
-	r.NoError(err)
-	r.True(msgLocked == nil, "Proposal() must return untyped nil interface on conflicting locked block")
-
-	r.NoError(node.ctx.Stop(context.Background()))
+	assertProposalSkipped(t, node, "Proposal() must return untyped nil interface on conflicting locked block")
 }
