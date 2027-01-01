@@ -21,8 +21,65 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/ioctl/config"
 	"github.com/iotexproject/iotex-core/v2/ioctl/output"
 )
+
+const (
+	testSenderAddr   = "io1cjh35tq9k8fu0gqcsat4px7yr8trh75c95hc5r"
+	testContractAddr = "io187evpmjdankjh0g5dfz83w2z3p23ljhn4s9jw7"
+)
+
+func newTestContractCaller(t *testing.T) (*ContractCaller, *stubAPIClient) {
+	t.Helper()
+	r := require.New(t)
+	parsedABI, err := abi.JSON(strings.NewReader(`[{"name":"ping","type":"function","inputs":[],"outputs":[]}]`))
+	r.NoError(err)
+	sender, err := address.FromString(testSenderAddr)
+	r.NoError(err)
+	contract, err := address.FromString(testContractAddr)
+	r.NoError(err)
+
+	stub := &stubAPIClient{}
+	caller := &ContractCaller{
+		sender:   sender,
+		contract: contract,
+		client:   stub,
+		ctx:      context.Background(),
+		abi:      parsedABI,
+		chainID:  1,
+		amount:   big.NewInt(0),
+	}
+	return caller, stub
+}
+
+func withConfirmationState(t *testing.T, nonInteractive, assumeYes bool) {
+	t.Helper()
+	origNonInteractive := output.NonInteractive
+	origAssumeYes := AssumeYes
+	output.NonInteractive = nonInteractive
+	AssumeYes = assumeYes
+	t.Cleanup(func() {
+		output.NonInteractive = origNonInteractive
+		AssumeYes = origAssumeYes
+	})
+}
+
+func withStdinResponse(t *testing.T, response string) {
+	t.Helper()
+	r := require.New(t)
+	origStdin := os.Stdin
+	stdinR, stdinW, err := os.Pipe()
+	r.NoError(err)
+	_, err = stdinW.WriteString(response)
+	r.NoError(err)
+	r.NoError(stdinW.Close())
+	os.Stdin = stdinR
+	t.Cleanup(func() {
+		os.Stdin = origStdin
+		_ = stdinR.Close()
+	})
+}
 
 type stubAPIClient struct {
 	iotexapi.APIServiceClient
@@ -95,68 +152,61 @@ func TestContractCallerFormatCallSummary(t *testing.T) {
 
 func TestUpdateProjectConfirmsBeforeUpload(t *testing.T) {
 	r := require.New(t)
-	origNonInteractive := output.NonInteractive
-	origAssumeYes := AssumeYes
-	origStdin := os.Stdin
-	output.NonInteractive = false
-	AssumeYes = false
-	t.Cleanup(func() {
-		output.NonInteractive = origNonInteractive
-		AssumeYes = origAssumeYes
-		os.Stdin = origStdin
-	})
-
-	stdinR, stdinW, err := os.Pipe()
-	r.NoError(err)
-	_, err = stdinW.WriteString("no\n")
-	r.NoError(err)
-	r.NoError(stdinW.Close())
-	os.Stdin = stdinR
-	t.Cleanup(func() { _ = stdinR.Close() })
+	withConfirmationState(t, false, false)
+	withStdinResponse(t, "no\n")
 
 	// Passing a non-existent file proves confirmation happened before reading/uploading.
-	_, err = updateProject(big.NewInt(7), "/nonexistent/path/project.wasm", "")
+	_, err := updateProject(big.NewInt(7), "/nonexistent/path/project.wasm", "")
 	r.True(errors.Is(err, ErrUserCancelled))
 }
 
 func TestContractCallerCallRequiresConfirmation(t *testing.T) {
 	r := require.New(t)
+	withConfirmationState(t, true, false)
 
-	origNonInteractive := output.NonInteractive
-	origAssumeYes := AssumeYes
-	output.NonInteractive = true
-	AssumeYes = false
-	t.Cleanup(func() {
-		output.NonInteractive = origNonInteractive
-		AssumeYes = origAssumeYes
-	})
-
-	parsedABI, err := abi.JSON(strings.NewReader(`[{"name":"ping","type":"function","inputs":[],"outputs":[]}]`))
-	r.NoError(err)
-
-	sender, err := address.FromString("io1cjh35tq9k8fu0gqcsat4px7yr8trh75c95hc5r")
-	r.NoError(err)
-	contract, err := address.FromString("io187evpmjdankjh0g5dfz83w2z3p23ljhn4s9jw7")
-	r.NoError(err)
-
-	stub := &stubAPIClient{}
-	caller := &ContractCaller{
-		sender:   sender,
-		contract: contract,
-		client:   stub,
-		ctx:      context.Background(),
-		abi:      parsedABI,
-		chainID:  1,
-		amount:   big.NewInt(0),
-	}
-
-	_, err = caller.Call("ping")
+	caller, stub := newTestContractCaller(t)
+	_, err := caller.Call("ping")
 	r.Error(err)
 	r.Contains(err.Error(), "use -y flag to skip confirmation")
 	var outErr output.ErrorMessage
 	r.True(errors.As(err, &outErr))
 	r.Equal(output.InputError, outErr.Code)
 	r.False(stub.sendCalled)
+}
+
+func TestContractCallerSetAssumeYesSkipsConfirmation(t *testing.T) {
+	origWallet := config.ReadConfig.Wallet
+	config.ReadConfig.Wallet = t.TempDir()
+	t.Cleanup(func() { config.ReadConfig.Wallet = origWallet })
+
+	cases := []struct {
+		name           string
+		nonInteractive bool
+		stdin          string
+	}{
+		{name: "non-interactive", nonInteractive: true},
+		{name: "interactive declined stdin ignored", nonInteractive: false, stdin: "no\n"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := require.New(t)
+			withConfirmationState(t, tc.nonInteractive, false)
+			if tc.stdin != "" {
+				withStdinResponse(t, tc.stdin)
+			}
+
+			caller, stub := newTestContractCaller(t)
+			caller.SetAssumeYes(true)
+
+			_, err := caller.Call("ping")
+			r.Error(err)
+			r.Contains(err.Error(), "failed to get private key")
+			r.NotContains(err.Error(), "use -y flag to skip confirmation")
+			r.False(errors.Is(err, ErrUserCancelled))
+			r.False(stub.sendCalled)
+		})
+	}
 }
 
 func TestHandleCallAndCommandError(t *testing.T) {
@@ -194,48 +244,15 @@ func TestHandleCallAndCommandError(t *testing.T) {
 
 func TestContractCallerCallUserCancelled(t *testing.T) {
 	r := require.New(t)
+	withConfirmationState(t, false, false)
+	withStdinResponse(t, "no\n")
 
-	origNonInteractive := output.NonInteractive
-	origAssumeYes := AssumeYes
 	origFormat := output.Format
-	origStdin := os.Stdin
-	output.NonInteractive = false
-	AssumeYes = false
 	output.Format = "json"
-	t.Cleanup(func() {
-		output.NonInteractive = origNonInteractive
-		AssumeYes = origAssumeYes
-		output.Format = origFormat
-		os.Stdin = origStdin
-	})
+	t.Cleanup(func() { output.Format = origFormat })
 
-	stdinR, stdinW, err := os.Pipe()
-	r.NoError(err)
-	_, err = stdinW.WriteString("no\n")
-	r.NoError(err)
-	r.NoError(stdinW.Close())
-	os.Stdin = stdinR
-	t.Cleanup(func() { _ = stdinR.Close() })
-
-	parsedABI, err := abi.JSON(strings.NewReader(`[{"name":"ping","type":"function","inputs":[],"outputs":[]}]`))
-	r.NoError(err)
-	sender, err := address.FromString("io1cjh35tq9k8fu0gqcsat4px7yr8trh75c95hc5r")
-	r.NoError(err)
-	contract, err := address.FromString("io187evpmjdankjh0g5dfz83w2z3p23ljhn4s9jw7")
-	r.NoError(err)
-
-	stub := &stubAPIClient{}
-	caller := &ContractCaller{
-		sender:   sender,
-		contract: contract,
-		client:   stub,
-		ctx:      context.Background(),
-		abi:      parsedABI,
-		chainID:  1,
-		amount:   big.NewInt(0),
-	}
-
-	_, err = caller.Call("ping")
+	caller, stub := newTestContractCaller(t)
+	_, err := caller.Call("ping")
 	r.True(errors.Is(err, ErrUserCancelled))
 	r.False(stub.sendCalled)
 

@@ -88,6 +88,24 @@ func TestEVMChainIDToNetworkID(t *testing.T) {
 	r.Contains(err.Error(), "exceeds maximum supported uint32")
 }
 
+func setupSignAuthFlags(t *testing.T, chainID uint64, signer, nonce string) {
+	t.Helper()
+	r := require.New(t)
+	setEVMChainIDFlag(t, chainID)
+
+	cmd := &cobra.Command{Use: "test"}
+	_yesFlag.RegisterCommand(cmd)
+	_signerFlag.RegisterCommand(cmd)
+	_signAuthNonceFlag.RegisterCommand(cmd)
+	r.NoError(cmd.Flags().Set("signer", signer))
+	r.NoError(cmd.Flags().Set("nonce", nonce))
+	t.Cleanup(func() {
+		_yesFlag.RegisterCommand(&cobra.Command{Use: "cleanup"})
+		_signerFlag.RegisterCommand(&cobra.Command{Use: "cleanup"})
+		_signAuthNonceFlag.RegisterCommand(&cobra.Command{Use: "cleanup"})
+	})
+}
+
 func TestSignAuthRequiresConfirmation(t *testing.T) {
 	r := require.New(t)
 
@@ -95,19 +113,7 @@ func TestSignAuthRequiresConfirmation(t *testing.T) {
 	output.NonInteractive = true
 	t.Cleanup(func() { output.NonInteractive = origNonInteractive })
 
-	setEVMChainIDFlag(t, 4689)
-
-	cmd := &cobra.Command{Use: "test"}
-	_yesFlag.RegisterCommand(cmd)
-	_signerFlag.RegisterCommand(cmd)
-	_signAuthNonceFlag.RegisterCommand(cmd)
-	r.NoError(cmd.Flags().Set("signer", "io1cjh35tq9k8fu0gqcsat4px7yr8trh75c95hc5r"))
-	r.NoError(cmd.Flags().Set("nonce", "1"))
-	t.Cleanup(func() {
-		_yesFlag.RegisterCommand(&cobra.Command{Use: "cleanup"})
-		_signerFlag.RegisterCommand(&cobra.Command{Use: "cleanup"})
-		_signAuthNonceFlag.RegisterCommand(&cobra.Command{Use: "cleanup"})
-	})
+	setupSignAuthFlags(t, 4689, "io1cjh35tq9k8fu0gqcsat4px7yr8trh75c95hc5r", "1")
 
 	err := signAuth([]string{"0x000000000000000000000000000000000000dEaD"})
 	r.Error(err)
@@ -143,18 +149,7 @@ func TestSignAuthConfirmationWritesToStderrNotStdout(t *testing.T) {
 	os.Stdout = stdoutW
 	os.Stderr = stderrW
 
-	setEVMChainIDFlag(t, 4689)
-	cmd := &cobra.Command{Use: "test"}
-	_yesFlag.RegisterCommand(cmd)
-	_signerFlag.RegisterCommand(cmd)
-	_signAuthNonceFlag.RegisterCommand(cmd)
-	r.NoError(cmd.Flags().Set("signer", "io1cjh35tq9k8fu0gqcsat4px7yr8trh75c95hc5r"))
-	r.NoError(cmd.Flags().Set("nonce", "1"))
-	t.Cleanup(func() {
-		_yesFlag.RegisterCommand(&cobra.Command{Use: "cleanup"})
-		_signerFlag.RegisterCommand(&cobra.Command{Use: "cleanup"})
-		_signAuthNonceFlag.RegisterCommand(&cobra.Command{Use: "cleanup"})
-	})
+	setupSignAuthFlags(t, 4689, "io1cjh35tq9k8fu0gqcsat4px7yr8trh75c95hc5r", "1")
 
 	err = signAuth([]string{"0x000000000000000000000000000000000000dEaD"})
 	r.NoError(stdoutW.Close())

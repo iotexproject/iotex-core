@@ -66,6 +66,8 @@ func updateProject(projectID *big.Int, filename, hashstr string) (any, error) {
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to create contract caller")
 	}
+	// Already confirmed before uploading to IPFS; avoid prompting a second time.
+	caller.SetAssumeYes(true)
 
 	result := NewContractResult(&projectStoreABI, eventProjectConfigUpdated, new(contracts.W3bstreamProjectProjectConfigUpdated))
 	_, err = caller.CallAndRetrieveResult(funcUpdateProjectConfig, []any{projectID, uri, hashval}, result)
