@@ -387,9 +387,17 @@ func (ctx *rollDPoSCtx) CheckVoteEndorser(
 	if endorserAddr == nil {
 		return errors.New("failed to get address")
 	}
-	fork, err := ctx.chain.Fork(ctx.round.prevHash)
+	prevHash := ctx.round.prevHash
+	if height == ctx.round.height+1 && ctx.chain.TipHeight() >= ctx.round.height {
+		// Commit advances the chain tip before releasing ctx.mutex to broadcast
+		// the block, while ctx.round stays at H until Prepare runs. Fork at the
+		// committed tip (the parent of H+1) instead of round.prevHash (H-1),
+		// which non-archive nodes can no longer fork.
+		prevHash = ctx.chain.TipHash()
+	}
+	fork, err := ctx.chain.Fork(prevHash)
 	if err != nil {
-		return errors.Wrapf(err, "failed to get fork at block %d, hash %x", height, ctx.round.prevHash[:])
+		return errors.Wrapf(err, "failed to get fork at block %d, hash %x", height, prevHash[:])
 	}
 	roundCalc := ctx.roundCalc.Fork(fork)
 	if !roundCalc.IsDelegate(endorserAddr.String(), height) {

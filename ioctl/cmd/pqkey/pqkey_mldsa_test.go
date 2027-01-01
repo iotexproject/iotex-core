@@ -186,10 +186,9 @@ func TestMLDSA65NewInspectSignVerify(t *testing.T) {
 				require.Contains(t, out, "FIPS 204 ML-DSA Signature Valid")
 				require.Contains(t, out, "ML-DSA-65")
 			}
-			verifyOK("--key", keyPath, "--sig-file", sigPath, "--in", msgFile)
-			verifyOK("--pubkey", kf.PublicKey, "--sig-file", sigPath, "--in", msgFile)
 			verifyOK("--key", keyPath, "--sig-file", sigPath, "--in", msgFile, "--ctx", tc.ctx)
-			verifyOK("--pubkey", "0x"+kf.PublicKey, "--sig-file", sigPath, "--in", msgFile, "--ctx", tc.ctx)
+			verifyOK("--pubkey", kf.PublicKey, "--scheme", "ML-DSA-65", "--sig-file", sigPath, "--in", msgFile, "--ctx", tc.ctx)
+			verifyOK("--pubkey", "0x"+kf.PublicKey, "--scheme", "ML-DSA-65", "--sig-file", sigPath, "--in", msgFile, "--ctx", tc.ctx)
 			verifyOK("--key", keyPath, "--in", msgFile, "--sig", doc.Signature, "--ctx", tc.ctx)
 			verifyOK("--pubkey", kf.PublicKey, "--alg", "ml-dsa-65", "--in", msgFile, "--sig", doc.Signature, "--ctx", tc.ctx)
 			verifyOK("--pubkey", "0x"+kf.PublicKey, "--scheme", "0x0002",
@@ -201,17 +200,28 @@ func TestMLDSA65NewInspectSignVerify(t *testing.T) {
 				require.Error(t, err, args)
 				require.Contains(t, err.Error(), want, args)
 			}
+			// Omitting --ctx must fail closed when the signature file carries a non-empty context.
+			if tc.ctx != "" {
+				verifyFails("context mismatch", "--key", keyPath, "--sig-file", sigPath, "--in", msgFile)
+			} else {
+				verifyOK("--key", keyPath, "--sig-file", sigPath, "--in", msgFile)
+			}
+			// --pubkey without --scheme must fail closed even with --sig-file.
+			verifyFails("--scheme is required with --pubkey",
+				"--pubkey", kf.PublicKey, "--sig-file", sigPath, "--in", msgFile, "--ctx", tc.ctx)
 			// --sig-file without a pinned signer key must not trust the
 			// embedded public_key.
 			verifyFails("--key or --pubkey is required with --sig-file", "--sig-file", sigPath, "--in", msgFile)
 			verifyFails("--key or --pubkey is required with --sig-file",
 				"--sig-file", sigPath, "--in", msgFile, "--alg", "ml-dsa-65", "--ctx", tc.ctx)
 			// Pinned key mismatching the embedded public_key.
-			verifyFails("does not match", "--pubkey", hex.EncodeToString(otherPub), "--sig-file", sigPath, "--in", msgFile)
+			verifyFails("does not match",
+				"--pubkey", hex.EncodeToString(otherPub), "--scheme", "ML-DSA-65", "--sig-file", sigPath, "--in", msgFile, "--ctx", tc.ctx)
 			// Tampered message.
 			tamperedFile := filepath.Join(dir, tc.name+".tampered.bin")
 			require.NoError(t, os.WriteFile(tamperedFile, append(bytes.Clone(msg), '!'), 0o600))
-			verifyFails("ML-DSA signature verification failed", "--key", keyPath, "--sig-file", sigPath, "--in", tamperedFile)
+			verifyFails("ML-DSA signature verification failed",
+				"--key", keyPath, "--sig-file", sigPath, "--in", tamperedFile, "--ctx", tc.ctx)
 			// Tampered context, including dropping it.
 			tamperedCtx := tc.ctx + "x"
 			if len(tc.ctx) == MaxContextLength {
@@ -248,7 +258,8 @@ func TestMLDSA65NewInspectSignVerify(t *testing.T) {
 			require.NoError(t, err)
 			swappedPath := filepath.Join(dir, tc.name+".swapped.sig.json")
 			require.NoError(t, os.WriteFile(swappedPath, swappedRaw, 0o600))
-			verifyFails("invalid public key length", "--pubkey", kf.PublicKey, "--sig-file", swappedPath, "--in", msgFile)
+			verifyFails("--scheme is required with --pubkey", "--pubkey", kf.PublicKey, "--sig-file", swappedPath, "--in", msgFile)
+			verifyFails("scheme mismatch", "--pubkey", kf.PublicKey, "--scheme", "ML-DSA-65", "--sig-file", swappedPath, "--in", msgFile)
 			verifyFails("scheme mismatch", "--key", keyPath, "--sig-file", swappedPath, "--in", msgFile)
 		})
 	}
@@ -498,11 +509,14 @@ func TestLegacySLHDSAKeyfileCompatibility(t *testing.T) {
 			require.NoError(t, err)
 			require.NoError(t, pqcrypto.Verify(tc.alg, pub, msg, []byte(legacyCtx), legacySig))
 
-			out, _, err = runCLI(t, opts, "verify", "--key", keyPath, "--sig-file", legacySigPath, "--hex", legacyMsgHex)
+			_, _, err = runCLI(t, opts, "verify", "--key", keyPath, "--sig-file", legacySigPath, "--hex", legacyMsgHex)
+			require.ErrorContains(t, err, "context mismatch")
+			out, _, err = runCLI(t, opts,
+				"verify", "--key", keyPath, "--sig-file", legacySigPath, "--hex", legacyMsgHex, "--ctx", legacyCtx)
 			require.NoError(t, err)
 			require.Contains(t, out, "FIPS 205 SLH-DSA Signature Valid")
 			_, _, err = runCLI(t, opts,
-				"verify", "--pubkey", legacyDoc.PublicKey, "--sig-file", legacySigPath, "--hex", legacyMsgHex)
+				"verify", "--pubkey", legacyDoc.PublicKey, "--scheme", tc.scheme, "--sig-file", legacySigPath, "--hex", legacyMsgHex, "--ctx", legacyCtx)
 			require.NoError(t, err)
 			_, _, err = runCLI(t, opts, "verify", "--sig-file", legacySigPath, "--hex", legacyMsgHex)
 			require.ErrorContains(t, err, "--key or --pubkey is required with --sig-file")
@@ -529,7 +543,8 @@ func TestLegacySLHDSAKeyfileCompatibility(t *testing.T) {
 			require.Equal(t, legacyDoc.FingerprintSHA256, newDoc.FingerprintSHA256)
 			require.Equal(t, legacyDoc.MessageSHA256, newDoc.MessageSHA256)
 			require.NoError(t, pqcrypto.Verify(tc.alg, pub, msg, []byte(legacyCtx), newSig))
-			_, _, err = runCLI(t, opts, "verify", "--key", keyPath, "--sig-file", newSigPath, "--hex", legacyMsgHex)
+			_, _, err = runCLI(t, opts,
+				"verify", "--key", keyPath, "--sig-file", newSigPath, "--hex", legacyMsgHex, "--ctx", legacyCtx)
 			require.NoError(t, err)
 
 			afterKey, err := os.ReadFile(keyPath)

@@ -293,7 +293,7 @@ in hand: one backup medium, the sealed passphrase, and the printed `ids.txt`.
    ```sh
    printf 'iotex cold root drill\n' > msg.txt
    ioctl pqkey sign --key root.pqkey.json --in msg.txt --ctx drill-v1 --out msg.sig.json
-   ioctl pqkey verify --pubkey "0x$(cat cold.pub.hex)" --sig-file msg.sig.json --in msg.txt --ctx drill-v1
+   ioctl pqkey verify --pubkey "0x$(cat cold.pub.hex)" --scheme SLH-DSA-SHA2-192s --sig-file msg.sig.json --in msg.txt --ctx drill-v1
    #    -> "FIPS 205 SLH-DSA Signature Valid"
    ```
 
