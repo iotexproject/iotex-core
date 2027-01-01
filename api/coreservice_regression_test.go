@@ -150,6 +150,7 @@ func TestEpochMetaStateReader(t *testing.T) {
 			pp.EXPECT().ReadState(gomock.Any(), sf, []byte("GetGravityChainStartHeight"), gomock.Any()).Return([]byte("1"), uint64(4), nil)
 			var reader protocol.StateReader = sf
 			if test.archive && test.epoch == 1 {
+				bc.EXPECT().ContextAtHeight(gomock.Any(), uint64(1)).Return(readTestContext(1), nil).Times(2)
 				ws := &mockWS{}
 				sf.EXPECT().WorkingSetAtHeight(gomock.Any(), uint64(1)).Return(ws, nil).Times(2)
 				reader = ws

@@ -857,6 +857,12 @@ func (core *coreService) ReadState(protocolID string, height string, methodName 
 	}
 	data, readStateHeight, err := core.readState(context.Background(), p, height, methodName, arguments...)
 	if err != nil {
+		if errors.Is(err, ErrArchiveNotSupported) {
+			return nil, err
+		}
+		if _, ok := status.FromError(err); ok {
+			return nil, err
+		}
 		return nil, status.Error(codes.NotFound, err.Error())
 	}
 	blkHash, err := core.dao.GetBlockHash(readStateHeight)
@@ -1297,13 +1303,19 @@ func (core *coreService) readState(ctx context.Context, p protocol.Protocol, hei
 		return d, targetHeight, nil
 	}
 
-	// TODO: need to complete the context
-	ctx, err := core.bc.Context(ctx)
+	var err error
+	if isHistorical {
+		ctx, err = core.bc.ContextAtHeight(ctx, targetHeight)
+	} else {
+		ctx, err = core.bc.Context(ctx)
+	}
 	if err != nil {
 		return nil, 0, err
 	}
+	bcCtx := protocol.MustGetBlockchainCtx(ctx)
 	ctx = protocol.WithBlockCtx(ctx, protocol.BlockCtx{
-		BlockHeight: targetHeight,
+		BlockHeight:    targetHeight,
+		BlockTimeStamp: bcCtx.Tip.Timestamp,
 	})
 	ctx = genesis.WithGenesisContext(
 		protocol.WithRegistry(ctx, core.registry),
@@ -2475,6 +2487,9 @@ func (core *coreService) TraceTransaction(ctx context.Context, actHash string, c
 	if _, ok := act.Action().(*action.Execution); !ok {
 		return nil, nil, nil, errors.New("the type of action is not supported")
 	}
+	if actInfo.BlkHeight == 0 {
+		return nil, nil, nil, status.Error(codes.InvalidArgument, "tracing genesis block is not supported")
+	}
 	blk, err := core.dao.GetBlockByHeight(actInfo.BlkHeight)
 	if err != nil {
 		return nil, nil, nil, err
@@ -2505,7 +2520,8 @@ func (core *coreService) TraceTransaction(ctx context.Context, actHash string, c
 		preActs = append(preActs, blk.Actions[i])
 	}
 	// generate the working set just before the target action
-	ctx, err = core.bc.ContextAtHeight(ctx, actInfo.BlkHeight)
+	// Populate bcCtx.Tip from parent block H-1 to match ValidateBlock / MintNewBlock / traceBlock.
+	ctx, err = core.bc.ContextAtHeight(ctx, actInfo.BlkHeight-1)
 	if err != nil {
 		return nil, nil, nil, err
 	}
