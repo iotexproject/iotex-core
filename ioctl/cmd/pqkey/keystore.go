@@ -51,6 +51,9 @@ const (
 	// is a generous ceiling. A hex public-key file holds one key.
 	maxKeyFileBytes    = 64 << 10
 	maxPubKeyFileBytes = 8 << 10
+	// A signature file holds a hex signature (up to ~60 KiB for SLH-DSA-256s),
+	// a hex public key, and metadata fields, so 128 KiB is a generous ceiling.
+	maxSigFileBytes = 128 << 10
 	// A password file holds one passphrase.
 	maxPasswordFileBytes = 4 << 10
 )
