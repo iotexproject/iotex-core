@@ -6,7 +6,7 @@ on:
       - "v[0-9]+.[0-9]+.[0-9]+"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   create-release:
@@ -28,6 +28,8 @@ jobs:
     name: Release
     needs: create-release
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     strategy:
       # Keep building the other platforms when one fails, so a single broken
       # job does not leave the release with no binaries at all.
