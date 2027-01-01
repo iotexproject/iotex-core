@@ -1058,3 +1058,104 @@ func TestDirectConsensusMeshOutboundReconnectsOnDNSRotation(t *testing.T) {
 		return false
 	}, 2*time.Second, 20*time.Millisecond, "senderLoop must reconnect when DNS resolves to a new IP")
 }
+
+func TestDirectConsensusMeshBlockedDNSPeerDoesNotDial(t *testing.T) {
+	r := require.New(t)
+	var dialCount atomic.Int32
+	const blockedIP = "192.0.2.55"
+
+	mesh := newDirectConsensusMesh("", "", []string{"blocked.delegate.example:47000"}, 1<<20, func(_ context.Context, _ string, _ []byte) directFrameStatus {
+		return directFrameValid
+	})
+	mesh.lookupHost = func(_ context.Context, _ string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP(blockedIP)}}, nil
+	}
+	mesh.isPeerBlocked = func(remoteAddr string) bool {
+		host, _, err := net.SplitHostPort(remoteAddr)
+		if err != nil {
+			host = remoteAddr
+		}
+		return host == blockedIP
+	}
+	mesh.dialContext = func(_ context.Context, _, _ string) (net.Conn, error) {
+		dialCount.Add(1)
+		c1, c2 := net.Pipe()
+		t.Cleanup(func() { _ = c2.Close() })
+		return &fakeRemoteAddrConn{
+			Conn:   c1,
+			remote: &net.TCPAddr{IP: net.ParseIP(blockedIP), Port: 47000},
+		}, nil
+	}
+
+	r.NoError(mesh.Start(context.Background()))
+	t.Cleanup(func() { _ = mesh.Stop() })
+
+	// Broadcast frames and wait past a retry tick; senderLoop must skip dialing completely.
+	mesh.Broadcast([]byte("vote-1"))
+	mesh.Broadcast([]byte("vote-2"))
+	time.Sleep(_directMeshRetryInterval + 150*time.Millisecond)
+	r.Zero(dialCount.Load(), "blocked DNS peer must not be dialed")
+}
+
+func TestDirectConsensusMeshStartupDNSOutageRecoversWithoutWaitingRefresh(t *testing.T) {
+	r := require.New(t)
+	var dnsReady atomic.Bool
+	const recoveredIP = "192.0.2.77"
+	received := make(chan string, 1)
+
+	mesh := newDirectConsensusMesh("", "", []string{"flaky.delegate.example:47000"}, 1<<20, func(_ context.Context, _ string, _ []byte) directFrameStatus {
+		return directFrameValid
+	})
+	// Keep the periodic refresh interval long (30s) so recovery must come from
+	// on-demand resolution inside isOutboundConnAllowed, not the background ticker.
+	mesh.dnsRefreshInterval = _directMeshDNSRefreshInterval
+	mesh.lookupHost = func(_ context.Context, _ string) ([]net.IPAddr, error) {
+		if !dnsReady.Load() {
+			return nil, errors.New("temporary DNS outage")
+		}
+		return []net.IPAddr{{IP: net.ParseIP(recoveredIP)}}, nil
+	}
+	mesh.dialContext = func(_ context.Context, _, _ string) (net.Conn, error) {
+		if !dnsReady.Load() {
+			return nil, errors.New("dial failed during DNS outage")
+		}
+		c1, c2 := net.Pipe()
+		go func() {
+			defer c2.Close()
+			var hdr [4]byte
+			if _, err := io.ReadFull(c2, hdr[:]); err != nil {
+				return
+			}
+			sz := int(binary.BigEndian.Uint32(hdr[:]))
+			buf := make([]byte, sz)
+			if _, err := io.ReadFull(c2, buf); err != nil {
+				return
+			}
+			received <- string(buf)
+		}()
+		return &fakeRemoteAddrConn{
+			Conn:   c1,
+			remote: &net.TCPAddr{IP: net.ParseIP(recoveredIP), Port: 47000},
+		}, nil
+	}
+
+	// Start while DNS is down: hostAllowedIPs has no entry for flaky.delegate.example.
+	r.NoError(mesh.Start(context.Background()))
+	t.Cleanup(func() { _ = mesh.Stop() })
+	_, allowedBefore := mesh.isAllowedRemote(&net.TCPAddr{IP: net.ParseIP(recoveredIP), Port: 47000})
+	r.False(allowedBefore)
+
+	// DNS recovers; broadcasting a vote must dial, refresh hostAllowedIPs on demand,
+	// keep the connection open, and deliver the frame well before the 30s ticker.
+	dnsReady.Store(true)
+	mesh.Broadcast([]byte("recovered-vote"))
+
+	select {
+	case msg := <-received:
+		r.Equal("recovered-vote", msg)
+	case <-time.After(3 * time.Second):
+		r.Fail("expected outbound connection to succeed immediately after startup DNS outage recovered")
+	}
+	_, allowedAfter := mesh.isAllowedRemote(&net.TCPAddr{IP: net.ParseIP(recoveredIP), Port: 47000})
+	r.True(allowedAfter)
+}
