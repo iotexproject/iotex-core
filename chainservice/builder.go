@@ -691,6 +691,24 @@ func (builder *Builder) createBlockchain(forSubChain, forTest bool) blockchain.B
 	var mintOpts []factory.MintOption
 	if builder.cfg.Consensus.Scheme == config.RollDPoSScheme {
 		mintOpts = append(mintOpts, factory.WithTimeoutOption(builder.cfg.Chain.MintTimeout))
+		consensusCfg := consensusfsm.NewConsensusConfig(
+			builder.cfg.Consensus.RollDPoS.FSM,
+			builder.cfg.DardanellesUpgrade,
+			builder.cfg.WakeUpgrade,
+			builder.cfg.Genesis,
+			builder.cfg.Consensus.RollDPoS.Delay,
+		)
+		mintOpts = append(mintOpts, factory.WithTimeoutFuncOption(func(height uint64) time.Duration {
+			// Cap minting at 55% of AcceptBlockTTL so proposal serialization,
+			// global P2P propagation, and validator execution fit inside the
+			// block acceptance window across both 2.5s and sub-second intervals.
+			ttl := consensusCfg.AcceptBlockTTL(height)
+			if ttl <= 0 {
+				return 0
+			}
+			const minMintTimeout = 50 * time.Millisecond
+			return max(ttl*55/100, minMintTimeout)
+		}))
 	}
 	builder.cs.minter = factory.NewMinter(builder.cs.factory, builder.cs.actpool, mintOpts...)
 	return blockchain.NewBlockchain(builder.cfg.Chain, builder.cfg.Genesis, builder.cs.blockdao, builder.cs.minter, chainOpts...)

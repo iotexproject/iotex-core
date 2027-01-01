@@ -264,19 +264,20 @@ func checkNativeRoundTrip(chainID uint32, tx *types.Transaction) (err error) {
 	if tx.Protected() {
 		signer = types.LatestSignerForChainID(tx.ChainId())
 	}
-	return verifyRebuiltTx(elp, tx, signer)
+	_, err = verifyRebuiltTx(elp, tx, signer)
+	return err
 }
 
-// verifyRebuiltTx checks that elp re-encodes to the signed tx
-func verifyRebuiltTx(elp Envelope, signed *types.Transaction, signer types.Signer) error {
+// verifyRebuiltTx checks that elp re-encodes to the signed tx and returns the rebuilt tx.
+func verifyRebuiltTx(elp Envelope, signed *types.Transaction, signer types.Signer) (*types.Transaction, error) {
 	rebuilt, err := elp.ToEthTx()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if signer.Hash(rebuilt) != signer.Hash(signed) {
-		return errors.Wrap(ErrInvalidAct, "unfolded action does not match the signed transaction")
+		return nil, errors.Wrap(ErrInvalidAct, "unfolded action does not match the signed transaction")
 	}
-	return nil
+	return rebuilt, nil
 }
 
 func (etx *txContainer) Unfold(selp *SealedEnvelope, ctx context.Context, checker func(context.Context, *common.Address) (bool, bool, bool, error)) error {
@@ -329,13 +330,18 @@ func (etx *txContainer) Unfold(selp *SealedEnvelope, ctx context.Context, checke
 	if err != nil {
 		return err
 	}
-	if err := verifyRebuiltTx(elp, etx.tx, signer); err != nil {
+	rebuilt, err := verifyRebuiltTx(elp, etx.tx, signer)
+	if err != nil {
 		return err
+	}
+	var precomputedHash *hash.Hash256
+	if signedHash, err := rlpSignedHash(rebuilt, signer, selp.signature); err == nil && signedHash != hash.ZeroHash256 {
+		h := signedHash
+		precomputedHash = &h
 	}
 	selp.Envelope = elp
 	selp.encoding = encoding
-	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&selp.hash)), nil)
-	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&selp.srcAddress)), nil)
+	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&selp.hash)), unsafe.Pointer(precomputedHash))
 	return nil
 }
 
