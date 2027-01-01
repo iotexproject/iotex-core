@@ -187,7 +187,7 @@ func TestRenameSymlinkMovesLinkNotTarget(t *testing.T) {
 	r.True(os.IsNotExist(err))
 	fi, err := os.Lstat(filepath.Join(sharedDir, "alias2.sol"))
 	r.NoError(err)
-	r.NotZero(fi.Mode()&os.ModeSymlink)
+	r.NotZero(fi.Mode() & os.ModeSymlink)
 	target, err := os.Readlink(filepath.Join(sharedDir, "alias2.sol"))
 	r.NoError(err)
 	r.Equal("real.sol", target)
