@@ -780,3 +780,112 @@ func TestDirectConsensusMeshSkipsLocalInterfaceIPOnWildcardBind(t *testing.T) {
 	r.Contains(got, "127.0.0.1:47001", "different port on loopback must remain dialable")
 	r.Contains(got, "203.0.113.9:47000")
 }
+
+func TestDirectConsensusVoteResendAfterTTLAccepted(t *testing.T) {
+	r := require.New(t)
+	now := time.Unix(1_700_000_000, 0)
+
+	var validateCalls atomic.Int32
+	var dispatchCalls atomic.Int32
+	var downstreamAccepted atomic.Bool
+
+	a := NewAgent(
+		DefaultConfig,
+		1,
+		hash.ZeroHash256,
+		func(_ proto.Message) (bool, error) {
+			validateCalls.Add(1)
+			return false, nil
+		},
+		func(_ context.Context, _ uint32, _ string, _ proto.Message) {
+			// Simulate consensus rejecting the first delivery (e.g. COMMIT
+			// arrived before its block) and accepting the subsequent resend.
+			if dispatchCalls.Add(1) >= 2 {
+				downstreamAccepted.Store(true)
+			}
+		},
+		nil,
+	).(*agent)
+	cache := newConsensusValidationCache(_directMeshSeenCacheSize, _directMeshValidationTTL)
+	cache.now = func() time.Time { return now }
+	a.directConsensusSeen = cache
+	r.Equal(2*time.Second, _directMeshValidationTTL)
+
+	vote := makeConsensusVoteMsg(77)
+	wire1 := marshalConsensusBroadcast(t, vote, "delegate-a")
+
+	// First delivery via direct mesh + first GossipSub relay succeed.
+	r.Equal(directFrameValid, a.handleDirectConsensus(context.Background(), "10.0.0.1:47000", wire1))
+	psMsg1 := &pubsub.Message{Message: &pb.Message{Data: wire1, From: []byte("delegate-a")}}
+	r.Equal(pubsub.ValidationAccept, a.validateBroadcast(context.Background(), peer.ID("delegate-a"), psMsg1, "self", isConsensusTopicMsgType))
+	r.NoError(a.handleBroadcast(context.Background(), peer.ID("delegate-a"), wire1))
+	r.Equal(int32(1), validateCalls.Load())
+	r.Equal(int32(1), dispatchCalls.Load())
+	r.False(downstreamAccepted.Load())
+
+	// Immediate replay within the 2-second window is suppressed for both delivery and relay.
+	now = now.Add(time.Second)
+	wire2 := marshalConsensusBroadcast(t, vote, "delegate-a")
+	r.Equal(directFrameValid, a.handleDirectConsensus(context.Background(), "10.0.0.1:47000", wire2))
+	psMsg2 := &pubsub.Message{Message: &pb.Message{Data: wire2, From: []byte("delegate-a")}}
+	r.Equal(pubsub.ValidationIgnore, a.validateBroadcast(context.Background(), peer.ID("delegate-a"), psMsg2, "self", isConsensusTopicMsgType))
+	r.Equal(int32(1), dispatchCalls.Load())
+
+	// After the 2-second window elapses, an intentional consensus resend is
+	// re-validated, delivered downstream, and relayed on GossipSub.
+	now = now.Add(2 * time.Second)
+	wire3 := marshalConsensusBroadcast(t, vote, "delegate-a")
+	r.Equal(directFrameValid, a.handleDirectConsensus(context.Background(), "10.0.0.1:47000", wire3))
+	psMsg3 := &pubsub.Message{Message: &pb.Message{Data: wire3, From: []byte("delegate-a")}}
+	r.Equal(pubsub.ValidationAccept, a.validateBroadcast(context.Background(), peer.ID("delegate-a"), psMsg3, "self", isConsensusTopicMsgType))
+	r.Equal(int32(2), validateCalls.Load())
+	r.Equal(int32(2), dispatchCalls.Load())
+	r.True(downstreamAccepted.Load())
+}
+
+func TestDirectConsensusSizeCheckBeforeSharedCache(t *testing.T) {
+	r := require.New(t)
+	var validateCalls atomic.Int32
+	a := NewAgent(
+		DefaultConfig,
+		1,
+		hash.ZeroHash256,
+		func(_ proto.Message) (bool, error) {
+			validateCalls.Add(1)
+			return false, nil
+		},
+		func(_ context.Context, _ uint32, _ string, _ proto.Message) {},
+		nil,
+	).(*agent)
+	a.directConsensusSeen = newConsensusValidationCache(_directMeshSeenCacheSize, _directMeshValidationTTL)
+
+	// Cache a clean vote as valid first.
+	cleanVote := makeConsensusVoteMsg(88)
+	cleanWire := marshalConsensusBroadcast(t, cleanVote, "delegate-a")
+	r.Equal(directFrameValid, a.handleDirectConsensus(context.Background(), "10.0.0.1:47000", cleanWire))
+	r.Equal(int32(1), validateCalls.Load())
+
+	// Construct a copy of the exact same signed vote padded with oversized unknown
+	// fields (> maxDirectConsensusUnknownBytes) and verify both ingress paths
+	// reject it BEFORE hitting the shared valid cache entry.
+	paddedVote := makeConsensusVoteMsg(88)
+	paddedBody, err := proto.Marshal(paddedVote)
+	r.NoError(err)
+	// Append an unknown length-delimited field #99 of 600 bytes (> 512).
+	// Encode field 99 wire tag using varint: (99<<3)|2 = 794 -> [0x9a, 0x06], len 600 -> [0xd8, 0x04].
+	paddedBody = append(paddedBody, 0x9a, 0x06, 0xd8, 0x04)
+	paddedBody = append(paddedBody, make([]byte, 600)...)
+	paddedWire, err := proto.Marshal(&iotexrpc.BroadcastMsg{
+		ChainId:   1,
+		PeerId:    "delegate-a",
+		MsgType:   iotexrpc.MessageType_CONSENSUS,
+		MsgBody:   paddedBody,
+		Timestamp: timestamppb.Now(),
+	})
+	r.NoError(err)
+
+	r.Equal(directFrameMalformed, a.handleDirectConsensus(context.Background(), "10.0.0.1:47000", paddedWire))
+	psMsg := &pubsub.Message{Message: &pb.Message{Data: paddedWire, From: []byte("delegate-a")}}
+	r.Equal(pubsub.ValidationReject, a.validateBroadcast(context.Background(), peer.ID("delegate-a"), psMsg, "self", isConsensusTopicMsgType))
+	r.Equal(int32(1), validateCalls.Load())
+}

@@ -46,8 +46,10 @@ import (
 
 const (
 	// Envelope limits allow bounded additive fields across protocol versions.
-	maxEnvelopeUnknownBytes  = 1024
-	maxEnvelopeOverheadBytes = 4096
+	maxEnvelopeUnknownBytes        = 1024
+	maxEnvelopeOverheadBytes       = 4096
+	maxDirectConsensusVoteBytes    = 4096
+	maxDirectConsensusUnknownBytes = 512
 
 	_successStr = "success"
 	_failureStr = "failure"
@@ -728,6 +730,30 @@ func isDirectConsensusVote(msg proto.Message) bool {
 	return isVote
 }
 
+// validDirectConsensusVoteSize bounds the encoded vote size and unknown
+// protobuf fields before consulting the shared canonical-vote cache so a
+// padded copy cannot ride on a cached validation result of a clean copy.
+func validDirectConsensusVoteSize(msg proto.Message) bool {
+	cm, ok := msg.(*iotextypes.ConsensusMessage)
+	if !ok || cm == nil {
+		return false
+	}
+	if proto.Size(cm) > maxDirectConsensusVoteBytes {
+		return false
+	}
+	unknown := len(cm.ProtoReflect().GetUnknown())
+	if v := cm.GetVote(); v != nil {
+		unknown += len(v.ProtoReflect().GetUnknown())
+	}
+	if end := cm.GetEndorsement(); end != nil {
+		unknown += len(end.ProtoReflect().GetUnknown())
+		if ts := end.GetTimestamp(); ts != nil {
+			unknown += len(ts.ProtoReflect().GetUnknown())
+		}
+	}
+	return unknown <= maxDirectConsensusUnknownBytes
+}
+
 // directConsensusVoteKey computes a canonical key over the signed inner
 // consensus vote fields so re-wrapping the same vote in a fresh BroadcastMsg
 // envelope (with different Timestamp or PeerId) still hits the same cache
@@ -979,6 +1005,10 @@ func (p *agent) handleDirectConsensus(ctx context.Context, remoteAddr string, da
 	if !isDirectConsensusVote(pMsg) {
 		return directFrameMalformed
 	}
+	// Check encoded size and unknown fields before consulting the shared cache.
+	if !validDirectConsensusVoteSize(pMsg) {
+		return directFrameMalformed
+	}
 
 	voteKey := directConsensusVoteKey(pMsg)
 	p.directMu.RLock()
@@ -1101,6 +1131,9 @@ func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.
 	}
 	var ignore bool
 	if isConsensusTopicMsgType(broadcast.MsgType) && isDirectConsensusVote(pMsg) {
+		if !validDirectConsensusVoteSize(pMsg) {
+			return pubsub.ValidationReject
+		}
 		p.directMu.RLock()
 		seen := p.directConsensusSeen
 		p.directMu.RUnlock()

@@ -39,7 +39,10 @@ const (
 	_directMeshPerConnRate        = 200
 	_directMeshPerConnBurst       = 512
 	_directMeshSeenCacheSize      = 4096
-	_directMeshValidationTTL      = 30 * time.Second
+	// Match voteDuplicateTTL (2 s) in consensus/scheme/rolldpos so intentional
+	// consensus vote resends (e.g. a COMMIT that arrived before its block) are
+	// accepted and relayed after the 2-second duplicate window.
+	_directMeshValidationTTL = 2 * time.Second
 )
 
 type directFrameStatus int
