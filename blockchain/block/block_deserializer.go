@@ -7,14 +7,17 @@ package block
 
 import (
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/pkg/errors"
+	"go.uber.org/zap"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/pkg/log"
 )
 
 // Deserializer de-serializes a block
@@ -96,6 +99,11 @@ func decodeActionSafe(
 ) (act *action.SealedEnvelope, err error) {
 	defer func() {
 		if r := recover(); r != nil {
+			log.L().Error("recovered from panic while deserializing action",
+				zap.Int("index", idx),
+				zap.Any("panic", r),
+				zap.ByteString("stack", debug.Stack()),
+			)
 			err = errors.Errorf("panic deserializing action %d: %v", idx, r)
 		}
 	}()

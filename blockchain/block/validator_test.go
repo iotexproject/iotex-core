@@ -13,6 +13,9 @@ import (
 
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/iotexproject/iotex-address/address"
 
@@ -81,6 +84,8 @@ func (p panicOnNonceValidator) Validate(_ context.Context, act *action.SealedEnv
 
 func TestValidatorParallelRecoversPanic(t *testing.T) {
 	r := require.New(t)
+	core, logs := observer.New(zapcore.ErrorLevel)
+	defer zap.ReplaceGlobals(zap.New(core))()
 
 	acts := make([]*action.SealedEnvelope, 16)
 	for i := range acts {
@@ -94,4 +99,11 @@ func TestValidatorParallelRecoversPanic(t *testing.T) {
 	err := v.Validate(context.Background(), blk)
 	r.Error(err)
 	r.ErrorContains(err, "panic validating action 9: validator boom")
+	entries := logs.TakeAll()
+	r.Len(entries, 1)
+	r.Equal(zapcore.ErrorLevel, entries[0].Level)
+	ctxMap := entries[0].ContextMap()
+	r.Equal(int64(9), ctxMap["index"])
+	r.Equal("validator boom", ctxMap["panic"])
+	r.Contains(ctxMap["stack"], "validateActionSafe")
 }
