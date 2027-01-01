@@ -7,13 +7,18 @@ package protocol
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"encoding/hex"
 	"math/big"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/holiman/uint256"
 	"github.com/iotexproject/iotex-address/address"
+	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -161,4 +166,49 @@ func TestActionProtoAndGenericValidator(t *testing.T) {
 		err = valid.Validate(ctx, selp)
 		require.Contains(err.Error(), action.ErrInvalidSender.Error())
 	})
+}
+
+func TestBlobTxSunsetValidator(t *testing.T) {
+	g := genesis.TestDefault()
+	g.VanuatuBlockHeight = 2
+	g.ToBeEnabledBlockHeight = 6
+	v := NewGenericValidator(nil, func(context.Context, StateReader, address.Address) (*state.Account, error) {
+		acc, err := state.NewAccount()
+		if err == nil {
+			err = acc.AddBalance(new(big.Int).Exp(big.NewInt(10), big.NewInt(25), nil))
+		}
+		return acc, err
+	})
+	key := identityset.PrivateKey(1)
+	tx := types.MustSignNewTx(key.EcdsaPrivateKey().(*ecdsa.PrivateKey), types.NewCancunSigner(big.NewInt(1)), &types.BlobTx{
+		ChainID: uint256.NewInt(1), Nonce: 1, Gas: 100000, GasTipCap: uint256.NewInt(1), GasFeeCap: uint256.NewInt(1000000000000),
+		To: common.BytesToAddress(identityset.Address(2).Bytes()), Value: uint256.NewInt(1), BlobFeeCap: uint256.NewInt(1), BlobHashes: []common.Hash{{1}},
+	})
+	_, sig, pub, err := action.ExtractTypeSigPubkey(tx)
+	require.NoError(t, err)
+	raw, err := tx.MarshalBinary()
+	require.NoError(t, err)
+	core, err := action.EthRawToContainer(1, hex.EncodeToString(raw))
+	require.NoError(t, err)
+	act, err := (&action.Deserializer{}).SetEvmNetworkID(1).ActionToSealedEnvelope(&iotextypes.Action{
+		Core: core, SenderPubKey: pub.Bytes(), Signature: sig, Encoding: iotextypes.Encoding_TX_CONTAINER,
+	})
+	require.NoError(t, err)
+	native := *act
+	require.NoError(t, act.Envelope.(action.TxContainer).Unfold(&native, context.Background(),
+		func(context.Context, *common.Address) (bool, bool, bool, error) { return false, false, false, nil }))
+	for _, height := range []uint64{1, 5, 6} {
+		ctx := WithFeatureCtx(WithBlockCtx(genesis.WithGenesisContext(context.Background(), g), BlockCtx{BlockHeight: height, SkipSidecarValidation: true}))
+		for _, envelope := range []*action.SealedEnvelope{act, &native} {
+			for _, validate := range []func(context.Context, *action.SealedEnvelope) error{v.Validate, v.ValidateWithState} {
+				err := validate(ctx, envelope)
+				if height < 6 {
+					require.NoError(t, err)
+				} else {
+					require.ErrorIs(t, err, action.ErrInvalidAct)
+					require.ErrorContains(t, err, "blob transaction is disabled")
+				}
+			}
+		}
+	}
 }

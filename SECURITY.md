@@ -7,6 +7,9 @@ exploited, and, with their permission, credit them when we publish the advisory.
 **Do not report vulnerabilities in public GitHub issues, pull requests,
 discussions, or community channels such as Discord or Telegram.**
 
+IoTeX does not offer paid bounties; see
+[Rewards and recognition](#rewards-and-recognition).
+
 ## Reporting a vulnerability
 
 Report privately through GitHub Private Vulnerability Reporting:
@@ -106,9 +109,14 @@ run the latest patch release.
 Published advisories:
 <https://github.com/iotexproject/iotex-core/security/advisories>
 
-## Recognition
+## Rewards and recognition
 
-With your permission, we credit you when we publish the advisory.
+We do not run a paid bug bounty program, and we do not pay for reports.
+Please report only if you are comfortable with that. With your permission, we
+credit you when we publish the advisory.
+
+Earlier bug bounty programs for IoTeX, including the 2019 program for
+iotex-core, have ended and no longer accept reports.
 
 ## For block producers and node operators
 

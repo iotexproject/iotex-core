@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "scheme": "SLH-DSA-SHAKE-192s",
+  "public_key": "82cfbf75354513a1c0c8820a74d2dfd812be6b7f9076a070fdad78657c5599196880a7b37be22f5c0d86479d3d7ad62c",
+  "fingerprint_sha256": "1613fdb972705a2be3605aa42f32ab689e76e551372435965695fa57ac09a46d",
+  "fingerprint_sha512": "2747a03b3247cf208c4f545e203b11ed23c054f38b2081b438261c0f3304ab1c606e680621fda9986c2588d6206614b41cdd35186cf50988f7aa85b4f6d6a88f",
+  "crypto": {
+    "kdf": "scrypt",
+    "kdfparams": {
+      "n": 1024,
+      "r": 8,
+      "p": 1,
+      "salt": "04abf9c5dcf2ed84f5d9424d69317b6f578fd8d767f8c650ce12461ebb936908"
+    },
+    "cipher": "aes-256-gcm",
+    "nonce": "f6f97e30b83f0714e4e87c53",
+    "ciphertext": "b1d29536fdcfd55e0357223cf1d95ef7cb5e491f325b0e7f3af524c87da821c6c3ee6ab9181e515e8a7cb6e52a1aafbc70d3fbe64e0352ff477b97430b7f37e7dcaf04c35a4e737ead91935d2ea1217f61003924de4ba5ba8992a57ee8c37c76eff26b242d5e2b4ab643cc6d79886cdb"
+  }
+}

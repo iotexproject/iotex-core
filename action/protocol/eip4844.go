@@ -7,6 +7,7 @@ import (
 	"github.com/ethereum/go-ethereum/params"
 
 	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 )
 
 type (
@@ -44,6 +45,15 @@ func VerifyEIP4844Header(parent *TipInfo, header blockHeader) error {
 			header.ExcessBlobGas(), expectedExcessBlobGas, parentExcessBlobGas, parentBlobGasUsed)
 	}
 	return nil
+}
+
+// CalcExcessBlobGasForHeight returns the canonical excess blob gas for the
+// child height, resetting the parent's accumulated blob gas at the sunset fork.
+func CalcExcessBlobGasForHeight(g genesis.Blockchain, height, parentExcessBlobGas, parentBlobGasUsed uint64) uint64 {
+	if g.IsToBeEnabled(height) {
+		return 0
+	}
+	return CalcExcessBlobGas(parentExcessBlobGas, parentBlobGasUsed)
 }
 
 // CalcExcessBlobGas calculates the excess blob gas after applying the set of

@@ -67,3 +67,31 @@ func TestValidator(t *testing.T) {
 	require.Contains(v.Validate(ctx, &nblk).Error(), "MockChainManager nonce error")
 
 }
+
+type panicOnNonceValidator struct {
+	panicNonce uint64
+}
+
+func (p panicOnNonceValidator) Validate(_ context.Context, act *action.SealedEnvelope) error {
+	if act.Nonce() == p.panicNonce {
+		panic("validator boom")
+	}
+	return nil
+}
+
+func TestValidatorParallelRecoversPanic(t *testing.T) {
+	r := require.New(t)
+
+	acts := make([]*action.SealedEnvelope, 16)
+	for i := range acts {
+		tsf, err := action.SignedTransfer(identityset.Address(28).String(), identityset.PrivateKey(27), uint64(i+1), big.NewInt(1), nil, 100000, big.NewInt(10))
+		r.NoError(err)
+		acts[i] = tsf
+	}
+	blk := &Block{Body: Body{Actions: acts}}
+
+	v := NewValidator(nil, panicOnNonceValidator{panicNonce: 10})
+	err := v.Validate(context.Background(), blk)
+	r.Error(err)
+	r.ErrorContains(err, "panic validating action 9: validator boom")
+}
