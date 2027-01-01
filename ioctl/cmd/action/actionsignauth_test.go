@@ -7,7 +7,9 @@ package action
 
 import (
 	"fmt"
+	"io"
 	"math"
+	"os"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -110,4 +112,63 @@ func TestSignAuthRequiresConfirmation(t *testing.T) {
 	err := signAuth([]string{"0x000000000000000000000000000000000000dEaD"})
 	r.Error(err)
 	r.Contains(err.Error(), "use -y flag to skip confirmation")
+}
+
+func TestSignAuthConfirmationWritesToStderrNotStdout(t *testing.T) {
+	r := require.New(t)
+
+	origNonInteractive := output.NonInteractive
+	origFormat := output.Format
+	origStdin, origStdout, origStderr := os.Stdin, os.Stdout, os.Stderr
+	output.NonInteractive = false
+	output.Format = ""
+	t.Cleanup(func() {
+		output.NonInteractive = origNonInteractive
+		output.Format = origFormat
+		os.Stdin, os.Stdout, os.Stderr = origStdin, origStdout, origStderr
+	})
+
+	stdinR, stdinW, err := os.Pipe()
+	r.NoError(err)
+	_, err = stdinW.WriteString("no\n")
+	r.NoError(err)
+	r.NoError(stdinW.Close())
+	os.Stdin = stdinR
+	t.Cleanup(func() { _ = stdinR.Close() })
+
+	stdoutR, stdoutW, err := os.Pipe()
+	r.NoError(err)
+	stderrR, stderrW, err := os.Pipe()
+	r.NoError(err)
+	os.Stdout = stdoutW
+	os.Stderr = stderrW
+
+	setEVMChainIDFlag(t, 4689)
+	cmd := &cobra.Command{Use: "test"}
+	_yesFlag.RegisterCommand(cmd)
+	_signerFlag.RegisterCommand(cmd)
+	_signAuthNonceFlag.RegisterCommand(cmd)
+	r.NoError(cmd.Flags().Set("signer", "io1cjh35tq9k8fu0gqcsat4px7yr8trh75c95hc5r"))
+	r.NoError(cmd.Flags().Set("nonce", "1"))
+	t.Cleanup(func() {
+		_yesFlag.RegisterCommand(&cobra.Command{Use: "cleanup"})
+		_signerFlag.RegisterCommand(&cobra.Command{Use: "cleanup"})
+		_signAuthNonceFlag.RegisterCommand(&cobra.Command{Use: "cleanup"})
+	})
+
+	err = signAuth([]string{"0x000000000000000000000000000000000000dEaD"})
+	r.NoError(stdoutW.Close())
+	r.NoError(stderrW.Close())
+	r.NoError(err)
+
+	outBytes, err := io.ReadAll(stdoutR)
+	r.NoError(err)
+	errBytes, err := io.ReadAll(stderrR)
+	r.NoError(err)
+	r.NoError(stdoutR.Close())
+	r.NoError(stderrR.Close())
+
+	r.Empty(string(outBytes), "confirmation prompt must not be written to stdout")
+	r.Contains(string(errBytes), "EIP-7702 SetCode authorization")
+	r.Contains(string(errBytes), "Please confirm signing")
 }

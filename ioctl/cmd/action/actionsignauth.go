@@ -113,7 +113,7 @@ func signAuth(args []string) error {
 
 	if _yesFlag.Value() == false {
 		info := formatSignAuthSummary(signer, delegateAddr, authNonce, evmChainID, chainSource, iotexChainID)
-		confirmed, err := output.Confirm(info + "\nPlease confirm signing this EIP-7702 delegation authorization.\n")
+		confirmed, err := output.ConfirmStderr(info + "\nPlease confirm signing this EIP-7702 delegation authorization.\n")
 		if err != nil {
 			return output.NewError(output.InputError, "use -y flag to skip confirmation", err)
 		}

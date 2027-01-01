@@ -252,6 +252,10 @@ func (c *ContractCaller) accountMeta() (*iotextypes.AccountMeta, error) {
 }
 
 func (c *ContractCaller) formatCallSummary(method string, envelop action.Envelope) string {
+	displayMethod := method
+	if m, ok := c.abi.Methods[method]; ok && m.RawName != "" {
+		displayMethod = m.RawName
+	}
 	amount := c.amount
 	if amount == nil {
 		amount = big.NewInt(0)
@@ -264,7 +268,7 @@ func (c *ContractCaller) formatCallSummary(method string, envelop action.Envelop
 		"Contract call transaction:\n  sender: %s\n  contract: %s\n  method: %s\n  value: %s rau (%s IOTX)\n  gasLimit: %d\n  gasPrice: %s rau\n  nonce: %d\n  chainID: %d",
 		c.sender.String(),
 		c.contract.String(),
-		method,
+		displayMethod,
 		amount.String(),
 		util.RauToString(amount, util.IotxDecimalNum),
 		envelop.Gas(),

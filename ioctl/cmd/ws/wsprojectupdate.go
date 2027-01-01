@@ -1,6 +1,7 @@
 package ws
 
 import (
+	"fmt"
 	"math/big"
 
 	"github.com/pkg/errors"
@@ -43,6 +44,19 @@ func init() {
 }
 
 func updateProject(projectID *big.Int, filename, hashstr string) (any, error) {
+	if !AssumeYes {
+		confirmed, err := output.Confirm(fmt.Sprintf(
+			"Upload project file to IPFS and update project:\n  projectID: %s\n  file: %s\n  ipfsEndpoint: %s\nPlease confirm your action.\n",
+			projectID.String(), filename, ipfsEndpoint,
+		))
+		if err != nil {
+			return nil, output.NewError(output.InputError, "use -y flag to skip confirmation", err)
+		}
+		if !confirmed {
+			return nil, ErrUserCancelled
+		}
+	}
+
 	uri, hashval, err := uploadToIPFS(ipfsEndpoint, filename, hashstr)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to upload project file to ipfs")

@@ -81,6 +81,17 @@ type responseMessage struct {
 	Action  string      `json:"action"`
 	Key     string      `json:"key"`
 	Payload interface{} `json:"payload"`
+	Error   string      `json:"error,omitempty"`
+}
+
+func sendErrorResponse(conn *websocket.Conn, resp responseMessage, errMsg string) {
+	resp.Error = errMsg
+	if resp.Key == "rename" {
+		resp.Payload = false
+	}
+	if err := conn.WriteJSON(&resp); err != nil {
+		log.Println("send error response: ", err)
+	}
 }
 
 func isDir(path string) bool {
@@ -238,21 +249,25 @@ func share(args []string) error {
 				getPayload, ok := extractPayloadMap(req.Payload)
 				if !ok {
 					log.Println("invalid get payload")
+					sendErrorResponse(conn, response, "invalid get payload")
 					break
 				}
 				rawPath, ok := extractStringField(getPayload, "path")
 				if !ok {
 					log.Println("invalid get payload path")
+					sendErrorResponse(conn, response, "invalid get payload path")
 					break
 				}
 				getPayloadPath, err := safeJoinPath(_givenPath, rawPath)
 				if err != nil {
 					log.Println("clean file path failed: ", err)
+					sendErrorResponse(conn, response, err.Error())
 					break
 				}
 				upload, err := os.ReadFile(filepath.Clean(getPayloadPath))
 				if err != nil {
 					log.Println("read file failed: ", err)
+					sendErrorResponse(conn, response, err.Error())
 					break
 				}
 				payload["content"] = string(upload)
@@ -268,26 +283,31 @@ func share(args []string) error {
 				renamePayload, ok := extractPayloadMap(req.Payload)
 				if !ok {
 					log.Println("invalid rename payload")
+					sendErrorResponse(conn, response, "invalid rename payload")
 					break
 				}
 				rawOldPath, ok := extractStringField(renamePayload, "oldPath")
 				if !ok {
 					log.Println("invalid rename oldPath")
+					sendErrorResponse(conn, response, "invalid rename oldPath")
 					break
 				}
 				rawNewPath, ok := extractStringField(renamePayload, "newPath")
 				if !ok {
 					log.Println("invalid rename newPath")
+					sendErrorResponse(conn, response, "invalid rename newPath")
 					break
 				}
-				oldRenamePath, err := safeJoinPath(_givenPath, rawOldPath)
+				oldRenamePath, err := safeJoinParentPath(_givenPath, rawOldPath)
 				if err != nil {
 					log.Println("clean file path failed: ", err)
+					sendErrorResponse(conn, response, err.Error())
 					break
 				}
-				newRenamePath, err := safeJoinPath(_givenPath, rawNewPath)
+				newRenamePath, err := safeJoinRenameDestPath(_givenPath, rawNewPath)
 				if err != nil {
 					log.Println("clean file path failed: ", err)
+					sendErrorResponse(conn, response, err.Error())
 					break
 				}
 				c := make(chan bool, 1)
@@ -303,29 +323,35 @@ func share(args []string) error {
 				setPayload, ok := extractPayloadMap(req.Payload)
 				if !ok {
 					log.Println("invalid set payload")
+					sendErrorResponse(conn, response, "invalid set payload")
 					break
 				}
 				content, ok := extractStringField(setPayload, "content")
 				if !ok {
 					log.Println("invalid set content")
+					sendErrorResponse(conn, response, "invalid set content")
 					break
 				}
 				rawSetPath, ok := extractStringField(setPayload, "path")
 				if !ok {
 					log.Println("invalid set path")
+					sendErrorResponse(conn, response, "invalid set path")
 					break
 				}
 				setPath, err := safeJoinPath(_givenPath, rawSetPath)
 				if err != nil {
 					log.Println("clean file path failed: ", err)
+					sendErrorResponse(conn, response, err.Error())
 					break
 				}
 				if err := os.MkdirAll(filepath.Dir(setPath), 0750); err != nil {
 					log.Println("mkdir failed: ", err)
+					sendErrorResponse(conn, response, err.Error())
 					break
 				}
 				if err := os.WriteFile(setPath, []byte(content), 0600); err != nil {
 					log.Println("set file failed: ", err)
+					sendErrorResponse(conn, response, err.Error())
 					break
 				}
 				if err := conn.WriteJSON(&response); err != nil {
@@ -395,6 +421,63 @@ func safeJoinPath(baseDir, userPath string) (string, error) {
 		return "", fmt.Errorf("path %q escapes shared directory", userPath)
 	}
 	return resolvedTarget, nil
+}
+
+// safeJoinParentPath joins baseDir with userPath while resolving symlinks ONLY
+// for baseDir and the parent directory of userPath (not the final path element).
+// This is required for rename so renaming a symlink moves the symlink itself
+// rather than its target.
+func safeJoinParentPath(baseDir, userPath string) (string, error) {
+	rel, err := cleanPath(userPath)
+	if err != nil {
+		return "", err
+	}
+	if rel == "" || rel == "." || rel == ".." {
+		return "", fmt.Errorf("invalid path %q", userPath)
+	}
+	baseName := filepath.Base(rel)
+	if baseName == "" || baseName == "." || baseName == ".." {
+		return "", fmt.Errorf("invalid path %q", userPath)
+	}
+
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", err
+	}
+	resolvedBase, err := filepath.EvalSymlinks(absBase)
+	if err != nil {
+		return "", err
+	}
+
+	parentCandidate := filepath.Join(resolvedBase, filepath.Dir(rel))
+	resolvedParent, err := resolvePathWithSymlinks(parentCandidate)
+	if err != nil {
+		return "", err
+	}
+	relParent, err := filepath.Rel(resolvedBase, resolvedParent)
+	if err != nil {
+		return "", err
+	}
+	if relParent == ".." || strings.HasPrefix(relParent, ".."+string(filepath.Separator)) || filepath.IsAbs(relParent) {
+		return "", fmt.Errorf("path %q escapes shared directory", userPath)
+	}
+	return filepath.Join(resolvedParent, baseName), nil
+}
+
+// safeJoinRenameDestPath validates a rename destination: its parent must reside
+// inside baseDir and, if the destination already exists as a symlink, that
+// symlink must not point outside baseDir.
+func safeJoinRenameDestPath(baseDir, userPath string) (string, error) {
+	destPath, err := safeJoinParentPath(baseDir, userPath)
+	if err != nil {
+		return "", err
+	}
+	if fi, err := os.Lstat(destPath); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if _, err := safeJoinPath(baseDir, userPath); err != nil {
+			return "", err
+		}
+	}
+	return destPath, nil
 }
 
 const _maxSymlinkHops = 40

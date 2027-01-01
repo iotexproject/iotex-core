@@ -155,6 +155,62 @@ func TestRename(t *testing.T) {
 	r.True(isExist(dst))
 }
 
+func TestRenameSymlinkMovesLinkNotTarget(t *testing.T) {
+	r := require.New(t)
+	root := t.TempDir()
+	sharedDir := filepath.Join(root, "shared")
+	outsideDir := filepath.Join(root, "outside")
+	r.NoError(os.MkdirAll(sharedDir, 0750))
+	r.NoError(os.MkdirAll(outsideDir, 0750))
+
+	realFile := filepath.Join(sharedDir, "real.sol")
+	r.NoError(os.WriteFile(realFile, []byte("contract Real {}"), 0600))
+	aliasLink := filepath.Join(sharedDir, "alias.sol")
+	r.NoError(os.Symlink("real.sol", aliasLink))
+
+	oldPath, err := safeJoinParentPath(sharedDir, "alias.sol")
+	r.NoError(err)
+	newPath, err := safeJoinRenameDestPath(sharedDir, "alias2.sol")
+	r.NoError(err)
+
+	c := make(chan bool, 1)
+	rename(oldPath, newPath, c)
+	r.True(<-c)
+
+	// real.sol must still exist at its original path.
+	data, err := os.ReadFile(realFile)
+	r.NoError(err)
+	r.Equal("contract Real {}", string(data))
+
+	// alias2.sol must be the symlink pointing to real.sol, and alias.sol is gone.
+	_, err = os.Lstat(aliasLink)
+	r.True(os.IsNotExist(err))
+	fi, err := os.Lstat(filepath.Join(sharedDir, "alias2.sol"))
+	r.NoError(err)
+	r.NotZero(fi.Mode()&os.ModeSymlink)
+	target, err := os.Readlink(filepath.Join(sharedDir, "alias2.sol"))
+	r.NoError(err)
+	r.Equal("real.sol", target)
+
+	// Parent symlink escaping sharedDir must still be rejected.
+	r.NoError(os.Symlink(outsideDir, filepath.Join(sharedDir, "escape-dir")))
+	_, err = safeJoinParentPath(sharedDir, "escape-dir/a.sol")
+	r.Error(err)
+	r.Contains(err.Error(), "escapes shared directory")
+
+	// Destination symlink pointing outside sharedDir must be rejected.
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	r.NoError(os.WriteFile(outsideFile, []byte("secret"), 0600))
+	r.NoError(os.Symlink(outsideFile, filepath.Join(sharedDir, "escape-dest")))
+	_, err = safeJoinRenameDestPath(sharedDir, "escape-dest")
+	r.Error(err)
+	r.Contains(err.Error(), "escapes shared directory")
+
+	// Root itself (".") must be rejected for rename.
+	_, err = safeJoinParentPath(sharedDir, ".")
+	r.Error(err)
+}
+
 func TestExtractPayloadHelpers(t *testing.T) {
 	r := require.New(t)
 

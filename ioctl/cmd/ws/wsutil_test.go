@@ -80,6 +80,43 @@ func TestContractCallerFormatCallSummary(t *testing.T) {
 	r.Contains(summary, "gasLimit: 100000")
 	r.Contains(summary, "gasPrice: 1000000000000 rau")
 	r.Contains(summary, "1 IOTX")
+
+	// Overloaded ABI methods (e.g. register0 -> register) display their RawName.
+	overloadedABI, err := abi.JSON(strings.NewReader(`[
+		{"name":"register","type":"function","inputs":[{"name":"name","type":"string"}],"outputs":[]},
+		{"name":"register","type":"function","inputs":[{"name":"name","type":"string"},{"name":"typ","type":"uint8"}],"outputs":[]}
+	]`))
+	r.NoError(err)
+	caller.abi = overloadedABI
+	regSummary := caller.formatCallSummary("register0", elp)
+	r.Contains(regSummary, "method: register\n")
+	r.NotContains(regSummary, "register0")
+}
+
+func TestUpdateProjectConfirmsBeforeUpload(t *testing.T) {
+	r := require.New(t)
+	origNonInteractive := output.NonInteractive
+	origAssumeYes := AssumeYes
+	origStdin := os.Stdin
+	output.NonInteractive = false
+	AssumeYes = false
+	t.Cleanup(func() {
+		output.NonInteractive = origNonInteractive
+		AssumeYes = origAssumeYes
+		os.Stdin = origStdin
+	})
+
+	stdinR, stdinW, err := os.Pipe()
+	r.NoError(err)
+	_, err = stdinW.WriteString("no\n")
+	r.NoError(err)
+	r.NoError(stdinW.Close())
+	os.Stdin = stdinR
+	t.Cleanup(func() { _ = stdinR.Close() })
+
+	// Passing a non-existent file proves confirmation happened before reading/uploading.
+	_, err = updateProject(big.NewInt(7), "/nonexistent/path/project.wasm", "")
+	r.True(errors.Is(err, ErrUserCancelled))
 }
 
 func TestContractCallerCallRequiresConfirmation(t *testing.T) {
