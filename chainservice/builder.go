@@ -222,6 +222,10 @@ func (builder *Builder) createFactory(forTest bool) (factory.Factory, error) {
 	if builder.cs.factory != nil {
 		return builder.cs.factory, nil
 	}
+	frameTxMode, err := builder.cfg.ActPool.ParseFrameTxAdmissionMode()
+	if err != nil {
+		return nil, err
+	}
 	factoryCfg := factory.GenerateConfig(builder.cfg.Chain, builder.cfg.Genesis)
 	factoryDBCfg := builder.cfg.DB
 	factoryDBCfg.DBType = builder.cfg.Chain.FactoryDBType
@@ -229,12 +233,14 @@ func (builder *Builder) createFactory(forTest bool) (factory.Factory, error) {
 		return factory.NewStateDB(factoryCfg, db.NewMemKVStore(), append([]factory.StateDBOption{
 			factory.RegistryStateDBOption(builder.cs.registry),
 			factory.BlockIntervalStateDBOption(builder.consensusBlockInterval()),
+			factory.FrameTxAdmissionModeStateDBOption(frameTxMode),
 		}, builder.factoryOpts...)...)
 	}
 	opts := []factory.StateDBOption{
 		factory.RegistryStateDBOption(builder.cs.registry),
 		factory.DefaultPatchOption(),
 		factory.BlockIntervalStateDBOption(builder.consensusBlockInterval()),
+		factory.FrameTxAdmissionModeStateDBOption(frameTxMode),
 	}
 	opts = append(opts, builder.factoryOpts...)
 	if builder.cfg.Chain.EnableStateDBCaching {
@@ -296,6 +302,11 @@ func (builder *Builder) createElectionCommittee() (committee.Committee, error) {
 }
 
 func (builder *Builder) buildActionPool() error {
+	frameTxMode, err := builder.cfg.ActPool.ParseFrameTxAdmissionMode()
+	if err != nil {
+		return errors.Wrap(err, "invalid actpool config")
+	}
+	builder.cs.frameTxAdmissionMode = frameTxMode
 	if builder.cs.actpool == nil {
 		options := []actpool.Option{}
 		if builder.cfg.ActPool.Store != nil {
@@ -367,6 +378,7 @@ func (builder *Builder) buildActionPool() error {
 		frameTxValidator := evm.NewFrameTxAdmissionValidator(
 			builder.cs.factory,
 			builder.cfg.Chain.EVMNetworkID,
+			evm.WithAdmissionMode(frameTxMode),
 			evm.WithAdmissionParent(cs.frameTxParent),
 			evm.WithAdmissionBlockInfo(
 				nil,

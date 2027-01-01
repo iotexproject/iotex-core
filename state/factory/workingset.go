@@ -159,6 +159,9 @@ type (
 		// mint only: the consensus block interval by height, injected so it
 		// is the one FrameTx admission uses
 		blockInterval func(uint64) time.Duration
+		// mint only: node-local FrameTx admission policy mode applied during
+		// local block production (never consensus ValidateBlock / Process).
+		frameTxAdmissionMode evm.FrameTxAdmissionMode
 	}
 )
 
@@ -1210,6 +1213,11 @@ func (ws *workingSet) pickAndRunActions(
 						_mintSkipMtc.WithLabelValues(reason, "Bundle").Inc()
 						continue
 					}
+					if ws.bundleFrameTxPolicyRejected(ctxWithBlockContext, bundle) {
+						log.L().Info("Skip bundle held back by FrameTx admission mode policy", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height))
+						_mintSkipMtc.WithLabelValues("frametx_policy", "Bundle").Inc()
+						continue
+					}
 					// Block validation runs checkNonceContinuity over the whole
 					// block, while the per-action mint check only rejects a nonce
 					// that is too low. Check the bundle's nonces the way block
@@ -1398,6 +1406,11 @@ func (ws *workingSet) pickAndRunActions(
 				var lateFailureCost uint64
 				if nextAction.TxType() == action.FrameTxType {
 					sender := nextAction.SenderAddress()
+					if ws.frameTxAdmissionMode == evm.FrameTxAdmissionModeOff {
+						countMintSkip("frametx_policy", nextAction)
+						actionIterator.SkipAccount(sender)
+						continue
+					}
 					var senderStr, payerStr string
 					if sender != nil {
 						senderStr = sender.String()
@@ -1748,6 +1761,10 @@ func (ws *workingSet) validateAndRunWithDropErr(
 		countMintSkip("frametx_disabled", nextAction)
 		return true, true, nil, action.ErrInvalidAct, nil
 	}
+	if nextAction.TxType() == action.FrameTxType && ws.frameTxAdmissionMode == evm.FrameTxAdmissionModeOff {
+		countMintSkip("frametx_policy", nextAction)
+		return true, false, nil, nil, nil
+	}
 	if nextAction.Gas() > gasLimit {
 		log.L().Info("action gas exceeds limit", zap.Uint64("height", ws.height), zap.Uint64("gasLimit", gasLimit), zap.Uint64("actionGas", nextAction.Gas()))
 		countMintSkip("gas_limit", nextAction)
@@ -1867,9 +1884,17 @@ func (ws *workingSet) validateAndRunWithDropErr(
 		}
 		return false, false, nil, nil, nil
 	}
-	// Both the pool and the bundle mint path enforce the local caps.
-	// Block validation runs through process.
+	// Both the pool and the bundle mint path enforce the local policy and caps.
+	// Block validation runs through process and is never affected by local policy.
 	if nextAction.TxType() == action.FrameTxType {
+		if err := evm.CheckFrameTxAdmissionPolicy(ctx, ws.frameTxAdmissionMode, ws, nextAction); err != nil {
+			if errors.Is(err, action.ErrFrameTxStateChanged) {
+				countMintSkip("frametx_state_read", nextAction)
+				return true, false, nil, ws.frameMintReadError(err), nil
+			}
+			countMintSkip("frametx_policy", nextAction)
+			return true, false, nil, nil, nil
+		}
 		ethTx, err := nextAction.ToEthTx()
 		if err != nil {
 			return true, true, nil, err, nil
@@ -2054,6 +2079,24 @@ func (ws *workingSet) bundleMintHoldBackReason(ctx context.Context, bundle *acti
 		return nil
 	})
 	return reason
+}
+
+func (ws *workingSet) bundleFrameTxPolicyRejected(ctx context.Context, bundle *action.Bundle) bool {
+	if ws.frameTxAdmissionMode == "" || ws.frameTxAdmissionMode == evm.FrameTxAdmissionModeAll {
+		return false
+	}
+	rejected := false
+	_ = bundle.ForEach(func(selp *action.SealedEnvelope) error {
+		if selp.TxType() != action.FrameTxType {
+			return nil
+		}
+		if err := evm.CheckFrameTxAdmissionPolicy(ctx, ws.frameTxAdmissionMode, ws, selp); err != nil {
+			rejected = true
+			return errBundleHeldBack
+		}
+		return nil
+	})
+	return rejected
 }
 
 // countMintSkip counts an action left out of a draft block.
@@ -2343,7 +2386,9 @@ func (ws *workingSet) NewWorkingSet(ctx context.Context) (*workingSet, error) {
 		return nil, err
 	}
 	views := ws.views.Fork()
-	return newWorkingSet(ws.height+1, views, store, ws.workingSetStoreFactory), nil
+	next := newWorkingSet(ws.height+1, views, store, ws.workingSetStoreFactory)
+	next.frameTxAdmissionMode = ws.frameTxAdmissionMode
+	return next, nil
 }
 
 // Close releases a working set owned by its caller.

@@ -14,6 +14,7 @@ import (
 
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
 )
 
 // CheckFrameTxAcceptable checks a snapshot of local sender and payer rules
@@ -22,6 +23,9 @@ import (
 func (ap *actPool) CheckFrameTxAcceptable(ctx context.Context, act *action.SealedEnvelope, payer address.Address, maxCost *big.Int) error {
 	if act == nil || act.TxType() != action.FrameTxType {
 		return nil
+	}
+	if ap.frameTxAdmissionMode == evm.FrameTxAdmissionModeOff {
+		return action.ErrFrameTxAdmissionDisabled
 	}
 	sender := act.SenderAddress()
 	if sender == nil || payer == nil || maxCost == nil {
@@ -33,6 +37,14 @@ func (ap *actPool) CheckFrameTxAcceptable(ctx context.Context, act *action.Seale
 	}
 	if _, ok := protocol.GetFeatureCtx(ctx); !ok {
 		ctx = ap.context(ctx)
+	}
+	if ap.frameTxAdmissionMode == evm.FrameTxAdmissionModeOfficial {
+		if !address.Equal(payer, sender) {
+			return errors.Wrapf(action.ErrFrameTxPolicyRejected, "official mode requires self-paid sender %s, got payer %s", sender, payer)
+		}
+		if err := evm.CheckFrameTxAdmissionPolicy(ctx, ap.frameTxAdmissionMode, ap.sf, act); err != nil {
+			return err
+		}
 	}
 	if err := ap.checkLocalAdmissionPolicy(ctx, act); err != nil {
 		return err
@@ -96,6 +108,22 @@ func (ap *actPool) CheckFrameTxReplacement(act *action.SealedEnvelope) error {
 	if sender == nil || act.TxType() != action.FrameTxType {
 		return nil
 	}
+	if ap.frameTxAdmissionMode == evm.FrameTxAdmissionModeOff {
+		return action.ErrFrameTxAdmissionDisabled
+	}
+	if ap.frameTxAdmissionMode == evm.FrameTxAdmissionModeOfficial {
+		ethTx, err := act.ToEthTx()
+		if err != nil {
+			return errors.Wrap(action.ErrFrameTxPolicyRejected, err.Error())
+		}
+		ftx, ok := ethTx.FrameTxData()
+		if !ok {
+			return errors.Wrap(action.ErrFrameTxPolicyRejected, "envelope does not contain a frame transaction")
+		}
+		if err := evm.CheckFrameTxAdmissionPolicyStatic(ap.frameTxAdmissionMode, ftx); err != nil {
+			return err
+		}
+	}
 	worker := ap.worker[ap.allocatedWorker(sender)]
 	worker.mu.RLock()
 	defer worker.mu.RUnlock()
@@ -110,6 +138,9 @@ func (ap *actPool) CheckFrameTxReplacement(act *action.SealedEnvelope) error {
 // CheckFrameTxRelayNonceWindow avoids prefix work for far-future transactions.
 // A stale nonce is decided by the selected prefix workspace.
 func (ap *actPool) CheckFrameTxRelayNonceWindow(sender address.Address, nonce uint64) error {
+	if ap.frameTxAdmissionMode == evm.FrameTxAdmissionModeOff {
+		return action.ErrFrameTxAdmissionDisabled
+	}
 	if sender == nil {
 		return action.ErrAddress
 	}

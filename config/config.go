@@ -290,6 +290,9 @@ func ValidateActPool(cfg Config) error {
 			"maximum number of actions per pool cannot be less than maximum number of actions per account",
 		)
 	}
+	if _, err := cfg.ActPool.ParseFrameTxAdmissionMode(); err != nil {
+		return errors.Wrap(ErrInvalidCfg, err.Error())
+	}
 	return nil
 }
 

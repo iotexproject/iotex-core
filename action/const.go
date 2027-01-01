@@ -59,6 +59,12 @@ var (
 	// It reflects the local view of the chain tip, so gossip treats it as a
 	// stale transaction rather than a failure of the forwarding peer.
 	ErrFrameTxExpired = errors.New("frame tx expires before the projected block time")
+	// ErrFrameTxAdmissionDisabled is returned when node-local FrameTx
+	// admission policy mode is set to "off".
+	ErrFrameTxAdmissionDisabled = errors.New("frame tx admission is disabled by local policy")
+	// ErrFrameTxPolicyRejected is returned when a Type 0x06 FrameTx does not
+	// satisfy the node's local FrameTx admission policy mode (e.g. "official").
+	ErrFrameTxPolicyRejected = errors.New("frame tx rejected by local admission policy")
 )
 
 // LoadErrorDescription loads corresponding description related to the error

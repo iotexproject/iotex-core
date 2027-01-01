@@ -69,6 +69,9 @@ type (
 		// blockInterval is the height-dependent consensus block interval, see
 		// BlockIntervalStateDBOption
 		blockInterval func(uint64) time.Duration
+		// frameTxAdmissionMode configures node-local FrameTx filtering during
+		// Mint (local block production only; never consensus validation).
+		frameTxAdmissionMode evm.FrameTxAdmissionMode
 	}
 )
 
@@ -124,6 +127,20 @@ func (sdb *stateDB) MintGasDebitRiskCheckEnabled() bool {
 func BlockIntervalStateDBOption(blockInterval func(uint64) time.Duration) StateDBOption {
 	return func(sdb *stateDB, cfg *Config) error {
 		sdb.blockInterval = blockInterval
+		return nil
+	}
+}
+
+// FrameTxAdmissionModeStateDBOption configures the node-local FrameTx policy
+// enforced during local block production (Mint). It never affects consensus
+// block validation (ValidateBlock / Process).
+func FrameTxAdmissionModeStateDBOption(mode evm.FrameTxAdmissionMode) StateDBOption {
+	return func(sdb *stateDB, cfg *Config) error {
+		parsed, err := evm.ParseFrameTxAdmissionMode(string(mode))
+		if err != nil {
+			return err
+		}
+		sdb.frameTxAdmissionMode = parsed
 		return nil
 	}
 }
@@ -369,7 +386,9 @@ func (sdb *stateDB) newWorkingSetWithKVStore(ctx context.Context, height uint64,
 	if err := store.Start(ctx); err != nil {
 		return nil, err
 	}
-	return newWorkingSet(height, views, store, sdb), nil
+	ws := newWorkingSet(height, views, store, sdb)
+	ws.frameTxAdmissionMode = sdb.frameTxAdmissionMode
+	return ws, nil
 }
 
 func (sdb *stateDB) CreateWorkingSetStore(ctx context.Context, height uint64, kvstore db.KVStore) (workingSetStore, error) {
@@ -494,6 +513,7 @@ func (sdb *stateDB) Mint(
 	ws.noMintHoldBack = sdb.noMintHoldBack
 	ws.lateFramePassSeed = sdb.lateFramePassSeed
 	ws.blockInterval = sdb.blockInterval
+	ws.frameTxAdmissionMode = sdb.frameTxAdmissionMode
 	sign := func(elp action.Envelope) (*action.SealedEnvelope, error) {
 		return action.Sign(elp, pk)
 	}

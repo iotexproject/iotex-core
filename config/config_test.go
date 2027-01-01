@@ -292,6 +292,17 @@ func TestValidateActPool(t *testing.T) {
 			"maximum number of actions per pool cannot be less than maximum number of actions per account",
 		),
 	)
+
+	cfg = Default
+	for _, validMode := range []string{"", "all", "ALL", "official", "Official", "off", "OFF"} {
+		cfg.ActPool.FrameTxAdmissionMode = validMode
+		require.NoError(t, ValidateActPool(cfg))
+	}
+	cfg.ActPool.FrameTxAdmissionMode = "invalid-mode"
+	err = ValidateActPool(cfg)
+	require.Error(t, err)
+	require.Equal(t, ErrInvalidCfg, errors.Cause(err))
+	require.Contains(t, err.Error(), "frameTxAdmissionMode")
 }
 
 func TestBlobConfig(t *testing.T) {

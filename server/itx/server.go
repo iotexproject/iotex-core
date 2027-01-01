@@ -155,6 +155,7 @@ func (e *frameGossipRetryEntry) allPeersLocked() []string {
 
 type frameTxGossipValidator struct {
 	chainID           uint32
+	admissionMode     evm.FrameTxAdmissionMode
 	deserializer      *action.Deserializer
 	peerGasMu         sync.Mutex
 	peerGasLimiters   *lru.Cache
@@ -200,6 +201,7 @@ func newFrameTxGossipValidator(chainID, evmNetworkID uint32, validate func(*acti
 	checked, _ := lru.New(_frameTxGossipCheckedPerBlock)
 	v := &frameTxGossipValidator{
 		chainID:           chainID,
+		admissionMode:     evm.FrameTxAdmissionModeAll,
 		deserializer:      (&action.Deserializer{}).SetEvmNetworkID(evmNetworkID),
 		peerGasLimiters:   peerGas,
 		globalGasLimiter:  newGasBucket(_frameTxGossipGlobalGasRate, _frameTxGossipGlobalGasBurst, true, time.Now),
@@ -809,6 +811,9 @@ func isFrameGossipRetryablePoolErr(err error) bool {
 
 func (v *frameTxGossipValidator) classifyFrameGossipError(peerKey string, err error, cacheDecision *bool) frameGossipOutcome {
 	switch {
+	case errors.Is(err, action.ErrFrameTxAdmissionDisabled), errors.Is(err, action.ErrFrameTxPolicyRejected):
+		*cacheDecision = true
+		return frameGossipInvalid
 	case errors.Is(err, action.ErrFrameTxStateChanged):
 		return frameGossipRetry
 	case errors.Is(err, chainservice.ErrFrameTxAlreadySeen), errors.Is(err, action.ErrExistedInPool):
@@ -852,6 +857,9 @@ func (v *frameTxGossipValidator) validateOneFrameTxWithReason(forwardingPeer str
 	if selp.TxType() != action.FrameTxType {
 		return hash.ZeroHash256, false, frameGossipValid, frameGossipReasonNone
 	}
+	if v.admissionMode == evm.FrameTxAdmissionModeOff {
+		return hash.ZeroHash256, true, frameGossipInvalid, frameGossipReasonNone
+	}
 	if v.chainID != 0 && selp.ChainID() != v.chainID {
 		return hash.ZeroHash256, true, frameGossipInvalid, frameGossipReasonNone
 	}
@@ -870,6 +878,11 @@ func (v *frameTxGossipValidator) validateOneFrameTxWithReason(forwardingPeer str
 	// Deduplicate by inner transaction hash before spending any limiter or CPU.
 	if v.seen != nil && v.seen.Contains(txHash) {
 		return txHash, true, frameGossipAlreadySeen, frameGossipReasonNone
+	}
+	// Enforce node-local structural policy before reserving gas budgets or
+	// acquiring prefix worker slots.
+	if evm.CheckFrameTxAdmissionPolicyStatic(v.admissionMode, ftx) != nil {
+		return txHash, true, frameGossipInvalid, frameGossipReasonNone
 	}
 	// The caps bound both declarations before their sum is used as a reserve.
 	if evm.CheckFrameTxPrefixGasCaps(ftx) != nil {
@@ -895,6 +908,9 @@ func (v *frameTxGossipValidator) validateOneFrameTxWithReason(forwardingPeer str
 	// change from the window lookup enters the retry queue.
 	if v.checkNonceWindow != nil {
 		if err := v.checkNonceWindow(selp.SenderAddress(), ftx.Nonce); err != nil {
+			if errors.Is(err, action.ErrFrameTxAdmissionDisabled) || errors.Is(err, action.ErrFrameTxPolicyRejected) {
+				return txHash, true, frameGossipInvalid, frameGossipReasonNone
+			}
 			if errors.Is(err, action.ErrFrameTxStateChanged) {
 				return txHash, true, frameGossipRetry, frameGossipReasonNone
 			}
@@ -942,6 +958,10 @@ func (v *frameTxGossipValidator) validateOneFrameTxWithReason(forwardingPeer str
 		// Expired transactions keep the declared reservation without
 		// debiting the direct relay's failure budget, and are not retried.
 		return txHash, true, frameGossipOverQuota, frameGossipReasonNone
+	}
+	if errors.Is(err, action.ErrFrameTxAdmissionDisabled) {
+		charge = 0
+		return txHash, true, frameGossipInvalid, frameGossipReasonNone
 	}
 	charge = min(max(actualGas, _frameTxGossipMinPrefixGas), costGas)
 	if v.getVersion != nil {
@@ -1001,7 +1021,7 @@ func (v *frameTxGossipValidator) OnRemoved(act *action.SealedEnvelope) {
 }
 
 func (v *frameTxGossipValidator) shouldIgnoreWithPublisher(publisher, forwardingPeer string, msg proto.Message) bool {
-	if v == nil || v.validate == nil {
+	if v == nil || (v.validate == nil && v.admissionMode != evm.FrameTxAdmissionModeOff) {
 		return false
 	}
 	switch pb := msg.(type) {
@@ -1191,6 +1211,10 @@ func newActionBroadcastVerifier(evmNetworkID uint32, isHegotaPQ func() bool) fun
 }
 
 func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption) (*Server, error) {
+	frameTxMode, err := cfg.ActPool.ParseFrameTxAdmissionMode()
+	if err != nil {
+		return nil, errors.Wrap(err, "invalid actpool config")
+	}
 	// TODO: move to a separate package
 	var cs *chainservice.ChainService
 	// create dispatcher instance
@@ -1212,6 +1236,7 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 		}
 		return cs.ValidateFrameTxBroadcast(selp)
 	})
+	frameGossip.admissionMode = frameTxMode
 	frameGossip.validateAt = func(tx *action.SealedEnvelope, version chainservice.FrameTxBroadcastVersion) (uint64, error) {
 		return cs.ValidateFrameTxBroadcastAt(tx, version)
 	}

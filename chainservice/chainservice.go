@@ -30,6 +30,7 @@ import (
 
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/poll"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/staking"
 	"github.com/iotexproject/iotex-core/v2/actpool"
@@ -134,6 +135,7 @@ type ChainService struct {
 	actionsync               *actsync.ActionSync
 	minter                   *factory.Minter
 	frameTxAdmission         action.SealedEnvelopeValidator
+	frameTxAdmissionMode     evm.FrameTxAdmissionMode
 	frameTxAddRetryDelay     time.Duration
 	frameRetryMu             sync.Mutex
 	frameRetryQueue          map[hash.Hash256]*frameTxRetryItem
@@ -947,6 +949,26 @@ func (cs *ChainService) FrameTxBroadcastState() (FrameTxBroadcastVersion, error)
 	return cs.frameTxBroadcastVersion(parent)
 }
 
+func (cs *ChainService) frameTxMode() evm.FrameTxAdmissionMode {
+	if cs == nil {
+		return evm.FrameTxAdmissionModeAll
+	}
+	if cs.frameTxAdmissionMode != "" {
+		return cs.frameTxAdmissionMode
+	}
+	if pool, ok := cs.actpool.(interface {
+		FrameTxAdmissionMode() evm.FrameTxAdmissionMode
+	}); ok {
+		return pool.FrameTxAdmissionMode()
+	}
+	if val, ok := cs.frameTxAdmission.(interface {
+		FrameTxAdmissionMode() evm.FrameTxAdmissionMode
+	}); ok {
+		return val.FrameTxAdmissionMode()
+	}
+	return evm.FrameTxAdmissionModeAll
+}
+
 // ValidateFrameTxBroadcast runs the admission checks on a stable parent.
 func (cs *ChainService) ValidateFrameTxBroadcast(selp *action.SealedEnvelope) error {
 	_, err := cs.ValidateFrameTxBroadcastWithGas(selp)
@@ -955,7 +977,13 @@ func (cs *ChainService) ValidateFrameTxBroadcast(selp *action.SealedEnvelope) er
 
 // ValidateFrameTxBroadcastWithGas returns metered prefix work and the relay decision.
 func (cs *ChainService) ValidateFrameTxBroadcastWithGas(selp *action.SealedEnvelope) (uint64, error) {
-	if selp == nil || selp.TxType() != action.FrameTxType || cs == nil || cs.frameTxAdmission == nil || cs.chain == nil {
+	if selp == nil || selp.TxType() != action.FrameTxType || cs == nil {
+		return 0, nil
+	}
+	if cs.frameTxMode() == evm.FrameTxAdmissionModeOff {
+		return 0, action.ErrFrameTxAdmissionDisabled
+	}
+	if cs.frameTxAdmission == nil || cs.chain == nil {
 		return 0, nil
 	}
 	version, err := cs.FrameTxBroadcastState()
@@ -968,7 +996,27 @@ func (cs *ChainService) ValidateFrameTxBroadcastWithGas(selp *action.SealedEnvel
 // ValidateFrameTxBroadcastAt checks one version and makes any intervening
 // parent or pool Reset change retryable, including on rejected transactions.
 func (cs *ChainService) ValidateFrameTxBroadcastAt(selp *action.SealedEnvelope, expected FrameTxBroadcastVersion) (gas uint64, resultErr error) {
-	if selp == nil || selp.TxType() != action.FrameTxType || cs == nil || cs.frameTxAdmission == nil || cs.chain == nil {
+	if selp == nil || selp.TxType() != action.FrameTxType || cs == nil {
+		return 0, nil
+	}
+	mode := cs.frameTxMode()
+	if mode == evm.FrameTxAdmissionModeOff {
+		return 0, action.ErrFrameTxAdmissionDisabled
+	}
+	if mode == evm.FrameTxAdmissionModeOfficial {
+		ethTx, err := selp.ToEthTx()
+		if err != nil {
+			return 0, errors.Wrap(action.ErrFrameTxPolicyRejected, err.Error())
+		}
+		ftx, ok := ethTx.FrameTxData()
+		if !ok {
+			return 0, errors.Wrap(action.ErrFrameTxPolicyRejected, "envelope does not contain a frame transaction")
+		}
+		if err := evm.CheckFrameTxAdmissionPolicyStatic(mode, ftx); err != nil {
+			return 0, err
+		}
+	}
+	if cs.frameTxAdmission == nil || cs.chain == nil {
 		return 0, nil
 	}
 	parent, err := cs.frameTxParent()
@@ -980,6 +1028,9 @@ func (cs *ChainService) ValidateFrameTxBroadcastAt(selp *action.SealedEnvelope, 
 		return 0, action.ErrFrameTxStateChanged
 	}
 	defer func() {
+		if errors.Is(resultErr, action.ErrFrameTxAdmissionDisabled) {
+			return
+		}
 		current, err := cs.FrameTxBroadcastState()
 		if err != nil || current != expected {
 			resultErr = action.ErrFrameTxStateChanged
@@ -996,6 +1047,9 @@ func (cs *ChainService) ValidateFrameTxBroadcastAt(selp *action.SealedEnvelope, 
 			CheckFrameTxReplacement(*action.SealedEnvelope) error
 		}); ok {
 			if err := pool.CheckFrameTxReplacement(selp); err != nil {
+				if errors.Is(err, action.ErrFrameTxAdmissionDisabled) || errors.Is(err, action.ErrFrameTxPolicyRejected) {
+					return 0, err
+				}
 				return 0, fmt.Errorf("%w: %w", ErrFrameTxNotAcceptedByPool, err)
 			}
 		}
@@ -1013,6 +1067,19 @@ func (cs *ChainService) ValidateFrameTxBroadcastAt(selp *action.SealedEnvelope, 
 		),
 		protocol.BlockCtx{BlockHeight: parent.Height + 1},
 	))
+	if mode == evm.FrameTxAdmissionModeOfficial && cs.factory != nil {
+		evalHandlesOfficial := false
+		if modeAware, ok := cs.frameTxAdmission.(interface {
+			FrameTxAdmissionMode() evm.FrameTxAdmissionMode
+		}); ok && modeAware.FrameTxAdmissionMode() == evm.FrameTxAdmissionModeOfficial {
+			evalHandlesOfficial = true
+		}
+		if !evalHandlesOfficial {
+			if err := evm.CheckFrameTxAdmissionPolicy(ctx, mode, cs.factory, selp); err != nil {
+				return 0, err
+			}
+		}
+	}
 	if vr, ok := cs.frameTxAdmission.(interface {
 		ValidateForRelay(context.Context, *action.SealedEnvelope) (uint64, address.Address, *big.Int, error)
 	}); ok {
@@ -1027,7 +1094,9 @@ func (cs *ChainService) ValidateFrameTxBroadcastAt(selp *action.SealedEnvelope, 
 				if errors.Is(perr, action.ErrExistedInPool) {
 					return gas, ErrFrameTxAlreadySeen
 				}
-				if errors.Is(perr, action.ErrFrameTxStateChanged) {
+				if errors.Is(perr, action.ErrFrameTxStateChanged) ||
+					errors.Is(perr, action.ErrFrameTxAdmissionDisabled) ||
+					errors.Is(perr, action.ErrFrameTxPolicyRejected) {
 					return gas, perr
 				}
 				return gas, fmt.Errorf("%w: %w", ErrFrameTxNotAcceptedByPool, perr)
