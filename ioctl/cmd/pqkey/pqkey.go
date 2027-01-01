@@ -702,12 +702,13 @@ func newVerifyCmd() *cobra.Command {
 		Use:   "verify (--key <keyfile> | --pubkey <hex>) (--sig-file <sig.json> | --sig <hex>) (--in <file> | --hex <0x...>) [--ctx <domain>]",
 		Short: config.TranslateInLang(_verifyCmdShorts, config.UILanguage),
 		Long: "Verify a detached ML-DSA or SLH-DSA signature offline.\n\n" +
-			"The expected signer must always be pinned with --key or --pubkey, including when\n" +
-			"--sig-file is used. The public_key embedded in a signature file is self-asserted by\n" +
-			"whoever produced the file and is never trusted on its own; when present, it must\n" +
-			"match the pinned key or verification fails.",
+			"The expected signer must always be pinned with --key or --pubkey (with --scheme),\n" +
+			"and any non-empty domain context must be pinned with --ctx, including when\n" +
+			"--sig-file is used. Metadata embedded in a signature file (public_key, scheme,\n" +
+			"context, hashes) is self-asserted by whoever produced the file and is never\n" +
+			"trusted on its own; when present, it must match the pinned inputs or verification fails.",
 		Example: "  ioctl pqkey verify --key signer.pqkey.json --sig-file sig.json --in msg.bin\n" +
-			"  ioctl pqkey verify --pubkey 0x<hex> --sig-file sig.json --in msg.bin\n" +
+			"  ioctl pqkey verify --pubkey 0x<hex> --scheme ML-DSA-65 --sig-file sig.json --in msg.bin\n" +
 			"  ioctl pqkey verify --pubkey 0x<hex> --scheme ML-DSA-65 --sig 0x<hex> --hex 0xdeadbeef --ctx iotex:validator:v1",
 		Args: cobra.ExactArgs(0),
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -744,7 +745,7 @@ func runVerify(cmd *cobra.Command, f verifyFlags) error {
 		return err
 	}
 
-	spec, pubBytes, sigBytes, effectiveCtx, err := resolveVerifyInputs(cmd, f)
+	spec, pubBytes, sigBytes, effectiveCtx, sigDoc, err := resolveVerifyInputs(cmd, f)
 	if err != nil {
 		return err
 	}
@@ -770,13 +771,21 @@ func runVerify(cmd *cobra.Command, f verifyFlags) error {
 
 	fp256, _ := Fingerprints(pubBytes)
 	msgHash := sha256.Sum256(msgBytes)
+	msgHashHex := hex.EncodeToString(msgHash[:])
+	if sigDoc != nil && sigDoc.MessageSHA256 != "" && !strings.EqualFold(sigDoc.MessageSHA256, msgHashHex) {
+		return output.NewError(
+			output.ValidationError,
+			"message_sha256 in --sig-file does not match verified message",
+			nil,
+		)
+	}
 	res := &verifyResult{
 		Valid:             true,
 		Scheme:            spec.Name,
 		PublicKey:         hex.EncodeToString(pubBytes),
 		FingerprintSHA256: fp256,
 		Context:           effectiveCtx,
-		MessageSHA256:     hex.EncodeToString(msgHash[:]),
+		MessageSHA256:     msgHashHex,
 		label:             spec.Label(),
 	}
 	return writeFormattedOutput(cmd.OutOrStdout(), res)
@@ -810,15 +819,15 @@ func loadSignatureFile(path string) (*SignatureFile, error) {
 	if path == "" {
 		return nil, nil
 	}
-	raw, err := os.ReadFile(filepath.Clean(path))
+	raw, err := readBoundedFile(path, maxSigFileBytes)
 	if err != nil {
 		return nil, output.NewError(
-			output.ReadFileError, fmt.Sprintf("failed to read signature file %q", path), err,
+			output.ReadFileError, fmt.Sprintf("failed to read signature file %q", printablePath(path)), err,
 		)
 	}
 	var doc SignatureFile
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, output.NewError(output.SerializationError, "failed to parse signature JSON", err)
+		return nil, output.NewError(output.SerializationError, "failed to parse signature JSON", jsonShapeErrorFor("signature file", err))
 	}
 	if doc.Version != 0 && doc.Version != signatureFileVersion {
 		return nil, output.NewError(
@@ -828,14 +837,14 @@ func loadSignatureFile(path string) (*SignatureFile, error) {
 	return &doc, nil
 }
 
-func resolveVerifyContext(cmd *cobra.Command, f verifyFlags, sigDoc *SignatureFile) (string, error) {
+func resolveVerifyContext(_ *cobra.Command, f verifyFlags, sigDoc *SignatureFile) (string, error) {
 	if sigDoc == nil {
 		return f.ctxStr, nil
 	}
-	if !cmd.Flags().Changed("ctx") {
-		return sigDoc.Context, nil
-	}
-	if sigDoc.Context != "" && sigDoc.Context != f.ctxStr {
+	// Never adopt sigDoc.Context from an untrusted signature file when --ctx is
+	// omitted: FIPS 204/205 domain separation requires the verifier to pin the
+	// expected context (default "").
+	if sigDoc.Context != f.ctxStr {
 		return "", output.NewError(
 			output.ValidationError,
 			fmt.Sprintf("context mismatch: --ctx %q does not match signature file context %q", f.ctxStr, sigDoc.Context),
@@ -848,42 +857,42 @@ func resolveVerifyContext(cmd *cobra.Command, f verifyFlags, sigDoc *SignatureFi
 func resolveVerifyInputs(
 	cmd *cobra.Command,
 	f verifyFlags,
-) (SchemeSpec, []byte, []byte, string, error) {
+) (SchemeSpec, []byte, []byte, string, *SignatureFile, error) {
 	if f.pubKeyHex != "" && f.keyPath != "" {
-		return SchemeSpec{}, nil, nil, "", output.NewError(output.FlagError, "specify only one of --pubkey or --key", nil)
+		return SchemeSpec{}, nil, nil, "", nil, output.NewError(output.FlagError, "specify only one of --pubkey or --key", nil)
 	}
 	if f.sigFile != "" && f.sigHex != "" {
-		return SchemeSpec{}, nil, nil, "", output.NewError(output.FlagError, "specify only one of --sig-file or --sig", nil)
+		return SchemeSpec{}, nil, nil, "", nil, output.NewError(output.FlagError, "specify only one of --sig-file or --sig", nil)
 	}
 	// Fail closed: the expected signer must always be pinned by the caller.
 	// A signature file's public_key is self-asserted by whoever produced the
 	// file, so trusting it would let anyone "verify" their own signature.
 	if f.pubKeyHex == "" && f.keyPath == "" {
-		return SchemeSpec{}, nil, nil, "", missingPinnedKeyError(f.sigFile != "")
+		return SchemeSpec{}, nil, nil, "", nil, missingPinnedKeyError(f.sigFile != "")
 	}
 
 	sigDoc, err := loadSignatureFile(f.sigFile)
 	if err != nil {
-		return SchemeSpec{}, nil, nil, "", err
+		return SchemeSpec{}, nil, nil, "", nil, err
 	}
 
 	var loadedKey *loadedVerifyKey
 	if f.keyPath != "" {
 		_, keySpec, keyPubBytes, keyErr := ReadKeyFile(f.keyPath)
 		if keyErr != nil {
-			return SchemeSpec{}, nil, nil, "", output.NewError(output.KeystoreError, keyErr.Error(), nil)
+			return SchemeSpec{}, nil, nil, "", nil, output.NewError(output.KeystoreError, keyErr.Error(), nil)
 		}
 		loadedKey = &loadedVerifyKey{spec: keySpec, pubBytes: keyPubBytes}
 	}
 
 	spec, err := resolveVerifyScheme(f, sigDoc, loadedKey)
 	if err != nil {
-		return SchemeSpec{}, nil, nil, "", err
+		return SchemeSpec{}, nil, nil, "", nil, err
 	}
 
 	pubBytes, err := resolveVerifyPublicKey(spec, f, sigDoc, loadedKey)
 	if err != nil {
-		return SchemeSpec{}, nil, nil, "", err
+		return SchemeSpec{}, nil, nil, "", nil, err
 	}
 
 	sigHex := f.sigHex
@@ -891,19 +900,19 @@ func resolveVerifyInputs(
 		sigHex = sigDoc.Signature
 	}
 	if sigHex == "" {
-		return SchemeSpec{}, nil, nil, "", output.NewError(output.FlagError, "either --sig or --sig-file is required", nil)
+		return SchemeSpec{}, nil, nil, "", nil, output.NewError(output.FlagError, "either --sig or --sig-file is required", nil)
 	}
 	sigBytes, err := decodeHexString(sigHex)
 	if err != nil {
-		return SchemeSpec{}, nil, nil, "", output.NewError(output.InputError, "invalid signature hex", err)
+		return SchemeSpec{}, nil, nil, "", nil, output.NewError(output.InputError, "invalid signature hex", err)
 	}
 
 	effectiveCtx, err := resolveVerifyContext(cmd, f, sigDoc)
 	if err != nil {
-		return SchemeSpec{}, nil, nil, "", err
+		return SchemeSpec{}, nil, nil, "", nil, err
 	}
 
-	return spec, pubBytes, sigBytes, effectiveCtx, nil
+	return spec, pubBytes, sigBytes, effectiveCtx, sigDoc, nil
 }
 
 func resolveVerifyScheme(f verifyFlags, sigDoc *SignatureFile, loadedKey *loadedVerifyKey) (SchemeSpec, error) {
@@ -938,17 +947,20 @@ func resolveVerifyScheme(f verifyFlags, sigDoc *SignatureFile, loadedKey *loaded
 			return SchemeSpec{}, err
 		}
 	}
+	// Fail closed: never adopt the scheme solely from an untrusted --sig-file.
+	// Raw --pubkey bytes (e.g. 48-byte SLH-DSA-192s) can match multiple schemes,
+	// so the caller must pin the scheme via --scheme or --key.
+	if !resolved {
+		return SchemeSpec{}, output.NewError(
+			output.FlagError,
+			"--scheme is required with --pubkey; the scheme in --sig-file is self-asserted and is not trusted on its own",
+			nil,
+		)
+	}
 	if sigDoc != nil && sigDoc.Scheme != "" {
 		if err := bindScheme("--sig-file", sigDoc.Scheme); err != nil {
 			return SchemeSpec{}, err
 		}
-	}
-	if !resolved {
-		return SchemeSpec{}, output.NewError(
-			output.FlagError,
-			"unable to determine signature scheme; provide --scheme, --key, or --sig-file",
-			nil,
-		)
 	}
 	return spec, nil
 }
@@ -993,6 +1005,17 @@ func resolveVerifyPublicKey(
 			return nil, output.NewError(
 				output.ValidationError,
 				"public key in --sig-file does not match provided --key/--pubkey",
+				nil,
+			)
+		}
+	}
+
+	if sigDoc != nil && sigDoc.FingerprintSHA256 != "" {
+		fp256, _ := Fingerprints(pubBytes)
+		if !strings.EqualFold(sigDoc.FingerprintSHA256, fp256) {
+			return nil, output.NewError(
+				output.ValidationError,
+				"fingerprint_sha256 in --sig-file does not match provided --key/--pubkey",
 				nil,
 			)
 		}

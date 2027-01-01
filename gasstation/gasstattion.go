@@ -80,10 +80,19 @@ func (gs *GasStation) SuggestGasPrice() (uint64, error) {
 		if len(blk.Actions) == 0 {
 			continue
 		}
-		if len(blk.Actions) == 1 && action.IsSystemAction(blk.Actions[0]) {
+		var smallestPrice *big.Int
+		for _, act := range blk.Actions {
+			if action.IsSystemAction(act) {
+				continue
+			}
+			gasprice := act.EffectiveGasPrice(blk.BaseFee())
+			if smallestPrice == nil || smallestPrice.Cmp(gasprice) > 0 {
+				smallestPrice = gasprice
+			}
+		}
+		if smallestPrice == nil {
 			continue
 		}
-		smallestPrice := blk.Actions[0].EffectiveGasPrice(blk.BaseFee())
 		receipts := blk.Receipts
 		if receipts == nil {
 			receipts, err = gs.dao.GetReceipts(height)
@@ -93,15 +102,6 @@ func (gs *GasStation) SuggestGasPrice() (uint64, error) {
 		}
 		for _, receipt := range receipts {
 			gasConsumed += receipt.GasConsumed
-		}
-		for _, act := range blk.Actions {
-			if action.IsSystemAction(act) {
-				continue
-			}
-			gasprice := act.EffectiveGasPrice(blk.BaseFee())
-			if smallestPrice.Cmp(gasprice) == 1 {
-				smallestPrice = gasprice
-			}
 		}
 		smallestPrices = append(smallestPrices, smallestPrice)
 	}
