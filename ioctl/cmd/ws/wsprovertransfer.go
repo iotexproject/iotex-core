@@ -33,7 +33,7 @@ var wsProverTransferCmd = &cobra.Command{
 
 		out, err := transfer(id, newoperator)
 		if err != nil {
-			return output.PrintError(err)
+			return handleCommandError(err)
 		}
 		output.PrintResult(output.JSONString(out))
 		return nil
@@ -59,7 +59,7 @@ func transfer(proverID *big.Int, operator common.Address) (any, error) {
 	value := new(contracts.W3bstreamProverOperatorSet)
 	result := NewContractResult(&proverStoreABI, eventOnProverOwnerChanged, value)
 	if _, err = caller.CallAndRetrieveResult(funcChangeProverOwner, []any{proverID, operator}, result); err != nil {
-		return nil, errors.Wrap(err, "failed to call contract")
+		return nil, handleCallError(err, "failed to call contract")
 	}
 
 	if _, err = result.Result(); err != nil {

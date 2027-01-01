@@ -51,6 +51,9 @@ func registerDID(args []string) error {
 	if err != nil {
 		return err
 	}
+	if signature == nil {
+		return nil
+	}
 
 	createReq := &CreateRequest{
 		Signature: *signature,

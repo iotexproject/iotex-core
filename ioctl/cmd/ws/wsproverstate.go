@@ -21,7 +21,7 @@ var wsProverPauseCmd = &cobra.Command{
 		id := big.NewInt(int64(proverID.Value().(uint64)))
 		out, err := pauseProver(id)
 		if err != nil {
-			return output.PrintError(err)
+			return handleCommandError(err)
 		}
 		output.PrintResult(fmt.Sprintf("prover %d paused", id))
 		output.PrintResult(output.JSONString(out))
@@ -39,7 +39,7 @@ var wsProverResumeCmd = &cobra.Command{
 		id := big.NewInt(int64(proverID.Value().(uint64)))
 		out, err := resumeProver(id)
 		if err != nil {
-			return output.PrintError(err)
+			return handleCommandError(err)
 		}
 		output.PrintResult(fmt.Sprintf("prover %d resumed", id))
 		output.PrintResult(output.JSONString(out))
@@ -67,7 +67,7 @@ func pauseProver(proverID *big.Int) (any, error) {
 	result := NewContractResult(&proverStoreABI, eventOnProverPaused, nil)
 	_, err = caller.CallAndRetrieveResult(funcPauseProver, []any{proverID}, result)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to call contract")
+		return nil, handleCallError(err, "failed to call contract")
 	}
 	_, err = result.Result()
 	if err != nil {
@@ -85,7 +85,7 @@ func resumeProver(proverID *big.Int) (any, error) {
 	result := NewContractResult(&proverStoreABI, eventOnProverResumed, nil)
 	_, err = caller.CallAndRetrieveResult(funcResumeProver, []any{proverID}, result)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to call contract")
+		return nil, handleCallError(err, "failed to call contract")
 	}
 	_, err = result.Result()
 	if err != nil {

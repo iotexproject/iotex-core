@@ -89,3 +89,38 @@ func TestAccount(t *testing.T) {
 	r.NoError(err)
 	r.Equal(sk.PublicKey().Hash(), account.Address.Bytes())
 }
+
+func TestSignShortMessage(t *testing.T) {
+	r := require.New(t)
+	origWallet := config.ReadConfig.Wallet
+	origSm2 := CryptoSm2
+	t.Cleanup(func() {
+		config.ReadConfig.Wallet = origWallet
+		CryptoSm2 = origSm2
+	})
+
+	config.ReadConfig.Wallet = t.TempDir()
+	CryptoSm2 = false
+	ks := keystore.NewKeyStore(config.ReadConfig.Wallet, keystore.StandardScryptN, keystore.StandardScryptP)
+	acc, err := ks.NewAccount("pass123")
+	r.NoError(err)
+	addr, err := address.FromBytes(acc.Address.Bytes())
+	r.NoError(err)
+
+	// Short messages (< 2 bytes) must not panic.
+	r.NotPanics(func() {
+		sig, err := Sign(addr.String(), "pass123", "")
+		r.NoError(err)
+		r.NotEmpty(sig)
+	})
+	r.NotPanics(func() {
+		_, err := Sign(addr.String(), "pass123", "a")
+		r.Error(err) // odd-length hex returns error cleanly instead of panicking
+	})
+
+	sig1, err := Sign(addr.String(), "pass123", "0x1234")
+	r.NoError(err)
+	sig2, err := Sign(addr.String(), "pass123", "1234")
+	r.NoError(err)
+	r.Equal(sig1, sig2)
+}
