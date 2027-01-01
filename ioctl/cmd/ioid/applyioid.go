@@ -3,6 +3,7 @@ package ioid
 import (
 	"bytes"
 	_ "embed" // used to embed contract abi
+	"errors"
 	"fmt"
 	"math/big"
 
@@ -108,7 +109,10 @@ func apply() error {
 		new(big.Int).SetUint64(amount)},
 	)
 	if err != nil {
-		return output.NewError(output.SerializationError, "failed to call contract", err)
+		if errors.Is(err, ws.ErrUserCancelled) {
+			return nil
+		}
+		return wrapContractCallError(err)
 	}
 
 	fmt.Printf("Apply ioID txHash: %s\n", tx)

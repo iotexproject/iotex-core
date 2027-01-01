@@ -32,7 +32,7 @@ var (
 
 			out, err := approveProjectDevice(projectID, devices)
 			if err != nil {
-				return output.PrintError(err)
+				return handleCommandError(err)
 			}
 			output.PrintResult(out)
 			return nil
@@ -81,7 +81,7 @@ func approveProjectDevice(projectID uint64, devices string) (string, error) {
 		big.NewInt(int64(projectID)),
 		deviceAddress,
 	}, result); err != nil {
-		return "", errors.Wrap(err, "failed to read contract")
+		return "", handleCallError(err, "failed to call contract")
 	}
 	if _, err = result.Result(); err != nil {
 		return "", err

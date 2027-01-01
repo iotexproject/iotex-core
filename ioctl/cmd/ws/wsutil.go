@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"fmt"
 	"math/big"
 	"time"
 
@@ -21,8 +22,44 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/account"
 	"github.com/iotexproject/iotex-core/v2/ioctl/config"
+	"github.com/iotexproject/iotex-core/v2/ioctl/output"
 	"github.com/iotexproject/iotex-core/v2/ioctl/util"
 )
+
+// AssumeYes skips interactive confirmation prompts in ContractCaller.Call when true.
+var AssumeYes bool
+
+// ErrUserCancelled is returned when the user declines a transaction confirmation prompt.
+var ErrUserCancelled = errors.New("transaction cancelled by user")
+
+// handleCallError preserves ErrUserCancelled and output.ErrorMessage codes
+// returned by ContractCaller.Call / CallAndRetrieveResult.
+func handleCallError(err error, msg string) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrUserCancelled) {
+		return ErrUserCancelled
+	}
+	var outErr output.ErrorMessage
+	if errors.As(err, &outErr) {
+		return output.NewError(0, msg, outErr)
+	}
+	return errors.Wrap(err, msg)
+}
+
+// handleCommandError exits cleanly (returning nil) when the user cancels a
+// confirmation prompt, and preserves output.ErrorMessage codes for PrintError.
+func handleCommandError(err error) error {
+	if err == nil || errors.Is(err, ErrUserCancelled) {
+		return nil
+	}
+	var outErr output.ErrorMessage
+	if errors.As(err, &outErr) {
+		return output.PrintError(outErr)
+	}
+	return output.PrintError(err)
+}
 
 func NewContractCaller(contractabi abi.ABI, contractaddress string) (*ContractCaller, error) {
 	caller := &ContractCaller{
@@ -86,17 +123,22 @@ func NewContractCallerByABI(content []byte, address string) (*ContractCaller, er
 }
 
 type ContractCaller struct {
-	sender   address.Address           // sender as contract caller
-	password string                    // password debug only
-	client   iotexapi.APIServiceClient // client api service client
-	conn     *grpc.ClientConn          // conn grpc connection
-	chainID  uint32                    // chainID responding global chain endpoint
-	ctx      context.Context           // ctx api invoke context
-	abi      abi.ABI                   // abi contract abi
-	contract address.Address           // contract address
-	wait     time.Duration             // wait wait duration
-	backoff  uint64                    // backoff times
-	amount   *big.Int                  // amount for tx amount
+	sender    address.Address           // sender as contract caller
+	password  string                    // password debug only
+	client    iotexapi.APIServiceClient // client api service client
+	conn      *grpc.ClientConn          // conn grpc connection
+	chainID   uint32                    // chainID responding global chain endpoint
+	ctx       context.Context           // ctx api invoke context
+	abi       abi.ABI                   // abi contract abi
+	contract  address.Address           // contract address
+	wait      time.Duration             // wait wait duration
+	backoff   uint64                    // backoff times
+	amount    *big.Int                  // amount for tx amount
+	assumeYes bool                      // assumeYes skips interactive confirmation when true
+}
+
+func (c *ContractCaller) SetAssumeYes(yes bool) {
+	c.assumeYes = yes
 }
 
 func (c *ContractCaller) SetAmount(amount *big.Int) {
@@ -168,7 +210,7 @@ func (c *ContractCaller) envelop(method string, arguments ...any) (action.Envelo
 	}
 	elp := (&action.EnvelopeBuilder{}).SetNonce(meta.GetPendingNonce()).SetGasPrice(gasPrice).
 		SetGasLimit(gasLimit).SetAction(tx).SetChainID(c.chainID).Build()
-	cost, _ := elp.Cost()
+	cost, err := elp.Cost()
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to get action's cost")
 	}
@@ -209,22 +251,60 @@ func (c *ContractCaller) accountMeta() (*iotextypes.AccountMeta, error) {
 	return response.GetAccountMeta(), nil
 }
 
+func (c *ContractCaller) formatCallSummary(method string, envelop action.Envelope) string {
+	displayMethod := method
+	if m, ok := c.abi.Methods[method]; ok && m.RawName != "" {
+		displayMethod = m.RawName
+	}
+	amount := c.amount
+	if amount == nil {
+		amount = big.NewInt(0)
+	}
+	gasPrice := envelop.GasPrice()
+	if gasPrice == nil {
+		gasPrice = big.NewInt(0)
+	}
+	return fmt.Sprintf(
+		"Contract call transaction:\n  sender: %s\n  contract: %s\n  method: %s\n  value: %s rau (%s IOTX)\n  gasLimit: %d\n  gasPrice: %s rau\n  nonce: %d\n  chainID: %d",
+		c.sender.String(),
+		c.contract.String(),
+		displayMethod,
+		amount.String(),
+		util.RauToString(amount, util.IotxDecimalNum),
+		envelop.Gas(),
+		gasPrice.String(),
+		envelop.Nonce(),
+		envelop.ChainID(),
+	)
+}
+
 func (c *ContractCaller) Call(method string, arguments ...any) (string, error) {
 	envelop, err := c.envelop(method, arguments...)
 	if err != nil {
 		return "", errors.Wrap(err, "failed to build envelop")
 	}
 
+	if !c.assumeYes && !AssumeYes {
+		summary := c.formatCallSummary(method, envelop)
+		confirmed, err := output.Confirm(summary + "\nPlease confirm your action.\n")
+		if err != nil {
+			return "", output.NewError(output.InputError, "use -y flag to skip confirmation", err)
+		}
+		if !confirmed {
+			return "", ErrUserCancelled
+		}
+	}
+
 	sk, err := account.PrivateKeyFromSigner(c.sender.String(), c.password)
 	if err != nil {
 		return "", errors.Wrapf(err, "failed to get private key from %s", c.sender)
 	}
+	defer sk.Zero()
 
 	sealed, err := action.Sign(envelop, sk)
 	if err != nil {
 		return "", errors.Wrap(err, "failed to sign action")
 	}
-	sk.Zero()
 
 	response, err := c.client.SendAction(c.ctx, &iotexapi.SendActionRequest{Action: sealed.Proto()})
 	if err != nil {

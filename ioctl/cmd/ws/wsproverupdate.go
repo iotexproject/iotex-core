@@ -24,7 +24,7 @@ var wsProverAddVmTypeCmd = &cobra.Command{
 			big.NewInt(int64(proverVmType.Value().(uint64))),
 		)
 		if err != nil {
-			return output.PrintError(err)
+			return handleCommandError(err)
 		}
 		output.PrintResult(output.JSONString(out))
 		return nil
@@ -43,7 +43,7 @@ var wsProverDelVmTypeCmd = &cobra.Command{
 			big.NewInt(int64(proverVmType.Value().(uint64))),
 		)
 		if err != nil {
-			return output.PrintError(err)
+			return handleCommandError(err)
 		}
 		output.PrintResult(output.JSONString(out))
 		return nil
@@ -76,7 +76,7 @@ func addProverVmType(proverID, vmType *big.Int) (string, error) {
 	value := new(contracts.W3bstreamProverVMTypeAdded)
 	result := NewContractResult(&proverStoreABI, eventOnProverVmTypeAdded, value)
 	if _, err = caller.CallAndRetrieveResult(funcAddProverVmType, []any{proverID, vmType}, result); err != nil {
-		return "", errors.Wrap(err, "failed to call contract")
+		return "", handleCallError(err, "failed to call contract")
 	}
 
 	if _, err = result.Result(); err != nil {
@@ -95,7 +95,7 @@ func delProverVmType(proverID, vmType *big.Int) (string, error) {
 	value := new(contracts.W3bstreamProverVMTypeDeleted)
 	result := NewContractResult(&proverStoreABI, eventOnProverVmTypeDeleted, value)
 	if _, err = caller.CallAndRetrieveResult(funcDelProverVmType, []any{proverID, vmType}, result); err != nil {
-		return "", errors.Wrap(err, "failed to call contract")
+		return "", handleCallError(err, "failed to call contract")
 	}
 
 	if _, err = result.Result(); err != nil {
