@@ -116,7 +116,7 @@ func (fd *fileDAOLegacy) Stop(ctx context.Context) error {
 	if err := fd.lifecycle.OnStop(ctx); err != nil {
 		return err
 	}
-	fd.kvStores = cache.NewThreadSafeLruCache(0)
+	fd.kvStores.Clear()
 	fd.lifecycle = lifecycle.Lifecycle{}
 	fd.htf = nil
 	return fd.kvStore.Stop(ctx)

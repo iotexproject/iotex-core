@@ -606,12 +606,28 @@ func (ctx *rollDPoSCtx) Proposal() (interface{}, error) {
 				log.Hex("lock", ctx.round.HashOfBlockInLock()))
 			return nil, nil
 		}
+		if _, err := ctx.round.checkSigning(PROPOSAL, ctx.round.HashOfBlockInLock()); err != nil {
+			// Skip proposing without returning an error so ConsensusFSM.prepare
+			// does not busy-loop and this node still participates in voting.
+			ctx.logger().Warn("skip proposing: already signed a conflicting proposal in this round",
+				log.Hex("lock", ctx.round.HashOfBlockInLock()), zap.Error(err))
+			return nil, nil
+		}
 		return ctx.endorseBlockProposal(newBlockProposal(
 			ctx.round.Block(ctx.round.HashOfBlockInLock()),
 			ctx.round.ProofOfLock(),
 		), privateKey)
 	}
-	if ctx.round.CachedMintedBlock() == nil {
+	if blk := ctx.round.CachedMintedBlock(); blk != nil {
+		blkHash := blk.HashBlock()
+		if _, err := ctx.round.checkSigning(PROPOSAL, blkHash[:]); err != nil {
+			// Skip proposing without returning an error so ConsensusFSM.prepare
+			// does not busy-loop and this node still participates in voting.
+			ctx.logger().Warn("skip proposing: already signed a conflicting proposal in this round",
+				log.Hex("block", blkHash[:]), zap.Error(err))
+			return nil, nil
+		}
+	} else {
 		if err := ctx.round.checkBeforeMintProposal(); err != nil {
 			// Skip proposing without returning an error so ConsensusFSM.prepare
 			// does not busy-loop and this node still participates in voting.

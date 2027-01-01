@@ -13,6 +13,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/iotexproject/iotex-core/v2/endorsement"
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
 )
 
@@ -94,6 +95,55 @@ func TestProposalRefusesMintAfterPersistedEmptyProposalVote(t *testing.T) {
 	r.Error(node.ctx.round.checkBeforeMintProposal())
 	node.ctx.round.enforceLock = false
 	r.NoError(node.ctx.round.checkBeforeMintProposal())
+
+	r.NoError(node.ctx.Stop(context.Background()))
+}
+
+func TestProposalSkipsCleanlyOnConflictingPersistedVoteForLockedOrCachedBlock(t *testing.T) {
+	r := require.New(t)
+	keys, delegates := roundLockKeys()
+	producer := identityset.PrivateKey(25)
+	round0 := time.Unix(rlRound0TS, 0)
+
+	dbPath := filepath.Join(t.TempDir(), "consensus-locked-conflict.db")
+	node := newRLNodeWithDB(t, producer, delegates, keys, 3, dbPath)
+	node.setClock(round0)
+	node.prepare(51, 0)
+	r.True(node.ctx.round.enforceLock)
+
+	// Mint and cache a block in round 0, then register it in the endorsement manager.
+	msg, err := node.ctx.Proposal()
+	r.NoError(err)
+	r.NotNil(msg)
+	bp := msg.(*EndorsedConsensusMessage).Document().(*blockProposal)
+	blkHash := bp.block.HashBlock()
+	r.NoError(node.ctx.round.eManager.RegisterBlock(bp.block))
+
+	// Case 1: Unlocked round with CachedMintedBlock() != nil and a conflicting
+	// persisted PROPOSAL(nil) vote must return untyped (nil, nil) without error.
+	r.NoError(node.ctx.round.eManager.RecordSignedVote(PROPOSAL, &signedVote{
+		height:  51,
+		round:   0,
+		blkHash: nil,
+	}))
+	r.NotNil(node.ctx.round.CachedMintedBlock())
+	msgCached, err := node.ctx.Proposal()
+	r.NoError(err)
+	r.True(msgCached == nil, "Proposal() must return untyped nil interface on conflicting cached block")
+
+	// Case 2: Locked round with a valid ProofOfLock and a conflicting persisted
+	// PROPOSAL(nil) vote must return untyped (nil, nil) without error.
+	pol := make([]*endorsement.Endorsement, 0, 3)
+	for i := 0; i < 3; i++ {
+		pol = append(pol, rlEndorse(t, keys, i, blkHash[:], PROPOSAL, round0).Endorsement())
+	}
+	r.NoError(node.ctx.round.lockOn(blkHash[:], 0, pol))
+	r.True(node.ctx.round.IsLocked())
+	r.True(node.ctx.round.hasValidProofOfLock())
+
+	msgLocked, err := node.ctx.Proposal()
+	r.NoError(err)
+	r.True(msgLocked == nil, "Proposal() must return untyped nil interface on conflicting locked block")
 
 	r.NoError(node.ctx.Stop(context.Background()))
 }

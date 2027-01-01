@@ -65,8 +65,22 @@ func TestFileDAOLegacyConcurrentGetFileIndexAndOpenDB(t *testing.T) {
 		r.Same(stores[0], stores[i])
 	}
 
-	// Stopping and restarting the same fileDAOLegacy must reopen auxiliary DBs cleanly.
+	// Stopping while concurrent readers check fd.kvStores must not race on field reassignment,
+	// and restarting the same fileDAOLegacy must reopen auxiliary DBs cleanly.
+	kvStoresBeforeStop := legacy.kvStores
+	var stopWG sync.WaitGroup
+	stopWG.Add(1)
+	go func() {
+		defer stopWG.Done()
+		for i := 0; i < 64; i++ {
+			_, _ = legacy.kvStores.Get(uint64(1))
+		}
+	}()
 	r.NoError(legacy.Stop(ctx))
+	stopWG.Wait()
+	r.Same(kvStoresBeforeStop, legacy.kvStores)
+	_, ok := legacy.kvStores.Get(uint64(1))
+	r.False(ok)
 	r.NoError(legacy.Start(ctx))
 	kvReopened, gotIdx, err := legacy.openDB(1)
 	r.NoError(err)
