@@ -44,17 +44,22 @@ func TestExportContractsHeightKey(t *testing.T) {
 		require.NoError(t, dao.Put(evm.CodeKVNameSpace, codeHash[:], code))
 	}
 
-	t.Run("writes CurrentHeightKey when all contracts succeed", func(t *testing.T) {
-		r := require.New(t)
+	setupDAOs := func(t *testing.T, height uint64) (db.KVStore, db.KVStore) {
+		t.Helper()
 		srcDAO := db.NewMemKVStore()
 		outDAO := db.NewMemKVStore()
-		r.NoError(srcDAO.Start(ctx))
-		defer srcDAO.Stop(ctx)
-		r.NoError(outDAO.Start(ctx))
-		defer outDAO.Stop(ctx)
+		require.NoError(t, srcDAO.Start(ctx))
+		t.Cleanup(func() { _ = srcDAO.Stop(ctx) })
+		require.NoError(t, outDAO.Start(ctx))
+		t.Cleanup(func() { _ = outDAO.Stop(ctx) })
+		require.NoError(t, srcDAO.Put(factory.AccountKVNamespace, []byte(factory.CurrentHeightKey), byteutil.Uint64ToBytes(height)))
+		return srcDAO, outDAO
+	}
 
+	t.Run("writes CurrentHeightKey when all contracts succeed", func(t *testing.T) {
+		r := require.New(t)
 		const height = uint64(42)
-		r.NoError(srcDAO.Put(factory.AccountKVNamespace, []byte(factory.CurrentHeightKey), byteutil.Uint64ToBytes(height)))
+		srcDAO, outDAO := setupDAOs(t, height)
 
 		addr1 := newContractAddr(1)
 		seedContract(t, srcDAO, addr1, []byte{0x60, 0x00})
@@ -72,15 +77,8 @@ func TestExportContractsHeightKey(t *testing.T) {
 
 	t.Run("omits CurrentHeightKey and returns error if any contract fails", func(t *testing.T) {
 		r := require.New(t)
-		srcDAO := db.NewMemKVStore()
-		outDAO := db.NewMemKVStore()
-		r.NoError(srcDAO.Start(ctx))
-		defer srcDAO.Stop(ctx)
-		r.NoError(outDAO.Start(ctx))
-		defer outDAO.Stop(ctx)
-
 		const height = uint64(99)
-		r.NoError(srcDAO.Put(factory.AccountKVNamespace, []byte(factory.CurrentHeightKey), byteutil.Uint64ToBytes(height)))
+		srcDAO, outDAO := setupDAOs(t, height)
 
 		goodAddr := newContractAddr(1)
 		missingAddr := newContractAddr(2)

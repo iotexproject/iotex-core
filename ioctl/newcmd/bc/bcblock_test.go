@@ -208,53 +208,37 @@ func TestNewBCBlockCmd(t *testing.T) {
 		require.Contains(result, expectedValue2)
 	})
 
-	t.Run("verbose rejects mismatched height", func(t *testing.T) {
-		apiServiceClient.EXPECT().GetChainMeta(gomock.Any(), gomock.Any()).Return(chainMetaResponse, nil).Times(1)
-		apiServiceClient.EXPECT().GetBlockMetas(gomock.Any(), gomock.Any()).Return(blockMetaResponse, nil).Times(1)
-		apiServiceClient.EXPECT().GetRawBlocks(gomock.Any(), &iotexapi.GetRawBlocksRequest{
-			StartHeight:  1,
-			Count:        1,
-			WithReceipts: true,
-		}).Return(&iotexapi.GetRawBlocksResponse{
-			Blocks: []*iotexapi.BlockInfo{
-				{
-					Block: &iotextypes.Block{
-						Header: &iotextypes.BlockHeader{
-							Core: &iotextypes.BlockHeaderCore{Height: 2},
+	for _, tc := range []struct {
+		name    string
+		height  uint64
+		wantErr string
+	}{
+		{name: "verbose rejects mismatched height", height: 2, wantErr: "does not match expected"},
+		{name: "verbose rejects mismatched hash", height: 1, wantErr: "returned block hash"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			apiServiceClient.EXPECT().GetChainMeta(gomock.Any(), gomock.Any()).Return(chainMetaResponse, nil).Times(1)
+			apiServiceClient.EXPECT().GetBlockMetas(gomock.Any(), gomock.Any()).Return(blockMetaResponse, nil).Times(1)
+			apiServiceClient.EXPECT().GetRawBlocks(gomock.Any(), &iotexapi.GetRawBlocksRequest{
+				StartHeight:  1,
+				Count:        1,
+				WithReceipts: true,
+			}).Return(&iotexapi.GetRawBlocksResponse{
+				Blocks: []*iotexapi.BlockInfo{
+					{
+						Block: &iotextypes.Block{
+							Header: &iotextypes.BlockHeader{
+								Core: &iotextypes.BlockHeaderCore{Height: tc.height},
+							},
 						},
 					},
 				},
-			},
-		}, nil).Times(1)
+			}, nil).Times(1)
 
-		cmd := NewBCBlockCmd(client)
-		_, err := util.ExecuteCmd(cmd, "--verbose")
-		require.Error(err)
-		require.Contains(err.Error(), "does not match expected")
-	})
-
-	t.Run("verbose rejects mismatched hash", func(t *testing.T) {
-		apiServiceClient.EXPECT().GetChainMeta(gomock.Any(), gomock.Any()).Return(chainMetaResponse, nil).Times(1)
-		apiServiceClient.EXPECT().GetBlockMetas(gomock.Any(), gomock.Any()).Return(blockMetaResponse, nil).Times(1)
-		apiServiceClient.EXPECT().GetRawBlocks(gomock.Any(), &iotexapi.GetRawBlocksRequest{
-			StartHeight:  1,
-			Count:        1,
-			WithReceipts: true,
-		}).Return(&iotexapi.GetRawBlocksResponse{
-			Blocks: []*iotexapi.BlockInfo{
-				{
-					Block: &iotextypes.Block{
-						Header: &iotextypes.BlockHeader{
-							Core: &iotextypes.BlockHeaderCore{Height: 1},
-						},
-					},
-				},
-			},
-		}, nil).Times(1)
-
-		cmd := NewBCBlockCmd(client)
-		_, err := util.ExecuteCmd(cmd, "--verbose")
-		require.Error(err)
-		require.Contains(err.Error(), "returned block hash")
-	})
+			cmd := NewBCBlockCmd(client)
+			_, err := util.ExecuteCmd(cmd, "--verbose")
+			require.Error(err)
+			require.Contains(err.Error(), tc.wantErr)
+		})
+	}
 }

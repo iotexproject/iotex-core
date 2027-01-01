@@ -166,6 +166,18 @@ func TestHTTPServerStartBindError(t *testing.T) {
 	r.Error(svr.Start(context.Background()))
 }
 
+func TestHTTPServerRapidStartStopRestart(t *testing.T) {
+	r := require.New(t)
+	port := testutil.RandomPort()
+	ctx := context.Background()
+
+	for i := 0; i < 20; i++ {
+		svr := NewHTTPServer("", port, http.NewServeMux())
+		r.NoError(svr.Start(ctx))
+		r.NoError(svr.Stop(ctx))
+	}
+}
+
 // A pipe write completes only once ServeHTTP has started reading the body.
 func TestHTTPIncompleteBodyDoesNotAcquireSemaphore(t *testing.T) {
 	h := newHTTPHandler(nil, 1)
