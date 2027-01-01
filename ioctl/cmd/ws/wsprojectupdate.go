@@ -24,7 +24,7 @@ var wsProjectUpdateCmd = &cobra.Command{
 			projectFileHash.Value().(string),
 		)
 		if err != nil {
-			return output.PrintError(err)
+			return handleCommandError(err)
 		}
 		output.PrintResult("project updated")
 		output.PrintResult(output.JSONString(out))
@@ -56,7 +56,7 @@ func updateProject(projectID *big.Int, filename, hashstr string) (any, error) {
 	result := NewContractResult(&projectStoreABI, eventProjectConfigUpdated, new(contracts.W3bstreamProjectProjectConfigUpdated))
 	_, err = caller.CallAndRetrieveResult(funcUpdateProjectConfig, []any{projectID, uri, hashval}, result)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to update project config")
+		return nil, handleCallError(err, "failed to update project config")
 	}
 
 	_v, err := result.Result()

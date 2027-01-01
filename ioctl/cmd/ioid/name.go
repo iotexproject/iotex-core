@@ -1,6 +1,7 @@
 package ioid
 
 import (
+	"errors"
 	"fmt"
 	"math/big"
 
@@ -70,7 +71,10 @@ func setName(args []string) error {
 		name,
 	})
 	if err != nil {
-		return output.NewError(output.SerializationError, "failed to call contract", err)
+		if errors.Is(err, ws.ErrUserCancelled) {
+			return nil
+		}
+		return wrapContractCallError(err)
 	}
 
 	fmt.Printf("Set project name txHash: %s\n", tx)

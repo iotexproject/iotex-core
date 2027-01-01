@@ -2,6 +2,7 @@ package ioid
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/cenkalti/backoff"
@@ -52,6 +53,17 @@ func init() {
 		config.TranslateInLang(_flagInsInsecureUsages, config.UILanguage))
 	IoIDCmd.PersistentFlags().BoolVarP(&ws.AssumeYes, "assume-yes", "y", false,
 		"answer yes for all confirmations")
+}
+
+// wrapContractCallError preserves underlying output.ErrorMessage error codes
+// (such as output.InputError from non-interactive confirmation failure) instead
+// of overwriting them with SerializationError.
+func wrapContractCallError(err error) error {
+	var outErr output.ErrorMessage
+	if errors.As(err, &outErr) {
+		return output.NewError(0, "failed to call contract", outErr)
+	}
+	return output.NewError(output.SerializationError, "failed to call contract", err)
 }
 
 func waitReceiptByActionHash(h string) (*iotexapi.GetReceiptByActionResponse, error) {

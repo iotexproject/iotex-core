@@ -33,6 +33,7 @@ import (
 const (
 	_resolverHTTPTimeout      = 15 * time.Second
 	_resolverMaxResponseBytes = 1 << 20 // 1 MiB
+	_resolverMaxRedirects     = 10
 )
 
 type (
@@ -71,7 +72,19 @@ type (
 )
 
 func resolverHTTPClient() *http.Client {
-	return &http.Client{Timeout: _resolverHTTPTimeout}
+	return &http.Client{
+		Timeout: _resolverHTTPTimeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= _resolverMaxRedirects {
+				return fmt.Errorf("stopped after %d redirects", _resolverMaxRedirects)
+			}
+			if len(via) > 0 && strings.EqualFold(via[0].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return output.NewError(output.ValidationError,
+					fmt.Sprintf("refusing HTTPS to %s redirect to %s", req.URL.Scheme, req.URL.Host), nil)
+			}
+			return validateResolverEndpoint(req.URL.String())
+		},
+	}
 }
 
 func isLoopbackHost(host string) bool {
@@ -235,19 +248,30 @@ func formatPermitSummary(endpoint, addr string, permit *Permit) string {
 	)
 }
 
+var (
+	_resolveSignerAddress = resolveSignerAddress
+	_loadPrivateKey       = loadPrivateKey
+)
+
+func resolveSignerAddress() (string, error) {
+	signer, err := action.Signer()
+	if err != nil {
+		return "", output.NewError(output.InputError, "failed to get signer addr", err)
+	}
+	ethAddress, err := addrutil.IoAddrToEvmAddr(signer)
+	if err != nil {
+		return "", output.NewError(output.AddressError, "", err)
+	}
+	return ethAddress.String(), nil
+}
+
 // signPermit fetch permit and sign and return signature, publicKey and address
 func signPermit(endpoint string) (*Signature, []byte, string, error) {
 	if err := validateResolverEndpoint(endpoint); err != nil {
 		return nil, nil, "", err
 	}
 
-	pri, key, addr, err := loadPrivateKey()
-	if err != nil {
-		return nil, nil, "", err
-	}
-	defer pri.Zero()
-
-	publicKey, err := loadPublicKey(key)
+	addr, err := _resolveSignerAddress()
 	if err != nil {
 		return nil, nil, "", err
 	}
@@ -271,6 +295,17 @@ func signPermit(endpoint string) (*Signature, []byte, string, error) {
 		if !confirmed {
 			return nil, nil, "", nil
 		}
+	}
+
+	pri, key, _, err := _loadPrivateKey()
+	if err != nil {
+		return nil, nil, "", err
+	}
+	defer pri.Zero()
+
+	publicKey, err := loadPublicKey(key)
+	if err != nil {
+		return nil, nil, "", err
 	}
 
 	signature, err := signType(key, permit.Separator, permit.PermitHash)

@@ -7,7 +7,9 @@ package did
 
 import (
 	"bytes"
+	"crypto/ecdsa"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,9 +17,11 @@ import (
 
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
+	iotexcrypto "github.com/iotexproject/go-pkgs/crypto"
 	"github.com/stretchr/testify/require"
 
 	"github.com/iotexproject/iotex-core/v2/ioctl/config"
+	"github.com/iotexproject/iotex-core/v2/ioctl/output"
 )
 
 func TestValidateResolverEndpoint(t *testing.T) {
@@ -139,4 +143,116 @@ func TestFormatPermitSummary(t *testing.T) {
 	r.Contains(summary, "0xabc")
 	r.Contains(summary, "0x1111")
 	r.Contains(summary, "0x2222")
+}
+
+func TestResolverHTTPClientCheckRedirect(t *testing.T) {
+	r := require.New(t)
+	origInsecure := config.Insecure
+	config.Insecure = false
+	t.Cleanup(func() { config.Insecure = origInsecure })
+
+	client := resolverHTTPClient()
+	r.NotNil(client.CheckRedirect)
+
+	httpsReq, err := http.NewRequest(http.MethodGet, "https://resolver.example.com/did/0x1/permit", nil)
+	r.NoError(err)
+
+	// HTTPS -> HTTP downgrade to remote host must be blocked.
+	httpRemoteReq, err := http.NewRequest(http.MethodGet, "http://evil.example.com/permit", nil)
+	r.NoError(err)
+	err = client.CheckRedirect(httpRemoteReq, []*http.Request{httpsReq})
+	r.Error(err)
+	r.Contains(err.Error(), "refusing HTTPS to http redirect")
+
+	// HTTPS -> HTTP downgrade even to loopback must be blocked.
+	httpLoopbackReq, err := http.NewRequest(http.MethodGet, "http://127.0.0.1:8080/permit", nil)
+	r.NoError(err)
+	err = client.CheckRedirect(httpLoopbackReq, []*http.Request{httpsReq})
+	r.Error(err)
+	r.Contains(err.Error(), "refusing HTTPS to http redirect")
+
+	// Loopback HTTP -> non-loopback HTTP must be blocked by validateResolverEndpoint.
+	err = client.CheckRedirect(httpRemoteReq, []*http.Request{httpLoopbackReq})
+	r.Error(err)
+	r.Contains(err.Error(), "https://")
+
+	// HTTPS -> HTTPS within redirect limit is allowed.
+	httpsNextReq, err := http.NewRequest(http.MethodGet, "https://resolver2.example.com/permit", nil)
+	r.NoError(err)
+	r.NoError(client.CheckRedirect(httpsNextReq, []*http.Request{httpsReq}))
+
+	// Redirect count >= 10 must be rejected.
+	via := make([]*http.Request, _resolverMaxRedirects)
+	for i := range via {
+		via[i] = httpsReq
+	}
+	err = client.CheckRedirect(httpsNextReq, via)
+	r.Error(err)
+	r.Contains(err.Error(), "stopped after 10 redirects")
+
+	// End-to-end: loopback server redirecting to non-loopback HTTP is rejected by getPermit.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		http.Redirect(w, req, "http://evil.example.com/permit", http.StatusFound)
+	}))
+	defer srv.Close()
+	_, err = getPermit(srv.URL, "0x1234")
+	r.Error(err)
+	r.Contains(err.Error(), "https://")
+}
+
+func TestSignPermitDoesNotDecryptKeyBeforeConfirmation(t *testing.T) {
+	r := require.New(t)
+	origInsecure := config.Insecure
+	origNonInteractive := output.NonInteractive
+	origResolve := _resolveSignerAddress
+	origLoad := _loadPrivateKey
+	t.Cleanup(func() {
+		config.Insecure = origInsecure
+		output.NonInteractive = origNonInteractive
+		_resolveSignerAddress = origResolve
+		_loadPrivateKey = origLoad
+	})
+
+	config.Insecure = false
+	output.NonInteractive = true
+
+	validSep := hexutil.Encode(bytes.Repeat([]byte{0xaa}, 32))
+	validHash := hexutil.Encode(bytes.Repeat([]byte{0xbb}, 32))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(Permit{
+			Separator:  validSep,
+			PermitHash: validHash,
+		})
+	}))
+	defer srv.Close()
+
+	loadCalls := 0
+	_resolveSignerAddress = func() (string, error) {
+		return "0x1111111111111111111111111111111111111111", nil
+	}
+	_loadPrivateKey = func() (iotexcrypto.PrivateKey, *ecdsa.PrivateKey, string, error) {
+		loadCalls++
+		return nil, nil, "", errors.New("loadPrivateKey must not be called before confirmation")
+	}
+
+	// Non-interactive confirmation failure must happen before key decryption.
+	_, _, _, err := signPermit(srv.URL)
+	r.Error(err)
+	r.Contains(err.Error(), "use -y flag to skip confirmation")
+	var outErr output.ErrorMessage
+	r.True(errors.As(err, &outErr))
+	r.Equal(output.InputError, outErr.Code)
+	r.Zero(loadCalls)
+
+	// Invalid permit payload must also fail before key decryption.
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(Permit{
+			Separator:  "0x1234",
+			PermitHash: validHash,
+		})
+	}))
+	defer badSrv.Close()
+	_, _, _, err = signPermit(badSrv.URL)
+	r.Error(err)
+	r.Zero(loadCalls)
 }

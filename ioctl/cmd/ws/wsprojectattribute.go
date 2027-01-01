@@ -35,7 +35,7 @@ var (
 				projectAttrVal.Value().(string),
 			)
 			if err != nil {
-				return output.PrintError(err)
+				return handleCommandError(err)
 			}
 			output.PrintResult(output.JSONString(out))
 			return nil
@@ -122,7 +122,7 @@ func setAttribute(projectID *big.Int, key, val string) (any, error) {
 		[][32]byte{keysig},
 		[][]byte{[]byte(val)},
 	}, result); err != nil {
-		return nil, errors.Wrap(err, "failed to read contract")
+		return nil, handleCallError(err, "failed to call contract")
 	}
 	if _, err = result.Result(); err != nil {
 		return nil, err

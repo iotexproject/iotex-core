@@ -32,6 +32,35 @@ var AssumeYes bool
 // ErrUserCancelled is returned when the user declines a transaction confirmation prompt.
 var ErrUserCancelled = errors.New("transaction cancelled by user")
 
+// handleCallError preserves ErrUserCancelled and output.ErrorMessage codes
+// returned by ContractCaller.Call / CallAndRetrieveResult.
+func handleCallError(err error, msg string) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrUserCancelled) {
+		return ErrUserCancelled
+	}
+	var outErr output.ErrorMessage
+	if errors.As(err, &outErr) {
+		return output.NewError(0, msg, outErr)
+	}
+	return errors.Wrap(err, msg)
+}
+
+// handleCommandError exits cleanly (returning nil) when the user cancels a
+// confirmation prompt, and preserves output.ErrorMessage codes for PrintError.
+func handleCommandError(err error) error {
+	if err == nil || errors.Is(err, ErrUserCancelled) {
+		return nil
+	}
+	var outErr output.ErrorMessage
+	if errors.As(err, &outErr) {
+		return output.PrintError(outErr)
+	}
+	return output.PrintError(err)
+}
+
 func NewContractCaller(contractabi abi.ABI, contractaddress string) (*ContractCaller, error) {
 	caller := &ContractCaller{
 		abi:     contractabi,

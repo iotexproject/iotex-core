@@ -82,6 +82,77 @@ func TestSafeJoinPathSymlinkEscape(t *testing.T) {
 	_, err = safeJoinPath(sharedDir, "escape-dir/new-pwn.txt")
 	r.Error(err)
 	r.Contains(err.Error(), "escapes shared directory")
+
+	// Dangling symlink pointing to a non-existent file outside sharedDir must be rejected.
+	danglingOutsideFile := filepath.Join(outsideDir, "future-secret.txt")
+	danglingFileLink := filepath.Join(sharedDir, "dangling-file")
+	r.NoError(os.Symlink(danglingOutsideFile, danglingFileLink))
+	_, err = safeJoinPath(sharedDir, "dangling-file")
+	r.Error(err)
+	r.Contains(err.Error(), "escapes shared directory")
+
+	// Relative dangling symlink pointing to a non-existent directory outside sharedDir must be rejected.
+	danglingDirLink := filepath.Join(sharedDir, "dangling-dir")
+	r.NoError(os.Symlink(filepath.Join("..", "outside", "future-dir"), danglingDirLink))
+	_, err = safeJoinPath(sharedDir, "dangling-dir/sub/pwn.txt")
+	r.Error(err)
+	r.Contains(err.Error(), "escapes shared directory")
+
+	// Dangling symlink pointing inside sharedDir is allowed.
+	danglingInsideLink := filepath.Join(sharedDir, "dangling-inside")
+	r.NoError(os.Symlink("sub/allowed.sol", danglingInsideLink))
+	gotDanglingInside, err := safeJoinPath(sharedDir, "dangling-inside")
+	r.NoError(err)
+	r.Equal(filepath.Join(resolvedShared, "sub", "allowed.sol"), gotDanglingInside)
+
+	// Symlink loops (both direct and dangling) must fail cleanly without hanging.
+	loopA := filepath.Join(sharedDir, "loop-a")
+	loopB := filepath.Join(sharedDir, "loop-b")
+	r.NoError(os.Symlink("loop-b", loopA))
+	r.NoError(os.Symlink("loop-a", loopB))
+	_, err = safeJoinPath(sharedDir, "loop-a")
+	r.Error(err)
+
+	danglingLoop := filepath.Join(sharedDir, "dangling-loop")
+	r.NoError(os.Symlink(filepath.Join("missing", "..", "dangling-loop"), danglingLoop))
+	_, err = safeJoinPath(sharedDir, "dangling-loop")
+	r.Error(err)
+
+	// Long chain of dangling symlinks exceeding _maxSymlinkHops must hit hop limit.
+	for i := 0; i <= _maxSymlinkHops+1; i++ {
+		linkName := filepath.Join(sharedDir, "hop-"+string(rune('a'+i/26))+string(rune('a'+i%26)))
+		nextName := "hop-" + string(rune('a'+(i+1)/26)) + string(rune('a'+(i+1)%26))
+		r.NoError(os.Symlink(nextName, linkName))
+	}
+	_, err = safeJoinPath(sharedDir, "hop-aa")
+	r.Error(err)
+	r.Contains(err.Error(), "too many levels of symbolic links")
+}
+
+func TestRename(t *testing.T) {
+	r := require.New(t)
+	dir := t.TempDir()
+
+	// Existing file rename succeeds and sends true.
+	src := filepath.Join(dir, "old.sol")
+	dst := filepath.Join(dir, "new.sol")
+	r.NoError(os.WriteFile(src, []byte("contract A {}"), 0600))
+	c := make(chan bool, 1)
+	rename(src, dst, c)
+	r.True(<-c)
+	r.False(isExist(src))
+	r.True(isExist(dst))
+
+	// Non-existent source sends false.
+	c = make(chan bool, 1)
+	rename(filepath.Join(dir, "does-not-exist.sol"), filepath.Join(dir, "target.sol"), c)
+	r.False(<-c)
+
+	// Rename failure (non-existent destination directory) sends false.
+	c = make(chan bool, 1)
+	rename(dst, filepath.Join(dir, "missing-dir", "moved.sol"), c)
+	r.False(<-c)
+	r.True(isExist(dst))
 }
 
 func TestExtractPayloadHelpers(t *testing.T) {

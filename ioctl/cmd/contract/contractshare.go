@@ -119,10 +119,12 @@ func isExist(path string) bool {
 }
 
 func rename(oldPath string, newPath string, c chan bool) {
-	if isExist(oldPath) {
-		if err := os.Rename(oldPath, newPath); err != nil {
-			log.Println("Rename file failed: ", err)
-		}
+	if !isExist(oldPath) {
+		c <- false
+		return
+	}
+	if err := os.Rename(oldPath, newPath); err != nil {
+		log.Println("Rename file failed: ", err)
 		c <- false
 		return
 	}
@@ -395,9 +397,19 @@ func safeJoinPath(baseDir, userPath string) (string, error) {
 	return resolvedTarget, nil
 }
 
+const _maxSymlinkHops = 40
+
 // resolvePathWithSymlinks resolves symlinks for target if it exists, or for its
-// deepest existing ancestor when target (or intermediate dirs) do not yet exist.
+// deepest existing ancestor (including any dangling symlinks along the path)
+// when target or intermediate dirs do not yet exist.
 func resolvePathWithSymlinks(target string) (string, error) {
+	return resolvePathWithSymlinksDepth(target, 0)
+}
+
+func resolvePathWithSymlinksDepth(target string, depth int) (string, error) {
+	if depth > _maxSymlinkHops {
+		return "", fmt.Errorf("too many levels of symbolic links resolving %q", target)
+	}
 	if resolved, err := filepath.EvalSymlinks(target); err == nil {
 		return resolved, nil
 	} else if !os.IsNotExist(err) {
@@ -407,6 +419,21 @@ func resolvePathWithSymlinks(target string) (string, error) {
 	var tail []string
 	cur := target
 	for {
+		if fi, err := os.Lstat(cur); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+			linkTarget, err := os.Readlink(cur)
+			if err != nil {
+				return "", err
+			}
+			if !filepath.IsAbs(linkTarget) {
+				linkTarget = filepath.Join(filepath.Dir(cur), linkTarget)
+			}
+			next := linkTarget
+			for i := len(tail) - 1; i >= 0; i-- {
+				next = filepath.Join(next, tail[i])
+			}
+			return resolvePathWithSymlinksDepth(filepath.Clean(next), depth+1)
+		}
+
 		parent := filepath.Dir(cur)
 		if parent == cur {
 			return "", fmt.Errorf("cannot resolve ancestor for %q", target)

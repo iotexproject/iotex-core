@@ -20,7 +20,7 @@ var wsProverRegisterCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		out, err := registerProver()
 		if err != nil {
-			return output.PrintError(err)
+			return handleCommandError(err)
 		}
 		output.PrintResult(output.JSONString(out))
 		return nil
@@ -47,7 +47,7 @@ func registerProver() (any, error) {
 	value := new(contracts.W3bstreamProverTransfer)
 	result := NewContractResult(&proverStoreABI, eventOnProverRegistered, value)
 	if _, err = caller.CallAndRetrieveResult(funcProverRegister, nil, result); err != nil {
-		return nil, errors.Wrap(err, "failed to call contract")
+		return nil, handleCallError(err, "failed to call contract")
 	}
 
 	if _, err = result.Result(); err != nil {

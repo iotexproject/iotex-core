@@ -21,7 +21,7 @@ var wsProjectPauseCmd = &cobra.Command{
 		projectID := big.NewInt(int64(projectID.Value().(uint64)))
 		out, err := pauseProject(projectID)
 		if err != nil {
-			return output.PrintError(err)
+			return handleCommandError(err)
 		}
 		output.PrintResult(fmt.Sprintf("project %d paused", projectID))
 		output.PrintResult(output.JSONString(out))
@@ -39,7 +39,7 @@ var wsProjectResumeCmd = &cobra.Command{
 		projectID := big.NewInt(int64(projectID.Value().(uint64)))
 		out, err := resumeProject(projectID)
 		if err != nil {
-			return output.PrintError(err)
+			return handleCommandError(err)
 		}
 		output.PrintResult(fmt.Sprintf("project %d resumed", projectID))
 		output.PrintResult(output.JSONString(out))
@@ -67,7 +67,7 @@ func pauseProject(projectID *big.Int) (any, error) {
 	result := NewContractResult(&projectStoreABI, eventProjectPaused, nil)
 	_, err = caller.CallAndRetrieveResult(funcPauseProject, []any{projectID}, result)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to call contract")
+		return nil, handleCallError(err, "failed to call contract")
 	}
 	_, err = result.Result()
 	if err != nil {
@@ -85,7 +85,7 @@ func resumeProject(projectID *big.Int) (any, error) {
 	result := NewContractResult(&projectStoreABI, eventProjectResumed, nil)
 	_, err = caller.CallAndRetrieveResult(funcResumeProject, []any{projectID}, result)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to call contract")
+		return nil, handleCallError(err, "failed to call contract")
 	}
 	_, err = result.Result()
 	if err != nil {
