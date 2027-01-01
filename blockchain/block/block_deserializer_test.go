@@ -12,6 +12,9 @@ import (
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/iotexproject/iotex-core/v2/action"
@@ -164,6 +167,8 @@ func TestParallelBodyDecodeDeterministicError(t *testing.T) {
 func TestParallelBodyDecodeRecoversPanic(t *testing.T) {
 	r := require.New(t)
 	bd := &Deserializer{}
+	core, logs := observer.New(zapcore.ErrorLevel)
+	defer zap.ReplaceGlobals(zap.New(core))()
 
 	makeBody := func(n int) *iotextypes.BlockBody {
 		acts := make([]*iotextypes.Action, n)
@@ -175,7 +180,7 @@ func TestParallelBodyDecodeRecoversPanic(t *testing.T) {
 		return &iotextypes.BlockBody{Actions: acts}
 	}
 
-	// 1. Panic inside a parallel worker goroutine returns an error instead of crashing.
+	// 1. Panic inside a parallel worker goroutine returns an error and logs stack at Error level.
 	body := makeBody(32)
 	_, err := bd.fromBodyProtoWith(body, func(deser *action.Deserializer, actPb *iotextypes.Action) (*action.SealedEnvelope, error) {
 		if actPb.GetCore().GetNonce() == 20 {
@@ -185,6 +190,13 @@ func TestParallelBodyDecodeRecoversPanic(t *testing.T) {
 	})
 	r.Error(err)
 	r.ErrorContains(err, "panic deserializing action 20: boom-20")
+	entries := logs.TakeAll()
+	r.Len(entries, 1)
+	r.Equal(zapcore.ErrorLevel, entries[0].Level)
+	ctxMap := entries[0].ContextMap()
+	r.Equal(int64(20), ctxMap["index"])
+	r.Equal("boom-20", ctxMap["panic"])
+	r.Contains(ctxMap["stack"], "decodeActionSafe")
 
 	// 2. Earlier error (index 5) wins deterministically over later panic (index 20).
 	for iter := 0; iter < 50; iter++ {

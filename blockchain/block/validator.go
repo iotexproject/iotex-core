@@ -8,11 +8,15 @@ package block
 import (
 	"context"
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 
-	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/pkg/errors"
+	"go.uber.org/zap"
+
+	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/pkg/log"
 )
 
 // Validator is the interface of validator
@@ -56,6 +60,11 @@ func validateActionSafe(
 ) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
+			log.L().Error("recovered from panic while validating action",
+				zap.Int("index", idx),
+				zap.Any("panic", r),
+				zap.ByteString("stack", debug.Stack()),
+			)
 			err = errors.Errorf("panic validating action %d: %v", idx, r)
 		}
 	}()
