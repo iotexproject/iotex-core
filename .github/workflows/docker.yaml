@@ -45,15 +45,24 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
-  # Pull requests (and non-push manual runs) only compile-check linux/amd64
-  # without requesting packages: write permissions.
+  # Pull requests compile-check linux/amd64 and non-push manual runs compile-check
+  # both linux/amd64 and linux/arm64, without requesting packages: write permissions.
   build-check:
     if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.event.inputs.push_image != 'true')
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.platform == 'linux/arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ github.event_name == 'pull_request' && fromJSON('["linux/amd64"]') || fromJSON('["linux/amd64","linux/arm64"]') }}
     permissions:
       contents: read
 
     steps:
+      - name: Prepare
+        run: |
+          platform=${{ matrix.platform }}
+          echo "PLATFORM_PAIR=${platform//\//-}" >> $GITHUB_ENV
+
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
@@ -85,15 +94,15 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          platforms: linux/amd64
+          platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=false
           build-args: |
             PACKAGE_VERSION=${{ steps.package_info.outputs.PACKAGE_VERSION }}
             PACKAGE_COMMIT_ID=${{ steps.package_info.outputs.PACKAGE_COMMIT_ID }}
             GIT_STATUS=${{ steps.package_info.outputs.GIT_STATUS }}
-          cache-from: type=gha,scope=linux-amd64
-          cache-to: type=gha,mode=max,scope=linux-amd64
+          cache-from: type=gha,scope=${{ env.PLATFORM_PAIR }}
+          cache-to: type=gha,mode=max,scope=${{ env.PLATFORM_PAIR }}
 
   # Each platform builds natively on its own runner (no QEMU) and pushes an
   # untagged image by digest; the merge job then publishes the tagged

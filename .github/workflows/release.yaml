@@ -9,8 +9,24 @@ permissions:
   contents: write
 
 jobs:
+  create-release:
+    name: Create Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Ensure GitHub Release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes ""
+          fi
+
   build:
     name: Release
+    needs: create-release
     runs-on: ${{ matrix.os }}
     strategy:
       # Keep building the other platforms when one fails, so a single broken
@@ -80,17 +96,6 @@ jobs:
         run: |
           make ioctl
 
-      - name: Upload iotex-core binaries to release
-        if: startsWith(matrix.os, 'windows-latest') != true
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SERVER_ARTIFACT_NAME: ${{ matrix.server_artifact_name }}
-        run: |
-          mkdir -p ./release-assets
-          cp ./bin/server "./release-assets/${SERVER_ARTIFACT_NAME}"
-          gh release upload "${GITHUB_REF_NAME}" "./release-assets/${SERVER_ARTIFACT_NAME}" --clobber
-
       - name: Configure iotex-core GPG Linux/MacOS
         if: startsWith(matrix.os, 'windows-latest') != true
         shell: bash
@@ -104,7 +109,7 @@ jobs:
           printf '%s\n' "$GPG_SIGNING_KEY" | gpg --batch --import
           printf '%s\n' "$GPG_PASSPHRASE" | gpg --passphrase-fd 0 --pinentry-mode loopback --batch --yes -ab ./bin/server
 
-      - name: Upload iotex-core signature
+      - name: Upload iotex-core binary and signature
         if: startsWith(matrix.os, 'windows-latest') != true
         shell: bash
         env:
@@ -112,18 +117,12 @@ jobs:
           SERVER_ARTIFACT_NAME: ${{ matrix.server_artifact_name }}
         run: |
           mkdir -p ./release-assets
+          cp ./bin/server "./release-assets/${SERVER_ARTIFACT_NAME}"
           cp ./bin/server.asc "./release-assets/${SERVER_ARTIFACT_NAME}.asc"
-          gh release upload "${GITHUB_REF_NAME}" "./release-assets/${SERVER_ARTIFACT_NAME}.asc" --clobber
-
-      - name: Upload ioctl binaries to release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ARTIFACT_NAME: ${{ matrix.artifact_name }}
-        run: |
-          mkdir -p ./release-assets
-          cp ./bin/ioctl "./release-assets/${ARTIFACT_NAME}"
-          gh release upload "${GITHUB_REF_NAME}" "./release-assets/${ARTIFACT_NAME}" --clobber
+          gh release upload "${GITHUB_REF_NAME}" \
+            "./release-assets/${SERVER_ARTIFACT_NAME}" \
+            "./release-assets/${SERVER_ARTIFACT_NAME}.asc" \
+            --clobber
 
       - name: Configure ioctl GPG Linux/MacOS
         if: startsWith(matrix.os, 'windows-latest') != true
@@ -159,12 +158,16 @@ jobs:
             Remove-Item -Path $gnupgHome -Recurse -Force -ErrorAction SilentlyContinue
           }
 
-      - name: Upload ioctl signature
+      - name: Upload ioctl binary and signature
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ARTIFACT_NAME: ${{ matrix.artifact_name }}
         run: |
           mkdir -p ./release-assets
+          cp ./bin/ioctl "./release-assets/${ARTIFACT_NAME}"
           cp ./bin/ioctl.asc "./release-assets/${ARTIFACT_NAME}.asc"
-          gh release upload "${GITHUB_REF_NAME}" "./release-assets/${ARTIFACT_NAME}.asc" --clobber
+          gh release upload "${GITHUB_REF_NAME}" \
+            "./release-assets/${ARTIFACT_NAME}" \
+            "./release-assets/${ARTIFACT_NAME}.asc" \
+            --clobber
