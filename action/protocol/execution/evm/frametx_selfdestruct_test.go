@@ -7,6 +7,7 @@ package evm
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"math/big"
 	"testing"
@@ -15,9 +16,11 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/holiman/uint256"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-address/address"
+	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -221,4 +224,288 @@ func TestFrameTxSelfDestructToSelf(t *testing.T) {
 			}
 		})
 	}
+}
+
+func makeCreate2DeployInitcode(t *testing.T, runtime []byte) []byte {
+	t.Helper()
+	require.LessOrEqual(t, len(runtime), 255)
+	initcode := []byte{
+		byte(vm.PUSH1), byte(len(runtime)),
+		byte(vm.DUP1),
+		byte(vm.PUSH1), 0x0b,
+		byte(vm.PUSH1), 0x00,
+		byte(vm.CODECOPY),
+		byte(vm.PUSH1), 0x00,
+		byte(vm.RETURN),
+	}
+	return append(initcode, runtime...)
+}
+
+func makeCreate2FactoryBytecode(endowment uint64, salt common.Hash) []byte {
+	var valBuf [8]byte
+	binary.BigEndian.PutUint64(valBuf[:], endowment)
+	code := []byte{
+		byte(vm.CALLDATASIZE),
+		byte(vm.PUSH1), 0x00,
+		byte(vm.PUSH1), 0x00,
+		byte(vm.CALLDATACOPY),
+		byte(vm.PUSH32),
+	}
+	code = append(code, salt.Bytes()...)
+	code = append(code,
+		byte(vm.CALLDATASIZE),
+		byte(vm.PUSH1), 0x00,
+		byte(vm.PUSH8),
+	)
+	code = append(code, valBuf[:]...)
+	code = append(code,
+		byte(vm.CREATE2),
+		byte(vm.DUP1),
+		byte(vm.PUSH1), 0x00,
+		byte(vm.MSTORE),
+		byte(vm.ISZERO),
+		byte(vm.PUSH1), 0x00,
+	)
+	jumpDestIdx := len(code) - 1
+	code = append(code,
+		byte(vm.JUMPI),
+		byte(vm.PUSH1), 0x20,
+		byte(vm.PUSH1), 0x00,
+		byte(vm.RETURN),
+	)
+	code[jumpDestIdx] = byte(len(code))
+	code = append(code,
+		byte(vm.JUMPDEST),
+		byte(vm.PUSH1), 0x00,
+		byte(vm.PUSH1), 0x00,
+		byte(vm.REVERT),
+	)
+	return code
+}
+
+// TestFrameTxSelfDestructPreservesSender verifies through ExecuteFrameTx and
+// StateDBAdapter that SELFDESTRUCT on tx.sender created in the same FrameTx
+// moves its balance to the beneficiary without deleting tx.sender or resetting
+// its nonce, code, or storage, while newly created non-sender contracts still
+// self-destruct as usual under EIP-6780.
+func TestFrameTxSelfDestructPreservesSender(t *testing.T) {
+	const endowment = uint64(1_000)
+	factory := common.HexToAddress("0x0000000000000000000000000000000000081401")
+	paymaster := common.HexToAddress("0x0000000000000000000000000000000000081402")
+	beneficiary := common.HexToAddress("0x0000000000000000000000000000000000081403")
+	salt := common.HexToHash("0x01")
+	slot1 := common.BigToHash(big.NewInt(1))
+	wantStorage := common.BigToHash(big.NewInt(0x42))
+
+	makeStoreAndSelfDestruct := func(toSelf bool) []byte {
+		ops := []byte{
+			byte(vm.PUSH1), 0x42,
+			byte(vm.PUSH1), 0x01,
+			byte(vm.SSTORE),
+		}
+		if toSelf {
+			ops = append(ops, byte(vm.ADDRESS))
+		} else {
+			ops = append(ops, byte(vm.PUSH20))
+			ops = append(ops, beneficiary.Bytes()...)
+		}
+		return append(ops, byte(vm.SELFDESTRUCT))
+	}
+
+	makeCtx := func(g genesis.Genesis, height uint64, caller address.Address, ah hash.Hash256) context.Context {
+		ctx := genesis.WithGenesisContext(context.Background(), g)
+		ctx = protocol.WithBlockCtx(ctx, protocol.BlockCtx{
+			BlockHeight:    height,
+			BlockTimeStamp: time.Unix(1_800_000_000, 0),
+			Producer:       identityset.Address(1),
+			GasLimit:       50_000_000,
+			BaseFee:        big.NewInt(1),
+		})
+		ctx = protocol.WithBlockchainCtx(ctx, protocol.BlockchainCtx{
+			ChainID:      1,
+			EvmNetworkID: 4689,
+		})
+		ctx = protocol.WithActionCtx(ctx, protocol.ActionCtx{
+			Caller:     caller,
+			ActionHash: ah,
+			GasPrice:   big.NewInt(10),
+		})
+		return protocol.WithFeatureCtx(WithHelperCtx(ctx, HelperContext{
+			GetBlockHash: func(uint64) (hash.Hash256, error) { return hash.ZeroHash256, nil },
+		}))
+	}
+
+	for _, tc := range []struct {
+		name   string
+		toSelf bool
+	}{
+		{name: "beneficiary other", toSelf: false},
+		{name: "beneficiary self", toSelf: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := require.New(t)
+			g := genesis.TestDefault()
+			fork := g.YapBlockHeight + 10
+			g.AtlanticBlockHeight = fork
+
+			sm, err := initMockStateManager(gomock.NewController(t))
+			r.NoError(err)
+			sm.EXPECT().Height().Return(fork, nil).AnyTimes()
+
+			setupCtx := makeCtx(g, fork, identityset.Address(1), hash.Hash256{0x01})
+			deploy := func(a common.Address, code []byte, balance *big.Int) {
+				io, err := address.FromBytes(a.Bytes())
+				r.NoError(err)
+				if balance.Sign() > 0 {
+					acc, err := accountutil.LoadOrCreateAccount(sm, io)
+					r.NoError(err)
+					r.NoError(acc.AddBalance(balance))
+					r.NoError(accountutil.StoreAccount(sm, io, acc))
+				}
+				r.NoError(DeploySystemContracts(setupCtx, sm, []address.Address{io}, [][]byte{code}))
+			}
+
+			// Approve execution on empty calldata; store slot 1 and SELFDESTRUCT otherwise.
+			senderRuntime := []byte{
+				byte(vm.CALLDATASIZE),
+				byte(vm.PUSH1), 0x0c,
+				byte(vm.JUMPI),
+				byte(vm.PUSH1), byte(types.ApproveExecution),
+				byte(vm.PUSH1), 0x00,
+				byte(vm.PUSH1), 0x00,
+				byte(vm.APPROVE),
+				byte(vm.STOP),
+				byte(vm.JUMPDEST), // pc = 12 (0x0c)
+			}
+			senderRuntime = append(senderRuntime, makeStoreAndSelfDestruct(tc.toSelf)...)
+			senderInitcode := makeCreate2DeployInitcode(t, senderRuntime)
+			sender := crypto.CreateAddress2(factory, salt, crypto.Keccak256(senderInitcode))
+
+			paymasterCode := []byte{
+				byte(vm.PUSH1), byte(types.ApprovePayment),
+				byte(vm.PUSH1), 0x00,
+				byte(vm.PUSH1), 0x00,
+				byte(vm.APPROVE),
+			}
+			deploy(factory, makeCreate2FactoryBytecode(endowment, salt), new(big.Int).Mul(big.NewInt(100), big.NewInt(1e18)))
+			deploy(paymaster, paymasterCode, new(big.Int).Mul(big.NewInt(100), big.NewInt(1e18)))
+
+			senderIo, err := address.FromBytes(sender.Bytes())
+			r.NoError(err)
+			selp, err := action.NewFrameTxSealedEnvelope(1, 4689, types.NewTx(&types.FrameTx{
+				ChainID: uint256.NewInt(4689),
+				Nonce:   0,
+				Sender:  sender,
+				Fees: types.Fees{
+					MaxFee:               uint256.NewInt(1_000_000_000),
+					MaxPriorityFeePerGas: uint256.NewInt(1),
+				},
+				Frames: []types.Frame{
+					{Mode: types.ModeDefault, Target: &factory, GasLimits: types.Limits{Execution: 200_000}, Value: new(uint256.Int), Data: senderInitcode},
+					{Mode: types.ModeVerify, Flags: types.ApproveExecution, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int)},
+					{Mode: types.ModeVerify, Target: &paymaster, Flags: types.ApprovePayment, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int)},
+					{Mode: types.ModeSender, Target: &sender, GasLimits: types.Limits{Execution: 200_000}, Value: new(uint256.Int), Data: []byte{0x01}},
+				},
+			}))
+			r.NoError(err)
+			txHash, err := selp.Hash()
+			r.NoError(err)
+
+			rc, err := ExecuteFrameTx(makeCtx(g, fork, senderIo, txHash), sm, selp.Envelope)
+			r.NoError(err)
+			r.Equal(uint64(iotextypes.ReceiptStatus_Success), rc.Status)
+			r.Len(rc.FrameReceipts, 4)
+			for i, fr := range rc.FrameReceipts {
+				r.Equal(uint64(1), fr.Status, "frame %d status", i)
+			}
+
+			// Verify committed state through a fresh StateDBAdapter reading sm.
+			postDB, err := prepareStateDB(makeCtx(g, fork, senderIo, hash.Hash256{0x02}), sm)
+			r.NoError(err)
+			r.True(postDB.Exist(sender), "tx.sender must remain in state after SELFDESTRUCT")
+			r.Equal(uint64(2), postDB.GetNonce(sender), "tx.sender nonce must be preserved (CREATE2 + payment APPROVE)")
+			r.Equal(senderRuntime, postDB.GetCode(sender), "tx.sender code must be preserved")
+			r.Equal(wantStorage, postDB.GetState(sender, slot1), "tx.sender storage must be preserved")
+			if tc.toSelf {
+				r.Equal(endowment, postDB.GetBalance(sender).Uint64())
+			} else {
+				r.Equal(uint64(0), postDB.GetBalance(sender).Uint64())
+				r.Equal(endowment, postDB.GetBalance(beneficiary).Uint64())
+			}
+
+			// Nonce 0 must not be reusable after tx.sender survives SELFDESTRUCT.
+			_, err = ExecuteFrameTx(makeCtx(g, fork, senderIo, hash.Hash256{0x03}), sm, selp.Envelope)
+			r.Error(err, "replaying nonce 0 must fail because tx.sender nonce was not reset")
+		})
+	}
+
+	t.Run("non-sender new contract still deleted", func(t *testing.T) {
+		r := require.New(t)
+		g := genesis.TestDefault()
+		fork := g.YapBlockHeight + 10
+		g.AtlanticBlockHeight = fork
+
+		sm, err := initMockStateManager(gomock.NewController(t))
+		r.NoError(err)
+		sm.EXPECT().Height().Return(fork, nil).AnyTimes()
+
+		setupCtx := makeCtx(g, fork, identityset.Address(1), hash.Hash256{0x11})
+		deploy := func(a common.Address, code []byte, balance *big.Int) {
+			io, err := address.FromBytes(a.Bytes())
+			r.NoError(err)
+			if balance.Sign() > 0 {
+				acc, err := accountutil.LoadOrCreateAccount(sm, io)
+				r.NoError(err)
+				r.NoError(acc.AddBalance(balance))
+				r.NoError(accountutil.StoreAccount(sm, io, acc))
+			}
+			r.NoError(DeploySystemContracts(setupCtx, sm, []address.Address{io}, [][]byte{code}))
+		}
+
+		sender := common.HexToAddress("0x0000000000000000000000000000000000081499")
+		approveBoth := []byte{
+			byte(vm.PUSH1), byte(types.ApproveExecutionAndPayment),
+			byte(vm.PUSH1), 0x00,
+			byte(vm.PUSH1), 0x00,
+			byte(vm.APPROVE),
+		}
+		deploy(sender, approveBoth, new(big.Int).Mul(big.NewInt(100), big.NewInt(1e18)))
+		deploy(factory, makeCreate2FactoryBytecode(endowment, salt), new(big.Int).Mul(big.NewInt(100), big.NewInt(1e18)))
+
+		otherRuntime := makeStoreAndSelfDestruct(false)
+		otherInitcode := makeCreate2DeployInitcode(t, otherRuntime)
+		otherAddr := crypto.CreateAddress2(factory, salt, crypto.Keccak256(otherInitcode))
+
+		senderIo, err := address.FromBytes(sender.Bytes())
+		r.NoError(err)
+		senderAcc, err := accountutil.LoadOrCreateAccount(sm, senderIo)
+		r.NoError(err)
+		selp, err := action.NewFrameTxSealedEnvelope(1, 4689, types.NewTx(&types.FrameTx{
+			ChainID: uint256.NewInt(4689),
+			Nonce:   senderAcc.PendingNonceConsideringFreshAccount(),
+			Sender:  sender,
+			Fees: types.Fees{
+				MaxFee:               uint256.NewInt(1_000_000_000),
+				MaxPriorityFeePerGas: uint256.NewInt(1),
+			},
+			Frames: []types.Frame{
+				{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int)},
+				{Mode: types.ModeSender, Target: &factory, GasLimits: types.Limits{Execution: 200_000}, Value: new(uint256.Int), Data: otherInitcode},
+				{Mode: types.ModeSender, Target: &otherAddr, GasLimits: types.Limits{Execution: 200_000}, Value: new(uint256.Int)},
+			},
+		}))
+		r.NoError(err)
+		txHash, err := selp.Hash()
+		r.NoError(err)
+
+		rc, err := ExecuteFrameTx(makeCtx(g, fork, senderIo, txHash), sm, selp.Envelope)
+		r.NoError(err)
+		r.Equal(uint64(iotextypes.ReceiptStatus_Success), rc.Status)
+
+		postDB, err := prepareStateDB(makeCtx(g, fork, senderIo, hash.Hash256{0x12}), sm)
+		r.NoError(err)
+		r.False(postDB.Exist(otherAddr), "newly created non-sender contract must still be deleted")
+		r.Equal(endowment, postDB.GetBalance(beneficiary).Uint64())
+		r.True(postDB.Exist(sender))
+	})
 }
