@@ -18,6 +18,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
@@ -247,10 +248,20 @@ func TestChainServiceFrameTxAdmissionModes(t *testing.T) {
 		customSelf := n.deploySenders(1)[0]
 		customPayer := n.deployApprovers(1, types.ApprovePayment, big.NewInt(1e18))[0]
 
-		// Deploy official PQProofVerifierAdapter, EIP8141FrameOps, and IoTeXPQAccountFactory,
-		// then deploy a funded native IoTeXPQAccount via deploySingle.
+		// Deploy official PQProofVerifierAdapter, EIP8141FrameOps, IoTeXPQAccount singleton,
+		// and IoTeXPQAccountFactory, then deploy a funded native IoTeXPQAccount via deploySingle.
 		adapterAddr := n.deployContract(pq.MustDecodeHex(pq.PQProofVerifierAdapterBin), big.NewInt(0))
 		frameOpsAddr := n.deployContract(pq.MustDecodeHex(pq.EIP8141FrameOpsBin), big.NewInt(0))
+		accountABI := pq.IoTeXPQAccountABI()
+		singletonCtorArgs, err := accountABI.Pack("", adapterAddr, frameOpsAddr, struct {
+			AlgID  uint16 `abi:"algID"`
+			PubKey []byte `abi:"pubKey"`
+		}{}, struct {
+			AlgID  uint16 `abi:"algID"`
+			PubKey []byte `abi:"pubKey"`
+		}{}, false, uint64(0), []byte{}, []byte{})
+		r.NoError(err)
+		singletonAddr := n.deployContract(append(pq.MustDecodeHex(pq.IoTeXPQAccountBin), singletonCtorArgs...), big.NewInt(0))
 		factoryABI := pq.IoTeXPQAccountFactoryABI()
 		factoryArgs, err := factoryABI.Pack("", adapterAddr, frameOpsAddr)
 		r.NoError(err)
@@ -384,5 +395,90 @@ func TestChainServiceFrameTxAdmissionModes(t *testing.T) {
 		r.NotErrorIs(err, ErrFrameTxNotAcceptedByPool)
 		r.Zero(gas)
 		r.ErrorIs(n.cs.ActionPool().Add(context.Background(), sponsoredTx), action.ErrFrameTxPolicyRejected)
+
+		// Codeless EOA SET_DELEGATE via gossip broadcast validation, actpool, and mining:
+		// standalone and non-atomic SET_DELEGATE are rejected with ErrFrameTxPolicyRejected,
+		// while atomic SET_DELEGATE + initializeSingle succeeds and mines.
+		eoaKey, err := crypto.GenerateKey()
+		r.NoError(err)
+		eoaEth := crypto.PubkeyToAddress(eoaKey.PublicKey)
+		n.callContract(eoaEth, nil, new(big.Int).Mul(big.NewInt(10), big.NewInt(1e18)))
+		version, err = n.cs.FrameTxBroadcastState()
+		r.NoError(err)
+
+		eoaDeadline := n.cs.Blockchain().TipHeight() + 100
+		eoaDigest := csPQInitDigest(4689, eoaEth, csPQBundleHash(pqcrypto.AlgMLDSA65, mlPK), eoaDeadline)
+		eoaPoP, err := pqcrypto.Sign(pqcrypto.AlgMLDSA65, mlSK, eoaDigest.Bytes(), []byte("IoTeX-PQ-Init-v1"))
+		r.NoError(err)
+		eoaInitCD, err := accountABI.Pack("initializeSingle", uint16(pqcrypto.AlgMLDSA65), mlPK, eoaDeadline, eoaPoP)
+		r.NoError(err)
+		setDelData := append(append([]byte(nil), types.FrameTxSetDelegateSelector...), singletonAddr.Bytes()...)
+
+		signEOAUpgrade := func(bodyFrames ...types.Frame) *action.SealedEnvelope {
+			secpV := params.Secp256k1VerifierAddress
+			frames := []types.Frame{
+				{Mode: types.ModeProof, Target: &secpV, GasLimits: types.Limits{Execution: 20_000}, Value: new(uint256.Int), Data: make([]byte, 64+65)},
+				{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int)},
+			}
+			frames = append(frames, bodyFrames...)
+			uTx := &types.FrameTx{
+				ChainID: uint256.NewInt(4689),
+				Nonce:   n.nonce(eoaEth),
+				Sender:  eoaEth,
+				Fees: types.Fees{
+					MaxFee:               uint256.NewInt(5_000_000_000_000_000_000),
+					MaxPriorityFeePerGas: uint256.NewInt(1_000_000_000_000),
+				},
+				Frames: frames,
+			}
+			copy(uTx.Frames[0].Data[:32], types.AddressClaimKey(eoaEth).Bytes())
+			sigBytes, serr := crypto.Sign(uTx.SigHash().Bytes(), eoaKey)
+			r.NoError(serr)
+			uTx.Frames[0].Data[64] = sigBytes[64]
+			copy(uTx.Frames[0].Data[65:129], sigBytes[:64])
+			selp, serr := action.NewFrameTxSealedEnvelope(1, 4689, types.NewTx(uTx))
+			r.NoError(serr)
+			return selp
+		}
+
+		for name, badEOATx := range map[string]*action.SealedEnvelope{
+			"standalone_set_delegate": signEOAUpgrade(
+				types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelData},
+			),
+			"non_atomic_set_delegate_init": signEOAUpgrade(
+				types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelData},
+				types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 2_000_000}, Value: new(uint256.Int), Data: eoaInitCD},
+			),
+			"atomic_set_delegate_non_init_selector": signEOAUpgrade(
+				types.Frame{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelData},
+				types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 100_000}, Value: new(uint256.Int), Data: append([]byte{0xde, 0xad, 0xbe, 0xef}, make([]byte, 128)...)},
+			),
+		} {
+			gas, err = n.cs.ValidateFrameTxBroadcastAt(badEOATx, version)
+			r.ErrorIs(err, action.ErrFrameTxPolicyRejected, name)
+			r.NotErrorIs(err, ErrFrameTxNotAcceptedByPool, name)
+			r.Zero(gas, name)
+			r.ErrorIs(n.cs.ActionPool().Add(context.Background(), badEOATx), action.ErrFrameTxPolicyRejected, name)
+		}
+
+		atomicEOATx := signEOAUpgrade(
+			types.Frame{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelData},
+			types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 2_000_000}, Value: new(uint256.Int), Data: eoaInitCD},
+		)
+		gas, err = n.cs.ValidateFrameTxBroadcastAt(atomicEOATx, version)
+		r.NoError(err)
+		r.Positive(gas)
+		r.NoError(n.cs.ActionPool().Add(context.Background(), atomicEOATx))
+		upgradeBlk := n.mintAfter(2500 * time.Millisecond)
+		upgradeHash, err := atomicEOATx.Hash()
+		r.NoError(err)
+		var upgradeMined bool
+		for _, rc := range upgradeBlk.Receipts {
+			if rc.ActionHash == upgradeHash {
+				r.Equal(uint64(iotextypes.ReceiptStatus_Success), rc.Status)
+				upgradeMined = true
+			}
+		}
+		r.True(upgradeMined, "atomic codeless-EOA SET_DELEGATE + initializeSingle must mine in official mode")
 	})
 }

@@ -36,8 +36,8 @@ const (
 	// FrameTxAdmissionModeOfficial accepts only self-paid FrameTxs whose
 	// executed VERIFY code matches the canonical IoTeXPQAccount runtime code
 	// (including EIP-7702 0xef0100 and EIP-7851 0xef0101 delegations, direct
-	// IoTeXPQAccount deployments, and atomic codeless-EOA SET_DELEGATE
-	// upgrades to an official IoTeXPQAccount).
+	// IoTeXPQAccount deployments, and atomic codeless-EOA SET_DELEGATE +
+	// initialization upgrades to an official IoTeXPQAccount).
 	FrameTxAdmissionModeOfficial FrameTxAdmissionMode = "official"
 	// FrameTxAdmissionModeOff disables FrameTx admission, relay, and local
 	// block production on this node.
@@ -47,7 +47,49 @@ const (
 var (
 	canonicalProofVerifierAddr = common.HexToAddress(pq.PQProofVerifierAdapterAddr)
 	canonicalFrameOpsAddr      = common.HexToAddress(pq.EIP8141FrameOpsAddr)
+	officialAccountInitMethods = buildOfficialAccountInitMethods()
 )
+
+type officialInitMethodSpec struct {
+	selector   [4]byte
+	minDataLen int // 4-byte selector + 32-byte ABI head word per argument
+}
+
+func buildOfficialAccountInitMethods() []officialInitMethodSpec {
+	accountABI := pq.IoTeXPQAccountABI()
+	names := []string{
+		"initializeSingle",
+		"initializeHybrid",
+		"initializeSingleAndLock",
+		"initializeHybridAndLock",
+	}
+	specs := make([]officialInitMethodSpec, 0, len(names))
+	for _, name := range names {
+		method, ok := accountABI.Methods[name]
+		if !ok || len(method.ID) != 4 {
+			panic("evm: missing official IoTeXPQAccount init method " + name)
+		}
+		var sel [4]byte
+		copy(sel[:], method.ID)
+		specs = append(specs, officialInitMethodSpec{
+			selector:   sel,
+			minDataLen: 4 + len(method.Inputs)*32,
+		})
+	}
+	return specs
+}
+
+func isOfficialAccountInitCall(data []byte) bool {
+	if len(data) <= 4 {
+		return false
+	}
+	for _, spec := range officialAccountInitMethods {
+		if bytes.Equal(data[:4], spec.selector[:]) {
+			return len(data) >= spec.minDataLen
+		}
+	}
+	return false
+}
 
 // ParseFrameTxAdmissionMode normalizes and validates a configured
 // frameTxAdmissionMode string. An empty value defaults to "all".
@@ -326,9 +368,10 @@ func checkOfficialFrameTxPolicyWithReader(
 	}
 
 	// Codeless EOA: reject general FrameTxs, permitting only an atomic self-paid
-	// EIP-7851 SET_DELEGATE upgrade whose delegate target is an official
-	// IoTeXPQAccount (verified via protocol 0x81a1 + default EOA VERIFY code,
-	// executing no user EVM bytecode during VERIFY).
+	// EIP-7851 SET_DELEGATE + IoTeXPQAccount initialization upgrade whose
+	// delegate target is an official IoTeXPQAccount (verified via protocol
+	// 0x81a1 + default EOA VERIFY code, executing no user EVM bytecode during
+	// VERIFY).
 	if len(senderCode) == 0 {
 		delegate, ok := extractOfficialSetDelegateUpgradeTarget(ftx)
 		if !ok {
@@ -389,12 +432,20 @@ func checkOfficialFrameTxPolicyWithReader(
 }
 
 // extractOfficialSetDelegateUpgradeTarget recognizes a self-paid codeless-EOA
-// atomic EIP-7851 upgrade FrameTx:
+// atomic EIP-7851 upgrade FrameTx (IIP-64 §4.2, §5.1):
 //   - At least one ModeProof frame, and every ModeProof targets 0x81a1 (secp256k1).
 //   - Every ModeVerify frame has empty data (protocol default EOA verification).
-//   - The first non-prefix frame is ModeSender targeting ftx.Sender with
-//     FrameTxSetDelegateSelector || delegate20 (24 bytes), where delegate20 is
-//     non-zero and distinct from ftx.Sender.
+//   - All body frames form a single EIP-8141 atomic batch (AtomicBatchFlag on
+//     every body frame except the final frame, whose Flags must be 0), with at
+//     least two body frames.
+//   - The first body frame is ModeSender targeting ftx.Sender with zero value
+//     and FrameTxSetDelegateSelector || delegate20 (24 bytes), where delegate20
+//     is non-zero and distinct from ftx.Sender.
+//   - At least one subsequent ModeSender frame in the same atomic batch targets
+//     ftx.Sender with zero value and calls one of IoTeXPQAccount's self-callable
+//     initialization entry points (initializeSingle, initializeHybrid,
+//     initializeSingleAndLock, or initializeHybridAndLock) with ABI arguments so
+//     any initialization failure rolls back SET_DELEGATE atomically.
 func extractOfficialSetDelegateUpgradeTarget(ftx *types.FrameTx) (common.Address, bool) {
 	proofCount := 0
 	prefixEnd := 0
@@ -417,18 +468,45 @@ func extractOfficialSetDelegateUpgradeTarget(ftx *types.FrameTx) (common.Address
 		}
 	}
 checkBody:
-	if proofCount == 0 || prefixEnd >= len(ftx.Frames) {
+	if proofCount == 0 || prefixEnd+1 >= len(ftx.Frames) {
 		return common.Address{}, false
 	}
 	firstBody := &ftx.Frames[prefixEnd]
 	if firstBody.Mode != types.ModeSender ||
+		firstBody.Flags != types.AtomicBatchFlag ||
 		firstBody.ResolvedTarget(ftx.Sender) != ftx.Sender ||
+		(firstBody.Value != nil && !firstBody.Value.IsZero()) ||
 		len(firstBody.Data) != types.FrameTxSetDelegateDataLength ||
 		!bytes.HasPrefix(firstBody.Data, types.FrameTxSetDelegateSelector) {
 		return common.Address{}, false
 	}
 	delegate := common.BytesToAddress(firstBody.Data[len(types.FrameTxSetDelegateSelector):])
 	if delegate == (common.Address{}) || delegate == ftx.Sender {
+		return common.Address{}, false
+	}
+
+	lastIdx := len(ftx.Frames) - 1
+	hasOfficialInit := false
+	for i := prefixEnd + 1; i <= lastIdx; i++ {
+		f := &ftx.Frames[i]
+		if f.Mode != types.ModeSender && f.Mode != types.ModeDefault {
+			return common.Address{}, false
+		}
+		if i < lastIdx {
+			if f.Flags != types.AtomicBatchFlag {
+				return common.Address{}, false
+			}
+		} else if f.Flags != 0 {
+			return common.Address{}, false
+		}
+		if f.Mode == types.ModeSender &&
+			f.ResolvedTarget(ftx.Sender) == ftx.Sender &&
+			(f.Value == nil || f.Value.IsZero()) &&
+			isOfficialAccountInitCall(f.Data) {
+			hasOfficialInit = true
+		}
+	}
+	if !hasOfficialInit {
 		return common.Address{}, false
 	}
 	return delegate, true

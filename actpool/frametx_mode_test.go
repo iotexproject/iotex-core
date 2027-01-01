@@ -14,6 +14,8 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/params"
+	"github.com/holiman/uint256"
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -53,6 +55,8 @@ func TestFrameTxAdmissionModeActPool(t *testing.T) {
 	payerIo := identityset.Address(5)
 	payerEth := common.BytesToAddress(payerIo.Bytes())
 	transferSenderIo := identityset.Address(6)
+	codelessEOAIo := identityset.Address(7)
+	codelessEOAEth := common.BytesToAddress(codelessEOAIo.Bytes())
 
 	directCode := pq.IoTeXPQAccountRuntimeCodeWithImmutables(
 		directEth,
@@ -88,6 +92,7 @@ func TestFrameTxAdmissionModeActPool(t *testing.T) {
 			customEth:    big.NewInt(1e18),
 			payerEth:     big.NewInt(1e18),
 			common.BytesToAddress(transferSenderIo.Bytes()): big.NewInt(1e18),
+			codelessEOAEth: big.NewInt(1e18),
 		}
 
 		sf.EXPECT().State(gomock.Any(), gomock.Any()).DoAndReturn(func(s any, opts ...protocol.StateOption) (uint64, error) {
@@ -218,6 +223,71 @@ func TestFrameTxAdmissionModeActPool(t *testing.T) {
 			r.ErrorIs(ap.CheckFrameTxReplacement(selp), action.ErrFrameTxPolicyRejected)
 		}
 		r.Equal(callsBefore, eval.calls)
+
+		// Codeless EOA SET_DELEGATE in official mode requires atomic IoTeXPQAccount initialization.
+		accountABI := pq.IoTeXPQAccountABI()
+		singleInitCD, err := accountABI.Pack("initializeSingle", uint16(0x0002), make([]byte, 32), uint64(100), make([]byte, 64))
+		r.NoError(err)
+		hybridInitCD, err := accountABI.Pack("initializeHybrid", uint16(0x0002), make([]byte, 32), uint16(0x0012), make([]byte, 48), true, uint64(100), make([]byte, 64), make([]byte, 64))
+		r.NoError(err)
+		setDelData := append(append([]byte(nil), types.FrameTxSetDelegateSelector...), singletonAddr.Bytes()...)
+		buildEOAUpgradeTx := func(nonce uint64, bodyFrames ...types.Frame) *action.SealedEnvelope {
+			secpV := params.Secp256k1VerifierAddress
+			proofData := make([]byte, 64+65)
+			copy(proofData[:32], types.AddressClaimKey(codelessEOAEth).Bytes())
+			frames := []types.Frame{
+				{Mode: types.ModeProof, Target: &secpV, GasLimits: types.Limits{Execution: 20_000}, Value: new(uint256.Int), Data: proofData},
+				{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int)},
+			}
+			frames = append(frames, bodyFrames...)
+			ethTx := types.NewTx(&types.FrameTx{
+				ChainID: uint256.NewInt(4689),
+				Nonce:   nonce,
+				Sender:  codelessEOAEth,
+				Fees: types.Fees{
+					MaxFee:               uint256.NewInt(1_000_000_000_000_000),
+					MaxPriorityFeePerGas: uint256.NewInt(1),
+				},
+				Frames: frames,
+			})
+			selp, serr := action.NewFrameTxSealedEnvelope(1, 4689, ethTx)
+			r.NoError(serr)
+			return selp
+		}
+
+		eval.payer = codelessEOAIo
+		eoaNonce, err := ap.GetPendingNonce(codelessEOAIo.String())
+		r.NoError(err)
+		for name, badUpgrade := range map[string]*action.SealedEnvelope{
+			"standalone_set_delegate": buildEOAUpgradeTx(eoaNonce,
+				types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelData},
+			),
+			"non_atomic_set_delegate_init": buildEOAUpgradeTx(eoaNonce,
+				types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelData},
+				types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 2_000_000}, Value: new(uint256.Int), Data: singleInitCD},
+			),
+			"atomic_set_delegate_non_init_selector": buildEOAUpgradeTx(eoaNonce,
+				types.Frame{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelData},
+				types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 100_000}, Value: new(uint256.Int), Data: append([]byte{0xde, 0xad, 0xbe, 0xef}, make([]byte, 128)...)},
+			),
+		} {
+			r.ErrorIs(ap.Add(ctx, badUpgrade), action.ErrFrameTxPolicyRejected, name)
+			r.ErrorIs(ap.CheckFrameTxAcceptable(ctx, badUpgrade, codelessEOAIo, big.NewInt(1_000_000)), action.ErrFrameTxPolicyRejected, name)
+		}
+		r.Equal(callsBefore, eval.calls, "rejected codeless-EOA upgrades must fail before evaluator")
+
+		atomicSingleUpgrade := buildEOAUpgradeTx(eoaNonce,
+			types.Frame{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelData},
+			types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 2_000_000}, Value: new(uint256.Int), Data: singleInitCD},
+		)
+		r.NoError(ap.CheckFrameTxAcceptable(ctx, atomicSingleUpgrade, codelessEOAIo, big.NewInt(1_000_000)))
+		r.NoError(ap.Add(ctx, atomicSingleUpgrade))
+
+		atomicHybridUpgrade := buildEOAUpgradeTx(eoaNonce+1,
+			types.Frame{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelData},
+			types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 3_000_000}, Value: new(uint256.Int), Data: hybridInitCD},
+		)
+		r.NoError(ap.CheckFrameTxAcceptable(ctx, atomicHybridUpgrade, codelessEOAIo, big.NewInt(1_000_000)))
 
 		// Consensus Validate remains untouched for custom & sponsored FrameTxs.
 		r.NoError(ap.Validate(ctx, customTx))

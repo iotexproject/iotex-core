@@ -7,6 +7,7 @@ package factory
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"encoding/binary"
 	"math/big"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-address/address"
@@ -165,6 +167,18 @@ func TestMintFrameTxAdmissionModes(t *testing.T) {
 	bobEth := common.HexToAddress("0x000000000000000000000000000000000000b0b8")
 	transferSenderIo := identityset.Address(28)
 	transferSenderEth := common.BytesToAddress(transferSenderIo.Bytes())
+	eoaAtomicKey, err := crypto.GenerateKey()
+	r.NoError(err)
+	eoaAtomicEth := crypto.PubkeyToAddress(eoaAtomicKey.PublicKey)
+	eoaStandaloneKey, err := crypto.GenerateKey()
+	r.NoError(err)
+	eoaStandaloneEth := crypto.PubkeyToAddress(eoaStandaloneKey.PublicKey)
+	eoaNonAtomicKey, err := crypto.GenerateKey()
+	r.NoError(err)
+	eoaNonAtomicEth := crypto.PubkeyToAddress(eoaNonAtomicKey.PublicKey)
+	eoaBadSelKey, err := crypto.GenerateKey()
+	r.NoError(err)
+	eoaBadSelEth := crypto.PubkeyToAddress(eoaBadSelKey.PublicKey)
 
 	directCode := pq.IoTeXPQAccountRuntimeCodeWithImmutables(
 		directEth,
@@ -203,6 +217,10 @@ func TestMintFrameTxAdmissionModes(t *testing.T) {
 		{addr: customExecEth, code: approveCode(types.ApproveExecution), bal: bal100},
 		{addr: customPayerEth, code: approveCode(types.ApprovePayment), bal: bal100},
 		{addr: transferSenderEth, bal: bal100},
+		{addr: eoaAtomicEth, bal: bal100},
+		{addr: eoaStandaloneEth, bal: bal100},
+		{addr: eoaNonAtomicEth, bal: bal100},
+		{addr: eoaBadSelEth, bal: bal100},
 	}
 	initAccounts := []common.Address{deleg7702Eth, deleg7851Eth, directEth, mutatingEth}
 	initCalldata := make([][]byte, len(initAccounts))
@@ -496,6 +514,44 @@ func TestMintFrameTxAdmissionModes(t *testing.T) {
 		return selp
 	}
 
+	makeEOAUpgradeTx := func(key *ecdsa.PrivateKey, nonce uint64, bodyFrames ...types.Frame) *action.SealedEnvelope {
+		sender := crypto.PubkeyToAddress(key.PublicKey)
+		secpV := params.Secp256k1VerifierAddress
+		frames := []types.Frame{
+			{Mode: types.ModeProof, Target: &secpV, GasLimits: types.Limits{Execution: 20_000}, Value: new(uint256.Int), Data: make([]byte, 64+65)},
+			{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int)},
+		}
+		frames = append(frames, bodyFrames...)
+		ftx := &types.FrameTx{
+			ChainID: uint256.NewInt(4689),
+			Nonce:   nonce,
+			Sender:  sender,
+			Fees: types.Fees{
+				MaxFee:               uint256.NewInt(5_000_000_000_000_000_000),
+				MaxPriorityFeePerGas: uint256.NewInt(1_000_000_000_000),
+			},
+			Frames: frames,
+		}
+		copy(ftx.Frames[0].Data[:32], types.AddressClaimKey(sender).Bytes())
+		sigBytes, serr := crypto.Sign(ftx.SigHash().Bytes(), key)
+		r.NoError(serr)
+		ftx.Frames[0].Data[64] = sigBytes[64]
+		copy(ftx.Frames[0].Data[65:129], sigBytes[:64])
+		selp, serr := action.NewFrameTxSealedEnvelope(1, 4689, types.NewTx(ftx))
+		r.NoError(serr)
+		return selp
+	}
+
+	makeEOAInitCalldata := func(acct common.Address) []byte {
+		deadline := uint64(500)
+		digest := factPQInitDigest(4689, acct, factPQBundleHash(pqcrypto.AlgMLDSA65, mlPK), deadline)
+		pop, serr := pqcrypto.Sign(pqcrypto.AlgMLDSA65, mlSK, digest.Bytes(), []byte("IoTeX-PQ-Init-v1"))
+		r.NoError(serr)
+		cd, serr := accountABI.Pack("initializeSingle", uint16(pqcrypto.AlgMLDSA65), mlPK, deadline, pop)
+		r.NoError(serr)
+		return cd
+	}
+
 	receiptSet := func(blk *block.Block) map[hash.Hash256]*action.Receipt {
 		m := make(map[hash.Hash256]*action.Receipt, len(blk.Receipts))
 		for _, rc := range blk.Receipts {
@@ -623,8 +679,26 @@ func TestMintFrameTxAdmissionModes(t *testing.T) {
 		txOfficialSenderSponsored := makeOfficialSenderSponsoredTx(deleg7702Eth, customPayerEth, acctNonce(officialSF, deleg7702Eth)+1)
 		txCustomSponsored := makeCustomTx(customExecEth, acctNonce(officialSF, customExecEth), &customPayerEth)
 
+		setDelData := append(append([]byte(nil), types.FrameTxSetDelegateSelector...), singletonAddr.Bytes()...)
+		txEOAAtomicUpgrade := makeEOAUpgradeTx(eoaAtomicKey, acctNonce(officialSF, eoaAtomicEth),
+			types.Frame{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelData},
+			types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 2_000_000}, Value: new(uint256.Int), Data: makeEOAInitCalldata(eoaAtomicEth)},
+		)
+		txEOAStandaloneUpgrade := makeEOAUpgradeTx(eoaStandaloneKey, acctNonce(officialSF, eoaStandaloneEth),
+			types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelData},
+		)
+		txEOANonAtomicUpgrade := makeEOAUpgradeTx(eoaNonAtomicKey, acctNonce(officialSF, eoaNonAtomicEth),
+			types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelData},
+			types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 2_000_000}, Value: new(uint256.Int), Data: makeEOAInitCalldata(eoaNonAtomicEth)},
+		)
+		txEOABadSelUpgrade := makeEOAUpgradeTx(eoaBadSelKey, acctNonce(officialSF, eoaBadSelEth),
+			types.Frame{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelData},
+			types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 100_000}, Value: new(uint256.Int), Data: append([]byte{0xde, 0xad, 0xbe, 0xef}, make([]byte, 128)...)},
+		)
+
 		for _, selp := range []*action.SealedEnvelope{
 			tx7702, tx7851, txDirect, txMutated, txCustom, txOfficialSenderSponsored, txCustomSponsored,
+			txEOAAtomicUpgrade, txEOAStandaloneUpgrade, txEOANonAtomicUpgrade, txEOABadSelUpgrade,
 		} {
 			r.NoError(ap.Add(context.Background(), selp))
 		}
@@ -652,9 +726,12 @@ func TestMintFrameTxAdmissionModes(t *testing.T) {
 		r.NoError(customBundle.Add(customBundleTx))
 		officialBundle := action.NewBundle()
 		r.NoError(officialBundle.Add(tx7851))
+		standaloneBundle := action.NewBundle()
+		r.NoError(standaloneBundle.Add(txEOAStandaloneUpgrade))
 		wsCheckOff, err := officialSF.(*stateDB).newWorkingSet(nextBlockCtx(officialSF, officialTip), officialTip.Height+1)
 		r.NoError(err)
 		r.True(wsCheckOff.bundleFrameTxPolicyRejected(nextBlockCtx(officialSF, officialTip), customBundle))
+		r.True(wsCheckOff.bundleFrameTxPolicyRejected(nextBlockCtx(officialSF, officialTip), standaloneBundle))
 		r.False(wsCheckOff.bundleFrameTxPolicyRejected(nextBlockCtx(officialSF, officialTip), officialBundle))
 		wsCheckOff.Close()
 
@@ -671,11 +748,16 @@ func TestMintFrameTxAdmissionModes(t *testing.T) {
 		hCustom, _ := txCustom.Hash()
 		hOffSponsored, _ := txOfficialSenderSponsored.Hash()
 		hCustomSponsored, _ := txCustomSponsored.Hash()
+		hEOAAtomic, _ := txEOAAtomicUpgrade.Hash()
+		hEOAStandalone, _ := txEOAStandaloneUpgrade.Hash()
+		hEOANonAtomic, _ := txEOANonAtomicUpgrade.Hash()
+		hEOABadSel, _ := txEOABadSelUpgrade.Hash()
 
 		for name, h := range map[string]hash.Hash256{
-			"eip7702": h7702,
-			"eip7851": h7851,
-			"direct":  hDirect,
+			"eip7702":            h7702,
+			"eip7851":            h7851,
+			"direct":             hDirect,
+			"eoa_atomic_upgrade": hEOAAtomic,
 		} {
 			rc, ok := recs[h]
 			r.True(ok, "official %s FrameTx must be mined in official mode", name)
@@ -685,6 +767,9 @@ func TestMintFrameTxAdmissionModes(t *testing.T) {
 		r.NotContains(recs, hCustom, "pre-seeded custom VERIFY FrameTx must be skipped")
 		r.NotContains(recs, hOffSponsored, "third-party paymaster FrameTx with official sender must be skipped")
 		r.NotContains(recs, hCustomSponsored, "third-party paymaster FrameTx with custom sender must be skipped")
+		r.NotContains(recs, hEOAStandalone, "standalone SET_DELEGATE without initialization must be skipped at local Mint")
+		r.NotContains(recs, hEOANonAtomic, "non-atomic SET_DELEGATE + initializeSingle must be skipped at local Mint")
+		r.NotContains(recs, hEOABadSel, "atomic SET_DELEGATE + non-init selector must be skipped at local Mint")
 
 		// Consensus Validate on a fresh official-mode StateDB MUST still accept a block
 		// containing custom & sponsored FrameTxs produced by an "all"-mode proposer!

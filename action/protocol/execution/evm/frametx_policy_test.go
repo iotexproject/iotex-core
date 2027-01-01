@@ -7,6 +7,7 @@ package evm
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"math/big"
 	"sync/atomic"
 	"testing"
@@ -20,6 +21,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-address/address"
+	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -285,7 +287,8 @@ func TestFrameTxAdmissionPolicyModes(t *testing.T) {
 		return selp
 	}
 
-	signEOAFrameTx := func(bodyFrames ...types.Frame) *action.SealedEnvelope {
+	signEOAFrameTxWithKey := func(key *ecdsa.PrivateKey, bodyFrames ...types.Frame) *action.SealedEnvelope {
+		sender := crypto.PubkeyToAddress(key.PublicKey)
 		secpV := params.Secp256k1VerifierAddress
 		frames := []types.Frame{
 			{Mode: types.ModeProof, Target: &secpV, GasLimits: types.Limits{Execution: 20_000}, Value: new(uint256.Int), Data: make([]byte, 64+65)},
@@ -295,18 +298,55 @@ func TestFrameTxAdmissionPolicyModes(t *testing.T) {
 		ftx := &types.FrameTx{
 			ChainID: uint256.NewInt(evmChainID),
 			Nonce:   0,
-			Sender:  eoaEth,
+			Sender:  sender,
 			Fees:    types.Fees{MaxFee: uint256.NewInt(500_000_000), MaxPriorityFeePerGas: uint256.NewInt(2)},
 			Frames:  frames,
 		}
-		copy(ftx.Frames[0].Data[:32], types.AddressClaimKey(eoaEth).Bytes())
-		sig, serr := crypto.Sign(ftx.SigHash().Bytes(), eoaKey)
+		copy(ftx.Frames[0].Data[:32], types.AddressClaimKey(sender).Bytes())
+		sig, serr := crypto.Sign(ftx.SigHash().Bytes(), key)
 		r.NoError(serr)
 		ftx.Frames[0].Data[64] = sig[64]
 		copy(ftx.Frames[0].Data[65:129], sig[:64])
 		selp, serr := action.NewFrameTxSealedEnvelope(1, uint32(evmChainID), types.NewTx(ftx))
 		r.NoError(serr)
 		return selp
+	}
+	signEOAFrameTx := func(bodyFrames ...types.Frame) *action.SealedEnvelope {
+		return signEOAFrameTxWithKey(eoaKey, bodyFrames...)
+	}
+
+	slhPK, slhSK, err := pqcrypto.GenerateKey(pqcrypto.AlgSLHDSASHA2192s, nil)
+	r.NoError(err)
+
+	packSingleInit := func(method string, acct common.Address) []byte {
+		deadline := fork + 100
+		bHash := pqBundleHash(pqcrypto.AlgMLDSA65, mlPK, 0, nil)
+		digest := pqInitDigest(evmChainID, acct, bHash, false, 0, deadline)
+		pop, serr := pqcrypto.Sign(pqcrypto.AlgMLDSA65, mlSK, digest.Bytes(), []byte("IoTeX-PQ-Init-v1"))
+		r.NoError(serr)
+		cd, serr := accountABI.Pack(method, uint16(pqcrypto.AlgMLDSA65), mlPK, deadline, pop)
+		r.NoError(serr)
+		return cd
+	}
+	packHybridInit := func(method string, acct common.Address, lockHybrid bool) []byte {
+		deadline := fork + 100
+		bHash := pqBundleHash(pqcrypto.AlgMLDSA65, mlPK, pqcrypto.AlgSLHDSASHA2192s, slhPK)
+		digest := pqInitDigest(evmChainID, acct, bHash, lockHybrid, 0, deadline)
+		pop1, serr := pqcrypto.Sign(pqcrypto.AlgMLDSA65, mlSK, digest.Bytes(), []byte("IoTeX-PQ-Init-v1"))
+		r.NoError(serr)
+		pop2, serr := pqcrypto.Sign(pqcrypto.AlgSLHDSASHA2192s, slhSK, digest.Bytes(), []byte("IoTeX-PQ-Init-v1"))
+		r.NoError(serr)
+		cd, serr := accountABI.Pack(
+			method,
+			uint16(pqcrypto.AlgMLDSA65), mlPK,
+			uint16(pqcrypto.AlgSLHDSASHA2192s), slhPK,
+			lockHybrid, deadline, pop1, pop2,
+		)
+		r.NoError(serr)
+		return cd
+	}
+	setDelegateDataFor := func(target common.Address) []byte {
+		return append(append([]byte(nil), types.FrameTxSetDelegateSelector...), target.Bytes()...)
 	}
 
 	makeCustomTx := func(sender common.Address, nonce uint64, payer *common.Address) *action.SealedEnvelope {
@@ -419,20 +459,80 @@ func TestFrameTxAdmissionPolicyModes(t *testing.T) {
 		types.Frame{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment, GasLimits: types.Limits{Execution: 100_000}, Value: new(uint256.Int), Data: validateCall},
 	)
 
-	// Codeless EOA FrameTxs: plain (rejected), SET_DELEGATE to official (accepted), SET_DELEGATE to custom (rejected).
+	// Codeless EOA FrameTxs:
+	// - plain transfer (rejected)
+	// - standalone SET_DELEGATE without initialization (rejected)
+	// - non-atomic SET_DELEGATE + initializeSingle (rejected)
+	// - atomic SET_DELEGATE + initializeSingle to official IoTeXPQAccount (accepted)
+	// - atomic SET_DELEGATE + initializeSingle to custom contract (rejected)
 	plainEOATx := signEOAFrameTx(types.Frame{Mode: types.ModeSender, Target: &bobEth, GasLimits: types.Limits{Execution: 21_000}, Value: uint256.NewInt(1)})
-	officialUpgradeTx := signEOAFrameTx(types.Frame{
+	eoaSingleInitCD := packSingleInit("initializeSingle", eoaEth)
+	eoaHybridInitCD := packHybridInit("initializeHybrid", eoaEth, true)
+	standaloneUpgradeTx := signEOAFrameTx(types.Frame{
 		Mode:      types.ModeSender,
 		GasLimits: types.Limits{Execution: 50_000},
 		Value:     new(uint256.Int),
-		Data:      append(append([]byte(nil), types.FrameTxSetDelegateSelector...), singletonAddr.Bytes()...),
+		Data:      setDelegateDataFor(singletonAddr),
 	})
-	customUpgradeTx := signEOAFrameTx(types.Frame{
-		Mode:      types.ModeSender,
-		GasLimits: types.Limits{Execution: 50_000},
-		Value:     new(uint256.Int),
-		Data:      append(append([]byte(nil), types.FrameTxSetDelegateSelector...), customSelfEth.Bytes()...),
-	})
+	nonAtomicUpgradeTx := signEOAFrameTx(
+		types.Frame{
+			Mode:      types.ModeSender,
+			GasLimits: types.Limits{Execution: 50_000},
+			Value:     new(uint256.Int),
+			Data:      setDelegateDataFor(singletonAddr),
+		},
+		types.Frame{
+			Mode:      types.ModeSender,
+			GasLimits: types.Limits{Execution: 2_000_000},
+			Value:     new(uint256.Int),
+			Data:      eoaSingleInitCD,
+		},
+	)
+	officialUpgradeTx := signEOAFrameTx(
+		types.Frame{
+			Mode:      types.ModeSender,
+			Flags:     types.AtomicBatchFlag,
+			GasLimits: types.Limits{Execution: 50_000},
+			Value:     new(uint256.Int),
+			Data:      setDelegateDataFor(singletonAddr),
+		},
+		types.Frame{
+			Mode:      types.ModeSender,
+			GasLimits: types.Limits{Execution: 2_000_000},
+			Value:     new(uint256.Int),
+			Data:      eoaSingleInitCD,
+		},
+	)
+	officialHybridUpgradeTx := signEOAFrameTx(
+		types.Frame{
+			Mode:      types.ModeSender,
+			Flags:     types.AtomicBatchFlag,
+			GasLimits: types.Limits{Execution: 50_000},
+			Value:     new(uint256.Int),
+			Data:      setDelegateDataFor(singletonAddr),
+		},
+		types.Frame{
+			Mode:      types.ModeSender,
+			GasLimits: types.Limits{Execution: 3_000_000},
+			Value:     new(uint256.Int),
+			Data:      eoaHybridInitCD,
+		},
+	)
+	customUpgradeTx := signEOAFrameTx(
+		types.Frame{
+			Mode:      types.ModeSender,
+			Flags:     types.AtomicBatchFlag,
+			GasLimits: types.Limits{Execution: 50_000},
+			Value:     new(uint256.Int),
+			Data:      setDelegateDataFor(customSelfEth),
+		},
+		types.Frame{
+			Mode:      types.ModeSender,
+			GasLimits: types.Limits{Execution: 2_000_000},
+			Value:     new(uint256.Int),
+			Data:      eoaSingleInitCD,
+		},
+	)
 
 	t.Run("off mode rejects every FrameTx without opening working set", func(t *testing.T) {
 		r := require.New(t)
@@ -452,12 +552,13 @@ func TestFrameTxAdmissionPolicyModes(t *testing.T) {
 		r.Equal(FrameTxAdmissionModeOfficial, val.FrameTxAdmissionMode())
 
 		// Accepted: EIP-7702 delegated, EIP-7851 locked, direct-deployed IoTeXPQAccount,
-		// and atomic codeless-EOA SET_DELEGATE upgrade to official IoTeXPQAccount.
+		// and atomic codeless-EOA SET_DELEGATE + official initialization upgrades.
 		for name, selp := range map[string]*action.SealedEnvelope{
-			"eip7702_delegated":     deleg7702Tx,
-			"eip7851_locked":        deleg7851Tx,
-			"direct_deployed":       directTx,
-			"official_set_delegate": officialUpgradeTx,
+			"eip7702_delegated":            deleg7702Tx,
+			"eip7851_locked":               deleg7851Tx,
+			"direct_deployed":              directTx,
+			"official_set_delegate_single": officialUpgradeTx,
+			"official_set_delegate_hybrid": officialHybridUpgradeTx,
 		} {
 			r.NoError(CheckFrameTxAdmissionPolicy(context.Background(), FrameTxAdmissionModeOfficial, sm, selp), name)
 			gas, verr := val.ValidateWithGas(admitCtx, selp)
@@ -479,21 +580,243 @@ func TestFrameTxAdmissionPolicyModes(t *testing.T) {
 		r.Equal(callsBefore, prov.calls.Load(), "third-party paymaster txs must fail statically before opening working set")
 
 		// Statefully rejected (custom code, chained delegation, tampered deps,
-		// non-official PROOF target, plain codeless EOA, SET_DELEGATE to custom):
-		// zero EVM gas executed.
+		// non-official PROOF target, plain codeless EOA, standalone/non-atomic
+		// SET_DELEGATE, SET_DELEGATE to custom): zero EVM gas executed.
 		for name, selp := range map[string]*action.SealedEnvelope{
-			"custom_verify_contract": customSelfTx,
-			"chained_delegation":     chainedTx,
-			"tampered_dependencies":  tamperedTx,
-			"bad_proof_target":       badProofTargetTx,
-			"plain_codeless_eoa":     plainEOATx,
-			"custom_set_delegate":    customUpgradeTx,
+			"custom_verify_contract":        customSelfTx,
+			"chained_delegation":            chainedTx,
+			"tampered_dependencies":         tamperedTx,
+			"bad_proof_target":              badProofTargetTx,
+			"plain_codeless_eoa":            plainEOATx,
+			"standalone_set_delegate":       standaloneUpgradeTx,
+			"non_atomic_set_delegate_init":  nonAtomicUpgradeTx,
+			"custom_set_delegate_with_init": customUpgradeTx,
 		} {
 			r.ErrorIs(CheckFrameTxAdmissionPolicy(context.Background(), FrameTxAdmissionModeOfficial, sm, selp), action.ErrFrameTxPolicyRejected, name)
 			gas, verr := val.ValidateWithGas(admitCtx, selp)
 			r.ErrorIs(verr, action.ErrFrameTxPolicyRejected, name)
 			r.Zero(gas, "stateful policy rejections must happen before EVM execution (%s)", name)
 		}
+	})
+
+	t.Run("official mode codeless EOA SET_DELEGATE requires atomic IoTeXPQAccount initialization", func(t *testing.T) {
+		r := require.New(t)
+		_, val := newVal(FrameTxAdmissionModeOfficial)
+
+		lockCD, cerr := accountABI.Pack("lock")
+		r.NoError(cerr)
+		execCD, cerr := accountABI.Pack("execute", bobEth, big.NewInt(0), []byte{})
+		r.NoError(cerr)
+		factorySingleInitCD := packSingleInit("initializeSingleFromFactory", eoaEth)
+		factoryHybridInitCD := packHybridInit("initializeHybridFromFactory", eoaEth, false)
+		initSingleSelector := append([]byte(nil), accountABI.Methods["initializeSingle"].ID...)
+		truncatedSingleInitCD := append(append([]byte(nil), initSingleSelector...), make([]byte, 32)...)
+
+		rejected := map[string]*action.SealedEnvelope{
+			"standalone_set_delegate": standaloneUpgradeTx,
+			"non_atomic_init_single":  nonAtomicUpgradeTx,
+			"non_atomic_init_hybrid": signEOAFrameTx(
+				types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelegateDataFor(singletonAddr)},
+				types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 3_000_000}, Value: new(uint256.Int), Data: eoaHybridInitCD},
+			),
+			"arbitrary_non_init_selector": signEOAFrameTx(
+				types.Frame{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelegateDataFor(singletonAddr)},
+				types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 100_000}, Value: new(uint256.Int), Data: append([]byte{0xde, 0xad, 0xbe, 0xef}, make([]byte, 128)...)},
+			),
+			"lock_selector_only": signEOAFrameTx(
+				types.Frame{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelegateDataFor(singletonAddr)},
+				types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 100_000}, Value: new(uint256.Int), Data: lockCD},
+			),
+			"execute_selector_not_init": signEOAFrameTx(
+				types.Frame{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelegateDataFor(singletonAddr)},
+				types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 100_000}, Value: new(uint256.Int), Data: execCD},
+			),
+			"factory_init_single_rejected": signEOAFrameTx(
+				types.Frame{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelegateDataFor(singletonAddr)},
+				types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 2_000_000}, Value: new(uint256.Int), Data: factorySingleInitCD},
+			),
+			"factory_init_hybrid_rejected": signEOAFrameTx(
+				types.Frame{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelegateDataFor(singletonAddr)},
+				types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 3_000_000}, Value: new(uint256.Int), Data: factoryHybridInitCD},
+			),
+			"init_selector_without_args": signEOAFrameTx(
+				types.Frame{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelegateDataFor(singletonAddr)},
+				types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 100_000}, Value: new(uint256.Int), Data: initSingleSelector},
+			),
+			"init_selector_truncated_args": signEOAFrameTx(
+				types.Frame{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelegateDataFor(singletonAddr)},
+				types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 100_000}, Value: new(uint256.Int), Data: truncatedSingleInitCD},
+			),
+			"init_targets_non_sender": signEOAFrameTx(
+				types.Frame{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelegateDataFor(singletonAddr)},
+				types.Frame{Mode: types.ModeSender, Target: &bobEth, GasLimits: types.Limits{Execution: 2_000_000}, Value: new(uint256.Int), Data: eoaSingleInitCD},
+			),
+			"init_mode_default": signEOAFrameTx(
+				types.Frame{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelegateDataFor(singletonAddr)},
+				types.Frame{Mode: types.ModeDefault, GasLimits: types.Limits{Execution: 2_000_000}, Value: new(uint256.Int), Data: eoaSingleInitCD},
+			),
+			"init_nonzero_value": signEOAFrameTx(
+				types.Frame{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelegateDataFor(singletonAddr)},
+				types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 2_000_000}, Value: uint256.NewInt(1), Data: eoaSingleInitCD},
+			),
+			"set_delegate_nonzero_value": signEOAFrameTx(
+				types.Frame{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: uint256.NewInt(1), Data: setDelegateDataFor(singletonAddr)},
+				types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 2_000_000}, Value: new(uint256.Int), Data: eoaSingleInitCD},
+			),
+			"trailing_non_atomic_frame_after_batch": signEOAFrameTx(
+				types.Frame{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelegateDataFor(singletonAddr)},
+				types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 2_000_000}, Value: new(uint256.Int), Data: eoaSingleInitCD},
+				types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelegateDataFor(customSelfEth)},
+			),
+		}
+		for name, selp := range rejected {
+			r.ErrorIs(CheckFrameTxAdmissionPolicy(context.Background(), FrameTxAdmissionModeOfficial, sm, selp), action.ErrFrameTxPolicyRejected, name)
+			gas, verr := val.ValidateWithGas(admitCtx, selp)
+			r.ErrorIs(verr, action.ErrFrameTxPolicyRejected, name)
+			r.Zero(gas, name)
+		}
+
+		// Also verify extractOfficialSetDelegateUpgradeTarget directly rejects
+		// malformed dangling AtomicBatchFlag on the last frame even without ValidateStatic.
+		secpV := params.Secp256k1VerifierAddress
+		for name, body := range map[string][]types.Frame{
+			"standalone_dangling_atomic": {
+				{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelegateDataFor(singletonAddr)},
+			},
+			"dangling_atomic_on_final_init": {
+				{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelegateDataFor(singletonAddr)},
+				{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 2_000_000}, Value: new(uint256.Int), Data: eoaSingleInitCD},
+			},
+		} {
+			ftx := &types.FrameTx{
+				Sender: eoaEth,
+				Frames: append([]types.Frame{
+					{Mode: types.ModeProof, Target: &secpV, Data: make([]byte, 64+65)},
+					{Mode: types.ModeVerify, Flags: types.ApproveExecutionAndPayment},
+				}, body...),
+			}
+			_, ok := extractOfficialSetDelegateUpgradeTarget(ftx)
+			r.False(ok, name)
+		}
+
+		// Verify all four self-callable IoTeXPQAccount initialization methods
+		// (plus a 3-frame atomic batch) are accepted in official mode AND
+		// execute cleanly on-chain to 0xef0101 || singletonAddr with initialized PQ keys.
+		isInitCD, cerr := accountABI.Pack("isInitialized")
+		r.NoError(cerr)
+		checkInitialized := func(acctIo address.Address) bool {
+			deployerAccCur, aerr := accountutil.LoadAccount(sm, deployer)
+			r.NoError(aerr)
+			elp := (&action.EnvelopeBuilder{}).
+				SetNonce(deployerAccCur.PendingNonceConsideringFreshAccount()).
+				SetGasPrice(big.NewInt(20)).
+				SetGasLimit(500_000).
+				SetAction(action.NewExecution(acctIo.String(), big.NewInt(0), isInitCD)).
+				Build()
+			out, rec, aerr := ExecuteContract(setupCtx, sm, elp)
+			r.NoError(aerr)
+			r.Equal(uint64(iotextypes.ReceiptStatus_Success), rec.Status)
+			vals, aerr := accountABI.Unpack("isInitialized", out)
+			r.NoError(aerr)
+			return vals[0].(bool)
+		}
+
+		for _, tc := range []struct {
+			name        string
+			buildFrames func(acct common.Address) []types.Frame
+		}{
+			{
+				name: "initializeSingle",
+				buildFrames: func(acct common.Address) []types.Frame {
+					return []types.Frame{
+						{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelegateDataFor(singletonAddr)},
+						{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 2_000_000}, Value: new(uint256.Int), Data: packSingleInit("initializeSingle", acct)},
+					}
+				},
+			},
+			{
+				name: "initializeHybrid",
+				buildFrames: func(acct common.Address) []types.Frame {
+					return []types.Frame{
+						{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelegateDataFor(singletonAddr)},
+						{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 3_000_000}, Value: new(uint256.Int), Data: packHybridInit("initializeHybrid", acct, true)},
+					}
+				},
+			},
+			{
+				name: "initializeSingleAndLock",
+				buildFrames: func(acct common.Address) []types.Frame {
+					return []types.Frame{
+						{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelegateDataFor(singletonAddr)},
+						{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 2_000_000}, Value: new(uint256.Int), Data: packSingleInit("initializeSingleAndLock", acct)},
+					}
+				},
+			},
+			{
+				name: "initializeHybridAndLock",
+				buildFrames: func(acct common.Address) []types.Frame {
+					return []types.Frame{
+						{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelegateDataFor(singletonAddr)},
+						{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 3_000_000}, Value: new(uint256.Int), Data: packHybridInit("initializeHybridAndLock", acct, true)},
+					}
+				},
+			},
+			{
+				name: "atomic_batch_with_followup_transfer",
+				buildFrames: func(acct common.Address) []types.Frame {
+					return []types.Frame{
+						{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelegateDataFor(singletonAddr)},
+						{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 2_000_000}, Value: new(uint256.Int), Data: packSingleInit("initializeSingle", acct)},
+						{Mode: types.ModeSender, Target: &bobEth, GasLimits: types.Limits{Execution: 50_000}, Value: uint256.NewInt(1)},
+					}
+				},
+			},
+		} {
+			freshKey, kerr := crypto.GenerateKey()
+			r.NoError(kerr, tc.name)
+			freshEth := crypto.PubkeyToAddress(freshKey.PublicKey)
+			freshIo := fundAccount(freshEth)
+
+			selp := signEOAFrameTxWithKey(freshKey, tc.buildFrames(freshEth)...)
+			r.NoError(CheckFrameTxAdmissionPolicy(context.Background(), FrameTxAdmissionModeOfficial, sm, selp), tc.name)
+			gas, verr := val.ValidateWithGas(admitCtx, selp)
+			r.NoError(verr, tc.name)
+			r.Positive(gas, tc.name)
+
+			execCtx := buildHegotaTestCtx(g, fork, freshIo, big.NewInt(10), noopDeposit)
+			rcpt, eerr := ExecuteFrameTx(execCtx, sm, selp.Envelope)
+			r.NoError(eerr, tc.name)
+			r.Equal(uint64(iotextypes.ReceiptStatus_Success), rcpt.Status, tc.name)
+
+			code, cerr := ReadContractCode(setupCtx, sm, freshIo)
+			r.NoError(cerr, tc.name)
+			r.Equal(types.AddressToEIP7851Delegation(singletonAddr), code, tc.name)
+			r.True(checkInitialized(freshIo), tc.name)
+		}
+
+		// Failed initialization inside the atomic batch rolls back SET_DELEGATE so
+		// the codeless EOA is never permanently locked without PQ keys.
+		badInitKey, kerr := crypto.GenerateKey()
+		r.NoError(kerr)
+		badInitEth := crypto.PubkeyToAddress(badInitKey.PublicKey)
+		badInitIo := fundAccount(badInitEth)
+		badPop := make([]byte, mlInfo.SignatureSize)
+		badPop[0] = 0xff // invalid ML-DSA-65 PoP signature so initializeSingle reverts
+		badInitCD, perr := accountABI.Pack("initializeSingle", uint16(pqcrypto.AlgMLDSA65), mlPK, fork+100, badPop)
+		r.NoError(perr)
+		badInitSelp := signEOAFrameTxWithKey(
+			badInitKey,
+			types.Frame{Mode: types.ModeSender, Flags: types.AtomicBatchFlag, GasLimits: types.Limits{Execution: 50_000}, Value: new(uint256.Int), Data: setDelegateDataFor(singletonAddr)},
+			types.Frame{Mode: types.ModeSender, GasLimits: types.Limits{Execution: 2_000_000}, Value: new(uint256.Int), Data: badInitCD},
+		)
+		r.NoError(CheckFrameTxAdmissionPolicy(context.Background(), FrameTxAdmissionModeOfficial, sm, badInitSelp))
+		execCtx := buildHegotaTestCtx(g, fork, badInitIo, big.NewInt(10), noopDeposit)
+		rcpt, eerr := ExecuteFrameTx(execCtx, sm, badInitSelp.Envelope)
+		r.NoError(eerr)
+		r.Equal(uint64(iotextypes.ReceiptStatus_Failure), rcpt.Status)
+		rolledBackCode, cerr := ReadContractCode(setupCtx, sm, badInitIo)
+		r.NoError(cerr)
+		r.Empty(rolledBackCode, "atomic batch rollback must leave codeless EOA unlocked when initializeSingle reverts")
 	})
 
 	t.Run("all mode preserves default behavior for custom and sponsored FrameTxs", func(t *testing.T) {
