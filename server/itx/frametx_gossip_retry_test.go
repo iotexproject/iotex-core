@@ -44,6 +44,8 @@ func TestFrameTxGossipRetry_TransientRefusalsRecoverAndRelay(t *testing.T) {
 		}{
 			{"state changed", action.ErrFrameTxStateChanged},
 			{"pool refusal", chainservice.ErrFrameTxNotAcceptedByPool},
+			{"wrapped pool overflow", fmt.Errorf("%w: %w", chainservice.ErrFrameTxNotAcceptedByPool, action.ErrTxPoolOverflow)},
+			{"wrapped replace underpriced", fmt.Errorf("%w: %w", chainservice.ErrFrameTxNotAcceptedByPool, action.ErrReplaceUnderpriced)},
 			{"admission timeout", action.ErrFrameTxAdmissionTimeout},
 			{"context deadline", context.DeadlineExceeded},
 			{"pool overflow", action.ErrTxPoolOverflow},
@@ -222,17 +224,17 @@ func TestFrameTxGossipRetry_TransientRefusalsRecoverAndRelay(t *testing.T) {
 		}, 2*time.Second, 5*time.Millisecond)
 	})
 
-	t.Run("nonce window and gas bucket transient refusals recover", func(t *testing.T) {
+	t.Run("nonce window state change and gas bucket transient refusals recover", func(t *testing.T) {
 		r := require.New(t)
-		var nonceTooHigh atomic.Bool
-		nonceTooHigh.Store(true)
+		var stateChanged atomic.Bool
+		stateChanged.Store(true)
 
 		v := newFrameTxGossipValidator(1, 4689, func(*action.SealedEnvelope) error { return nil })
 		v.retryBackoffs = fastTestRetryBackoffs
 		v.globalGasLimiter = newGasBucket(0, 200_000, false, time.Now)
 		v.checkNonceWindow = func(_ address.Address, _ uint64) error {
-			if nonceTooHigh.Load() {
-				return action.ErrNonceTooHigh
+			if stateChanged.Load() {
+				return action.ErrFrameTxStateChanged
 			}
 			return nil
 		}
@@ -245,10 +247,10 @@ func TestFrameTxGossipRetry_TransientRefusalsRecoverAndRelay(t *testing.T) {
 		v.start(context.Background())
 		defer v.stop()
 
-		// First blocked by nonce window, then by empty gas bucket, then succeeds.
+		// First blocked by nonce window state change, then by empty gas bucket, then succeeds.
 		pb := makeGossipFrameTxPB(t, 1, freshGossipSender(0x75), 5)
 		r.True(v.shouldIgnoreWithPublisher("pub-ng", "relay-ng", pb))
-		nonceTooHigh.Store(false)
+		stateChanged.Store(false)
 		v.globalGasLimiter.give(200_000)
 
 		r.Eventually(func() bool {
@@ -322,7 +324,7 @@ func TestFrameTxGossipRetry_TransientRefusalsRecoverAndRelay(t *testing.T) {
 }
 
 func TestFrameTxGossipRetry_PermanentRejectionsNeverEnqueued(t *testing.T) {
-	t.Run("permanent validation outcomes are never queued", func(t *testing.T) {
+	t.Run("permanent and static policy validation outcomes are never queued", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
 			err  error
@@ -330,6 +332,17 @@ func TestFrameTxGossipRetry_PermanentRejectionsNeverEnqueued(t *testing.T) {
 			{"invalid prefix", action.ErrInvalidAct},
 			{"expired", action.ErrFrameTxExpired},
 			{"nonce too low", action.ErrNonceTooLow},
+			{"nonce too high", action.ErrNonceTooHigh},
+			{"underpriced", action.ErrUnderpriced},
+			{"blacklisted address", action.ErrAddress},
+			{"insufficient funds", action.ErrInsufficientFunds},
+			{"gas limit", action.ErrGasLimit},
+			{"pool nonce too high", fmt.Errorf("%w: %w", chainservice.ErrFrameTxNotAcceptedByPool, action.ErrNonceTooHigh)},
+			{"pool nonce too low", fmt.Errorf("%w: %w", chainservice.ErrFrameTxNotAcceptedByPool, action.ErrNonceTooLow)},
+			{"pool underpriced min fee", fmt.Errorf("%w: %w", chainservice.ErrFrameTxNotAcceptedByPool, action.ErrUnderpriced)},
+			{"pool blacklisted address", fmt.Errorf("%w: %w", chainservice.ErrFrameTxNotAcceptedByPool, action.ErrAddress)},
+			{"pool insufficient funds", fmt.Errorf("%w: %w", chainservice.ErrFrameTxNotAcceptedByPool, action.ErrInsufficientFunds)},
+			{"pool invalid act", fmt.Errorf("%w: %w", chainservice.ErrFrameTxNotAcceptedByPool, action.ErrInvalidAct)},
 			{"already seen", chainservice.ErrFrameTxAlreadySeen},
 			{"existed in pool", action.ErrExistedInPool},
 		} {
@@ -351,6 +364,58 @@ func TestFrameTxGossipRetry_PermanentRejectionsNeverEnqueued(t *testing.T) {
 				r.Equal(int32(1), calls.Load())
 			})
 		}
+	})
+
+	t.Run("high nonce transactions leave retry queue empty for transient retries", func(t *testing.T) {
+		r := require.New(t)
+		var transientBlocked atomic.Bool
+		transientBlocked.Store(true)
+
+		v := newFrameTxGossipValidator(1, 4689, func(*action.SealedEnvelope) error { return nil })
+		v.retryBackoffs = fastTestRetryBackoffs
+		v.checkNonceWindow = func(_ address.Address, nonce uint64) error {
+			if nonce >= 1000 {
+				return action.ErrNonceTooHigh
+			}
+			return nil
+		}
+		v.validateWithGas = func(*action.SealedEnvelope) (uint64, error) {
+			if transientBlocked.Load() {
+				return 30_000, action.ErrFrameTxStateChanged
+			}
+			return 30_000, nil
+		}
+
+		var delivered, relayed atomic.Int32
+		v.deliverLocal = func(_ string, _ *iotextypes.Actions) { delivered.Add(1) }
+		v.relaySubset = func(_ *iotextypes.Actions) { relayed.Add(1) }
+
+		v.start(context.Background())
+		defer v.stop()
+
+		// 16 peers x 16 high-nonce transactions (256 total = full retry queue capacity)
+		// must leave 0 entries in the retry queue.
+		for p := 0; p < 16; p++ {
+			peerName := fmt.Sprintf("high-nonce-peer-%02d", p)
+			for i := 0; i < 16; i++ {
+				pb := makeGossipFrameTxPB(t, 1, freshGossipSender(0x88), uint64(1000+p*100+i))
+				r.True(v.shouldIgnoreWithPublisher("pub-hn", peerName, pb))
+			}
+		}
+		v.retryMu.Lock()
+		r.Empty(v.retryByHash, "ErrNonceTooHigh must not occupy retry queue slots")
+		r.Empty(v.retryPerPeer)
+		v.retryMu.Unlock()
+
+		// 5 transient-refusal transactions still enqueue and recover 5/5.
+		for i := 0; i < 5; i++ {
+			pb := makeGossipFrameTxPB(t, 1, freshGossipSender(0x89), uint64(i))
+			r.True(v.shouldIgnoreWithPublisher("pub-ok", fmt.Sprintf("clean-relay-%d", i), pb))
+		}
+		transientBlocked.Store(false)
+		r.Eventually(func() bool {
+			return delivered.Load() == 5 && relayed.Load() == 5
+		}, 2*time.Second, 5*time.Millisecond)
 	})
 
 	t.Run("duplicate in-flight and recent failing peer refusals are not queued", func(t *testing.T) {
@@ -377,7 +442,7 @@ func TestFrameTxGossipRetry_PermanentRejectionsNeverEnqueued(t *testing.T) {
 		delete(v.inFlight, hDup)
 		v.checkedMu.Unlock()
 
-		// 2. Recent failing peer hitting nonce-window, gas-bucket, or worker saturation must not enqueue.
+		// 2. Recent failing peer hitting nonce-window, gas-bucket, worker saturation, or timeout must not enqueue.
 		v.recordPrefixFailure("bad-peer")
 		r.True(v.shouldIgnoreWithPublisher("pub", "bad-peer", makeGossipFrameTxPB(t, 1, freshGossipSender(0x83), 0)))
 		v.checkNonceWindow = nil
@@ -388,6 +453,16 @@ func TestFrameTxGossipRetry_PermanentRejectionsNeverEnqueued(t *testing.T) {
 		}
 		v.checkedMu.Unlock()
 		r.True(v.shouldIgnoreWithPublisher("pub", "bad-peer", makeGossipFrameTxPB(t, 1, freshGossipSender(0x85), 0)))
+		v.checkedMu.Lock()
+		for i := byte(0); i < _frameTxGossipMaxConcurrentChecks; i++ {
+			delete(v.inFlight, hash.Hash256{0xdd, i})
+		}
+		v.checkedMu.Unlock()
+		v.globalGasLimiter = newGasBucket(_frameTxGossipGlobalGasRate, _frameTxGossipGlobalGasBurst, true, time.Now)
+		v.validateWithGas = func(*action.SealedEnvelope) (uint64, error) {
+			return 30_000, action.ErrFrameTxAdmissionTimeout
+		}
+		r.True(v.shouldIgnoreWithPublisher("pub", "bad-peer", makeGossipFrameTxPB(t, 1, freshGossipSender(0x8a), 0)))
 
 		v.retryMu.Lock()
 		r.Empty(v.retryByHash, "recent failing peer must not populate retry queue")
@@ -504,6 +579,229 @@ func TestFrameTxGossipRetry_CapsAndCleanStop(t *testing.T) {
 	v.start(context.Background()) // idempotent second start
 	v.stop()
 	v.stop() // idempotent second stop
+}
+
+func TestFrameTxGossipRetry_SlotReservedWhileInProgress(t *testing.T) {
+	r := require.New(t)
+	targetSender := freshGossipSender(0x95)
+	targetPB := makeGossipFrameTxPB(t, 1, targetSender, 0)
+
+	var (
+		targetCalls   atomic.Int32
+		allowTarget   atomic.Bool
+		retryStarted  = make(chan struct{})
+		releaseRetry  = make(chan struct{})
+		startedClosed sync.Once
+	)
+	v := newFrameTxGossipValidator(1, 4689, func(*action.SealedEnvelope) error { return nil })
+	v.retryBackoffs = []time.Duration{
+		15 * time.Millisecond,
+		15 * time.Millisecond,
+		30 * time.Millisecond,
+		60 * time.Millisecond,
+	}
+	v.validateWithGas = func(selp *action.SealedEnvelope) (uint64, error) {
+		if selp.Nonce() == 0 {
+			call := targetCalls.Add(1)
+			if call == 2 {
+				startedClosed.Do(func() { close(retryStarted) })
+				<-releaseRetry
+			}
+			if !allowTarget.Load() {
+				return 25_000, action.ErrFrameTxStateChanged
+			}
+			return 25_000, nil
+		}
+		return 25_000, action.ErrFrameTxStateChanged
+	}
+
+	var delivered, relayed atomic.Int32
+	v.deliverLocal = func(_ string, _ *iotextypes.Actions) { delivered.Add(1) }
+	v.relaySubset = func(_ *iotextypes.Actions) { relayed.Add(1) }
+
+	v.start(context.Background())
+	defer v.stop()
+
+	// Enqueue the target FrameTx.
+	r.True(v.shouldIgnoreWithPublisher("pub-target", "target-peer", targetPB))
+	selp, err := v.deserializer.ActionToSealedEnvelope(targetPB)
+	r.NoError(err)
+	targetHash, err := selp.Hash()
+	r.NoError(err)
+
+	// Wait until the retry worker is actively checking the target entry.
+	select {
+	case <-retryStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("retry check did not start")
+	}
+
+	// While the check is in progress, the entry remains reserved in retryByHash.
+	v.retryMu.Lock()
+	entry, ok := v.retryByHash[targetHash]
+	r.True(ok, "in-progress entry must stay reserved in retryByHash")
+	r.True(entry.inProgress)
+	r.Equal(1, v.retryPerPeer["target-peer"])
+	v.retryMu.Unlock()
+
+	// Saturate all remaining global retry slots from other peers while target is in progress.
+	for p := 0; p < 20; p++ {
+		peerName := fmt.Sprintf("fill-peer-%02d", p)
+		for i := 0; i < _frameTxGossipRetryMaxPerPeer; i++ {
+			otherPB := makeGossipFrameTxPB(t, 1, freshGossipSender(0x96), uint64(1+p*100+i))
+			r.True(v.shouldIgnoreWithPublisher("pub-other", peerName, otherPB))
+		}
+	}
+	v.retryMu.Lock()
+	r.Equal(_frameTxGossipRetryMaxEntries, len(v.retryByHash))
+	_, stillReserved := v.retryByHash[targetHash]
+	r.True(stillReserved, "concurrent entries must not displace the in-progress slot")
+	v.retryMu.Unlock()
+
+	// Complete the in-progress retry with another transient refusal so it must reschedule in place.
+	close(releaseRetry)
+	r.Eventually(func() bool {
+		v.retryMu.Lock()
+		defer v.retryMu.Unlock()
+		cur, exists := v.retryByHash[targetHash]
+		return exists && !cur.inProgress && cur.attempts >= 1
+	}, 2*time.Second, 5*time.Millisecond, "in-progress entry must reschedule without losing its slot")
+
+	// Clear the transient refusal: the preserved slot must validate, deliver, and relay.
+	allowTarget.Store(true)
+	r.Eventually(func() bool {
+		return delivered.Load() == 1 && relayed.Load() == 1
+	}, 2*time.Second, 5*time.Millisecond)
+}
+
+func TestFrameTxGossipRetry_AlternatePeerFallbackOnGasQuota(t *testing.T) {
+	t.Run("fallback when primary peer gas quota stays exhausted", func(t *testing.T) {
+		r := require.New(t)
+		v := newFrameTxGossipValidator(1, 4689, func(*action.SealedEnvelope) error { return nil })
+		v.retryBackoffs = fastTestRetryBackoffs
+
+		// Exhaust peer-a's gas bucket permanently (0 tokens, 0 rate) while peer-b has full quota.
+		v.peerGasMu.Lock()
+		v.peerGasLimiters.Add("peer-a", newGasBucket(0, _frameTxGossipPeerGasBurst, false, v.now))
+		v.peerGasMu.Unlock()
+
+		var stateBlocked atomic.Bool
+		stateBlocked.Store(true)
+		v.validateWithGas = func(*action.SealedEnvelope) (uint64, error) {
+			if stateBlocked.Load() {
+				return 30_000, action.ErrFrameTxStateChanged
+			}
+			return 30_000, nil
+		}
+
+		var delivered, relayed atomic.Int32
+		v.deliverLocal = func(_ string, _ *iotextypes.Actions) { delivered.Add(1) }
+		v.relaySubset = func(_ *iotextypes.Actions) { relayed.Add(1) }
+
+		pb := makeGossipFrameTxPB(t, 1, freshGossipSender(0x97), 0)
+		selp, err := v.deserializer.ActionToSealedEnvelope(pb)
+		r.NoError(err)
+		txHash, err := selp.Hash()
+		r.NoError(err)
+
+		// Peer A relays first and enters the retry queue due to its exhausted gas quota.
+		r.True(v.shouldIgnoreWithPublisher("pub-origin", "peer-a", pb))
+		// Peer B, Peer C, and Peer D also relay the same tx while transiently blocked;
+		// up to _frameTxGossipRetryMaxAltPeers distinct alternates are recorded without extra slots.
+		r.True(v.shouldIgnoreWithPublisher("pub-origin", "peer-b", pb))
+		r.True(v.shouldIgnoreWithPublisher("pub-origin", "peer-b", pb)) // duplicate ignored
+		r.True(v.shouldIgnoreWithPublisher("pub-origin", "peer-c", pb))
+		r.True(v.shouldIgnoreWithPublisher("pub-origin", "peer-d", pb)) // past alt peer cap
+
+		v.retryMu.Lock()
+		r.Len(v.retryByHash, 1)
+		r.Equal(1, v.retryPerPeer["peer-a"])
+		r.Equal(0, v.retryPerPeer["peer-b"])
+		entry := v.retryByHash[txHash]
+		r.NotNil(entry)
+		r.Equal([]string{"peer-b", "peer-c"}, entry.altPeers)
+		v.retryMu.Unlock()
+
+		// Clear transient validation refusal while peer-a still has 0 gas quota.
+		// Start retry worker: peer-a hits gas quota, worker immediately falls back to peer-b and succeeds.
+		stateBlocked.Store(false)
+		v.start(context.Background())
+		defer v.stop()
+
+		r.Eventually(func() bool {
+			return delivered.Load() == 1 && relayed.Load() == 1
+		}, 2*time.Second, 5*time.Millisecond)
+
+		v.retryMu.Lock()
+		r.Empty(v.retryByHash)
+		r.Empty(v.retryPerPeer)
+		v.retryMu.Unlock()
+	})
+
+	t.Run("records alternate peer arriving while retry is in progress", func(t *testing.T) {
+		r := require.New(t)
+		v := newFrameTxGossipValidator(1, 4689, func(*action.SealedEnvelope) error { return nil })
+		v.retryBackoffs = fastTestRetryBackoffs
+
+		var (
+			calls         atomic.Int32
+			inCheck       = make(chan struct{})
+			releaseCheck  = make(chan struct{})
+			inCheckClosed sync.Once
+		)
+		v.validateWithGas = func(*action.SealedEnvelope) (uint64, error) {
+			switch calls.Add(1) {
+			case 1:
+				return 30_000, action.ErrFrameTxStateChanged
+			case 2:
+				inCheckClosed.Do(func() { close(inCheck) })
+				<-releaseCheck
+				return 30_000, action.ErrFrameTxStateChanged
+			default:
+				return 30_000, nil
+			}
+		}
+
+		var delivered, relayed atomic.Int32
+		v.deliverLocal = func(_ string, _ *iotextypes.Actions) { delivered.Add(1) }
+		v.relaySubset = func(_ *iotextypes.Actions) { relayed.Add(1) }
+
+		v.start(context.Background())
+		defer v.stop()
+
+		pb := makeGossipFrameTxPB(t, 1, freshGossipSender(0x98), 0)
+		selp, err := v.deserializer.ActionToSealedEnvelope(pb)
+		r.NoError(err)
+		txHash, err := selp.Hash()
+		r.NoError(err)
+
+		r.True(v.shouldIgnoreWithPublisher("pub-inprog", "peer-a", pb))
+
+		select {
+		case <-inCheck:
+		case <-time.After(2 * time.Second):
+			t.Fatal("in-progress check did not start")
+		}
+
+		// Peer B relays the same tx while Peer A's retry is in progress (inFlight busy).
+		r.True(v.shouldIgnoreWithPublisher("pub-inprog", "peer-b", pb))
+
+		v.retryMu.Lock()
+		entry := v.retryByHash[txHash]
+		r.NotNil(entry)
+		r.Equal([]string{"peer-b"}, entry.altPeers)
+		v.retryMu.Unlock()
+
+		// Exhaust peer-a's gas quota before releasing the in-progress check so only peer-b can succeed.
+		v.peerGasMu.Lock()
+		v.peerGasLimiters.Add("peer-a", newGasBucket(0, _frameTxGossipPeerGasBurst, false, v.now))
+		v.peerGasMu.Unlock()
+		close(releaseCheck)
+
+		r.Eventually(func() bool {
+			return delivered.Load() == 1 && relayed.Load() == 1
+		}, 2*time.Second, 5*time.Millisecond)
+	})
 }
 
 // TestFrameTxGossipRetry_MultiNodeGossipSubFreshSeqno verifies across real

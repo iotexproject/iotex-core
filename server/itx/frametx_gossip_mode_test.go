@@ -7,6 +7,7 @@ package itx
 
 import (
 	"context"
+	"fmt"
 	"math/big"
 	"sync"
 	"sync/atomic"
@@ -156,10 +157,14 @@ func TestFrameTxGossipAdmissionModes(t *testing.T) {
 		v.getVersion = func() (chainservice.FrameTxBroadcastVersion, error) { return version, nil }
 		v.validateAt = func(selp *action.SealedEnvelope, _ chainservice.FrameTxBroadcastVersion) (uint64, error) {
 			validateCalls.Add(1)
-			if selp.Nonce() == 100 {
+			switch selp.Nonce() {
+			case 100:
 				return 0, action.ErrFrameTxPolicyRejected
+			case 101:
+				return 0, fmt.Errorf("%w: %w", chainservice.ErrFrameTxNotAcceptedByPool, action.ErrFrameTxPolicyRejected)
+			default:
+				return 25_000, nil
 			}
-			return 25_000, nil
 		}
 
 		var (
@@ -207,11 +212,35 @@ func TestFrameTxGossipAdmissionModes(t *testing.T) {
 		// Repeat on same parent uses cached rejection without re-invoking validateAt.
 		r.True(v.shouldIgnoreWithPublisher("pub-2", "peer-b", customCodePB))
 		r.Equal(int32(1), validateCalls.Load())
+		r.Zero(retryCount())
+
+		// 2b. ErrFrameTxPolicyRejected wrapped inside ErrFrameTxNotAcceptedByPool is
+		//     likewise classified as a deterministic policy rejection: cached, never
+		//     enqueued in the retry queue, and never penalizes the forwarding peer.
+		wrappedPolicyPB := makeGossipFrameTxPB(t, 1, sender, 101)
+		r.True(v.shouldIgnoreWithPublisher("pub-2b", "peer-b", wrappedPolicyPB))
+		r.Equal(int32(2), validateCalls.Load())
+		r.Zero(retryCount())
+		r.False(v.isRecentFailingPeer("peer-b"), "wrapped policy rejection must not penalize forwarding peer")
+		r.True(v.shouldIgnoreWithPublisher("pub-2b", "peer-b", wrappedPolicyPB))
+		r.Equal(int32(2), validateCalls.Load())
+		r.Zero(retryCount())
+
+		// Direct classifier check for both direct and wrapped ErrFrameTxPolicyRejected.
+		for name, perr := range map[string]error{
+			"direct":  action.ErrFrameTxPolicyRejected,
+			"wrapped": fmt.Errorf("%w: %w", chainservice.ErrFrameTxNotAcceptedByPool, action.ErrFrameTxPolicyRejected),
+		} {
+			cacheDecision := false
+			r.Equal(frameGossipInvalid, v.classifyFrameGossipError("peer-direct", perr, &cacheDecision), name)
+			r.True(cacheDecision, name)
+			r.False(v.isRecentFailingPeer("peer-direct"), name)
+		}
 
 		// 3. Official self-paid FrameTx is accepted and relayed.
 		officialPB := makeGossipFrameTxPB(t, 1, sender, 200)
 		r.False(v.shouldIgnoreWithPublisher("pub-3", "peer-b", officialPB))
-		r.Equal(int32(2), validateCalls.Load())
+		r.Equal(int32(3), validateCalls.Load())
 
 		// 4. Mixed batch with ordinary transfer + rejected paymaster delivers & relays the transfer.
 		tsfPB := makeTransfer(t, 2)

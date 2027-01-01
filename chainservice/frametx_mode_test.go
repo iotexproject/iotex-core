@@ -388,6 +388,12 @@ func TestChainServiceFrameTxAdmissionModes(t *testing.T) {
 		r.Zero(gas)
 		r.ErrorIs(n.cs.ActionPool().Add(context.Background(), customSelfTx), action.ErrFrameTxPolicyRejected)
 
+		// HandleAction must not enqueue policy-rejected FrameTxs into the async retry queue.
+		r.NoError(n.cs.HandleAction(context.Background(), customSelfTx.Proto()))
+		n.cs.frameRetryMu.Lock()
+		r.Empty(n.cs.frameRetryQueue, "policy-rejected FrameTx must not enter HandleAction retry queue")
+		n.cs.frameRetryMu.Unlock()
+
 		// Third-party paymaster FrameTx is rejected statically with ErrFrameTxPolicyRejected.
 		sponsoredTx := sponsoredFrameTx(t, pqAccountAddr, customPayer, n.nonce(pqAccountAddr), uint256.NewInt(1_000_000_000_000_000_000))
 		gas, err = n.cs.ValidateFrameTxBroadcastAt(sponsoredTx, version)
