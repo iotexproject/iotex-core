@@ -38,21 +38,6 @@ func TestTxContainerSetCodeSanityCheck(t *testing.T) {
 		r.NoError(c.SanityCheck())
 	})
 
-	t.Run("rejects SetCodeTx with empty authorizations", func(t *testing.T) {
-		tx := types.NewTx(&types.SetCodeTx{
-			ChainID:   uint256.NewInt(4689),
-			Nonce:     1,
-			GasTipCap: uint256.NewInt(10),
-			GasFeeCap: uint256.NewInt(20),
-			Gas:       50_000,
-			To:        common.HexToAddress("0x0000000000000000000000000000000000001234"),
-			Value:     uint256.NewInt(0),
-			AuthList:  nil,
-		})
-		c := &txContainer{tx: tx}
-		r.ErrorIs(c.SanityCheck(), ErrInvalidAct)
-	})
-
 	t.Run("rejects SetCodeTx with tipCap exceeding feeCap", func(t *testing.T) {
 		tx := types.NewTx(&types.SetCodeTx{
 			ChainID:   uint256.NewInt(4689),

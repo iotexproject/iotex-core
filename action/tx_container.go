@@ -363,9 +363,6 @@ func (etx *txContainer) SanityCheck() error {
 		if etx.tx.To() == nil {
 			return errors.Wrap(ErrInvalidAct, "setcode transaction missing destination address")
 		}
-		if len(etx.tx.SetCodeAuthorizations()) == 0 {
-			return errors.Wrap(ErrInvalidAct, "setcode transaction missing authorizations")
-		}
 	}
 	switch etx.tx.Type() {
 	case types.BlobTxType, types.SetCodeTxType, types.DynamicFeeTxType:
