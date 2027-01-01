@@ -305,11 +305,22 @@ func ethCall(t *testing.T, handler *hTTPHandler) {
 	}{
 		{
 			`[{
-				"from":     "",
+				"from":     "0xDa7e12Ef57c236a06117c5e0d04a228e7181CF36",
 				"to":       "0x7c13866F9253DEf79e20034eDD011e1d69E67fe5",
 				"gas":      "0x4e20",
 				"gasPrice": "0xe8d4a51000",
 				"value":    "0x1",
+				"data":     "0x1"
+			  }]`,
+			1,
+		},
+		{
+			`[{
+				"from":     "",
+				"to":       "0x7c13866F9253DEf79e20034eDD011e1d69E67fe5",
+				"gas":      "0x4e20",
+				"gasPrice": "0xe8d4a51000",
+				"value":    "0x0",
 				"data":     "0x1"
 			  }]`,
 			1,
@@ -335,6 +346,25 @@ func ethCall(t *testing.T, handler *hTTPHandler) {
 		require.True(ok)
 		require.Equal("0x", actual)
 	}
+
+	// Non-success EVM receipt (unfunded sender transferring non-zero value)
+	// must skip gas-fee deposit in ReadOnly mode, fail EVM value transfer, and
+	// return an RPC error from receiptStatusError instead of "0x" or
+	// securityDeposit's "insufficient funds" (pre-Bering height 5 maps
+	// vm.ErrInsufficientBalance to ReceiptStatus_Failure).
+	req, _ := http.NewRequest(http.MethodPost, "http://url.com",
+		strings.NewReader(`[{"jsonrpc":"2.0","method":"eth_call","params":[{"from":"","to":"0x7c13866F9253DEf79e20034eDD011e1d69E67fe5","gas":"0x4e20","gasPrice":"0xe8d4a51000","value":"0x1","data":"0x1"}],"id":1}]`))
+	resp := httptest.NewRecorder()
+	handler.ServeHTTP(resp, req)
+	var vals []struct {
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	require.NoError(json.NewDecoder(resp.Body).Decode(&vals))
+	require.NotEmpty(vals)
+	require.NotNil(vals[0].Error)
+	require.Contains(vals[0].Error.Message, "execution error: Failure")
 }
 
 func getNodeInfo(t *testing.T, handler *hTTPHandler) {
@@ -937,13 +967,15 @@ func getBlockReceipts(t *testing.T, handler *hTTPHandler, bc blockchain.Blockcha
 		require.NoError(err)
 		require.JSONEq(fmt.Sprintf(`[
 	{
-		"blockHash":"0x%s", "blockNumber":"0x1", "contractAddress":null, "effectiveGasPrice":null, "cumulativeGasUsed":"0x2710", "from":"0xda7e12ef57c236a06117c5e0d04a228e7181cf36", "gasUsed":"0x2710", "logs":[], "logsBloom":"0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", "status":"0x1", "to":"0x6d714f86B9ED7D4aB8958950A594BccF9C327283", "transactionHash":"0x20451c75036f0e092c8bdd4d2472b71ec1d8c83d0c11228b2617e6e8f225ce8b", "transactionIndex":"0x0", "type":"0x0"
+		"blockHash":"0x%s", "blockNumber":"0x1", "contractAddress":null, "effectiveGasPrice":null, "cumulativeGasUsed":"0x2710", "from":"0xda7e12ef57c236a06117c5e0d04a228e7181cf36", "gasUsed":"0x2710",
+		"logs": [{"address":"0xCCD3d8863D241BcC80f46302310a6d942A90e851", "blockHash":"0x%s", "blockNumber":"0x1", "data":"0x000000000000000000000000000000000000000000000000000000000000000a", "logIndex":"0x1", "removed":false, "topics":["0x0f684af25f5a740d6a8524c3449595054ae99c1a794cdb7cc0a7cac8542155aa","0x000000000000000000000000da7e12ef57c236a06117c5e0d04a228e7181cf36","0x0000000000000000000000006d714f86b9ed7d4ab8958950a594bccf9c327283","0x0000000000000000000000000000000000000000000000000000000000000007"], "transactionHash":"0x20451c75036f0e092c8bdd4d2472b71ec1d8c83d0c11228b2617e6e8f225ce8b", "transactionIndex":"0x0"}],
+		"logsBloom":"0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", "status":"0x1", "to":"0x6d714f86B9ED7D4aB8958950A594BccF9C327283", "transactionHash":"0x20451c75036f0e092c8bdd4d2472b71ec1d8c83d0c11228b2617e6e8f225ce8b", "transactionIndex":"0x0", "type":"0x0"
 	},
 	{
-		"blockHash":"0x%s", "blockNumber":"0x1", "contractAddress":null, "effectiveGasPrice":null, "cumulativeGasUsed":"0x0", "from":"0x97186a21fa8e7955c0f154f960d588c3aca44f14", "gasUsed":"0x0", 
+		"blockHash":"0x%s", "blockNumber":"0x1", "contractAddress":null, "effectiveGasPrice":null, "cumulativeGasUsed":"0x2710", "from":"0x97186a21fa8e7955c0f154f960d588c3aca44f14", "gasUsed":"0x0", 
 		"logs": [{"address":"0xA576C141e5659137ddDa4223d209d4744b2106BE", "blockHash":"0x%s", "blockNumber":"0x1", "data":"0x1229696f316a757678356730363365753474733833326e756b7034766763776b32676e63356375396179641a143136303030303030303030303030303030303030", "logIndex":"0x0", "removed":false, "topics":[], "transactionHash":"0xe0c62efd2eff70c4de294cc8a8c9dba3ac43b998aff604dd70c4f99272567bbd", "transactionIndex":"0x0"}],
 		"logsBloom":"0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000", "status":"0x1", "to":"0xA576C141e5659137ddDa4223d209d4744b2106BE", "transactionHash":"0xe0c62efd2eff70c4de294cc8a8c9dba3ac43b998aff604dd70c4f99272567bbd", "transactionIndex":"0x0", "type":"0x0"
 	}
-]`, hex.EncodeToString(blkHash[:]), hex.EncodeToString(blkHash[:]), hex.EncodeToString(blkHash[:])), string(actualByte))
+]`, hex.EncodeToString(blkHash[:]), hex.EncodeToString(blkHash[:]), hex.EncodeToString(blkHash[:]), hex.EncodeToString(blkHash[:])), string(actualByte))
 	}
 }
