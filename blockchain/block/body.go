@@ -22,9 +22,9 @@ type Body struct {
 
 // Proto converts Body to Protobuf
 func (b *Body) Proto() *iotextypes.BlockBody {
-	actions := []*iotextypes.Action{}
-	for _, act := range b.Actions {
-		actions = append(actions, act.Proto())
+	actions := make([]*iotextypes.Action, len(b.Actions))
+	for i, act := range b.Actions {
+		actions[i] = act.Proto()
 	}
 	return &iotextypes.BlockBody{
 		Actions: actions,
