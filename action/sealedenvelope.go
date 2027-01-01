@@ -295,18 +295,6 @@ func (sealed *SealedEnvelope) VerifySignature() error {
 		if hasVerifiedSecp256k1Sig(h[:], pubBytes, sealed.signature) {
 			return nil
 		}
-		// For TX_CONTAINER, gossip admission runs VerifySignature before Unfold and
-		// FromBlockProto, both of which need RecoverPubkey == srcPubkey. Recovering
-		// once for canonical secp256k1 signatures warms the recovery cache for those
-		// downstream passes; any non-matching recovery (e.g. flipped V) falls through
-		// to Verify to preserve identical validation semantics. Other encodings verify
-		// directly so invalid signatures pay a single CGo verification call.
-		if sealed.encoding == iotextypes.Encoding_TX_CONTAINER && isCanonicalSecp256k1KeyAndSig(pubBytes, sealed.signature) {
-			if recovered, recErr := crypto.RecoverPubkey(h[:], sealed.signature); recErr == nil && bytes.Equal(recovered.Bytes(), pubBytes) {
-				putVerifiedSecp256k1Recovery(h[:], pubBytes, sealed.signature)
-				return nil
-			}
-		}
 	}
 	if !sealed.SrcPubkey().Verify(h[:], sealed.Signature()) {
 		log.L().Info("failed to verify action hash",
