@@ -1,8 +1,10 @@
 package stakingindex
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/iotexproject/iotex-address/address"
 
@@ -64,7 +66,9 @@ func (h *historyIndexer) Buckets(height uint64) ([]*VoteBucket, error) {
 	if err != nil {
 		return nil, err
 	}
-	return batchAssembleVoteBucket(idxs, btks, h.contractAddr.String(), h.gbdFn(height)), nil
+	vbs := batchAssembleVoteBucket(idxs, btks, h.contractAddr.String(), h.gbdFn(height))
+	sortVoteBucketsByIndex(vbs)
+	return vbs, nil
 }
 
 // BucketsByIndices returns active buckets by indices
@@ -103,7 +107,15 @@ func (h *historyIndexer) BucketsByCandidate(ownerAddr address.Address, height ui
 			filteredBtks = append(filteredBtks, bkt)
 		}
 	}
-	return batchAssembleVoteBucket(filteredIdxs, filteredBtks, h.contractAddr.String(), h.gbdFn(height)), nil
+	vbs := batchAssembleVoteBucket(filteredIdxs, filteredBtks, h.contractAddr.String(), h.gbdFn(height))
+	sortVoteBucketsByIndex(vbs)
+	return vbs, nil
+}
+
+func sortVoteBucketsByIndex(vbs []*VoteBucket) {
+	slices.SortFunc(vbs, func(a, b *VoteBucket) int {
+		return cmp.Compare(a.Index, b.Index)
+	})
 }
 
 func (h *historyIndexer) TotalBucketCount(height uint64) (uint64, error) {

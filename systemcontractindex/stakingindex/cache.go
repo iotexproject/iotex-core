@@ -3,6 +3,7 @@ package stakingindex
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 
 	"github.com/iotexproject/iotex-address/address"
@@ -153,6 +154,7 @@ func (s *base) BucketIdxs() []uint64 {
 	for id := range s.buckets {
 		idxs = append(idxs, id)
 	}
+	slices.Sort(idxs)
 	return idxs
 }
 
@@ -185,6 +187,7 @@ func (s *base) BucketIdsByCandidate(candidate address.Address) []uint64 {
 	for idx := range s.bucketsByCandidate[cand] {
 		buckets = append(buckets, idx)
 	}
+	slices.Sort(buckets)
 	return buckets
 }
 

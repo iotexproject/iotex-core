@@ -6,9 +6,10 @@
 package staking
 
 import (
+	"cmp"
 	"context"
 	"math/big"
-	"sort"
+	"slices"
 
 	"github.com/pkg/errors"
 
@@ -552,23 +553,36 @@ func (c *candSR) readStateCandidates(ctx context.Context, req *iotexapi.ReadStak
 	all := c.AllCandidates()
 	sorted := make(CandidateList, len(all))
 	copy(sorted, all)
-	sort.Slice(sorted, func(i, j int) bool {
-		idI, idJ := "", ""
-		if id := sorted[i].GetIdentifier(); id != nil {
-			idI = id.String()
-		}
-		if id := sorted[j].GetIdentifier(); id != nil {
-			idJ = id.String()
-		}
-		if idI != idJ {
-			return idI < idJ
-		}
-		return sorted[i].Name < sorted[j].Name
-	})
+	sortCandidatesByIdentifier(sorted)
 	candidates := getPageOfCandidates(sorted, offset, limit)
 
 	list, err := toIoTeXTypesCandidateListV2(c, candidates, protocol.MustGetFeatureCtx(ctx))
 	return list, c.Height(), err
+}
+
+func sortCandidatesByIdentifier(cands CandidateList) {
+	slices.SortFunc(cands, func(a, b *Candidate) int {
+		idA, idB := "", ""
+		if id := a.GetIdentifier(); id != nil {
+			idA = id.String()
+		}
+		if id := b.GetIdentifier(); id != nil {
+			idB = id.String()
+		}
+		if c := cmp.Compare(idA, idB); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+}
+
+func sortCandidateV2s(cands []*iotextypes.CandidateV2) {
+	slices.SortFunc(cands, func(a, b *iotextypes.CandidateV2) int {
+		if c := cmp.Compare(a.Id, b.Id); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
 }
 
 func (c *candSR) readStateCandidateByName(ctx context.Context, req *iotexapi.ReadStakingDataRequest_CandidateByName) (*iotextypes.CandidateV2, uint64, error) {

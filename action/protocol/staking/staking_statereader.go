@@ -6,8 +6,11 @@
 package staking
 
 import (
+	"cmp"
 	"context"
 	"math/big"
+	"slices"
+	"sync"
 
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/iotexproject/iotex-proto/golang/iotexapi"
@@ -20,14 +23,42 @@ import (
 )
 
 type (
+	// nativeBucketsCache caches the full native bucket slice for the most
+	// recently queried height so consecutive paginated reads at the same height
+	// avoid re-scanning every native bucket from DB.
+	nativeBucketsCache struct {
+		mu      sync.RWMutex
+		height  uint64
+		valid   bool
+		buckets []*VoteBucket
+	}
+
 	// compositeStakingStateReader is the compositive staking state reader, which combine native and contract staking
 	compositeStakingStateReader struct {
 		contractIndexers    []ContractStakingIndexer
 		nativeIndexer       *CandidatesBucketsIndexer
 		nativeSR            CandidateStateReader
+		nativeCache         *nativeBucketsCache
 		calculateVoteWeight func(v *VoteBucket, selfStake bool) *big.Int
 	}
 )
+
+func (c *nativeBucketsCache) get(height uint64) ([]*VoteBucket, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if !c.valid || c.height != height {
+		return nil, false
+	}
+	return c.buckets, true
+}
+
+func (c *nativeBucketsCache) set(height uint64, buckets []*VoteBucket) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.height = height
+	c.buckets = buckets[:len(buckets):len(buckets)]
+	c.valid = true
+}
 
 // newCompositeStakingStateReader creates a new compositive staking state reader
 func newCompositeStakingStateReader(nativeIndexer *CandidatesBucketsIndexer, sr protocol.StateReader, calculateVoteWeight func(v *VoteBucket, selfStake bool) *big.Int, contractIndexers ...ContractStakingIndexer) (*compositeStakingStateReader, error) {
@@ -39,8 +70,41 @@ func newCompositeStakingStateReader(nativeIndexer *CandidatesBucketsIndexer, sr 
 		contractIndexers:    contractIndexers,
 		nativeIndexer:       nativeIndexer,
 		nativeSR:            nativeSR,
+		nativeCache:         &nativeBucketsCache{},
 		calculateVoteWeight: calculateVoteWeight,
 	}, nil
+}
+
+func (c *compositeStakingStateReader) loadNativeBuckets(inputHeight uint64) ([]*VoteBucket, uint64, error) {
+	if c.nativeCache != nil {
+		if cached, ok := c.nativeCache.get(inputHeight); ok {
+			return cached, inputHeight, nil
+		}
+	}
+	nativeBuckets, height, err := c.nativeSR.NativeBuckets()
+	if err != nil {
+		return nil, height, err
+	}
+	if c.nativeCache != nil {
+		c.nativeCache.set(height, nativeBuckets)
+	}
+	return nativeBuckets, height, nil
+}
+
+func (c *compositeStakingStateReader) readNativeStateBuckets(_ context.Context, req *iotexapi.ReadStakingDataRequest_VoteBuckets) (*iotextypes.VoteBucketList, uint64, error) {
+	inputHeight, err := c.nativeSR.SR().Height()
+	if err != nil {
+		return nil, 0, err
+	}
+	all, height, err := c.loadNativeBuckets(inputHeight)
+	if err != nil {
+		return nil, height, err
+	}
+	offset := int(req.GetPagination().GetOffset())
+	limit := int(req.GetPagination().GetLimit())
+	buckets := getPageOfBuckets(all, offset, limit)
+	pbBuckets, err := toIoTeXTypesVoteBucketList(c.nativeSR.SR(), buckets)
+	return pbBuckets, height, err
 }
 
 func (c *compositeStakingStateReader) readStateBuckets(ctx context.Context, req *iotexapi.ReadStakingDataRequest_VoteBuckets) (*iotextypes.VoteBucketList, uint64, error) {
@@ -63,7 +127,7 @@ func (c *compositeStakingStateReader) readStateBuckets(ctx context.Context, req 
 			return c.nativeIndexer.GetBuckets(epochStartHeight, offset, limit)
 		}
 		// read native buckets from state (paginated once)
-		return c.nativeSR.readStateBuckets(ctx, req)
+		return c.readNativeStateBuckets(ctx, req)
 	}
 
 	var (
@@ -85,25 +149,28 @@ func (c *compositeStakingStateReader) readStateBuckets(ctx context.Context, req 
 		}
 	}
 	if indexedNative == nil {
-		nativeBuckets, height, err = c.nativeSR.NativeBuckets()
+		nativeBuckets, height, err = c.loadNativeBuckets(inputHeight)
 		if err != nil {
 			return nil, 0, err
 		}
-	}
-
-	// read nft buckets
-	nftBuckets := make([]*VoteBucket, 0)
-	for _, indexer := range c.contractIndexers {
-		bkts, err := indexer.Buckets(height)
-		if err != nil {
-			return nil, 0, err
-		}
-		nftBuckets = append(nftBuckets, bkts...)
 	}
 
 	nativeLen := len(nativeBuckets)
 	if indexedNative != nil {
 		nativeLen = len(indexedNative.Buckets)
+	}
+
+	// Only query contract indexers when the requested page extends past the
+	// native buckets slice.
+	var nftBuckets []*VoteBucket
+	if limit > 0 && uint64(offset)+uint64(limit) > uint64(nativeLen) {
+		for _, indexer := range c.contractIndexers {
+			bkts, err := indexer.Buckets(height)
+			if err != nil {
+				return nil, 0, err
+			}
+			nftBuckets = appendSortedBuckets(nftBuckets, bkts)
+		}
 	}
 	nStart, nEnd, cStart, cEnd := compositePageBounds(nativeLen, len(nftBuckets), offset, limit)
 
@@ -156,16 +223,15 @@ func (c *compositeStakingStateReader) readStateBucketsByVoter(ctx context.Contex
 		}
 	}
 
-	// read LSD buckets
+	// read LSD buckets (sorted deterministically per contract before slicing)
 	nftBuckets := make([]*VoteBucket, 0)
 	for _, indexer := range c.contractIndexers {
 		bkts, err := indexer.Buckets(height)
 		if err != nil {
 			return nil, 0, err
 		}
-		nftBuckets = append(nftBuckets, bkts...)
+		nftBuckets = appendSortedBuckets(nftBuckets, filterBucketsByVoter(bkts, req.GetVoterAddress()))
 	}
-	nftBuckets = filterBucketsByVoter(nftBuckets, req.GetVoterAddress())
 	return c.paginateCompositeVoteBuckets(nativeBuckets, nftBuckets, height, req.GetPagination().GetOffset(), req.GetPagination().GetLimit())
 }
 
@@ -194,14 +260,14 @@ func (c *compositeStakingStateReader) readStateBucketsByCandidate(ctx context.Co
 		}
 	}
 
-	// read nft buckets
+	// read nft buckets (sorted deterministically per contract before slicing)
 	nftBuckets := make([]*VoteBucket, 0)
 	for _, indexer := range c.contractIndexers {
 		bkts, err := indexer.BucketsByCandidate(candidate.GetIdentifier(), height)
 		if err != nil {
 			return nil, 0, err
 		}
-		nftBuckets = append(nftBuckets, bkts...)
+		nftBuckets = appendSortedBuckets(nftBuckets, bkts)
 	}
 	return c.paginateCompositeVoteBuckets(nativeBuckets, nftBuckets, height, req.GetPagination().GetOffset(), req.GetPagination().GetLimit())
 }
@@ -494,4 +560,18 @@ func filterBucketsByVoter(buckets []*VoteBucket, voterAddress string) []*VoteBuc
 		}
 	}
 	return filtered
+}
+
+// appendSortedBuckets appends src to dst and sorts the newly appended range by
+// bucket Index ascending without mutating src.
+func appendSortedBuckets(dst, src []*VoteBucket) []*VoteBucket {
+	if len(src) == 0 {
+		return dst
+	}
+	start := len(dst)
+	dst = append(dst, src...)
+	slices.SortFunc(dst[start:], func(a, b *VoteBucket) int {
+		return cmp.Compare(a.Index, b.Index)
+	})
+	return dst
 }

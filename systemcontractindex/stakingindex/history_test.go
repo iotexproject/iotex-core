@@ -118,3 +118,75 @@ func TestHistoryIndexerBucketsByIndicesSkipsMissingBuckets(t *testing.T) {
 	_, err = history.BucketsByIndices([]uint64{2, 777}, 10)
 	require.ErrorContains(t, err, "backend failure")
 }
+
+func TestContractBucketOrderingLiveAndHistorical(t *testing.T) {
+	ctx := context.Background()
+	contract := identityset.Address(0)
+	candA, candB := identityset.Address(1), identityset.Address(2)
+	owner := identityset.Address(3)
+
+	const total = 220
+	var (
+		keys, values [][]byte
+		wantAll      = make([]uint64, 0, total)
+		wantCandA    = make([]uint64, 0, total/2)
+	)
+	// Insert keys in reverse order so both live map iteration and historical
+	// state iteration would be non-ascending without explicit sorting.
+	cfg := db.DefaultConfig
+	cfg.DbPath = filepath.Join(t.TempDir(), "order-index.db")
+	duration := func(start, end, view uint64) time.Duration { return time.Duration(end-start) * time.Second }
+	live, err := NewIndexer(db.NewBoltDB(cfg), contract, 1, duration,
+		WithCalculateUnmutedVoteWeightFn(func(*VoteBucket) *big.Int { return big.NewInt(0) }))
+	require.NoError(t, err)
+	require.NoError(t, live.Start(ctx))
+	t.Cleanup(func() { require.NoError(t, live.Stop(ctx)) })
+
+	handler := newEventHandler(live.bucketNS, newWrappedCache(live.cache))
+	for id := uint64(total); id >= 1; id-- {
+		cand := candB
+		if id%2 == 1 {
+			cand = candA
+		}
+		bkt := &Bucket{Candidate: cand, Owner: owner, StakedAmount: big.NewInt(int64(id)), StakedDuration: 10}
+		require.NoError(t, handler.PutBucket(ctx, contract, id, bkt))
+		data, err := bkt.Serialize()
+		require.NoError(t, err)
+		keys = append(keys, byteutil.Uint64ToBytes(id))
+		values = append(values, data)
+	}
+	require.NoError(t, live.commit(ctx, handler, 10))
+	for id := uint64(1); id <= total; id++ {
+		wantAll = append(wantAll, id)
+		if id%2 == 1 {
+			wantCandA = append(wantCandA, id)
+		}
+	}
+
+	reader := mock_chainmanager.NewMockStateReader(gomock.NewController(t))
+	reader.EXPECT().States(gomock.Any(), gomock.Any()).DoAndReturn(func(...protocol.StateOption) (uint64, state.Iterator, error) {
+		iter, err := state.NewIterator(keys, values)
+		return 10, iter, err
+	}).AnyTimes()
+	history := NewHistoryIndexer(reader, contract, 1, nil, nil, live.genBlockDurationFn)
+
+	extractIDs := func(bkts []*VoteBucket) []uint64 {
+		ids := make([]uint64, len(bkts))
+		for i, b := range bkts {
+			ids[i] = b.Index
+		}
+		return ids
+	}
+
+	for _, indexer := range []staking.ContractStakingIndexer{live, history} {
+		for run := 0; run < 5; run++ {
+			all, err := indexer.Buckets(10)
+			require.NoError(t, err)
+			require.Equal(t, wantAll, extractIDs(all))
+
+			byCand, err := indexer.BucketsByCandidate(candA, 10)
+			require.NoError(t, err)
+			require.Equal(t, wantCandA, extractIDs(byCand))
+		}
+	}
+}

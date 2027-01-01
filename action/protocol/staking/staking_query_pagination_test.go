@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rolldpos"
@@ -72,76 +74,27 @@ func TestCompositeStakingStateReaderPaginationSinglePass(t *testing.T) {
 		{Index: 11, Candidate: candAddr, Owner: voter, StakedAmount: big.NewInt(200), StakedDuration: 24 * time.Hour, CreateTime: time.Unix(201, 0), StakeStartTime: time.Unix(201, 0), AutoStake: true, ContractAddress: contractAddr, UnstakeStartBlockHeight: MaxDurationNumber},
 	}
 
-	keys := make([][]byte, len(nativeBuckets))
-	serialized := make([][]byte, len(nativeBuckets))
-	for i, b := range nativeBuckets {
-		keys[i] = byteutil.Uint64ToBytesBigEndian(uint64(i))
-		var err error
-		serialized[i], err = state.Serialize(b)
-		r.NoError(err)
-	}
-
-	newCtx := func() context.Context {
-		reg := protocol.NewRegistry()
-		rp := rolldpos.NewProtocol(10, 10, 10)
-		r.NoError(rp.Register(reg))
-		g := genesis.TestDefault()
-		ctx := genesis.WithGenesisContext(context.Background(), g)
-		ctx = protocol.WithRegistry(ctx, reg)
-		ctx = protocol.WithBlockCtx(ctx, protocol.BlockCtx{BlockHeight: 15})
-		return protocol.WithFeatureCtx(ctx)
-	}
-
 	newMockSF := func(ctrl *gomock.Controller, height uint64, hasNative bool) *mock_factory.MockFactory {
-		sf := mock_factory.NewMockFactory(ctrl)
-		sf.EXPECT().Height().Return(height, nil).AnyTimes()
-		candCenter, err := NewCandidateCenter(CandidateList{
-			{
-				Owner:              candAddr,
-				Operator:           candAddr,
-				Reward:             candAddr,
-				Name:               "candA",
-				Votes:              big.NewInt(100),
-				SelfStakeBucketIdx: candidateNoSelfStakeBucketIndex,
-				SelfStake:          big.NewInt(100),
-			},
-		})
-		r.NoError(err)
-		sf.EXPECT().ReadView(gomock.Any()).Return(&viewData{
-			candCenter: candCenter,
-			bucketPool: &BucketPool{total: &totalAmount{amount: big.NewInt(60), count: uint64(len(nativeBuckets))}},
-		}, nil).AnyTimes()
-		sf.EXPECT().States(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(...protocol.StateOption) (uint64, state.Iterator, error) {
+		var h atomic.Uint64
+		h.Store(height)
+		cands := CandidateList{{
+			Owner:              candAddr,
+			Operator:           candAddr,
+			Reward:             candAddr,
+			Name:               "candA",
+			Votes:              big.NewInt(100),
+			SelfStakeBucketIdx: candidateNoSelfStakeBucketIndex,
+			SelfStake:          big.NewInt(100),
+		}}
+		return newDynamicMockSF(t, ctrl, &h, func() []*VoteBucket {
 			if !hasNative {
-				iter, err := state.NewIterator(nil, nil)
-				return height, iter, err
+				return nil
 			}
-			iter, err := state.NewIterator(keys, serialized)
-			return height, iter, err
-		}).AnyTimes()
-		sf.EXPECT().State(gomock.AssignableToTypeOf(&BucketIndices{}), gomock.Any()).DoAndReturn(func(arg0 any, _ ...protocol.StateOption) (uint64, error) {
-			if !hasNative {
-				return 0, state.ErrStateNotExist
-			}
-			*(arg0.(*BucketIndices)) = []uint64{0, 1, 2}
-			return height, nil
-		}).AnyTimes()
-		sf.EXPECT().State(gomock.AssignableToTypeOf(&VoteBucket{}), gomock.Any()).DoAndReturn(func(arg0 any, opts ...protocol.StateOption) (uint64, error) {
-			cfg := &protocol.StateConfig{}
-			r.NoError(opts[1](cfg))
-			idx := byteutil.BytesToUint64BigEndian(cfg.Key[1:])
-			*(arg0.(*VoteBucket)) = *nativeBuckets[idx]
-			return height, nil
-		}).AnyTimes()
-		sf.EXPECT().State(gomock.AssignableToTypeOf(&totalBucketCount{}), gomock.Any()).DoAndReturn(func(arg0 any, _ ...protocol.StateOption) (uint64, error) {
-			*(arg0.(*totalBucketCount)) = totalBucketCount{count: uint64(len(nativeBuckets))}
-			return height, nil
-		}).AnyTimes()
-		sf.EXPECT().State(gomock.AssignableToTypeOf(&Endorsement{}), gomock.Any()).Return(uint64(0), state.ErrStateNotExist).AnyTimes()
-		return sf
+			return nativeBuckets
+		}, nil, cands)
 	}
 
-	ctx := newCtx()
+	ctx := newTestStakingContext(t, 15)
 
 	t.Run("native only no double pagination", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
@@ -501,6 +454,339 @@ func bucketIndices(bkts []*iotextypes.VoteBucket) []uint64 {
 		res[i] = b.Index
 	}
 	return res
+}
+
+// mapContractStakingIndexer is a real Go map-backed ContractStakingIndexer
+// whose Buckets and BucketsByCandidate iterate a Go map without sorting,
+// exercising composite pagination against randomized map iteration order.
+type mapContractStakingIndexer struct {
+	ContractStakingIndexer
+	heightFn func() uint64
+	buckets  map[uint64]*VoteBucket
+}
+
+func (m *mapContractStakingIndexer) StartHeight() uint64     { return 1 }
+func (m *mapContractStakingIndexer) Height() (uint64, error) { return m.heightFn(), nil }
+func (m *mapContractStakingIndexer) Buckets(uint64) ([]*VoteBucket, error) {
+	res := make([]*VoteBucket, 0, len(m.buckets))
+	for _, b := range m.buckets {
+		res = append(res, b)
+	}
+	return res, nil
+}
+func (m *mapContractStakingIndexer) BucketsByCandidate(cand address.Address, _ uint64) ([]*VoteBucket, error) {
+	res := make([]*VoteBucket, 0, len(m.buckets))
+	for _, b := range m.buckets {
+		if address.Equal(b.Candidate, cand) {
+			res = append(res, b)
+		}
+	}
+	return res, nil
+}
+
+func newTestStakingContext(t *testing.T, height uint64) context.Context {
+	t.Helper()
+	reg := protocol.NewRegistry()
+	require.NoError(t, rolldpos.NewProtocol(10, 10, 10).Register(reg))
+	ctx := genesis.WithGenesisContext(context.Background(), genesis.TestDefault())
+	ctx = protocol.WithRegistry(ctx, reg)
+	ctx = protocol.WithBlockCtx(ctx, protocol.BlockCtx{BlockHeight: height})
+	return protocol.WithFeatureCtx(ctx)
+}
+
+func newDynamicMockSF(t *testing.T, ctrl *gomock.Controller, height *atomic.Uint64, bucketsFn func() []*VoteBucket, loadCount *atomic.Int64, cands CandidateList) *mock_factory.MockFactory {
+	t.Helper()
+	sf := mock_factory.NewMockFactory(ctrl)
+	candCenter, err := NewCandidateCenter(cands)
+	require.NoError(t, err)
+	sf.EXPECT().Height().DoAndReturn(func() (uint64, error) { return height.Load(), nil }).AnyTimes()
+	sf.EXPECT().ReadView(gomock.Any()).DoAndReturn(func(string) (any, error) {
+		return &viewData{
+			candCenter: candCenter,
+			bucketPool: &BucketPool{total: &totalAmount{amount: big.NewInt(0), count: uint64(len(bucketsFn()))}},
+		}, nil
+	}).AnyTimes()
+	sf.EXPECT().States(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(func(...protocol.StateOption) (uint64, state.Iterator, error) {
+		if loadCount != nil {
+			loadCount.Add(1)
+		}
+		bkts := bucketsFn()
+		keys := make([][]byte, len(bkts))
+		vals := make([][]byte, len(bkts))
+		for i, b := range bkts {
+			keys[i] = byteutil.Uint64ToBytesBigEndian(b.Index)
+			var err error
+			vals[i], err = state.Serialize(b)
+			require.NoError(t, err)
+		}
+		iter, err := state.NewIterator(keys, vals)
+		return height.Load(), iter, err
+	}).AnyTimes()
+	sf.EXPECT().State(gomock.AssignableToTypeOf(&BucketIndices{}), gomock.Any()).DoAndReturn(func(arg0 any, _ ...protocol.StateOption) (uint64, error) {
+		bkts := bucketsFn()
+		if len(bkts) == 0 {
+			return 0, state.ErrStateNotExist
+		}
+		idxs := make(BucketIndices, len(bkts))
+		for i, b := range bkts {
+			idxs[i] = b.Index
+		}
+		*(arg0.(*BucketIndices)) = idxs
+		return height.Load(), nil
+	}).AnyTimes()
+	sf.EXPECT().State(gomock.AssignableToTypeOf(&VoteBucket{}), gomock.Any()).DoAndReturn(func(arg0 any, opts ...protocol.StateOption) (uint64, error) {
+		cfg := &protocol.StateConfig{}
+		require.NoError(t, opts[1](cfg))
+		idx := byteutil.BytesToUint64BigEndian(cfg.Key[1:])
+		for _, b := range bucketsFn() {
+			if b.Index == idx {
+				*(arg0.(*VoteBucket)) = *b
+				return height.Load(), nil
+			}
+		}
+		return height.Load(), state.ErrStateNotExist
+	}).AnyTimes()
+	sf.EXPECT().State(gomock.AssignableToTypeOf(&totalBucketCount{}), gomock.Any()).DoAndReturn(func(arg0 any, _ ...protocol.StateOption) (uint64, error) {
+		*(arg0.(*totalBucketCount)) = totalBucketCount{count: uint64(len(bucketsFn()))}
+		return height.Load(), nil
+	}).AnyTimes()
+	sf.EXPECT().State(gomock.AssignableToTypeOf(&Endorsement{}), gomock.Any()).Return(uint64(0), state.ErrStateNotExist).AnyTimes()
+	return sf
+}
+
+func TestCompositeContractBucketsMapOrderPagination(t *testing.T) {
+	r := require.New(t)
+	voter := identityset.Address(1)
+	candAddr := identityset.Address(2)
+	contractAddr := "io10a298zmzvrt4guq79a9f4x7qedj59y7ery84he"
+
+	const (
+		nativeCount   = 10
+		contractCount = 220
+		pageSize      = 25
+	)
+	nativeBkts := make([]*VoteBucket, nativeCount)
+	want := make([]uint64, 0, nativeCount+contractCount)
+	for i := 0; i < nativeCount; i++ {
+		nativeBkts[i] = &VoteBucket{
+			Index: uint64(i), Candidate: candAddr, Owner: voter,
+			StakedAmount: big.NewInt(10), StakedDuration: 24 * time.Hour,
+			CreateTime: time.Unix(100, 0), StakeStartTime: time.Unix(100, 0), AutoStake: true,
+		}
+		want = append(want, uint64(i))
+	}
+	contractMap := make(map[uint64]*VoteBucket, contractCount)
+	for i := 1; i <= contractCount; i++ {
+		id := uint64(i)
+		contractMap[id] = &VoteBucket{
+			Index: id, Candidate: candAddr, Owner: voter,
+			StakedAmount: big.NewInt(100), StakedDuration: 24 * time.Hour,
+			CreateTime: time.Unix(200, 0), StakeStartTime: time.Unix(200, 0), AutoStake: true,
+			ContractAddress: contractAddr, UnstakeStartBlockHeight: MaxDurationNumber,
+		}
+		want = append(want, id)
+	}
+
+	var h atomic.Uint64
+	h.Store(15)
+	cands := CandidateList{{
+		Owner: candAddr, Operator: candAddr, Reward: candAddr, Name: "candA",
+		Votes: big.NewInt(100), SelfStakeBucketIdx: candidateNoSelfStakeBucketIndex, SelfStake: big.NewInt(100),
+	}}
+	sf := newDynamicMockSF(t, gomock.NewController(t), &h, func() []*VoteBucket { return nativeBkts }, nil, cands)
+	ci := &mapContractStakingIndexer{heightFn: h.Load, buckets: contractMap}
+	stakeSR, err := newCompositeStakingStateReader(nil, sf, func(v *VoteBucket, _ bool) *big.Int { return v.StakedAmount }, ci)
+	r.NoError(err)
+	ctx := newTestStakingContext(t, 15)
+
+	collectAll := func(fetch func(offset, limit uint32) (*iotextypes.VoteBucketList, uint64, error)) []uint64 {
+		var got []uint64
+		for offset := uint32(0); ; offset += pageSize {
+			page, gotH, err := fetch(offset, pageSize)
+			r.NoError(err)
+			r.EqualValues(15, gotH)
+			if len(page.Buckets) == 0 {
+				break
+			}
+			got = append(got, bucketIndices(page.Buckets)...)
+		}
+		return got
+	}
+
+	for run := 0; run < 5; run++ {
+		r.Equal(want, collectAll(func(offset, limit uint32) (*iotextypes.VoteBucketList, uint64, error) {
+			return stakeSR.readStateBuckets(ctx, &iotexapi.ReadStakingDataRequest_VoteBuckets{
+				Pagination: &iotexapi.PaginationParam{Offset: offset, Limit: limit},
+			})
+		}))
+		r.Equal(want, collectAll(func(offset, limit uint32) (*iotextypes.VoteBucketList, uint64, error) {
+			return stakeSR.readStateBucketsByVoter(ctx, &iotexapi.ReadStakingDataRequest_VoteBucketsByVoter{
+				VoterAddress: voter.String(),
+				Pagination:   &iotexapi.PaginationParam{Offset: offset, Limit: limit},
+			})
+		}))
+		r.Equal(want, collectAll(func(offset, limit uint32) (*iotextypes.VoteBucketList, uint64, error) {
+			return stakeSR.readStateBucketsByCandidate(ctx, &iotexapi.ReadStakingDataRequest_VoteBucketsByCandidate{
+				CandName:   "candA",
+				Pagination: &iotexapi.PaginationParam{Offset: offset, Limit: limit},
+			})
+		}))
+	}
+}
+
+func TestCandidatesBucketsIndexerSortedPagination(t *testing.T) {
+	r := require.New(t)
+	testPath, err := testutil.PathOfTempFile("test-cbi-sorted-candidates")
+	r.NoError(err)
+	defer testutil.CleanupPath(testPath)
+	cfg := db.DefaultConfig
+	cfg.DbPath = testPath
+	cbi, err := NewStakingCandidatesBucketsIndexer(db.NewBoltDB(cfg))
+	r.NoError(err)
+	ctx := newTestStakingContext(t, 15)
+	r.NoError(cbi.Start(ctx))
+	defer func() { r.NoError(cbi.Stop(ctx)) }()
+
+	// Store intentionally unsorted candidates, including one legacy entry with
+	// empty Id (must backfill from OwnerAddress before sorting) and duplicate Id
+	// entries that tie-break by Name.
+	unsorted := []*iotextypes.CandidateV2{
+		{OwnerAddress: "io1zzz", Id: "io1zzz", Name: "z-cand", TotalWeightedVotes: "10"},
+		{OwnerAddress: "io1mmm", Id: "", Name: "m-legacy", TotalWeightedVotes: "20"},
+		{OwnerAddress: "io1bbb", Id: "io1bbb", Name: "b-second", TotalWeightedVotes: "30"},
+		{OwnerAddress: "io1aaa", Id: "io1aaa", Name: "a-cand", TotalWeightedVotes: "40"},
+		{OwnerAddress: "io1bbb", Id: "io1bbb", Name: "b-first", TotalWeightedVotes: "50"},
+		{OwnerAddress: "io1ccc", Id: "io1ccc", Name: "c-cand", TotalWeightedVotes: "60"},
+	}
+	r.NoError(cbi.PutCandidates(1, &iotextypes.CandidateListV2{Candidates: unsorted}))
+
+	var h atomic.Uint64
+	h.Store(15)
+	sf := newDynamicMockSF(t, gomock.NewController(t), &h, func() []*VoteBucket { return nil }, nil, nil)
+	stakeSR, err := newCompositeStakingStateReader(cbi, sf, func(v *VoteBucket, _ bool) *big.Int { return v.StakedAmount })
+	r.NoError(err)
+
+	want := []string{
+		"io1aaa/a-cand",
+		"io1bbb/b-first",
+		"io1bbb/b-second",
+		"io1ccc/c-cand",
+		"io1mmm/m-legacy",
+		"io1zzz/z-cand",
+	}
+	var got []string
+	for offset := uint32(0); offset < uint32(len(want)); offset += 2 {
+		page, gotH, err := stakeSR.readStateCandidates(ctx, &iotexapi.ReadStakingDataRequest_Candidates{
+			Pagination: &iotexapi.PaginationParam{Offset: offset, Limit: 2},
+		})
+		r.NoError(err)
+		r.EqualValues(1, gotH)
+		for _, c := range page.Candidates {
+			got = append(got, c.Id+"/"+c.Name)
+		}
+	}
+	r.Equal(want, got)
+}
+
+func TestNativeBucketsCacheAcrossPaginatedReadState(t *testing.T) {
+	r := require.New(t)
+	voter := identityset.Address(1)
+	candAddr := identityset.Address(2)
+	contractAddr := "io10a298zmzvrt4guq79a9f4x7qedj59y7ery84he"
+
+	makeBucket := func(idx uint64, contract string) *VoteBucket {
+		return &VoteBucket{
+			Index: idx, Candidate: candAddr, Owner: voter,
+			StakedAmount: big.NewInt(10), StakedDuration: 24 * time.Hour,
+			CreateTime: time.Unix(100, 0), StakeStartTime: time.Unix(100, 0),
+			AutoStake: true, ContractAddress: contract, UnstakeStartBlockHeight: MaxDurationNumber,
+		}
+	}
+
+	var (
+		mu         sync.RWMutex
+		nativeBkts = []*VoteBucket{makeBucket(0, ""), makeBucket(1, ""), makeBucket(2, ""), makeBucket(3, "")}
+		height     atomic.Uint64
+		loadCount  atomic.Int64
+	)
+	height.Store(15)
+	getNative := func() []*VoteBucket {
+		mu.RLock()
+		defer mu.RUnlock()
+		return append([]*VoteBucket(nil), nativeBkts...)
+	}
+
+	contractMap := map[uint64]*VoteBucket{10: makeBucket(10, contractAddr), 11: makeBucket(11, contractAddr)}
+	sf := newDynamicMockSF(t, gomock.NewController(t), &height, getNative, &loadCount, nil)
+	ci := &mapContractStakingIndexer{heightFn: height.Load, buckets: contractMap}
+	p := &Protocol{contractStakingIndexerV2: ci}
+	ctx := newTestStakingContext(t, 15)
+
+	readPage := func(offset, limit uint32) (*iotextypes.VoteBucketList, uint64) {
+		mBytes, err := proto.Marshal(&iotexapi.ReadStakingDataMethod{Method: iotexapi.ReadStakingDataMethod_COMPOSITE_BUCKETS})
+		r.NoError(err)
+		aBytes, err := proto.Marshal(&iotexapi.ReadStakingDataRequest{
+			Request: &iotexapi.ReadStakingDataRequest_Buckets{
+				Buckets: &iotexapi.ReadStakingDataRequest_VoteBuckets{
+					Pagination: &iotexapi.PaginationParam{Offset: offset, Limit: limit},
+				},
+			},
+		})
+		r.NoError(err)
+		raw, gotH, err := p.ReadState(ctx, sf, mBytes, aBytes)
+		r.NoError(err)
+		var out iotextypes.VoteBucketList
+		r.NoError(proto.Unmarshal(raw, &out))
+		return &out, gotH
+	}
+
+	// 5 consecutive paginated ReadState calls at height 15 (native-only, boundary,
+	// and pure contract-bucket pages) must load native buckets from DB only ONCE.
+	pages := []struct {
+		offset, limit uint32
+		want          []uint64
+	}{
+		{0, 2, []uint64{0, 1}},
+		{2, 2, []uint64{2, 3}},
+		{3, 2, []uint64{3, 10}},
+		{4, 2, []uint64{10, 11}},
+		{5, 2, []uint64{11}},
+	}
+	for _, tc := range pages {
+		out, gotH := readPage(tc.offset, tc.limit)
+		r.EqualValues(15, gotH)
+		r.Equal(tc.want, bucketIndices(out.Buckets))
+	}
+	r.EqualValues(1, loadCount.Load())
+
+	// Concurrent readers at the same height stay race-free and hit the cache.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			out, gotH := readPage(0, 6)
+			r.EqualValues(15, gotH)
+			r.Equal([]uint64{0, 1, 2, 3, 10, 11}, bucketIndices(out.Buckets))
+		}()
+	}
+	wg.Wait()
+	r.EqualValues(1, loadCount.Load())
+
+	// Advancing height invalidates the cache and refreshes native buckets once.
+	mu.Lock()
+	nativeBkts = append(nativeBkts, makeBucket(4, ""))
+	mu.Unlock()
+	height.Store(16)
+	ctx = newTestStakingContext(t, 16)
+
+	out, gotH := readPage(3, 3)
+	r.EqualValues(16, gotH)
+	r.Equal([]uint64{3, 4, 10}, bucketIndices(out.Buckets))
+	out, gotH = readPage(4, 3)
+	r.EqualValues(16, gotH)
+	r.Equal([]uint64{4, 10, 11}, bucketIndices(out.Buckets))
+	r.EqualValues(2, loadCount.Load())
 }
 
 var _ address.Address = identityset.Address(0)
