@@ -12,6 +12,8 @@ import (
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
@@ -320,7 +322,7 @@ func TestReadStateCachedHistoricalHeightOnNonArchiveNode(t *testing.T) {
 
 	// Populate readCache for a historical epoch-start height (height=5 < tip=10),
 	// mirroring how GetEpochMeta populates ActiveBlockProducersByEpoch before
-	// ioctl node delegate calls ReadState at that height.
+	// ioctl node delegate reads ProbationListByEpoch and ActiveBlockProducersByEpoch.
 	cachedKey := ReadKey{
 		Name:   "poll",
 		Height: "5",
@@ -329,17 +331,23 @@ func TestReadStateCachedHistoricalHeightOnNonArchiveNode(t *testing.T) {
 	}
 	cache.Put(cachedKey.Hash(), []byte("cached-producers"))
 
-	bc.EXPECT().TipHeight().Return(uint64(10)).Times(2)
+	bc.EXPECT().TipHeight().Return(uint64(10)).Times(3)
 	pp.EXPECT().Name().Return("poll").Times(2)
 	dao.EXPECT().GetBlockHash(uint64(5)).Return(hash.ZeroHash256, nil)
 
-	// Cached historical height succeeds on a non-archive node.
+	// 1. Uncached ProbationListByEpoch at epoch start height returns codes.NotFound
+	// with ErrArchiveNotSupported's message so released ioctl skips probation data.
+	_, err := core.ReadState("poll", "5", []byte("ProbationListByEpoch"), [][]byte{[]byte("2")})
+	require.Equal(t, codes.NotFound, status.Code(err))
+	require.ErrorContains(t, err, ErrArchiveNotSupported.Error())
+
+	// 2. Cached ActiveBlockProducersByEpoch at epoch start height succeeds.
 	resp, err := core.ReadState("poll", "5", []byte("ActiveBlockProducersByEpoch"), [][]byte{[]byte("2")})
 	require.NoError(t, err)
 	require.Equal(t, []byte("cached-producers"), resp.Data)
 	require.Equal(t, uint64(5), resp.BlockIdentifier.Height)
 
-	// Uncached historical height still returns ErrArchiveNotSupported on a non-archive node.
-	_, err = core.ReadState("poll", "4", []byte("ActiveBlockProducersByEpoch"), [][]byte{[]byte("1")})
-	require.ErrorIs(t, err, ErrArchiveNotSupported)
+	// 3. Future height (tip + 1) still returns codes.InvalidArgument.
+	_, err = core.ReadState("poll", "11", []byte("ActiveBlockProducersByEpoch"), [][]byte{[]byte("3")})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
 }

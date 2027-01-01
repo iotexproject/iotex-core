@@ -285,8 +285,8 @@ func TestReadStateFutureAndHistoricalHeight(t *testing.T) {
 		r.ErrorIs(err, ErrArchiveNotSupported)
 
 		_, err = core.ReadState("poll", "5", []byte("method"), nil)
-		r.ErrorIs(err, ErrArchiveNotSupported)
-		r.NotEqual(codes.NotFound, status.Code(err))
+		r.Equal(codes.NotFound, status.Code(err))
+		r.ErrorContains(err, ErrArchiveNotSupported.Error())
 	})
 
 	t.Run("uses requested height for BlockCtx, BlockchainCtx, and BlockTimeStamp on historical read", func(t *testing.T) {

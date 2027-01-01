@@ -857,8 +857,11 @@ func (core *coreService) ReadState(protocolID string, height string, methodName 
 	}
 	data, readStateHeight, err := core.readState(context.Background(), p, height, methodName, arguments...)
 	if err != nil {
+		// Preserve codes.NotFound for ErrArchiveNotSupported so released ioctl
+		// clients (such as `ioctl node delegate` reading ProbationListByEpoch)
+		// continue to treat uncached historical reads as not found.
 		if errors.Is(err, ErrArchiveNotSupported) {
-			return nil, err
+			return nil, status.Error(codes.NotFound, err.Error())
 		}
 		if _, ok := status.FromError(err); ok {
 			return nil, err
