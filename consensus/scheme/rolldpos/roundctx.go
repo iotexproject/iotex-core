@@ -297,6 +297,24 @@ func (ctx *roundCtx) checkSigning(topic ConsensusVoteTopic, blkHash []byte) (sig
 	)
 }
 
+// checkBeforeMintProposal refuses to mint a new block if this node has already
+// signed any PROPOSAL (whether for a real block or an empty nil-hash block) in
+// the current (height, round). It has no side effect and returns nil when
+// enforceLock is disabled.
+func (ctx *roundCtx) checkBeforeMintProposal() error {
+	if !ctx.enforceLock || ctx.eManager == nil {
+		return nil
+	}
+	sv := ctx.eManager.SignedVote(PROPOSAL)
+	if sv != nil && sv.height == ctx.height && sv.round == ctx.roundNum {
+		return errors.Errorf(
+			"refuse to sign topic %d at height %d round %d: already signed %x",
+			PROPOSAL, ctx.height, ctx.roundNum, sv.blkHash,
+		)
+	}
+	return nil
+}
+
 // hasValidProofOfLock reports whether the proof of lock held for blockInLock
 // is a quorum that other nodes will accept when this node re-proposes it. A
 // lock taken on 2/3 LOCK (NewPreCommitEndorsement) may hold a weaker proof.
