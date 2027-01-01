@@ -7,6 +7,7 @@ package staking
 
 import (
 	"context"
+	"sync"
 
 	"github.com/pkg/errors"
 	"google.golang.org/protobuf/proto"
@@ -37,11 +38,16 @@ var (
 
 // CandidatesBucketsIndexer is an indexer to store candidates by given height
 type CandidatesBucketsIndexer struct {
+	mu                     sync.RWMutex
 	latestCandidatesHeight uint64
 	latestBucketsHeight    uint64
 	latestCandidatesHash   hash.Hash160
 	latestBucketsHash      hash.Hash160
 	kvStore                db.KVStoreForRangeIndex
+	bucketsGen             uint64
+	cachedBucketsHeight    uint64
+	cachedBucketsValid     bool
+	cachedBuckets          []*iotextypes.VoteBucket
 }
 
 // NewStakingCandidatesBucketsIndexer creates a new StakingCandidatesIndexer
@@ -56,6 +62,8 @@ func NewStakingCandidatesBucketsIndexer(kv db.KVStoreForRangeIndex) (*Candidates
 
 // Start starts the indexer
 func (cbi *CandidatesBucketsIndexer) Start(ctx context.Context) error {
+	cbi.mu.Lock()
+	defer cbi.mu.Unlock()
 	if err := cbi.kvStore.Start(ctx); err != nil {
 		return err
 	}
@@ -98,11 +106,15 @@ func (cbi *CandidatesBucketsIndexer) Start(ctx context.Context) error {
 	default:
 		return err
 	}
+	cbi.invalidateBucketsCacheLocked()
 	return nil
 }
 
 // Stop stops the indexer
 func (cbi *CandidatesBucketsIndexer) Stop(ctx context.Context) error {
+	cbi.mu.Lock()
+	defer cbi.mu.Unlock()
+	cbi.invalidateBucketsCacheLocked()
 	return cbi.kvStore.Stop(ctx)
 }
 
@@ -113,6 +125,8 @@ func (cbi *CandidatesBucketsIndexer) PutCandidates(height uint64, candidates *io
 		return err
 	}
 
+	cbi.mu.Lock()
+	defer cbi.mu.Unlock()
 	if err := cbi.putToIndexer(StakingCandidatesNamespace, height, candidatesBytes); err != nil {
 		return err
 	}
@@ -122,11 +136,13 @@ func (cbi *CandidatesBucketsIndexer) PutCandidates(height uint64, candidates *io
 
 // GetCandidates gets candidates from indexer given epoch start height
 func (cbi *CandidatesBucketsIndexer) GetCandidates(height uint64, offset, limit uint32) (*iotextypes.CandidateListV2, uint64, error) {
+	cbi.mu.RLock()
 	if height > cbi.latestCandidatesHeight {
 		height = cbi.latestCandidatesHeight
 	}
-	candidateList := &iotextypes.CandidateListV2{}
 	ret, err := getFromIndexer(cbi.kvStore, StakingCandidatesNamespace, height)
+	cbi.mu.RUnlock()
+	candidateList := &iotextypes.CandidateListV2{}
 	cause := errors.Cause(err)
 	if cause == db.ErrNotExist || cause == db.ErrBucketNotExist {
 		return candidateList, height, nil
@@ -137,17 +153,18 @@ func (cbi *CandidatesBucketsIndexer) GetCandidates(height uint64, offset, limit 
 	if err := proto.Unmarshal(ret, candidateList); err != nil {
 		return nil, height, err
 	}
-	start, end, ok := pageBounds(len(candidateList.Candidates), offset, limit)
-	if !ok {
-		return &iotextypes.CandidateListV2{}, height, nil
-	}
-	candidateList.Candidates = candidateList.Candidates[start:end]
-	// fill id if it's empty for backward compatibility
+	// fill id if it's empty for backward compatibility before sorting
 	for i := range candidateList.Candidates {
 		if candidateList.Candidates[i].Id == "" {
 			candidateList.Candidates[i].Id = candidateList.Candidates[i].OwnerAddress
 		}
 	}
+	sortCandidateV2s(candidateList.Candidates)
+	start, end, ok := pageBounds(len(candidateList.Candidates), offset, limit)
+	if !ok {
+		return &iotextypes.CandidateListV2{}, height, nil
+	}
+	candidateList.Candidates = candidateList.Candidates[start:end]
 	return candidateList, height, nil
 }
 
@@ -158,36 +175,92 @@ func (cbi *CandidatesBucketsIndexer) PutBuckets(height uint64, buckets *iotextyp
 		return err
 	}
 
+	cbi.mu.Lock()
+	defer cbi.mu.Unlock()
 	if err := cbi.putToIndexer(StakingBucketsNamespace, height, bucketsBytes); err != nil {
 		return err
 	}
 	cbi.latestBucketsHeight = height
+	cbi.invalidateBucketsCacheLocked()
 	return nil
 }
 
 // GetBuckets gets vote buckets from indexer given epoch start height
 func (cbi *CandidatesBucketsIndexer) GetBuckets(height uint64, offset, limit uint32) (*iotextypes.VoteBucketList, uint64, error) {
-	if height > cbi.latestBucketsHeight {
+	all, resolvedHeight, _, err := cbi.loadAllBuckets(height, false)
+	if err != nil {
+		return nil, resolvedHeight, err
+	}
+	start, end, ok := pageBounds(len(all), offset, limit)
+	if !ok {
+		return &iotextypes.VoteBucketList{}, resolvedHeight, nil
+	}
+	page := make([]*iotextypes.VoteBucket, end-start)
+	copy(page, all[start:end])
+	return &iotextypes.VoteBucketList{Buckets: page}, resolvedHeight, nil
+}
+
+// getAllBucketsAtExactHeight returns all native buckets from the indexer if
+// and only if the indexer has a snapshot covering height (i.e., height is at
+// most latestBucketsHeight and at or after the earliest indexed snapshot).
+// Otherwise ok is false so callers can fall back to the state reader at height
+// without mixing snapshots from different heights.
+func (cbi *CandidatesBucketsIndexer) getAllBucketsAtExactHeight(height uint64) (*iotextypes.VoteBucketList, bool, error) {
+	all, _, ok, err := cbi.loadAllBuckets(height, true)
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	return &iotextypes.VoteBucketList{Buckets: all}, true, nil
+}
+
+func (cbi *CandidatesBucketsIndexer) loadAllBuckets(height uint64, exactOnly bool) ([]*iotextypes.VoteBucket, uint64, bool, error) {
+	cbi.mu.RLock()
+	if exactOnly {
+		if height > cbi.latestBucketsHeight {
+			cbi.mu.RUnlock()
+			return nil, 0, false, nil
+		}
+	} else if height > cbi.latestBucketsHeight {
 		height = cbi.latestBucketsHeight
 	}
-	buckets := &iotextypes.VoteBucketList{}
+	if cbi.cachedBucketsValid && cbi.cachedBucketsHeight == height {
+		cached := cbi.cachedBuckets
+		cbi.mu.RUnlock()
+		return cached, height, true, nil
+	}
+	gen := cbi.bucketsGen
 	ret, err := getFromIndexer(cbi.kvStore, StakingBucketsNamespace, height)
+	cbi.mu.RUnlock()
+
 	cause := errors.Cause(err)
 	if cause == db.ErrNotExist || cause == db.ErrBucketNotExist {
-		return buckets, height, nil
+		if exactOnly {
+			return nil, 0, false, nil
+		}
+		return nil, height, true, nil
 	}
 	if err != nil {
-		return nil, height, err
+		return nil, height, false, err
 	}
+	buckets := &iotextypes.VoteBucketList{}
 	if err := proto.Unmarshal(ret, buckets); err != nil {
-		return nil, height, err
+		return nil, height, false, err
 	}
-	start, end, ok := pageBounds(len(buckets.Buckets), offset, limit)
-	if !ok {
-		return &iotextypes.VoteBucketList{}, height, nil
+	all := buckets.Buckets[:len(buckets.Buckets):len(buckets.Buckets)]
+	cbi.mu.Lock()
+	if cbi.bucketsGen == gen {
+		cbi.cachedBucketsHeight = height
+		cbi.cachedBuckets = all
+		cbi.cachedBucketsValid = true
 	}
-	buckets.Buckets = buckets.Buckets[start:end]
-	return buckets, height, nil
+	cbi.mu.Unlock()
+	return all, height, true, nil
+}
+
+func (cbi *CandidatesBucketsIndexer) invalidateBucketsCacheLocked() {
+	cbi.bucketsGen++
+	cbi.cachedBucketsValid = false
+	cbi.cachedBuckets = nil
 }
 
 // pageBounds returns the [start, end) slice bounds of the page described by

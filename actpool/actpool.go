@@ -6,6 +6,7 @@
 package actpool
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"sort"
@@ -783,11 +784,37 @@ func (des *destinationMap) actionsByDestination(addr string) []*action.SealedEnv
 	if !ok {
 		return []*action.SealedEnvelope{}
 	}
-	sortActions := make(SortedActions, 0)
-	for _, v := range desMap {
-		sortActions = append(sortActions, v)
+	type entry struct {
+		act    *action.SealedEnvelope
+		sender string
+		hash   hash.Hash256
 	}
-	sort.Stable(sortActions)
+	entries := make([]entry, 0, len(desMap))
+	for h, v := range desMap {
+		sender := ""
+		if s := v.SenderAddress(); s != nil {
+			sender = s.String()
+		}
+		entries = append(entries, entry{
+			act:    v,
+			sender: sender,
+			hash:   h,
+		})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		ni, nj := entries[i].act.Nonce(), entries[j].act.Nonce()
+		if ni != nj {
+			return ni < nj
+		}
+		if entries[i].sender != entries[j].sender {
+			return entries[i].sender < entries[j].sender
+		}
+		return bytes.Compare(entries[i].hash[:], entries[j].hash[:]) < 0
+	})
+	sortActions := make([]*action.SealedEnvelope, len(entries))
+	for i, e := range entries {
+		sortActions[i] = e.act
+	}
 	return sortActions
 }
 

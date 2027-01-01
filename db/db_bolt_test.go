@@ -80,6 +80,37 @@ func TestBucketExists(t *testing.T) {
 	r.Equal([]byte{}, v)
 }
 
+func TestBoltDBSeekPrevNotExist(t *testing.T) {
+	r := require.New(t)
+	testPath, err := testutil.PathOfTempFile("test-seekprev")
+	r.NoError(err)
+	defer testutil.CleanupPath(testPath)
+
+	cfg := DefaultConfig
+	cfg.DbPath = testPath
+	kv := NewBoltDB(cfg)
+	ctx := context.Background()
+	r.NoError(kv.Start(ctx))
+	defer func() { r.NoError(kv.Stop(ctx)) }()
+
+	ns := []byte("buckets")
+	// Missing bucket returns ErrBucketNotExist.
+	_, err = kv.SeekPrev(ns, 100)
+	r.Equal(ErrBucketNotExist, errors.Cause(err))
+
+	// Put an empty value at key 200.
+	r.NoError(kv.Put(string(ns), []byte{0, 0, 0, 0, 0, 0, 0, 200}, []byte{}))
+
+	// Key earlier than earliest stored key returns ErrNotExist.
+	_, err = kv.SeekPrev(ns, 100)
+	r.Equal(ErrNotExist, errors.Cause(err))
+
+	// Key after stored empty value returns empty slice with nil error.
+	v, err := kv.SeekPrev(ns, 250)
+	r.NoError(err)
+	r.Empty(v)
+}
+
 func TestDiskfullErr(t *testing.T) {
 	err := fmt.Errorf("write /run/data/chain.db: %w", syscall.ENOSPC)
 	require.True(t, errors.Is(err, syscall.ENOSPC))

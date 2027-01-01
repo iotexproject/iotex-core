@@ -6,8 +6,10 @@
 package staking
 
 import (
+	"cmp"
 	"context"
 	"math/big"
+	"slices"
 
 	"github.com/pkg/errors"
 
@@ -488,7 +490,7 @@ func (c *candSR) readStateBucketsByVoter(ctx context.Context, req *iotexapi.Read
 func (c *candSR) readStateBucketsByCandidate(ctx context.Context, req *iotexapi.ReadStakingDataRequest_VoteBucketsByCandidate) (*iotextypes.VoteBucketList, uint64, error) {
 	cand := c.GetCandidateByName(req.GetCandName())
 	if cand == nil {
-		return &iotextypes.VoteBucketList{}, 0, nil
+		return &iotextypes.VoteBucketList{}, c.Height(), nil
 	}
 
 	indices, height, err := c.NativeBucketIndicesByCandidate(cand.GetIdentifier())
@@ -548,10 +550,39 @@ func (c *candSR) readStateBucketCount(ctx context.Context, _ *iotexapi.ReadStaki
 func (c *candSR) readStateCandidates(ctx context.Context, req *iotexapi.ReadStakingDataRequest_Candidates) (*iotextypes.CandidateListV2, uint64, error) {
 	offset := int(req.GetPagination().GetOffset())
 	limit := int(req.GetPagination().GetLimit())
-	candidates := getPageOfCandidates(c.AllCandidates(), offset, limit)
+	all := c.AllCandidates()
+	sorted := make(CandidateList, len(all))
+	copy(sorted, all)
+	sortCandidatesByIdentifier(sorted)
+	candidates := getPageOfCandidates(sorted, offset, limit)
 
 	list, err := toIoTeXTypesCandidateListV2(c, candidates, protocol.MustGetFeatureCtx(ctx))
 	return list, c.Height(), err
+}
+
+func sortCandidatesByIdentifier(cands CandidateList) {
+	slices.SortFunc(cands, func(a, b *Candidate) int {
+		idA, idB := "", ""
+		if id := a.GetIdentifier(); id != nil {
+			idA = id.String()
+		}
+		if id := b.GetIdentifier(); id != nil {
+			idB = id.String()
+		}
+		if c := cmp.Compare(idA, idB); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+}
+
+func sortCandidateV2s(cands []*iotextypes.CandidateV2) {
+	slices.SortFunc(cands, func(a, b *iotextypes.CandidateV2) int {
+		if c := cmp.Compare(a.Id, b.Id); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
 }
 
 func (c *candSR) readStateCandidateByName(ctx context.Context, req *iotexapi.ReadStakingDataRequest_CandidateByName) (*iotextypes.CandidateV2, uint64, error) {

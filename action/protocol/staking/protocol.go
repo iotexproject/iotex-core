@@ -127,6 +127,7 @@ type (
 		// candidateTransferGuardHeight is the first height at which
 		// validateCandidateTransferOwnershipState applies; 0 means never.
 		candidateTransferGuardHeight uint64
+		nativeBucketsCache           nativeBucketsCache
 	}
 
 	// GenesisStateSeeder plants additional genesis state inside the same
@@ -767,7 +768,9 @@ func (p *Protocol) handleStakingIndexer(ctx context.Context, epochStartHeight ui
 	if err != nil {
 		return err
 	}
-	candidateList, err := toIoTeXTypesCandidateListV2(csr, cc.All(), protocol.MustGetFeatureCtx(ctx))
+	allCands := cc.All()
+	sortCandidatesByIdentifier(allCands)
+	candidateList, err := toIoTeXTypesCandidateListV2(csr, allCands, protocol.MustGetFeatureCtx(ctx))
 	if err != nil {
 		return err
 	}
@@ -1183,6 +1186,9 @@ func (p *Protocol) ReadState(ctx context.Context, sr protocol.StateReader, metho
 	if err != nil {
 		return nil, 0, err
 	}
+	if _, isSM := sr.(protocol.StateManager); !isSM {
+		stakeSR.nativeCache = &p.nativeBucketsCache
+	}
 
 	// get height arg
 	inputHeight, err := sr.Height()
@@ -1207,7 +1213,7 @@ func (p *Protocol) ReadState(ctx context.Context, sr protocol.StateReader, metho
 		if epochStartHeight != 0 && p.candBucketsIndexer != nil {
 			resp, height, err = p.candBucketsIndexer.GetBuckets(epochStartHeight, r.GetBuckets().GetPagination().GetOffset(), r.GetBuckets().GetPagination().GetLimit())
 		} else {
-			resp, height, err = nativeSR.readStateBuckets(ctx, r.GetBuckets())
+			resp, height, err = stakeSR.readNativeStateBuckets(ctx, r.GetBuckets())
 		}
 	case iotexapi.ReadStakingDataMethod_BUCKETS_BY_VOTER:
 		resp, height, err = nativeSR.readStateBucketsByVoter(ctx, r.GetBucketsByVoter())

@@ -79,7 +79,7 @@ func toIoTeXTypesVoteBucketList(sr protocol.StateReader, buckets []*VoteBucket) 
 
 func getPageOfArray[T any](array []T, offset, limit int) []T {
 	var res []T
-	if offset >= len(array) {
+	if offset < 0 || limit <= 0 || offset >= len(array) {
 		return res
 	}
 	array = array[offset:]
@@ -87,9 +87,7 @@ func getPageOfArray[T any](array []T, offset, limit int) []T {
 		limit = len(array)
 	}
 	res = make([]T, 0, limit)
-	for i := 0; i < limit; i++ {
-		res = append(res, array[i])
-	}
+	res = append(res, array[:limit]...)
 	return res
 }
 

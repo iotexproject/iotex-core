@@ -144,7 +144,7 @@ func (wc *wrappedCache) Buckets() ([]uint64, []*BucketType, []*bucketInfo) {
 			reverseMap[id] = len(infos) - 1
 		}
 	}
-	return ids, types, infos
+	return sortByIds(ids, types, infos)
 }
 
 func (wc *wrappedCache) BucketsByCandidate(candidate address.Address) ([]uint64, []*BucketType, []*bucketInfo) {
