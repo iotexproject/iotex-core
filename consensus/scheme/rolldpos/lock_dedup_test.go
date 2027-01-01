@@ -6,11 +6,14 @@
 package rolldpos
 
 import (
+	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/facebookgo/clock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/iotexproject/iotex-core/v2/consensus/scheme"
 	"github.com/iotexproject/iotex-core/v2/endorsement"
@@ -45,8 +48,9 @@ func TestNewLockEndorsementDeduplicatesSurplusProposalVotes(t *testing.T) {
 	vote := voteOf(t, lockRes)
 	r.Equal(LOCK, vote.Topic())
 	r.Equal(hashA[:], vote.BlockHash())
+	n.ctx.Broadcast(lockRes)
 
-	// Surplus vote #4 beyond quorum must not re-sign or re-broadcast LOCK.
+	// Surplus vote #4 beyond quorum must not re-sign or re-broadcast LOCK once delivered.
 	surplusRes, err := n.ctx.NewLockEndorsement(rlEndorse(t, keys, 3, hashA[:], PROPOSAL, round0))
 	r.NoError(err)
 	r.Nil(surplusRes)
@@ -64,11 +68,68 @@ func TestNewLockEndorsementDeduplicatesSurplusProposalVotes(t *testing.T) {
 	r.NoError(err)
 	r.NotNil(round1Lock)
 	r.Equal(LOCK, voteOf(t, round1Lock).Topic())
+	n.ctx.Broadcast(round1Lock)
 
-	// Surplus vote #4 in round 1 is also deduplicated.
+	// Surplus vote #4 in round 1 is also deduplicated after successful broadcast.
 	round1Surplus, err := n.ctx.NewLockEndorsement(rlEndorse(t, keys, 3, hashA[:], PROPOSAL, round1))
 	r.NoError(err)
 	r.Nil(round1Surplus)
+}
+
+func TestNewLockEndorsementRetriesAfterBroadcastFailure(t *testing.T) {
+	r := require.New(t)
+	keys, delegates := roundLockKeys()
+	round0 := time.Unix(rlRound0TS, 0)
+
+	n := newRLNode(t, keys[1], delegates, keys, 1)
+	var attempts atomic.Int32
+	n.ctx.broadcastHandler = func(_ proto.Message) error {
+		if attempts.Add(1) == 1 {
+			return errors.New("transient p2p error")
+		}
+		return nil
+	}
+
+	prevHash := n.chain.TipHash()
+	hashA, propA := mintProposal(t, n.cm, prevHash, keys[3], round0)
+
+	n.setClock(round0)
+	n.prepare(51, 0)
+	_, err := n.ctx.NewProposalEndorsement(n.deliverProposal(propA))
+	r.NoError(err)
+
+	for _, idx := range []int{0, 1} {
+		res, err := n.ctx.NewLockEndorsement(rlEndorse(t, keys, idx, hashA[:], PROPOSAL, round0))
+		r.NoError(err)
+		r.Nil(res)
+	}
+
+	// Vote #3 reaches quorum and signs LOCK, but initial Broadcast fails transiently.
+	lockRes1, err := n.ctx.NewLockEndorsement(rlEndorse(t, keys, 2, hashA[:], PROPOSAL, round0))
+	r.NoError(err)
+	r.NotNil(lockRes1)
+	n.ctx.Broadcast(lockRes1)
+	r.Equal(int32(1), attempts.Load())
+	r.Empty(n.ctx.round.lockBroadcasted, "failed Broadcast must not mark LOCK as broadcasted")
+
+	// Vote #4 triggers a retry returning the already-signed LOCK endorsement without re-signing.
+	lockRes2, err := n.ctx.NewLockEndorsement(rlEndorse(t, keys, 3, hashA[:], PROPOSAL, round0))
+	r.NoError(err)
+	r.NotNil(lockRes2)
+	msgs1 := lockRes1.([]*EndorsedConsensusMessage)
+	msgs2 := lockRes2.([]*EndorsedConsensusMessage)
+	r.Len(msgs2, len(msgs1))
+	r.Same(msgs1[0], msgs2[0], "retry must reuse the cached signed LOCK endorsement")
+
+	// Second Broadcast succeeds and marks lockBroadcasted.
+	n.ctx.Broadcast(lockRes2)
+	r.Equal(int32(2), attempts.Load())
+	r.Equal(hashA[:], n.ctx.round.lockBroadcasted)
+
+	// Any further surplus vote in the same round is now deduplicated.
+	surplus, err := n.ctx.NewLockEndorsement(rlEndorse(t, keys, 3, hashA[:], PROPOSAL, round0))
+	r.NoError(err)
+	r.Nil(surplus)
 }
 
 func TestLimitVoteBroadcastThrottledSweepPreservesBucketBudget(t *testing.T) {

@@ -11,6 +11,8 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -209,8 +211,13 @@ type directConsensusMesh struct {
 	perConnBurst       int
 	dnsRefreshInterval time.Duration
 	onMessage          func(ctx context.Context, remoteAddr string, data []byte) directFrameStatus
+	isPeerBlocked      func(remoteAddr string) bool
 	lookupHost         func(ctx context.Context, host string) ([]net.IPAddr, error)
 	dialContext        func(ctx context.Context, network, addr string) (net.Conn, error)
+
+	listenHost string
+	listenPort string
+	localIPs   map[string]struct{}
 
 	peers    []*directMeshPeer
 	listener net.Listener
@@ -221,6 +228,10 @@ type directConsensusMesh struct {
 	allowedIPs       map[string]struct{}
 	allowedHosts     []string
 
+	connMu          sync.Mutex
+	inboundConnsMap map[net.Conn]string
+	outboundConns   map[*directMeshPeer]net.Conn
+
 	ipMu         sync.Mutex
 	inboundByIP  map[string]int
 	inboundConns atomic.Int64
@@ -230,6 +241,32 @@ type directConsensusMesh struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
+}
+
+func isLocalSelfHost(host, listenHost string, localIPs map[string]struct{}) bool {
+	if ip := net.ParseIP(host); ip != nil {
+		if listenHost != "" {
+			if listenIP := net.ParseIP(listenHost); listenIP != nil && ip.Equal(listenIP) {
+				return true
+			}
+		}
+		if _, isLocal := localIPs[ip.String()]; isLocal {
+			return true
+		}
+		return false
+	}
+	normalized := strings.TrimSuffix(strings.ToLower(host), ".")
+	if normalized == "localhost" {
+		if localIPs != nil {
+			return true
+		}
+		if listenHost != "" {
+			if listenIP := net.ParseIP(listenHost); listenIP != nil && listenIP.IsLoopback() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func localInterfaceIPs() map[string]struct{} {
@@ -293,13 +330,8 @@ func newDirectConsensusMesh(
 		}
 		if host, port, err := net.SplitHostPort(addr); err == nil && port != "" {
 			if listenPort != "" && listenPort != "0" && port == listenPort {
-				if ip := net.ParseIP(host); ip != nil {
-					if listenHost != "" && net.ParseIP(listenHost) != nil && ip.Equal(net.ParseIP(listenHost)) {
-						continue
-					}
-					if _, isLocal := localIPs[ip.String()]; isLocal {
-						continue
-					}
+				if isLocalSelfHost(host, listenHost, localIPs) {
+					continue
 				}
 			}
 		}
@@ -328,6 +360,9 @@ func newDirectConsensusMesh(
 	}
 	return &directConsensusMesh{
 		listenAddr:         listenAddr,
+		listenHost:         listenHost,
+		listenPort:         listenPort,
+		localIPs:           localIPs,
 		maxMsgSize:         maxMsgSize,
 		maxInbound:         maxInbound,
 		maxPerIP:           _directMeshMaxPerIPConns,
@@ -342,6 +377,8 @@ func newDirectConsensusMesh(
 		hostAllowedIPs:     make(map[string][]string, len(allowedHosts)),
 		allowedIPs:         allowedIPs,
 		allowedHosts:       allowedHosts,
+		inboundConnsMap:    make(map[net.Conn]string),
+		outboundConns:      make(map[*directMeshPeer]net.Conn),
 		inboundByIP:        make(map[string]int),
 	}
 }
@@ -431,13 +468,146 @@ func (m *directConsensusMesh) resolveAllowedHosts(ctx context.Context) {
 	for ip := range m.staticAllowedIPs {
 		rebuilt[ip] = struct{}{}
 	}
-	for _, list := range m.hostAllowedIPs {
+	for host, list := range m.hostAllowedIPs {
 		for _, ip := range list {
+			if m.isWildcardLocalHostIP(host, ip) {
+				continue
+			}
 			rebuilt[ip] = struct{}{}
 		}
 	}
 	m.allowedIPs = rebuilt
 	m.allowMu.Unlock()
+	m.closeDisallowedConns()
+}
+
+func (m *directConsensusMesh) isWildcardLocalHostIP(host, ip string) bool {
+	if m.localIPs == nil || m.listenPort == "" || m.listenPort == "0" {
+		return false
+	}
+	if _, isLocal := m.localIPs[ip]; !isLocal {
+		return false
+	}
+	// Only treat resolved local IPs as self when the hostname is configured on
+	// this mesh's own listen port.
+	for _, p := range m.peers {
+		h, port, err := net.SplitHostPort(p.addr)
+		if err == nil && h == host && port != m.listenPort {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *directConsensusMesh) isPeerSelfAddr(peerAddr string) bool {
+	if m.localIPs == nil || m.listenPort == "" || m.listenPort == "0" {
+		return false
+	}
+	host, port, err := net.SplitHostPort(peerAddr)
+	if err != nil || port != m.listenPort {
+		return false
+	}
+	if isLocalSelfHost(host, m.listenHost, m.localIPs) {
+		return true
+	}
+	m.allowMu.RLock()
+	resolved := m.hostAllowedIPs[host]
+	m.allowMu.RUnlock()
+	for _, ip := range resolved {
+		if _, isLocal := m.localIPs[ip]; isLocal {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *directConsensusMesh) isRemoteBlocked(remoteAddr string) bool {
+	return m.isPeerBlocked != nil && m.isPeerBlocked(remoteAddr)
+}
+
+func (m *directConsensusMesh) isOutboundConnAllowed(p *directMeshPeer, conn net.Conn) bool {
+	if conn == nil {
+		return false
+	}
+	remoteStr := conn.RemoteAddr().String()
+	if m.isRemoteBlocked(remoteStr) {
+		return false
+	}
+	remoteHost, _, err := net.SplitHostPort(remoteStr)
+	if err != nil {
+		// Non-IP test transports (e.g. net.Pipe) only check explicit blocks above.
+		return true
+	}
+	remoteIP := net.ParseIP(remoteHost)
+	if remoteIP == nil {
+		return true
+	}
+	remoteIPStr := remoteIP.String()
+	if m.isRemoteBlocked(remoteIPStr) {
+		return false
+	}
+	if _, allowed := m.isAllowedRemote(conn.RemoteAddr()); !allowed {
+		return false
+	}
+	peerHost, peerPort, err := net.SplitHostPort(p.addr)
+	if err == nil {
+		if m.localIPs != nil && m.listenPort != "" && m.listenPort != "0" && peerPort == m.listenPort {
+			if _, isLocal := m.localIPs[remoteIPStr]; isLocal {
+				return false
+			}
+		}
+		if net.ParseIP(peerHost) == nil {
+			m.allowMu.RLock()
+			resolved, ok := m.hostAllowedIPs[peerHost]
+			m.allowMu.RUnlock()
+			if ok && !slices.Contains(resolved, remoteIPStr) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (m *directConsensusMesh) registerInboundConn(conn net.Conn, remoteIP string) {
+	m.connMu.Lock()
+	m.inboundConnsMap[conn] = remoteIP
+	m.connMu.Unlock()
+}
+
+func (m *directConsensusMesh) unregisterInboundConn(conn net.Conn) {
+	m.connMu.Lock()
+	delete(m.inboundConnsMap, conn)
+	m.connMu.Unlock()
+}
+
+func (m *directConsensusMesh) setOutboundConn(p *directMeshPeer, conn net.Conn) {
+	m.connMu.Lock()
+	if conn == nil {
+		delete(m.outboundConns, p)
+	} else {
+		m.outboundConns[p] = conn
+	}
+	m.connMu.Unlock()
+}
+
+func (m *directConsensusMesh) closeDisallowedConns() {
+	m.connMu.Lock()
+	var toClose []net.Conn
+	for conn := range m.inboundConnsMap {
+		_, allowed := m.isAllowedRemote(conn.RemoteAddr())
+		if !allowed || m.isRemoteBlocked(conn.RemoteAddr().String()) {
+			toClose = append(toClose, conn)
+		}
+	}
+	for p, conn := range m.outboundConns {
+		if !m.isOutboundConnAllowed(p, conn) {
+			toClose = append(toClose, conn)
+		}
+	}
+	m.connMu.Unlock()
+	for _, conn := range toClose {
+		_ = conn.Close()
+	}
 }
 
 func (m *directConsensusMesh) isAllowedRemote(remoteAddr net.Addr) (string, bool) {
@@ -539,7 +709,7 @@ func (m *directConsensusMesh) acceptLoop() {
 			}
 		}
 		remoteIP, allowed := m.isAllowedRemote(conn.RemoteAddr())
-		if !allowed {
+		if !allowed || m.isRemoteBlocked(conn.RemoteAddr().String()) {
 			log.L().Debug("direct consensus mesh rejected unauthorized peer",
 				zap.String("remote", conn.RemoteAddr().String()))
 			_ = conn.Close()
@@ -564,8 +734,15 @@ func (m *directConsensusMesh) acceptLoop() {
 
 func (m *directConsensusMesh) readLoop(conn net.Conn, remoteIP string) {
 	defer m.wg.Done()
+	m.registerInboundConn(conn, remoteIP)
+	defer m.unregisterInboundConn(conn)
 	defer m.releaseInboundSlot(remoteIP)
 	defer conn.Close()
+
+	// Re-check after registering so a concurrent DNS refresh or block cannot race.
+	if _, allowed := m.isAllowedRemote(conn.RemoteAddr()); !allowed || m.isRemoteBlocked(conn.RemoteAddr().String()) {
+		return
+	}
 
 	done := make(chan struct{})
 	defer close(done)
@@ -614,6 +791,11 @@ func (m *directConsensusMesh) readLoop(conn net.Conn, remoteIP string) {
 		if _, err := io.ReadFull(r, payload); err != nil {
 			return
 		}
+		// Re-check allowlist and peer block status on every frame so DNS rotation
+		// or runtime peer blocks terminate active inbound connections promptly.
+		if _, allowed := m.isAllowedRemote(conn.RemoteAddr()); !allowed || m.isRemoteBlocked(remote) {
+			return
+		}
 		// Enforce per-connection rate limit before protobuf decoding and
 		// signature verification; rate-limited frames do not extend idleDeadline.
 		if limiter != nil && !limiter.Allow() {
@@ -655,6 +837,7 @@ func (m *directConsensusMesh) senderLoop(p *directMeshPeer) {
 
 	closeConn := func() {
 		if conn != nil {
+			m.setOutboundConn(p, nil)
 			_ = conn.Close()
 			conn = nil
 			connClosed = nil
@@ -670,6 +853,9 @@ func (m *directConsensusMesh) senderLoop(p *directMeshPeer) {
 	}
 
 	dial := func() bool {
+		if m.isPeerSelfAddr(p.addr) || m.isRemoteBlocked(p.addr) {
+			return false
+		}
 		var (
 			c   net.Conn
 			err error
@@ -683,12 +869,22 @@ func (m *directConsensusMesh) senderLoop(p *directMeshPeer) {
 		if err != nil {
 			return false
 		}
+		if !m.isOutboundConnAllowed(p, c) {
+			_ = c.Close()
+			return false
+		}
 		if tc, ok := c.(*net.TCPConn); ok {
 			_ = tc.SetNoDelay(true)
 			_ = tc.SetKeepAlive(true)
 			_ = tc.SetKeepAlivePeriod(15 * time.Second)
 		}
 		conn = c
+		m.setOutboundConn(p, c)
+		// Re-check after registering so a concurrent DNS refresh or block cannot race.
+		if !m.isOutboundConnAllowed(p, c) {
+			closeConn()
+			return false
+		}
 		connClosed = watchOutboundClose(c)
 		return true
 	}
@@ -714,6 +910,9 @@ func (m *directConsensusMesh) senderLoop(p *directMeshPeer) {
 			// Peer closed/restarted: tear down immediately so next frame dials fresh.
 			closeConn()
 		case <-retryTicker.C:
+			if conn != nil && !m.isOutboundConnAllowed(p, conn) {
+				closeConn()
+			}
 			if conn == nil {
 				dial()
 			}
@@ -724,6 +923,9 @@ func (m *directConsensusMesh) senderLoop(p *directMeshPeer) {
 					closeConn()
 				default:
 				}
+			}
+			if conn != nil && !m.isOutboundConnAllowed(p, conn) {
+				closeConn()
 			}
 			if conn == nil && !dial() {
 				m.recordDrop(p.addr, "dial_failed")

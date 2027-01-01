@@ -416,7 +416,7 @@ func newEndorsementManager(eManagerDB db.KVStore, deserializer *block.Deserializ
 		}
 		m.lock = ls
 		if ls.status == _locked && len(ls.blkHash) > 0 && deserializer != nil {
-			if blk := loadLockedBlock(eManagerDB, deserializer, ls.blkHash); blk != nil {
+			if blk := loadLockedBlock(eManagerDB, deserializer, ls.height, ls.blkHash); blk != nil {
 				m.collections[encodeToString(ls.blkHash)] = newBlockEndorsementCollection(blk)
 			}
 		}
@@ -456,11 +456,13 @@ func newEndorsementManager(eManagerDB db.KVStore, deserializer *block.Deserializ
 	return m, nil
 }
 
-// loadLockedBlock loads the block matching wantHash for a persisted round lock
-// from _statusKey. Works uniformly across normal restarts, upgrades from older
-// binaries (full _statusKey), and re-upgrades after downgrades. Returning nil
-// leaves the lock record intact so restoreLock takes the existing lock-lost path.
-func loadLockedBlock(eManagerDB db.KVStore, deserializer *block.Deserializer, wantHash []byte) *block.Block {
+// loadLockedBlock loads the block matching wantHash (and wantHeight when
+// non-zero) for a persisted round lock from _statusKey, verifying its body
+// against header.TxRoot before accepting it. Works uniformly across normal
+// restarts, upgrades from older binaries (full _statusKey), and re-upgrades
+// after downgrades. Returning nil leaves the lock record intact so restoreLock
+// takes the existing lock-lost path.
+func loadLockedBlock(eManagerDB db.KVStore, deserializer *block.Deserializer, wantHeight uint64, wantHash []byte) *block.Block {
 	statusBuf, err := eManagerDB.Get(_eManagerNS, _statusKey)
 	if err != nil {
 		if errors.Cause(err) != db.ErrNotExist {
@@ -485,9 +487,22 @@ func loadLockedBlock(eManagerDB db.KVStore, deserializer *block.Deserializer, wa
 		if err != nil {
 			continue
 		}
-		if h := blk.HashBlock(); bytes.Equal(h[:], wantHash) {
-			return blk
+		if wantHeight != 0 && blk.Height() != wantHeight {
+			log.L().Warn("persisted locked block height mismatch",
+				zap.Uint64("gotHeight", blk.Height()),
+				zap.Uint64("wantHeight", wantHeight))
+			continue
 		}
+		if h := blk.HashBlock(); !bytes.Equal(h[:], wantHash) {
+			continue
+		}
+		if err := blk.VerifyTxRoot(); err != nil {
+			log.L().Warn("persisted locked block failed txRoot verification",
+				zap.Uint64("height", blk.Height()),
+				zap.Error(err))
+			continue
+		}
+		return blk
 	}
 	return nil
 }

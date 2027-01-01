@@ -79,11 +79,11 @@ func (gbd *grpcBlockDAO) Start(ctx context.Context) error {
 	}
 	gbd.containsTransactionLog = response.Yes
 	// init local height with remote height
-	height, err := gbd.rpcHeight()
+	height, err := gbd.rpcHeight(ctx)
 	if err != nil {
 		return err
 	}
-	blk, err := gbd.blockByHeight(height)
+	blk, err := gbd.blockByHeight(ctx, height)
 	if err != nil {
 		return err
 	}
@@ -100,8 +100,8 @@ func (gbd *grpcBlockDAO) Height() (uint64, error) {
 	return gbd.cache.TipHeight(), nil
 }
 
-func (gbd *grpcBlockDAO) rpcHeight() (uint64, error) {
-	response, err := gbd.client.Height(context.Background(), &emptypb.Empty{})
+func (gbd *grpcBlockDAO) rpcHeight(ctx context.Context) (uint64, error) {
+	response, err := gbd.client.Height(ctx, &emptypb.Empty{})
 	if err != nil {
 		return 0, err
 	}
@@ -165,11 +165,11 @@ func (gbd *grpcBlockDAO) GetBlockByHeight(height uint64) (*block.Block, error) {
 		return blk, nil
 	}
 
-	return gbd.blockByHeight(height)
+	return gbd.blockByHeight(context.Background(), height)
 }
 
-func (gbd *grpcBlockDAO) blockByHeight(height uint64) (*block.Block, error) {
-	response, err := gbd.client.GetBlockByHeight(context.Background(), &blockdaopb.BlockHeightRequest{
+func (gbd *grpcBlockDAO) blockByHeight(ctx context.Context, height uint64) (*block.Block, error) {
+	response, err := gbd.client.GetBlockByHeight(ctx, &blockdaopb.BlockHeightRequest{
 		Height: height,
 	})
 	if err != nil {
@@ -213,7 +213,7 @@ func (gbd *grpcBlockDAO) TransactionLogs(height uint64) (*iotextypes.Transaction
 }
 
 func (gbd *grpcBlockDAO) PutBlock(ctx context.Context, blk *block.Block) error {
-	remoteHeight, err := gbd.rpcHeight()
+	remoteHeight, err := gbd.rpcHeight(ctx)
 	if err != nil {
 		return err
 	}

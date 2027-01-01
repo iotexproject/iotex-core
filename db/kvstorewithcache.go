@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"sync"
@@ -137,13 +138,14 @@ func (kvc *kvStoreWithCache) WriteBatch(kvsb batch.KVStoreBatch) (err error) {
 
 // store on stateCaches
 func (kvc *kvStoreWithCache) putStateCaches(namespace string, key, value []byte) {
+	cloned := bytes.Clone(value)
 	kvc.mutex.Lock()
 	defer kvc.mutex.Unlock()
 	if sc, ok := kvc.stateCaches[namespace]; ok {
-		sc.Add(hex.EncodeToString(key), value)
+		sc.Add(hex.EncodeToString(key), cloned)
 	} else {
 		sc := cache.NewThreadSafeLruCache(kvc.cacheSize)
-		sc.Add(hex.EncodeToString(key), value)
+		sc.Add(hex.EncodeToString(key), cloned)
 		kvc.stateCaches[namespace] = sc
 	}
 }
@@ -154,28 +156,32 @@ func (kvc *kvStoreWithCache) updateStateCachesIfExists(namespace string, key, va
 	defer kvc.mutex.Unlock()
 	if sc, ok := kvc.stateCaches[namespace]; ok {
 		if _, ok := sc.Get(hex.EncodeToString(key)); ok {
-			sc.Add(hex.EncodeToString(key), value)
+			sc.Add(hex.EncodeToString(key), bytes.Clone(value))
 		}
 	}
 }
 
-// remove on stateCaches if the key exists
+// remove on stateCaches if the key exists, or clear the namespace cache when key == nil
 func (kvc *kvStoreWithCache) deleteStateCaches(namespace string, key []byte) {
 	kvc.mutex.Lock()
 	defer kvc.mutex.Unlock()
 	if sc, ok := kvc.stateCaches[namespace]; ok {
+		if key == nil {
+			sc.Clear()
+			return
+		}
 		sc.Remove(hex.EncodeToString(key))
 	}
 }
 
-// look up stateCachces
+// look up stateCaches
 func (kvc *kvStoreWithCache) getStateCaches(namespace string, key []byte) ([]byte, bool) {
 	kvc.mutex.RLock()
 	defer kvc.mutex.RUnlock()
 	if sc, ok := kvc.stateCaches[namespace]; ok {
 		if data, ok := sc.Get(hex.EncodeToString(key)); ok {
 			if byteData, ok := data.([]byte); ok {
-				return byteData, true
+				return bytes.Clone(byteData), true
 			}
 			log.L().Fatal("failed to convert interface{} to bytes from stateCaches")
 			return nil, true

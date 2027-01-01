@@ -547,6 +547,10 @@ func (p *agent) Start(ctx context.Context) (err error) {
 				return p.handleDirectConsensus(mCtx, remoteAddr, data)
 			},
 		)
+		mesh.isPeerBlocked = func(remoteAddr string) bool {
+			peerID, remoteHost := directMeshPeerID(remoteAddr)
+			return p.isPeerBlocked(peerID) || p.isPeerBlocked(remoteAddr) || p.isPeerBlocked(remoteHost)
+		}
 		if err = mesh.Start(ctx); err != nil {
 			return err
 		}
@@ -1292,6 +1296,12 @@ func (p *agent) BlockPeer(pidStr string) {
 	p.blockedPeersMu.Unlock()
 	if isLibp2p && p.host != nil {
 		p.host.BlockPeer(pid)
+	}
+	p.directMu.RLock()
+	mesh := p.directMesh
+	p.directMu.RUnlock()
+	if mesh != nil {
+		mesh.closeDisallowedConns()
 	}
 }
 
