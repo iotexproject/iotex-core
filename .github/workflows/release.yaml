@@ -98,7 +98,7 @@ jobs:
           GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
-          export GNUPGHOME="$(mktemp -d)"
+          export GNUPGHOME="$(mktemp -d /tmp/gnupg.XXXXXX)"
           chmod 700 "$GNUPGHOME"
           trap 'gpgconf --kill gpg-agent 2>/dev/null || true; rm -rf "$GNUPGHOME"' EXIT
           printf '%s\n' "$GPG_SIGNING_KEY" | gpg --batch --import
@@ -132,7 +132,7 @@ jobs:
           GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
-          export GNUPGHOME="$(mktemp -d)"
+          export GNUPGHOME="$(mktemp -d /tmp/gnupg.XXXXXX)"
           chmod 700 "$GNUPGHOME"
           trap 'gpgconf --kill gpg-agent 2>/dev/null || true; rm -rf "$GNUPGHOME"' EXIT
           printf '%s\n' "$GPG_SIGNING_KEY" | gpg --batch --import
@@ -149,7 +149,11 @@ jobs:
           $env:GNUPGHOME = $gnupgHome
           try {
             $env:GPG_SIGNING_KEY | gpg --batch --import
-            $env:GPG_PASSPHRASE | gpg --passphrase-fd 0 --pinentry-mode loopback --batch --yes -ab ./bin/ioctl
+            if ($LASTEXITCODE -ne 0) { throw "gpg failed with exit code $LASTEXITCODE" }
+            $passFile = Join-Path $gnupgHome 'passphrase'
+            [System.IO.File]::WriteAllText($passFile, $env:GPG_PASSPHRASE, [System.Text.UTF8Encoding]::new($false))
+            gpg --passphrase-file $passFile --pinentry-mode loopback --batch --yes -ab ./bin/ioctl
+            if ($LASTEXITCODE -ne 0) { throw "gpg failed with exit code $LASTEXITCODE" }
           } finally {
             gpgconf --kill gpg-agent 2>$null
             Remove-Item -Path $gnupgHome -Recurse -Force -ErrorAction SilentlyContinue
