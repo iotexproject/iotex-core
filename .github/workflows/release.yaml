@@ -63,11 +63,11 @@ jobs:
             --platform linux/amd64 \
             -v "${{ github.workspace }}":/src -w /src \
             -e CGO_CFLAGS=-D_LARGEFILE64_SOURCE \
-            -e PACKAGE_VERSION=${{ github.ref_name }} \
-            -e PACKAGE_COMMIT_ID=${{ github.sha }} \
+            -e PACKAGE_VERSION="${GITHUB_REF_NAME}" \
+            -e PACKAGE_COMMIT_ID="${GITHUB_SHA}" \
             -e GIT_STATUS=clean \
-            -e GOTOOLCHAIN=go${GO_VERSION} \
-            golang:1.24.6-bullseye \
+            -e GOTOOLCHAIN="go${GO_VERSION}" \
+            golang:1.24.6-bullseye@sha256:2cdc80dc25edcb96ada1654f73092f2928045d037581fa4aa7c40d18af7dd85a \
             bash -c "git config --global --add safe.directory /src && make build"
 
       - name: make iotex-server/ioctl (macOS)
@@ -82,49 +82,61 @@ jobs:
 
       - name: Upload iotex-core binaries to release
         if: startsWith(matrix.os, 'windows-latest') != true
-        uses: svenstaro/upload-release-action@v2
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: ./bin/server
-          asset_name: ${{ matrix.server_artifact_name }}
-          tag: ${{ github.ref }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SERVER_ARTIFACT_NAME: ${{ matrix.server_artifact_name }}
+        run: |
+          mkdir -p ./release-assets
+          cp ./bin/server "./release-assets/${SERVER_ARTIFACT_NAME}"
+          gh release upload "${GITHUB_REF_NAME}" "./release-assets/${SERVER_ARTIFACT_NAME}" --clobber
 
       - name: Configure iotex-core GPG Linux/MacOS
         if: startsWith(matrix.os, 'windows-latest') != true
+        shell: bash
         env:
           GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
-          export GPG_TTY=$(tty)
-          echo "$GPG_SIGNING_KEY" | gpg --batch --import
-          echo "$GPG_PASSPHRASE" | gpg --passphrase-fd 0 --pinentry-mode loopback --batch -ab ./bin/server
+          export GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          trap 'gpgconf --kill gpg-agent 2>/dev/null || true; rm -rf "$GNUPGHOME"' EXIT
+          printf '%s\n' "$GPG_SIGNING_KEY" | gpg --batch --import
+          printf '%s\n' "$GPG_PASSPHRASE" | gpg --passphrase-fd 0 --pinentry-mode loopback --batch --yes -ab ./bin/server
 
       - name: Upload iotex-core signature
         if: startsWith(matrix.os, 'windows-latest') != true
-        uses: svenstaro/upload-release-action@v2
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          asset_name: ${{ matrix.server_artifact_name }}.asc
-          file: ./bin/server.asc
-          tag: ${{ github.ref }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SERVER_ARTIFACT_NAME: ${{ matrix.server_artifact_name }}
+        run: |
+          mkdir -p ./release-assets
+          cp ./bin/server.asc "./release-assets/${SERVER_ARTIFACT_NAME}.asc"
+          gh release upload "${GITHUB_REF_NAME}" "./release-assets/${SERVER_ARTIFACT_NAME}.asc" --clobber
 
       - name: Upload ioctl binaries to release
-        uses: svenstaro/upload-release-action@v2
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: ./bin/ioctl
-          asset_name: ${{ matrix.artifact_name }}
-          tag: ${{ github.ref }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT_NAME: ${{ matrix.artifact_name }}
+        run: |
+          mkdir -p ./release-assets
+          cp ./bin/ioctl "./release-assets/${ARTIFACT_NAME}"
+          gh release upload "${GITHUB_REF_NAME}" "./release-assets/${ARTIFACT_NAME}" --clobber
 
       - name: Configure ioctl GPG Linux/MacOS
         if: startsWith(matrix.os, 'windows-latest') != true
+        shell: bash
         env:
           GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
-          export GPG_TTY=$(tty)
-          echo "$GPG_SIGNING_KEY" | gpg --batch --import
-          echo "$GPG_PASSPHRASE" | gpg --passphrase-fd 0 --pinentry-mode loopback --batch -ab ./bin/ioctl
+          export GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          trap 'gpgconf --kill gpg-agent 2>/dev/null || true; rm -rf "$GNUPGHOME"' EXIT
+          printf '%s\n' "$GPG_SIGNING_KEY" | gpg --batch --import
+          printf '%s\n' "$GPG_PASSPHRASE" | gpg --passphrase-fd 0 --pinentry-mode loopback --batch --yes -ab ./bin/ioctl
 
       - name: Configure ioctl GPG Windows
         if: startsWith(matrix.os, 'windows-latest')
@@ -132,13 +144,23 @@ jobs:
           GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
-          echo $env:GPG_SIGNING_KEY | gpg --batch --import
-          gpg --passphrase "$env:GPG_PASSPHRASE" --batch --pinentry-mode loopback -ab ./bin/ioctl
+          $gnupgHome = Join-Path ([System.IO.Path]::GetTempPath()) ("gnupg-" + [System.Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $gnupgHome -Force | Out-Null
+          $env:GNUPGHOME = $gnupgHome
+          try {
+            $env:GPG_SIGNING_KEY | gpg --batch --import
+            $env:GPG_PASSPHRASE | gpg --passphrase-fd 0 --pinentry-mode loopback --batch --yes -ab ./bin/ioctl
+          } finally {
+            gpgconf --kill gpg-agent 2>$null
+            Remove-Item -Path $gnupgHome -Recurse -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Upload ioctl signature
-        uses: svenstaro/upload-release-action@v2
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          asset_name: ${{ matrix.artifact_name }}.asc
-          file: ./bin/ioctl.asc
-          tag: ${{ github.ref }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT_NAME: ${{ matrix.artifact_name }}
+        run: |
+          mkdir -p ./release-assets
+          cp ./bin/ioctl.asc "./release-assets/${ARTIFACT_NAME}.asc"
+          gh release upload "${GITHUB_REF_NAME}" "./release-assets/${ARTIFACT_NAME}.asc" --clobber
