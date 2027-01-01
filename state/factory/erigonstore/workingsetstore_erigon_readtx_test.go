@@ -89,6 +89,24 @@ func TestErigonStoreCloseReleasesReadTx(t *testing.T) {
 	requireNoOpenReadTx(t, edb)
 }
 
+func TestErigonStoreIgnoresExpiredMintContext(t *testing.T) {
+	r := require.New(t)
+	edb := newSingleReaderErigonDB(t)
+	base := genesis.WithGenesisContext(context.Background(), genesis.TestDefault())
+	base = protocol.WithBlockchainCtx(base, protocol.BlockchainCtx{})
+	base = protocol.WithBlockCtx(base, protocol.BlockCtx{BlockHeight: 1})
+	base = protocol.WithFeatureCtx(base)
+
+	expiredCtx, cancel := context.WithDeadline(base, time.Now().Add(-time.Second))
+	defer cancel()
+	r.ErrorIs(expiredCtx.Err(), context.DeadlineExceeded)
+
+	store, err := edb.NewErigonStore(expiredCtx, 1)
+	r.NoError(err)
+	store.Close()
+	requireNoOpenReadTx(t, edb)
+}
+
 // TestErigonDryrunStoreRangeScanIsErrNotSupported pins the error a trace replay
 // sees from the era copy-on-write collection (rewarding.collectEraCOWGarbage
 // treats exactly this sentinel as "skip" for simulations).
