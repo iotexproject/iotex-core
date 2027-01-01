@@ -65,11 +65,14 @@ type roundCtx struct {
 	nextRoundStartTime time.Time
 
 	blockInLock []byte
-	// lockBroadcasted records the block hash for which this node already
-	// signed and returned a LOCK endorsement in the current round (accessed
-	// exclusively by the consensus FSM goroutine in NewLockEndorsement).
-	// Prevents surplus proposal votes beyond 2/3 quorum from triggering
-	// redundant LOCK re-signings and broadcast storms.
+	// lockSignedHash records the block hash for which this node already signed
+	// LOCK endorsement(s) in the current round; lockPending holds the signed
+	// LOCK messages that have not yet been successfully delivered by Broadcast.
+	// Once every pending LOCK message is delivered, lockBroadcasted is set to
+	// that block hash so surplus proposal votes beyond 2/3 quorum return nil
+	// without re-signing or re-broadcasting.
+	lockSignedHash  []byte
+	lockPending     []*EndorsedConsensusMessage
 	lockBroadcasted []byte
 	proofOfLock     []*endorsement.Endorsement
 	status          status

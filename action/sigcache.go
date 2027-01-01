@@ -163,18 +163,26 @@ func putVerifiedSecp256k1Sig(msgHash, pubKey, sig []byte) {
 	if len(msgHash) != 32 || len(pubKey) != 65 || pubKey[0] != 0x04 || len(sig) != 65 {
 		return
 	}
-	slot := secp256k1RecoverySlot(msgHash)
-	if cur := secp256k1RecoveryCache[slot].Load(); cur != nil && cur.recovered &&
-		bytes.Equal(cur.msgHash[:], msgHash) &&
-		bytes.Equal(cur.pubKey[:], pubKey) &&
-		bytes.Equal(cur.sig[:], sig) {
-		return
+	slot := &secp256k1RecoveryCache[secp256k1RecoverySlot(msgHash)]
+	var e *verifiedSecp256k1Entry
+	for {
+		cur := slot.Load()
+		if cur != nil &&
+			bytes.Equal(cur.msgHash[:], msgHash) &&
+			bytes.Equal(cur.pubKey[:], pubKey) &&
+			bytes.Equal(cur.sig[:], sig) {
+			return
+		}
+		if e == nil {
+			e = &verifiedSecp256k1Entry{}
+			copy(e.msgHash[:], msgHash)
+			copy(e.pubKey[:], pubKey)
+			copy(e.sig[:], sig)
+		}
+		if slot.CompareAndSwap(cur, e) {
+			return
+		}
 	}
-	e := &verifiedSecp256k1Entry{}
-	copy(e.msgHash[:], msgHash)
-	copy(e.pubKey[:], pubKey)
-	copy(e.sig[:], sig)
-	secp256k1RecoveryCache[slot].Store(e)
 }
 
 // ResetSigCaches clears process-wide verified signature caches. Intended for
