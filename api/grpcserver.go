@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"math/big"
 	"net"
 	"strconv"
 	"sync/atomic"
@@ -330,7 +329,7 @@ func actionsInBlock(ctx context.Context, blk *block.Block, receipts []*action.Re
 			log.Logger("api").Debug("Skipping action due to hash error", zap.Error(err))
 			continue
 		}
-		gas := new(big.Int).Mul(selp.GasPrice(), big.NewInt(int64(receipt.GasConsumed)))
+		gas := actionGasFee(selp, receipt)
 		act := &iotexapi.ActionInfo{
 			Action:    selp.Proto(),
 			ActHash:   hex.EncodeToString(actHash[:]),
