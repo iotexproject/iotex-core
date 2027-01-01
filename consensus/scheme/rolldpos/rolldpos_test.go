@@ -867,6 +867,26 @@ func TestHandleConsensusMsgRejectsFutureVotes(t *testing.T) {
 	}
 }
 
+func TestHandleConsensusMsgRejectsInvalidVoteSignature(t *testing.T) {
+	clk := clock.NewMock()
+	ready := make(chan interface{})
+	close(ready)
+	bc := mock_blockchain.NewMockBlockchain(gomock.NewController(t))
+	bc.EXPECT().TipHeight().Return(uint64(0)).AnyTimes()
+	r := &RollDPoS{ready: ready, ctx: &rollDPoSCtx{active: true, chain: &chainManager{bc: bc}, clock: clk, round: &roundCtx{height: 1}}}
+	for _, topic := range []ConsensusVoteTopic{PROPOSAL, LOCK, COMMIT} {
+		vote := NewConsensusVote(hash.ZeroHash256[:], topic)
+		ens, err := endorsement.Endorse(vote, clk.Now(), identityset.PrivateKey(0))
+		require.NoError(t, err)
+		badSig := ens[0].Signature()
+		badSig[0] ^= 0xff
+		badEn := endorsement.NewEndorsement(ens[0].Timestamp(), ens[0].Endorser(), badSig)
+		msg, err := NewEndorsedConsensusMessage(1, vote, badEn).Proto()
+		require.NoError(t, err)
+		require.EqualError(t, r.HandleConsensusMsg(msg), "failed to verify signature in endorsement")
+	}
+}
+
 func TestHandleConsensusMsgRejectsFooterBeforeDecode(t *testing.T) {
 	ready := make(chan interface{})
 	close(ready)

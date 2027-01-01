@@ -6,6 +6,7 @@
 package endorsement
 
 import (
+	"bytes"
 	"sync"
 	"testing"
 	"time"
@@ -96,4 +97,113 @@ func TestVerifyEndorsementSigCacheConcurrent(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestCacheSlotCollisionDoesNotFalseHit(t *testing.T) {
+	r := require.New(t)
+	resetEndorsementSigCache()
+
+	sk0 := identityset.PrivateKey(0)
+	sk1 := identityset.PrivateKey(1)
+	pub0 := sk0.PublicKey().Bytes()
+	pub1 := sk1.PublicKey().Bytes()
+	ts := time.Unix(1700000000, 123456)
+
+	ens, err := Endorse(testDocument{}, ts, sk0)
+	r.NoError(err)
+	r.Len(ens, 1)
+	sig0 := ens[0].Signature()
+	h, err := hashDocWithTime(testDocument{}, ts)
+	r.NoError(err)
+
+	r.True(VerifyEndorsement(testDocument{}, ens[0]))
+	slot := endorsementSigSlot(h, pub0, sig0)
+	r.True(hasVerifiedEndorsementSig(h, pub0, sig0))
+
+	// Same msgHash and pubKey, different signature byte outside the slot index bits.
+	badSigSameSlot := append([]byte(nil), sig0...)
+	badSigSameSlot[8] ^= 0xff
+	r.Equal(slot, endorsementSigSlot(h, pub0, badSigSameSlot))
+	r.False(hasVerifiedEndorsementSig(h, pub0, badSigSameSlot))
+	r.False(VerifyEndorsement(testDocument{}, NewEndorsement(ts, sk0.PublicKey(), badSigSameSlot)))
+
+	// Same msgHash, different signer key, signature adjusted to land in the same slot.
+	forgedSigSameSlot := append([]byte(nil), sig0...)
+	for i := 0; i < 8; i++ {
+		forgedSigSameSlot[i] ^= pub0[1+i] ^ pub1[1+i]
+	}
+	r.Equal(slot, endorsementSigSlot(h, pub1, forgedSigSameSlot))
+	r.False(hasVerifiedEndorsementSig(h, pub1, forgedSigSameSlot))
+	r.False(VerifyEndorsement(testDocument{}, NewEndorsement(ts, sk1.PublicKey(), forgedSigSameSlot)))
+
+	// Same msgHash and signature, different pubKey bytes outside the slot index bits.
+	badPubSameSlot := append([]byte(nil), pub0...)
+	badPubSameSlot[10] ^= 0xff
+	r.Equal(slot, endorsementSigSlot(h, badPubSameSlot, sig0))
+	r.False(hasVerifiedEndorsementSig(h, badPubSameSlot, sig0))
+
+	// Different message hash (different timestamp), same pubKey and signature, same slot.
+	var (
+		ts2   time.Time
+		h2    []byte
+		found bool
+	)
+	for i := 1; i <= 100000; i++ {
+		candTS := ts.Add(time.Duration(i) * time.Nanosecond)
+		candH, err := hashDocWithTime(testDocument{}, candTS)
+		r.NoError(err)
+		if !bytes.Equal(candH, h) && endorsementSigSlot(candH, pub0, sig0) == slot {
+			ts2 = candTS
+			h2 = candH
+			found = true
+			break
+		}
+	}
+	r.True(found, "failed to find colliding message hash for same cache slot")
+	r.Equal(slot, endorsementSigSlot(h2, pub0, sig0))
+	r.False(hasVerifiedEndorsementSig(h2, pub0, sig0))
+	r.False(VerifyEndorsement(testDocument{}, NewEndorsement(ts2, sk0.PublicKey(), sig0)))
+
+	// Failed colliding checks must not evict the cached valid entry.
+	r.True(hasVerifiedEndorsementSig(h, pub0, sig0))
+}
+
+func TestCacheInvalidSignatureNotCached(t *testing.T) {
+	r := require.New(t)
+	resetEndorsementSigCache()
+
+	sk := identityset.PrivateKey(0)
+	pub := sk.PublicKey().Bytes()
+	ts := time.Unix(1700000200, 0)
+	ens, err := Endorse(testDocument{}, ts, sk)
+	r.NoError(err)
+	r.Len(ens, 1)
+	h, err := hashDocWithTime(testDocument{}, ts)
+	r.NoError(err)
+
+	// Invalid signature checked twice against an empty slot must fail both times
+	// and never populate the cache.
+	badSigBytes := ens[0].Signature()
+	badSigBytes[0] ^= 0xff
+	badEn := NewEndorsement(ts, sk.PublicKey(), badSigBytes)
+	badSlot := endorsementSigSlot(h, pub, badSigBytes)
+
+	r.False(VerifyEndorsement(testDocument{}, badEn))
+	r.False(hasVerifiedEndorsementSig(h, pub, badSigBytes))
+	r.Nil(endorsementSigCache[badSlot].Load())
+	r.False(VerifyEndorsement(testDocument{}, badEn))
+	r.False(hasVerifiedEndorsementSig(h, pub, badSigBytes))
+	r.Nil(endorsementSigCache[badSlot].Load())
+
+	// Invalid signature colliding with a cached valid entry checked twice must
+	// fail both times and leave the valid entry intact.
+	r.True(VerifyEndorsement(testDocument{}, ens[0]))
+	collidingBadSig := ens[0].Signature()
+	collidingBadSig[8] ^= 0xff
+	collidingBadEn := NewEndorsement(ts, sk.PublicKey(), collidingBadSig)
+	r.Equal(endorsementSigSlot(h, pub, ens[0].Signature()), endorsementSigSlot(h, pub, collidingBadSig))
+
+	r.False(VerifyEndorsement(testDocument{}, collidingBadEn))
+	r.False(VerifyEndorsement(testDocument{}, collidingBadEn))
+	r.True(hasVerifiedEndorsementSig(h, pub, ens[0].Signature()))
 }
