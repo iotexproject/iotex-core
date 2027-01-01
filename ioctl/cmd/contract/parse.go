@@ -9,9 +9,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/big"
 	"reflect"
-	"strconv"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -38,7 +38,15 @@ func parseAbi(abiBytes []byte) (*abi.ABI, error) {
 
 func parseInput(rowInput string) (map[string]interface{}, error) {
 	var input map[string]interface{}
-	if err := json.Unmarshal([]byte(rowInput), &input); err != nil {
+	decoder := json.NewDecoder(strings.NewReader(rowInput))
+	decoder.UseNumber()
+	if err := decoder.Decode(&input); err != nil {
+		return nil, output.NewError(output.SerializationError, "failed to unmarshal arguments", err)
+	}
+	if err := decoder.Decode(new(json.RawMessage)); err != io.EOF {
+		if err == nil {
+			err = errors.New("unexpected data after arguments")
+		}
 		return nil, output.NewError(output.SerializationError, "failed to unmarshal arguments", err)
 	}
 	return input, nil
@@ -143,117 +151,8 @@ func parseInputArgument(t *abi.Type, arg interface{}) (interface{}, error) {
 			}
 		}
 
-	// support both number & string input
-	case abi.IntTy:
-		var ok bool
-		var err error
-
-		k := reflect.TypeOf(arg).Kind()
-		if k != reflect.String && k != reflect.Float64 {
-			return nil, ErrInvalidArg
-		}
-
-		var value int64
-		switch t.Size {
-		default:
-			if k == reflect.String {
-				arg, ok = new(big.Int).SetString(arg.(string), 10)
-				if !ok {
-					return nil, ErrInvalidArg
-				}
-			} else {
-				arg = big.NewInt(int64(arg.(float64)))
-			}
-		case 8:
-			if k == reflect.String {
-				value, err = strconv.ParseInt(arg.(string), 10, 8)
-				arg = int8(value)
-			} else {
-				arg = int8(arg.(float64))
-			}
-		case 16:
-			if k == reflect.String {
-				value, err = strconv.ParseInt(arg.(string), 10, 16)
-				arg = int16(value)
-			} else {
-				arg = int16(arg.(float64))
-			}
-		case 32:
-			if k == reflect.String {
-				value, err = strconv.ParseInt(arg.(string), 10, 32)
-				arg = int32(value)
-			} else {
-				arg = int32(arg.(float64))
-			}
-		case 64:
-			if k == reflect.String {
-				arg, err = strconv.ParseInt(arg.(string), 10, 64)
-			} else {
-				arg = int64(arg.(float64))
-			}
-		}
-
-		if err != nil {
-			return nil, err
-		}
-
-	// support both number & string input
-	case abi.UintTy:
-		var ok bool
-		var err error
-
-		k := reflect.TypeOf(arg).Kind()
-		if k != reflect.String && k != reflect.Float64 {
-			return nil, ErrInvalidArg
-		}
-
-		var value uint64
-		switch t.Size {
-		default:
-			if k == reflect.String {
-				arg, ok = new(big.Int).SetString(arg.(string), 10)
-				if !ok {
-					return nil, ErrInvalidArg
-				}
-			} else {
-				arg = big.NewInt(int64(arg.(float64)))
-			}
-
-			if arg.(*big.Int).Cmp(big.NewInt(0)) < 0 {
-				return nil, ErrInvalidArg
-			}
-		case 8:
-			if k == reflect.String {
-				value, err = strconv.ParseUint(arg.(string), 10, 8)
-				arg = uint8(value)
-			} else {
-				arg = uint8(arg.(float64))
-			}
-		case 16:
-			if k == reflect.String {
-				value, err = strconv.ParseUint(arg.(string), 10, 16)
-				arg = uint16(value)
-			} else {
-				arg = uint16(arg.(float64))
-			}
-		case 32:
-			if k == reflect.String {
-				value, err = strconv.ParseUint(arg.(string), 10, 32)
-				arg = uint32(value)
-			} else {
-				arg = uint32(arg.(float64))
-			}
-		case 64:
-			if k == reflect.String {
-				arg, err = strconv.ParseUint(arg.(string), 10, 64)
-			} else {
-				arg = uint64(arg.(float64))
-			}
-		}
-
-		if err != nil {
-			return nil, err
-		}
+	case abi.IntTy, abi.UintTy:
+		return parseIntegerArgument(t, arg)
 
 	case abi.BytesTy:
 		if reflect.TypeOf(arg).Kind() != reflect.String {
@@ -298,6 +197,49 @@ func parseInputArgument(t *abi.Type, arg interface{}) (interface{}, error) {
 
 	}
 	return arg, nil
+}
+
+func parseIntegerArgument(t *abi.Type, arg interface{}) (interface{}, error) {
+	var raw string
+	switch value := arg.(type) {
+	case string:
+		raw = value
+	case json.Number:
+		raw = value.String()
+	default:
+		return nil, ErrInvalidArg
+	}
+
+	number, ok := new(big.Int).SetString(raw, 10)
+	if !ok || t.Size < 8 || t.Size > 256 || t.Size%8 != 0 {
+		return nil, ErrInvalidArg
+	}
+
+	signed := t.T == abi.IntTy
+	if signed {
+		bits := number.BitLen()
+		if number.Sign() < 0 {
+			bits = new(big.Int).Not(number).BitLen()
+		}
+		if bits >= t.Size {
+			return nil, ErrInvalidArg
+		}
+	} else if number.Sign() < 0 || number.BitLen() > t.Size {
+		return nil, ErrInvalidArg
+	}
+
+	switch t.Size {
+	case 8, 16, 32, 64:
+		value := reflect.New(t.GetType()).Elem()
+		if signed {
+			value.SetInt(number.Int64())
+		} else {
+			value.SetUint(number.Uint64())
+		}
+		return value.Interface(), nil
+	default:
+		return number, nil
+	}
 }
 
 // parseOutputArgument parses output's argument as human-readable string

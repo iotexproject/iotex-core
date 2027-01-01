@@ -6,6 +6,7 @@
 package contract
 
 import (
+	"encoding/json"
 	"math/big"
 	"strconv"
 	"testing"
@@ -159,7 +160,7 @@ func Test_parseInput(t *testing.T) {
 		{
 			`{"age": 12}`,
 			map[string]interface{}{
-				"age": float64(12),
+				"age": json.Number("12"),
 			},
 		},
 		{
