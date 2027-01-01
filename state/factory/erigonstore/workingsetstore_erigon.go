@@ -92,7 +92,12 @@ func (db *ErigonDB) Stop(ctx context.Context) {
 
 // NewErigonStore creates a new ErigonWorkingSetStore
 func (db *ErigonDB) NewErigonStore(ctx context.Context, height uint64) (store *ErigonWorkingSetStore, err error) {
-	tx, err := db.rw.BeginRo(ctx)
+	// Use context.Background() for MDBX BeginRo (matching Commit and newDryrun):
+	// Minter.mint passes a short AcceptBlockTTL-bounded context whose cancel()
+	// fires on return while the cached workingSet stays open until PutBlock, and
+	// live minting starting past the deadline must still be able to build an
+	// empty fallback block. store.Close() rolls back tx deterministically.
+	tx, err := db.rw.BeginRo(context.Background())
 	if err != nil {
 		return nil, err
 	}
