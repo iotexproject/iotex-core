@@ -176,7 +176,8 @@ func TestSigCacheCrossEncodingAndLoadProtoEquivalence(t *testing.T) {
 	)
 	r.NoError(err)
 
-	// 1. TX_CONTAINER VerifySignature populates secp256k1RecoveryCache (recovered: true).
+	// 1. TX_CONTAINER VerifySignature runs Verify directly on a cold cache and
+	// records a Verify-only entry (recovered: false).
 	rawBytes, err := signed.MarshalBinary()
 	r.NoError(err)
 	_, sig, pub, err := ExtractTypeSigPubkey(signed)
@@ -198,10 +199,11 @@ func TestSigCacheCrossEncodingAndLoadProtoEquivalence(t *testing.T) {
 	r.NoError(containerSelp.VerifySignature())
 
 	rawHash := signer.Hash(signed)
-	r.True(hasVerifiedSecp256k1Recovery(rawHash[:], pub.Bytes(), sig))
+	r.False(hasVerifiedSecp256k1Recovery(rawHash[:], pub.Bytes(), sig))
 	r.True(hasVerifiedSecp256k1Sig(rawHash[:], pub.Bytes(), sig))
 
-	// 2. Unfolded ETHEREUM_EIP155 loadProto and VerifySignature both hit the recovery cache.
+	// 2. Unfolded ETHEREUM_EIP155 loadProto upgrades the entry to recovered: true,
+	// and subsequent VerifySignature and ExtractTypeSigPubkey calls hit the cache.
 	elp, err := (&EnvelopeBuilder{}).SetChainID(1).BuildTransfer(signed)
 	r.NoError(err)
 	eip155Pb := &iotextypes.Action{
@@ -212,7 +214,10 @@ func TestSigCacheCrossEncodingAndLoadProtoEquivalence(t *testing.T) {
 	}
 	eip155Selp, err := deser.ActionToSealedEnvelope(eip155Pb)
 	r.NoError(err)
+	r.True(hasVerifiedSecp256k1Recovery(rawHash[:], pub.Bytes(), sig))
+	r.True(hasVerifiedSecp256k1Sig(rawHash[:], pub.Bytes(), sig))
 	r.NoError(eip155Selp.VerifySignature())
+	r.NoError(containerSelp.VerifySignature())
 
 	// 3. Mutating an envelope after loadProto (e.g. SetGas) MUST cause VerifySignature
 	// to compute the fresh envelope hash and reject, even while the original hash is cached.
@@ -228,6 +233,178 @@ func TestSigCacheCrossEncodingAndLoadProtoEquivalence(t *testing.T) {
 	}
 	_, err = deser.ActionToSealedEnvelope(wrongSenderPb)
 	r.ErrorIs(err, ErrInvalidSender)
+}
+
+func TestSigCacheCachedSigRejectedWithDifferentPubKey(t *testing.T) {
+	const evmID uint32 = 4689
+	deser := (&Deserializer{}).SetEvmNetworkID(evmID)
+	sk := identityset.PrivateKey(0)
+	otherPub := identityset.PrivateKey(1).PublicKey()
+
+	t.Run("native", func(t *testing.T) {
+		r := require.New(t)
+		ResetSigCaches()
+		elp := (&EnvelopeBuilder{}).SetChainID(1).SetNonce(7).SetGasLimit(21000).
+			SetGasPrice(big.NewInt(1)).
+			SetAction(NewTransfer(big.NewInt(1), identityset.Address(2).String(), nil)).Build()
+		nativeSelp, err := Sign(elp, sk)
+		r.NoError(err)
+		r.NoError(nativeSelp.VerifySignature())
+		nativeHash, err := nativeSelp.envelopeHash()
+		r.NoError(err)
+		r.True(hasVerifiedSecp256k1Sig(nativeHash[:], sk.PublicKey().Bytes(), nativeSelp.signature))
+
+		wrongNativePb := nativeSelp.Proto()
+		wrongNativePb.SenderPubKey = otherPub.Bytes()
+		wrongNativeSelp, err := deser.ActionToSealedEnvelope(wrongNativePb)
+		r.NoError(err)
+		r.ErrorIs(wrongNativeSelp.VerifySignature(), ErrInvalidSender)
+		r.False(hasVerifiedSecp256k1Sig(nativeHash[:], otherPub.Bytes(), nativeSelp.signature))
+	})
+
+	t.Run("ethereum_and_container", func(t *testing.T) {
+		r := require.New(t)
+		ecdsaSK, err := ethcrypto.ToECDSA(sk.Bytes())
+		r.NoError(err)
+		to := common.BytesToAddress(identityset.Address(2).Bytes())
+		signer := types.NewEIP155Signer(big.NewInt(int64(evmID)))
+		signed, err := types.SignTx(
+			types.NewTransaction(2, to, big.NewInt(10), 100000, big.NewInt(1_000_000_000_000), []byte("payload")),
+			signer, ecdsaSK,
+		)
+		r.NoError(err)
+		rawBytes, err := signed.MarshalBinary()
+		r.NoError(err)
+		_, sig, pub, err := ExtractTypeSigPubkey(signed)
+		r.NoError(err)
+		rawHash := signer.Hash(signed)
+
+		containerPb := &iotextypes.Action{
+			Core: &iotextypes.ActionCore{
+				ChainID: 1,
+				Action:  &iotextypes.ActionCore_TxContainer{TxContainer: &iotextypes.TxContainer{Raw: rawBytes}},
+			},
+			SenderPubKey: pub.Bytes(),
+			Signature:    sig,
+			Encoding:     iotextypes.Encoding_TX_CONTAINER,
+		}
+		wrongContainerPb := &iotextypes.Action{
+			Core:         containerPb.Core,
+			SenderPubKey: otherPub.Bytes(),
+			Signature:    sig,
+			Encoding:     iotextypes.Encoding_TX_CONTAINER,
+		}
+
+		// Warm Verify-only entry via TX_CONTAINER VerifySignature.
+		ResetSigCaches()
+		containerSelp, err := deser.ActionToSealedEnvelope(containerPb)
+		r.NoError(err)
+		r.NoError(containerSelp.VerifySignature())
+		r.True(hasVerifiedSecp256k1Sig(rawHash[:], pub.Bytes(), sig))
+
+		wrongContainerSelp, err := deser.ActionToSealedEnvelope(wrongContainerPb)
+		r.NoError(err)
+		r.ErrorIs(wrongContainerSelp.VerifySignature(), ErrInvalidSender)
+		r.False(hasVerifiedSecp256k1Sig(rawHash[:], otherPub.Bytes(), sig))
+
+		// Warm recovered entry via ETHEREUM_EIP155 loadProto, then check both TX_CONTAINER and
+		// ETHEREUM_EIP155 envelopes with a different SenderPubKey.
+		ResetSigCaches()
+		ethElp, err := (&EnvelopeBuilder{}).SetChainID(1).BuildTransfer(signed)
+		r.NoError(err)
+		eip155Selp, err := deser.ActionToSealedEnvelope(&iotextypes.Action{
+			Core:         ethElp.Proto(),
+			SenderPubKey: pub.Bytes(),
+			Signature:    sig,
+			Encoding:     iotextypes.Encoding_ETHEREUM_EIP155,
+		})
+		r.NoError(err)
+		r.True(hasVerifiedSecp256k1Recovery(rawHash[:], pub.Bytes(), sig))
+
+		r.ErrorIs(wrongContainerSelp.VerifySignature(), ErrInvalidSender)
+		wrongEIP155 := *eip155Selp
+		wrongEIP155.srcPubkey = otherPub
+		wrongEIP155.srcAddress = nil
+		r.ErrorIs(wrongEIP155.VerifySignature(), ErrInvalidSender)
+		r.False(hasVerifiedSecp256k1Sig(rawHash[:], otherPub.Bytes(), sig))
+	})
+}
+
+func TestSigCacheTxContainerWrongSenderPubKeyColdCache(t *testing.T) {
+	const evmID uint32 = 4689
+	deser := (&Deserializer{}).SetEvmNetworkID(evmID)
+	sk := identityset.PrivateKey(0)
+	ecdsaSK, err := ethcrypto.ToECDSA(sk.Bytes())
+	require.NoError(t, err)
+	otherPub := identityset.PrivateKey(1).PublicKey()
+	to := common.BytesToAddress(identityset.Address(2).Bytes())
+
+	cases := []struct {
+		name   string
+		signer types.Signer
+		tx     *types.Transaction
+	}{
+		{
+			name:   "legacy_eip155",
+			signer: types.NewEIP155Signer(big.NewInt(int64(evmID))),
+			tx:     types.NewTransaction(1, to, big.NewInt(10), 100000, big.NewInt(1_000_000_000_000), []byte("eip155")),
+		},
+		{
+			name:   "legacy_unprotected",
+			signer: types.HomesteadSigner{},
+			tx:     types.NewTransaction(2, to, big.NewInt(10), 100000, big.NewInt(1_000_000_000_000), []byte("unprotected")),
+		},
+		{
+			name:   "dynamic_fee",
+			signer: types.LatestSignerForChainID(big.NewInt(int64(evmID))),
+			tx: types.NewTx(&types.DynamicFeeTx{
+				ChainID:   big.NewInt(int64(evmID)),
+				Nonce:     3,
+				GasTipCap: big.NewInt(1),
+				GasFeeCap: big.NewInt(1_000_000_000_000),
+				Gas:       100000,
+				To:        &to,
+				Value:     big.NewInt(10),
+				Data:      []byte("eip1559"),
+			}),
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			r := require.New(t)
+			signed, signErr := types.SignTx(tc.tx, tc.signer, ecdsaSK)
+			r.NoError(signErr)
+			rawBytes, marshalErr := signed.MarshalBinary()
+			r.NoError(marshalErr)
+			_, sig, truePub, extractErr := ExtractTypeSigPubkey(signed)
+			r.NoError(extractErr)
+			rawHash := tc.signer.Hash(signed)
+
+			// Start from a completely cold cache.
+			ResetSigCaches()
+
+			wrongSenderPb := &iotextypes.Action{
+				Core: &iotextypes.ActionCore{
+					ChainID: 1,
+					Action:  &iotextypes.ActionCore_TxContainer{TxContainer: &iotextypes.TxContainer{Raw: rawBytes}},
+				},
+				SenderPubKey: otherPub.Bytes(),
+				Signature:    sig,
+				Encoding:     iotextypes.Encoding_TX_CONTAINER,
+			}
+			selp, deserErr := deser.ActionToSealedEnvelope(wrongSenderPb)
+			r.NoError(deserErr)
+			r.ErrorIs(selp.VerifySignature(), ErrInvalidSender)
+
+			// Neither the declared wrong key nor the true signer key may be cached.
+			r.False(hasVerifiedSecp256k1Sig(rawHash[:], otherPub.Bytes(), sig))
+			r.False(hasVerifiedSecp256k1Recovery(rawHash[:], otherPub.Bytes(), sig))
+			r.False(hasVerifiedSecp256k1Sig(rawHash[:], truePub.Bytes(), sig))
+			r.False(hasVerifiedSecp256k1Recovery(rawHash[:], truePub.Bytes(), sig))
+		})
+	}
 }
 
 func TestSigCacheConcurrentAccess(t *testing.T) {
