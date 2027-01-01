@@ -7,6 +7,8 @@ package p2p
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"net"
@@ -694,6 +696,7 @@ func (p *agent) BroadcastOutbound(ctx context.Context, msg proto.Message) (err e
 					}
 				}
 				p.directMu.RUnlock()
+				recordTraffic(trafficBroadcast, trafficOut, msgType, len(data))
 				return
 			}
 		}
@@ -723,6 +726,48 @@ func isDirectConsensusVote(msg proto.Message) bool {
 	}
 	_, isVote := cm.Msg.(*iotextypes.ConsensusMessage_Vote)
 	return isVote
+}
+
+// directConsensusVoteKey computes a canonical key over the signed inner
+// consensus vote fields so re-wrapping the same vote in a fresh BroadcastMsg
+// envelope (with different Timestamp or PeerId) still hits the same cache
+// entry across direct mesh and GossipSub.
+func directConsensusVoteKey(msg proto.Message) hash.Hash256 {
+	cm := msg.(*iotextypes.ConsensusMessage)
+	vote := cm.GetVote()
+	en := cm.GetEndorsement()
+	h := sha256.New()
+	var buf [8]byte
+	writeUint64 := func(v uint64) {
+		binary.BigEndian.PutUint64(buf[:], v)
+		_, _ = h.Write(buf[:])
+	}
+	writeBytes := func(b []byte) {
+		writeUint64(uint64(len(b)))
+		_, _ = h.Write(b)
+	}
+	writeUint64(cm.GetHeight())
+	if vote != nil {
+		writeUint64(uint64(vote.GetTopic()))
+		writeBytes(vote.GetBlockHash())
+	} else {
+		writeUint64(0)
+		writeBytes(nil)
+	}
+	if en != nil {
+		if ts := en.GetTimestamp(); ts != nil {
+			writeUint64(uint64(ts.GetSeconds()))
+			writeUint64(uint64(ts.GetNanos()))
+		} else {
+			writeUint64(0)
+			writeUint64(0)
+		}
+		writeBytes(en.GetEndorser())
+		writeBytes(en.GetSignature())
+	}
+	var out hash.Hash256
+	h.Sum(out[:0])
+	return out
 }
 
 func (p *agent) messageTopic(msgType iotexrpc.MessageType) string {
@@ -843,18 +888,8 @@ func (p *agent) handleBroadcast(ctx context.Context, pid peer.ID, data []byte) (
 		_p2pMsgCounter.WithLabelValues("broadcast", label, "in", status).Inc()
 		_p2pMsgLatency.WithLabelValues("broadcast", label, status).Observe(float64(latency))
 	}()
-	// Check if already validated and dispatched via 1-hop direct consensus mesh.
-	msgHash := hash.Hash256b(data)
-	p.directMu.RLock()
-	seen := p.directConsensusSeen
-	p.directMu.RUnlock()
-	if seen != nil {
-		if entry := seen.getIfFresh(msgHash); entry != nil && !entry.claimDispatch() {
-			msgType = iotexrpc.MessageType_CONSENSUS
-			return nil
-		}
-	}
 	// Check the cache first
+	msgHash := hash.Hash256b(data)
 	value, ok := p.caches.Pop(msgHash)
 	if ok {
 		pMsg = value.message
@@ -876,6 +911,17 @@ func (p *agent) handleBroadcast(ctx context.Context, pid peer.ID, data []byte) (
 		}
 		msgType = broadcast.MsgType
 	}
+	// Check if already validated and dispatched via 1-hop direct consensus mesh.
+	if isConsensusTopicMsgType(msgType) && isDirectConsensusVote(pMsg) {
+		p.directMu.RLock()
+		seen := p.directConsensusSeen
+		p.directMu.RUnlock()
+		if seen != nil {
+			if entry := seen.getIfFresh(directConsensusVoteKey(pMsg)); entry != nil && !entry.claimDispatch() {
+				return nil
+			}
+		}
+	}
 	// TODO: skip signature verification for actions
 	p.broadcastInboundHandler(ctx, p.chainID, peerID, pMsg)
 	p.qosMetrics.updateRecvBroadcast(time.Now())
@@ -896,6 +942,7 @@ func directMeshPeerID(remoteAddr string) (peerID, host string) {
 // envelopes return directFrameMalformed so the reader disconnects the peer.
 func (p *agent) handleDirectConsensus(ctx context.Context, remoteAddr string, data []byte) (status directFrameStatus) {
 	status = directFrameIgnored
+	meteredType := iotexrpc.MessageType_UNKNOWN
 	defer func() {
 		if r := recover(); r != nil {
 			log.L().Error("panic recovered in direct consensus handler",
@@ -904,6 +951,7 @@ func (p *agent) handleDirectConsensus(ctx context.Context, remoteAddr string, da
 				zap.Stack("stack"))
 			status = directFrameIgnored
 		}
+		recordTraffic(trafficBroadcast, trafficIn, meteredType, len(data))
 	}()
 	// Never trust broadcast.PeerId (attacker-controlled payload field); key
 	// downstream identity and block checks on the socket's authenticated remote IP.
@@ -916,6 +964,7 @@ func (p *agent) handleDirectConsensus(ctx context.Context, remoteAddr string, da
 	if err := proto.Unmarshal(data, &broadcast); err != nil {
 		return directFrameMalformed
 	}
+	meteredType = broadcast.MsgType
 	if !validEnvelopeSize(&broadcast, broadcast.Timestamp, len(data), len(broadcast.MsgBody)) {
 		return directFrameMalformed
 	}
@@ -931,12 +980,12 @@ func (p *agent) handleDirectConsensus(ctx context.Context, remoteAddr string, da
 		return directFrameMalformed
 	}
 
-	msgHash := hash.Hash256b(data)
+	voteKey := directConsensusVoteKey(pMsg)
 	p.directMu.RLock()
 	seen := p.directConsensusSeen
 	p.directMu.RUnlock()
 	if seen != nil {
-		if entry := seen.getIfFresh(msgHash); entry != nil {
+		if entry := seen.getIfFresh(voteKey); entry != nil {
 			if !entry.valid {
 				return directFrameIgnored
 			}
@@ -946,7 +995,7 @@ func (p *agent) handleDirectConsensus(ctx context.Context, remoteAddr string, da
 			}
 			return directFrameValid
 		}
-		entry := seen.validate(msgHash, func() (bool, error) {
+		entry := seen.validate(voteKey, func() (bool, error) {
 			if p.validatorBroadcastInbound == nil {
 				return false, nil
 			}
@@ -1056,8 +1105,8 @@ func (p *agent) validateBroadcast(ctx context.Context, pid peer.ID, msg *pubsub.
 		seen := p.directConsensusSeen
 		p.directMu.RUnlock()
 		if seen != nil {
-			msgHash := hash.Hash256b(msg.Data)
-			entry := seen.validate(msgHash, func() (bool, error) {
+			voteKey := directConsensusVoteKey(pMsg)
+			entry := seen.validate(voteKey, func() (bool, error) {
 				if p.validatorBroadcastInbound == nil {
 					return false, nil
 				}

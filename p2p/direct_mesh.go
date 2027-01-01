@@ -229,6 +229,27 @@ type directConsensusMesh struct {
 	wg     sync.WaitGroup
 }
 
+func localInterfaceIPs() map[string]struct{} {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	ips := make(map[string]struct{}, len(addrs))
+	for _, a := range addrs {
+		switch v := a.(type) {
+		case *net.IPNet:
+			if v.IP != nil {
+				ips[v.IP.String()] = struct{}{}
+			}
+		case *net.IPAddr:
+			if v.IP != nil {
+				ips[v.IP.String()] = struct{}{}
+			}
+		}
+	}
+	return ips
+}
+
 func newDirectConsensusMesh(
 	listenAddr string,
 	externalHost string,
@@ -240,9 +261,20 @@ func newDirectConsensusMesh(
 		maxMsgSize = _directMeshMaxFrameSize
 	}
 	selfExternalAddr := ""
-	if externalHost != "" && listenAddr != "" {
-		if _, port, err := net.SplitHostPort(listenAddr); err == nil && port != "" {
-			selfExternalAddr = net.JoinHostPort(externalHost, port)
+	listenHost, listenPort := "", ""
+	var localIPs map[string]struct{}
+	if listenAddr != "" {
+		if h, p, err := net.SplitHostPort(listenAddr); err == nil && p != "" {
+			listenHost, listenPort = h, p
+			if externalHost != "" {
+				selfExternalAddr = net.JoinHostPort(externalHost, p)
+			}
+			// When bound to a wildcard address (0.0.0.0 / :: / ""), skip any peer
+			// entry pointing at one of this host's own interface IPs on listenPort
+			// so a shared delegate peer list does not cause self-dial loopback.
+			if p != "0" && (h == "" || net.ParseIP(h).IsUnspecified()) {
+				localIPs = localInterfaceIPs()
+			}
 		}
 	}
 	seen := make(map[string]struct{}, len(peerAddrs))
@@ -255,6 +287,18 @@ func newDirectConsensusMesh(
 	for _, addr := range peerAddrs {
 		if addr == "" || addr == listenAddr || (selfExternalAddr != "" && addr == selfExternalAddr) {
 			continue
+		}
+		if host, port, err := net.SplitHostPort(addr); err == nil && port != "" {
+			if listenPort != "" && listenPort != "0" && port == listenPort {
+				if ip := net.ParseIP(host); ip != nil {
+					if listenHost != "" && net.ParseIP(listenHost) != nil && ip.Equal(net.ParseIP(listenHost)) {
+						continue
+					}
+					if _, isLocal := localIPs[ip.String()]; isLocal {
+						continue
+					}
+				}
+			}
 		}
 		if _, ok := seen[addr]; ok {
 			continue

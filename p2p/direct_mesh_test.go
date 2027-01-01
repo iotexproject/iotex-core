@@ -714,3 +714,69 @@ func TestAgentDirectConsensusSenderIdentityBlockAndPanicRecovery(t *testing.T) {
 	})
 	r.Equal(int32(1), dispatchCalls.Load())
 }
+
+func TestDirectConsensusRewrappedEnvelopeStillRelaysOnGossipSub(t *testing.T) {
+	r := require.New(t)
+	var validateCalls atomic.Int32
+	var dispatchCalls atomic.Int32
+
+	a := NewAgent(
+		DefaultConfig,
+		1,
+		hash.ZeroHash256,
+		func(_ proto.Message) (bool, error) {
+			if validateCalls.Add(1) > 1 {
+				return false, scheme.ErrDuplicateConsensusBroadcast
+			}
+			return false, nil
+		},
+		func(_ context.Context, _ uint32, _ string, _ proto.Message) {
+			dispatchCalls.Add(1)
+		},
+		nil,
+	).(*agent)
+	a.directConsensusSeen = newConsensusValidationCache(_directMeshSeenCacheSize, _directMeshValidationTTL)
+
+	vote := makeConsensusVoteMsg(55)
+	// Direct mesh receives the vote wrapped in envelope #1 (PeerId="rewrapper", ts=now).
+	directWire := marshalConsensusBroadcast(t, vote, "rewrapper")
+	r.Equal(directFrameValid, a.handleDirectConsensus(context.Background(), "10.0.0.1:47000", directWire))
+	r.Equal(int32(1), validateCalls.Load())
+	r.Equal(int32(1), dispatchCalls.Load())
+
+	// Genuine GossipSub copy arrives wrapped in envelope #2 (different PeerId + Timestamp).
+	// Because directConsensusSeen keys on the canonical inner vote, it hits the cached
+	// entry, relays once on GossipSub, and does NOT double-dispatch or re-validate.
+	time.Sleep(2 * time.Millisecond)
+	gossipWire := marshalConsensusBroadcast(t, vote, "honest-delegate")
+	r.NotEqual(directWire, gossipWire)
+
+	psMsg := &pubsub.Message{Message: &pb.Message{Data: gossipWire, From: []byte("honest-delegate")}}
+	r.Equal(pubsub.ValidationAccept, a.validateBroadcast(context.Background(), peer.ID("honest-delegate"), psMsg, "self", isConsensusTopicMsgType))
+	r.NoError(a.handleBroadcast(context.Background(), peer.ID("honest-delegate"), gossipWire))
+	r.Equal(int32(1), validateCalls.Load())
+	r.Equal(int32(1), dispatchCalls.Load())
+
+	// A second GossipSub copy under a third envelope is ignored (relayed at most once).
+	gossipWire2 := marshalConsensusBroadcast(t, vote, "other-peer")
+	psMsg2 := &pubsub.Message{Message: &pb.Message{Data: gossipWire2, From: []byte("other-peer")}}
+	r.Equal(pubsub.ValidationIgnore, a.validateBroadcast(context.Background(), peer.ID("other-peer"), psMsg2, "self", isConsensusTopicMsgType))
+}
+
+func TestDirectConsensusMeshSkipsLocalInterfaceIPOnWildcardBind(t *testing.T) {
+	r := require.New(t)
+	mesh := newDirectConsensusMesh(
+		"0.0.0.0:47000",
+		"",
+		[]string{"127.0.0.1:47000", "127.0.0.1:47001", "203.0.113.9:47000"},
+		1<<20,
+		func(_ context.Context, _ string, _ []byte) directFrameStatus { return directFrameValid },
+	)
+	got := make([]string, 0, len(mesh.peers))
+	for _, p := range mesh.peers {
+		got = append(got, p.addr)
+	}
+	r.NotContains(got, "127.0.0.1:47000", "wildcard bind must skip local loopback IP on the same listen port")
+	r.Contains(got, "127.0.0.1:47001", "different port on loopback must remain dialable")
+	r.Contains(got, "203.0.113.9:47000")
+}
