@@ -1186,7 +1186,9 @@ func (p *Protocol) ReadState(ctx context.Context, sr protocol.StateReader, metho
 	if err != nil {
 		return nil, 0, err
 	}
-	stakeSR.nativeCache = &p.nativeBucketsCache
+	if _, isSM := sr.(protocol.StateManager); !isSM {
+		stakeSR.nativeCache = &p.nativeBucketsCache
+	}
 
 	// get height arg
 	inputHeight, err := sr.Height()

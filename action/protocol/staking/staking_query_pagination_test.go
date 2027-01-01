@@ -789,4 +789,113 @@ func TestNativeBucketsCacheAcrossPaginatedReadState(t *testing.T) {
 	r.EqualValues(2, loadCount.Load())
 }
 
+func TestNativeBucketsCacheIsolationAndCommitBoundarySafety(t *testing.T) {
+	r := require.New(t)
+	ctrl := gomock.NewController(t)
+	voter := identityset.Address(1)
+	candAddr := identityset.Address(2)
+	makeBucket := func(idx uint64) *VoteBucket {
+		return &VoteBucket{
+			Index: idx, Candidate: candAddr, Owner: voter,
+			StakedAmount: big.NewInt(10), StakedDuration: 24 * time.Hour,
+			CreateTime: time.Unix(100, 0), StakeStartTime: time.Unix(100, 0), AutoStake: true,
+		}
+	}
+
+	readAll := func(p *Protocol, sr protocol.StateReader, h uint64) ([]uint64, uint64) {
+		mBytes, err := proto.Marshal(&iotexapi.ReadStakingDataMethod{Method: iotexapi.ReadStakingDataMethod_BUCKETS})
+		r.NoError(err)
+		aBytes, err := proto.Marshal(&iotexapi.ReadStakingDataRequest{
+			Request: &iotexapi.ReadStakingDataRequest_Buckets{
+				Buckets: &iotexapi.ReadStakingDataRequest_VoteBuckets{
+					Pagination: &iotexapi.PaginationParam{Offset: 0, Limit: 10},
+				},
+			},
+		})
+		r.NoError(err)
+		raw, gotH, err := p.ReadState(newTestStakingContext(t, h), sr, mBytes, aBytes)
+		r.NoError(err)
+		var out iotextypes.VoteBucketList
+		r.NoError(proto.Unmarshal(raw, &out))
+		return bucketIndices(out.Buckets), gotH
+	}
+
+	p := &Protocol{}
+
+	// 1. Height 0 is never cached across calls.
+	var h0 atomic.Uint64
+	var loads0 atomic.Int64
+	bkts0 := []*VoteBucket{makeBucket(0)}
+	sf0 := newDynamicMockSF(t, ctrl, &h0, func() []*VoteBucket { return bkts0 }, &loads0, nil)
+	got, _ := readAll(p, sf0, 0)
+	r.Equal([]uint64{0}, got)
+	bkts0 = append(bkts0, makeBucket(1))
+	got, _ = readAll(p, sf0, 0)
+	r.Equal([]uint64{0, 1}, got)
+	r.EqualValues(2, loads0.Load())
+
+	// 2. Two distinct StateReader instances at the same height do not cross-contaminate.
+	var h15 atomic.Uint64
+	h15.Store(15)
+	sfA := newDynamicMockSF(t, ctrl, &h15, func() []*VoteBucket { return []*VoteBucket{makeBucket(1)} }, nil, nil)
+	sfB := newDynamicMockSF(t, ctrl, &h15, func() []*VoteBucket { return []*VoteBucket{makeBucket(2), makeBucket(3)} }, nil, nil)
+	gotA, _ := readAll(p, sfA, 15)
+	gotB, _ := readAll(p, sfB, 15)
+	r.Equal([]uint64{1}, gotA)
+	r.Equal([]uint64{2, 3}, gotB)
+
+	// 3. Commit-boundary race (Height() == 20 before States() commits at 21)
+	// must NOT poison the cache for height 21.
+	var hRace atomic.Uint64
+	hRace.Store(20)
+	var raceLoads atomic.Int64
+	sfRace := newDynamicMockSF(t, ctrl, &hRace, func() []*VoteBucket {
+		if raceLoads.Load() == 1 && hRace.Load() == 20 {
+			hRace.Store(21)
+			return []*VoteBucket{makeBucket(0)}
+		}
+		if hRace.Load() == 20 {
+			return []*VoteBucket{makeBucket(0)}
+		}
+		return []*VoteBucket{makeBucket(0), makeBucket(1)}
+	}, &raceLoads, nil)
+	gotRace, gotH := readAll(p, sfRace, 20)
+	r.EqualValues(21, gotH)
+	r.Equal([]uint64{0}, gotRace)
+	gotNext, gotH := readAll(p, sfRace, 21)
+	r.EqualValues(21, gotH)
+	r.Equal([]uint64{0, 1}, gotNext)
+	r.EqualValues(2, raceLoads.Load())
+
+	// 4. Mutable StateManager bypasses nativeBucketsCache even when height > 0.
+	var hSM atomic.Uint64
+	hSM.Store(30)
+	var loadsSM atomic.Int64
+	bktsSM := []*VoteBucket{makeBucket(7)}
+	sfSM := newDynamicMockSF(t, ctrl, &hSM, func() []*VoteBucket { return bktsSM }, &loadsSM, nil)
+	mgr := &stateManagerReader{StateReader: sfSM}
+	gotSM, _ := readAll(p, mgr, 30)
+	r.Equal([]uint64{7}, gotSM)
+	bktsSM = append(bktsSM, makeBucket(8))
+	gotSM, _ = readAll(p, mgr, 30)
+	r.Equal([]uint64{7, 8}, gotSM)
+	r.EqualValues(2, loadsSM.Load())
+}
+
+type stateManagerReader struct {
+	protocol.StateReader
+	protocol.StateManager
+}
+
+func (s *stateManagerReader) Height() (uint64, error) { return s.StateReader.Height() }
+func (s *stateManagerReader) State(v any, opts ...protocol.StateOption) (uint64, error) {
+	return s.StateReader.State(v, opts...)
+}
+func (s *stateManagerReader) States(opts ...protocol.StateOption) (uint64, state.Iterator, error) {
+	return s.StateReader.States(opts...)
+}
+func (s *stateManagerReader) ReadView(name string) (protocol.View, error) {
+	return s.StateReader.ReadView(name)
+}
+
 var _ address.Address = identityset.Address(0)

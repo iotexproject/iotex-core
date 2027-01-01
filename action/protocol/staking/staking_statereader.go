@@ -9,6 +9,7 @@ import (
 	"cmp"
 	"context"
 	"math/big"
+	"reflect"
 	"slices"
 	"sync"
 
@@ -24,10 +25,11 @@ import (
 
 type (
 	// nativeBucketsCache caches the full native bucket slice for the most
-	// recently queried height so consecutive paginated reads at the same height
-	// avoid re-scanning every native bucket from DB.
+	// recently queried (StateReader, height) pair so consecutive paginated reads
+	// at the same committed height avoid re-scanning every native bucket from DB.
 	nativeBucketsCache struct {
 		mu      sync.RWMutex
+		sr      protocol.StateReader
 		height  uint64
 		valid   bool
 		buckets []*VoteBucket
@@ -43,18 +45,32 @@ type (
 	}
 )
 
-func (c *nativeBucketsCache) get(height uint64) ([]*VoteBucket, bool) {
+func isComparableStateReader(sr protocol.StateReader) bool {
+	if sr == nil {
+		return false
+	}
+	return reflect.TypeOf(sr).Comparable()
+}
+
+func (c *nativeBucketsCache) get(sr protocol.StateReader, height uint64) ([]*VoteBucket, bool) {
+	if height == 0 || !isComparableStateReader(sr) {
+		return nil, false
+	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if !c.valid || c.height != height {
+	if !c.valid || c.height != height || c.sr != sr {
 		return nil, false
 	}
 	return c.buckets, true
 }
 
-func (c *nativeBucketsCache) set(height uint64, buckets []*VoteBucket) {
+func (c *nativeBucketsCache) set(sr protocol.StateReader, height uint64, buckets []*VoteBucket) {
+	if height == 0 || !isComparableStateReader(sr) {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.sr = sr
 	c.height = height
 	c.buckets = buckets[:len(buckets):len(buckets)]
 	c.valid = true
@@ -70,14 +86,14 @@ func newCompositeStakingStateReader(nativeIndexer *CandidatesBucketsIndexer, sr 
 		contractIndexers:    contractIndexers,
 		nativeIndexer:       nativeIndexer,
 		nativeSR:            nativeSR,
-		nativeCache:         &nativeBucketsCache{},
 		calculateVoteWeight: calculateVoteWeight,
 	}, nil
 }
 
 func (c *compositeStakingStateReader) loadNativeBuckets(inputHeight uint64) ([]*VoteBucket, uint64, error) {
-	if c.nativeCache != nil {
-		if cached, ok := c.nativeCache.get(inputHeight); ok {
+	sr := c.nativeSR.SR()
+	if c.nativeCache != nil && inputHeight > 0 {
+		if cached, ok := c.nativeCache.get(sr, inputHeight); ok {
 			return cached, inputHeight, nil
 		}
 	}
@@ -85,8 +101,11 @@ func (c *compositeStakingStateReader) loadNativeBuckets(inputHeight uint64) ([]*
 	if err != nil {
 		return nil, height, err
 	}
-	if c.nativeCache != nil {
-		c.nativeCache.set(height, nativeBuckets)
+	// Only populate the cache when the height observed before reading matches
+	// the locked height returned by States() so a concurrent block commit
+	// between NumOfNativeBucket() and States() cannot poison height+1.
+	if c.nativeCache != nil && height > 0 && height == inputHeight {
+		c.nativeCache.set(sr, height, nativeBuckets)
 	}
 	return nativeBuckets, height, nil
 }
