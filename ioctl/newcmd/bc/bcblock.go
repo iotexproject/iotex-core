@@ -7,8 +7,10 @@ package bc
 
 import (
 	"context"
+	"encoding/hex"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/grpc-ecosystem/go-grpc-middleware/util/metautils"
 	"github.com/iotexproject/go-pkgs/hash"
@@ -18,6 +20,7 @@ import (
 	"github.com/spf13/cobra"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/iotexproject/iotex-core/v2/ioctl"
 	"github.com/iotexproject/iotex-core/v2/ioctl/config"
@@ -55,10 +58,10 @@ func NewBCBlockCmd(c ioctl.Client) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cmd.SilenceUsage = true
 			var (
-				err        error
-				request    *iotexapi.GetBlockMetasRequest
-				blockMeta  *iotextypes.BlockMeta
-				blocksInfo []*iotexapi.BlockInfo
+				err       error
+				request   *iotexapi.GetBlockMetasRequest
+				blockMeta *iotextypes.BlockMeta
+				blockInfo *iotexapi.BlockInfo
 			)
 
 			apiServiceClient, err := c.APIServiceClient()
@@ -80,28 +83,30 @@ func NewBCBlockCmd(c ioctl.Client) *cobra.Command {
 			}
 			message := blockMessage{Node: c.Config().Endpoint, Block: blockMeta, Actions: nil}
 			if verbose {
-				blocksInfo, err = getActionInfoWithinBlock(&apiServiceClient, blockMeta.Height, uint64(blockMeta.NumActions))
+				blockInfo, err = getActionInfoWithinBlock(&apiServiceClient, blockMeta)
 				if err != nil {
 					return errors.Wrap(err, "failed to get actions info")
 				}
-				for _, ele := range blocksInfo {
-					for i, item := range ele.Block.Body.Actions {
-						actionInfo := actionInfo{
-							Version:         item.Core.Version,
-							Nonce:           item.Core.Nonce,
-							GasLimit:        item.Core.GasLimit,
-							GasPrice:        item.Core.GasPrice,
-							SenderPubKey:    item.SenderPubKey,
-							Signature:       item.Signature,
-							Status:          ele.Receipts[i].Status,
-							BlkHeight:       ele.Receipts[i].BlkHeight,
-							ActHash:         hash.Hash256b(ele.Receipts[i].ActHash),
-							GasConsumed:     ele.Receipts[i].GasConsumed,
-							ContractAddress: ele.Receipts[i].ContractAddress,
-							Logs:            ele.Receipts[i].Logs,
-						}
-						message.Actions = append(message.Actions, actionInfo)
+				actions := blockInfo.GetBlock().GetBody().GetActions()
+				if len(blockInfo.Receipts) < len(actions) {
+					return errors.Errorf("receipt count %d does not cover action count %d", len(blockInfo.Receipts), len(actions))
+				}
+				for i, item := range actions {
+					actionInfo := actionInfo{
+						Version:         item.Core.Version,
+						Nonce:           item.Core.Nonce,
+						GasLimit:        item.Core.GasLimit,
+						GasPrice:        item.Core.GasPrice,
+						SenderPubKey:    item.SenderPubKey,
+						Signature:       item.Signature,
+						Status:          blockInfo.Receipts[i].Status,
+						BlkHeight:       blockInfo.Receipts[i].BlkHeight,
+						ActHash:         hash.Hash256b(blockInfo.Receipts[i].ActHash),
+						GasConsumed:     blockInfo.Receipts[i].GasConsumed,
+						ContractAddress: blockInfo.Receipts[i].ContractAddress,
+						Logs:            blockInfo.Receipts[i].Logs,
 					}
+					message.Actions = append(message.Actions, actionInfo)
 				}
 			}
 			cmd.Println(fmt.Sprintf("Blockchain Node: %s\n%s\n%s", message.Node, JSONString(message.Block), JSONString(message.Actions)))
@@ -135,9 +140,9 @@ type actionInfo struct {
 	Logs            []*iotextypes.Log `protobuf:"bytes,6,opt,name=logs,proto3" json:"logs,omitempty"`
 }
 
-// getActionInfoWithinBlock gets action info by block hash with start index and action count
-func getActionInfoWithinBlock(cli *iotexapi.APIServiceClient, height uint64, count uint64) ([]*iotexapi.BlockInfo, error) {
-	request := iotexapi.GetRawBlocksRequest{StartHeight: height, Count: count, WithReceipts: true}
+// getActionInfoWithinBlock gets raw block and receipts for the block described by blockMeta.
+func getActionInfoWithinBlock(cli *iotexapi.APIServiceClient, blockMeta *iotextypes.BlockMeta) (*iotexapi.BlockInfo, error) {
+	request := iotexapi.GetRawBlocksRequest{StartHeight: blockMeta.Height, Count: 1, WithReceipts: true}
 	ctx := context.Background()
 
 	jwtMD, err := util.JwtAuth()
@@ -158,8 +163,26 @@ func getActionInfoWithinBlock(cli *iotexapi.APIServiceClient, height uint64, cou
 	if len(response.Blocks) == 0 {
 		return nil, errors.New("no actions returned")
 	}
-	return response.Blocks, nil
-
+	blockInfo := response.Blocks[0]
+	header := blockInfo.GetBlock().GetHeader()
+	if header == nil || header.GetCore() == nil {
+		return nil, errors.New("returned block missing header")
+	}
+	if gotHeight := header.GetCore().GetHeight(); gotHeight != blockMeta.Height {
+		return nil, errors.Errorf("returned block height %d does not match expected %d", gotHeight, blockMeta.Height)
+	}
+	if blockMeta.Height > 0 && blockMeta.Hash != "" {
+		ser, err := proto.Marshal(header)
+		if err != nil {
+			return nil, errors.Wrap(err, "failed to marshal returned block header")
+		}
+		h := hash.Hash256b(ser)
+		gotHash := hex.EncodeToString(h[:])
+		if !strings.EqualFold(gotHash, blockMeta.Hash) {
+			return nil, errors.Errorf("returned block hash %s does not match expected %s", gotHash, blockMeta.Hash)
+		}
+	}
+	return blockInfo, nil
 }
 
 // getBlockMeta gets block metadata

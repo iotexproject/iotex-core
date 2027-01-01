@@ -6,14 +6,17 @@
 package bc
 
 import (
+	"encoding/hex"
 	"testing"
 
+	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-proto/golang/iotexapi"
 	"github.com/iotexproject/iotex-proto/golang/iotexapi/mock_iotexapi"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/iotexproject/iotex-core/v2/ioctl/config"
 	"github.com/iotexproject/iotex-core/v2/ioctl/util"
@@ -111,8 +114,8 @@ func TestNewBCBlockCmd(t *testing.T) {
 		require.Contains(err.Error(), expectedErr.Error())
 	})
 
-	apiServiceClient.EXPECT().GetChainMeta(gomock.Any(), gomock.Any()).Return(chainMetaResponse, nil).Times(2)
-	apiServiceClient.EXPECT().GetBlockMetas(gomock.Any(), gomock.Any()).Return(blockMetaResponse, nil).Times(2)
+	apiServiceClient.EXPECT().GetChainMeta(gomock.Any(), gomock.Any()).Return(chainMetaResponse, nil).Times(1)
+	apiServiceClient.EXPECT().GetBlockMetas(gomock.Any(), gomock.Any()).Return(blockMetaResponse, nil).Times(1)
 
 	t.Run("failed to get actions info", func(t *testing.T) {
 		expectedErr := errors.New("failed to get actions info")
@@ -125,12 +128,30 @@ func TestNewBCBlockCmd(t *testing.T) {
 	})
 
 	t.Run("verbose", func(t *testing.T) {
+		hdr := &iotextypes.BlockHeader{
+			Core: &iotextypes.BlockHeaderCore{
+				Height: 1,
+			},
+		}
+		hdrBytes, err := proto.Marshal(hdr)
+		require.NoError(err)
+		hdrHash := hash.Hash256b(hdrBytes)
+		verboseMeta := &iotexapi.GetBlockMetasResponse{
+			BlkMetas: []*iotextypes.BlockMeta{
+				{
+					Hash:       hex.EncodeToString(hdrHash[:]),
+					Height:     1,
+					NumActions: 5,
+				},
+			},
+		}
 		blockInfo := []*iotexapi.BlockInfo{
 			{
 				Block: &iotextypes.Block{
+					Header: hdr,
 					Body: &iotextypes.BlockBody{
 						Actions: []*iotextypes.Action{
-							&iotextypes.Action{
+							{
 								Core: &iotextypes.ActionCore{
 									Version:  1,
 									Nonce:    2,
@@ -138,7 +159,7 @@ func TestNewBCBlockCmd(t *testing.T) {
 									GasPrice: "4",
 								},
 							},
-							&iotextypes.Action{
+							{
 								Core: &iotextypes.ActionCore{
 									Version:  5,
 									Nonce:    6,
@@ -172,12 +193,68 @@ func TestNewBCBlockCmd(t *testing.T) {
 		rawBlocksResponse := &iotexapi.GetRawBlocksResponse{Blocks: blockInfo}
 		expectedValue1 := "\"version\": 1,\n    \"nonce\": 2,\n    \"gasLimit\": 3,\n    \"gasPrice\": \"4\""
 		expectedValue2 := "\"version\": 5,\n    \"nonce\": 6,\n    \"gasLimit\": 7,\n    \"gasPrice\": \"8\""
-		apiServiceClient.EXPECT().GetRawBlocks(gomock.Any(), gomock.Any()).Return(rawBlocksResponse, nil).Times(1)
+		apiServiceClient.EXPECT().GetChainMeta(gomock.Any(), gomock.Any()).Return(chainMetaResponse, nil).Times(1)
+		apiServiceClient.EXPECT().GetBlockMetas(gomock.Any(), gomock.Any()).Return(verboseMeta, nil).Times(1)
+		apiServiceClient.EXPECT().GetRawBlocks(gomock.Any(), &iotexapi.GetRawBlocksRequest{
+			StartHeight:  1,
+			Count:        1,
+			WithReceipts: true,
+		}).Return(rawBlocksResponse, nil).Times(1)
 
 		cmd := NewBCBlockCmd(client)
 		result, err := util.ExecuteCmd(cmd, "--verbose")
 		require.NoError(err)
 		require.Contains(result, expectedValue1)
 		require.Contains(result, expectedValue2)
+	})
+
+	t.Run("verbose rejects mismatched height", func(t *testing.T) {
+		apiServiceClient.EXPECT().GetChainMeta(gomock.Any(), gomock.Any()).Return(chainMetaResponse, nil).Times(1)
+		apiServiceClient.EXPECT().GetBlockMetas(gomock.Any(), gomock.Any()).Return(blockMetaResponse, nil).Times(1)
+		apiServiceClient.EXPECT().GetRawBlocks(gomock.Any(), &iotexapi.GetRawBlocksRequest{
+			StartHeight:  1,
+			Count:        1,
+			WithReceipts: true,
+		}).Return(&iotexapi.GetRawBlocksResponse{
+			Blocks: []*iotexapi.BlockInfo{
+				{
+					Block: &iotextypes.Block{
+						Header: &iotextypes.BlockHeader{
+							Core: &iotextypes.BlockHeaderCore{Height: 2},
+						},
+					},
+				},
+			},
+		}, nil).Times(1)
+
+		cmd := NewBCBlockCmd(client)
+		_, err := util.ExecuteCmd(cmd, "--verbose")
+		require.Error(err)
+		require.Contains(err.Error(), "does not match expected")
+	})
+
+	t.Run("verbose rejects mismatched hash", func(t *testing.T) {
+		apiServiceClient.EXPECT().GetChainMeta(gomock.Any(), gomock.Any()).Return(chainMetaResponse, nil).Times(1)
+		apiServiceClient.EXPECT().GetBlockMetas(gomock.Any(), gomock.Any()).Return(blockMetaResponse, nil).Times(1)
+		apiServiceClient.EXPECT().GetRawBlocks(gomock.Any(), &iotexapi.GetRawBlocksRequest{
+			StartHeight:  1,
+			Count:        1,
+			WithReceipts: true,
+		}).Return(&iotexapi.GetRawBlocksResponse{
+			Blocks: []*iotexapi.BlockInfo{
+				{
+					Block: &iotextypes.Block{
+						Header: &iotextypes.BlockHeader{
+							Core: &iotextypes.BlockHeaderCore{Height: 1},
+						},
+					},
+				},
+			},
+		}, nil).Times(1)
+
+		cmd := NewBCBlockCmd(client)
+		_, err := util.ExecuteCmd(cmd, "--verbose")
+		require.Error(err)
+		require.Contains(err.Error(), "returned block hash")
 	})
 }

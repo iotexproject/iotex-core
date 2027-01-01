@@ -64,9 +64,17 @@ func NewHTTPServer(route string, port int, handler http.Handler) *HTTPServer {
 
 // Start starts the http server
 func (hSvr *HTTPServer) Start(_ context.Context) error {
+	addr := hSvr.svr.Addr
+	if addr == "" {
+		addr = ":http"
+	}
+	lis, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
 	go func() {
-		if err := hSvr.svr.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.L().Fatal("Node failed to serve.", zap.Error(err))
+		if err := hSvr.svr.Serve(lis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.L().Error("Node failed to serve.", zap.Error(err))
 		}
 	}()
 	return nil

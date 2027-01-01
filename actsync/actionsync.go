@@ -76,8 +76,12 @@ func init() {
 
 // NewActionSync creates a new action syncer
 func NewActionSync(cfg Config, helper *Helper) *ActionSync {
+	var syncChan chan hash.Hash256
+	if cfg.Size > 0 {
+		syncChan = make(chan hash.Hash256, cfg.Size)
+	}
 	return &ActionSync{
-		syncChan: make(chan hash.Hash256, cfg.Size),
+		syncChan: syncChan,
 		helper:   helper,
 		cfg:      cfg,
 		quit:     make(chan struct{}),
@@ -88,6 +92,15 @@ func NewActionSync(cfg Config, helper *Helper) *ActionSync {
 func (as *ActionSync) Start(ctx context.Context) error {
 	as.lifecycleMu.Lock()
 	defer as.lifecycleMu.Unlock()
+	if as.cfg.Size <= 0 {
+		return errors.New("action sync size must be greater than 0")
+	}
+	if as.cfg.Interval <= 0 {
+		return errors.New("action sync interval must be greater than 0")
+	}
+	if as.syncChan == nil {
+		as.syncChan = make(chan hash.Hash256, as.cfg.Size)
+	}
 	if err := as.TurnOn(); err != nil {
 		return err
 	}

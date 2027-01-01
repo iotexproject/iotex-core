@@ -329,3 +329,26 @@ func TestActionSyncRepeatedLifecycle(t *testing.T) {
 		require.Error(t, as.Stop(ctx))
 	}
 }
+
+func TestActionSyncInvalidConfig(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name string
+		cfg  Config
+	}{
+		{name: "zero size", cfg: Config{Size: 0, Interval: time.Second}},
+		{name: "negative size", cfg: Config{Size: -5, Interval: time.Second}},
+		{name: "zero interval", cfg: Config{Size: 10, Interval: 0}},
+		{name: "negative interval", cfg: Config{Size: 10, Interval: -time.Second}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var as *ActionSync
+			require.NotPanics(t, func() {
+				as = NewActionSync(tc.cfg, &Helper{})
+			})
+			require.Error(t, as.Start(ctx))
+			require.False(t, as.IsReady())
+		})
+	}
+}

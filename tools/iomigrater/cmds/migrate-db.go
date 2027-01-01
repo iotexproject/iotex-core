@@ -2,8 +2,10 @@ package cmd
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 
+	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/pkg/errors"
 	"github.com/schollz/progressbar/v2"
 	"github.com/spf13/cobra"
@@ -13,6 +15,14 @@ import (
 	"github.com/iotexproject/iotex-core/v2/config"
 	"github.com/iotexproject/iotex-core/v2/tools/iomigrater/common"
 )
+
+type migrationDAO interface {
+	Start(context.Context) error
+	Stop(context.Context) error
+	GetBlockHash(uint64) (hash.Hash256, error)
+	GetBlock(hash.Hash256) (*block.Block, error)
+	PutBlock(context.Context, *block.Block) error
+}
 
 const (
 	// INTMAX Max value of type int.
@@ -128,46 +138,54 @@ func migrateDbFile() (err error) {
 	}
 
 	ctx := context.Background()
-	if err := oldDAO.Start(ctx); err != nil {
-		return fmt.Errorf("failed to start the old db file")
-	}
-	if err := newDAO.Start(ctx); err != nil {
-		return fmt.Errorf("failed to start the new db file")
-	}
+	return migrateWithDAOs(ctx, oldDAO, newDAO, blockHeight)
+}
 
+func migrateWithDAOs(ctx context.Context, oldDAO, newDAO migrationDAO, targetHeight uint64) (err error) {
+	if startErr := oldDAO.Start(ctx); startErr != nil {
+		return fmt.Errorf("failed to start the old db file: %w", startErr)
+	}
 	defer func() {
-		err = oldDAO.Stop(ctx)
-		err = newDAO.Stop(ctx)
+		if stopErr := oldDAO.Stop(ctx); stopErr != nil {
+			err = stderrors.Join(err, fmt.Errorf("failed to stop the old db file: %w", stopErr))
+		}
+	}()
+	if startErr := newDAO.Start(ctx); startErr != nil {
+		return fmt.Errorf("failed to start the new db file: %w", startErr)
+	}
+	defer func() {
+		if stopErr := newDAO.Stop(ctx); stopErr != nil {
+			err = stderrors.Join(err, fmt.Errorf("failed to stop the new db file: %w", stopErr))
+		}
 	}()
 
 	// Show the progressbar
-	intHeight, step := getProgressMod(blockHeight)
+	intHeight, step := getProgressMod(targetHeight)
 	bar := progressbar.New(intHeight)
 
-	for i := uint64(1); i <= blockHeight; i++ {
-
-		hash, err := oldDAO.GetBlockHash(i)
-		if err != nil {
-			return fmt.Errorf("failed to get block hash on height %d: %v", i, err)
+	for i := uint64(1); i <= targetHeight; i++ {
+		blkHash, hashErr := oldDAO.GetBlockHash(i)
+		if hashErr != nil {
+			return fmt.Errorf("failed to get block hash on height %d: %w", i, hashErr)
 		}
-		blk, err := oldDAO.GetBlock(hash)
-		if err != nil {
-			return fmt.Errorf("failed to get block on height %d: %v", i, err)
+		blk, blkErr := oldDAO.GetBlock(blkHash)
+		if blkErr != nil {
+			return fmt.Errorf("failed to get block on height %d: %w", i, blkErr)
 		}
-		if err := newDAO.PutBlock(ctx, blk); err != nil {
-			return fmt.Errorf("failed to migrate block on height %d: %v", i, err)
+		if putErr := newDAO.PutBlock(ctx, blk); putErr != nil {
+			return fmt.Errorf("failed to migrate block on height %d: %w", i, putErr)
 		}
 
 		if i%uint64(step) == 0 {
-			if err = bar.Add(1); err != nil {
-				return fmt.Errorf("failed to add 1 on bar on height %d: %v", i, err)
+			if barErr := bar.Add(1); barErr != nil {
+				return fmt.Errorf("failed to add 1 on bar on height %d: %w", i, barErr)
 			}
 			intHeight--
 		}
 	}
 	if intHeight > 0 {
-		if err = bar.Add(intHeight); err != nil {
-			return fmt.Errorf("failed to add %d on bar: %v", intHeight, err)
+		if barErr := bar.Add(intHeight); barErr != nil {
+			return fmt.Errorf("failed to add %d on bar: %w", intHeight, barErr)
 		}
 	}
 
