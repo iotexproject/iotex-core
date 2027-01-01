@@ -359,8 +359,16 @@ func (etx *txContainer) SanityCheck() error {
 		if permitted := MaxBlobGasPerBlock / params.BlobTxBlobGasPerBlob; size > permitted {
 			return errors.Errorf("too many blobs in transaction: have %d, permitted %d", size, MaxBlobGasPerBlock/params.BlobTxBlobGasPerBlob)
 		}
-		fallthrough
-	case types.DynamicFeeTxType:
+	case types.SetCodeTxType:
+		if etx.tx.To() == nil {
+			return errors.Wrap(ErrInvalidAct, "setcode transaction missing destination address")
+		}
+		if len(etx.tx.SetCodeAuthorizations()) == 0 {
+			return errors.Wrap(ErrInvalidAct, "setcode transaction missing authorizations")
+		}
+	}
+	switch etx.tx.Type() {
+	case types.BlobTxType, types.SetCodeTxType, types.DynamicFeeTxType:
 		if feeCap.Cmp(tipCap) < 0 {
 			return ErrGasTipOverFeeCap
 		}

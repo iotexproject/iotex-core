@@ -120,9 +120,13 @@ func (q *actQueue) Put(act *action.SealedEnvelope) error {
 	}
 
 	if actInPool, exist := q.items[nonce]; exist {
-		// act of higher gas price can cut in line
-		if nonce < q.pendingNonce && act.GasFeeCap().Cmp(actInPool.GasFeeCap()) != 1 {
-			return errors.Wrapf(action.ErrReplaceUnderpriced, "gas fee cap %s < %s", act.GasFeeCap(), actInPool.GasFeeCap())
+		// Replacement requires a strictly higher gas fee cap and non-decreasing gas tip cap
+		// for both executable and queued nonces.
+		if act.GasFeeCap().Cmp(actInPool.GasFeeCap()) <= 0 {
+			return errors.Wrapf(action.ErrReplaceUnderpriced, "gas fee cap %s <= %s", act.GasFeeCap(), actInPool.GasFeeCap())
+		}
+		if act.GasTipCap().Cmp(actInPool.GasTipCap()) < 0 {
+			return errors.Wrapf(action.ErrReplaceUnderpriced, "gas tip cap %s < %s", act.GasTipCap(), actInPool.GasTipCap())
 		}
 		// 2x bumps in gas price are allowed for blob tx
 		isPrevBlobTx, isBlobTx := len(actInPool.BlobHashes()) > 0, len(act.BlobHashes()) > 0

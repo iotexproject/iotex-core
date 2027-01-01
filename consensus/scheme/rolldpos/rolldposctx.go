@@ -572,8 +572,8 @@ func (ctx *rollDPoSCtx) HasDelegate() bool {
 }
 
 func (ctx *rollDPoSCtx) Proposal() (interface{}, error) {
-	ctx.mutex.RLock()
-	defer ctx.mutex.RUnlock()
+	ctx.mutex.Lock()
+	defer ctx.mutex.Unlock()
 	if len(ctx.priKeys) == 0 {
 		return nil, nil
 	}
@@ -1309,6 +1309,11 @@ func (ctx *rollDPoSCtx) mintNewBlock(privateKey crypto.PrivateKey) (*EndorsedCon
 	var err error
 	blk := ctx.round.CachedMintedBlock()
 	if blk == nil {
+		// If a PROPOSAL was already signed in this (height, round) and no
+		// cached block is available, refuse to mint a conflicting proposal.
+		if _, err := ctx.round.checkSigning(PROPOSAL, nil); err != nil {
+			return nil, err
+		}
 		// in case that there is no cached block in eManagerDB, it mints a new block.
 		blk, err = ctx.chain.MintNewBlock(ctx.round.StartTime(), privateKey, ctx.round.PrevHash())
 		if err != nil {
@@ -1335,6 +1340,12 @@ func (ctx *rollDPoSCtx) hasDelegate() bool {
 }
 
 func (ctx *rollDPoSCtx) endorseBlockProposal(proposal *blockProposal, privateKey crypto.PrivateKey) (*EndorsedConsensusMessage, error) {
+	if proposal.block != nil {
+		blkHash := proposal.block.HashBlock()
+		if err := ctx.round.recordSigning(PROPOSAL, blkHash[:]); err != nil {
+			return nil, err
+		}
+	}
 	ens, err := endorsement.Endorse(proposal, ctx.round.StartTime(), privateKey)
 	if err != nil {
 		return nil, err

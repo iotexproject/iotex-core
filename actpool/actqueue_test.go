@@ -350,6 +350,65 @@ func TestActQueueCrossIndexIntegrity(t *testing.T) {
 	r.True(q.Empty())
 }
 
+func TestActQueueReplacementRequiresFeeBumpForQueuedAndPending(t *testing.T) {
+	r := require.New(t)
+	ctrl := gomock.NewController(t)
+	ap, err := NewActPool(genesis.TestDefault(), mock_chainmanager.NewMockStateReader(ctrl), DefaultConfig)
+	r.NoError(err)
+
+	q := NewActQueue(ap.(*actPool), "", 1, big.NewInt(maxBalance)).(*actQueue)
+
+	// Insert a queued (gapped) nonce >= pendingNonce (pendingNonce == 1, nonce == 3).
+	queued1, err := action.SignedTransfer(_addr2, _priKey1, 3, big.NewInt(100), nil, uint64(0), big.NewInt(10))
+	r.NoError(err)
+	r.NoError(q.Put(queued1))
+	r.Equal(uint64(1), q.PendingNonce())
+
+	// Same or lower gas fee cap on queued nonce must be rejected.
+	queuedSameFee, err := action.SignedTransfer(_addr2, _priKey1, 3, big.NewInt(200), nil, uint64(0), big.NewInt(10))
+	r.NoError(err)
+	r.ErrorIs(q.Put(queuedSameFee), action.ErrReplaceUnderpriced)
+
+	queuedLowerFee, err := action.SignedTransfer(_addr2, _priKey1, 3, big.NewInt(200), nil, uint64(0), big.NewInt(5))
+	r.NoError(err)
+	r.ErrorIs(q.Put(queuedLowerFee), action.ErrReplaceUnderpriced)
+
+	// Strictly higher gas fee cap on queued nonce succeeds.
+	queuedHigherFee, err := action.SignedTransfer(_addr2, _priKey1, 3, big.NewInt(200), nil, uint64(0), big.NewInt(11))
+	r.NoError(err)
+	r.NoError(q.Put(queuedHigherFee))
+	r.Equal(queuedHigherFee, q.items[3])
+
+	// Dynamic-fee replacement with higher feeCap but lower tipCap must be rejected.
+	dyn1, err := action.Sign((&action.EnvelopeBuilder{}).
+		SetTxType(action.DynamicFeeTxType).
+		SetNonce(4).
+		SetGasLimit(21000).
+		SetDynamicGas(big.NewInt(20), big.NewInt(10)).
+		SetAction(action.NewTransfer(big.NewInt(1), _addr2, nil)).Build(), _priKey1)
+	r.NoError(err)
+	r.NoError(q.Put(dyn1))
+
+	dynLowerTip, err := action.Sign((&action.EnvelopeBuilder{}).
+		SetTxType(action.DynamicFeeTxType).
+		SetNonce(4).
+		SetGasLimit(21000).
+		SetDynamicGas(big.NewInt(30), big.NewInt(9)).
+		SetAction(action.NewTransfer(big.NewInt(1), _addr2, nil)).Build(), _priKey1)
+	r.NoError(err)
+	r.ErrorIs(q.Put(dynLowerTip), action.ErrReplaceUnderpriced)
+
+	dynValidBump, err := action.Sign((&action.EnvelopeBuilder{}).
+		SetTxType(action.DynamicFeeTxType).
+		SetNonce(4).
+		SetGasLimit(21000).
+		SetDynamicGas(big.NewInt(30), big.NewInt(10)).
+		SetAction(action.NewTransfer(big.NewInt(1), _addr2, nil)).Build(), _priKey1)
+	r.NoError(err)
+	r.NoError(q.Put(dynValidBump))
+	r.Equal(dynValidBump, q.items[4])
+}
+
 // BenchmarkHeapInitAndRemove compare the heap re-establish performance between
 // using the heap.Init and the heap.Remove after remove some elements.
 // The bench result show that the performance of heap.Init is better than heap.Remove
