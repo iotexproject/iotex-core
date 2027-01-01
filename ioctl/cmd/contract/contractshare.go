@@ -7,12 +7,13 @@ package contract
 
 import (
 	"flag"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
+	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/spf13/cobra"
@@ -30,7 +31,8 @@ var (
 
 	_upgrade = websocket.Upgrader{
 		CheckOrigin: func(r *http.Request) bool {
-			return _iotexIDE == r.Header["Origin"][0]
+			origin := r.Header.Get("Origin")
+			return origin != "" && _iotexIDE == origin
 		},
 	}
 )
@@ -90,7 +92,6 @@ func isDir(path string) bool {
 }
 
 func isReadOnly(path string) bool {
-	var readOnly = false
 	file, err := os.OpenFile(filepath.Clean(path), os.O_WRONLY, 0600)
 	if err != nil {
 		if os.IsPermission(err) {
@@ -99,12 +100,12 @@ func isReadOnly(path string) bool {
 		if os.IsNotExist(err) {
 			log.Println("Error: File doesn't exist.")
 		}
-		readOnly = true
+		return true
 	}
 	if err = file.Close(); err != nil {
 		log.Printf("failed to close file: %v", err)
 	}
-	return readOnly
+	return false
 }
 
 func isExist(path string) bool {
@@ -123,8 +124,26 @@ func rename(oldPath string, newPath string, c chan bool) {
 			log.Println("Rename file failed: ", err)
 		}
 		c <- false
+		return
 	}
 	c <- true
+}
+
+func extractPayloadMap(payload []interface{}) (map[string]interface{}, bool) {
+	if len(payload) == 0 {
+		return nil, false
+	}
+	m, ok := payload[0].(map[string]interface{})
+	return m, ok
+}
+
+func extractStringField(m map[string]interface{}, key string) (string, bool) {
+	v, ok := m[key]
+	if !ok {
+		return "", false
+	}
+	s, ok := v.(string)
+	return s, ok
 }
 
 func share(args []string) error {
@@ -141,7 +160,20 @@ func share(args []string) error {
 		return output.NewError(output.FlagError, "failed to get IoTeX ide url instance", nil)
 	}
 
+	resolvedBase, err := filepath.EvalSymlinks(_givenPath)
+	if err != nil {
+		return output.NewError(output.ReadFileError, "failed to resolve base directory", err)
+	}
+	resolvedBase, err = filepath.Abs(resolvedBase)
+	if err != nil {
+		return output.NewError(output.ReadFileError, "failed to get absolute base directory", err)
+	}
+	_givenPath = resolvedBase
+
 	if err := filepath.Walk(_givenPath, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
 		if !isDir(path) {
 			relPath, err := filepath.Rel(_givenPath, path)
 			if err != nil {
@@ -159,28 +191,28 @@ func share(args []string) error {
 
 	log.Printf("Listening on 127.0.0.1:65520, Please open your IDE ( %s ) to connect to local files", _iotexIDE)
 
-	http.HandleFunc("/", func(writer http.ResponseWriter, request *http.Request) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(writer http.ResponseWriter, request *http.Request) {
 		conn, err := _upgrade.Upgrade(writer, request, nil)
-
 		if err != nil {
 			log.Println("websocket error:", err)
 			return
 		}
+		defer conn.Close()
 
 		for {
-			var request requestMessage
+			var req requestMessage
 			var response responseMessage
 
-			if err := conn.ReadJSON(&request); err != nil {
+			if err := conn.ReadJSON(&req); err != nil {
 				log.Println("read json error: ", err)
 				return
 			}
-			response.ID = request.ID
+			response.ID = req.ID
 			response.Action = "response"
-			response.Key = request.Key
+			response.Key = req.Key
 
-			switch request.Key {
-
+			switch req.Key {
 			case "handshake":
 				response.Payload = nil
 				if err := conn.WriteJSON(&response); err != nil {
@@ -189,7 +221,11 @@ func share(args []string) error {
 			case "list":
 				payload := make(map[string]bool)
 				for _, ele := range _fileList {
-					payload[ele] = isReadOnly(filepath.Join(_givenPath, ele))
+					safePath, err := safeJoinPath(_givenPath, ele)
+					if err != nil {
+						continue
+					}
+					payload[ele] = isReadOnly(safePath)
 				}
 				response.Payload = payload
 				if err := conn.WriteJSON(&response); err != nil {
@@ -197,15 +233,21 @@ func share(args []string) error {
 				}
 			case "get":
 				payload := map[string]interface{}{}
-
-				t := request.Payload
-				getPayload := reflect.ValueOf(t).Index(0).Interface().(map[string]interface{})
-				getPayloadPath, err := cleanPath(getPayload["path"].(string))
+				getPayload, ok := extractPayloadMap(req.Payload)
+				if !ok {
+					log.Println("invalid get payload")
+					break
+				}
+				rawPath, ok := extractStringField(getPayload, "path")
+				if !ok {
+					log.Println("invalid get payload path")
+					break
+				}
+				getPayloadPath, err := safeJoinPath(_givenPath, rawPath)
 				if err != nil {
 					log.Println("clean file path failed: ", err)
 					break
 				}
-				getPayloadPath = filepath.Join(_givenPath, getPayloadPath)
 				upload, err := os.ReadFile(filepath.Clean(getPayloadPath))
 				if err != nil {
 					log.Println("read file failed: ", err)
@@ -221,21 +263,32 @@ func share(args []string) error {
 				log.Printf("share: %s\n", easpcapeString(getPayloadPath))
 
 			case "rename":
-				c := make(chan bool)
-				t := request.Payload
-				renamePayload := reflect.ValueOf(t).Index(0).Interface().(map[string]interface{})
-				oldRenamePath, err := cleanPath(renamePayload["oldPath"].(string))
+				renamePayload, ok := extractPayloadMap(req.Payload)
+				if !ok {
+					log.Println("invalid rename payload")
+					break
+				}
+				rawOldPath, ok := extractStringField(renamePayload, "oldPath")
+				if !ok {
+					log.Println("invalid rename oldPath")
+					break
+				}
+				rawNewPath, ok := extractStringField(renamePayload, "newPath")
+				if !ok {
+					log.Println("invalid rename newPath")
+					break
+				}
+				oldRenamePath, err := safeJoinPath(_givenPath, rawOldPath)
 				if err != nil {
 					log.Println("clean file path failed: ", err)
 					break
 				}
-				newRenamePath, err := cleanPath(renamePayload["newPath"].(string))
+				newRenamePath, err := safeJoinPath(_givenPath, rawNewPath)
 				if err != nil {
 					log.Println("clean file path failed: ", err)
 					break
 				}
-				oldRenamePath = filepath.Join(_givenPath, oldRenamePath)
-				newRenamePath = filepath.Join(_givenPath, newRenamePath)
+				c := make(chan bool, 1)
 				go rename(oldRenamePath, newRenamePath, c)
 				response.Payload = <-c
 				if err := conn.WriteJSON(&response); err != nil {
@@ -245,15 +298,26 @@ func share(args []string) error {
 				log.Printf("rename: %s to %s\n", easpcapeString(oldRenamePath), easpcapeString(newRenamePath))
 
 			case "set":
-				t := request.Payload
-				setPayload := reflect.ValueOf(t).Index(0).Interface().(map[string]interface{})
-				content := setPayload["content"].(string)
-				setPath, err := cleanPath(setPayload["path"].(string))
+				setPayload, ok := extractPayloadMap(req.Payload)
+				if !ok {
+					log.Println("invalid set payload")
+					break
+				}
+				content, ok := extractStringField(setPayload, "content")
+				if !ok {
+					log.Println("invalid set content")
+					break
+				}
+				rawSetPath, ok := extractStringField(setPayload, "path")
+				if !ok {
+					log.Println("invalid set path")
+					break
+				}
+				setPath, err := safeJoinPath(_givenPath, rawSetPath)
 				if err != nil {
 					log.Println("clean file path failed: ", err)
 					break
 				}
-				setPath = filepath.Join(_givenPath, setPath)
 				if err := os.MkdirAll(filepath.Dir(setPath), 0750); err != nil {
 					log.Println("mkdir failed: ", err)
 					break
@@ -269,12 +333,17 @@ func share(args []string) error {
 				log.Printf("set: %s\n", easpcapeString(setPath))
 
 			default:
-				log.Printf("Don't support this IDE yet. Can not handle websocket method: %s\n", easpcapeString(request.Key))
-
+				log.Printf("Don't support this IDE yet. Can not handle websocket method: %s\n", easpcapeString(req.Key))
 			}
 		}
 	})
-	log.Fatal(http.ListenAndServe(*_addr, nil))
+
+	srv := &http.Server{
+		Addr:              *_addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	log.Fatal(srv.ListenAndServe())
 
 	return nil
 }
@@ -291,4 +360,68 @@ func cleanPath(path string) (string, error) {
 		return "", err
 	}
 	return real, nil
+}
+
+// safeJoinPath joins baseDir with a user-supplied relative path, resolving
+// symlinks along both baseDir and the deepest existing ancestor of the target,
+// and rejects any path that escapes baseDir.
+func safeJoinPath(baseDir, userPath string) (string, error) {
+	rel, err := cleanPath(userPath)
+	if err != nil {
+		return "", err
+	}
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return "", err
+	}
+	resolvedBase, err := filepath.EvalSymlinks(absBase)
+	if err != nil {
+		return "", err
+	}
+
+	candidate := filepath.Join(resolvedBase, rel)
+	resolvedTarget, err := resolvePathWithSymlinks(candidate)
+	if err != nil {
+		return "", err
+	}
+
+	relToBase, err := filepath.Rel(resolvedBase, resolvedTarget)
+	if err != nil {
+		return "", err
+	}
+	if relToBase == ".." || strings.HasPrefix(relToBase, ".."+string(filepath.Separator)) || filepath.IsAbs(relToBase) {
+		return "", fmt.Errorf("path %q escapes shared directory", userPath)
+	}
+	return resolvedTarget, nil
+}
+
+// resolvePathWithSymlinks resolves symlinks for target if it exists, or for its
+// deepest existing ancestor when target (or intermediate dirs) do not yet exist.
+func resolvePathWithSymlinks(target string) (string, error) {
+	if resolved, err := filepath.EvalSymlinks(target); err == nil {
+		return resolved, nil
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+
+	var tail []string
+	cur := target
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", fmt.Errorf("cannot resolve ancestor for %q", target)
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return resolved, nil
+		}
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+	}
 }

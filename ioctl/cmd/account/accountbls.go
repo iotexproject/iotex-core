@@ -96,6 +96,7 @@ func generateAccountBLS(arg string) error {
 	if err != nil {
 		return output.NewError(output.KeystoreError, "failed to get private key from keystore", err)
 	}
+	defer ecdsaPrivKey.Zero()
 
 	// Generate BLS key pair from ECDSA private key
 	privateKey, publicKey, err := generateAccountBLSKeyPair(ecdsaPrivKey)
@@ -140,6 +141,7 @@ func generateAccountBLSKeyPair(ecdsaPrivKey crypto.PrivateKey) (string, string, 
 	if err != nil {
 		return "", "", errors.Wrap(err, "failed to generate BLS private key")
 	}
+	defer privKey.Zero()
 
 	privateKeyHex := hex.EncodeToString(privKey.Bytes())
 	publicKeyHex := hex.EncodeToString(privKey.PublicKey().Bytes())

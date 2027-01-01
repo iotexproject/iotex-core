@@ -295,6 +295,14 @@ func newAccountByKeyStore(client ioctl.Client, cmd *cobra.Command, alias, passwo
 	if err != nil {
 		return "", err
 	}
+	if privateKey != nil && privateKey.D != nil {
+		defer func(k *ecdsa.PrivateKey) {
+			b := k.D.Bits()
+			for i := range b {
+				b[i] = 0
+			}
+		}(privateKey)
+	}
 	return newAccountByKey(client, cmd, alias, hex.EncodeToString(ecrypto.FromECDSA(privateKey)))
 }
 
@@ -303,6 +311,7 @@ func newAccountByPem(client ioctl.Client, cmd *cobra.Command, alias, passwordOfP
 	if err != nil {
 		return "", errors.Wrap(err, "failed to read private key from pem file")
 	}
+	defer prvKey.Zero()
 
 	return newAccountByKey(client, cmd, alias, prvKey.HexString())
 }

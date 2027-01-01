@@ -293,19 +293,18 @@ func (c *client) DecryptPrivateKey(passwordOfKeyStore, keyStorePath string) (*ec
 	if err != nil {
 		return nil, fmt.Errorf("keystore file \"%s\" read error", keyStorePath)
 	}
+	defer func() {
+		for i := range keyJSON {
+			keyJSON[i] = 0
+		}
+	}()
 
 	key, err := keystore.DecryptKey(keyJSON, passwordOfKeyStore)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to decrypt key")
 	}
-	if key != nil && key.PrivateKey != nil {
-		// clear private key in memory prevent from attack
-		defer func(k *ecdsa.PrivateKey) {
-			b := k.D.Bits()
-			for i := range b {
-				b[i] = 0
-			}
-		}(key.PrivateKey)
+	if key == nil || key.PrivateKey == nil {
+		return nil, errors.New("decrypted keystore contains empty private key")
 	}
 	return key.PrivateKey, nil
 }

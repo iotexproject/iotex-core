@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/ws"
 	"github.com/iotexproject/iotex-core/v2/ioctl/config"
 	"github.com/iotexproject/iotex-core/v2/ioctl/output"
 	"github.com/iotexproject/iotex-core/v2/ioctl/util"
@@ -49,6 +50,8 @@ func init() {
 			config.UILanguage))
 	IoIDCmd.PersistentFlags().BoolVar(&config.Insecure, "insecure", config.Insecure,
 		config.TranslateInLang(_flagInsInsecureUsages, config.UILanguage))
+	IoIDCmd.PersistentFlags().BoolVarP(&ws.AssumeYes, "assume-yes", "y", false,
+		"answer yes for all confirmations")
 }
 
 func waitReceiptByActionHash(h string) (*iotexapi.GetReceiptByActionResponse, error) {
