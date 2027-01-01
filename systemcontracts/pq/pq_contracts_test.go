@@ -223,4 +223,74 @@ func TestPQContractsArtifactsAndCanonicalAddresses(t *testing.T) {
 	compVals, err := factoryABI.Unpack("computeSingleAddress", compOut)
 	r.NoError(err)
 	r.Equal("0xc82D69522293812a238752E44d3cE98eC7017FAa", compVals[0].(common.Address).Hex())
+
+	// Verify MatchIoTeXPQAccountRuntimeCode against the deployed canonical singleton
+	// and a second CREATE2 deployment at a distinct address (distinct SELF immutable).
+	pv, fo, ok := pq.MatchIoTeXPQAccountRuntimeCode(sdb.GetCode(deployedSingleton))
+	r.True(ok)
+	r.Equal(deployedAdapter, pv)
+	r.Equal(deployedFrameOps, fo)
+	r.Equal(pq.CanonicalIoTeXPQAccountSingletonCodeHash, sdb.GetCodeHash(deployedSingleton))
+
+	altSalt := common.HexToHash("0x0000000000000000000000000000000000000000000000000000000000000002")
+	altPayload := append(append([]byte(nil), altSalt.Bytes()...), singletonFullInit...)
+	altOut, _, err := evmInst.Call(caller, deployer, altPayload, vm.GasBudget{ExecutionGas: 20_000_000}, new(uint256.Int))
+	r.NoError(err)
+	r.Len(altOut, 20)
+	altAddr := common.BytesToAddress(altOut)
+	r.NotEqual(deployedSingleton, altAddr)
+	r.NotEqual(pq.CanonicalIoTeXPQAccountSingletonCodeHash, sdb.GetCodeHash(altAddr))
+	pv, fo, ok = pq.MatchIoTeXPQAccountRuntimeCode(sdb.GetCode(altAddr))
+	r.True(ok)
+	r.Equal(deployedAdapter, pv)
+	r.Equal(deployedFrameOps, fo)
+}
+
+func TestMatchIoTeXPQAccountRuntimeCode(t *testing.T) {
+	r := require.New(t)
+
+	self := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	deployer := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	pvAddr := common.HexToAddress("0x3333333333333333333333333333333333333333")
+	foAddr := common.HexToAddress("0x4444444444444444444444444444444444444444")
+
+	valid := pq.IoTeXPQAccountRuntimeCodeWithImmutables(self, deployer, pvAddr, foAddr)
+	gotPV, gotFO, ok := pq.MatchIoTeXPQAccountRuntimeCode(valid)
+	r.True(ok)
+	r.Equal(pvAddr, gotPV)
+	r.Equal(foAddr, gotFO)
+
+	// Unpatched template (zero proofVerifier / frameOps) is rejected.
+	_, _, ok = pq.MatchIoTeXPQAccountRuntimeCode(pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin))
+	r.False(ok)
+
+	// Zero proofVerifier or zero frameOps is rejected.
+	_, _, ok = pq.MatchIoTeXPQAccountRuntimeCode(pq.IoTeXPQAccountRuntimeCodeWithImmutables(self, deployer, common.Address{}, foAddr))
+	r.False(ok)
+	_, _, ok = pq.MatchIoTeXPQAccountRuntimeCode(pq.IoTeXPQAccountRuntimeCodeWithImmutables(self, deployer, pvAddr, common.Address{}))
+	r.False(ok)
+
+	// Length mismatch is rejected.
+	_, _, ok = pq.MatchIoTeXPQAccountRuntimeCode(valid[:len(valid)-1])
+	r.False(ok)
+	_, _, ok = pq.MatchIoTeXPQAccountRuntimeCode(append(append([]byte(nil), valid...), 0x00))
+	r.False(ok)
+
+	// Modifying any non-immutable byte is rejected.
+	mutatedStatic := append([]byte(nil), valid...)
+	mutatedStatic[0] ^= 0x01
+	_, _, ok = pq.MatchIoTeXPQAccountRuntimeCode(mutatedStatic)
+	r.False(ok)
+
+	// Non-zero upper 12 bytes in an immutable word is rejected.
+	dirtyUpper := append([]byte(nil), valid...)
+	dirtyUpper[0x01bd] = 0x01
+	_, _, ok = pq.MatchIoTeXPQAccountRuntimeCode(dirtyUpper)
+	r.False(ok)
+
+	// Inconsistent immutable copies across slots are rejected.
+	inconsistent := append([]byte(nil), valid...)
+	inconsistent[0x02a8+31] ^= 0xff
+	_, _, ok = pq.MatchIoTeXPQAccountRuntimeCode(inconsistent)
+	r.False(ok)
 }

@@ -31,6 +31,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	accountutil "github.com/iotexproject/iotex-core/v2/action/protocol/account/util"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/pkg/lifecycle"
@@ -274,6 +275,7 @@ type actPool struct {
 	nextBaseFee           func() *big.Int
 	lastBaseFee           *big.Int
 	frameEval             frameTxAdmissionEvaluator
+	frameTxAdmissionMode  evm.FrameTxAdmissionMode
 	isBlackListed         func(addr string, height uint64) bool
 	// actionEnvelopeValidators are the validators that are used in both actpool.Add and actpool.Validate
 	// TODO: can combine with privateValidators after NOT use actpool to call generic_validator in block validate
@@ -298,6 +300,10 @@ func NewActPool(g genesis.Genesis, sf protocol.StateReader, cfg Config, opts ...
 	if sf == nil {
 		return nil, errors.New("Try to attach a nil state reader")
 	}
+	frameTxMode, err := cfg.ParseFrameTxAdmissionMode()
+	if err != nil {
+		return nil, err
+	}
 
 	if cfg.MaxNumBlobsPerPool == 0 {
 		cfg.MaxNumBlobsPerPool = DefaultConfig.MaxNumBlobsPerPool
@@ -308,6 +314,7 @@ func NewActPool(g genesis.Genesis, sf protocol.StateReader, cfg Config, opts ...
 		cfg:                   cfg,
 		g:                     g,
 		sf:                    sf,
+		frameTxAdmissionMode:  frameTxMode,
 		isBlackListed:         cfg.IsBlackListedFunc(g.ZanzibarBlockHeight),
 		accountDesActs:        &destinationMap{acts: make(map[string]map[hash.Hash256]*action.SealedEnvelope)},
 		allActions:            actsMap,
@@ -714,11 +721,23 @@ func (ap *actPool) PendingActionMap() map[string][]*action.SealedEnvelope {
 	return ret
 }
 
+// FrameTxAdmissionMode returns the node-local FrameTx admission policy mode.
+func (ap *actPool) FrameTxAdmissionMode() evm.FrameTxAdmissionMode {
+	if ap == nil || ap.frameTxAdmissionMode == "" {
+		return evm.FrameTxAdmissionModeAll
+	}
+	return ap.frameTxAdmissionMode
+}
+
 func (ap *actPool) Add(ctx context.Context, act *action.SealedEnvelope) error {
 	return ap.add(ctx, act)
 }
 
 func (ap *actPool) add(ctx context.Context, act *action.SealedEnvelope) (resultErr error) {
+	if act.TxType() == action.FrameTxType && ap.frameTxAdmissionMode == evm.FrameTxAdmissionModeOff {
+		_actpoolMtc.WithLabelValues("frameTxDisabled").Inc()
+		return action.ErrFrameTxAdmissionDisabled
+	}
 	pinned := act.TxType() == action.FrameTxType && ap.tracksFrameTxParent()
 	if pinned {
 		selected, err := ap.frameTxContext(ctx)
@@ -850,6 +869,28 @@ func (ap *actPool) checkSelpWithoutState(ctx context.Context, selp *action.Seale
 	if ap.cfg.RejectBlobTx && selp.HasBlob() {
 		_actpoolMtc.WithLabelValues("blobTxRejected").Inc()
 		return errors.Wrap(action.ErrInvalidAct, "blob transaction is rejected by actpool policy")
+	}
+	if selp.TxType() == action.FrameTxType {
+		if ap.frameTxAdmissionMode == evm.FrameTxAdmissionModeOff {
+			_actpoolMtc.WithLabelValues("frameTxDisabled").Inc()
+			return action.ErrFrameTxAdmissionDisabled
+		}
+		if ap.frameTxAdmissionMode == evm.FrameTxAdmissionModeOfficial {
+			ethTx, err := selp.ToEthTx()
+			if err != nil {
+				_actpoolMtc.WithLabelValues("frameTxPolicyRejected").Inc()
+				return errors.Wrap(action.ErrFrameTxPolicyRejected, err.Error())
+			}
+			ftx, ok := ethTx.FrameTxData()
+			if !ok {
+				_actpoolMtc.WithLabelValues("frameTxPolicyRejected").Inc()
+				return errors.Wrap(action.ErrFrameTxPolicyRejected, "envelope does not contain a frame transaction")
+			}
+			if err := evm.CheckFrameTxAdmissionPolicyStatic(ap.frameTxAdmissionMode, ftx); err != nil {
+				_actpoolMtc.WithLabelValues("frameTxPolicyRejected").Inc()
+				return err
+			}
+		}
 	}
 
 	hash, _ := selp.Hash()
@@ -1764,8 +1805,29 @@ func (ap *actPool) evaluateFrameTxAdmission(ctx context.Context, act *action.Sea
 	if act.TxType() != action.FrameTxType {
 		return nil, nil
 	}
+	if ap.frameTxAdmissionMode == evm.FrameTxAdmissionModeOff {
+		_actpoolMtc.WithLabelValues("frameTxDisabled").Inc()
+		return nil, action.ErrFrameTxAdmissionDisabled
+	}
 	if !protocol.MustGetFeatureCtx(ctx).EnableHegotaPQ {
 		return nil, errors.Wrap(action.ErrInvalidAct, "frame transaction is not enabled")
+	}
+	// If official mode is enabled and the attached evaluator does not itself
+	// enforce official mode against the working set, enforce it directly
+	// against ap.sf before running any prefix evaluation.
+	if ap.frameTxAdmissionMode == evm.FrameTxAdmissionModeOfficial {
+		evalHandlesOfficial := false
+		if modeAware, ok := ap.frameEval.(interface {
+			FrameTxAdmissionMode() evm.FrameTxAdmissionMode
+		}); ok && modeAware.FrameTxAdmissionMode() == evm.FrameTxAdmissionModeOfficial {
+			evalHandlesOfficial = true
+		}
+		if !evalHandlesOfficial {
+			if err := evm.CheckFrameTxAdmissionPolicy(ctx, ap.frameTxAdmissionMode, ap.sf, act); err != nil {
+				_actpoolMtc.WithLabelValues("frameTxPolicyRejected").Inc()
+				return nil, err
+			}
+		}
 	}
 	height := ap.getBlockHeight(ctx)
 	if ap.frameEval != nil {
@@ -1838,6 +1900,10 @@ func (ap *actPool) evaluateFrameTxAdmission(ctx context.Context, act *action.Sea
 		}
 		if payerAddr == nil || maxCost == nil {
 			return nil, errors.Wrap(action.ErrInvalidAct, "frame tx evaluator returned empty payer or cost")
+		}
+		if ap.frameTxAdmissionMode == evm.FrameTxAdmissionModeOfficial && !address.Equal(payerAddr, act.SenderAddress()) {
+			_actpoolMtc.WithLabelValues("frameTxPolicyRejected").Inc()
+			return nil, errors.Wrapf(action.ErrFrameTxPolicyRejected, "official mode requires self-paid sender %s, got payer %s", act.SenderAddress(), payerAddr)
 		}
 		if err := ap.checkFramePayerPolicy(payerAddr, height); err != nil {
 			_actpoolMtc.WithLabelValues("blacklisted").Inc()

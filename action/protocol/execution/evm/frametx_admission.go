@@ -110,6 +110,7 @@ type WorkingSetProvider interface {
 type frameTxAdmissionValidator struct {
 	wsProvider       WorkingSetProvider
 	evmNetworkID     uint32
+	admissionMode    FrameTxAdmissionMode
 	canSetDelegation CanSetDelegationFunc
 	getParent        func() (protocol.TipInfo, error)
 	getTipTime       func() time.Time
@@ -122,6 +123,18 @@ type frameTxAdmissionValidator struct {
 
 // FrameTxAdmissionOption configures a frame transaction admission validator.
 type FrameTxAdmissionOption func(*frameTxAdmissionValidator)
+
+// WithAdmissionMode configures the node-local FrameTx admission policy mode
+// ("all", "official", or "off"). Empty defaults to "all".
+func WithAdmissionMode(mode FrameTxAdmissionMode) FrameTxAdmissionOption {
+	return func(v *frameTxAdmissionValidator) {
+		if parsed, err := normalizeFrameTxAdmissionMode(mode); err == nil {
+			v.admissionMode = parsed
+		} else {
+			v.admissionMode = mode
+		}
+	}
+}
 
 // WithAdmissionCanSetDelegation attaches an optional delegation policy hook
 // used during prefix verification.
@@ -180,9 +193,10 @@ func WithAdmissionBaseFee(getNextBaseFee func() *big.Int) FrameTxAdmissionOption
 func NewFrameTxAdmissionValidator(wsProvider WorkingSetProvider, evmNetworkID uint32, opts ...FrameTxAdmissionOption) action.SealedEnvelopeValidator {
 	cache, _ := lru.New(_frameTxGossipCacheSize)
 	v := &frameTxAdmissionValidator{
-		wsProvider:   wsProvider,
-		evmNetworkID: evmNetworkID,
-		gossipCache:  cache,
+		wsProvider:    wsProvider,
+		evmNetworkID:  evmNetworkID,
+		admissionMode: FrameTxAdmissionModeAll,
+		gossipCache:   cache,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -190,6 +204,14 @@ func NewFrameTxAdmissionValidator(wsProvider WorkingSetProvider, evmNetworkID ui
 		}
 	}
 	return v
+}
+
+// FrameTxAdmissionMode returns the configured node-local admission policy mode.
+func (v *frameTxAdmissionValidator) FrameTxAdmissionMode() FrameTxAdmissionMode {
+	if v == nil || v.admissionMode == "" {
+		return FrameTxAdmissionModeAll
+	}
+	return v.admissionMode
 }
 
 func baseFeeCacheKey(baseFee *big.Int) string {
@@ -337,6 +359,9 @@ func (v *frameTxAdmissionValidator) ValidateForRelay(ctx context.Context, selp *
 	if selp.TxType() != action.FrameTxType {
 		return 0, nil, nil, nil
 	}
+	if v.admissionMode == FrameTxAdmissionModeOff {
+		return 0, nil, nil, action.ErrFrameTxAdmissionDisabled
+	}
 	selpHash, err := selp.Hash()
 	if err != nil {
 		return 0, nil, nil, err
@@ -480,6 +505,9 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 	if selp.TxType() != action.FrameTxType {
 		return nil, nil, nil
 	}
+	if v.admissionMode == FrameTxAdmissionModeOff {
+		return nil, nil, action.ErrFrameTxAdmissionDisabled
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -494,6 +522,9 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 	ftx, ok := ethTx.FrameTxData()
 	if !ok {
 		return nil, nil, errors.Wrap(action.ErrInvalidAct, "envelope does not contain a frame transaction")
+	}
+	if err := CheckFrameTxAdmissionPolicyStatic(v.admissionMode, ftx); err != nil {
+		return nil, nil, err
 	}
 	if err := ethTx.FrameTxValidateStatic(); err != nil {
 		return nil, nil, errors.Wrap(action.ErrInvalidAct, err.Error())
@@ -629,6 +660,13 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 				return err
 			}
 			return db.intra.Error()
+		}
+	}
+
+	// Node-local policy check before any EVM prefix execution.
+	if v.admissionMode == FrameTxAdmissionModeOfficial {
+		if err := checkOfficialFrameTxPolicyWithReader(ftx, stateDB.GetCode, stateDB.GetCodeHash, stateError); err != nil {
+			return nil, nil, err
 		}
 	}
 
@@ -902,6 +940,9 @@ func (v *frameTxAdmissionValidator) evaluateFrameTx(
 	}
 	if res.Payer == (common.Address{}) {
 		return nil, nil, errors.Wrap(action.ErrInvalidAct, "frame tx admission produced empty payer")
+	}
+	if v.admissionMode == FrameTxAdmissionModeOfficial && res.Payer != ftx.Sender {
+		return nil, nil, errors.Wrapf(action.ErrFrameTxPolicyRejected, "official mode requires self-paid sender %s, got payer %s", ftx.Sender.Hex(), res.Payer.Hex())
 	}
 	if blkCtx.GasLimit > 0 && res.MaxGas > blkCtx.GasLimit {
 		return nil, nil, action.ErrGasLimit
