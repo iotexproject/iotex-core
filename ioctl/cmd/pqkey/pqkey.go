@@ -7,7 +7,6 @@ package pqkey
 
 import (
 	"bytes"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -16,47 +15,51 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"unicode"
 
-	"github.com/cloudflare/circl/sign/slhdsa"
 	"github.com/spf13/cobra"
 
 	"github.com/iotexproject/iotex-core/v2/ioctl/config"
 	"github.com/iotexproject/iotex-core/v2/ioctl/output"
+	"github.com/iotexproject/iotex-core/v2/pkg/pqcrypto"
 )
 
 // Multi-language support
 var (
 	_pqkeyCmdShorts = map[config.Language]string{
-		config.English: "Manage offline NIST FIPS 205 SLH-DSA post-quantum keys and signatures",
-		config.Chinese: "管理离线 NIST FIPS 205 SLH-DSA 后量子密钥与签名",
+		config.English: "Manage offline NIST FIPS 204 ML-DSA / FIPS 205 SLH-DSA post-quantum keys and signatures",
+		config.Chinese: "管理离线 NIST FIPS 204 ML-DSA / FIPS 205 SLH-DSA 后量子密钥与签名",
 	}
 	_generateCmdShorts = map[config.Language]string{
-		config.English: "Generate an encrypted offline FIPS 205 SLH-DSA keyfile",
-		config.Chinese: "生成加密的离线 FIPS 205 SLH-DSA 密钥文件",
+		config.English: "Generate an encrypted offline ML-DSA or SLH-DSA keyfile",
+		config.Chinese: "生成加密的离线 ML-DSA 或 SLH-DSA 密钥文件",
 	}
 	_inspectCmdShorts = map[config.Language]string{
-		config.English: "Inspect an offline FIPS 205 SLH-DSA keyfile",
-		config.Chinese: "查看离线 FIPS 205 SLH-DSA 密钥文件信息",
+		config.English: "Inspect an offline ML-DSA or SLH-DSA keyfile",
+		config.Chinese: "查看离线 ML-DSA 或 SLH-DSA 密钥文件信息",
 	}
 	_signCmdShorts = map[config.Language]string{
-		config.English: "Sign a file or hex payload offline with an SLH-DSA keyfile",
-		config.Chinese: "使用 SLH-DSA 密钥文件离线签名文件或十六进制数据",
+		config.English: "Sign a file or hex payload offline with an ML-DSA or SLH-DSA keyfile",
+		config.Chinese: "使用 ML-DSA 或 SLH-DSA 密钥文件离线签名文件或十六进制数据",
 	}
 	_verifyCmdShorts = map[config.Language]string{
-		config.English: "Verify a detached FIPS 205 SLH-DSA signature offline",
-		config.Chinese: "离线验证 FIPS 205 SLH-DSA 分离签名",
+		config.English: "Verify a detached ML-DSA or SLH-DSA signature offline",
+		config.Chinese: "离线验证 ML-DSA 或 SLH-DSA 分离签名",
 	}
 )
 
 // PQKeyCmd represents the top-level `ioctl pqkey` command.
 var PQKeyCmd = NewPQKeyCmd()
 
-// cmdOptions allows tests to inject lightweight scrypt parameters or password readers
-// without exposing insecure flags on the CLI.
+// cmdOptions allows tests to inject lightweight scrypt parameters, password readers
+// or a faulty signer without exposing insecure flags on the CLI.
 type cmdOptions struct {
-	scrypt   ScryptConfig
-	promptFn func() (string, error)
+	scrypt    ScryptConfig
+	promptFn  func() (string, error)
+	signFn    signFunc       // nil means SchemeSpec.Sign
+	hostCheck hostCheckHooks // zero value means real CPU detection and signing
 }
 
 // NewPQKeyCmd constructs a fresh `pqkey` command tree with isolated flag state.
@@ -76,6 +79,7 @@ func newPQKeyCmdWithOptions(opts cmdOptions) *cobra.Command {
 		newInspectCmd(opts),
 		newSignCmd(opts),
 		newVerifyCmd(),
+		newHostCheckCmd(opts),
 	)
 	return root
 }
@@ -102,17 +106,46 @@ func writeFormattedOutput(w io.Writer, msg output.Message) error {
 	return nil
 }
 
+// schemeFlagUsage describes the --scheme / --alg flag values.
+func schemeFlagUsage(prefix string) string {
+	return fmt.Sprintf("%s (%s; IIP-64 IDs 0x0002, 0x0012, 0x0022 also accepted)",
+		prefix, strings.Join(SupportedSchemeNames(), ", "))
+}
+
+// resolveSchemeFlag returns the scheme named by --scheme or its alias --alg,
+// rejecting the two if they name different schemes.
+func resolveSchemeFlag(cmd *cobra.Command, scheme, alg string) (string, error) {
+	if !cmd.Flags().Changed("alg") {
+		return scheme, nil
+	}
+	if cmd.Flags().Changed("scheme") {
+		s, sErr := ParseScheme(scheme)
+		a, aErr := ParseScheme(alg)
+		if sErr != nil || aErr != nil || s.Name != a.Name {
+			return "", output.NewError(
+				output.FlagError,
+				fmt.Sprintf("--scheme %q and --alg %q do not name the same scheme", clip(scheme, 64), clip(alg, 64)),
+				nil,
+			)
+		}
+	}
+	return alg, nil
+}
+
 // --- generate ---
 
 type generateResult struct {
 	Path              string `json:"path"`
 	Scheme            string `json:"scheme"`
+	AlgID             string `json:"alg_id,omitempty"`
 	PublicKey         string `json:"public_key"`
 	FingerprintSHA256 string `json:"fingerprint_sha256"`
 	FingerprintSHA512 string `json:"fingerprint_sha512"`
 	PublicKeyBytes    int    `json:"public_key_bytes"`
 	PrivateKeyBytes   int    `json:"private_key_bytes"`
 	SignatureBytes    int    `json:"signature_bytes"`
+
+	label string
 }
 
 func (m *generateResult) String() string {
@@ -120,7 +153,7 @@ func (m *generateResult) String() string {
 		return output.FormatString(output.Result, m)
 	}
 	return fmt.Sprintf(
-		"Generated FIPS 205 SLH-DSA keyfile\n"+
+		"Generated %s keyfile\n"+
 			"  File:               %s\n"+
 			"  Scheme:             %s\n"+
 			"  Public Key (%d B):  %s\n"+
@@ -128,7 +161,7 @@ func (m *generateResult) String() string {
 			"  SHA-512 Fingerprint:%s\n"+
 			"  Private Key Size:   %d bytes\n"+
 			"  Signature Size:     %d bytes",
-		m.Path, m.Scheme, m.PublicKeyBytes, m.PublicKey,
+		m.label, m.Path, m.Scheme, m.PublicKeyBytes, m.PublicKey,
 		" "+m.FingerprintSHA256, " "+m.FingerprintSHA512,
 		m.PrivateKeyBytes, m.SignatureBytes,
 	)
@@ -137,23 +170,29 @@ func (m *generateResult) String() string {
 func newGenerateCmd(opts cmdOptions) *cobra.Command {
 	var (
 		schemeName   string
+		algName      string
 		outPath      string
 		passwordFile string
 		force        bool
 	)
 
 	cmd := &cobra.Command{
-		Use:   "generate --out <keyfile.json> [--scheme <scheme>] [--password-file <file>]",
-		Short: config.TranslateInLang(_generateCmdShorts, config.UILanguage),
-		Args:  cobra.ExactArgs(0),
+		Use:     "generate --out <keyfile.json> [--scheme <scheme>] [--password-file <file>]",
+		Aliases: []string{"new"},
+		Short:   config.TranslateInLang(_generateCmdShorts, config.UILanguage),
+		Args:    cobra.ExactArgs(0),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cmd.SilenceUsage = true
-			return handleCmdError(cmd, runGenerate(cmd, opts, schemeName, outPath, passwordFile, force))
+			name, err := resolveSchemeFlag(cmd, schemeName, algName)
+			if err != nil {
+				return handleCmdError(cmd, err)
+			}
+			return handleCmdError(cmd, runGenerate(cmd, opts, name, outPath, passwordFile, force))
 		},
 	}
 
-	cmd.Flags().StringVar(&schemeName, "scheme", DefaultSchemeName,
-		fmt.Sprintf("FIPS 205 SLH-DSA scheme (%s)", strings.Join(SupportedSchemeNames(), ", ")))
+	cmd.Flags().StringVar(&schemeName, "scheme", DefaultSchemeName, schemeFlagUsage("signature scheme"))
+	cmd.Flags().StringVar(&algName, "alg", "", "alias of --scheme")
 	cmd.Flags().StringVar(&outPath, "out", "", "output path for the encrypted JSON keyfile (required)")
 	cmd.Flags().StringVar(&passwordFile, "password-file", "", "path to file containing keyfile encryption password")
 	cmd.Flags().BoolVar(&force, "force", false, "overwrite existing keyfile if present")
@@ -187,14 +226,14 @@ func runGenerate(cmd *cobra.Command, opts cmdOptions, schemeName, outPath, passw
 		}
 	}
 
-	password, err := readPassword(passwordFile, true, cmd.ErrOrStderr(), opts.promptFn)
+	password, err := readPassword(passwordFile, spec.Family, true, cmd.ErrOrStderr(), opts.promptFn)
 	if err != nil {
 		return err
 	}
 
 	kf, err := GenerateKeyFile(spec, password, opts.scrypt)
 	if err != nil {
-		return output.NewError(output.CryptoError, "failed to generate encrypted SLH-DSA keyfile", err)
+		return output.NewError(output.CryptoError, fmt.Sprintf("failed to generate encrypted %s keyfile", spec.Family), err)
 	}
 
 	raw, err := json.MarshalIndent(kf, "", "  ")
@@ -210,12 +249,14 @@ func runGenerate(cmd *cobra.Command, opts cmdOptions, schemeName, outPath, passw
 	res := &generateResult{
 		Path:              cleanOut,
 		Scheme:            spec.Name,
+		AlgID:             spec.AlgIDHex(),
 		PublicKey:         kf.PublicKey,
 		FingerprintSHA256: kf.FingerprintSHA256,
 		FingerprintSHA512: kf.FingerprintSHA512,
 		PublicKeyBytes:    spec.PublicKeySize,
 		PrivateKeyBytes:   spec.PrivateKeySize,
 		SignatureBytes:    spec.SignatureSize,
+		label:             spec.Label(),
 	}
 	return writeFormattedOutput(cmd.OutOrStdout(), res)
 }
@@ -225,6 +266,8 @@ func runGenerate(cmd *cobra.Command, opts cmdOptions, schemeName, outPath, passw
 type inspectResult struct {
 	Path              string `json:"path"`
 	Scheme            string `json:"scheme"`
+	AlgID             string `json:"alg_id,omitempty"`
+	Family            string `json:"family"`
 	HashFamily        string `json:"hash_family"`
 	SecurityCategory  int    `json:"security_category"`
 	PublicKeyBytes    int    `json:"public_key_bytes"`
@@ -233,25 +276,60 @@ type inspectResult struct {
 	PublicKey         string `json:"public_key"`
 	FingerprintSHA256 string `json:"fingerprint_sha256"`
 	FingerprintSHA512 string `json:"fingerprint_sha512"`
-	KDF               string `json:"kdf"`
-	Cipher            string `json:"cipher"`
-	PrivateVerified   *bool  `json:"private_verified,omitempty"`
+	// Keccak256Pubkey is keccak256(pk): IIP-66 authKeyHash, issue #5122 wording.
+	Keccak256Pubkey string `json:"keccak256_pubkey"`
+	// KeyHash is keccak256(uint16_be(algID) || keccak256(pk)): IIP-64 keyHash.
+	// Empty for schemes without an IIP-64 algorithm ID.
+	KeyHash         string `json:"key_hash,omitempty"`
+	KDF             string `json:"kdf,omitempty"`
+	Cipher          string `json:"cipher,omitempty"`
+	PrivateVerified *bool  `json:"private_verified,omitempty"`
+
+	label       string
+	description string
+	fromPubKey  bool // input was a raw public-key file, not a keyfile
+}
+
+// printablePath returns p, or its quoted form when it contains control or
+// non-printable characters that could forge terminal output.
+func printablePath(p string) string {
+	for _, r := range p {
+		if !unicode.IsPrint(r) {
+			return strconv.QuoteToASCII(p)
+		}
+	}
+	return p
 }
 
 func (m *inspectResult) String() string {
 	if output.Format != "" {
 		return output.FormatString(output.Result, m)
 	}
+	title := "Keyfile"
+	if m.fromPubKey {
+		title = "Public Key"
+	}
 	lines := []string{
-		"FIPS 205 SLH-DSA Keyfile",
-		fmt.Sprintf("  File:                %s", m.Path),
-		fmt.Sprintf("  Scheme:              %s (NIST Category %d, %s)", m.Scheme, m.SecurityCategory, m.HashFamily),
+		m.label + " " + title,
+		fmt.Sprintf("  File:                %s", printablePath(m.Path)),
+		fmt.Sprintf("  Scheme:              %s (NIST Category %d, %s)", m.Scheme, m.SecurityCategory, m.description),
+		fmt.Sprintf("  Algorithm ID:        %s (IIP-64)", algIDOrNone(m.AlgID)),
 		fmt.Sprintf("  Parameter Sizes:     public=%d B, private=%d B, signature=%d B",
 			m.PublicKeyBytes, m.PrivateKeyBytes, m.SignatureBytes),
 		fmt.Sprintf("  Public Key:          %s", m.PublicKey),
 		fmt.Sprintf("  SHA-256 Fingerprint: %s", m.FingerprintSHA256),
 		fmt.Sprintf("  SHA-512 Fingerprint: %s", m.FingerprintSHA512),
-		fmt.Sprintf("  Encryption:          %s / %s", m.KDF, m.Cipher),
+		fmt.Sprintf("  keccak256(pubkey):   %s", m.Keccak256Pubkey),
+		"                       = keccak256(pk); IIP-66 authKeyHash, issue #5122 (iips@" + iipsRefCommit + ")",
+	}
+	if m.KeyHash != "" {
+		lines = append(lines,
+			fmt.Sprintf("  IIP-64 keyHash:      %s", m.KeyHash),
+			"                       = keccak256(uint16_be(algID) || keccak256(pk)); IIP-64 (iips@"+iipsRefCommit+")",
+		)
+	}
+	if m.KDF != "" {
+		lines = append(lines, fmt.Sprintf("  Encryption:          %s / %s", m.KDF, m.Cipher))
 	}
 	if m.PrivateVerified != nil {
 		lines = append(lines, fmt.Sprintf("  Private Key Check:   verified=%t", *m.PrivateVerified))
@@ -259,21 +337,60 @@ func (m *inspectResult) String() string {
 	return strings.Join(lines, "\n")
 }
 
+// describeCrypto summarises the keyfile encryption for display. Only the
+// recognised fixed names and validated scrypt cost parameters are shown; any
+// other value from the file is reported as "unrecognized" and never echoed.
+func describeCrypto(kf *KeyFile) (kdf, cipher string) {
+	kdf, cipher = "unrecognized", "unrecognized"
+	p := kf.Crypto.KDFParams
+	if kf.Crypto.KDF == kdfScrypt && validateScryptParams(p.N, p.R, p.P) == nil {
+		kdf = fmt.Sprintf("%s (N=%d, r=%d, p=%d)", kdfScrypt, p.N, p.R, p.P)
+	}
+	if kf.Crypto.Cipher == cipherAESGCM {
+		cipher = cipherAESGCM
+	}
+	return kdf, cipher
+}
+
+func algIDOrNone(id string) string {
+	if id == "" {
+		return "none"
+	}
+	return id
+}
+
 func newInspectCmd(opts cmdOptions) *cobra.Command {
 	var (
 		verifyPrivate bool
 		passwordFile  string
+		pubKeyFile    string
+		schemeName    string
+		algName       string
 	)
 
 	cmd := &cobra.Command{
-		Use:   "inspect <keyfile.json> [--verify-private] [--password-file <file>]",
+		Use: "inspect (<keyfile.json> | --pubkey-file <pub.hex> --scheme <scheme>) [--verify-private] [--password-file <file>]",
+		Long: "Inspect an offline keyfile or a raw public key without decrypting anything.\n\n" +
+			"Only the public fields of a keyfile are read; no password is needed unless --verify-private is given.\n" +
+			"A --pubkey-file holds one hex-encoded public key (optional 0x prefix) and needs --scheme, because the\n" +
+			"key bytes alone do not identify the algorithm. Inputs must be regular files (or a named pipe) and are\n" +
+			"size-limited.",
 		Short: config.TranslateInLang(_inspectCmdShorts, config.UILanguage),
-		Args:  cobra.ExactArgs(1),
+		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cmd.SilenceUsage = true
-			return handleCmdError(cmd, runInspect(cmd, opts, args[0], verifyPrivate, passwordFile))
+			name, err := resolveSchemeFlag(cmd, schemeName, algName)
+			if err != nil {
+				return handleCmdError(cmd, err)
+			}
+			return handleCmdError(cmd, runInspect(cmd, opts, args, pubKeyFile, name, verifyPrivate, passwordFile))
 		},
 	}
+
+	cmd.Flags().StringVar(&pubKeyFile, "pubkey-file", "",
+		"file containing a hex-encoded public key to inspect (requires --scheme)")
+	cmd.Flags().StringVar(&schemeName, "scheme", "", schemeFlagUsage("signature scheme of --pubkey-file"))
+	cmd.Flags().StringVar(&algName, "alg", "", "alias of --scheme")
 
 	cmd.Flags().BoolVar(&verifyPrivate, "verify-private", false,
 		"decrypt the private key and verify cryptographic consistency with the public key")
@@ -283,16 +400,81 @@ func newInspectCmd(opts cmdOptions) *cobra.Command {
 	return cmd
 }
 
-func runInspect(cmd *cobra.Command, opts cmdOptions, path string, verifyPrivate bool, passwordFile string) error {
-	kf, spec, _, pubBytes, err := ReadKeyFile(path)
+// readPubKeyFile loads a hex-encoded raw public key for the given scheme.
+func readPubKeyFile(path, schemeName string) (SchemeSpec, []byte, error) {
+	if schemeName == "" {
+		return SchemeSpec{}, nil, output.NewError(output.FlagError, "--pubkey-file requires --scheme", nil)
+	}
+	spec, err := ParseScheme(schemeName)
 	if err != nil {
-		return output.NewError(output.KeystoreError, err.Error(), nil)
+		return SchemeSpec{}, nil, output.NewError(output.ValidationError, err.Error(), nil)
+	}
+	data, err := readBoundedFile(path, maxPubKeyFileBytes)
+	if err != nil {
+		return SchemeSpec{}, nil, output.NewError(output.ReadFileError, fmt.Sprintf("failed to read public key file %q: %v", path, err), nil)
+	}
+	pub, err := decodeHexString(string(data))
+	if err != nil {
+		return SchemeSpec{}, nil, output.NewError(output.InputError, "public key file is not valid hex", nil)
+	}
+	if len(pub) != spec.PublicKeySize {
+		return SchemeSpec{}, nil, output.NewError(output.ValidationError,
+			fmt.Sprintf("invalid public key length %d for %s (expected %d bytes)", len(pub), spec.Name, spec.PublicKeySize), nil)
+	}
+	if err := spec.checkPublicKey(pub); err != nil {
+		return SchemeSpec{}, nil, output.NewError(output.ValidationError,
+			fmt.Sprintf("failed to unmarshal %s public key", spec.Name), nil)
+	}
+	return spec, pub, nil
+}
+
+func runInspect(
+	cmd *cobra.Command,
+	opts cmdOptions,
+	args []string,
+	pubKeyFile, schemeName string,
+	verifyPrivate bool,
+	passwordFile string,
+) error {
+	var (
+		kf       *KeyFile
+		spec     SchemeSpec
+		pubBytes []byte
+		path     string
+		err      error
+	)
+	switch {
+	case pubKeyFile != "" && len(args) > 0:
+		return output.NewError(output.FlagError, "specify either a keyfile argument or --pubkey-file, not both", nil)
+	case pubKeyFile != "":
+		if verifyPrivate {
+			return output.NewError(output.FlagError, "--verify-private requires a keyfile, not --pubkey-file", nil)
+		}
+		path = pubKeyFile
+		spec, pubBytes, err = readPubKeyFile(pubKeyFile, schemeName)
+		if err != nil {
+			return err
+		}
+	case len(args) == 1:
+		if schemeName != "" {
+			return output.NewError(output.FlagError, "--scheme/--alg apply only to --pubkey-file; a keyfile names its own scheme", nil)
+		}
+		path = args[0]
+		kf, spec, pubBytes, err = ReadKeyFile(path)
+		if err != nil {
+			return output.NewError(output.KeystoreError, err.Error(), nil)
+		}
+	default:
+		return output.NewError(output.FlagError, "provide a keyfile argument or --pubkey-file", nil)
 	}
 
 	fp256, fp512 := Fingerprints(pubBytes)
 	res := &inspectResult{
 		Path:              filepath.Clean(path),
+		Keccak256Pubkey:   PubKeyKeccak(pubBytes),
 		Scheme:            spec.Name,
+		AlgID:             spec.AlgIDHex(),
+		Family:            spec.Family,
 		HashFamily:        spec.HashFamily,
 		SecurityCategory:  spec.SecurityCategory,
 		PublicKeyBytes:    spec.PublicKeySize,
@@ -301,13 +483,20 @@ func runInspect(cmd *cobra.Command, opts cmdOptions, path string, verifyPrivate 
 		PublicKey:         hex.EncodeToString(pubBytes),
 		FingerprintSHA256: fp256,
 		FingerprintSHA512: fp512,
-		KDF: fmt.Sprintf("%s (N=%d, r=%d, p=%d)",
-			kf.Crypto.KDF, kf.Crypto.KDFParams.N, kf.Crypto.KDFParams.R, kf.Crypto.KDFParams.P),
-		Cipher: kf.Crypto.Cipher,
+		label:             spec.Label(),
+		description:       spec.description(),
+	}
+	if spec.AlgID != 0 {
+		res.KeyHash = KeyHash(spec.AlgID, pubBytes)
+	}
+	if kf != nil {
+		res.KDF, res.Cipher = describeCrypto(kf)
+	} else {
+		res.fromPubKey = true
 	}
 
-	if verifyPrivate {
-		password, pwErr := readPassword(passwordFile, false, cmd.ErrOrStderr(), opts.promptFn)
+	if verifyPrivate && kf != nil {
+		password, pwErr := readPassword(passwordFile, spec.Family, false, cmd.ErrOrStderr(), opts.promptFn)
 		if pwErr != nil {
 			return pwErr
 		}
@@ -315,7 +504,8 @@ func runInspect(cmd *cobra.Command, opts cmdOptions, path string, verifyPrivate 
 		if decErr != nil {
 			return output.NewError(output.CryptoError, decErr.Error(), nil)
 		}
-		if checkErr := VerifyKeyPairConsistency(priv, pub); checkErr != nil {
+		defer clear(priv)
+		if checkErr := VerifyKeyPairConsistency(spec, priv, pub); checkErr != nil {
 			return output.NewError(output.CryptoError, checkErr.Error(), nil)
 		}
 		verified := true
@@ -330,6 +520,8 @@ func runInspect(cmd *cobra.Command, opts cmdOptions, path string, verifyPrivate 
 type signResult struct {
 	SignatureFile
 	OutputPath string `json:"output_path,omitempty"`
+
+	label string
 }
 
 func (m *signResult) String() string {
@@ -337,7 +529,7 @@ func (m *signResult) String() string {
 		return output.FormatString(output.Result, m)
 	}
 	lines := []string{
-		"FIPS 205 SLH-DSA Signature",
+		m.label + " Signature",
 		fmt.Sprintf("  Scheme:              %s", m.Scheme),
 		fmt.Sprintf("  Public Key:          %s", m.PublicKey),
 		fmt.Sprintf("  SHA-256 Fingerprint: %s", m.FingerprintSHA256),
@@ -372,13 +564,14 @@ func newSignCmd(opts cmdOptions) *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&keyPath, "key", "", "path to encrypted SLH-DSA keyfile (required)")
+	cmd.Flags().StringVar(&keyPath, "key", "", "path to encrypted ML-DSA or SLH-DSA keyfile (required)")
 	cmd.Flags().StringVar(&inPath, "in", "", "path to message file to sign")
 	cmd.Flags().StringVar(&hexMsg, "hex", "", "hex-encoded message bytes to sign (with optional 0x prefix)")
-	cmd.Flags().StringVar(&ctxStr, "ctx", "", "optional FIPS 205 context string (up to 255 bytes)")
+	cmd.Flags().StringVar(&ctxStr, "ctx", "", "optional FIPS 204/205 context string (up to 255 bytes)")
 	cmd.Flags().StringVar(&outPath, "out", "", "optional output path to write detached signature JSON")
 	cmd.Flags().StringVar(&passwordFile, "password-file", "", "path to file containing keyfile password")
-	cmd.Flags().BoolVar(&deterministic, "deterministic", false, "use FIPS 205 deterministic signing instead of hedged randomized signing")
+	cmd.Flags().BoolVar(&deterministic, "deterministic", false,
+		"use FIPS 204/205 deterministic signing instead of hedged randomized signing")
 	_ = cmd.MarkFlagRequired("key")
 
 	return cmd
@@ -406,35 +599,27 @@ func runSign(
 		return err
 	}
 
-	kf, _, _, pubBytes, err := ReadKeyFile(keyPath)
+	kf, keySpec, pubBytes, err := ReadKeyFile(keyPath)
 	if err != nil {
 		return output.NewError(output.KeystoreError, err.Error(), nil)
 	}
 
-	password, err := readPassword(passwordFile, false, cmd.ErrOrStderr(), opts.promptFn)
+	password, err := readPassword(passwordFile, keySpec.Family, false, cmd.ErrOrStderr(), opts.promptFn)
 	if err != nil {
 		return err
 	}
 
-	spec, priv, pub, err := DecryptPrivateKey(kf, password)
+	spec, priv, _, err := DecryptPrivateKey(kf, password)
 	if err != nil {
 		return output.NewError(output.CryptoError, err.Error(), nil)
 	}
+	defer clear(priv)
 
-	msg := slhdsa.NewMessage(msgBytes)
-	var sig []byte
-	if deterministic {
-		sig, err = slhdsa.SignDeterministic(priv, msg, ctxBytes)
-	} else {
-		sig, err = slhdsa.SignRandomized(priv, rand.Reader, msg, ctxBytes)
-	}
+	// Verify-before-release: the signature is only written or printed once it
+	// verifies against the keyfile public key, message and context.
+	sig, err := signAndVerify(opts.signFn, spec, priv, pubBytes, msgBytes, ctxBytes, deterministic)
 	if err != nil {
-		return output.NewError(output.CryptoError, "failed to sign message with SLH-DSA", err)
-	}
-
-	// Self-verify before emitting the signature to guard against faulted signing or corrupted keys.
-	if !slhdsa.Verify(pub, slhdsa.NewMessage(msgBytes), sig, ctxBytes) {
-		return output.NewError(output.CryptoError, "generated SLH-DSA signature failed self-verification", nil)
+		return output.NewError(output.CryptoError, err.Error(), nil)
 	}
 
 	fp256, _ := Fingerprints(pubBytes)
@@ -465,6 +650,7 @@ func runSign(
 	res := &signResult{
 		SignatureFile: sigDoc,
 		OutputPath:    savedPath,
+		label:         spec.Label(),
 	}
 	return writeFormattedOutput(cmd.OutOrStdout(), res)
 }
@@ -478,6 +664,8 @@ type verifyResult struct {
 	FingerprintSHA256 string `json:"fingerprint_sha256"`
 	Context           string `json:"context,omitempty"`
 	MessageSHA256     string `json:"message_sha256"`
+
+	label string
 }
 
 func (m *verifyResult) String() string {
@@ -485,13 +673,13 @@ func (m *verifyResult) String() string {
 		return output.FormatString(output.Result, m)
 	}
 	return fmt.Sprintf(
-		"FIPS 205 SLH-DSA Signature Valid\n"+
+		"%s Signature Valid\n"+
 			"  Scheme:              %s\n"+
 			"  Public Key:          %s\n"+
 			"  SHA-256 Fingerprint: %s\n"+
 			"  Context:             %q\n"+
 			"  Message SHA-256:     %s",
-		m.Scheme, m.PublicKey, m.FingerprintSHA256, m.Context, m.MessageSHA256,
+		m.label, m.Scheme, m.PublicKey, m.FingerprintSHA256, m.Context, m.MessageSHA256,
 	)
 }
 
@@ -500,6 +688,7 @@ type verifyFlags struct {
 	keyPath    string
 	sigFile    string
 	schemeName string
+	algName    string
 	inPath     string
 	hexMsg     string
 	sigHex     string
@@ -510,24 +699,41 @@ func newVerifyCmd() *cobra.Command {
 	var f verifyFlags
 
 	cmd := &cobra.Command{
-		Use:   "verify (--pubkey <hex> | --key <keyfile.json> | --sig-file <sig.json>) (--in <file> | --hex <0x...>) [--sig <hex>] [--ctx <domain>]",
+		Use:   "verify (--key <keyfile> | --pubkey <hex>) (--sig-file <sig.json> | --sig <hex>) (--in <file> | --hex <0x...>) [--ctx <domain>]",
 		Short: config.TranslateInLang(_verifyCmdShorts, config.UILanguage),
-		Args:  cobra.ExactArgs(0),
+		Long: "Verify a detached ML-DSA or SLH-DSA signature offline.\n\n" +
+			"The expected signer must always be pinned with --key or --pubkey, including when\n" +
+			"--sig-file is used. The public_key embedded in a signature file is self-asserted by\n" +
+			"whoever produced the file and is never trusted on its own; when present, it must\n" +
+			"match the pinned key or verification fails.",
+		Example: "  ioctl pqkey verify --key signer.pqkey.json --sig-file sig.json --in msg.bin\n" +
+			"  ioctl pqkey verify --pubkey 0x<hex> --sig-file sig.json --in msg.bin\n" +
+			"  ioctl pqkey verify --pubkey 0x<hex> --scheme ML-DSA-65 --sig 0x<hex> --hex 0xdeadbeef --ctx iotex:validator:v1",
+		Args: cobra.ExactArgs(0),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cmd.SilenceUsage = true
-			return handleCmdError(cmd, runVerify(cmd, f))
+			name, err := resolveSchemeFlag(cmd, f.schemeName, f.algName)
+			if err != nil {
+				return handleCmdError(cmd, err)
+			}
+			resolved := f
+			resolved.schemeName = name
+			return handleCmdError(cmd, runVerify(cmd, resolved))
 		},
 	}
 
-	cmd.Flags().StringVar(&f.pubKeyHex, "pubkey", "", "hex-encoded FIPS 205 SLH-DSA public key")
-	cmd.Flags().StringVar(&f.keyPath, "key", "", "path to SLH-DSA keyfile (reads public key only, no password needed)")
-	cmd.Flags().StringVar(&f.sigFile, "sig-file", "", "path to detached signature JSON file produced by `ioctl pqkey sign`")
-	cmd.Flags().StringVar(&f.schemeName, "scheme", "",
-		fmt.Sprintf("FIPS 205 SLH-DSA scheme (%s)", strings.Join(SupportedSchemeNames(), ", ")))
+	cmd.Flags().StringVar(&f.pubKeyHex, "pubkey", "",
+		"hex-encoded ML-DSA or SLH-DSA public key of the expected signer (this or --key is required)")
+	cmd.Flags().StringVar(&f.keyPath, "key", "",
+		"path to the expected signer's ML-DSA or SLH-DSA keyfile (reads public key only, no password needed; this or --pubkey is required)")
+	cmd.Flags().StringVar(&f.sigFile, "sig-file", "",
+		"detached `sig.json` produced by ioctl pqkey sign (still requires --key or --pubkey; its embedded public_key must match)")
+	cmd.Flags().StringVar(&f.schemeName, "scheme", "", schemeFlagUsage("signature scheme"))
+	cmd.Flags().StringVar(&f.algName, "alg", "", "alias of --scheme")
 	cmd.Flags().StringVar(&f.inPath, "in", "", "path to message file to verify")
 	cmd.Flags().StringVar(&f.hexMsg, "hex", "", "hex-encoded message bytes to verify (with optional 0x prefix)")
-	cmd.Flags().StringVar(&f.sigHex, "sig", "", "hex-encoded SLH-DSA signature")
-	cmd.Flags().StringVar(&f.ctxStr, "ctx", "", "optional FIPS 205 context string (up to 255 bytes)")
+	cmd.Flags().StringVar(&f.sigHex, "sig", "", "hex-encoded ML-DSA or SLH-DSA signature")
+	cmd.Flags().StringVar(&f.ctxStr, "ctx", "", "optional FIPS 204/205 context string (up to 255 bytes)")
 
 	return cmd
 }
@@ -538,7 +744,7 @@ func runVerify(cmd *cobra.Command, f verifyFlags) error {
 		return err
 	}
 
-	spec, pub, pubBytes, sigBytes, effectiveCtx, err := resolveVerifyInputs(cmd, f)
+	spec, pubBytes, sigBytes, effectiveCtx, err := resolveVerifyInputs(cmd, f)
 	if err != nil {
 		return err
 	}
@@ -555,8 +761,11 @@ func runVerify(cmd *cobra.Command, f verifyFlags) error {
 		)
 	}
 
-	if !slhdsa.Verify(pub, slhdsa.NewMessage(msgBytes), sigBytes, ctxBytes) {
-		return output.NewError(output.CryptoError, "SLH-DSA signature verification failed", nil)
+	if verr := spec.Verify(pubBytes, msgBytes, ctxBytes, sigBytes); verr != nil {
+		if errors.Is(verr, pqcrypto.ErrVerifyFailed) {
+			return output.NewError(output.CryptoError, fmt.Sprintf("%s signature verification failed", spec.Family), nil)
+		}
+		return output.NewError(output.ValidationError, fmt.Sprintf("%s signature rejected", spec.Family), verr)
 	}
 
 	fp256, _ := Fingerprints(pubBytes)
@@ -568,8 +777,28 @@ func runVerify(cmd *cobra.Command, f verifyFlags) error {
 		FingerprintSHA256: fp256,
 		Context:           effectiveCtx,
 		MessageSHA256:     hex.EncodeToString(msgHash[:]),
+		label:             spec.Label(),
 	}
 	return writeFormattedOutput(cmd.OutOrStdout(), res)
+}
+
+// missingPinnedKeyError is returned when verify is called without --key or
+// --pubkey. withSigFile selects the message that explains why the public_key
+// embedded in a signature file cannot stand in for a pinned key.
+func missingPinnedKeyError(withSigFile bool) error {
+	if withSigFile {
+		return output.NewError(
+			output.FlagError,
+			"--key or --pubkey is required with --sig-file to authenticate the signer; "+
+				"the public_key embedded in the signature file is self-asserted and is not trusted on its own",
+			nil,
+		)
+	}
+	return output.NewError(
+		output.FlagError,
+		"one of --key or --pubkey is required to specify the expected signer's public key",
+		nil,
+	)
 }
 
 type loadedVerifyKey struct {
@@ -619,36 +848,42 @@ func resolveVerifyContext(cmd *cobra.Command, f verifyFlags, sigDoc *SignatureFi
 func resolveVerifyInputs(
 	cmd *cobra.Command,
 	f verifyFlags,
-) (SchemeSpec, *slhdsa.PublicKey, []byte, []byte, string, error) {
+) (SchemeSpec, []byte, []byte, string, error) {
 	if f.pubKeyHex != "" && f.keyPath != "" {
-		return SchemeSpec{}, nil, nil, nil, "", output.NewError(output.FlagError, "specify only one of --pubkey or --key", nil)
+		return SchemeSpec{}, nil, nil, "", output.NewError(output.FlagError, "specify only one of --pubkey or --key", nil)
 	}
 	if f.sigFile != "" && f.sigHex != "" {
-		return SchemeSpec{}, nil, nil, nil, "", output.NewError(output.FlagError, "specify only one of --sig-file or --sig", nil)
+		return SchemeSpec{}, nil, nil, "", output.NewError(output.FlagError, "specify only one of --sig-file or --sig", nil)
+	}
+	// Fail closed: the expected signer must always be pinned by the caller.
+	// A signature file's public_key is self-asserted by whoever produced the
+	// file, so trusting it would let anyone "verify" their own signature.
+	if f.pubKeyHex == "" && f.keyPath == "" {
+		return SchemeSpec{}, nil, nil, "", missingPinnedKeyError(f.sigFile != "")
 	}
 
 	sigDoc, err := loadSignatureFile(f.sigFile)
 	if err != nil {
-		return SchemeSpec{}, nil, nil, nil, "", err
+		return SchemeSpec{}, nil, nil, "", err
 	}
 
 	var loadedKey *loadedVerifyKey
 	if f.keyPath != "" {
-		_, keySpec, _, keyPubBytes, keyErr := ReadKeyFile(f.keyPath)
+		_, keySpec, keyPubBytes, keyErr := ReadKeyFile(f.keyPath)
 		if keyErr != nil {
-			return SchemeSpec{}, nil, nil, nil, "", output.NewError(output.KeystoreError, keyErr.Error(), nil)
+			return SchemeSpec{}, nil, nil, "", output.NewError(output.KeystoreError, keyErr.Error(), nil)
 		}
 		loadedKey = &loadedVerifyKey{spec: keySpec, pubBytes: keyPubBytes}
 	}
 
 	spec, err := resolveVerifyScheme(f, sigDoc, loadedKey)
 	if err != nil {
-		return SchemeSpec{}, nil, nil, nil, "", err
+		return SchemeSpec{}, nil, nil, "", err
 	}
 
-	pub, pubBytes, err := resolveVerifyPublicKey(spec, f, sigDoc, loadedKey)
+	pubBytes, err := resolveVerifyPublicKey(spec, f, sigDoc, loadedKey)
 	if err != nil {
-		return SchemeSpec{}, nil, nil, nil, "", err
+		return SchemeSpec{}, nil, nil, "", err
 	}
 
 	sigHex := f.sigHex
@@ -656,19 +891,19 @@ func resolveVerifyInputs(
 		sigHex = sigDoc.Signature
 	}
 	if sigHex == "" {
-		return SchemeSpec{}, nil, nil, nil, "", output.NewError(output.FlagError, "either --sig or --sig-file is required", nil)
+		return SchemeSpec{}, nil, nil, "", output.NewError(output.FlagError, "either --sig or --sig-file is required", nil)
 	}
 	sigBytes, err := decodeHexString(sigHex)
 	if err != nil {
-		return SchemeSpec{}, nil, nil, nil, "", output.NewError(output.InputError, "invalid signature hex", err)
+		return SchemeSpec{}, nil, nil, "", output.NewError(output.InputError, "invalid signature hex", err)
 	}
 
 	effectiveCtx, err := resolveVerifyContext(cmd, f, sigDoc)
 	if err != nil {
-		return SchemeSpec{}, nil, nil, nil, "", err
+		return SchemeSpec{}, nil, nil, "", err
 	}
 
-	return spec, pub, pubBytes, sigBytes, effectiveCtx, nil
+	return spec, pubBytes, sigBytes, effectiveCtx, nil
 }
 
 func resolveVerifyScheme(f verifyFlags, sigDoc *SignatureFile, loadedKey *loadedVerifyKey) (SchemeSpec, error) {
@@ -681,7 +916,7 @@ func resolveVerifyScheme(f verifyFlags, sigDoc *SignatureFile, loadedKey *loaded
 		if err != nil {
 			return output.NewError(output.ValidationError, fmt.Sprintf("invalid %s scheme: %v", source, err), nil)
 		}
-		if resolved && parsed.ID != spec.ID {
+		if resolved && parsed.Name != spec.Name {
 			return output.NewError(
 				output.ValidationError,
 				fmt.Sprintf("scheme mismatch: %s specifies %s, expected %s", source, parsed.Name, spec.Name),
@@ -711,7 +946,7 @@ func resolveVerifyScheme(f verifyFlags, sigDoc *SignatureFile, loadedKey *loaded
 	if !resolved {
 		return SchemeSpec{}, output.NewError(
 			output.FlagError,
-			"unable to determine SLH-DSA scheme; provide --scheme, --key, or --sig-file",
+			"unable to determine signature scheme; provide --scheme, --key, or --sig-file",
 			nil,
 		)
 	}
@@ -723,7 +958,7 @@ func resolveVerifyPublicKey(
 	f verifyFlags,
 	sigDoc *SignatureFile,
 	loadedKey *loadedVerifyKey,
-) (*slhdsa.PublicKey, []byte, error) {
+) ([]byte, error) {
 	var pubBytes []byte
 	switch {
 	case loadedKey != nil:
@@ -731,35 +966,31 @@ func resolveVerifyPublicKey(
 	case f.pubKeyHex != "":
 		decoded, err := decodeHexString(f.pubKeyHex)
 		if err != nil {
-			return nil, nil, output.NewError(output.InputError, "invalid --pubkey hex", err)
-		}
-		pubBytes = decoded
-	case sigDoc != nil && sigDoc.PublicKey != "":
-		decoded, err := decodeHexString(sigDoc.PublicKey)
-		if err != nil {
-			return nil, nil, output.NewError(output.InputError, "invalid public key hex in signature file", err)
+			return nil, output.NewError(output.InputError, "invalid --pubkey hex", err)
 		}
 		pubBytes = decoded
 	default:
-		return nil, nil, output.NewError(output.FlagError, "one of --pubkey, --key, or --sig-file (with public_key) is required", nil)
+		// Never fall back to the signature file's self-asserted public_key.
+		return nil, missingPinnedKeyError(sigDoc != nil)
 	}
 
 	if len(pubBytes) != spec.PublicKeySize {
-		return nil, nil, output.NewError(
+		return nil, output.NewError(
 			output.ValidationError,
 			fmt.Sprintf("invalid public key length %d for %s (expected %d bytes)", len(pubBytes), spec.Name, spec.PublicKeySize),
 			nil,
 		)
 	}
 
-	// If caller pinned a public key (--key or --pubkey) AND provided --sig-file with a public_key, enforce match.
-	if sigDoc != nil && sigDoc.PublicKey != "" && (f.keyPath != "" || f.pubKeyHex != "") {
+	// The pinned key (--key or --pubkey) is authoritative; if --sig-file also
+	// carries a public_key, it must match the pinned key.
+	if sigDoc != nil && sigDoc.PublicKey != "" {
 		sigPubBytes, err := decodeHexString(sigDoc.PublicKey)
 		if err != nil {
-			return nil, nil, output.NewError(output.InputError, "invalid public key hex in signature file", err)
+			return nil, output.NewError(output.InputError, "invalid public key hex in signature file", err)
 		}
 		if !bytes.Equal(pubBytes, sigPubBytes) {
-			return nil, nil, output.NewError(
+			return nil, output.NewError(
 				output.ValidationError,
 				"public key in --sig-file does not match provided --key/--pubkey",
 				nil,
@@ -767,9 +998,8 @@ func resolveVerifyPublicKey(
 		}
 	}
 
-	pub := slhdsa.PublicKey{ID: spec.ID}
-	if err := pub.UnmarshalBinary(pubBytes); err != nil {
-		return nil, nil, output.NewError(output.ValidationError, "failed to unmarshal SLH-DSA public key", err)
+	if err := spec.checkPublicKey(pubBytes); err != nil {
+		return nil, output.NewError(output.ValidationError, fmt.Sprintf("failed to unmarshal %s public key", spec.Name), err)
 	}
-	return &pub, pubBytes, nil
+	return pubBytes, nil
 }

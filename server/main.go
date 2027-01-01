@@ -129,6 +129,7 @@ func main() {
 	log.S().Infof("EVM Network ID: %d, Chain ID: %d", cfg.Chain.EVMNetworkID, cfg.Chain.ID)
 	log.S().Infof("Genesis timestamp: %d", genesisCfg.Timestamp)
 	log.S().Infof("Genesis hash: %x", block.GenesisHash())
+	itx.LogHostReadiness(cfg)
 
 	// liveness start
 	probeSvr := probe.New(cfg.System.HTTPStatsPort)

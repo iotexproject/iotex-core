@@ -457,3 +457,19 @@ func TestIndexerPutBlocksFailureLeavesNoChange(t *testing.T) {
 		}
 	}
 }
+
+func TestIndexActionNilSender(t *testing.T) {
+	r := require.New(t)
+	dst := identityset.Address(31)
+	tx := action.NewTransfer(big.NewInt(1), dst.String(), nil)
+	elp := (&action.EnvelopeBuilder{}).SetNonce(1).SetGasLimit(testutil.TestGasLimit).SetGasPrice(big.NewInt(1)).SetAction(tx).Build()
+	selp := &action.SealedEnvelope{Envelope: elp}
+	r.Nil(selp.SrcPubkey())
+	r.Nil(selp.SenderAddress())
+
+	p := newPendingIndex()
+	actHash := hash.Hash256{0xaa, 0xbb}
+	r.NoError(indexAction(p, actHash, selp, false))
+	r.Len(p.addrActions, 1)
+	r.Equal([][]byte{actHash[:]}, p.addrActions[hash.BytesToHash160(dst.Bytes())])
+}

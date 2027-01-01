@@ -120,6 +120,7 @@ type RollDPoS struct {
 	voteBroadcasts      *lru.Cache
 	voteBroadcastCounts map[voteBroadcastBucket]int
 	voteBroadcastTimes  map[voteBroadcastIdentity][]time.Time
+	lastVoteSweep       time.Time
 }
 
 // Start starts RollDPoS consensus
@@ -182,12 +183,42 @@ func (r *RollDPoS) HandleConsensusMsg(msg *iotextypes.ConsensusMessage) error {
 	if err := checkProposalFooterEmpty(msg); err != nil {
 		return err
 	}
-	if err := r.authenticateConsensusMessage(msg); err != nil {
-		// Preserve the existing treatment of votes arriving after commit on
-		// non-archive nodes, which cannot fork the preceding state anymore.
-		if msg.GetVote() != nil && errors.Is(err, factory.ErrNotSupported) {
-			return nil
+	// Votes are tiny and cheap to decode: parse, verify signature, and check
+	// endorser eligibility once instead of running authenticateConsensusMessage
+	// followed by a duplicate LoadProto + VerifyEndorsedDocument + CheckVoteEndorser.
+	if pb := msg.GetVote(); pb != nil {
+		en := &endorsement.Endorsement{}
+		if err := en.LoadProto(msg.GetEndorsement()); err != nil {
+			return err
 		}
+		vote := &ConsensusVote{}
+		if err := vote.LoadProto(pb); err != nil {
+			return err
+		}
+		if !endorsement.VerifyEndorsement(vote, en) {
+			return errors.New("failed to verify signature in endorsement")
+		}
+		if err := r.ctx.CheckVoteEndorser(msg.Height, vote, en); err != nil {
+			// Preserve the existing treatment of votes arriving after commit on
+			// non-archive nodes, which cannot fork the preceding state anymore.
+			if errors.Is(err, factory.ErrNotSupported) {
+				log.L().Debug("failed to verify vote", zap.Error(err))
+				return nil
+			}
+			return err
+		}
+		endorsedMessage := NewEndorsedConsensusMessage(msg.Height, vote, en)
+		switch vote.Topic() {
+		case PROPOSAL:
+			r.cfsm.ProduceReceiveProposalEndorsementEvent(endorsedMessage)
+		case LOCK:
+			r.cfsm.ProduceReceiveLockEndorsementEvent(endorsedMessage)
+		case COMMIT:
+			r.cfsm.ProduceReceivePreCommitEndorsementEvent(endorsedMessage)
+		}
+		return nil
+	}
+	if err := r.authenticateConsensusMessage(msg); err != nil {
 		return err
 	}
 	endorsedMessage := &EndorsedConsensusMessage{}
@@ -204,26 +235,6 @@ func (r *RollDPoS) HandleConsensusMsg(msg *iotextypes.ConsensusMessage) error {
 			return errors.Wrap(err, "failed to verify block proposal")
 		}
 		r.cfsm.ProduceReceiveBlockEvent(endorsedMessage)
-		return nil
-	case *ConsensusVote:
-		if err := r.ctx.CheckVoteEndorser(endorsedMessage.Height(), consensusMessage, en); err != nil {
-			// When an endorsement for a block is received after the block has already been committed,
-			// the system will attempt to fork at the previous block, which is not supported in non-archive mode.
-			// This situation is possible and can be safely ignored.
-			if errors.Is(err, factory.ErrNotSupported) {
-				log.L().Debug("failed to verify vote", zap.Error(err))
-				return nil
-			}
-			return errors.Wrapf(err, "failed to verify vote")
-		}
-		switch consensusMessage.Topic() {
-		case PROPOSAL:
-			r.cfsm.ProduceReceiveProposalEndorsementEvent(endorsedMessage)
-		case LOCK:
-			r.cfsm.ProduceReceiveLockEndorsementEvent(endorsedMessage)
-		case COMMIT:
-			r.cfsm.ProduceReceivePreCommitEndorsementEvent(endorsedMessage)
-		}
 		return nil
 	// TODO: response block by hash, requestBlock.BlockHash
 	default:
@@ -800,17 +811,36 @@ func (r *RollDPoS) limitVoteBroadcast(msg *iotextypes.ConsensusMessage, en *endo
 		}
 	}
 	// Expiry is local ingress bookkeeping and does not affect chain state.
-	for identity, times := range r.voteBroadcastTimes {
+	// Prune the current identity eagerly, and sweep the full map periodically
+	// (or when the bucket is at capacity) instead of O(N) scanning on every vote.
+	if times := r.voteBroadcastTimes[key]; len(times) > 0 {
 		i := 0
 		for i < len(times) && now.Sub(times[i]) >= voteBroadcastWindow {
 			i++
 		}
 		if i == len(times) {
-			r.voteBroadcasts.Remove(identity)
+			r.voteBroadcasts.Remove(key)
 		} else if i > 0 {
-			r.voteBroadcastCounts[identity.voteBroadcastBucket] -= i
-			r.voteBroadcastTimes[identity] = times[i:]
+			r.voteBroadcastCounts[key.voteBroadcastBucket] -= i
+			r.voteBroadcastTimes[key] = times[i:]
 		}
+	}
+	if r.lastVoteSweep.IsZero() || now.Before(r.lastVoteSweep) ||
+		now.Sub(r.lastVoteSweep) >= voteDuplicateTTL ||
+		r.voteBroadcastCounts[key.voteBroadcastBucket] >= maxVotesPerDelegateTopic {
+		for identity, times := range r.voteBroadcastTimes {
+			i := 0
+			for i < len(times) && now.Sub(times[i]) >= voteBroadcastWindow {
+				i++
+			}
+			if i == len(times) {
+				r.voteBroadcasts.Remove(identity)
+			} else if i > 0 {
+				r.voteBroadcastCounts[identity.voteBroadcastBucket] -= i
+				r.voteBroadcastTimes[identity] = times[i:]
+			}
+		}
+		r.lastVoteSweep = now
 	}
 	times := r.voteBroadcastTimes[key]
 	if len(times) > 0 && now.Sub(times[len(times)-1]) < voteDuplicateTTL {

@@ -33,6 +33,12 @@ type SealedEnvelope struct {
 	hash       *hash.Hash256
 }
 
+// HasBlob reports blob transactions and envelopes carrying blob data, including
+// folded transaction containers and malformed blob transactions without hashes.
+func (sealed *SealedEnvelope) HasBlob() bool {
+	return sealed.TxType() == BlobTxType || len(sealed.BlobHashes()) > 0 || sealed.BlobTxSidecar() != nil
+}
+
 // envelopeHash returns the raw hash of embedded Envelope (this is the hash to be signed)
 // an all-0 return value means the transaction is invalid
 func (sealed *SealedEnvelope) envelopeHash() (hash.Hash256, error) {
@@ -117,6 +123,9 @@ func (sealed *SealedEnvelope) SenderAddress() address.Address {
 	if cached := (*address.Address)(atomic.LoadPointer((*unsafe.Pointer)(unsafe.Pointer(&sealed.srcAddress)))); cached != nil {
 		return *cached
 	}
+	if sealed.srcPubkey == nil {
+		return nil
+	}
 	addr := sealed.srcPubkey.Address()
 	if addr != nil {
 		atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&sealed.srcAddress)), unsafe.Pointer(&addr))
@@ -141,11 +150,18 @@ func (sealed *SealedEnvelope) ToEthTx() (*types.Transaction, error) {
 	return sealed.Envelope.ToEthTx()
 }
 
+func (sealed *SealedEnvelope) senderPubKeyBytes() []byte {
+	if sealed.srcPubkey == nil {
+		return nil
+	}
+	return sealed.srcPubkey.Bytes()
+}
+
 // Proto converts it to it's proto scheme.
 func (sealed *SealedEnvelope) Proto() *iotextypes.Action {
 	return &iotextypes.Action{
 		Core:         sealed.Envelope.Proto(),
-		SenderPubKey: sealed.srcPubkey.Bytes(),
+		SenderPubKey: sealed.senderPubKeyBytes(),
 		Signature:    sealed.Signature(),
 		Encoding:     sealed.encoding,
 	}
@@ -154,7 +170,7 @@ func (sealed *SealedEnvelope) Proto() *iotextypes.Action {
 func (sealed *SealedEnvelope) protoForHash() *iotextypes.Action {
 	return &iotextypes.Action{
 		Core:         sealed.Envelope.ProtoForHash(),
-		SenderPubKey: sealed.srcPubkey.Bytes(),
+		SenderPubKey: sealed.senderPubKeyBytes(),
 		Signature:    sealed.Signature(),
 		Encoding:     sealed.encoding,
 	}
@@ -186,6 +202,7 @@ func (sealed *SealedEnvelope) loadProto(pbAct *iotextypes.Action, evmID uint32) 
 		return errors.Wrap(ErrInvalidSender, "invalid sender public key")
 	}
 	encoding := pbAct.GetEncoding()
+	var precomputedHash *hash.Hash256
 	switch encoding {
 	case iotextypes.Encoding_TX_CONTAINER:
 		// verify it is container format
@@ -203,19 +220,29 @@ func (sealed *SealedEnvelope) loadProto(pbAct *iotextypes.Action, evmID uint32) 
 		if err != nil {
 			return err
 		}
-		if _, err = rlpSignedHash(tx, signer, pbAct.GetSignature()); err != nil {
-			return err
-		}
-		// bind the declared sender to the signature: recover the signer from the
-		// signature and require it to equal SenderPubKey (recovery id is pinned by
-		// the signature's V byte), as txContainer.Unfold already does.
-		rawHash := signer.Hash(tx)
-		recovered, err := crypto.RecoverPubkey(rawHash[:], pbAct.GetSignature())
+		signedHash, err := rlpSignedHash(tx, signer, pbAct.GetSignature())
 		if err != nil {
 			return err
 		}
-		if !bytes.Equal(recovered.Bytes(), srcPub.Bytes()) {
-			return errors.Wrap(ErrInvalidSender, "sender public key does not match signature")
+		if signedHash != hash.ZeroHash256 {
+			h := signedHash
+			precomputedHash = &h
+		}
+		srcPubBytes := srcPub.Bytes()
+		pbSig := pbAct.GetSignature()
+		rawHash := signer.Hash(tx)
+		if !hasVerifiedSecp256k1Recovery(rawHash[:], srcPubBytes, pbSig) {
+			// bind the declared sender to the signature: recover the signer from the
+			// signature and require it to equal SenderPubKey (recovery id is pinned by
+			// the signature's V byte), as txContainer.Unfold already does.
+			recovered, err := crypto.RecoverPubkey(rawHash[:], pbSig)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(recovered.Bytes(), srcPubBytes) {
+				return errors.Wrap(ErrInvalidSender, "sender public key does not match signature")
+			}
+			putVerifiedSecp256k1Recovery(rawHash[:], srcPubBytes, pbSig)
 		}
 		sealed.evmNetworkID = evmID
 	case iotextypes.Encoding_IOTEX_PROTOBUF:
@@ -230,7 +257,7 @@ func (sealed *SealedEnvelope) loadProto(pbAct *iotextypes.Action, evmID uint32) 
 	sealed.signature = make([]byte, sigSize)
 	copy(sealed.signature, pbAct.GetSignature())
 	sealed.encoding = encoding
-	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&sealed.hash)), nil)
+	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&sealed.hash)), unsafe.Pointer(precomputedHash))
 	atomic.StorePointer((*unsafe.Pointer)(unsafe.Pointer(&sealed.srcAddress)), nil)
 	return nil
 }
@@ -261,11 +288,34 @@ func (sealed *SealedEnvelope) VerifySignature() error {
 	if err != nil {
 		return errors.Wrap(err, "failed to generate envelope hash")
 	}
+	nativeSecp := isNativeSecp256k1PubKey(sealed.srcPubkey)
+	var pubBytes []byte
+	if nativeSecp {
+		pubBytes = sealed.srcPubkey.Bytes()
+		if hasVerifiedSecp256k1Sig(h[:], pubBytes, sealed.signature) {
+			return nil
+		}
+		// For TX_CONTAINER, gossip admission runs VerifySignature before Unfold and
+		// FromBlockProto, both of which need RecoverPubkey == srcPubkey. Recovering
+		// once for canonical secp256k1 signatures warms the recovery cache for those
+		// downstream passes; any non-matching recovery (e.g. flipped V) falls through
+		// to Verify to preserve identical validation semantics. Other encodings verify
+		// directly so invalid signatures pay a single CGo verification call.
+		if sealed.encoding == iotextypes.Encoding_TX_CONTAINER && isCanonicalSecp256k1KeyAndSig(pubBytes, sealed.signature) {
+			if recovered, recErr := crypto.RecoverPubkey(h[:], sealed.signature); recErr == nil && bytes.Equal(recovered.Bytes(), pubBytes) {
+				putVerifiedSecp256k1Recovery(h[:], pubBytes, sealed.signature)
+				return nil
+			}
+		}
+	}
 	if !sealed.SrcPubkey().Verify(h[:], sealed.Signature()) {
 		log.L().Info("failed to verify action hash",
 			zap.String("hash", hex.EncodeToString(h[:])),
 			zap.String("signature", hex.EncodeToString(sealed.Signature())))
 		return ErrInvalidSender
+	}
+	if nativeSecp {
+		putVerifiedSecp256k1Sig(h[:], pubBytes, sealed.signature)
 	}
 	return nil
 }
