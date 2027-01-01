@@ -101,7 +101,7 @@ func TestTraceCancellerAbortsEVM(t *testing.T) {
 	ctx = WithTraceCanceller(ctx, tc)
 
 	go func() {
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 		tc.Cancel()
 	}()
 	start := time.Now()

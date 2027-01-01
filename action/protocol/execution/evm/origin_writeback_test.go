@@ -17,6 +17,7 @@ import (
 	erigonstate "github.com/erigontech/erigon/core/state"
 	"github.com/erigontech/erigon/core/types/accounts"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/holiman/uint256"
 	"github.com/iotexproject/go-pkgs/hash"
@@ -153,7 +154,7 @@ func (mt *mintTest) setCode(addr address.Address, code []byte, balance int64) {
 	db, err := prepareStateDB(mt.ctx, mt.sm)
 	require.NoError(mt.t, err)
 	evmAddr := common.BytesToAddress(addr.Bytes())
-	db.SetCode(evmAddr, code)
+	db.SetCode(evmAddr, code, tracing.CodeChangeUnspecified)
 	if balance > 0 {
 		db.AddBalance(evmAddr, uint256.NewInt(uint64(balance)), 0)
 	}

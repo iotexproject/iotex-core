@@ -73,6 +73,10 @@ func DecodeEtherTx(rawData string) (*types.Transaction, error) {
 	if strings.HasPrefix(rawData, "0x") || strings.HasPrefix(rawData, "0X") {
 		rawData = rawData[2:]
 	}
+	// Reject oversized Type 0x06 FrameTx before hex decoding and RLP allocation.
+	if len(rawData) >= 2 && (rawData[:2] == "06") && len(rawData) > MaxFrameTxRawSize*2 {
+		return nil, errors.Wrapf(ErrOversizedData, "frame tx hex size %d exceeds %d", len(rawData)/2, MaxFrameTxRawSize)
+	}
 	rawTxBytes, err := hex.DecodeString(rawData)
 	if err != nil {
 		return nil, err

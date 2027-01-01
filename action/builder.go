@@ -238,6 +238,8 @@ func convertEthTxType(typ uint8) (int, error) {
 		return BlobTxType, nil
 	case types.SetCodeTxType:
 		return SetCodeTxType, nil
+	case types.FrameTxType:
+		return FrameTxType, nil
 	default:
 		return 0, errors.Wrapf(ErrInvalidAct, "unsupported eth tx type %d", typ)
 	}

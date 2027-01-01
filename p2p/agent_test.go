@@ -266,6 +266,61 @@ func TestValidateBroadcastBlockedPublisher(t *testing.T) {
 	require.Equal(t, 2, calls)
 }
 
+func TestValidateBroadcastPeerValidatorUsesPublisherNotRelay(t *testing.T) {
+	publisher, relay := ingressPeer(t), ingressPeer(t)
+	var gotPeer string
+	a := NewAgent(
+		DefaultConfig,
+		1,
+		hash.ZeroHash256,
+		func(proto.Message) (bool, error) {
+			t.Fatal("legacy validator must not be called when peer validator is set")
+			return false, nil
+		},
+		nil,
+		nil,
+		WithPeerBroadcastValidator(func(peer string, _ proto.Message) (bool, error) {
+			gotPeer = peer
+			return false, nil
+		}),
+	).(*agent)
+	body, err := proto.Marshal(&testingpb.TestPayload{MsgBody: []byte("hello")})
+	require.NoError(t, err)
+	data, err := proto.Marshal(&iotexrpc.BroadcastMsg{ChainId: 1, MsgType: iotexrpc.MessageType_TEST, MsgBody: body})
+	require.NoError(t, err)
+	msg := &pubsub.Message{Message: &pubsubpb.Message{From: []byte(publisher), Data: data}}
+	require.Equal(t, pubsub.ValidationAccept, a.validateBroadcast(context.Background(), relay, msg, "", nil))
+	require.Equal(t, publisher.String(), gotPeer)
+	require.NotEqual(t, relay.String(), gotPeer)
+}
+
+func TestValidateBroadcastForwardingPeerValidatorPassesBothPeers(t *testing.T) {
+	publisher, relay := ingressPeer(t), ingressPeer(t)
+	var gotPublisher, gotRelay string
+	a := NewAgent(
+		DefaultConfig,
+		1,
+		hash.ZeroHash256,
+		nil,
+		nil,
+		nil,
+		WithForwardingPeerBroadcastValidator(func(pub, fwd string, _ proto.Message) (bool, error) {
+			gotPublisher = pub
+			gotRelay = fwd
+			return false, nil
+		}),
+	).(*agent)
+	body, err := proto.Marshal(&testingpb.TestPayload{MsgBody: []byte("hello")})
+	require.NoError(t, err)
+	data, err := proto.Marshal(&iotexrpc.BroadcastMsg{ChainId: 1, MsgType: iotexrpc.MessageType_TEST, MsgBody: body})
+	require.NoError(t, err)
+	msg := &pubsub.Message{Message: &pubsubpb.Message{From: []byte(publisher), Data: data}}
+	require.Equal(t, pubsub.ValidationAccept, a.validateBroadcast(context.Background(), relay, msg, "", nil))
+	require.Equal(t, publisher.String(), gotPublisher)
+	require.Equal(t, relay.String(), gotRelay)
+	require.NotEqual(t, gotPublisher, gotRelay)
+}
+
 func TestUnicastIngressRejectsConsensus(t *testing.T) {
 	for _, tc := range []struct {
 		name string

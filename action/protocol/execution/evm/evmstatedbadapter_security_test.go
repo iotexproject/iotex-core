@@ -197,7 +197,7 @@ func TestTransferVsForgedLog(t *testing.T) {
 	// real path: the node's MakeTransfer
 	real := newAdapter(t, RevertLogOption())
 	real.AddBalance(from, uint256.NewInt(1000), tracing.BalanceChangeUnspecified)
-	MakeTransfer(real, from, to, amount)
+	MakeTransfer(real, from, to, amount, nil)
 	require.Equal(uint256.NewInt(750), real.GetBalance(from))
 	require.Equal(amount, real.GetBalance(to))
 	txLogs := real.TransactionLogs()
@@ -228,7 +228,7 @@ func TestTransferSnapshotRevert(t *testing.T) {
 		sn := stateDB.Snapshot()
 		// a contract event log plus a genuine native transfer inside the snapshot
 		stateDB.AddLog(&types.Log{Address: _c3, Topics: []common.Hash{common.HexToHash("0x01")}})
-		MakeTransfer(stateDB, from, to, uint256.NewInt(400))
+		MakeTransfer(stateDB, from, to, uint256.NewInt(400), nil)
 		require.Len(stateDB.Logs(), 1)
 		require.Len(stateDB.TransactionLogs(), 1)
 		require.Equal(uint256.NewInt(600), stateDB.GetBalance(from))
@@ -248,7 +248,7 @@ func TestTransferSnapshotRevert(t *testing.T) {
 		stateDB.AddBalance(from, uint256.NewInt(1000), tracing.BalanceChangeUnspecified)
 		sn := stateDB.Snapshot()
 		stateDB.AddLog(&types.Log{Address: _c3, Topics: []common.Hash{common.HexToHash("0x01")}})
-		MakeTransfer(stateDB, from, to, uint256.NewInt(400))
+		MakeTransfer(stateDB, from, to, uint256.NewInt(400), nil)
 		require.Len(stateDB.Logs(), 1)
 		require.Len(stateDB.TransactionLogs(), 1)
 		stateDB.RevertToSnapshot(sn)
@@ -420,7 +420,7 @@ func TestAdapterGetters(t *testing.T) {
 	require.Equal(common.Hash{}, stateDB.GetStorageRoot(_c1))
 
 	// after setting code, code size reflects it
-	stateDB.SetCode(_c1, []byte("0123456789"))
+	stateDB.SetCode(_c1, []byte("0123456789"), tracing.CodeChangeUnspecified)
 	require.Equal(len("0123456789"), stateDB.GetCodeSize(_c1))
 
 	// Error is nil on a clean run
@@ -433,8 +433,6 @@ func TestAdapterGetters(t *testing.T) {
 func TestFinaliseAndNilCaches(t *testing.T) {
 	require := require.New(t)
 	stateDB := newAdapter(t)
-	require.NotPanics(func() { stateDB.Finalise(true) })
-	require.Nil(stateDB.PointCache())
+	require.NotPanics(func() { stateDB.Finalise(params.Rules{}) })
 	require.Nil(stateDB.Witness())
-	require.Nil(stateDB.AccessEvents())
 }

@@ -9,6 +9,8 @@ import (
 	"context"
 	"math/big"
 
+	libcommon "github.com/erigontech/erigon-lib/common"
+	erigonstate "github.com/erigontech/erigon/core/state"
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/pkg/errors"
 
@@ -93,28 +95,60 @@ func (p *Protocol) handleTransfer(ctx context.Context, elp action.Envelope, sm p
 	}
 	price := protocol.EffectiveGasPrice(ctx, elp)
 	if recipientAcct.IsContract() {
-		// put updated sender's state to trie
-		if err := accountutil.StoreAccount(sm, actionCtx.Caller, sender); err != nil {
-			return nil, errors.Wrap(err, "failed to update pending account changes to trie")
-		}
-		if fCtx.FixDoubleChargeGas {
-			if p.depositGas != nil {
-				depositLog, err = p.depositGas(ctx, sm, baseFee, protocol.PriorityFeeOption(priorityFee))
-				if err != nil {
-					return nil, err
+		// Post-Atlantic (IIP-64), allow native Transfer actions to credit
+		// EIP-7851 permanently delegated PQ accounts (23-byte 0xef0101 || impl)
+		// directly without executing code, so exchanges and legacy wallets can
+		// send native IOTX transfers to upgraded PQ EOAs.
+		allowDirectCredit := false
+		if fCtx.EnableHegotaPQ && len(recipientAcct.CodeHash) > 0 {
+			var (
+				code            protocol.SerializableBytes
+				isErigonPrimary bool
+			)
+			if erigonSM, ok := sm.(interface {
+				Erigon() (*erigonstate.IntraBlockState, bool)
+			}); ok {
+				var intra *erigonstate.IntraBlockState
+				intra, isErigonPrimary = erigonSM.Erigon()
+				if isErigonPrimary && intra != nil {
+					code = intra.GetCode(libcommon.BytesToAddress(recipientAddr.Bytes()))
 				}
 			}
+			if !isErigonPrimary {
+				if _, err := sm.State(&code, protocol.NamespaceOption(state.CodeKVNameSpace), protocol.KeyOption(recipientAcct.CodeHash[:])); err != nil {
+					if !errors.Is(err, state.ErrStateNotExist) {
+						return nil, errors.Wrapf(err, "failed to read recipient code for %s", recipientAddr.String())
+					}
+				}
+			}
+			if len(code) == 23 && code[0] == 0xef && code[1] == 0x01 && code[2] == 0x01 {
+				allowDirectCredit = true
+			}
 		}
-		receipt := &action.Receipt{
-			Status:            uint64(iotextypes.ReceiptStatus_Failure),
-			BlockHeight:       blkCtx.BlockHeight,
-			ActionHash:        actionCtx.ActionHash,
-			GasConsumed:       actionCtx.IntrinsicGas,
-			ContractAddress:   p.addr.String(),
-			EffectiveGasPrice: price,
+		if !allowDirectCredit {
+			// put updated sender's state to trie
+			if err := accountutil.StoreAccount(sm, actionCtx.Caller, sender); err != nil {
+				return nil, errors.Wrap(err, "failed to update pending account changes to trie")
+			}
+			if fCtx.FixDoubleChargeGas {
+				if p.depositGas != nil {
+					depositLog, err = p.depositGas(ctx, sm, baseFee, protocol.PriorityFeeOption(priorityFee))
+					if err != nil {
+						return nil, err
+					}
+				}
+			}
+			receipt := &action.Receipt{
+				Status:            uint64(iotextypes.ReceiptStatus_Failure),
+				BlockHeight:       blkCtx.BlockHeight,
+				ActionHash:        actionCtx.ActionHash,
+				GasConsumed:       actionCtx.IntrinsicGas,
+				ContractAddress:   p.addr.String(),
+				EffectiveGasPrice: price,
+			}
+			receipt.AddTransactionLogs(depositLog...)
+			return receipt, nil
 		}
-		receipt.AddTransactionLogs(depositLog...)
-		return receipt, nil
 	}
 
 	// update sender Balance

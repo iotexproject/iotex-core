@@ -37,6 +37,7 @@ type ActQueue interface {
 	Empty() bool
 	PendingActs(context.Context) []*action.SealedEnvelope
 	AllActs() []*action.SealedEnvelope
+	ActionByNonce(uint64) *action.SealedEnvelope
 	PopActionWithLargestNonce() *action.SealedEnvelope
 	Reset()
 }
@@ -109,41 +110,28 @@ func (q *actQueue) NumQueuedActs() int {
 	return len(q.items) - int(executable)
 }
 
+func (q *actQueue) senderCost(act *action.SealedEnvelope) (*big.Int, error) {
+	if q.ap != nil {
+		return q.ap.senderFundedCostForAction(act)
+	}
+	return senderFundedCost(act)
+}
+
 // Put inserts a new action into the map, also updating the queue's nonce index
 func (q *actQueue) Put(act *action.SealedEnvelope) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	nonce := act.Nonce()
 
-	if cost, _ := act.Cost(); q.getPendingBalanceAtNonce(nonce).Cmp(cost) < 0 {
-		return action.ErrInsufficientFunds
+	if cost, err := q.senderCost(act); err != nil {
+		return err
+	} else if err := q.checkSenderBalanceLocked(nonce, cost); err != nil {
+		return err
 	}
 
 	if actInPool, exist := q.items[nonce]; exist {
-		// act of higher gas price can cut in line
-		if nonce < q.pendingNonce && act.GasFeeCap().Cmp(actInPool.GasFeeCap()) != 1 {
-			return errors.Wrapf(action.ErrReplaceUnderpriced, "gas fee cap %s < %s", act.GasFeeCap(), actInPool.GasFeeCap())
-		}
-		// 2x bumps in gas price are allowed for blob tx
-		isPrevBlobTx, isBlobTx := len(actInPool.BlobHashes()) > 0, len(act.BlobHashes()) > 0
-		if isPrevBlobTx {
-			if !isBlobTx {
-				return errors.Wrap(action.ErrReplaceUnderpriced, "blob tx can only replace blob tx")
-			}
-			var (
-				priceBump        = big.NewInt(2)
-				minGasFeeCap     = new(big.Int).Mul(actInPool.GasFeeCap(), priceBump)
-				minGasTipCap     = new(big.Int).Mul(actInPool.GasTipCap(), priceBump)
-				minBlobGasFeeCap = new(big.Int).Mul(actInPool.BlobGasFeeCap(), priceBump)
-			)
-			switch {
-			case act.GasFeeCap().Cmp(minGasFeeCap) < 0:
-				return errors.Wrapf(action.ErrReplaceUnderpriced, "gas fee cap %s < %s", act.GasFeeCap(), minGasFeeCap)
-			case act.GasTipCap().Cmp(minGasTipCap) < 0:
-				return errors.Wrapf(action.ErrReplaceUnderpriced, "gas tip cap %s < %s", act.GasTipCap(), minGasTipCap)
-			case act.BlobGasFeeCap().Cmp(minBlobGasFeeCap) < 0:
-				return errors.Wrapf(action.ErrReplaceUnderpriced, "blob gas fee cap %s < %s", act.BlobGasFeeCap(), minBlobGasFeeCap)
-			}
+		if err := checkActionReplacement(actInPool, act, q.pendingNonce); err != nil {
+			return err
 		}
 		// update action in q.items and q.index
 		q.items[nonce] = act
@@ -163,6 +151,61 @@ func (q *actQueue) Put(act *action.SealedEnvelope) error {
 	q.items[nonce] = act
 	if nonce == q.pendingNonce {
 		q.updateFromNonce(q.pendingNonce)
+	}
+	return nil
+}
+
+// checkActionReplacement is shared by queue insertion and the relay check.
+func checkActionReplacement(actInPool, act *action.SealedEnvelope, pendingNonce uint64) error {
+	// act of higher gas price can cut in line
+	if act.TxType() == action.FrameTxType && actInPool.TxType() == action.FrameTxType {
+		if err := checkFrameTxReplacement(actInPool, act); err != nil {
+			return err
+		}
+	} else if act.Nonce() < pendingNonce && act.GasFeeCap().Cmp(actInPool.GasFeeCap()) != 1 {
+		return errors.Wrapf(action.ErrReplaceUnderpriced, "gas fee cap %s < %s", act.GasFeeCap(), actInPool.GasFeeCap())
+	}
+	// 2x bumps in gas price are allowed for blob tx
+	isPrevBlobTx, isBlobTx := len(actInPool.BlobHashes()) > 0, len(act.BlobHashes()) > 0
+	if isPrevBlobTx {
+		if !isBlobTx {
+			return errors.Wrap(action.ErrReplaceUnderpriced, "blob tx can only replace blob tx")
+		}
+		var (
+			priceBump        = big.NewInt(2)
+			minGasFeeCap     = new(big.Int).Mul(actInPool.GasFeeCap(), priceBump)
+			minGasTipCap     = new(big.Int).Mul(actInPool.GasTipCap(), priceBump)
+			minBlobGasFeeCap = new(big.Int).Mul(actInPool.BlobGasFeeCap(), priceBump)
+		)
+		switch {
+		case act.GasFeeCap().Cmp(minGasFeeCap) < 0:
+			return errors.Wrapf(action.ErrReplaceUnderpriced, "gas fee cap %s < %s", act.GasFeeCap(), minGasFeeCap)
+		case act.GasTipCap().Cmp(minGasTipCap) < 0:
+			return errors.Wrapf(action.ErrReplaceUnderpriced, "gas tip cap %s < %s", act.GasTipCap(), minGasTipCap)
+		case act.BlobGasFeeCap().Cmp(minBlobGasFeeCap) < 0:
+			return errors.Wrapf(action.ErrReplaceUnderpriced, "blob gas fee cap %s < %s", act.BlobGasFeeCap(), minBlobGasFeeCap)
+		}
+	}
+	return nil
+}
+
+func (q *actQueue) checkSenderBalanceLocked(nonce uint64, cost *big.Int) error {
+	if q.getPendingBalanceAtNonce(nonce).Cmp(cost) < 0 {
+		return action.ErrInsufficientFunds
+	}
+	return nil
+}
+
+// checkFrameInsertion checks the queue rules using the authenticated cost
+// which insertion will reserve before calling Put.
+func (q *actQueue) checkFrameInsertion(act *action.SealedEnvelope, senderCost *big.Int) error {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	if err := q.checkSenderBalanceLocked(act.Nonce(), senderCost); err != nil {
+		return err
+	}
+	if prev := q.items[act.Nonce()]; prev != nil {
+		return checkActionReplacement(prev, act, q.pendingNonce)
 	}
 	return nil
 }
@@ -188,8 +231,8 @@ func (q *actQueue) updateFromNonce(start uint64) {
 			break
 		}
 
-		cost, _ := act.Cost()
-		if balance.Cmp(cost) < 0 {
+		cost, err := q.senderCost(act)
+		if err != nil || balance.Cmp(cost) < 0 {
 			break
 		}
 
@@ -342,8 +385,8 @@ func (q *actQueue) PendingActs(ctx context.Context) []*action.SealedEnvelope {
 			break
 		}
 
-		cost, _ := act.Cost()
-		if balance.Cmp(cost) < 0 {
+		cost, err := q.senderCost(act)
+		if err != nil || balance.Cmp(cost) < 0 {
 			break
 		}
 
@@ -351,6 +394,13 @@ func (q *actQueue) PendingActs(ctx context.Context) []*action.SealedEnvelope {
 		acts = append(acts, act)
 	}
 	return acts
+}
+
+// ActionByNonce returns the queued action at nonce, or nil if absent.
+func (q *actQueue) ActionByNonce(nonce uint64) *action.SealedEnvelope {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	return q.items[nonce]
 }
 
 // AllActs returns all the actions currently in queue
@@ -378,5 +428,31 @@ func (q *actQueue) PopActionWithLargestNonce() *action.SealedEnvelope {
 	item := q.items[itemMeta.nonce]
 	delete(q.items, itemMeta.nonce)
 	q.updateFromNonce(itemMeta.nonce)
+	return item
+}
+
+// RemoveNonce removes only the action at nonce from the queue without wiping
+// the sender's other queued nonces.
+func (q *actQueue) RemoveNonce(nonce uint64) *action.SealedEnvelope {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	item, ok := q.items[nonce]
+	if !ok {
+		return nil
+	}
+	for i, meta := range q.ascQueue {
+		if meta.nonce == nonce {
+			heap.Remove(&q.ascQueue, i)
+			heap.Remove(&q.descQueue, meta.descIdx)
+			break
+		}
+	}
+	delete(q.items, nonce)
+	for k := range q.pendingBalance {
+		if k > nonce {
+			delete(q.pendingBalance, k)
+		}
+	}
+	q.updateFromNonce(nonce)
 	return item
 }

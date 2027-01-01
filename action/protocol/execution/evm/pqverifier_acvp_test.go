@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/core/vm"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/stretchr/testify/require"
 )
 
@@ -86,13 +87,13 @@ func TestPQVerifierNISTACVP(t *testing.T) {
 			frame := pqFrame(suite.AlgID, ctx, pk, msg, sig)
 
 			reqGas := p.RequiredGas(frame)
-			out, remaining, runErr := vm.RunPrecompiledContract(p, frame, reqGas, nil)
+			out, remaining, runErr := vm.RunPrecompiledContract(nil, p, PQVerifierPrecompileAddr, frame, vm.GasBudget{ExecutionGas: reqGas}, nil, params.Rules{}, nil)
 
 			switch {
 			case tc.TestPassed:
 				valid++
 				require.NoError(t, runErr, "%s tc %d", suite.ParameterSet, tc.TcID)
-				require.Zero(t, remaining, "%s tc %d: must consume RequiredGas", suite.ParameterSet, tc.TcID)
+				require.Zero(t, remaining.ExecutionGas, "%s tc %d: must consume RequiredGas", suite.ParameterSet, tc.TcID)
 				require.Equal(t, pqVerifierTrue, out, "%s tc %d", suite.ParameterSet, tc.TcID)
 
 				// Cross-algorithm confusion check: all nine active schemes have distinct
@@ -114,7 +115,7 @@ func TestPQVerifierNISTACVP(t *testing.T) {
 			default:
 				invalidWord++
 				require.NoError(t, runErr, "%s tc %d (%s)", suite.ParameterSet, tc.TcID, tc.Reason)
-				require.Zero(t, remaining, "%s tc %d", suite.ParameterSet, tc.TcID)
+				require.Zero(t, remaining.ExecutionGas, "%s tc %d", suite.ParameterSet, tc.TcID)
 				require.Equal(t, pqVerifierFalse, out, "%s tc %d (%s)", suite.ParameterSet, tc.TcID, tc.Reason)
 			}
 		}

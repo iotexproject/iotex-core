@@ -1579,7 +1579,7 @@ type blobSunsetChain struct {
 func newBlobSunsetChain(t *testing.T) *blobSunsetChain {
 	c := &blobSunsetChain{g: genesis.TestDefault(), height: 4, pendingNonce: 1}
 	c.g.VanuatuBlockHeight = 2
-	c.g.ToBeEnabledBlockHeight = 6
+	c.g.AtlanticBlockHeight = 6
 	c.sf = mock_chainmanager.NewMockStateReader(gomock.NewController(t))
 	c.sf.EXPECT().Height().DoAndReturn(func() (uint64, error) { return c.height, nil }).AnyTimes()
 	c.sf.EXPECT().State(gomock.Any(), gomock.Any()).DoAndReturn(func(acc interface{}, opts ...protocol.StateOption) (uint64, error) {
@@ -1764,9 +1764,9 @@ func TestBlobTxSunsetWithRejectBlobTx(t *testing.T) {
 				c := newBlobSunsetChain(t)
 				c.height = tc.chainHeight
 				if tc.postFork {
-					r.Equal(c.g.ToBeEnabledBlockHeight, c.height+1)
+					r.Equal(c.g.AtlanticBlockHeight, c.height+1)
 				} else {
-					r.Equal(c.g.ToBeEnabledBlockHeight-1, c.height+1)
+					r.Equal(c.g.AtlanticBlockHeight-1, c.height+1)
 				}
 				cfg := getActPoolCfg()
 				cfg.RejectBlobTx = reject

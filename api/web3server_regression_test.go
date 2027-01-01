@@ -26,10 +26,8 @@ func TestBlockNumberOrHashEmpty(t *testing.T) {
 	_, _, err := svr.blockNumberOrHashToHeight(rpc.BlockNumberOrHash{})
 	require.ErrorIs(t, err, errInvalidBlock)
 	in := gjson.Parse(`{}`)
-	bn, err := parseBlockNumberOrHash(&in)
-	require.NoError(t, err)
-	_, _, err = svr.blockNumberOrHashToHeight(bn)
-	require.ErrorIs(t, err, errInvalidBlock)
+	_, err = parseBlockNumberOrHash(&in)
+	require.ErrorContains(t, err, "must specify either BlockHash or BlockNumber")
 }
 
 func TestGetBlockReceiptsBlockTags(t *testing.T) {

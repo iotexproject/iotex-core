@@ -66,7 +66,7 @@ func TestContractBackendKZGSunset(t *testing.T) {
 	g.VanuatuBlockHeight = 1
 	g.YapBlockHeight = 1
 	testutil.NormalizeGenesisHeights(&g.Blockchain)
-	g.ToBeEnabledBlockHeight = 6
+	g.AtlanticBlockHeight = 6
 	from := identityset.Address(27)
 	for _, height := range []uint64{5, 6} {
 		t.Run(fmt.Sprint(height), func(t *testing.T) {
@@ -129,7 +129,7 @@ func TestContractBackendPairingSunset(t *testing.T) {
 	g.VanuatuBlockHeight = 1
 	g.YapBlockHeight = 1
 	testutil.NormalizeGenesisHeights(&g.Blockchain)
-	g.ToBeEnabledBlockHeight = 6
+	g.AtlanticBlockHeight = 6
 	from := identityset.Address(27)
 	for _, height := range []uint64{5, 6} {
 		for _, v := range vectors {
@@ -176,7 +176,7 @@ func TestContractBackendPairingSunset(t *testing.T) {
 		}
 	}
 
-	// Custom genesis where ToBeEnabled precedes Greenland, Vanuatu, Sumatra, or
+	// Custom genesis where Atlantic precedes Greenland, Vanuatu, Sumatra, or
 	// Yap: the sunset check matches geth's vm.ActivePrecompiles(rules) schedule,
 	// while unblocked calls pass through to Erigon's EVM (where BN254 exists
 	// from height 0, KZG activates at CancunTime without the Sumatra merge gate,
@@ -191,7 +191,7 @@ func TestContractBackendPairingSunset(t *testing.T) {
 		gCustom.VanuatuBlockHeight = 18
 		gCustom.SumatraBlockHeight = 20
 		gCustom.YapBlockHeight = 30
-		gCustom.ToBeEnabledBlockHeight = 1
+		gCustom.AtlanticBlockHeight = 1
 
 		cases := []struct {
 			name          string
@@ -273,7 +273,7 @@ func TestCheckPrecompileSunsetsFastPathAllocs(t *testing.T) {
 	bn254Addr := common.BytesToAddress([]byte{0x06})
 	blsAddr := common.BytesToAddress([]byte{0x0b})
 
-	// 1. Pre-sunset (Mainnet default ToBeEnabled = MaxUint64): even calls to
+	// 1. Pre-sunset (Mainnet default Atlantic = MaxUint64): even calls to
 	// 0x06, 0x0a, 0x0b short-circuit on height with 0 allocations.
 	gMainnet := genesis.TestDefault()
 	preBackend := NewContractBackend(erigonstate.New(reader), reader, 100, time.Unix(100, 0), nil, &gMainnet, 4689, true)
@@ -290,7 +290,9 @@ func TestCheckPrecompileSunsetsFastPathAllocs(t *testing.T) {
 	// 2. Post-sunset: system-contract calls and Deploy (To == nil) short-circuit
 	// on address check before building ChainConfig, with 0 allocations.
 	gPost := genesis.TestDefault()
-	gPost.ToBeEnabledBlockHeight = 1
+	gPost.YapBlockHeight = 1
+	gPost.AtlanticBlockHeight = 1
+	testutil.NormalizeGenesisHeights(&gPost.Blockchain)
 	postBackend := NewContractBackend(erigonstate.New(reader), reader, 100, time.Unix(100, 0), nil, &gPost, 4689, true)
 	for _, to := range []*common.Address{nil, &sysAddr} {
 		msg := &ethereum.CallMsg{To: to}
@@ -303,6 +305,50 @@ func TestCheckPrecompileSunsetsFastPathAllocs(t *testing.T) {
 	}
 }
 
+func TestContractBackendSunsetErrorPropagation(t *testing.T) {
+	var reader emptyStateReader
+	gPost := genesis.TestDefault()
+	gPost.YapBlockHeight = 1
+	gPost.AtlanticBlockHeight = 1
+	testutil.NormalizeGenesisHeights(&gPost.Blockchain)
+	backend := NewContractBackend(erigonstate.New(reader), reader, 10, time.Unix(gPost.Timestamp+10, 0), identityset.Address(27), &gPost, 4689, true)
+
+	t.Run("checkKZGSunset_propagates_error", func(t *testing.T) {
+		r := require.New(t)
+		orig := isKZGPrecompileAtHeight
+		t.Cleanup(func() { isKZGPrecompileAtHeight = orig })
+		wantErr := errors.New("kzg schedule lookup failed")
+		isKZGPrecompileAtHeight = func(common.Address, genesis.Blockchain, uint64) (bool, error) {
+			return false, wantErr
+		}
+		msg := &ethereum.CallMsg{From: kzgPrecompileAddr, To: &kzgPrecompileAddr, Gas: 100_000, Value: big.NewInt(0)}
+		ret, callErr := backend.Call(msg)
+		r.ErrorIs(callErr, wantErr)
+		r.Nil(ret)
+		r.ErrorIs(backend.Handle(msg), wantErr)
+		_, deployErr := backend.Deploy(msg)
+		r.ErrorIs(deployErr, wantErr)
+	})
+
+	t.Run("checkPairingSunset_propagates_error", func(t *testing.T) {
+		r := require.New(t)
+		orig := isPairingPrecompileAtHeight
+		t.Cleanup(func() { isPairingPrecompileAtHeight = orig })
+		wantErr := errors.New("pairing schedule lookup failed")
+		isPairingPrecompileAtHeight = func(common.Address, genesis.Blockchain, uint64) (bool, error) {
+			return false, wantErr
+		}
+		bn254Addr := common.BytesToAddress([]byte{0x06})
+		msg := &ethereum.CallMsg{From: bn254Addr, To: &bn254Addr, Gas: 100_000, Value: big.NewInt(0)}
+		ret, callErr := backend.Call(msg)
+		r.ErrorIs(callErr, wantErr)
+		r.Nil(ret)
+		r.ErrorIs(backend.Handle(msg), wantErr)
+		_, deployErr := backend.Deploy(msg)
+		r.ErrorIs(deployErr, wantErr)
+	})
+}
+
 func BenchmarkCheckPrecompileSunsets(b *testing.B) {
 	var reader emptyStateReader
 	sysAddr := common.BytesToAddress(identityset.Address(28).Bytes())
@@ -312,7 +358,9 @@ func BenchmarkCheckPrecompileSunsets(b *testing.B) {
 	preBackend := NewContractBackend(erigonstate.New(reader), reader, 100, time.Unix(100, 0), nil, &gPre, 4689, true)
 
 	gPost := genesis.TestDefault()
-	gPost.ToBeEnabledBlockHeight = 1
+	gPost.YapBlockHeight = 1
+	gPost.AtlanticBlockHeight = 1
+	testutil.NormalizeGenesisHeights(&gPost.Blockchain)
 	postBackend := NewContractBackend(erigonstate.New(reader), reader, 100, time.Unix(100, 0), nil, &gPost, 4689, true)
 
 	b.Run("pre_sunset_pairing_addr", func(b *testing.B) {

@@ -687,6 +687,42 @@ func TestEstimateGas(t *testing.T) {
 		require.NoError(err)
 		require.Equal(uint64ToHex(uint64(36000)), ret.(string))
 	})
+
+	t.Run("reject locked 0xef0101 account post-Atlantic", func(t *testing.T) {
+		g := genesis.TestDefault()
+		g.AtlanticBlockHeight = 10
+		lockedCode := append([]byte{0xef, 0x01, 0x01}, make([]byte, 20)...)
+		core.EXPECT().ChainID().Return(uint32(1)).Times(2)
+		core.EXPECT().EVMNetworkID().Return(uint32(0)).Times(2)
+		core.EXPECT().Account(gomock.Any()).Return(&iotextypes.AccountMeta{IsContract: false}, nil, nil).Times(2)
+		core.EXPECT().Genesis().Return(g).Times(2)
+		core.EXPECT().TipHeight().Return(uint64(10)).Times(1)
+		core.EXPECT().CodeAt(gomock.Any(), gomock.Any(), uint64(0)).Return(lockedCode, nil).Times(1)
+
+		inPost := gjson.Parse(`{"params":[{
+			"from":     "0x7c13866F9253DEf79e20034eDD011e1d69E67fe5",
+			"to":       "0x7c13866F9253DEf79e20034eDD011e1d69E67fe5",
+			"gas":      "0x5208",
+			"gasPrice": "0xe8d4a51000",
+			"value":    "0x1"
+		   }, "latest"]}`)
+		_, err := web3svr.estimateGas(context.Background(), &inPost)
+		require.Error(err)
+		require.ErrorContains(err, "0xef0101")
+
+		// Pre-Atlantic height (0x9 < 10) is not blocked.
+		core.EXPECT().EstimateGasForNonExecution(gomock.Any()).Return(uint64(21000), nil).Times(1)
+		inPre := gjson.Parse(`{"params":[{
+			"from":     "0x7c13866F9253DEf79e20034eDD011e1d69E67fe5",
+			"to":       "0x7c13866F9253DEf79e20034eDD011e1d69E67fe5",
+			"gas":      "0x5208",
+			"gasPrice": "0xe8d4a51000",
+			"value":    "0x1"
+		   }, "0x9"]}`)
+		ret, err := web3svr.estimateGas(context.Background(), &inPre)
+		require.NoError(err)
+		require.Equal(uint64ToHex(uint64(21000)), ret.(string))
+	})
 }
 
 func TestSendRawTransaction(t *testing.T) {
@@ -1562,8 +1598,8 @@ func TestDebugTraceTransaction(t *testing.T) {
 	ethTx, err := tsf.ToEthTx()
 	require.NoError(err)
 	structLogger.OnTxStart(&tracing.VMContext{}, ethTx, common.BytesToAddress(tsf.SenderAddress().Bytes()))
-	structLogger.OnExit(0, receipt.Output, 0, nil, false)
-	structLogger.OnTxEnd(evm.ToEthReceipt(receipt), nil)
+	structLogger.OnExit(0, receipt.Output, tracing.Gas{}, nil, false)
+	structLogger.OnTxEnd(evm.ToEthReceipt(receipt), nil, nil)
 	tracer := &tracers.Tracer{
 		Hooks:     structLogger.Hooks(),
 		GetResult: structLogger.GetResult,
@@ -1611,8 +1647,8 @@ func TestDebugTraceCall(t *testing.T) {
 	ethTx, err := tsf.ToEthTx()
 	require.NoError(err)
 	structLogger.OnTxStart(&tracing.VMContext{}, ethTx, common.BytesToAddress(tsf.SenderAddress().Bytes()))
-	structLogger.OnExit(0, receipt.Output, 0, nil, false)
-	structLogger.OnTxEnd(evm.ToEthReceipt(receipt), nil)
+	structLogger.OnExit(0, receipt.Output, tracing.Gas{}, nil, false)
+	structLogger.OnTxEnd(evm.ToEthReceipt(receipt), nil, nil)
 	tracer := &tracers.Tracer{
 		Hooks:     structLogger.Hooks(),
 		GetResult: structLogger.GetResult,
@@ -2007,7 +2043,7 @@ func TestDroppedSubscriptionsFreeConnectionSlots(t *testing.T) {
 
 func TestBlobBaseFeeSunset(t *testing.T) {
 	g := genesis.TestDefault()
-	g.ToBeEnabledBlockHeight = 6
+	g.AtlanticBlockHeight = 6
 	for _, tip := range []uint64{4, 5} {
 		t.Run(fmt.Sprint(tip), func(t *testing.T) {
 			core := NewMockCoreService(gomock.NewController(t))

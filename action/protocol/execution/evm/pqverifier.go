@@ -230,6 +230,10 @@ func pqVerifierGas(scheme *pqScheme, msgLen uint64) uint64 {
 // is stateless and safe for concurrent use.
 type pqVerifierPrecompile struct{}
 
+func (pqVerifierPrecompile) Name() string {
+	return "PQ_VERIFIER"
+}
+
 // RequiredGas returns the §3.4 price for a valid frame, and
 // PQVerifierMalformedInputGas for any frame Run rejects. It depends only on
 // input and never panics.

@@ -81,29 +81,29 @@ func TestQueueWorker_CheckSelpWithState(t *testing.T) {
 	t.Run("nonce below pending is rejected", func(t *testing.T) {
 		act, err := action.SignedTransfer(_addr2, _priKey1, 1, big.NewInt(1), nil, uint64(0), big.NewInt(0))
 		r.NoError(err)
-		r.ErrorIs(w.checkSelpWithState(act, 5, big.NewInt(maxBalance)), action.ErrNonceTooLow)
+		r.ErrorIs(w.checkSelpWithState(context.Background(), act, 5, big.NewInt(maxBalance)), action.ErrNonceTooLow)
 	})
 	t.Run("nonce beyond per-account window is rejected", func(t *testing.T) {
 		// gap of exactly MaxNumActsPerAcct is out of range
 		nonce := 1 + ap.cfg.MaxNumActsPerAcct
 		act, err := action.SignedTransfer(_addr2, _priKey1, nonce, big.NewInt(1), nil, uint64(0), big.NewInt(0))
 		r.NoError(err)
-		r.ErrorIs(w.checkSelpWithState(act, 1, big.NewInt(maxBalance)), action.ErrNonceTooHigh)
+		r.ErrorIs(w.checkSelpWithState(context.Background(), act, 1, big.NewInt(maxBalance)), action.ErrNonceTooHigh)
 	})
 	t.Run("insufficient balance is rejected", func(t *testing.T) {
 		act, err := action.SignedTransfer(_addr2, _priKey1, 1, big.NewInt(100), nil, uint64(0), big.NewInt(1))
 		r.NoError(err)
-		r.ErrorIs(w.checkSelpWithState(act, 1, big.NewInt(1)), action.ErrInsufficientFunds)
+		r.ErrorIs(w.checkSelpWithState(context.Background(), act, 1, big.NewInt(1)), action.ErrInsufficientFunds)
 	})
 	t.Run("valid action passes", func(t *testing.T) {
 		act, err := action.SignedTransfer(_addr2, _priKey1, 1, big.NewInt(100), nil, uint64(0), big.NewInt(1))
 		r.NoError(err)
-		r.NoError(w.checkSelpWithState(act, 1, big.NewInt(maxBalance)))
+		r.NoError(w.checkSelpWithState(context.Background(), act, 1, big.NewInt(maxBalance)))
 		// the boundary just inside the window is accepted
 		nonce := ap.cfg.MaxNumActsPerAcct // gap of MaxNumActsPerAcct-1 from pending nonce 1
 		act, err = action.SignedTransfer(_addr2, _priKey1, nonce, big.NewInt(100), nil, uint64(0), big.NewInt(1))
 		r.NoError(err)
-		r.NoError(w.checkSelpWithState(act, 1, big.NewInt(maxBalance)))
+		r.NoError(w.checkSelpWithState(context.Background(), act, 1, big.NewInt(maxBalance)))
 	})
 }
 

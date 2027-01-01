@@ -13,6 +13,7 @@ import (
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"github.com/cloudflare/circl/sign/mldsa/mldsa87"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/holiman/uint256"
@@ -62,7 +63,7 @@ func TestIoTeXPQAccountRound4AntiTakeoverGuards(t *testing.T) {
 		acct := common.BytesToAddress([]byte{0x41})
 		sponsor := common.BytesToAddress([]byte{0x42})
 		machine, db, rules, fCtx := newTestPQContractEVM(t, true, blockNum)
-		db.SetCode(acct, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin))
+		db.SetCode(acct, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin), tracing.CodeChangeUnspecified)
 		db.Prepare(rules, sponsor, common.Address{}, &acct, activePrecompiles(rules, fCtx), nil)
 
 		curBHash := pqBundleHash(pqcrypto.AlgMLDSA65, ml1PK, 0, nil)
@@ -71,7 +72,7 @@ func TestIoTeXPQAccountRound4AntiTakeoverGuards(t *testing.T) {
 		r.NoError(err)
 		initCD, err := accountABI.Pack("initializeSingle", pqcrypto.AlgMLDSA65, ml1PK, deadline, initSig)
 		r.NoError(err)
-		_, _, err = machine.Call(acct, acct, initCD, 10_000_000, new(uint256.Int))
+		_, _, err = machine.Call(acct, acct, initCD, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.NoError(err)
 
 		// Attacker knows victim's public key ml1PK, computes the exact rotation
@@ -86,7 +87,7 @@ func TestIoTeXPQAccountRound4AntiTakeoverGuards(t *testing.T) {
 
 		rotCD, err := accountABI.Pack("rotateKey", pqcrypto.AlgMLDSA65, atkPK, deadline, ml1PK, forgedCurSig, validNewPop)
 		r.NoError(err)
-		ret, _, err := machine.Call(sponsor, acct, rotCD, 10_000_000, new(uint256.Int))
+		ret, _, err := machine.Call(sponsor, acct, rotCD, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "InvalidSignature"), ret[:4])
 
@@ -95,7 +96,7 @@ func TestIoTeXPQAccountRound4AntiTakeoverGuards(t *testing.T) {
 		r.NoError(err)
 		validRotCD, err := accountABI.Pack("rotateKey", pqcrypto.AlgMLDSA65, atkPK, deadline, ml1PK, validCurSig, validNewPop)
 		r.NoError(err)
-		_, _, err = machine.Call(sponsor, acct, validRotCD, 10_000_000, new(uint256.Int))
+		_, _, err = machine.Call(sponsor, acct, validRotCD, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.NoError(err)
 	})
 
@@ -104,7 +105,7 @@ func TestIoTeXPQAccountRound4AntiTakeoverGuards(t *testing.T) {
 		acct := common.BytesToAddress([]byte{0x43})
 		sponsor := common.BytesToAddress([]byte{0x44})
 		machine, db, rules, fCtx := newTestPQContractEVM(t, true, blockNum)
-		db.SetCode(acct, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin))
+		db.SetCode(acct, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin), tracing.CodeChangeUnspecified)
 		db.Prepare(rules, sponsor, common.Address{}, &acct, activePrecompiles(rules, fCtx), nil)
 
 		// Initialize locked 2-of-2 hybrid (ML-DSA-65 + SLH-DSA-192s, isHybridRequired = true).
@@ -116,7 +117,7 @@ func TestIoTeXPQAccountRound4AntiTakeoverGuards(t *testing.T) {
 		r.NoError(err)
 		initCD, err := accountABI.Pack("initializeHybrid", pqcrypto.AlgMLDSA65, ml1PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK, true, deadline, s1, s2)
 		r.NoError(err)
-		_, _, err = machine.Call(acct, acct, initCD, 10_000_000, new(uint256.Int))
+		_, _, err = machine.Call(acct, acct, initCD, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.NoError(err)
 
 		// Attack if SingleSchemeExpected regresses: compromised lattice key ml1SK
@@ -140,7 +141,7 @@ func TestIoTeXPQAccountRound4AntiTakeoverGuards(t *testing.T) {
 			ml1PK, curSig, newPrimPop, newSecPop,
 		)
 		r.NoError(err)
-		ret, _, err := machine.Call(sponsor, acct, upgCD, 10_000_000, new(uint256.Int))
+		ret, _, err := machine.Call(sponsor, acct, upgCD, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "SingleSchemeExpected"), ret[:4])
 	})
@@ -150,7 +151,7 @@ func TestIoTeXPQAccountRound4AntiTakeoverGuards(t *testing.T) {
 		acct := common.BytesToAddress([]byte{0x45})
 		sponsor := common.BytesToAddress([]byte{0x46})
 		machine, db, rules, fCtx := newTestPQContractEVM(t, true, blockNum)
-		db.SetCode(acct, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin))
+		db.SetCode(acct, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin), tracing.CodeChangeUnspecified)
 		db.Prepare(rules, sponsor, common.Address{}, &acct, activePrecompiles(rules, fCtx), nil)
 
 		hybBHash := pqBundleHash(pqcrypto.AlgMLDSA65, ml1PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK)
@@ -161,7 +162,7 @@ func TestIoTeXPQAccountRound4AntiTakeoverGuards(t *testing.T) {
 		r.NoError(err)
 		initCD, err := accountABI.Pack("initializeHybrid", pqcrypto.AlgMLDSA65, ml1PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK, true, deadline, s1, s2)
 		r.NoError(err)
-		_, _, err = machine.Call(acct, acct, initCD, 10_000_000, new(uint256.Int))
+		_, _, err = machine.Call(acct, acct, initCD, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.NoError(err)
 
 		// Everything valid except currentPrimarySig (anchor sig + both new PoPs valid,
@@ -186,7 +187,7 @@ func TestIoTeXPQAccountRound4AntiTakeoverGuards(t *testing.T) {
 			forgedPrimSig, validAnchorSig, validNewPrimPop, validNewSecPop,
 		)
 		r.NoError(err)
-		ret, _, err := machine.Call(sponsor, acct, rotCD, 10_000_000, new(uint256.Int))
+		ret, _, err := machine.Call(sponsor, acct, rotCD, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "InvalidSignature"), ret[:4])
 
@@ -202,7 +203,7 @@ func TestIoTeXPQAccountRound4AntiTakeoverGuards(t *testing.T) {
 			validPrimSig, validAnchorSig, validNewPrimPop, validNewSecPop,
 		)
 		r.NoError(err)
-		_, _, err = machine.Call(sponsor, acct, validRotCD, 10_000_000, new(uint256.Int))
+		_, _, err = machine.Call(sponsor, acct, validRotCD, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.NoError(err)
 	})
 
@@ -211,7 +212,7 @@ func TestIoTeXPQAccountRound4AntiTakeoverGuards(t *testing.T) {
 		acct := common.BytesToAddress([]byte{0x47})
 		stranger := common.BytesToAddress([]byte{0x48})
 		machine, db, rules, fCtx := newTestPQContractEVM(t, true, blockNum)
-		db.SetCode(acct, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin))
+		db.SetCode(acct, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin), tracing.CodeChangeUnspecified)
 		db.Prepare(rules, stranger, common.Address{}, &acct, activePrecompiles(rules, fCtx), nil)
 
 		// Uninitialized delegated account: stranger submits completely valid PoPs
@@ -225,12 +226,12 @@ func TestIoTeXPQAccountRound4AntiTakeoverGuards(t *testing.T) {
 
 		initCD, err := accountABI.Pack("initializeHybrid", pqcrypto.AlgMLDSA65, atkPK, pqcrypto.AlgSLHDSASHA2192s, atkSlhPK, true, deadline, pPop, sPop)
 		r.NoError(err)
-		ret, _, err := machine.Call(stranger, acct, initCD, 10_000_000, new(uint256.Int))
+		ret, _, err := machine.Call(stranger, acct, initCD, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "OnlySelf"), ret[:4])
 
 		// Control: calling the exact same valid payload from acct itself succeeds.
-		_, _, err = machine.Call(acct, acct, initCD, 10_000_000, new(uint256.Int))
+		_, _, err = machine.Call(acct, acct, initCD, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.NoError(err)
 	})
 
@@ -239,7 +240,7 @@ func TestIoTeXPQAccountRound4AntiTakeoverGuards(t *testing.T) {
 		acct := common.BytesToAddress([]byte{0x49})
 		stranger := common.BytesToAddress([]byte{0x4a})
 		machine, db, rules, fCtx := newTestPQContractEVM(t, true, blockNum)
-		db.SetCode(acct, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin))
+		db.SetCode(acct, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin), tracing.CodeChangeUnspecified)
 		db.AddBalance(acct, uint256.NewInt(1_000_000), 0)
 		db.Prepare(rules, stranger, common.Address{}, &acct, activePrecompiles(rules, fCtx), nil)
 
@@ -247,13 +248,13 @@ func TestIoTeXPQAccountRound4AntiTakeoverGuards(t *testing.T) {
 			{Target: stranger, Value: big.NewInt(750), Data: nil},
 		})
 		r.NoError(err)
-		ret, _, err := machine.Call(stranger, acct, batchCD, 5_000_000, new(uint256.Int))
+		ret, _, err := machine.Call(stranger, acct, batchCD, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "OnlySelf"), ret[:4])
 		r.Equal(uint64(1_000_000), db.GetBalance(acct).Uint64())
 
 		// Control: calling the exact same batch from acct itself transfers 750 wei.
-		_, _, err = machine.Call(acct, acct, batchCD, 5_000_000, new(uint256.Int))
+		_, _, err = machine.Call(acct, acct, batchCD, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 		r.NoError(err)
 		r.Equal(uint64(750), db.GetBalance(stranger).Uint64())
 	})
@@ -317,7 +318,7 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 		acct := common.BytesToAddress([]byte{0x51})
 		sponsor := common.BytesToAddress([]byte{0x52})
 		machine, db, rules, fCtx := newTestPQContractEVM(t, true, blockNum)
-		db.SetCode(acct, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin))
+		db.SetCode(acct, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin), tracing.CodeChangeUnspecified)
 		db.Prepare(rules, sponsor, common.Address{}, &acct, activePrecompiles(rules, fCtx), nil)
 
 		// Initialize as UNLOCKED hybrid (isHybridRequired = false, nonce = 1).
@@ -329,13 +330,13 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 		r.NoError(err)
 		initCD, err := accountABI.Pack("initializeHybrid", pqcrypto.AlgMLDSA65, ml1PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK, false, deadline, pInit, sInit)
 		r.NoError(err)
-		_, _, err = machine.Call(acct, acct, initCD, 10_000_000, new(uint256.Int))
+		_, _, err = machine.Call(acct, acct, initCD, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.NoError(err)
 
 		// Bump nonce to 2 so re-init would observably reset keyNonce if AlreadyInitialized regressed.
 		bumpCD, err := accountABI.Pack("bumpKeyNonce")
 		r.NoError(err)
-		_, _, err = machine.Call(acct, acct, bumpCD, 1_000_000, new(uint256.Int))
+		_, _, err = machine.Call(acct, acct, bumpCD, vm.GasBudget{ExecutionGas: 1_000_000}, new(uint256.Int))
 		r.NoError(err)
 
 		// 1. Self-call to initializeHybrid with completely valid PoPs MUST revert AlreadyInitialized.
@@ -347,7 +348,7 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 		r.NoError(err)
 		reInitCD, err := accountABI.Pack("initializeHybrid", pqcrypto.AlgMLDSA65, ml2PK, pqcrypto.AlgSLHDSASHA2192s, slh2PK, true, deadline, pRe, sRe)
 		r.NoError(err)
-		ret, _, err := machine.Call(acct, acct, reInitCD, 10_000_000, new(uint256.Int))
+		ret, _, err := machine.Call(acct, acct, reInitCD, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "AlreadyInitialized"), ret[:4])
 
@@ -363,7 +364,7 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 		r.NoError(err)
 		rotCD, err := accountABI.Pack("rotateKey", pqcrypto.AlgMLDSA65, ml2PK, deadline, ml1PK, curSig, newPop)
 		r.NoError(err)
-		ret, _, err = machine.Call(sponsor, acct, rotCD, 10_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(sponsor, acct, rotCD, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "SingleSchemeExpected"), ret[:4])
 	})
@@ -377,7 +378,7 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 
 		machine, db, rules, fCtx := newTestPQContractEVM(t, true, blockNum)
 		for _, a := range []common.Address{uninitAcct, singleAcct, lockedHybAcct} {
-			db.SetCode(a, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin))
+			db.SetCode(a, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin), tracing.CodeChangeUnspecified)
 		}
 		db.Prepare(rules, sponsor, common.Address{}, nil, activePrecompiles(rules, fCtx), nil)
 
@@ -388,7 +389,7 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 		r.NoError(err)
 		cdSingle, err := accountABI.Pack("initializeSingle", pqcrypto.AlgMLDSA65, ml1PK, deadline, sSingle)
 		r.NoError(err)
-		_, _, err = machine.Call(singleAcct, singleAcct, cdSingle, 10_000_000, new(uint256.Int))
+		_, _, err = machine.Call(singleAcct, singleAcct, cdSingle, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.NoError(err)
 
 		hybBHash := pqBundleHash(pqcrypto.AlgMLDSA65, ml1PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK)
@@ -399,11 +400,11 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 		r.NoError(err)
 		cdHyb, err := accountABI.Pack("initializeHybrid", pqcrypto.AlgMLDSA65, ml1PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK, true, deadline, sHyb1, sHyb2)
 		r.NoError(err)
-		_, _, err = machine.Call(lockedHybAcct, lockedHybAcct, cdHyb, 10_000_000, new(uint256.Int))
+		_, _, err = machine.Call(lockedHybAcct, lockedHybAcct, cdHyb, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.NoError(err)
 
 		// Now deploy oracle at 0x64000c disabling ONLY SLH-DSA-192s (0x0012), while 0x64000B stays active (Step 1 grace period).
-		db.SetCode(oracleAddr, singleDisabledOracleCode(0x12))
+		db.SetCode(oracleAddr, singleDisabledOracleCode(0x12), tracing.CodeChangeUnspecified)
 
 		// (a) initializeHybrid rejects disabled anchor (ML-DSA-65 enabled, SLH-DSA-192s disabled) -> AlgorithmDisabled.
 		dUninitHyb := pqInitDigest(chainID, uninitAcct, hybBHash, true, 0, deadline)
@@ -413,7 +414,7 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 		r.NoError(err)
 		cdUninitHyb, err := accountABI.Pack("initializeHybrid", pqcrypto.AlgMLDSA65, ml1PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK, true, deadline, sU1, sU2)
 		r.NoError(err)
-		ret, _, err := machine.Call(uninitAcct, uninitAcct, cdUninitHyb, 10_000_000, new(uint256.Int))
+		ret, _, err := machine.Call(uninitAcct, uninitAcct, cdUninitHyb, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "AlgorithmDisabled"), ret[:4])
 
@@ -425,7 +426,7 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 		r.NoError(err)
 		cdUpg, err := accountABI.Pack("upgradeToHybridBundle", pqcrypto.AlgMLDSA65, ml1PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK, true, deadline, ml1PK, sUpgCur, sUpgCur, sUpgAnch)
 		r.NoError(err)
-		ret, _, err = machine.Call(sponsor, singleAcct, cdUpg, 10_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(sponsor, singleAcct, cdUpg, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "AlgorithmDisabled"), ret[:4])
 
@@ -447,7 +448,7 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 			ml1PK, slh1PK, sRH1, sRH2, sRH3, sRH4,
 		)
 		r.NoError(err)
-		ret, _, err = machine.Call(sponsor, lockedHybAcct, cdRotHyb, 10_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(sponsor, lockedHybAcct, cdRotHyb, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "AlgorithmDisabled"), ret[:4])
 
@@ -463,7 +464,7 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 		r.NoError(err)
 		cdDownBadAlg, err := accountABI.Pack("downgradeToSingleKey", pqcrypto.AlgSLHDSASHA2192s, slh2PK, deadline, ml1PK, slh1PK, sDB1, sDB2, sDB3)
 		r.NoError(err)
-		ret, _, err = machine.Call(sponsor, lockedHybAcct, cdDownBadAlg, 10_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(sponsor, lockedHybAcct, cdDownBadAlg, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "AlgorithmDisabled"), ret[:4])
 
@@ -477,25 +478,25 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 		r.NoError(err)
 		sD3 := signML87(dDown87.Bytes(), []byte("IoTeX-PQ-Rotate-v1"))
 
-		db.SetCode(oracleAddr, singleDisabledOracleCode(0x02))
+		db.SetCode(oracleAddr, singleDisabledOracleCode(0x02), tracing.CodeChangeUnspecified)
 		// Verify disabled-primary oracle checks when ML-DSA-65 (0x02) is disabled and SLH-DSA-192s (0x12) is enabled:
 		cdUninitSingle, err := accountABI.Pack("initializeSingle", pqcrypto.AlgMLDSA65, ml1PK, deadline, sSingle)
 		r.NoError(err)
-		ret, _, err = machine.Call(uninitAcct, uninitAcct, cdUninitSingle, 5_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(uninitAcct, uninitAcct, cdUninitSingle, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "AlgorithmDisabled"), ret[:4])
 
-		ret, _, err = machine.Call(uninitAcct, uninitAcct, cdUninitHyb, 5_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(uninitAcct, uninitAcct, cdUninitHyb, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "AlgorithmDisabled"), ret[:4])
 
 		cdRotDisabledNew, err := accountABI.Pack("rotateKey", pqcrypto.AlgMLDSA65, ml2PK, deadline, ml1PK, sSingle, sSingle)
 		r.NoError(err)
-		ret, _, err = machine.Call(sponsor, singleAcct, cdRotDisabledNew, 5_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(sponsor, singleAcct, cdRotDisabledNew, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "AlgorithmDisabled"), ret[:4])
 
-		ret, _, err = machine.Call(sponsor, singleAcct, cdUpg, 5_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(sponsor, singleAcct, cdUpg, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "AlgorithmDisabled"), ret[:4])
 
@@ -507,18 +508,18 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 			ml1PK, slh1PK, sRH1, sRH2, sRH1, sRH4,
 		)
 		r.NoError(err)
-		ret, _, err = machine.Call(sponsor, lockedHybAcct, cdRotHybDisabledPrim, 5_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(sponsor, lockedHybAcct, cdRotHybDisabledPrim, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "AlgorithmDisabled"), ret[:4])
 
 		cdDown87, err := accountABI.Pack("downgradeToSingleKey", algMLDSA87, ml87PK, deadline, ml1PK, slh1PK, sD1, sD2, sD3)
 		r.NoError(err)
-		ret, _, err = machine.Call(sponsor, lockedHybAcct, cdDown87, 10_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(sponsor, lockedHybAcct, cdDown87, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "HybridPolicyLocked"), ret[:4])
 
 		// Restore oracle disabling SLH-DSA-192s (0x12).
-		db.SetCode(oracleAddr, singleDisabledOracleCode(0x12))
+		db.SetCode(oracleAddr, singleDisabledOracleCode(0x12), tracing.CodeChangeUnspecified)
 
 		// Third, neither a compromised lattice key alone (corrupted anchor sig), nor anchor alone
 		// (corrupted primary sig), nor missing new-key PoP can downgrade during the grace period!
@@ -531,19 +532,19 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 		} {
 			cdBad, err := accountABI.Pack("downgradeToSingleKey", algMLDSA87, ml87PK, deadline, ml1PK, slh1PK, tc.p, tc.s, tc.n)
 			r.NoError(err)
-			ret, _, err = machine.Call(sponsor, lockedHybAcct, cdBad, 10_000_000, new(uint256.Int))
+			ret, _, err = machine.Call(sponsor, lockedHybAcct, cdBad, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 			r.ErrorIs(err, vm.ErrExecutionReverted)
 			r.Equal(customErrorSelector(accountABI, "InvalidSignature"), ret[:4])
 		}
 
 		// Fourth, owner with BOTH valid primary + retiring anchor signatures + new ML-DSA-87 PoP
 		// cleanly migrates to enabled ML-DSA-87 at the same 0x address!
-		_, _, err = machine.Call(sponsor, lockedHybAcct, cdDown87, 10_000_000, new(uint256.Int))
+		_, _, err = machine.Call(sponsor, lockedHybAcct, cdDown87, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.NoError(err)
 
 		cfgCD, err := accountABI.Pack("getAccountConfig")
 		r.NoError(err)
-		cfgOut, _, err := machine.StaticCall(sponsor, lockedHybAcct, cfgCD, 1_000_000)
+		cfgOut, _, err := machine.StaticCall(sponsor, lockedHybAcct, cfgCD, vm.GasBudget{ExecutionGas: 1_000_000})
 		r.NoError(err)
 		cfgVals, err := accountABI.Unpack("getAccountConfig", cfgOut)
 		r.NoError(err)
@@ -564,7 +565,7 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 		r.NoError(err)
 		cdNextRot, err := accountABI.Pack("rotateKey", pqcrypto.AlgMLDSA65, ml2PK, deadline, ml87PK, sNextCur, sNextPop)
 		r.NoError(err)
-		_, _, err = machine.Call(sponsor, lockedHybAcct, cdNextRot, 10_000_000, new(uint256.Int))
+		_, _, err = machine.Call(sponsor, lockedHybAcct, cdNextRot, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.NoError(err)
 	})
 
@@ -576,37 +577,37 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 		entryPoint := common.HexToAddress("0x00000000000000000000000000000000000000AA")
 
 		machine, db, rules, fCtx := newTestPQContractEVM(t, true, blockNum)
-		db.SetCode(adapterAddr, pq.MustDecodeHex(pq.PQProofVerifierAdapterRuntimeBin))
-		db.SetCode(frameOpsAddr, pq.MustDecodeHex(pq.EIP8141FrameOpsRuntimeBin))
+		db.SetCode(adapterAddr, pq.MustDecodeHex(pq.PQProofVerifierAdapterRuntimeBin), tracing.CodeChangeUnspecified)
+		db.SetCode(frameOpsAddr, pq.MustDecodeHex(pq.EIP8141FrameOpsRuntimeBin), tracing.CodeChangeUnspecified)
 		db.Prepare(rules, deployer, common.Address{}, nil, activePrecompiles(rules, fCtx), nil)
 
 		ctorArgs, err := accountABI.Pack("", adapterAddr, frameOpsAddr, keySpec{}, keySpec{}, false, uint64(0), []byte{}, []byte{})
 		r.NoError(err)
-		_, uninitConfigured, _, err := machine.Create(deployer, append(pq.MustDecodeHex(pq.IoTeXPQAccountBin), ctorArgs...), 10_000_000, new(uint256.Int))
+		_, uninitConfigured, _, err := machine.Create(deployer, append(pq.MustDecodeHex(pq.IoTeXPQAccountBin), ctorArgs...), vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.NoError(err)
 
 		// validateFrame guards: OnlyEntryPoint, InvalidApproveScope, NotInitialized.
 		vfValidScope, err := accountABI.Pack("validateFrame", uint8(3))
 		r.NoError(err)
-		ret, _, err := machine.Call(deployer, uninitConfigured, vfValidScope, 1_000_000, new(uint256.Int))
+		ret, _, err := machine.Call(deployer, uninitConfigured, vfValidScope, vm.GasBudget{ExecutionGas: 1_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "OnlyEntryPoint"), ret[:4])
 
 		for _, badScope := range []uint8{0, 4} {
 			vfBad, err := accountABI.Pack("validateFrame", badScope)
 			r.NoError(err)
-			ret, _, err = machine.Call(entryPoint, uninitConfigured, vfBad, 1_000_000, new(uint256.Int))
+			ret, _, err = machine.Call(entryPoint, uninitConfigured, vfBad, vm.GasBudget{ExecutionGas: 1_000_000}, new(uint256.Int))
 			r.ErrorIs(err, vm.ErrExecutionReverted)
 			r.Equal(customErrorSelector(accountABI, "InvalidApproveScope"), ret[:4])
 		}
 
-		ret, _, err = machine.Call(entryPoint, uninitConfigured, vfValidScope, 1_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(entryPoint, uninitConfigured, vfValidScope, vm.GasBudget{ExecutionGas: 1_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "NotInitialized"), ret[:4])
 
 		// ExpiredDeadline & corrupted new-key PoP on initializeHybrid.
 		eoa := common.BytesToAddress([]byte{0x64})
-		db.SetCode(eoa, db.GetCode(uninitConfigured))
+		db.SetCode(eoa, db.GetCode(uninitConfigured), tracing.CodeChangeUnspecified)
 		hyb1BHash := pqBundleHash(pqcrypto.AlgMLDSA65, ml1PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK)
 		dExpInit := pqInitDigest(chainID, eoa, hyb1BHash, false, 0, blockNum-1)
 		pExp, err := pqcrypto.Sign(pqcrypto.AlgMLDSA65, ml1SK, dExpInit.Bytes(), []byte("IoTeX-PQ-Init-v1"))
@@ -615,7 +616,7 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 		r.NoError(err)
 		cdExpInit, err := accountABI.Pack("initializeHybrid", pqcrypto.AlgMLDSA65, ml1PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK, false, blockNum-1, pExp, sExp)
 		r.NoError(err)
-		ret, _, err = machine.Call(eoa, eoa, cdExpInit, 10_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(eoa, eoa, cdExpInit, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "ExpiredDeadline"), ret[:4])
 
@@ -632,7 +633,7 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 		} {
 			cdBadPop, err := accountABI.Pack("initializeHybrid", pqcrypto.AlgMLDSA65, ml1PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK, false, deadline, tc.p, tc.s)
 			r.NoError(err)
-			ret, _, err = machine.Call(eoa, eoa, cdBadPop, 10_000_000, new(uint256.Int))
+			ret, _, err = machine.Call(eoa, eoa, cdBadPop, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 			r.ErrorIs(err, vm.ErrExecutionReverted)
 			r.Equal(customErrorSelector(accountABI, "InvalidSignature"), ret[:4])
 		}
@@ -645,13 +646,13 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 		r.NoError(err)
 		cdSingleInit, err := accountABI.Pack("initializeSingle", pqcrypto.AlgMLDSA65, ml1PK, deadline, sSingleInit)
 		r.NoError(err)
-		_, _, err = machine.Call(eoa, eoa, cdSingleInit, 10_000_000, new(uint256.Int))
+		_, _, err = machine.Call(eoa, eoa, cdSingleInit, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.NoError(err)
 
 		// rotateKey: unrotatable alg -> InvalidAlgorithm; expired -> ExpiredDeadline; corrupted newPopSig -> InvalidSignature.
 		cdRotBadAlg, err := accountABI.Pack("rotateKey", algSLH256s, make([]byte, 64), deadline, ml1PK, sSingleInit, sSingleInit)
 		r.NoError(err)
-		ret, _, err = machine.Call(deployer, eoa, cdRotBadAlg, 5_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(deployer, eoa, cdRotBadAlg, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "InvalidAlgorithm"), ret[:4])
 
@@ -662,7 +663,7 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 		r.NoError(err)
 		cdRotExp, err := accountABI.Pack("rotateKey", pqcrypto.AlgMLDSA65, ml2PK, blockNum-1, ml1PK, sRE1, sRE2)
 		r.NoError(err)
-		ret, _, err = machine.Call(deployer, eoa, cdRotExp, 10_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(deployer, eoa, cdRotExp, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "ExpiredDeadline"), ret[:4])
 
@@ -673,7 +674,7 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 		r.NoError(err)
 		cdRotBadNewPop, err := accountABI.Pack("rotateKey", pqcrypto.AlgMLDSA65, ml2PK, deadline, ml1PK, sRO1, flipped(sRO2, 0))
 		r.NoError(err)
-		ret, _, err = machine.Call(deployer, eoa, cdRotBadNewPop, 10_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(deployer, eoa, cdRotBadNewPop, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "InvalidSignature"), ret[:4])
 
@@ -681,13 +682,13 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 		// expired -> ExpiredDeadline; corrupted newPrimaryPopSig / newSecondaryPopSig -> InvalidSignature.
 		cdUpg44, err := accountABI.Pack("upgradeToHybridBundle", algMLDSA44, make([]byte, 1312), pqcrypto.AlgSLHDSASHA2192s, slh1PK, false, deadline, ml1PK, sRO1, sRO1, sOk)
 		r.NoError(err)
-		ret, _, err = machine.Call(deployer, eoa, cdUpg44, 5_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(deployer, eoa, cdUpg44, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "InvalidAlgorithm"), ret[:4])
 
 		cdUpg128s, err := accountABI.Pack("upgradeToHybridBundle", pqcrypto.AlgMLDSA65, ml1PK, algSLH128s, make([]byte, 32), false, deadline, ml1PK, sRO1, sRO1, sOk)
 		r.NoError(err)
-		ret, _, err = machine.Call(deployer, eoa, cdUpg128s, 5_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(deployer, eoa, cdUpg128s, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "AnchorRequired"), ret[:4])
 
@@ -698,7 +699,7 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 		r.NoError(err)
 		cdUpgExp, err := accountABI.Pack("upgradeToHybridBundle", pqcrypto.AlgMLDSA65, ml1PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK, false, blockNum-1, ml1PK, sUE1, sUE1, sUE2)
 		r.NoError(err)
-		ret, _, err = machine.Call(deployer, eoa, cdUpgExp, 10_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(deployer, eoa, cdUpgExp, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "ExpiredDeadline"), ret[:4])
 
@@ -715,26 +716,26 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 		} {
 			cdBad, err := accountABI.Pack("upgradeToHybridBundle", pqcrypto.AlgMLDSA65, ml1PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK, false, deadline, ml1PK, sUO1, tc.p, tc.s)
 			r.NoError(err)
-			ret, _, err = machine.Call(deployer, eoa, cdBad, 10_000_000, new(uint256.Int))
+			ret, _, err = machine.Call(deployer, eoa, cdBad, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 			r.ErrorIs(err, vm.ErrExecutionReverted)
 			r.Equal(customErrorSelector(accountABI, "InvalidSignature"), ret[:4])
 		}
 		// Upgrade eoa to unlocked hybrid (nonce 1 -> 2).
 		cdUpgOk, err := accountABI.Pack("upgradeToHybridBundle", pqcrypto.AlgMLDSA65, ml1PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK, false, deadline, ml1PK, sUO1, sUO1, sUO2)
 		r.NoError(err)
-		_, _, err = machine.Call(deployer, eoa, cdUpgOk, 10_000_000, new(uint256.Int))
+		_, _, err = machine.Call(deployer, eoa, cdUpgOk, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.NoError(err)
 
 		// downgradeToSingleKey: unrotatable alg -> InvalidAlgorithm; expired -> ExpiredDeadline; corrupted newPopSig -> InvalidSignature.
 		cdDownBadAlg, err := accountABI.Pack("downgradeToSingleKey", algSLH256s, make([]byte, 64), deadline, ml1PK, slh1PK, sUO1, sUO2, sUO1)
 		r.NoError(err)
-		ret, _, err = machine.Call(deployer, eoa, cdDownBadAlg, 5_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(deployer, eoa, cdDownBadAlg, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "InvalidAlgorithm"), ret[:4])
 
 		cdDownExp, err := accountABI.Pack("downgradeToSingleKey", pqcrypto.AlgMLDSA65, ml2PK, blockNum-1, ml1PK, slh1PK, sUO1, sUO2, sUO1)
 		r.NoError(err)
-		ret, _, err = machine.Call(deployer, eoa, cdDownExp, 5_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(deployer, eoa, cdDownExp, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "ExpiredDeadline"), ret[:4])
 
@@ -747,7 +748,7 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 		r.NoError(err)
 		cdDownBadNewPop, err := accountABI.Pack("downgradeToSingleKey", pqcrypto.AlgMLDSA65, ml2PK, deadline, ml1PK, slh1PK, sDO1, sDO2, flipped(sDO3, 0))
 		r.NoError(err)
-		ret, _, err = machine.Call(deployer, eoa, cdDownBadNewPop, 10_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(deployer, eoa, cdDownBadNewPop, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "InvalidSignature"), ret[:4])
 
@@ -761,7 +762,7 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 			ml1PK, slh1PK, sDO1, sDO2, sDO3, sDO2,
 		)
 		r.NoError(err)
-		ret, _, err = machine.Call(deployer, eoa, cdHybExp, 5_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(deployer, eoa, cdHybExp, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "ExpiredDeadline"), ret[:4])
 
@@ -788,7 +789,7 @@ func TestIoTeXPQAccountRound4OwnerGuardsDisabledAnchorAndRetirement(t *testing.T
 				ml1PK, slh1PK, sHO1, sHO2, tc.p, tc.s,
 			)
 			r.NoError(err)
-			ret, _, err = machine.Call(deployer, eoa, cdBad, 10_000_000, new(uint256.Int))
+			ret, _, err = machine.Call(deployer, eoa, cdBad, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 			r.ErrorIs(err, vm.ErrExecutionReverted)
 			r.Equal(customErrorSelector(accountABI, "InvalidSignature"), ret[:4])
 		}
@@ -821,12 +822,12 @@ func TestIoTeXPQAccountCanonicalAddressesAndCreate2Vector(t *testing.T) {
 	zeroSalt := common.HexToHash(pq.CanonicalCreate2Salt)
 
 	machine, db, rules, fCtx := newTestPQContractEVM(t, true, blockNum)
-	db.SetCode(eip2470Proxy, eip2470Runtime)
+	db.SetCode(eip2470Proxy, eip2470Runtime, tracing.CodeChangeUnspecified)
 	db.Prepare(rules, caller, common.Address{}, nil, activePrecompiles(rules, fCtx), nil)
 
 	deployViaEIP2470 := func(initCode []byte) common.Address {
 		payload := append(append([]byte(nil), zeroSalt.Bytes()...), initCode...)
-		out, _, err := machine.Call(caller, eip2470Proxy, payload, 15_000_000, new(uint256.Int))
+		out, _, err := machine.Call(caller, eip2470Proxy, payload, vm.GasBudget{ExecutionGas: 15_000_000}, new(uint256.Int))
 		r.NoError(err)
 		r.Len(out, 20)
 		return common.BytesToAddress(out)
@@ -859,7 +860,7 @@ func TestIoTeXPQAccountCanonicalAddressesAndCreate2Vector(t *testing.T) {
 	// Verify factory.accountInitCodeHash() in EVM matches CanonicalAccountInitCodeHash.
 	initHashCD, err := factoryABI.Pack("accountInitCodeHash")
 	r.NoError(err)
-	initHashOut, _, err := machine.StaticCall(caller, factoryAddr, initHashCD, 1_000_000)
+	initHashOut, _, err := machine.StaticCall(caller, factoryAddr, initHashCD, vm.GasBudget{ExecutionGas: 1_000_000})
 	r.NoError(err)
 	initHashVals, err := factoryABI.Unpack("accountInitCodeHash", initHashOut)
 	r.NoError(err)
@@ -896,7 +897,7 @@ func TestIoTeXPQAccountCanonicalAddressesAndCreate2Vector(t *testing.T) {
 	// Verify factory.singleSalt and factory.computeSingleAddress in EVM.
 	ssCD, err := factoryABI.Pack("singleSalt", algID, pkHash, userSalt)
 	r.NoError(err)
-	ssOut, _, err := machine.StaticCall(caller, factoryAddr, ssCD, 1_000_000)
+	ssOut, _, err := machine.StaticCall(caller, factoryAddr, ssCD, vm.GasBudget{ExecutionGas: 1_000_000})
 	r.NoError(err)
 	ssVals, err := factoryABI.Unpack("singleSalt", ssOut)
 	r.NoError(err)
@@ -904,7 +905,7 @@ func TestIoTeXPQAccountCanonicalAddressesAndCreate2Vector(t *testing.T) {
 
 	compCD, err := factoryABI.Pack("computeSingleAddress", algID, pubKey, userSalt)
 	r.NoError(err)
-	compOut, _, err := machine.StaticCall(caller, factoryAddr, compCD, 1_000_000)
+	compOut, _, err := machine.StaticCall(caller, factoryAddr, compCD, vm.GasBudget{ExecutionGas: 1_000_000})
 	r.NoError(err)
 	compVals, err := factoryABI.Unpack("computeSingleAddress", compOut)
 	r.NoError(err)
@@ -918,7 +919,7 @@ func TestIoTeXPQAccountCanonicalAddressesAndCreate2Vector(t *testing.T) {
 	r.NoError(err)
 	depCD, err := factoryABI.Pack("deploySingle", algID, pubKey, deadline, popSig, userSalt)
 	r.NoError(err)
-	depOut, _, err := machine.Call(caller, factoryAddr, depCD, 10_000_000, new(uint256.Int))
+	depOut, _, err := machine.Call(caller, factoryAddr, depCD, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 	r.NoError(err)
 	depVals, err := factoryABI.Unpack("deploySingle", depOut)
 	r.NoError(err)

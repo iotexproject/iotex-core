@@ -32,7 +32,7 @@ import (
 func pragueExecutionCtx(t *testing.T, gateHeight uint64, caller address.Address, deposits *[]*big.Int, mod func(*protocol.BlockCtx)) context.Context {
 	t.Helper()
 	g := genesis.TestDefault()
-	g.ToBeEnabledBlockHeight = gateHeight
+	g.AtlanticBlockHeight = gateHeight
 	height := pragueExecutionHeight()
 	blkCtx := protocol.BlockCtx{
 		BlockHeight:    height,

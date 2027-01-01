@@ -58,7 +58,7 @@ func TestTraceGasPriceOpcode(t *testing.T) {
 			cfg := newConfig()
 			cfg.genesis.YapBlockHeight = 1 // enable dynamic-fee txs and PUSH0
 			testutil.NormalizeGenesisHeights(&cfg.genesis.Blockchain)
-			cfg.genesis.ToBeEnabledBlockHeight = tt.gateHeight
+			cfg.genesis.AtlanticBlockHeight = tt.gateHeight
 			// tracing replays the block on the state of its parent, which
 			// only an archive node keeps
 			cfg.chain.HistoryIndexPath = t.TempDir()

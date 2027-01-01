@@ -14,6 +14,7 @@ import (
 	"github.com/cloudflare/circl/sign/mldsa/mldsa87"
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/params"
@@ -46,7 +47,7 @@ func pqRecoverDigest(chainID uint64, account common.Address, curBHash, newBHash 
 func newTestPQContractEVMFromGenesis(t *testing.T, forkHeight, blockNum uint64) (*vm.EVM, *StateDBAdapter, params.Rules, protocol.FeatureCtx) {
 	t.Helper()
 	g := genesis.TestDefault()
-	g.ToBeEnabledBlockHeight = forkHeight
+	g.AtlanticBlockHeight = forkHeight
 	ctx := protocol.WithFeatureCtx(
 		protocol.WithBlockCtx(
 			genesis.WithGenesisContext(context.Background(), g),
@@ -120,9 +121,9 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		frameOpsAddr := common.BytesToAddress([]byte{0xf4})
 		badAddr := common.BytesToAddress([]byte{0xf5})
 
-		db.SetCode(adapterAddr, pq.MustDecodeHex(pq.PQProofVerifierAdapterRuntimeBin))
-		db.SetCode(frameOpsAddr, pq.MustDecodeHex(pq.EIP8141FrameOpsRuntimeBin))
-		db.SetCode(badAddr, []byte{byte(vm.STOP)})
+		db.SetCode(adapterAddr, pq.MustDecodeHex(pq.PQProofVerifierAdapterRuntimeBin), tracing.CodeChangeUnspecified)
+		db.SetCode(frameOpsAddr, pq.MustDecodeHex(pq.EIP8141FrameOpsRuntimeBin), tracing.CodeChangeUnspecified)
+		db.SetCode(badAddr, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified)
 		db.Prepare(rules, factory, common.Address{}, nil, activePrecompiles(rules, fCtx), nil)
 
 		packCtor := func(v, f common.Address) []byte {
@@ -132,12 +133,12 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		}
 
 		// Malicious verifier codehash -> InvalidVerifierCodeHash
-		ret, _, _, err := machine.Create(factory, packCtor(badAddr, frameOpsAddr), 10_000_000, new(uint256.Int))
+		ret, _, _, err := machine.Create(factory, packCtor(badAddr, frameOpsAddr), vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "InvalidVerifierCodeHash"), ret[:4])
 
 		// Malicious frameOps codehash -> InvalidFrameOpsCodeHash
-		ret, _, _, err = machine.Create(factory, packCtor(adapterAddr, badAddr), 10_000_000, new(uint256.Int))
+		ret, _, _, err = machine.Create(factory, packCtor(adapterAddr, badAddr), vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "InvalidFrameOpsCodeHash"), ret[:4])
 
@@ -145,21 +146,21 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		zeroDepsWithKeyArgs, err := accountABI.Pack("", common.Address{}, common.Address{},
 			keySpec{AlgID: pqcrypto.AlgMLDSA65, PubKey: ml65PK}, keySpec{}, false, deadline, []byte{1}, []byte{})
 		r.NoError(err)
-		ret, _, _, err = machine.Create(factory, append(append([]byte(nil), creationBin...), zeroDepsWithKeyArgs...), 10_000_000, new(uint256.Int))
+		ret, _, _, err = machine.Create(factory, append(append([]byte(nil), creationBin...), zeroDepsWithKeyArgs...), vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "InvalidConstructorArgs"), ret[:4])
 
 		// P3: An instance deployed without dependencies MUST NOT be initializable via initialize*FromFactory
-		_, zeroDepsInst, _, err := machine.Create(factory, packCtor(common.Address{}, common.Address{}), 10_000_000, new(uint256.Int))
+		_, zeroDepsInst, _, err := machine.Create(factory, packCtor(common.Address{}, common.Address{}), vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.NoError(err)
 		cdZeroInitSingle, err := accountABI.Pack("initializeSingleFromFactory", pqcrypto.AlgMLDSA65, ml65PK, deadline, []byte{1})
 		r.NoError(err)
-		ret, _, err = machine.Call(factory, zeroDepsInst, cdZeroInitSingle, 5_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(factory, zeroDepsInst, cdZeroInitSingle, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "FrameValidationNotConfigured"), ret[:4])
 		cdZeroInitHyb, err := accountABI.Pack("initializeHybridFromFactory", pqcrypto.AlgMLDSA65, ml65PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK, true, deadline, []byte{1}, []byte{1})
 		r.NoError(err)
-		ret, _, err = machine.Call(factory, zeroDepsInst, cdZeroInitHyb, 5_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(factory, zeroDepsInst, cdZeroInitHyb, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "FrameValidationNotConfigured"), ret[:4])
 
@@ -168,14 +169,14 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		factoryArgs, err := factoryABI.Pack("", adapterAddr, frameOpsAddr)
 		r.NoError(err)
 		factoryInit := append(pq.MustDecodeHex(pq.IoTeXPQAccountFactoryBin), factoryArgs...)
-		_, factoryAddr, _, err := machine.Create(factory, factoryInit, 10_000_000, new(uint256.Int))
+		_, factoryAddr, _, err := machine.Create(factory, factoryInit, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.NoError(err)
 
 		// Independently compute initCodeHash and exact CREATE2 addresses from the IIP-64 §5.1 formulas
 		expectedInitCodeHash := crypto.Keccak256Hash(packCtor(adapterAddr, frameOpsAddr))
 		initHashCD, err := factoryABI.Pack("accountInitCodeHash")
 		r.NoError(err)
-		initHashOut, _, err := machine.StaticCall(stranger, factoryAddr, initHashCD, 5_000_000)
+		initHashOut, _, err := machine.StaticCall(stranger, factoryAddr, initHashCD, vm.GasBudget{ExecutionGas: 5_000_000})
 		r.NoError(err)
 		initHashVals, err := factoryABI.Unpack("accountInitCodeHash", initHashOut)
 		r.NoError(err)
@@ -211,7 +212,7 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		indepSingleSalt, indepSingleAddr := computeIndependentSingleAddr(pqcrypto.AlgMLDSA65, ml65PK, userSalt)
 		singleSaltCD, err := factoryABI.Pack("singleSalt", pqcrypto.AlgMLDSA65, crypto.Keccak256Hash(ml65PK), userSalt)
 		r.NoError(err)
-		singleSaltOut, _, err := machine.StaticCall(stranger, factoryAddr, singleSaltCD, 5_000_000)
+		singleSaltOut, _, err := machine.StaticCall(stranger, factoryAddr, singleSaltCD, vm.GasBudget{ExecutionGas: 5_000_000})
 		r.NoError(err)
 		singleSaltVals, err := factoryABI.Unpack("singleSalt", singleSaltOut)
 		r.NoError(err)
@@ -219,7 +220,7 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 
 		compCD, err := factoryABI.Pack("computeSingleAddress", pqcrypto.AlgMLDSA65, ml65PK, userSalt)
 		r.NoError(err)
-		compOut, _, err := machine.StaticCall(stranger, factoryAddr, compCD, 5_000_000)
+		compOut, _, err := machine.StaticCall(stranger, factoryAddr, compCD, vm.GasBudget{ExecutionGas: 5_000_000})
 		r.NoError(err)
 		compVals, err := factoryABI.Unpack("computeSingleAddress", compOut)
 		r.NoError(err)
@@ -229,7 +230,7 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		// Attacker with different key + same userSalt gets a DIFFERENT counterfactual address (no front-run/hijack)
 		atkCompCD, err := factoryABI.Pack("computeSingleAddress", pqcrypto.AlgMLDSA65, atkPK, userSalt)
 		r.NoError(err)
-		atkCompOut, _, err := machine.StaticCall(stranger, factoryAddr, atkCompCD, 5_000_000)
+		atkCompOut, _, err := machine.StaticCall(stranger, factoryAddr, atkCompCD, vm.GasBudget{ExecutionGas: 5_000_000})
 		r.NoError(err)
 		atkCompVals, err := factoryABI.Unpack("computeSingleAddress", atkCompOut)
 		r.NoError(err)
@@ -242,7 +243,7 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		r.NoError(err)
 		deploySingleCD, err := factoryABI.Pack("deploySingle", pqcrypto.AlgMLDSA65, ml65PK, deadline, popSingle, userSalt)
 		r.NoError(err)
-		depOut, _, err := machine.Call(stranger, factoryAddr, deploySingleCD, 10_000_000, new(uint256.Int))
+		depOut, _, err := machine.Call(stranger, factoryAddr, deploySingleCD, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.NoError(err)
 		depVals, err := factoryABI.Unpack("deploySingle", depOut)
 		r.NoError(err)
@@ -250,12 +251,12 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		r.Equal(indepSingleAddr, depVals[0].(common.Address))
 
 		// P2-5: Duplicate / front-run deploySingle returns existing address cheaply without burning gas on CREATE2 collision!
-		dupOut, dupRem, err := machine.Call(stranger, factoryAddr, deploySingleCD, 10_000_000, new(uint256.Int))
+		dupOut, dupRem, err := machine.Call(stranger, factoryAddr, deploySingleCD, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.NoError(err, "duplicate deploySingle must return existing address rather than colliding CREATE2")
 		dupVals, err := factoryABI.Unpack("deploySingle", dupOut)
 		r.NoError(err)
 		r.Equal(predictedSingle, dupVals[0].(common.Address))
-		r.Less(uint64(10_000_000)-dupRem, uint64(50_000), "duplicate deploySingle must exit cheaply (<50k gas)")
+		r.Less(uint64(10_000_000)-dupRem.ExecutionGas, uint64(50_000), "duplicate deploySingle must exit cheaply (<50k gas)")
 
 		// Verify 2-slot storage compaction on factory-deployed single-key account
 		baseSlot := common.HexToHash("0x1537ef3affa891b578dbc0960e8f3ff67da9cb60ba7be5d1bc23452a6047e100")
@@ -266,7 +267,7 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		indepHybSalt, indepHybAddr := computeIndependentHybridAddr(pqcrypto.AlgMLDSA65, ml65PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK, true, userSalt)
 		hybSaltCD, err := factoryABI.Pack("hybridSalt", pqcrypto.AlgMLDSA65, crypto.Keccak256Hash(ml65PK), pqcrypto.AlgSLHDSASHA2192s, crypto.Keccak256Hash(slh1PK), true, userSalt)
 		r.NoError(err)
-		hybSaltOut, _, err := machine.StaticCall(stranger, factoryAddr, hybSaltCD, 5_000_000)
+		hybSaltOut, _, err := machine.StaticCall(stranger, factoryAddr, hybSaltCD, vm.GasBudget{ExecutionGas: 5_000_000})
 		r.NoError(err)
 		hybSaltVals, err := factoryABI.Unpack("hybridSalt", hybSaltOut)
 		r.NoError(err)
@@ -274,7 +275,7 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 
 		compHybCD, err := factoryABI.Pack("computeHybridAddress", pqcrypto.AlgMLDSA65, ml65PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK, true, userSalt)
 		r.NoError(err)
-		compHybOut, _, err := machine.StaticCall(stranger, factoryAddr, compHybCD, 5_000_000)
+		compHybOut, _, err := machine.StaticCall(stranger, factoryAddr, compHybCD, vm.GasBudget{ExecutionGas: 5_000_000})
 		r.NoError(err)
 		compHybVals, err := factoryABI.Unpack("computeHybridAddress", compHybOut)
 		r.NoError(err)
@@ -284,7 +285,7 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		// Item 2: Different primary OR secondary key hashes in factory hybrid salt MUST change precomputed address!
 		atkHybPrimCD, err := factoryABI.Pack("computeHybridAddress", pqcrypto.AlgMLDSA65, atkPK, pqcrypto.AlgSLHDSASHA2192s, slh1PK, true, userSalt)
 		r.NoError(err)
-		atkHybPrimOut, _, err := machine.StaticCall(stranger, factoryAddr, atkHybPrimCD, 5_000_000)
+		atkHybPrimOut, _, err := machine.StaticCall(stranger, factoryAddr, atkHybPrimCD, vm.GasBudget{ExecutionGas: 5_000_000})
 		r.NoError(err)
 		atkHybPrimVals, err := factoryABI.Unpack("computeHybridAddress", atkHybPrimOut)
 		r.NoError(err)
@@ -292,7 +293,7 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 
 		atkHybSecCD, err := factoryABI.Pack("computeHybridAddress", pqcrypto.AlgMLDSA65, ml65PK, pqcrypto.AlgSLHDSASHA2192s, atkSlhPK, true, userSalt)
 		r.NoError(err)
-		atkHybSecOut, _, err := machine.StaticCall(stranger, factoryAddr, atkHybSecCD, 5_000_000)
+		atkHybSecOut, _, err := machine.StaticCall(stranger, factoryAddr, atkHybSecCD, vm.GasBudget{ExecutionGas: 5_000_000})
 		r.NoError(err)
 		atkHybSecVals, err := factoryABI.Unpack("computeHybridAddress", atkHybSecOut)
 		r.NoError(err)
@@ -306,7 +307,7 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		r.NoError(err)
 		deployHybCD, err := factoryABI.Pack("deployHybrid", pqcrypto.AlgMLDSA65, ml65PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK, true, deadline, popHybML, popHybSLH, userSalt)
 		r.NoError(err)
-		depHybOut, _, err := machine.Call(stranger, factoryAddr, deployHybCD, 15_000_000, new(uint256.Int))
+		depHybOut, _, err := machine.Call(stranger, factoryAddr, deployHybCD, vm.GasBudget{ExecutionGas: 15_000_000}, new(uint256.Int))
 		r.NoError(err)
 		depHybVals, err := factoryABI.Unpack("deployHybrid", depHybOut)
 		r.NoError(err)
@@ -314,12 +315,12 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		r.Equal(indepHybAddr, depHybVals[0].(common.Address))
 
 		// P2-5: Duplicate / front-run deployHybrid returns existing address cheaply without burning gas!
-		dupHybOut, dupHybRem, err := machine.Call(stranger, factoryAddr, deployHybCD, 15_000_000, new(uint256.Int))
+		dupHybOut, dupHybRem, err := machine.Call(stranger, factoryAddr, deployHybCD, vm.GasBudget{ExecutionGas: 15_000_000}, new(uint256.Int))
 		r.NoError(err, "duplicate deployHybrid must return existing address rather than colliding CREATE2")
 		dupHybVals, err := factoryABI.Unpack("deployHybrid", dupHybOut)
 		r.NoError(err)
 		r.Equal(predictedHyb, dupHybVals[0].(common.Address))
-		r.Less(uint64(15_000_000)-dupHybRem, uint64(50_000), "duplicate deployHybrid must exit cheaply (<50k gas)")
+		r.Less(uint64(15_000_000)-dupHybRem.ExecutionGas, uint64(50_000), "duplicate deployHybrid must exit cheaply (<50k gas)")
 
 		// Direct CREATE2 check for OnlyFactory isolation on delegated EOAs
 		constInit := packCtor(adapterAddr, frameOpsAddr)
@@ -329,25 +330,25 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		popSig, err := pqcrypto.Sign(pqcrypto.AlgMLDSA65, ml65SK, digest.Bytes(), []byte("IoTeX-PQ-Init-v1"))
 		r.NoError(err)
 
-		_, deployed, _, err := machine.Create2(factory, constInit, 10_000_000, new(uint256.Int), new(uint256.Int).SetBytes(salt.Bytes()))
+		_, deployed, _, err := machine.Create2(factory, constInit, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int), new(uint256.Int).SetBytes(salt.Bytes()))
 		r.NoError(err)
 		r.Equal(predicted, deployed)
 
 		// Stranger cannot call initializeSingleFromFactory -> OnlyFactory
 		calldata, err := accountABI.Pack("initializeSingleFromFactory", pqcrypto.AlgMLDSA65, ml65PK, deadline, popSig)
 		r.NoError(err)
-		ret, _, err = machine.Call(stranger, deployed, calldata, 10_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(stranger, deployed, calldata, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "OnlyFactory"), ret[:4])
 
 		// Factory initializes deployed native CREATE2 account atomically!
-		_, _, err = machine.Call(factory, deployed, calldata, 10_000_000, new(uint256.Int))
+		_, _, err = machine.Call(factory, deployed, calldata, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.NoError(err)
 
 		// On a delegated EOA copy (address(this) != SELF), even factory reverts OnlyFactory!
 		eoaAddr := common.BytesToAddress([]byte{0xea})
-		db.SetCode(eoaAddr, db.GetCode(deployed))
-		ret, _, err = machine.Call(factory, eoaAddr, calldata, 10_000_000, new(uint256.Int))
+		db.SetCode(eoaAddr, db.GetCode(deployed), tracing.CodeChangeUnspecified)
+		ret, _, err = machine.Call(factory, eoaAddr, calldata, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "OnlyFactory"), ret[:4])
 	})
@@ -359,14 +360,14 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		frameOpsAddr := common.BytesToAddress([]byte{0xd3})
 		stranger := common.BytesToAddress([]byte{0xd4})
 
-		db.SetCode(adapterAddr, pq.MustDecodeHex(pq.PQProofVerifierAdapterRuntimeBin))
-		db.SetCode(frameOpsAddr, pq.MustDecodeHex(pq.EIP8141FrameOpsRuntimeBin))
+		db.SetCode(adapterAddr, pq.MustDecodeHex(pq.PQProofVerifierAdapterRuntimeBin), tracing.CodeChangeUnspecified)
+		db.SetCode(frameOpsAddr, pq.MustDecodeHex(pq.EIP8141FrameOpsRuntimeBin), tracing.CodeChangeUnspecified)
 		db.Prepare(rules, deployer, common.Address{}, nil, activePrecompiles(rules, fCtx), nil)
 
 		// Deploy canonical singleton via constructor so immutables SELF and frameOps are bound.
 		ctorArgs, err := accountABI.Pack("", adapterAddr, frameOpsAddr, keySpec{}, keySpec{}, false, uint64(0), []byte{}, []byte{})
 		r.NoError(err)
-		_, singletonAddr, _, err := machine.Create(deployer, append(append([]byte(nil), creationBin...), ctorArgs...), 10_000_000, new(uint256.Int))
+		_, singletonAddr, _, err := machine.Create(deployer, append(append([]byte(nil), creationBin...), ctorArgs...), vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.NoError(err)
 		singletonRuntime := db.GetCode(singletonAddr)
 
@@ -381,7 +382,7 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 			byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.REVERT),
 			byte(vm.JUMPDEST), byte(vm.PUSH0), byte(vm.CALLDATALOAD), byte(vm.PUSH2), 0xbe, 0xef, byte(vm.SSTORE), byte(vm.STOP),
 		}
-		db.SetCode(frameOpsAddr, spyCode)
+		db.SetCode(frameOpsAddr, spyCode, tracing.CodeChangeUnspecified)
 
 		expectedSpyWord := make([]byte, 32)
 		expectedSpyWord[0] = 0x04
@@ -389,24 +390,24 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 
 		// 1. initializeSingleAndLock: non-self rejected, self initializes AND locks strictly to SELF!
 		eoa1 := common.BytesToAddress([]byte{0xe1})
-		db.SetCode(eoa1, singletonRuntime)
+		db.SetCode(eoa1, singletonRuntime, tracing.CodeChangeUnspecified)
 		bHash1 := pqBundleHash(pqcrypto.AlgMLDSA65, ml65PK, 0, nil)
 		d1 := pqInitDigest(chainID, eoa1, bHash1, false, 0, deadline)
 		s1, err := pqcrypto.Sign(pqcrypto.AlgMLDSA65, ml65SK, d1.Bytes(), []byte("IoTeX-PQ-Init-v1"))
 		r.NoError(err)
 		cdSingleLock, err := accountABI.Pack("initializeSingleAndLock", pqcrypto.AlgMLDSA65, ml65PK, deadline, s1)
 		r.NoError(err)
-		ret, _, err := machine.Call(stranger, eoa1, cdSingleLock, 10_000_000, new(uint256.Int))
+		ret, _, err := machine.Call(stranger, eoa1, cdSingleLock, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "OnlySelf"), ret[:4])
 
-		_, _, err = machine.Call(eoa1, eoa1, cdSingleLock, 10_000_000, new(uint256.Int))
+		_, _, err = machine.Call(eoa1, eoa1, cdSingleLock, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.NoError(err)
 		r.Equal(common.BytesToHash(expectedSpyWord), db.GetState(eoa1, spySlot), "initializeSingleAndLock must lock strictly to SELF")
 
 		// 2. initializeHybridAndLock: non-self rejected, self initializes hybrid AND locks strictly to SELF!
 		eoa2 := common.BytesToAddress([]byte{0xe2})
-		db.SetCode(eoa2, singletonRuntime)
+		db.SetCode(eoa2, singletonRuntime, tracing.CodeChangeUnspecified)
 		bHash2 := pqBundleHash(pqcrypto.AlgMLDSA65, ml65PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK)
 		d2 := pqInitDigest(chainID, eoa2, bHash2, true, 0, deadline)
 		s2ML, err := pqcrypto.Sign(pqcrypto.AlgMLDSA65, ml65SK, d2.Bytes(), []byte("IoTeX-PQ-Init-v1"))
@@ -415,24 +416,24 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		r.NoError(err)
 		cdHybLock, err := accountABI.Pack("initializeHybridAndLock", pqcrypto.AlgMLDSA65, ml65PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK, true, deadline, s2ML, s2SLH)
 		r.NoError(err)
-		ret, _, err = machine.Call(stranger, eoa2, cdHybLock, 10_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(stranger, eoa2, cdHybLock, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "OnlySelf"), ret[:4])
 
-		_, _, err = machine.Call(eoa2, eoa2, cdHybLock, 10_000_000, new(uint256.Int))
+		_, _, err = machine.Call(eoa2, eoa2, cdHybLock, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.NoError(err)
 		r.Equal(common.BytesToHash(expectedSpyWord), db.GetState(eoa2, spySlot), "initializeHybridAndLock must lock strictly to SELF")
 
 		// 3. lock(): uninitialized reverts NotInitialized, non-self reverts OnlySelf, initialized self locks to SELF!
 		eoa3 := common.BytesToAddress([]byte{0xe3})
-		db.SetCode(eoa3, singletonRuntime)
+		db.SetCode(eoa3, singletonRuntime, tracing.CodeChangeUnspecified)
 		cdLock, err := accountABI.Pack("lock")
 		r.NoError(err)
-		ret, _, err = machine.Call(stranger, eoa3, cdLock, 5_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(stranger, eoa3, cdLock, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "OnlySelf"), ret[:4])
 
-		ret, _, err = machine.Call(eoa3, eoa3, cdLock, 5_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(eoa3, eoa3, cdLock, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "NotInitialized"), ret[:4])
 
@@ -442,11 +443,11 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		r.NoError(err)
 		cdInit3, err := accountABI.Pack("initializeSingle", pqcrypto.AlgMLDSA65, ml65PK, deadline, s3)
 		r.NoError(err)
-		_, _, err = machine.Call(eoa3, eoa3, cdInit3, 10_000_000, new(uint256.Int))
+		_, _, err = machine.Call(eoa3, eoa3, cdInit3, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 		r.NoError(err)
 		r.Equal(common.Hash{}, db.GetState(eoa3, spySlot))
 
-		_, _, err = machine.Call(eoa3, eoa3, cdLock, 5_000_000, new(uint256.Int))
+		_, _, err = machine.Call(eoa3, eoa3, cdLock, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 		r.NoError(err)
 		r.Equal(common.BytesToHash(expectedSpyWord), db.GetState(eoa3, spySlot), "lock() must lock initialized EOA to SELF")
 	})
@@ -456,15 +457,15 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		acct := common.BytesToAddress([]byte{0xb1})
 		adapter := common.BytesToAddress([]byte{0xb2})
 		sponsor := common.BytesToAddress([]byte{0xb3})
-		db.SetCode(acct, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin))
-		db.SetCode(adapter, pq.MustDecodeHex(pq.PQProofVerifierAdapterRuntimeBin))
+		db.SetCode(acct, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin), tracing.CodeChangeUnspecified)
+		db.SetCode(adapter, pq.MustDecodeHex(pq.PQProofVerifierAdapterRuntimeBin), tracing.CodeChangeUnspecified)
 		db.Prepare(rules, sponsor, common.Address{}, &acct, activePrecompiles(rules, fCtx), nil)
 
 		// Unrotatable schemes rejected on initializeSingle (SLH-192f/256s/256f)
 		for _, alg := range []uint16{algSLHDSA192f, algSLHDSA256s, algSLHDSA256f} {
 			cd, err := accountABI.Pack("initializeSingle", alg, make([]byte, 48), deadline, []byte{1})
 			r.NoError(err)
-			ret, _, err := machine.Call(acct, acct, cd, 5_000_000, new(uint256.Int))
+			ret, _, err := machine.Call(acct, acct, cd, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 			r.ErrorIs(err, vm.ErrExecutionReverted)
 			r.Equal(customErrorSelector(accountABI, "InvalidAlgorithm"), ret[:4])
 		}
@@ -472,14 +473,14 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		// ML-DSA-44 rejected as hybrid primary (InvalidAlgorithm)
 		cd, err := accountABI.Pack("initializeHybrid", algMLDSA44, ml44PK, pqcrypto.AlgSLHDSASHA2192s, slh1PK, false, deadline, []byte{1}, []byte{1})
 		r.NoError(err)
-		ret, _, err := machine.Call(acct, acct, cd, 5_000_000, new(uint256.Int))
+		ret, _, err := machine.Call(acct, acct, cd, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "InvalidAlgorithm"), ret[:4])
 
 		// SLH-DSA-256s rejected as hybrid anchor (AnchorRequired)
 		cd, err = accountABI.Pack("initializeHybrid", pqcrypto.AlgMLDSA65, ml65PK, algSLHDSA256s, make([]byte, 64), false, deadline, []byte{1}, []byte{1})
 		r.NoError(err)
-		ret, _, err = machine.Call(acct, acct, cd, 5_000_000, new(uint256.Int))
+		ret, _, err = machine.Call(acct, acct, cd, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted)
 		r.Equal(customErrorSelector(accountABI, "AnchorRequired"), ret[:4])
 
@@ -498,14 +499,14 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 
 		// Wrong-length / unknown algID in PQProofVerifierAdapter must NOT burn forwarded gas!
 		badAlgIn := buildProofAdapterInput(common.HexToHash("0x01"), common.HexToHash("0x02"), 0x9999, make([]byte, 32), make([]byte, 100))
-		_, rem, err := machine.StaticCall(sponsor, adapter, badAlgIn, 1_000_000)
+		_, rem, err := machine.StaticCall(sponsor, adapter, badAlgIn, vm.GasBudget{ExecutionGas: 1_000_000})
 		r.ErrorIs(err, vm.ErrExecutionReverted)
-		r.Less(uint64(1_000_000)-rem, uint64(10_000), "unknown algID must fail cheaply without burning forwarded gas")
+		r.Less(uint64(1_000_000)-rem.ExecutionGas, uint64(10_000), "unknown algID must fail cheaply without burning forwarded gas")
 
 		badLenIn := buildProofAdapterInput(pqKeyHash(pqcrypto.AlgMLDSA65, ml65PK), common.HexToHash("0x02"), pqcrypto.AlgMLDSA65, ml65PK, make([]byte, 100))
-		_, rem, err = machine.StaticCall(sponsor, adapter, badLenIn, 1_000_000)
+		_, rem, err = machine.StaticCall(sponsor, adapter, badLenIn, vm.GasBudget{ExecutionGas: 1_000_000})
 		r.ErrorIs(err, vm.ErrExecutionReverted)
-		r.Less(uint64(1_000_000)-rem, uint64(10_000), "wrong sig length in adapter must fail cheaply without burning forwarded gas")
+		r.Less(uint64(1_000_000)-rem.ExecutionGas, uint64(10_000), "wrong sig length in adapter must fail cheaply without burning forwarded gas")
 
 		// Wrong-length signature in ERC-1271 must NOT burn forwarded gas!
 		bHash := pqBundleHash(pqcrypto.AlgMLDSA65, ml65PK, 0, nil)
@@ -514,7 +515,7 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		r.NoError(err)
 		initCD, err := accountABI.Pack("initializeSingle", pqcrypto.AlgMLDSA65, ml65PK, deadline, s)
 		r.NoError(err)
-		_, _, err = machine.Call(acct, acct, initCD, 5_000_000, new(uint256.Int))
+		_, _, err = machine.Call(acct, acct, initCD, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 		r.NoError(err)
 
 		bytesType, _ := abi.NewType("bytes", "", nil)
@@ -523,23 +524,23 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		r.NoError(err)
 		ercCD, err := accountABI.Pack("isValidSignature", common.HexToHash("0xabcd"), shortSig)
 		r.NoError(err)
-		out, rem, err := machine.StaticCall(sponsor, acct, ercCD, 10_000_000)
+		out, rem, err := machine.StaticCall(sponsor, acct, ercCD, vm.GasBudget{ExecutionGas: 10_000_000})
 		r.NoError(err)
 		r.Equal([4]byte{0xff, 0xff, 0xff, 0xff}, [4]byte(out[:4]))
-		r.Less(uint64(10_000_000)-rem, uint64(50_000), "wrong-length ERC-1271 sig must not burn forwarded gas")
+		r.Less(uint64(10_000_000)-rem.ExecutionGas, uint64(50_000), "wrong-length ERC-1271 sig must not burn forwarded gas")
 	})
 
 	t.Run("attacker_valid_key_mutations_downgrade_bump_and_recovery", func(t *testing.T) {
 		machine, db, rules, fCtx := newTestPQContractEVM(t, true, blockNum)
 		acct := common.BytesToAddress([]byte{0xc5})
 		sponsor := common.BytesToAddress([]byte{0xc6})
-		db.SetCode(acct, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin))
+		db.SetCode(acct, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin), tracing.CodeChangeUnspecified)
 		db.Prepare(rules, sponsor, common.Address{}, &acct, activePrecompiles(rules, fCtx), nil)
 
 		callAs := func(caller common.Address, method string, args ...any) ([]byte, error) {
 			cd, err := accountABI.Pack(method, args...)
 			r.NoError(err)
-			out, _, err := machine.Call(caller, acct, cd, 10_000_000, new(uint256.Int))
+			out, _, err := machine.Call(caller, acct, cd, vm.GasBudget{ExecutionGas: 10_000_000}, new(uint256.Int))
 			return out, err
 		}
 
@@ -755,7 +756,7 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 			byte(vm.PUSH1), 2, byte(vm.EQ),
 			byte(vm.PUSH0), byte(vm.MSTORE),
 			byte(vm.PUSH1), 32, byte(vm.PUSH0), byte(vm.RETURN),
-		})
+		}, tracing.CodeChangeUnspecified)
 
 		// Cannot recover into still-disabled ML-DSA-65 (AlgorithmDisabled)
 		ret, err = callAs(sponsor, "recoverDisabledLattice",
@@ -805,7 +806,7 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 			byte(vm.OR),
 			byte(vm.PUSH0), byte(vm.MSTORE),
 			byte(vm.PUSH1), 32, byte(vm.PUSH0), byte(vm.RETURN),
-		})
+		}, tracing.CodeChangeUnspecified)
 		ret, err = callAs(sponsor, "recoverDisabledLattice",
 			keySpec{AlgID: algMLDSA87, PubKey: ml87PK},
 			keySpec{AlgID: pqcrypto.AlgSLHDSASHA2192s, PubKey: slh2PK},
@@ -820,7 +821,7 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 			byte(vm.PUSH1), 2, byte(vm.MUL), // returns 2 for ML-DSA-65, 0 otherwise
 			byte(vm.PUSH0), byte(vm.MSTORE),
 			byte(vm.PUSH1), 32, byte(vm.PUSH0), byte(vm.RETURN),
-		})
+		}, tracing.CodeChangeUnspecified)
 
 		// Legitimate anchor-only recovery ML-DSA-65+SLH1 -> ML-DSA-87+SLH2 succeeds (nonce 5 -> 6)!
 		_, err = callAs(sponsor, "recoverDisabledLattice",
@@ -844,7 +845,7 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 			byte(vm.PUSH1), 3, byte(vm.EQ),
 			byte(vm.PUSH0), byte(vm.MSTORE),
 			byte(vm.PUSH1), 32, byte(vm.PUSH0), byte(vm.RETURN),
-		})
+		}, tracing.CodeChangeUnspecified)
 		anchorOnlyBHash := pqBundleHash(pqcrypto.AlgSLHDSASHA2192s, slh1PK, 0, nil)
 		dRecAnchor := pqRecoverDigest(chainID, acct, hyb2BHash, anchorOnlyBHash, false, 6, deadline)
 		sCurAnchor2, err := pqcrypto.Sign(pqcrypto.AlgSLHDSASHA2192s, slh2SK, dRecAnchor.Bytes(), []byte("IoTeX-PQ-Recover-v1"))
@@ -867,7 +868,7 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 			byte(vm.OR),
 			byte(vm.PUSH0), byte(vm.MSTORE),
 			byte(vm.PUSH1), 32, byte(vm.PUSH0), byte(vm.RETURN),
-		})
+		}, tracing.CodeChangeUnspecified)
 		_, err = callAs(sponsor, "recoverDisabledLattice",
 			keySpec{AlgID: pqcrypto.AlgSLHDSASHA2192s, PubKey: slh1PK},
 			keySpec{PubKey: []byte{}},
@@ -883,22 +884,22 @@ func TestIoTeXPQAccountNegativeAuthStorageGasAndRecovery(t *testing.T) {
 		// H-1: genesis FeatureCtx derives EnablePQVerifierPrecompile == false -> init fails closed!
 		mPre, dbPre, rPre, fPre := newTestPQContractEVMFromGenesis(t, forkH, forkH-1)
 		r.False(fPre.EnablePQVerifierPrecompile)
-		dbPre.SetCode(acct, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin))
+		dbPre.SetCode(acct, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin), tracing.CodeChangeUnspecified)
 		dbPre.Prepare(rPre, acct, common.Address{}, &acct, activePrecompiles(rPre, fPre), nil)
 		dPre := pqInitDigest(chainID, acct, bHash, false, 0, forkH+10)
 		sPre, err := pqcrypto.Sign(pqcrypto.AlgMLDSA65, ml65SK, dPre.Bytes(), []byte("IoTeX-PQ-Init-v1"))
 		r.NoError(err)
 		cd, err := accountABI.Pack("initializeSingle", pqcrypto.AlgMLDSA65, ml65PK, forkH+10, sPre)
 		r.NoError(err)
-		_, _, err = mPre.Call(acct, acct, cd, 5_000_000, new(uint256.Int))
+		_, _, err = mPre.Call(acct, acct, cd, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 		r.ErrorIs(err, vm.ErrExecutionReverted, "H-1 must fail closed before fork activation")
 
 		// H: genesis FeatureCtx derives EnablePQVerifierPrecompile == true -> init succeeds!
 		mPost, dbPost, rPost, fPost := newTestPQContractEVMFromGenesis(t, forkH, forkH)
 		r.True(fPost.EnablePQVerifierPrecompile)
-		dbPost.SetCode(acct, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin))
+		dbPost.SetCode(acct, pq.MustDecodeHex(pq.IoTeXPQAccountRuntimeBin), tracing.CodeChangeUnspecified)
 		dbPost.Prepare(rPost, acct, common.Address{}, &acct, activePrecompiles(rPost, fPost), nil)
-		_, _, err = mPost.Call(acct, acct, cd, 5_000_000, new(uint256.Int))
+		_, _, err = mPost.Call(acct, acct, cd, vm.GasBudget{ExecutionGas: 5_000_000}, new(uint256.Int))
 		r.NoError(err, "H must succeed at fork activation")
 	})
 }

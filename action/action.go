@@ -19,11 +19,13 @@ import (
 )
 
 const (
-	LegacyTxType     = 0
-	AccessListTxType = 1
-	DynamicFeeTxType = 2
-	BlobTxType       = 3
-	SetCodeTxType    = 4
+	LegacyTxType      = 0
+	AccessListTxType  = 1
+	DynamicFeeTxType  = 2
+	BlobTxType        = 3
+	SetCodeTxType     = 4
+	FrameTxType       = 6
+	MaxFrameTxRawSize = 96 * 1024
 )
 
 type (

@@ -34,7 +34,7 @@ func floorDataGasAPI(t *testing.T, gateHeight uint64, erigon bool) CoreService {
 	cfg := newConfig()
 	cfg.genesis.YapBlockHeight = 1
 	testutil.NormalizeGenesisHeights(&cfg.genesis.Blockchain)
-	cfg.genesis.ToBeEnabledBlockHeight = gateHeight
+	cfg.genesis.AtlanticBlockHeight = gateHeight
 	if erigon {
 		cfg.chain.HistoryIndexPath = t.TempDir()
 	}

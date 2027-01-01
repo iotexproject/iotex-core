@@ -179,6 +179,10 @@ type (
 		// neither the EVM precompile table nor the EIP-2929 warm set, so a call
 		// to it succeeds with empty return data and pays cold-access gas.
 		EnablePQVerifierPrecompile bool
+		// EnableHegotaPQ activates the Hegota PQ account & transaction execution
+		// layer (EIP-8151 restricted ecrecover, EIP-7851 0xef0101 permanent
+		// delegation / SETSELFDELEGATE, and EIP-8141 Type 0x06 FrameTx).
+		EnableHegotaPQ bool
 		// DisablePairingPrecompiles sunsets the BN254 (0x06-0x08, EIP-196/197) and
 		// BLS12-381 (0x0b-0x11, EIP-2537) elliptic curve precompiles (IIP-64). Each
 		// of them that is active stays a warm precompile that always fails, so
@@ -358,7 +362,7 @@ type (
 		// same failed action on the mint and the validation path.
 		//
 		// Needs its own height: the receipt, the gas charged and the nonce are
-		// all consensus data. Gated at ToBeEnabled, which is unscheduled.
+		// all consensus data. Gated at Atlantic.
 		SettleFloorDataGasShortfall bool
 		// UseEffectiveGasPriceInEVM hands the EVM the effective gas price,
 		// min(feeCap, baseFee+tipCap), as the transaction's gas price, so the
@@ -368,14 +372,14 @@ type (
 		// The security deposit, its refund and the receipt keep using the
 		// prices they use today; only the value contracts can observe changes.
 		// That value can steer contract execution, so this needs its own
-		// height. Gated at ToBeEnabled, which is unscheduled.
+		// height. Gated at Atlantic.
 		UseEffectiveGasPriceInEVM bool
 		// CompareFullAuthorizationChainID compares an EIP-7702 authorization's
 		// chain ID with the chain's as full 256-bit values, instead of
 		// comparing only the low 64 bits of the authorization's chain ID.
 		//
 		// Which authorizations apply is consensus data, so this needs its own
-		// height. Gated at ToBeEnabled, which is unscheduled.
+		// height. Gated at Atlantic.
 		CompareFullAuthorizationChainID bool
 	}
 
@@ -532,10 +536,11 @@ func WithFeatureCtx(ctx context.Context) context.Context {
 			AddClaimRewardAddress:                   g.IsUpernavik(height),
 			EnforceLegacyEndorsement:                !g.IsUpernavik(height),
 			EnableDynamicFeeTx:                      g.IsVanuatu(height),
-			EnableBlobTransaction:                   g.IsVanuatu(height) && !g.IsToBeEnabled(height),
-			DisableBlobAndKZG:                       g.IsToBeEnabled(height),
-			EnablePQVerifierPrecompile:              g.IsToBeEnabled(height),
-			DisablePairingPrecompiles:               g.IsToBeEnabled(height),
+			EnableBlobTransaction:                   g.IsVanuatu(height) && !g.IsAtlantic(height),
+			DisableBlobAndKZG:                       g.IsAtlantic(height),
+			EnablePQVerifierPrecompile:              g.IsAtlantic(height),
+			EnableHegotaPQ:                          g.IsAtlantic(height),
+			DisablePairingPrecompiles:               g.IsAtlantic(height),
 			EnableCancunEVM:                         g.IsVanuatu(height),
 			CorrectValidationOrder:                  g.IsVanuatu(height),
 			UnstakedButNotClearSelfStakeAmount:      !g.IsVanuatu(height),
@@ -575,10 +580,10 @@ func WithFeatureCtx(ctx context.Context) context.Context {
 			CorrectStakeMigrationGas:          g.IsZanzibarGamma(height),
 			CheckedBlockGasDeduction:          g.IsZanzibarGamma(height),
 			RevertStakingStateOnFailedReceipt: g.IsZanzibarGamma(height),
-			// Next hardfork, not yet scheduled.
-			SettleFloorDataGasShortfall:     g.IsToBeEnabled(height),
-			UseEffectiveGasPriceInEVM:       g.IsToBeEnabled(height),
-			CompareFullAuthorizationChainID: g.IsToBeEnabled(height),
+			// Atlantic hardfork (v2.6).
+			SettleFloorDataGasShortfall:     g.IsAtlantic(height),
+			UseEffectiveGasPriceInEVM:       g.IsAtlantic(height),
+			CompareFullAuthorizationChainID: g.IsAtlantic(height),
 		},
 	)
 }

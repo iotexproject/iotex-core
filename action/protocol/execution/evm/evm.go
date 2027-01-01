@@ -73,7 +73,7 @@ type inContractTransferRecorder interface {
 }
 
 // MakeTransfer transfers account
-func MakeTransfer(db vm.StateDB, fromHash, toHash common.Address, amount *uint256.Int) {
+func MakeTransfer(db vm.StateDB, fromHash, toHash common.Address, amount *uint256.Int, _ *params.Rules) {
 	db.SubBalance(fromHash, amount, tracing.BalanceChangeUnspecified)
 	db.AddBalance(toHash, amount, tracing.BalanceChangeUnspecified)
 
@@ -108,7 +108,7 @@ type (
 		// evmGasPrice, when set, is the gas price the EVM reports to
 		// contracts in place of txCtx.GasPrice; txCtx.GasPrice still prices
 		// the security deposit and its refund
-		evmGasPrice *big.Int
+		evmGasPrice *uint256.Int
 	}
 
 	stateDB interface {
@@ -117,6 +117,7 @@ type (
 		CommitContracts() error
 		Logs() []*action.Log
 		TransactionLogs() []*action.TransactionLog
+		StateReader() protocol.StateReader
 		clear()
 		Error() error
 	}
@@ -228,21 +229,30 @@ func newParams(
 	if err != nil {
 		return nil, err
 	}
+	gasPriceU256, overflow := uint256.FromBig(execution.GasPrice())
+	if overflow {
+		return nil, errors.New("gas price overflows uint256")
+	}
 	vmTxCtx := vm.TxContext{
 		Origin:   executorAddr,
-		GasPrice: execution.GasPrice(),
+		GasPrice: gasPriceU256,
 	}
-	var evmGasPrice *big.Int
+	var evmGasPrice *uint256.Int
 	if featureCtx.UseEffectiveGasPriceInEVM {
 		// nil before dynamic-fee transactions are enabled, in which case the
 		// gas price is the price the sender pays
-		evmGasPrice = protocol.EffectiveGasPrice(ctx, execution)
+		if eff := protocol.EffectiveGasPrice(ctx, execution); eff != nil {
+			var effOverflow bool
+			evmGasPrice, effOverflow = uint256.FromBig(eff)
+			if effOverflow {
+				return nil, errors.New("effective gas price overflows uint256")
+			}
+		}
 	}
 	// enable BLOBHASH opcode; after the blob sunset no tx carries blobs, so
 	// BLOBHASH reads zero even for one a simulation is handed
 	if g.IsVanuatu(blkCtx.BlockHeight) && !featureCtx.DisableBlobAndKZG {
 		vmTxCtx.BlobHashes = execution.BlobHashes()
-		vmTxCtx.BlobFeeCap = execution.BlobGasFeeCap()
 	}
 	return &Params{
 		context,
@@ -269,7 +279,7 @@ func newParams(
 func (ps *Params) evmTxContext() vm.TxContext {
 	txCtx := ps.txCtx
 	if ps.evmGasPrice != nil {
-		txCtx.GasPrice = new(big.Int).Set(ps.evmGasPrice)
+		txCtx.GasPrice = ps.evmGasPrice.Clone()
 	}
 	return txCtx
 }
@@ -288,7 +298,7 @@ func securityDeposit(ps *Params, stateDB vm.StateDB, gasLimit uint64) error {
 	if gasLimit < ps.gas {
 		return action.ErrGasLimit
 	}
-	gasConsumed := uint256.MustFromBig(new(big.Int).Mul(new(big.Int).SetUint64(ps.gas), ps.txCtx.GasPrice))
+	gasConsumed := uint256.MustFromBig(new(big.Int).Mul(new(big.Int).SetUint64(ps.gas), ps.txCtx.GasPrice.ToBig()))
 	if stateDB.GetBalance(ps.txCtx.Origin).Cmp(gasConsumed) < 0 {
 		return action.ErrInsufficientFunds
 	}
@@ -315,7 +325,7 @@ func DeploySystemContracts(ctx context.Context, sm protocol.StateManager,
 		addr := common.BytesToAddress(addrs[i].Bytes())
 		stateDB.CreateAccount(addr)
 		stateDB.CreateContract(addr)
-		stateDB.SetCode(addr, codes[i])
+		stateDB.SetCode(addr, codes[i], tracing.CodeChangeContractCreation)
 		stateDB.SetNonce(addr, stateDB.GetNonce(addr)+1, tracing.NonceChangeContractCreator)
 	}
 	return stateDB.CommitContracts()
@@ -339,6 +349,10 @@ var ErrKZGPrecompileDisabled = errors.New("KZG point evaluation precompile is di
 // value does not change the gas charged, but it keeps the out-of-gas boundary
 // and tracer gas events identical to a failed call before the fork.
 type disabledKZGPrecompile struct{}
+
+func (disabledKZGPrecompile) Name() string {
+	return "DISABLED_KZG"
+}
 
 func (disabledKZGPrecompile) RequiredGas([]byte) uint64 {
 	return params.BlobTxPointEvaluationPrecompileGas
@@ -436,11 +450,12 @@ func HandleSystemContractCall(ctx context.Context, sm protocol.StateManager, exe
 	evm.SetTxContext(params.evmTxContext())
 	setPrecompiles(evm, params.featureCtx)
 	stateDB.AddAddressToAccessList(*params.contract)
-	output, _, err := evm.Call(params.txCtx.Origin, *params.contract, params.data, params.gas, uint256.MustFromBig(params.amount))
+	output, _, err := evm.Call(params.txCtx.Origin, *params.contract, params.data, vm.GasBudget{ExecutionGas: params.gas}, uint256.MustFromBig(params.amount))
 	if err != nil {
 		return nil, errors.Wrapf(err, "failed to call system contract %s", params.contract.String())
 	}
-	stateDB.Finalise(true)
+	rules := params.chainConfig.Rules(params.context.BlockNumber, params.genesis.IsSumatra(params.blkCtx.BlockHeight), params.context.Time)
+	stateDB.Finalise(rules)
 	if err := stateDB.CommitContracts(); err != nil {
 		return nil, errors.Wrap(err, "failed to commit contracts to underlying db")
 	}
@@ -484,10 +499,10 @@ func ExecuteContract(
 	)
 	if ps.featureCtx.FixDoubleChargeGas {
 		// Refund all deposit and, actual gas fee will be subtracted when depositing gas fee to the rewarding protocol
-		stateDB.AddBalance(ps.txCtx.Origin, uint256.MustFromBig(big.NewInt(0).Mul(big.NewInt(0).SetUint64(depositGas), ps.txCtx.GasPrice)), tracing.BalanceChangeUnspecified)
+		stateDB.AddBalance(ps.txCtx.Origin, uint256.MustFromBig(big.NewInt(0).Mul(big.NewInt(0).SetUint64(depositGas), ps.txCtx.GasPrice.ToBig())), tracing.BalanceChangeUnspecified)
 	} else {
 		if remainingGas > 0 {
-			remainingValue := new(big.Int).Mul(new(big.Int).SetUint64(remainingGas), ps.txCtx.GasPrice)
+			remainingValue := new(big.Int).Mul(new(big.Int).SetUint64(remainingGas), ps.txCtx.GasPrice.ToBig())
 			stateDB.AddBalance(ps.txCtx.Origin, uint256.MustFromBig(remainingValue), tracing.BalanceChangeUnspecified)
 		}
 		if consumedGas > 0 {
@@ -495,7 +510,7 @@ func ExecuteContract(
 				Type:      iotextypes.TransactionLogType_GAS_FEE,
 				Sender:    ps.actionCtx.Caller.String(),
 				Recipient: "", // burned
-				Amount:    new(big.Int).Mul(new(big.Int).SetUint64(consumedGas), ps.txCtx.GasPrice),
+				Amount:    new(big.Int).Mul(new(big.Int).SetUint64(consumedGas), ps.txCtx.GasPrice.ToBig()),
 			}
 		}
 	}
@@ -738,6 +753,9 @@ func prepareStateDBAdapter(ctx context.Context, sm protocol.StateManager) (*Stat
 	if featureCtx.CorrectPrestateForAbsentKeys {
 		opts = append(opts, CorrectPrestateForAbsentKeysOption())
 	}
+	if featureCtx.EnableHegotaPQ {
+		opts = append(opts, EnableHegotaPQOption())
+	}
 	return NewStateDBAdapter(
 		sm,
 		blkCtx.BlockHeight,
@@ -790,6 +808,17 @@ func getChainConfig(g genesis.Blockchain, height uint64, id uint32, getBlockTime
 		pragueTimestamp := (uint64)(pragueTime.Unix())
 		chainConfig.PragueTime = &pragueTimestamp
 	}
+	// enable Bogota (Atlantic Hegota PQ: EIP-8151, EIP-7851, EIP-8141) at AtlanticBlockHeight
+	// once Shanghai (Sumatra), Cancun (Vanuatu), and Prague (Yap) are active.
+	if sumatraTime != nil && cancunTime != nil && pragueTime != nil && g.IsAtlantic(height) {
+		bogotaTime, err := getBlockTime(g.AtlanticBlockHeight)
+		if err != nil {
+			return nil, err
+		} else if bogotaTime != nil {
+			bogotaTimestamp := (uint64)(bogotaTime.Unix())
+			chainConfig.BogotaTime = &bogotaTimestamp
+		}
+	}
 	return &chainConfig, nil
 }
 
@@ -833,12 +862,8 @@ func traceFloorDataGasShortfall(ctx context.Context, evm *vm.EVM, stateDB stateD
 		typ = vm.CREATE
 		to = crypto.CreateAddress(origin, stateDB.GetNonce(origin))
 	}
-	if t.OnEnter != nil {
-		t.OnEnter(0, byte(typ), origin, to, evmParams.data, gas, evmParams.amount)
-	}
-	if t.OnExit != nil {
-		t.OnExit(0, nil, gas, vm.ErrOutOfGas, true)
-	}
+	t.EmitEnter(0, byte(typ), origin, to, evmParams.data, tracing.Gas{Execution: gas}, evmParams.amount)
+	t.EmitExit(0, nil, tracing.Gas{Execution: gas}, tracing.Gas{}, vm.ErrOutOfGas, true)
 }
 
 // Error in executeInEVM is a consensus issue
@@ -868,6 +893,10 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 		accessList   types.AccessList
 		floorDataGas uint64
 	)
+	precompiles := activePrecompiles(rules, evmParams.featureCtx)
+	if evmParams.featureCtx.EnableHegotaPQ {
+		evmParams.context.CanSetDelegation = buildCanSetDelegationHook(ctx, stateDB.StateReader(), evmParams, precompiles)
+	}
 	evm := vm.NewEVM(evmParams.context, stateDB, chainConfig, evmParams.evmConfig)
 	evm.SetTxContext(evmParams.evmTxContext())
 	// bound the scrypt precompile on API simulations and on blocks this node
@@ -889,8 +918,8 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 		accessList = evmParams.accessList
 	}
 	traceGasChange := func(old, new uint64, reason tracing.GasChangeReason) {
-		if t := evm.Config.Tracer; t != nil && t.OnGasChange != nil {
-			t.OnGasChange(old, new, reason)
+		if t := evm.Config.Tracer; t != nil && t.HasGasHook() {
+			t.EmitGasChange(tracing.Gas{Execution: old}, tracing.Gas{Execution: new}, reason)
 		}
 	}
 	intriGas, err := intrinsicGas(uint64(len(evmParams.data)), accessList, evmParams.authList)
@@ -940,7 +969,9 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 		// create contract
 		var evmContractAddress common.Address
 		var createRet []byte
-		createRet, evmContractAddress, remainingGas, evmErr = evm.Create(executor, evmParams.data, remainingGas, amount)
+		var remBudget vm.GasBudget
+		createRet, evmContractAddress, remBudget, evmErr = evm.Create(executor, evmParams.data, vm.GasBudget{ExecutionGas: remainingGas}, amount)
+		remainingGas = remBudget.ExecutionGas
 		log.T(ctx).Debug("evm Create.", log.Hex("addrHash", evmContractAddress[:]))
 		if evmErr == nil {
 			if contractAddress, err := address.FromBytes(evmContractAddress.Bytes()); err == nil {
@@ -968,12 +999,19 @@ func executeInEVM(ctx context.Context, evmParams *Params, stateDB stateDB) ([]by
 		// the account was deployed during this transaction. To handle correctly,
 		// simply wait until the final state of delegations is determined before
 		// performing the resolution and warming.
-		if addr, ok := types.ParseDelegation(stateDB.GetCode(*evmParams.contract)); ok {
+		if addr, ok := types.ParseDelegationForFork(stateDB.GetCode(*evmParams.contract), rules.IsBogota); ok {
 			stateDB.AddAddressToAccessList(addr)
 		}
 
 		// process contract
-		ret, remainingGas, evmErr = evm.Call(executor, *evmParams.contract, evmParams.data, remainingGas, amount)
+		var remBudget vm.GasBudget
+		ret, remBudget, evmErr = evm.Call(executor, *evmParams.contract, evmParams.data, vm.GasBudget{ExecutionGas: remainingGas}, amount)
+		remainingGas = remBudget.ExecutionGas
+	}
+	if evmErr == nil && rules.IsBogota {
+		if pds, ok := stateDB.(vm.PendingDelegationStateDB); ok {
+			pds.ApplyPendingDelegations()
+		}
 	}
 	if scrypt.failsExecution() {
 		// in mint this producer leaves the action out of its block (other
@@ -1290,12 +1328,12 @@ func applyAuthorization(evm *vm.EVM, sdb stateDB, auth *types.SetCodeAuthorizati
 	sdb.SetNonce(authority, auth.Nonce+1, tracing.NonceChangeAuthorization)
 	if auth.Address == (common.Address{}) {
 		// Delegation to zero address means clear.
-		sdb.SetCode(authority, nil)
+		sdb.SetCode(authority, nil, tracing.CodeChangeAuthorizationClear)
 		return nil
 	}
 
 	// Otherwise install delegation to auth.Address.
-	sdb.SetCode(authority, types.AddressToDelegation(auth.Address))
+	sdb.SetCode(authority, types.AddressToDelegation(auth.Address), tracing.CodeChangeAuthorization)
 
 	return nil
 }

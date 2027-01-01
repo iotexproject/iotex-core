@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-core/v2/db/trie"
 	"github.com/stretchr/testify/require"
@@ -33,7 +34,7 @@ func TestRevertSnapshotFastNested(t *testing.T) {
 			key := common.Hash{1}
 			for _, addr := range []common.Address{a, b, untouched} {
 				s.SetState(addr, key, common.Hash{10})
-				s.SetCode(addr, []byte{10})
+				s.SetCode(addr, []byte{10}, tracing.CodeChangeUnspecified)
 			}
 			outer := s.Snapshot()
 			roots := make(map[common.Address]hash.Hash256)
@@ -44,13 +45,13 @@ func TestRevertSnapshotFastNested(t *testing.T) {
 			counter := &revertCountingTrie{Trie: clean.(*contract).trie}
 			clean.(*contract).trie = counter
 			s.SetState(a, key, common.Hash{20})
-			s.SetCode(a, []byte{20})
+			s.SetCode(a, []byte{20}, tracing.CodeChangeUnspecified)
 			inner := s.Snapshot()
 			innerRoot := s.cachedContract[a].SelfState().Root
 			s.SetState(a, key, common.Hash{30})
-			s.SetCode(a, []byte{30})
+			s.SetCode(a, []byte{30}, tracing.CodeChangeUnspecified)
 			s.SetState(b, key, common.Hash{30})
-			s.SetCode(b, []byte{30})
+			s.SetCode(b, []byte{30}, tracing.CodeChangeUnspecified)
 			s.SetState(added, key, common.Hash{40})
 			s.RevertToSnapshot(inner)
 			require.NotContains(t, s.cachedContract, added)
@@ -100,7 +101,7 @@ func TestRevertSnapshotFastScale(t *testing.T) {
 				for i := range addrs {
 					binary.BigEndian.PutUint64(addrs[i][12:], uint64(i+1))
 					s.SetState(addrs[i], key, initial)
-					s.SetCode(addrs[i], []byte{2})
+					s.SetCode(addrs[i], []byte{2}, tracing.CodeChangeUnspecified)
 					c := s.cachedContract[addrs[i]].(*contract)
 					counters[i] = &revertCountingTrie{Trie: c.trie}
 					c.trie = counters[i]
@@ -117,7 +118,7 @@ func TestRevertSnapshotFastScale(t *testing.T) {
 					sn := s.Snapshot()
 					if mutations != 0 {
 						s.SetState(addrs[0], key, common.Hash{3})
-						s.SetCode(addrs[0], []byte{3})
+						s.SetCode(addrs[0], []byte{3}, tracing.CodeChangeUnspecified)
 					}
 					start := time.Now()
 					s.RevertToSnapshot(sn)

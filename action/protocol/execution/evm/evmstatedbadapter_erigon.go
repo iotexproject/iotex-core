@@ -2,6 +2,8 @@ package evm
 
 import (
 	"context"
+	"math/big"
+	"sort"
 	"time"
 
 	erigonchain "github.com/erigontech/erigon-lib/chain"
@@ -25,11 +27,23 @@ import (
 
 var _ vm.StateDB = (*ErigonStateDBAdapter)(nil)
 
+type incarnationChange struct {
+	addr libcommon.Address
+	prev uint64
+}
+
+type incarnationSnap struct {
+	id         int
+	journalLen int
+}
+
 // ErigonStateDBAdapter is an adapter for persisted both in erigon intra block state and statedb
 // reads are based on statedb
 type ErigonStateDBAdapter struct {
 	*StateDBAdapter
-	intra *erigonstate.IntraBlockState
+	intra              *erigonstate.IntraBlockState
+	incarnationJournal []incarnationChange
+	incarnationSnaps   []incarnationSnap
 }
 
 // ErigonStateDBAdapterDryrun is an adapter for simulation
@@ -45,10 +59,28 @@ func NewErigonStateDBAdapter(adapter *StateDBAdapter,
 	adapter.newContract = func(addr hash.Hash160, account *state.Account) (Contract, error) {
 		return newContractAdapter(addr, account, adapter.sm, intra, adapter.asyncContractTrie, adapter.correctPrestateForAbsentKeys)
 	}
-	return &ErigonStateDBAdapter{
+	a := &ErigonStateDBAdapter{
 		StateDBAdapter: adapter,
 		intra:          intra,
 	}
+	// Post-Atlantic (EnableHegotaPQ), bump Erigon incarnation 0 -> 1 before
+	// writing non-empty code on an in-place upgraded EOA so archive PlainState
+	// readers preserve delegated code and storage, and journal the change so
+	// RevertToSnapshot restores incarnation alongside code and storage.
+	adapter.onSetCode = func(evmAddr common.Address, code []byte) {
+		if !adapter.enableHegotaPQ || len(code) == 0 {
+			return
+		}
+		addr := libcommon.Address(evmAddr)
+		if systemcontracts.IsSystemContractAddress(addr) {
+			return
+		}
+		if prev := intra.GetIncarnation(addr); prev == 0 {
+			a.incarnationJournal = append(a.incarnationJournal, incarnationChange{addr: addr, prev: prev})
+			intra.SetIncarnation(addr, 1)
+		}
+	}
+	return a
 }
 
 // NewErigonStateDBAdapterDryrun creates a new ErigonStateDBAdapterDryrun
@@ -77,8 +109,8 @@ func (s *ErigonStateDBAdapter) AddBalance(evmAddr common.Address, v *uint256.Int
 }
 
 // SetCode set the code of the given address
-func (s *ErigonStateDBAdapter) SetCode(evmAddr common.Address, c []byte) []byte {
-	return s.StateDBAdapter.SetCode(evmAddr, c)
+func (s *ErigonStateDBAdapter) SetCode(evmAddr common.Address, c []byte, r tracing.CodeChangeReason) []byte {
+	return s.StateDBAdapter.SetCode(evmAddr, c, r)
 	// code updates for erigon will be done by Contract
 }
 
@@ -96,13 +128,54 @@ func (s *ErigonStateDBAdapter) CommitContracts() error {
 // RevertToSnapshot reverts the state database to the given snapshot
 func (s *ErigonStateDBAdapter) RevertToSnapshot(sn int) {
 	s.StateDBAdapter.RevertToSnapshot(sn)
-	// revert for erigon will be done in statedb
+	n := len(s.incarnationSnaps)
+	if n == 0 {
+		return
+	}
+	idx := n - 1
+	if s.incarnationSnaps[idx].id != sn {
+		idx = sort.Search(n, func(i int) bool {
+			return s.incarnationSnaps[i].id >= sn
+		})
+		if idx >= n || s.incarnationSnaps[idx].id != sn {
+			return
+		}
+	}
+	target := s.incarnationSnaps[idx].journalLen
+	for i := len(s.incarnationJournal) - 1; i >= target; i-- {
+		ch := s.incarnationJournal[i]
+		s.intra.SetIncarnation(ch.addr, ch.prev)
+	}
+	s.incarnationJournal = s.incarnationJournal[:target]
+	if s.fixRevertSnapshot {
+		s.incarnationSnaps = s.incarnationSnaps[:idx+1]
+	} else {
+		s.incarnationSnaps = s.incarnationSnaps[:idx]
+	}
+}
+
+func (s *ErigonStateDBAdapter) clear() {
+	s.StateDBAdapter.clear()
+	s.incarnationJournal = nil
+	s.incarnationSnaps = nil
 }
 
 // Snapshot creates a snapshot of the state database
 func (s *ErigonStateDBAdapter) Snapshot() int {
-	return s.StateDBAdapter.Snapshot()
-	// snapshot for erigon will be done in statedb
+	sn := s.StateDBAdapter.Snapshot()
+	if !s.enableHegotaPQ {
+		return sn
+	}
+	jLen := len(s.incarnationJournal)
+	if n := len(s.incarnationSnaps); n > 0 && s.incarnationSnaps[n-1].id == sn {
+		s.incarnationSnaps[n-1].journalLen = jLen
+		return sn
+	}
+	s.incarnationSnaps = append(s.incarnationSnaps, incarnationSnap{
+		id:         sn,
+		journalLen: jLen,
+	})
+	return sn
 }
 
 // AddLog adds a log to the state database
@@ -144,21 +217,11 @@ func (s *ErigonStateDBAdapter) SubRefund(r uint64) {
 }
 
 // SelfDestruct marks the given address for self-destruction
-func (s *ErigonStateDBAdapter) SelfDestruct(evmAddr common.Address) uint256.Int {
-	prev := s.StateDBAdapter.SelfDestruct(evmAddr)
+func (s *ErigonStateDBAdapter) SelfDestruct(evmAddr common.Address) {
+	s.StateDBAdapter.SelfDestruct(evmAddr)
 	if !systemcontracts.IsSystemContractAddress(libcommon.Address(evmAddr)) {
 		s.intra.Selfdestruct(libcommon.Address(evmAddr))
 	}
-	return prev
-}
-
-// SelfDestruct6780 marks the given address for self-destruction
-func (s *ErigonStateDBAdapter) SelfDestruct6780(evmAddr common.Address) (uint256.Int, bool) {
-	prev, ok := s.StateDBAdapter.SelfDestruct6780(evmAddr)
-	if !systemcontracts.IsSystemContractAddress(libcommon.Address(evmAddr)) {
-		s.intra.Selfdestruct6780(libcommon.Address(evmAddr))
-	}
-	return prev, ok
 }
 
 // AddAddressToAccessList adds the given address to the access list
@@ -227,9 +290,9 @@ func (stateDB *ErigonStateDBAdapterDryrun) GetCodeHash(evmAddr common.Address) c
 }
 
 // NewErigonRules creates a new Erigon rules
-func NewErigonRules(rules *params.Rules) *erigonchain.Rules {
+func NewErigonRules(chainID *big.Int, rules *params.Rules) *erigonchain.Rules {
 	return &erigonchain.Rules{
-		ChainID:            rules.ChainID,
+		ChainID:            chainID,
 		IsHomestead:        rules.IsHomestead,
 		IsTangerineWhistle: rules.IsByzantium,
 		IsSpuriousDragon:   rules.IsByzantium,

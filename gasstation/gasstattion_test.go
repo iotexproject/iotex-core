@@ -446,7 +446,7 @@ func TestSuggestGasPriceReceiptsAndRange(t *testing.T) {
 func TestFeeHistoryBlobSunset(t *testing.T) {
 	g := genesis.TestDefault()
 	g.VanuatuBlockHeight = 2
-	g.ToBeEnabledBlockHeight = 6
+	g.AtlanticBlockHeight = 6
 	for _, tip := range []uint64{4, 5} {
 		t.Run(fmt.Sprint(tip), func(t *testing.T) {
 			ctrl := gomock.NewController(t)

@@ -108,7 +108,7 @@ func TestEIP4844Params(t *testing.T) {
 func TestCalcExcessBlobGasForHeight(t *testing.T) {
 	g := genesis.TestDefault()
 	g.VanuatuBlockHeight = 2
-	g.ToBeEnabledBlockHeight = 6
+	g.AtlanticBlockHeight = 6
 	for _, height := range []uint64{1, 5, 6} {
 		ctx := WithFeatureCtx(WithBlockCtx(genesis.WithGenesisContext(context.Background(), g), BlockCtx{BlockHeight: height}))
 		f := MustGetFeatureCtx(ctx)

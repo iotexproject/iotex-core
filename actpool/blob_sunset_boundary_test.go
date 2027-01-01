@@ -29,7 +29,7 @@ func TestBlobTxSunsetInFlightAdmission(t *testing.T) {
 	sender, otherSender := sk.PublicKey().Address().String(), other.PublicKey().Address().String()
 
 	// the tip is at fork-2, so admission validates against fork-1
-	r.Equal(c.g.ToBeEnabledBlockHeight-1, c.height+1)
+	r.Equal(c.g.AtlanticBlockHeight-1, c.height+1)
 	staleCtx := ap.context(context.Background())
 	handle := func(ctx context.Context, act *action.SealedEnvelope) error {
 		return ap.worker[ap.allocatedWorker(act.SenderAddress())].Handle(workerJob{ctx: ctx, act: act})
@@ -94,8 +94,8 @@ func TestBlobTxSunsetGetActionByHashFromStore(t *testing.T) {
 		height uint64 // the next block is height+1
 		served bool
 	}{
-		{"fork-1", c.g.ToBeEnabledBlockHeight - 2, true},
-		{"fork", c.g.ToBeEnabledBlockHeight - 1, false},
+		{"fork-1", c.g.AtlanticBlockHeight - 2, true},
+		{"fork", c.g.AtlanticBlockHeight - 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c.height = tc.height

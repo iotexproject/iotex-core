@@ -40,7 +40,7 @@ func TestTraceMigrateStakeFloorDataGas(t *testing.T) {
 	cfg.Genesis.ZanzibarBetaBlockHeight = 1
 	cfg.Genesis.ZanzibarGammaBlockHeight = 1
 	const gate = 4
-	cfg.Genesis.ToBeEnabledBlockHeight = gate
+	cfg.Genesis.AtlanticBlockHeight = gate
 	const owner, staker = 19, 18
 	for _, k := range []int{owner, staker} {
 		cfg.Genesis.InitBalanceMap[identityset.Address(k).String()] = unit.ConvertIotxToRau(100000000).String()

@@ -283,10 +283,21 @@ func (ep *eventProcessor) handleDonatedEvent(ctx context.Context, event *abiutil
 	return ep.handler.PutBucket(ctx, ep.contractAddr, tokenIDParam.Uint64(), b)
 }
 
+func shouldProcessReceipt(ctx context.Context, receipt *action.Receipt) bool {
+	if receipt.Status == uint64(iotextypes.ReceiptStatus_Success) {
+		return true
+	}
+	if len(receipt.FrameReceipts) == 0 {
+		return false
+	}
+	fCtx, ok := protocol.GetFeatureCtx(ctx)
+	return ok && fCtx.EnableHegotaPQ
+}
+
 func (ep *eventProcessor) ProcessReceipts(ctx context.Context, receipts ...*action.Receipt) error {
 	expectedContractAddr := ep.contractAddr.String()
 	for _, receipt := range receipts {
-		if receipt.Status != uint64(iotextypes.ReceiptStatus_Success) {
+		if !shouldProcessReceipt(ctx, receipt) {
 			continue
 		}
 		for _, log := range receipt.Logs() {

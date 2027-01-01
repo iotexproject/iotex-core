@@ -29,6 +29,7 @@ const (
 	createdAccountMutation
 	preimageMutation
 	contractMutation
+	pendingDelegationMutation
 )
 
 type mutation struct {
@@ -42,6 +43,14 @@ type mutation struct {
 	transient, addressAdded, slotAdded, hadAddress, hadKey bool
 }
 
+func pendingDelegationChange(addr, before, after common.Address) mutation {
+	return mutation{
+		kind:   pendingDelegationMutation,
+		addr:   addr,
+		before: common.BytesToHash(before.Bytes()),
+		after:  common.BytesToHash(after.Bytes()),
+	}
+}
 func storageChange(addr common.Address, key, before, after common.Hash) mutation {
 	return mutation{addr: addr, key: key, before: before, after: after, transient: true}
 }
@@ -84,6 +93,13 @@ func (m *mutation) apply(s *StateDBAdapter, undo bool) {
 		} else {
 			s.preimages[m.key] = m.preimage
 		}
+		return
+	case pendingDelegationMutation:
+		target := common.BytesToAddress(m.after.Bytes())
+		if undo {
+			target = common.BytesToAddress(m.before.Bytes())
+		}
+		s.setPendingDelegationRaw(m.addr, target)
 		return
 	case selfDestructMutation, createdAccountMutation:
 		accounts := s.selfDestructed

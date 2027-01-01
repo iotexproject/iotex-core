@@ -398,3 +398,50 @@ func TestHandleTellSharesSingleAndBatchActionBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestHandleBroadcastEmptyPubkeyPerPeerRateLimit(t *testing.T) {
+	verifier := func(msg proto.Message) (string, error) {
+		act, ok := msg.(*iotextypes.Action)
+		if !ok {
+			return "", nil
+		}
+		if len(act.GetCore().GetTxContainer().GetRaw()) == 0 {
+			return "", fmt.Errorf("invalid empty action")
+		}
+		// Empty key mirrors FrameTx: sender is unauthenticated at pubsub ingress,
+		// so rate limiting must charge the authenticated publisher peer, never
+		// the claimed victim sender.
+		return "", nil
+	}
+	dp, err := NewDispatcher(DefaultConfig, verifier)
+	require.NoError(t, err)
+	d := dp.(*IotxDispatcher)
+	d.ratelimiter = NewRateLimiter(10, 0, 1)
+	sub := &counterSubscriber{}
+	d.AddSubscriber(defaultChainID, sub)
+	ctx := context.Background()
+	require.NoError(t, d.Start(ctx))
+	defer func() { require.NoError(t, d.Stop(ctx)) }()
+
+	spoofClaimingVictim := &iotextypes.Action{
+		Encoding: iotextypes.Encoding_TX_CONTAINER,
+		Core:     &iotextypes.ActionCore{Action: &iotextypes.ActionCore_TxContainer{TxContainer: &iotextypes.TxContainer{Raw: []byte("victim-sender")}}},
+	}
+	badAct := &iotextypes.Action{}
+
+	// Malicious peer floods impersonations claiming victim-sender and exhausts its own peer bucket.
+	ignore, err := d.ValidatePeerMessage("malicious-peer", spoofClaimingVictim)
+	require.NoError(t, err)
+	require.False(t, ignore)
+	d.HandleBroadcast(ctx, defaultChainID, "malicious-peer", &iotextypes.Actions{Actions: []*iotextypes.Action{spoofClaimingVictim, spoofClaimingVictim, badAct}})
+	ignore, err = d.ValidatePeerMessage("malicious-peer", spoofClaimingVictim)
+	require.NoError(t, err)
+	require.True(t, ignore, "malicious peer budget must now be exhausted")
+
+	// Honest peer relaying the legitimate tx for the same victim-sender is completely unaffected.
+	ignore, err = d.ValidatePeerMessage("honest-peer", spoofClaimingVictim)
+	require.NoError(t, err)
+	require.False(t, ignore, "malicious peer impersonation must not exhaust honest peer budget")
+	d.HandleBroadcast(ctx, defaultChainID, "honest-peer", spoofClaimingVictim)
+	require.Eventually(t, func() bool { return sub.action.Load() == 2 }, time.Second, time.Millisecond)
+}

@@ -171,7 +171,7 @@ func TestActionProtoAndGenericValidator(t *testing.T) {
 func TestBlobTxSunsetValidator(t *testing.T) {
 	g := genesis.TestDefault()
 	g.VanuatuBlockHeight = 2
-	g.ToBeEnabledBlockHeight = 6
+	g.AtlanticBlockHeight = 6
 	v := NewGenericValidator(nil, func(context.Context, StateReader, address.Address) (*state.Account, error) {
 		acc, err := state.NewAccount()
 		if err == nil {

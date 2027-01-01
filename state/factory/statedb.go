@@ -63,6 +63,12 @@ type (
 		// noMintHoldBack is set once at construction, see
 		// DisableMintGasDebitRiskCheckOption
 		noMintHoldBack bool
+		// lateFramePassSeed, when set, replaces the random seed of the late
+		// FrameTx mint pass; tests use it to fix the order
+		lateFramePassSeed func() [32]byte
+		// blockInterval is the height-dependent consensus block interval, see
+		// BlockIntervalStateDBOption
+		blockInterval func(uint64) time.Duration
 	}
 )
 
@@ -108,6 +114,18 @@ func DisableMintGasDebitRiskCheckOption() StateDBOption {
 // action pool refuses the latter at admission only when it does.
 func (sdb *stateDB) MintGasDebitRiskCheckEnabled() bool {
 	return !sdb.noMintHoldBack
+}
+
+// BlockIntervalStateDBOption sets the height-dependent consensus block
+// interval. Block building uses it to tell a block produced after a skipped
+// slot, so FrameTx failures that only depend on the block time are not
+// blamed on the sender or payer. It must be the same interval FrameTx
+// admission uses.
+func BlockIntervalStateDBOption(blockInterval func(uint64) time.Duration) StateDBOption {
+	return func(sdb *stateDB, cfg *Config) error {
+		sdb.blockInterval = blockInterval
+		return nil
+	}
 }
 
 // DisableWorkingSetCacheOption disable workingset cache
@@ -264,6 +282,18 @@ func (sdb *stateDB) Height() (uint64, error) {
 	sdb.mutex.RLock()
 	defer sdb.mutex.RUnlock()
 	return sdb.currentChainHeight, nil
+}
+
+// TryFrameTxStateHeight samples the local committed state for FrameTx
+// application. A busy factory is retryable. This observation never waits for
+// commit or holds the state lock across pool work.
+func (sdb *stateDB) TryFrameTxStateHeight() (uint64, bool) {
+	if !sdb.mutex.TryRLock() {
+		return 0, false
+	}
+	height := sdb.currentChainHeight
+	sdb.mutex.RUnlock()
+	return height, true
 }
 
 func (sdb *stateDB) AddDependency(indexer blockdao.BlockIndexer) {
@@ -462,6 +492,8 @@ func (sdb *stateDB) Mint(
 		}
 	}()
 	ws.noMintHoldBack = sdb.noMintHoldBack
+	ws.lateFramePassSeed = sdb.lateFramePassSeed
+	ws.blockInterval = sdb.blockInterval
 	sign := func(elp action.Envelope) (*action.SealedEnvelope, error) {
 		return action.Sign(elp, pk)
 	}

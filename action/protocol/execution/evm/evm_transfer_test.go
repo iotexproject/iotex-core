@@ -76,7 +76,7 @@ func TestMakeTransferRecordsTransferLog(t *testing.T) {
 	stateDB.AddBalance(_addr1, uint256.NewInt(1000), tracing.BalanceChangeUnspecified)
 	require.Zero(len(stateDB.TransactionLogs()))
 
-	MakeTransfer(stateDB, _addr1, _c1, uint256.NewInt(300))
+	MakeTransfer(stateDB, _addr1, _c1, uint256.NewInt(300), nil)
 
 	// balances moved by exactly the transferred amount
 	require.Equal(uint256.NewInt(700), stateDB.GetBalance(_addr1))
@@ -96,7 +96,7 @@ func TestMakeTransferRecordsTransferLog(t *testing.T) {
 	require.Zero(len(stateDB.Logs()))
 
 	// a second transfer appends a second tx-log (they accumulate, not overwrite)
-	MakeTransfer(stateDB, _addr1, _c2, uint256.NewInt(100))
+	MakeTransfer(stateDB, _addr1, _c2, uint256.NewInt(100), nil)
 	txLogs = stateDB.TransactionLogs()
 	require.Len(txLogs, 2)
 	require.Equal(uint256.NewInt(600), stateDB.GetBalance(_addr1))
@@ -121,7 +121,7 @@ func TestMakeTransferZeroAmount(t *testing.T) {
 
 	stateDB.AddBalance(_addr1, uint256.NewInt(1000), tracing.BalanceChangeUnspecified)
 
-	MakeTransfer(stateDB, _addr1, _c1, uint256.NewInt(0))
+	MakeTransfer(stateDB, _addr1, _c1, uint256.NewInt(0), nil)
 
 	require.Equal(uint256.NewInt(1000), stateDB.GetBalance(_addr1))
 	require.Equal(uint256.NewInt(0), stateDB.GetBalance(_c1))
@@ -137,7 +137,7 @@ func TestSecurityDeposit(t *testing.T) {
 	origin := common.BytesToAddress(_addr1[:])
 	newParamsFor := func(gas uint64, gasPrice *big.Int) *Params {
 		return &Params{
-			txCtx: vm.TxContext{Origin: origin, GasPrice: gasPrice},
+			txCtx: vm.TxContext{Origin: origin, GasPrice: uint256.MustFromBig(gasPrice)},
 			nonce: 1,
 			gas:   gas,
 		}

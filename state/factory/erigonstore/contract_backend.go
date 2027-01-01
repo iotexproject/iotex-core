@@ -29,7 +29,11 @@ import (
 )
 
 // kzgPrecompileAddr is the EIP-4844 point evaluation precompile.
-var kzgPrecompileAddr = common.BytesToAddress([]byte{0x0a})
+var (
+	kzgPrecompileAddr           = common.BytesToAddress([]byte{0x0a})
+	isKZGPrecompileAtHeight     = iotexevm.IsKZGPrecompileAtHeight
+	isPairingPrecompileAtHeight = iotexevm.IsPairingPrecompileAtHeight
+)
 
 type (
 	contractBackend struct {
@@ -89,10 +93,10 @@ func (backend *contractBackend) checkPrecompileSunsets(callMsg *ethereum.CallMsg
 // bytecode are not blocked here. This is safe today because this backend only
 // targets fixed IoTeX system contracts, and none of them call 0x0a.
 func (backend *contractBackend) checkKZGSunset(callMsg *ethereum.CallMsg) error {
-	if callMsg.To == nil || !backend.g.IsToBeEnabled(backend.height) || *callMsg.To != kzgPrecompileAddr {
+	if callMsg.To == nil || !backend.g.IsAtlantic(backend.height) || *callMsg.To != kzgPrecompileAddr {
 		return nil
 	}
-	active, err := iotexevm.IsKZGPrecompileAtHeight(*callMsg.To, backend.g.Blockchain, backend.height)
+	active, err := isKZGPrecompileAtHeight(*callMsg.To, backend.g.Blockchain, backend.height)
 	if err != nil {
 		return err
 	}
@@ -116,10 +120,10 @@ func (backend *contractBackend) checkKZGSunset(callMsg *ethereum.CallMsg) error 
 // because this backend only targets fixed IoTeX system contracts, and none of
 // them call these precompiles.
 func (backend *contractBackend) checkPairingSunset(callMsg *ethereum.CallMsg) error {
-	if callMsg.To == nil || !backend.g.IsToBeEnabled(backend.height) || !iotexevm.IsPairingPrecompile(*callMsg.To) {
+	if callMsg.To == nil || !backend.g.IsAtlantic(backend.height) || !iotexevm.IsPairingPrecompile(*callMsg.To) {
 		return nil
 	}
-	active, err := iotexevm.IsPairingPrecompileAtHeight(*callMsg.To, backend.g.Blockchain, backend.height)
+	active, err := isPairingPrecompileAtHeight(*callMsg.To, backend.g.Blockchain, backend.height)
 	if err != nil {
 		return err
 	}

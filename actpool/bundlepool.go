@@ -179,6 +179,9 @@ func (bp *BundlePool) AddBundle(ctx context.Context, sender address.Address, uui
 		if len(selp.BlobHashes()) > 0 || selp.BlobTxSidecar() != nil {
 			return errors.New("blob transactions are not allowed in a bundle")
 		}
+		if selp.TxType() == action.FrameTxType {
+			return errors.New("frame transactions are not allowed in a bundle")
+		}
 		if action.IsSystemAction(selp) {
 			return errors.Errorf("system action %T is not allowed in a bundle", selp.Action())
 		}

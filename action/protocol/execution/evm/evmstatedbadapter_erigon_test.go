@@ -3,12 +3,14 @@ package evm
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	libcommon "github.com/erigontech/erigon-lib/common"
 	"github.com/erigontech/erigon-lib/crypto"
 	erigonstate "github.com/erigontech/erigon/core/state"
 	"github.com/erigontech/erigon/core/types/accounts"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/params"
@@ -28,6 +30,10 @@ func (emptyAccountReader) ReadAccountData(libcommon.Address) (*accounts.Account,
 	return nil, nil
 }
 
+func (emptyAccountReader) ReadAccountStorage(libcommon.Address, uint64, *libcommon.Hash) ([]byte, error) {
+	return nil, nil
+}
+
 func (emptyAccountReader) ReadAccountIncarnation(libcommon.Address) (uint64, error) {
 	return 0, nil
 }
@@ -42,8 +48,8 @@ func TestErigonSelfDestruct6780Interface(t *testing.T) {
 	var statedb vm.StateDB = adapter
 	statedb.CreateAccount(_c1)
 	intra.SetBalance(libcommon.Address(_c1), uint256.NewInt(25))
-	_, removed := statedb.SelfDestruct6780(_c1)
-	require.True(t, removed)
+	require.True(t, statedb.IsNewContract(_c1))
+	statedb.SelfDestruct(_c1)
 	require.True(t, base.HasSelfDestructed(_c1))
 	require.True(t, intra.GetBalance(libcommon.Address(_c1)).IsZero())
 	require.NoError(t, intra.Error())
@@ -87,11 +93,11 @@ func TestErigonSystemContractMutations(t *testing.T) {
 					adapter.SelfDestruct(evmAddr)
 					require.True(t, base.HasSelfDestructed(evmAddr))
 				case "SelfDestruct6780":
-					_, removed := adapter.SelfDestruct6780(evmAddr)
-					require.True(t, removed)
+					require.True(t, adapter.IsNewContract(evmAddr))
+					adapter.SelfDestruct(evmAddr)
 					require.True(t, base.HasSelfDestructed(evmAddr))
 				case "SetCode":
-					adapter.SetCode(evmAddr, newCode)
+					adapter.SetCode(evmAddr, newCode, tracing.CodeChangeUnspecified)
 					require.Equal(t, newCode, base.GetCode(evmAddr))
 				case "SetState":
 					adapter.SetState(evmAddr, common.Hash(key), newValue)
@@ -116,6 +122,7 @@ func TestErigonSystemContractMutations(t *testing.T) {
 						require.True(t, intra.HasSelfdestructed(addr))
 					case "SetCode":
 						require.Equal(t, newCode, intra.GetCode(addr))
+						require.Equal(t, uint64(1), intra.GetIncarnation(addr))
 					case "SetState":
 						require.Equal(t, uint256.NewInt(99), &got)
 					}
@@ -149,5 +156,109 @@ func TestErigonPreparePreservesSnapshot(t *testing.T) {
 		require.NotPanics(t, func() { intra.RevertToSnapshot(snapshot) })
 		require.False(t, intra.AddressInAccessList(earlier))
 		require.False(t, intra.AddressInAccessList(libcommon.Address(sender)))
+	}
+}
+
+func TestErigonSnapshotNestedAndRepeatedRevert(t *testing.T) {
+	r := require.New(t)
+	sm, err := initMockStateManager(gomock.NewController(t))
+	r.NoError(err)
+	base, err := NewStateDBAdapter(
+		sm,
+		10,
+		hash.Hash256{0x42},
+		EnableCancunEVMOption(),
+		FixRevertSnapshotOption(),
+		EnableHegotaPQOption(),
+	)
+	r.NoError(err)
+	intra := erigonstate.New(emptyAccountReader{})
+	adapter := NewErigonStateDBAdapter(base, intra)
+
+	eoa1 := common.HexToAddress("0x1111111111111111111111111111111111111111")
+	eoa2 := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	impl := common.HexToAddress("0x3333333333333333333333333333333333333333")
+	delegation := types.AddressToEIP7851Delegation(impl)
+	slot := common.HexToHash("0x01")
+	val1 := common.HexToHash("0xaa")
+	val2 := common.HexToHash("0xbb")
+
+	// Outer snapshot
+	sn0 := adapter.Snapshot()
+	adapter.AddBalance(eoa1, uint256.NewInt(100), tracing.BalanceChangeUnspecified)
+	adapter.SetNonce(eoa1, 1, tracing.NonceChangeUnspecified)
+	adapter.SetCode(eoa1, delegation, tracing.CodeChangeUnspecified)
+	adapter.SetState(eoa1, slot, val1)
+	adapter.SetTransientState(eoa1, slot, val1)
+	r.Equal(uint64(1), intra.GetIncarnation(libcommon.Address(eoa1)))
+
+	// Inner snapshot: mutate eoa2 + eoa1, then revert to sn1
+	sn1 := adapter.Snapshot()
+	adapter.SetCode(eoa2, delegation, tracing.CodeChangeUnspecified)
+	adapter.SetState(eoa1, slot, val2)
+	adapter.SetTransientState(eoa1, slot, val2)
+	adapter.CreateAccount(impl)
+	adapter.SelfDestruct(impl)
+	r.Equal(uint64(1), intra.GetIncarnation(libcommon.Address(eoa2)))
+	r.True(adapter.HasSelfDestructed(impl))
+
+	adapter.RevertToSnapshot(sn1)
+	r.Equal(uint64(1), intra.GetIncarnation(libcommon.Address(eoa1)))
+	r.Equal(uint64(0), intra.GetIncarnation(libcommon.Address(eoa2)))
+	r.Equal(val1, adapter.GetState(eoa1, slot))
+	r.Equal(val1, adapter.GetTransientState(eoa1, slot))
+	r.False(adapter.HasSelfDestructed(impl))
+
+	// Mutate eoa2 again and revert to the SAME retained snapshot sn1 a second time
+	adapter.SetCode(eoa2, delegation, tracing.CodeChangeUnspecified)
+	r.Equal(uint64(1), intra.GetIncarnation(libcommon.Address(eoa2)))
+	adapter.RevertToSnapshot(sn1)
+	r.Equal(uint64(0), intra.GetIncarnation(libcommon.Address(eoa2)))
+
+	// Revert all the way back to sn0
+	adapter.RevertToSnapshot(sn0)
+	r.Equal(uint64(0), intra.GetIncarnation(libcommon.Address(eoa1)))
+	r.Empty(adapter.GetCode(eoa1))
+	r.True(adapter.GetBalance(eoa1).IsZero())
+	r.Equal(uint64(0), adapter.GetNonce(eoa1))
+	r.Equal(common.Hash{}, adapter.GetState(eoa1, slot))
+	r.Equal(common.Hash{}, adapter.GetTransientState(eoa1, slot))
+	r.NoError(adapter.CommitContracts())
+}
+
+func TestErigonSnapshotRevertLinearScale(t *testing.T) {
+	const (
+		keptSnaps   = 3000
+		revertSnaps = 3000
+	)
+	for _, hegotaPQ := range []bool{false, true} {
+		t.Run(fmt.Sprintf("hegotaPQ=%t", hegotaPQ), func(t *testing.T) {
+			r := require.New(t)
+			sm, err := initMockStateManager(gomock.NewController(t))
+			r.NoError(err)
+			opts := []StateDBAdapterOption{EnableCancunEVMOption(), FixRevertSnapshotOption()}
+			if hegotaPQ {
+				opts = append(opts, EnableHegotaPQOption())
+			}
+			base, err := NewStateDBAdapter(sm, 10, hash.Hash256{0x43}, opts...)
+			r.NoError(err)
+			intra := erigonstate.New(emptyAccountReader{})
+			adapter := NewErigonStateDBAdapter(base, intra)
+
+			start := time.Now()
+			for i := 0; i < keptSnaps; i++ {
+				adapter.Snapshot()
+			}
+			for i := 0; i < revertSnaps; i++ {
+				sn := adapter.Snapshot()
+				adapter.RevertToSnapshot(sn)
+			}
+			elapsed := time.Since(start)
+			t.Logf("hegotaPQ=%t: %d kept + %d snapshot/revert cycles took %s", hegotaPQ, keptSnaps, revertSnaps, elapsed)
+			r.Less(elapsed, 2*time.Second, "snapshot/revert must stay linear, not quadratic")
+			if !hegotaPQ {
+				r.Empty(adapter.incarnationSnaps, "pre-Atlantic must not accumulate incarnation snapshots")
+			}
+		})
 	}
 }

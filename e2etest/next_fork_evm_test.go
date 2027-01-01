@@ -302,7 +302,7 @@ func nfGenesis(last string, gate uint64) genesis.Genesis {
 		}
 	}
 	b.PacificBlockHeight = 0
-	b.ToBeEnabledBlockHeight = gate
+	b.AtlanticBlockHeight = gate
 	for k := 18; k <= 28; k++ {
 		g.InitBalanceMap[identityset.Address(k).String()] = "100000000000000000000000000"
 	}
@@ -349,14 +349,14 @@ func nfNewNode(t *testing.T, g genesis.Genesis, erigon bool) *chainservice.Chain
 }
 
 func nfNewEnv(t *testing.T, g genesis.Genesis) *nfEnv {
-	return &nfEnv{t: t, r: require.New(t), g: g, ts: time.Unix(g.Timestamp, 0), gate: g.ToBeEnabledBlockHeight}
+	return &nfEnv{t: t, r: require.New(t), g: g, ts: time.Unix(g.Timestamp, 0), gate: g.AtlanticBlockHeight}
 }
 
 // setGate schedules the next hardfork; it must be called before the first
 // block, since the nodes are built on first use
 func (e *nfEnv) setGate(h uint64) {
 	e.r.Nil(e.nodes, "nodes already started")
-	e.g.ToBeEnabledBlockHeight = h
+	e.g.AtlanticBlockHeight = h
 	e.gate = h
 }
 

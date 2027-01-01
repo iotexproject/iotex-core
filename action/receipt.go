@@ -23,17 +23,30 @@ type (
 	// Topics are data items of a transaction, such as send/recipient address
 	Topics []hash.Hash256
 
+	// FrameReceipt stores the per-frame outcome of an EIP-8141 Type 0x06 frame
+	// transaction (status: 0=failed, 1=success, 2=skipped; plus gasUsed).
+	FrameReceipt struct {
+		Status  uint64
+		GasUsed uint64
+	}
+
 	// Receipt represents the result of a contract
 	Receipt struct {
-		Status             uint64
-		BlockHeight        uint64
-		ActionHash         hash.Hash256
-		GasConsumed        uint64
-		BlobGasUsed        uint64
-		BlobGasPrice       *big.Int
-		ContractAddress    string
-		TxIndex            uint32
-		EffectiveGasPrice  *big.Int
+		Status            uint64
+		BlockHeight       uint64
+		ActionHash        hash.Hash256
+		GasConsumed       uint64
+		BlobGasUsed       uint64
+		BlobGasPrice      *big.Int
+		ContractAddress   string
+		TxIndex           uint32
+		EffectiveGasPrice *big.Int
+		// Payer and FrameReceipts are append-only optional fields populated
+		// strictly for EIP-8141 Type 0x06 FrameTx receipts (encoded at protobuf
+		// field numbers 12 and 13). When empty, Receipt.Serialize() emits
+		// byte-for-byte identical output to pre-Atlantic receipts.
+		Payer              string
+		FrameReceipts      []*FrameReceipt
 		logs               []*Log
 		transactionLogs    []*TransactionLog
 		executionRevertMsg string
@@ -85,11 +98,26 @@ func (receipt *Receipt) ConvertToReceiptPb() *iotextypes.Receipt {
 	if receipt.EffectiveGasPrice != nil {
 		r.EffectiveGasPrice = receipt.EffectiveGasPrice.String()
 	}
+	if receipt.Payer != "" {
+		r.Payer = receipt.Payer
+	}
+	if len(receipt.FrameReceipts) > 0 {
+		r.FrameReceipts = make([]*iotextypes.FrameReceipt, 0, len(receipt.FrameReceipts))
+		for _, fr := range receipt.FrameReceipts {
+			if fr == nil {
+				continue
+			}
+			r.FrameReceipts = append(r.FrameReceipts, &iotextypes.FrameReceipt{
+				Status:  fr.Status,
+				GasUsed: fr.GasUsed,
+			})
+		}
+	}
 	return r
 }
 
-// ConvertFromReceiptPb converts a protobuf's Receipt to Receipt
-func (receipt *Receipt) ConvertFromReceiptPb(pbReceipt *iotextypes.Receipt) {
+// ConvertFromReceiptPb converts a protobuf's Receipt to Receipt.
+func (receipt *Receipt) ConvertFromReceiptPb(pbReceipt *iotextypes.Receipt) error {
 	receipt.Status = pbReceipt.GetStatus()
 	receipt.BlockHeight = pbReceipt.GetBlkHeight()
 	copy(receipt.ActionHash[:], pbReceipt.GetActHash())
@@ -116,6 +144,19 @@ func (receipt *Receipt) ConvertFromReceiptPb(pbReceipt *iotextypes.Receipt) {
 			receipt.EffectiveGasPrice = price
 		}
 	}
+	receipt.Payer = pbReceipt.GetPayer()
+	if pbFrames := pbReceipt.GetFrameReceipts(); len(pbFrames) > 0 {
+		receipt.FrameReceipts = make([]*FrameReceipt, len(pbFrames))
+		for i, fr := range pbFrames {
+			receipt.FrameReceipts[i] = &FrameReceipt{
+				Status:  fr.GetStatus(),
+				GasUsed: fr.GetGasUsed(),
+			}
+		}
+	} else {
+		receipt.FrameReceipts = nil
+	}
+	return nil
 }
 
 // Serialize returns a serialized byte stream for the Receipt
@@ -129,8 +170,7 @@ func (receipt *Receipt) Deserialize(buf []byte) error {
 	if err := proto.Unmarshal(buf, pbReceipt); err != nil {
 		return err
 	}
-	receipt.ConvertFromReceiptPb(pbReceipt)
-	return nil
+	return receipt.ConvertFromReceiptPb(pbReceipt)
 }
 
 // Hash returns the hash of receipt
@@ -265,6 +305,18 @@ func (receipt *Receipt) CloneFixed() *Receipt {
 	if receipt.EffectiveGasPrice != nil {
 		effectiveGasPrice = new(big.Int).Set(receipt.EffectiveGasPrice)
 	}
+	var cfrs []*FrameReceipt
+	if receipt.FrameReceipts != nil {
+		cfrs = make([]*FrameReceipt, len(receipt.FrameReceipts))
+		for i, fr := range receipt.FrameReceipts {
+			if fr != nil {
+				cfrs[i] = &FrameReceipt{
+					Status:  fr.Status,
+					GasUsed: fr.GasUsed,
+				}
+			}
+		}
+	}
 	return &Receipt{
 		Status:             receipt.Status,
 		BlockHeight:        receipt.BlockHeight,
@@ -275,6 +327,8 @@ func (receipt *Receipt) CloneFixed() *Receipt {
 		ContractAddress:    receipt.ContractAddress,
 		TxIndex:            receipt.TxIndex,
 		EffectiveGasPrice:  effectiveGasPrice,
+		Payer:              receipt.Payer,
+		FrameReceipts:      cfrs,
 		logs:               cls,
 		transactionLogs:    ctls,
 		executionRevertMsg: receipt.executionRevertMsg,

@@ -816,10 +816,10 @@ func TestBlobSiderCar(t *testing.T) {
 			BlobSidecar: &types.BlobTxSidecar{
 				Blobs: []kzg4844.Blob{},
 				Commitments: []kzg4844.Commitment{
-					kzg4844.Commitment{},
+					{},
 				},
 				Proofs: []kzg4844.Proof{
-					kzg4844.Proof{},
+					{},
 				},
 			},
 			BlockNumber: 1,
@@ -831,6 +831,7 @@ func TestBlobSiderCar(t *testing.T) {
 		require.JSONEq(`
 		{
 			"blobSidecar":{
+				"Version":0,
 				"Blobs":[],
 				"Commitments":[
 					"0x000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
