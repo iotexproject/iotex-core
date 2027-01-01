@@ -45,10 +45,11 @@ func init() {
 }
 
 func generate() error {
-	key, _, err := loadPrivateKey()
+	pri, key, _, err := loadPrivateKey()
 	if err != nil {
 		return err
 	}
+	defer pri.Zero()
 	generatedMessage, err := generateFromSigner(key)
 	if err != nil {
 		return err

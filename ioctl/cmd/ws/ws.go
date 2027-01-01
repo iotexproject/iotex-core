@@ -136,4 +136,7 @@ func init() {
 		&config.ReadConfig.WsVmTypeContract, "vmType-contract",
 		config.ReadConfig.WsVmTypeContract, config.TranslateInLang(_flagVmTypeContractAddressUsages, config.UILanguage),
 	)
+	WsCmd.PersistentFlags().BoolVarP(
+		&AssumeYes, "assume-yes", "y", false, "answer yes for all confirmations",
+	)
 }

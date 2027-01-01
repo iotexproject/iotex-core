@@ -265,16 +265,23 @@ func TestSignAndVerifySchemesAndContexts(t *testing.T) {
 				)
 				require.NoError(t, signErr)
 
-				// Verify via --sig-file pinned with --key or --pubkey.
+				// Verify via --sig-file pinned with --key or --pubkey + --scheme.
 				verifyOut, _, verErr := runCLI(t, opts, "verify", "--key", keyPath, "--sig-file", sigNoCtxPath, "--in", msgFile)
 				require.NoError(t, verErr)
 				require.Contains(t, verifyOut, "Signature Valid")
 				require.Contains(t, verifyOut, sc.name)
 				verifyOut, _, verErr = runCLI(t, opts,
-					"verify", "--pubkey", kf.PublicKey, "--sig-file", sigNoCtxPath, "--in", msgFile,
+					"verify", "--pubkey", kf.PublicKey, "--scheme", sc.name, "--sig-file", sigNoCtxPath, "--in", msgFile,
 				)
 				require.NoError(t, verErr)
 				require.Contains(t, verifyOut, "Signature Valid")
+
+				// --pubkey with --sig-file without --scheme must fail closed.
+				_, _, verErr = runCLI(t, opts,
+					"verify", "--pubkey", kf.PublicKey, "--sig-file", sigNoCtxPath, "--in", msgFile,
+				)
+				require.Error(t, verErr)
+				require.Contains(t, verErr.Error(), "--scheme is required with --pubkey")
 
 				// --sig-file alone must not trust the embedded public_key.
 				verifyOut, _, verErr = runCLI(t, opts, "verify", "--sig-file", sigNoCtxPath, "--in", msgFile)
@@ -330,7 +337,7 @@ func TestSignAndVerifySchemesAndContexts(t *testing.T) {
 				require.NoError(t, decErr)
 				otherPub[0] ^= 0x01
 				_, _, verErr = runCLI(t, opts,
-					"verify", "--sig-file", sigNoCtxPath, "--pubkey", hex.EncodeToString(otherPub), "--in", msgFile,
+					"verify", "--sig-file", sigNoCtxPath, "--pubkey", hex.EncodeToString(otherPub), "--scheme", sc.name, "--in", msgFile,
 				)
 				require.Error(t, verErr)
 				require.Contains(t, verErr.Error(), "does not match")
@@ -355,12 +362,19 @@ func TestSignAndVerifySchemesAndContexts(t *testing.T) {
 				)
 				require.NoError(t, signErr)
 
-				// Valid verification with matching context (implicit from sig-file and explicit via --ctx).
+				// Omitting --ctx must fail closed even when --sig-file embeds a context.
 				_, _, verErr := runCLI(t, opts, "verify", "--key", keyPath, "--sig-file", sigCtxPath, "--hex", hexPayload)
+				require.Error(t, verErr)
+				require.Contains(t, verErr.Error(), "context mismatch")
+
+				// Explicit matching --ctx verifies with --key or --pubkey + --scheme.
+				_, _, verErr = runCLI(t, opts,
+					"verify", "--key", keyPath, "--sig-file", sigCtxPath, "--hex", hexPayload, "--ctx", domainCtx,
+				)
 				require.NoError(t, verErr)
 
 				_, _, verErr = runCLI(t, opts,
-					"verify", "--pubkey", kf.PublicKey, "--sig-file", sigCtxPath, "--hex", hexPayload, "--ctx", domainCtx,
+					"verify", "--pubkey", kf.PublicKey, "--scheme", sc.name, "--sig-file", sigCtxPath, "--hex", hexPayload, "--ctx", domainCtx,
 				)
 				require.NoError(t, verErr)
 
@@ -468,12 +482,12 @@ func TestVerifySigFileRequiresPinnedKey(t *testing.T) {
 			}
 			pinSigner := [][]string{
 				{"--key", signerKey},
-				{"--pubkey", signerKF.PublicKey},
-				{"--pubkey", "0x" + signerKF.PublicKey},
+				{"--pubkey", signerKF.PublicKey, "--scheme", scheme},
+				{"--pubkey", "0x" + signerKF.PublicKey, "--scheme", scheme},
 			}
 			pinAttacker := [][]string{
 				{"--key", attackerKey},
-				{"--pubkey", attackerKF.PublicKey},
+				{"--pubkey", attackerKF.PublicKey, "--scheme", scheme},
 			}
 
 			// --sig-file without a pinned key fails closed, even for a
@@ -517,13 +531,15 @@ func TestVerifySigFileRequiresPinnedKey(t *testing.T) {
 			}
 			requireFails(wantPinned, nil, tamperedPath)
 
-			// Relabeling or stripping the attacker's embedded public_key gets
-			// past the cross-check, but the signature does not verify under the
-			// pinned signer key.
+			// Relabeling or stripping the attacker's embedded public_key/fingerprint gets
+			// past the metadata cross-checks, but the signature does not verify under
+			// the pinned signer key.
 			relabeled := attackerDoc
 			relabeled.PublicKey = signerKF.PublicKey
+			relabeled.FingerprintSHA256 = signerKF.FingerprintSHA256
 			stripped := attackerDoc
 			stripped.PublicKey = ""
+			stripped.FingerprintSHA256 = ""
 			for _, p := range []string{writeDoc("relabeled", relabeled), writeDoc("stripped", stripped)} {
 				for _, pin := range pinSigner {
 					requireFails("signature verification failed", pin, p)
@@ -539,6 +555,20 @@ func TestVerifySigFileRequiresPinnedKey(t *testing.T) {
 				requireValid(pin, genuineStrippedPath)
 			}
 			requireFails(wantPinned, nil, genuineStrippedPath)
+
+			// Tampered fingerprint_sha256 or message_sha256 in --sig-file must fail closed.
+			badFP := signerDoc
+			badFP.FingerprintSHA256 = strings.Repeat("0", 64)
+			requireFails("fingerprint_sha256", []string{"--key", signerKey}, writeDoc("bad-fp", badFP))
+
+			badMsgHash := signerDoc
+			badMsgHash.MessageSHA256 = strings.Repeat("0", 64)
+			requireFails("message_sha256", []string{"--key", signerKey}, writeDoc("bad-msg-hash", badMsgHash))
+
+			// Oversized --sig-file must be rejected by readBoundedFile.
+			oversizedSig := filepath.Join(dir, "oversized.sig.json")
+			require.NoError(t, os.WriteFile(oversizedSig, bytes.Repeat([]byte(" "), maxSigFileBytes+1), 0o600))
+			requireFails("exceeds the", []string{"--key", signerKey}, oversizedSig)
 		})
 	}
 }

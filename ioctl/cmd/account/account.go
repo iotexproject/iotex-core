@@ -105,9 +105,9 @@ func Sign(signer, password, message string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	defer pri.Zero()
 	mes := message
-	head := message[:2]
-	if strings.EqualFold(head, "0x") {
+	if len(message) >= 2 && strings.EqualFold(message[:2], "0x") {
 		mes = message[2:]
 	}
 	b, err := hex.DecodeString(mes)
@@ -285,6 +285,7 @@ func newAccountSm2(alias string) (string, error) {
 	if err != nil {
 		return "", output.NewError(output.CryptoError, "failed to generate sm2 private key", err)
 	}
+	defer priKey.Zero()
 
 	addr := priKey.PublicKey().Address()
 	if addr == nil {
@@ -344,6 +345,7 @@ func newAccountByPem(alias, passwordOfPem, pemFilePath string, walletDir string)
 	if err != nil {
 		return "", output.NewError(output.CryptoError, "failed to read private key from pem file", err)
 	}
+	defer prvKey.Zero()
 
 	return newAccountByKey(alias, prvKey.HexString(), walletDir)
 }

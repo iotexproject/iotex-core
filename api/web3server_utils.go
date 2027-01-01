@@ -35,6 +35,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/account"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
 	logfilter "github.com/iotexproject/iotex-core/v2/api/logfilter"
 	apitypes "github.com/iotexproject/iotex-core/v2/api/types"
@@ -657,6 +658,140 @@ func (svr *web3Handler) blockNumberOrHashToHeight(bn rpc.BlockNumberOrHash) (uin
 	default:
 		return uint64(*bn.BlockNumber), true, nil
 	}
+}
+
+func (call *callMsg) toCallEnvelope() (action.Envelope, error) {
+	if len(call.AuthorizationList) > 0 && call.To == "" {
+		return nil, errors.Wrap(action.ErrSetCodeTxCreate, "contract creation with SetCodeTx is not supported")
+	}
+	b := (&action.EnvelopeBuilder{}).
+		SetAction(action.NewExecution(call.To, call.Value, call.Data)).
+		SetGasLimit(call.Gas)
+	dynamicFees := func() (feeCap, tipCap *big.Int) {
+		tipCap = call.GasTipCap
+		if tipCap == nil {
+			tipCap = big.NewInt(0)
+		}
+		feeCap = call.GasFeeCap
+		if feeCap == nil {
+			if call.GasPrice != nil && call.GasPrice.Sign() > 0 {
+				feeCap = new(big.Int).Set(call.GasPrice)
+			} else {
+				feeCap = new(big.Int).Set(tipCap)
+			}
+		}
+		return feeCap, tipCap
+	}
+	switch {
+	case len(call.AuthorizationList) > 0:
+		feeCap, tipCap := dynamicFees()
+		b.SetTxType(action.SetCodeTxType).
+			SetDynamicGas(feeCap, tipCap).
+			SetAccessList(call.AccessList).
+			SetAuthList(call.AuthorizationList)
+	case call.GasFeeCap != nil || call.GasTipCap != nil:
+		feeCap, tipCap := dynamicFees()
+		b.SetTxType(action.DynamicFeeTxType).
+			SetDynamicGas(feeCap, tipCap).
+			SetAccessList(call.AccessList)
+	case call.AccessList != nil:
+		gasPrice := call.GasPrice
+		if gasPrice == nil {
+			gasPrice = big.NewInt(0)
+		}
+		b.SetTxType(action.AccessListTxType).
+			SetGasPrice(gasPrice).
+			SetAccessList(call.AccessList)
+	default:
+		gasPrice := call.GasPrice
+		if gasPrice == nil {
+			gasPrice = big.NewInt(0)
+		}
+		b.SetTxType(action.LegacyTxType).
+			SetGasPrice(gasPrice)
+	}
+	return b.Build(), nil
+}
+
+func receiptStatusError(receiptStatus uint64) error {
+	switch iotextypes.ReceiptStatus(receiptStatus) {
+	case iotextypes.ReceiptStatus_ErrOutOfGas, iotextypes.ReceiptStatus_ErrCodeStoreOutOfGas:
+		return status.Error(codes.InvalidArgument, "out of gas")
+	case iotextypes.ReceiptStatus_ErrDepth:
+		return status.Error(codes.InvalidArgument, "max call depth exceeded")
+	case iotextypes.ReceiptStatus_ErrInsufficientBalance:
+		return status.Error(codes.InvalidArgument, "insufficient balance for transfer")
+	case iotextypes.ReceiptStatus_ErrContractAddressCollision:
+		return status.Error(codes.InvalidArgument, "contract address collision")
+	case iotextypes.ReceiptStatus_ErrMaxCodeSizeExceeded:
+		return status.Error(codes.InvalidArgument, "max code size exceeded")
+	case iotextypes.ReceiptStatus_ErrInvalidJump:
+		return status.Error(codes.InvalidArgument, "invalid jump destination")
+	case iotextypes.ReceiptStatus_ErrWriteProtection:
+		return status.Error(codes.InvalidArgument, "write protection")
+	case iotextypes.ReceiptStatus_ErrReturnDataOutOfBounds:
+		return status.Error(codes.InvalidArgument, "return data out of bounds")
+	case iotextypes.ReceiptStatus_ErrGasUintOverflow:
+		return status.Error(codes.InvalidArgument, "gas uint64 overflow")
+	case iotextypes.ReceiptStatus_ErrInvalidCode:
+		return status.Error(codes.InvalidArgument, "invalid opcode")
+	default:
+		if name, ok := iotextypes.ReceiptStatus_name[int32(receiptStatus)]; ok {
+			return status.Errorf(codes.InvalidArgument, "execution error: %s", name)
+		}
+		return status.Errorf(codes.InvalidArgument, "execution error: status %d", receiptStatus)
+	}
+}
+
+// receiptTransferLogsAndCumulativeGas computes synthetic transfer event logs
+// (with block-consistent log indices placed after all regular logs in the
+// block) and block-order cumulative gas used for receipt.
+// When targetIdx < 0, receipt is matched in blkReceipts by ActionHash.
+func receiptTransferLogsAndCumulativeGas(
+	blkReceipts []*action.Receipt,
+	receipt *action.Receipt,
+	targetIdx int,
+	txLogCounts map[hash.Hash256]uint32,
+) ([]*action.Log, uint64, error) {
+	if targetIdx < 0 {
+		for i, r := range blkReceipts {
+			if r.ActionHash == receipt.ActionHash {
+				targetIdx = i
+				break
+			}
+		}
+	}
+	var (
+		logIndex          uint32
+		cumulativeGasUsed uint64
+	)
+	for i, r := range blkReceipts {
+		logIndex += uint32(len(r.Logs()))
+		isBefore := false
+		if targetIdx >= 0 {
+			isBefore = i < targetIdx
+			if i <= targetIdx {
+				cumulativeGasUsed += r.GasConsumed
+			}
+		} else {
+			isBefore = r.TxIndex < receipt.TxIndex
+		}
+		if isBefore {
+			if txLogCounts != nil {
+				logIndex += txLogCounts[r.ActionHash]
+			} else {
+				logIndex += uint32(len(r.TransactionLogs()))
+			}
+		}
+	}
+	if targetIdx < 0 {
+		cumulativeGasUsed = receipt.GasConsumed
+	}
+	transferLogs, err := receipt.TransferLogs(account.ProtocolAddr().String(), logIndex)
+	if err != nil {
+		return nil, 0, err
+	}
+	return transferLogs, cumulativeGasUsed, nil
 }
 
 func (call *callMsg) toUnsignedTx(chainID uint32) (*types.Transaction, error) {
