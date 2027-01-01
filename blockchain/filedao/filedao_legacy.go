@@ -111,9 +111,14 @@ func (fd *fileDAOLegacy) Start(ctx context.Context) error {
 }
 
 func (fd *fileDAOLegacy) Stop(ctx context.Context) error {
+	fd.mutex.Lock()
+	defer fd.mutex.Unlock()
 	if err := fd.lifecycle.OnStop(ctx); err != nil {
 		return err
 	}
+	fd.kvStores = cache.NewThreadSafeLruCache(0)
+	fd.lifecycle = lifecycle.Lifecycle{}
+	fd.htf = nil
 	return fd.kvStore.Stop(ctx)
 }
 

@@ -64,4 +64,15 @@ func TestFileDAOLegacyConcurrentGetFileIndexAndOpenDB(t *testing.T) {
 	for i := 1; i < workers; i++ {
 		r.Same(stores[0], stores[i])
 	}
+
+	// Stopping and restarting the same fileDAOLegacy must reopen auxiliary DBs cleanly.
+	r.NoError(legacy.Stop(ctx))
+	r.NoError(legacy.Start(ctx))
+	kvReopened, gotIdx, err := legacy.openDB(1)
+	r.NoError(err)
+	r.Equal(uint64(1), gotIdx)
+	r.NoError(kvReopened.Put("ns", []byte("k"), []byte("v")))
+	gotVal, err := kvReopened.Get("ns", []byte("k"))
+	r.NoError(err)
+	r.Equal([]byte("v"), gotVal)
 }

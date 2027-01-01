@@ -409,6 +409,52 @@ func TestActQueueReplacementRequiresFeeBumpForQueuedAndPending(t *testing.T) {
 	r.Equal(dynValidBump, q.items[4])
 }
 
+func TestActQueueUnaffordableQueuedTxCanBeReplacedCheaper(t *testing.T) {
+	r := require.New(t)
+	ctrl := gomock.NewController(t)
+	ap, err := NewActPool(genesis.TestDefault(), mock_chainmanager.NewMockStateReader(ctrl), DefaultConfig)
+	r.NoError(err)
+
+	// Start with balance 35,000 so a tx costing 30,000 (gasLimit 10,000 * gasPrice 3) enters the queue.
+	q := NewActQueue(ap.(*actPool), "", 1, big.NewInt(35_000)).(*actQueue)
+	txExpensive, err := action.SignedTransfer(_addr2, _priKey1, 1, big.NewInt(0), nil, uint64(10_000), big.NewInt(3))
+	r.NoError(err)
+	costExpensive, err := txExpensive.Cost()
+	r.NoError(err)
+	r.Equal(big.NewInt(30_000), costExpensive)
+	r.NoError(q.Put(txExpensive))
+
+	// Account balance drops to 25,000: txExpensive (cost 30,000) is now unaffordable
+	// and queued at pendingNonce == 1.
+	q.UpdateAccountState(1, big.NewInt(25_000))
+	q.UpdateQueue()
+	r.Equal(uint64(1), q.PendingNonce())
+
+	// A cheaper replacement costing 20,000 (gasLimit 10,000 * gasPrice 2) must be
+	// accepted so the sender is not wedged forever.
+	txCheaper, err := action.SignedTransfer(_addr2, _priKey1, 1, big.NewInt(0), nil, uint64(10_000), big.NewInt(2))
+	r.NoError(err)
+	costCheaper, err := txCheaper.Cost()
+	r.NoError(err)
+	r.Equal(big.NewInt(20_000), costCheaper)
+	r.NoError(q.Put(txCheaper))
+	r.Equal(txCheaper, q.items[1])
+	r.Equal(uint64(2), q.PendingNonce())
+
+	// Now test an affordable queued tx (nonce 3 with gap at nonce 2, cost 20,000 <= balance 25,000):
+	// replacing it with a cheaper gas price must still be rejected.
+	q2 := NewActQueue(ap.(*actPool), "", 1, big.NewInt(25_000)).(*actQueue)
+	queuedAffordable, err := action.SignedTransfer(_addr2, _priKey1, 2, big.NewInt(0), nil, uint64(10_000), big.NewInt(2))
+	r.NoError(err)
+	r.NoError(q2.Put(queuedAffordable))
+	r.Equal(uint64(1), q2.PendingNonce())
+
+	queuedCheaper, err := action.SignedTransfer(_addr2, _priKey1, 2, big.NewInt(0), nil, uint64(10_000), big.NewInt(1))
+	r.NoError(err)
+	r.ErrorIs(q2.Put(queuedCheaper), action.ErrReplaceUnderpriced)
+	r.Equal(queuedAffordable, q2.items[2])
+}
+
 // BenchmarkHeapInitAndRemove compare the heap re-establish performance between
 // using the heap.Init and the heap.Remove after remove some elements.
 // The bench result show that the performance of heap.Init is better than heap.Remove

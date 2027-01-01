@@ -51,13 +51,14 @@ func TestProposalRecordsSigningAndRefusesConflictingMintAfterRestart(t *testing.
 	r.NotNil(msg2)
 
 	// 3. Clearing the cached minted block (simulating restart where signedVotes
-	//    persisted but minted block cache was lost) must refuse to mint a second
-	//    conflicting proposal in the same (height, round).
+	//    persisted but minted block cache was lost) must skip minting a second
+	//    conflicting proposal in the same (height, round) and return untyped
+	//    (nil, nil) so ConsensusFSM proceeds to vote without busy-looping.
 	r.NoError(node.ctx.round.SetMintedBlock(nil))
 	msg3, err := node.ctx.Proposal()
-	r.Error(err)
-	r.Nil(msg3)
-	r.Contains(err.Error(), "refuse to sign")
+	r.NoError(err)
+	r.True(msg3 == nil, "Proposal() must return untyped nil interface when skipping proposal")
+	r.Nil(node.ctx.round.CachedMintedBlock(), "must not mint a second block after persisted PROPOSAL")
 
 	r.NoError(node.ctx.Stop(context.Background()))
 }
@@ -82,14 +83,15 @@ func TestProposalRefusesMintAfterPersistedEmptyProposalVote(t *testing.T) {
 	}))
 	r.Nil(node.ctx.round.CachedMintedBlock())
 
-	// mintNewBlock / Proposal() must refuse before minting any new block.
+	// Proposal() must skip proposing cleanly (untyped nil, nil) without minting.
 	msg, err := node.ctx.Proposal()
-	r.Error(err)
-	r.Nil(msg)
-	r.Contains(err.Error(), "refuse to sign")
+	r.NoError(err)
+	r.True(msg == nil, "Proposal() must return untyped nil interface when skipping proposal")
 	r.Nil(node.ctx.round.CachedMintedBlock(), "must not mint a block after persisted PROPOSAL(nil) vote")
 
-	// When enforceLock is disabled, checkBeforeMintProposal is a no-op.
+	// checkBeforeMintProposal itself returns an error when enforceLock is true,
+	// and is a no-op when enforceLock is disabled.
+	r.Error(node.ctx.round.checkBeforeMintProposal())
 	node.ctx.round.enforceLock = false
 	r.NoError(node.ctx.round.checkBeforeMintProposal())
 

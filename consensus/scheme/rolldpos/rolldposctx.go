@@ -611,6 +611,14 @@ func (ctx *rollDPoSCtx) Proposal() (interface{}, error) {
 			ctx.round.ProofOfLock(),
 		), privateKey)
 	}
+	if ctx.round.CachedMintedBlock() == nil {
+		if err := ctx.round.checkBeforeMintProposal(); err != nil {
+			// Skip proposing without returning an error so ConsensusFSM.prepare
+			// does not busy-loop and this node still participates in voting.
+			ctx.logger().Warn("skip proposing: already signed a proposal in this round", zap.Error(err))
+			return nil, nil
+		}
+	}
 	return ctx.mintNewBlock(privateKey)
 }
 
