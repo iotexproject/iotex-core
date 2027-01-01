@@ -99,7 +99,18 @@ func TestReaderWithHeightClosesWorkingSet(t *testing.T) {
 	core := &coreServiceReaderWithHeight{cs: &coreService{bc: bc, sf: sf}, height: 10}
 	ws := &accountReadWorkingSet{}
 	bc.EXPECT().Genesis().Return(genesis.Default)
-	sf.EXPECT().WorkingSetAtHeight(gomock.Any(), uint64(10)).Return(ws, nil)
+	bc.EXPECT().ContextAtHeight(gomock.Any(), uint64(10)).Return(readTestContext(10), nil)
+	sf.EXPECT().WorkingSetAtHeight(gomock.Any(), uint64(10)).DoAndReturn(
+		func(ctx context.Context, _ uint64) (protocol.StateManagerWithCloser, error) {
+			blkCtx, ok := protocol.GetBlockCtx(ctx)
+			require.True(t, ok)
+			require.Equal(t, uint64(10), blkCtx.BlockHeight)
+			_, ok = protocol.GetBlockchainCtx(ctx)
+			require.True(t, ok)
+			_, ok = protocol.GetFeatureCtx(ctx)
+			require.True(t, ok)
+			return ws, nil
+		})
 	_, _, err := core.stateAndNonce(identityset.Address(0))
 	require.NoError(t, err)
 	require.True(t, ws.closed)

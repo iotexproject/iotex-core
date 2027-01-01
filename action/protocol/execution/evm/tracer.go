@@ -5,6 +5,7 @@ import (
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/tracing"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/pkg/errors"
@@ -20,6 +21,9 @@ import (
 func TraceStart(ctx context.Context, ws protocol.StateManager, elp action.TxDataForSimulation) error {
 	vmCtx, vmCtxExist := protocol.GetVMConfigCtx(ctx)
 	if !vmCtxExist || vmCtx.Tracer == nil {
+		return nil
+	}
+	if hasCtxMark(ctx, nativeActionTraceFrameCtxKey{}) {
 		return nil
 	}
 	evm, err := newEVM(ctx, ws, elp)
@@ -82,6 +86,45 @@ func WithNativeActionTraceFrame(ctx context.Context, elp action.TxDataForSimulat
 		return ctx
 	}
 	return context.WithValue(ctx, nativeActionTraceFrameCtxKey{}, struct{}{})
+}
+
+// wrapNestedTracerHooks wraps tracer hooks for an EVM invocation that runs
+// inside an already-open native action top-level frame (depth 0). It suppresses
+// inner tx lifecycle hooks (OnTxStart/OnTxEnd) and shifts call/opcode depths by
+// +1 so tracers such as callTracer and flatCallTracer attach the inner EVM
+// execution as a child frame instead of a conflicting second top-level call.
+func wrapNestedTracerHooks(orig *tracing.Hooks) *tracing.Hooks {
+	if orig == nil {
+		return nil
+	}
+	wrapped := *orig
+	wrapped.OnTxStart = nil
+	wrapped.OnTxEnd = nil
+	if orig.OnEnter != nil {
+		onEnter := orig.OnEnter
+		wrapped.OnEnter = func(depth int, typ byte, from common.Address, to common.Address, input []byte, gas uint64, value *big.Int) {
+			onEnter(depth+1, typ, from, to, input, gas, value)
+		}
+	}
+	if orig.OnExit != nil {
+		onExit := orig.OnExit
+		wrapped.OnExit = func(depth int, output []byte, gasUsed uint64, err error, reverted bool) {
+			onExit(depth+1, output, gasUsed, err, reverted)
+		}
+	}
+	if orig.OnOpcode != nil {
+		onOpcode := orig.OnOpcode
+		wrapped.OnOpcode = func(pc uint64, op byte, gas, cost uint64, scope tracing.OpContext, rData []byte, depth int, err error) {
+			onOpcode(pc, op, gas, cost, scope, rData, depth+1, err)
+		}
+	}
+	if orig.OnFault != nil {
+		onFault := orig.OnFault
+		wrapped.OnFault = func(pc uint64, op byte, gas, cost uint64, scope tracing.OpContext, depth int, err error) {
+			onFault(pc, op, gas, cost, scope, depth+1, err)
+		}
+	}
+	return &wrapped
 }
 
 // TraceEnd ends tracing the execution of the action in the sealed envelope

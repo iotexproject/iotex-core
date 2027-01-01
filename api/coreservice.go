@@ -384,9 +384,7 @@ func newCoreService(
 }
 
 func (core *coreService) WithHeight(height uint64) CoreServiceReaderWithHeight {
-	// TODO (chenchen): remove this check after archive mode is fully supported
-	// or check the height against tip
-	if !core.archiveSupported {
+	if !core.archiveSupported && (height == 0 || height == core.TipHeight()) {
 		return core
 	}
 	return newCoreServiceWithHeight(core, height)
@@ -398,7 +396,7 @@ func (core *coreService) Account(addr address.Address) (*iotextypes.AccountMeta,
 	defer span.End()
 	addrStr := addr.String()
 	if addrStr == address.RewardingPoolAddr || addrStr == address.StakingBucketPoolAddr {
-		return core.getProtocolAccount(ctx, addrStr)
+		return core.getProtocolAccount(ctx, addrStr, "")
 	}
 	span.AddEvent("accountutil.AccountStateWithHeight")
 	ctx = genesis.WithGenesisContext(ctx, core.bc.Genesis())
@@ -420,7 +418,11 @@ func (core *coreService) BalanceAt(ctx context.Context, addr address.Address, he
 	addrStr := addr.String()
 	if addrStr == address.RewardingPoolAddr || addrStr == address.StakingBucketPoolAddr ||
 		addrStr == address.RewardingProtocol || addrStr == address.StakingProtocolAddr {
-		acc, _, err := core.getProtocolAccount(ctx, addrStr)
+		heightStr := ""
+		if height > 0 {
+			heightStr = strconv.FormatUint(height, 10)
+		}
+		acc, _, err := core.getProtocolAccount(ctx, addrStr, heightStr)
 		if err != nil {
 			return "", err
 		}
@@ -1266,22 +1268,33 @@ func (core *coreService) Stop(_ context.Context) error {
 
 func (core *coreService) readState(ctx context.Context, p protocol.Protocol, height string, methodName []byte, arguments ...[]byte) ([]byte, uint64, error) {
 	generation := core.readCache.Generation()
+	tipHeight := core.bc.TipHeight()
+	targetHeight := tipHeight
+	isHistorical := false
+	if height != "" {
+		inputHeight, err := strconv.ParseUint(height, 0, 64)
+		if err != nil {
+			return nil, 0, err
+		}
+		if inputHeight > tipHeight {
+			return nil, 0, status.Errorf(codes.InvalidArgument, "requested height %d exceeds tip height %d", inputHeight, tipHeight)
+		}
+		if inputHeight < tipHeight {
+			if !core.archiveSupported {
+				return nil, 0, ErrArchiveNotSupported
+			}
+			isHistorical = true
+		}
+		targetHeight = inputHeight
+	}
 	key := ReadKey{
 		Name:   p.Name(),
-		Height: height,
+		Height: strconv.FormatUint(targetHeight, 10),
 		Method: methodName,
 		Args:   arguments,
 	}
-	tipHeight := core.bc.TipHeight()
-	if height == "" {
-		key.Height = strconv.FormatUint(tipHeight, 10)
-	}
 	if d, ok := core.readCache.Get(key.Hash()); ok {
-		h := tipHeight
-		if height != "" {
-			h, _ = strconv.ParseUint(height, 0, 64)
-		}
-		return d, h, nil
+		return d, targetHeight, nil
 	}
 
 	// TODO: need to complete the context
@@ -1290,7 +1303,7 @@ func (core *coreService) readState(ctx context.Context, p protocol.Protocol, hei
 		return nil, 0, err
 	}
 	ctx = protocol.WithBlockCtx(ctx, protocol.BlockCtx{
-		BlockHeight: tipHeight,
+		BlockHeight: targetHeight,
 	})
 	ctx = genesis.WithGenesisContext(
 		protocol.WithRegistry(ctx, core.registry),
@@ -1298,25 +1311,19 @@ func (core *coreService) readState(ctx context.Context, p protocol.Protocol, hei
 	)
 	ctx = protocol.WithFeatureCtx(protocol.WithFeatureWithHeightCtx(ctx))
 
-	if height != "" {
-		inputHeight, err := strconv.ParseUint(height, 0, 64)
+	if isHistorical {
+		// old data, wrap to history state reader
+		historySR, err := core.sf.WorkingSetAtHeight(ctx, targetHeight)
 		if err != nil {
 			return nil, 0, err
 		}
-		if inputHeight < tipHeight {
-			// old data, wrap to history state reader
-			historySR, err := core.sf.WorkingSetAtHeight(ctx, inputHeight)
-			if err != nil {
-				return nil, 0, err
-			}
-			defer historySR.Close()
-			d, h, err := p.ReadState(ctx, historySR, methodName, arguments...)
-			if err == nil {
-				key.Height = strconv.FormatUint(h, 10)
-				core.readCache.PutIfGeneration(key.Hash(), d, generation)
-			}
-			return d, h, err
+		defer historySR.Close()
+		d, h, err := p.ReadState(ctx, historySR, methodName, arguments...)
+		if err == nil {
+			key.Height = strconv.FormatUint(h, 10)
+			core.readCache.PutIfGeneration(key.Hash(), d, generation)
 		}
+		return d, h, err
 	}
 	// TODO: need to distinguish user error and system error
 	d, h, err := p.ReadState(ctx, core.sf, methodName, arguments...)
@@ -2296,7 +2303,7 @@ func (core *coreService) checkActionIndex() error {
 	return nil
 }
 
-func (core *coreService) getProtocolAccount(ctx context.Context, addr string) (*iotextypes.AccountMeta, *iotextypes.BlockIdentifier, error) {
+func (core *coreService) getProtocolAccount(ctx context.Context, addr, height string) (*iotextypes.AccountMeta, *iotextypes.BlockIdentifier, error) {
 	span := tracer.SpanFromContext(ctx)
 	defer span.End()
 	var (
@@ -2306,7 +2313,7 @@ func (core *coreService) getProtocolAccount(ctx context.Context, addr string) (*
 	)
 	switch addr {
 	case address.RewardingPoolAddr, address.RewardingProtocol:
-		if out, err = core.ReadState("rewarding", "", []byte("TotalBalance"), nil); err != nil {
+		if out, err = core.ReadState("rewarding", height, []byte("TotalBalance"), nil); err != nil {
 			return nil, nil, err
 		}
 		val, ok := new(big.Int).SetString(string(out.GetData()), 10)
@@ -2329,7 +2336,7 @@ func (core *coreService) getProtocolAccount(ctx context.Context, addr string) (*
 		if err != nil {
 			return nil, nil, err
 		}
-		if out, err = core.ReadState("staking", "", methodName, [][]byte{arg}); err != nil {
+		if out, err = core.ReadState("staking", height, methodName, [][]byte{arg}); err != nil {
 			return nil, nil, err
 		}
 		acc := iotextypes.AccountMeta{}
@@ -2891,7 +2898,9 @@ func (core *coreService) traceBlock(ctx context.Context, blk *block.Block, confi
 		return nil, nil, nil, err
 	}
 	defer release()
-	ctx, err = core.bc.ContextAtHeight(ctx, blk.Height())
+	// Populate bcCtx.Tip from parent block H-1 to match ValidateBlock / MintNewBlock
+	// (EIP-2935 block hash, EIP-4844 blob gas price, IIP-59 settlement seed).
+	ctx, err = core.bc.ContextAtHeight(ctx, blk.Height()-1)
 	if err != nil {
 		return nil, nil, nil, err
 	}

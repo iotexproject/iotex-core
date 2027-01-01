@@ -221,6 +221,9 @@ func newParams(
 
 	if vmCfg, ok := protocol.GetVMConfigCtx(ctx); ok {
 		vmConfig = vmCfg
+		if vmConfig.Tracer != nil && hasCtxMark(ctx, nativeActionTraceFrameCtxKey{}) {
+			vmConfig.Tracer = wrapNestedTracerHooks(vmConfig.Tracer)
+		}
 	}
 	chainConfig, err := getChainConfig(g.Blockchain, blkCtx.BlockHeight, evmNetworkID, func(height uint64) (*time.Time, error) {
 		return blockHeightToTime(ctx, height)
@@ -541,13 +544,15 @@ func ReadContractStorage(
 	contract address.Address,
 	key []byte,
 ) ([]byte, error) {
-	bcCtx := protocol.MustGetBlockchainCtx(ctx)
-	ctx = protocol.WithFeatureCtx(protocol.WithBlockCtx(protocol.WithActionCtx(ctx,
+	if _, ok := protocol.GetBlockCtx(ctx); !ok {
+		bcCtx := protocol.MustGetBlockchainCtx(ctx)
+		ctx = protocol.WithBlockCtx(ctx, protocol.BlockCtx{
+			BlockHeight: bcCtx.Tip.Height + 1,
+		})
+	}
+	ctx = protocol.WithFeatureCtx(protocol.WithActionCtx(ctx,
 		protocol.ActionCtx{
 			ActionHash: hash.ZeroHash256,
-		}),
-		protocol.BlockCtx{
-			BlockHeight: bcCtx.Tip.Height + 1,
 		},
 	))
 	var stateDB stateDB
@@ -623,13 +628,15 @@ func ReadContractCode(
 	sm protocol.StateManager,
 	contract address.Address,
 ) ([]byte, error) {
-	bcCtx := protocol.MustGetBlockchainCtx(ctx)
-	ctx = protocol.WithFeatureCtx(protocol.WithBlockCtx(protocol.WithActionCtx(ctx,
+	if _, ok := protocol.GetBlockCtx(ctx); !ok {
+		bcCtx := protocol.MustGetBlockchainCtx(ctx)
+		ctx = protocol.WithBlockCtx(ctx, protocol.BlockCtx{
+			BlockHeight: bcCtx.Tip.Height + 1,
+		})
+	}
+	ctx = protocol.WithFeatureCtx(protocol.WithActionCtx(ctx,
 		protocol.ActionCtx{
 			ActionHash: hash.ZeroHash256,
-		}),
-		protocol.BlockCtx{
-			BlockHeight: bcCtx.Tip.Height + 1,
 		},
 	))
 	var stateDB stateDB
@@ -1187,18 +1194,22 @@ func SimulateExecution(
 		retval  []byte
 		receipt *action.Receipt
 	)
-	tErr := TraceStart(ctx, sm, ex)
-	if tErr != nil {
-		log.L().Warn("failed to start trace for simulation", zap.Error(tErr))
+	nestedInNativeFrame := hasCtxMark(ctx, nativeActionTraceFrameCtxKey{})
+	var tErr error
+	if !nestedInNativeFrame {
+		tErr = TraceStart(ctx, sm, ex)
+		if tErr != nil {
+			log.L().Warn("failed to start trace for simulation", zap.Error(tErr))
+		}
+		defer func() {
+			if tErr == nil {
+				TraceEnd(ctx, receipt)
+			}
+			if tCtx, ok := GetTracerCtx(ctx); ok && tCtx.CaptureTx != nil {
+				tCtx.CaptureTx(retval, receipt)
+			}
+		}()
 	}
-	defer func() {
-		if tErr == nil {
-			TraceEnd(ctx, receipt)
-		}
-		if tCtx, ok := GetTracerCtx(ctx); ok && tCtx.CaptureTx != nil {
-			tCtx.CaptureTx(retval, receipt)
-		}
-	}()
 	retval, receipt, err = ExecuteContract(ctx, sm, ex)
 	return retval, receipt, err
 }
