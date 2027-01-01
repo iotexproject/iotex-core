@@ -104,8 +104,9 @@ const (
 
 	// Bounded deferred retry queue for FrameTxs that hit a transient local
 	// refusal during gossip admission.
-	_frameTxGossipRetryMaxEntries = 256
-	_frameTxGossipRetryMaxPerPeer = 16
+	_frameTxGossipRetryMaxEntries  = 256
+	_frameTxGossipRetryMaxPerPeer  = 16
+	_frameTxGossipRetryMaxAltPeers = 2
 )
 
 var _defaultFrameTxGossipRetryBackoffs = []time.Duration{
@@ -125,13 +126,31 @@ const (
 	frameGossipInvalid
 )
 
+type frameGossipReason uint8
+
+const (
+	frameGossipReasonNone frameGossipReason = iota
+	frameGossipReasonPeerScoped
+	frameGossipReasonInFlight
+)
+
 type frameGossipRetryEntry struct {
 	txHash         hash.Hash256
 	publisher      string
 	forwardingPeer string
+	altPeers       []string
+	nextPeerIdx    int
 	act            *iotextypes.Action
 	attempts       int
 	nextAttempt    time.Time
+	inProgress     bool
+}
+
+func (e *frameGossipRetryEntry) allPeersLocked() []string {
+	peers := make([]string, 1+len(e.altPeers))
+	peers[0] = e.forwardingPeer
+	copy(peers[1:], e.altPeers)
+	return peers
 }
 
 type frameTxGossipValidator struct {
@@ -288,6 +307,47 @@ func (v *frameTxGossipValidator) removeRetry(txHash hash.Hash256) {
 	v.retryMu.Unlock()
 }
 
+func (v *frameTxGossipValidator) addAltPeerLocked(entry *frameGossipRetryEntry, publisher, forwardingPeer string, failingPeer bool) bool {
+	if failingPeer || len(entry.altPeers) >= _frameTxGossipRetryMaxAltPeers {
+		return false
+	}
+	peerKey := v.retryPeerKey(forwardingPeer)
+	if peerKey == v.retryPeerKey(entry.forwardingPeer) {
+		return false
+	}
+	for _, existing := range entry.altPeers {
+		if v.retryPeerKey(existing) == peerKey {
+			return false
+		}
+	}
+	if entry.publisher == "" && publisher != "" {
+		entry.publisher = publisher
+	}
+	entry.altPeers = append(entry.altPeers, forwardingPeer)
+	return true
+}
+
+func (v *frameTxGossipValidator) recordRetryAltPeer(txHash hash.Hash256, forwardingPeer string) {
+	if v == nil || txHash == hash.ZeroHash256 {
+		return
+	}
+	peerKey := v.retryPeerKey(forwardingPeer)
+	failingPeer := v.isRecentFailingPeer(peerKey)
+	v.retryMu.Lock()
+	if existing, exists := v.retryByHash[txHash]; exists {
+		v.addAltPeerLocked(existing, "", forwardingPeer, failingPeer)
+	}
+	v.retryMu.Unlock()
+}
+
+func (v *frameTxGossipValidator) removeRetryIfMatch(txHash hash.Hash256, entry *frameGossipRetryEntry) {
+	v.retryMu.Lock()
+	if cur, ok := v.retryByHash[txHash]; ok && cur == entry {
+		v.deleteRetryLocked(txHash)
+	}
+	v.retryMu.Unlock()
+}
+
 func (v *frameTxGossipValidator) enqueueRetry(txHash hash.Hash256, publisher, forwardingPeer string, act *iotextypes.Action) bool {
 	if v == nil || act == nil || txHash == hash.ZeroHash256 {
 		return false
@@ -297,6 +357,7 @@ func (v *frameTxGossipValidator) enqueueRetry(txHash hash.Hash256, publisher, fo
 		return false
 	}
 	peerKey := v.retryPeerKey(forwardingPeer)
+	failingPeer := v.isRecentFailingPeer(peerKey)
 	v.retryMu.Lock()
 	defer v.retryMu.Unlock()
 	if v.seen != nil && v.seen.Contains(txHash) {
@@ -308,7 +369,8 @@ func (v *frameTxGossipValidator) enqueueRetry(txHash hash.Hash256, publisher, fo
 	if v.retryPerPeer == nil {
 		v.retryPerPeer = make(map[string]int)
 	}
-	if _, exists := v.retryByHash[txHash]; exists {
+	if existing, exists := v.retryByHash[txHash]; exists {
+		v.addAltPeerLocked(existing, publisher, forwardingPeer, failingPeer)
 		return false
 	}
 	if len(v.retryByHash) >= _frameTxGossipRetryMaxEntries {
@@ -330,79 +392,152 @@ func (v *frameTxGossipValidator) enqueueRetry(txHash hash.Hash256, publisher, fo
 	return true
 }
 
-func (v *frameTxGossipValidator) rescheduleRetry(ctx context.Context, entry *frameGossipRetryEntry) {
-	if ctx.Err() != nil {
-		return
-	}
+func (v *frameTxGossipValidator) rescheduleInProgressRetry(ctx context.Context, txHash hash.Hash256, entry *frameGossipRetryEntry, lastPeerIdx int) {
 	backoffs := v.retrySchedule()
-	nextIdx := entry.attempts + 1
-	if nextIdx >= len(backoffs) {
-		return
-	}
-	peerKey := v.retryPeerKey(entry.forwardingPeer)
 	v.retryMu.Lock()
 	defer v.retryMu.Unlock()
-	if v.seen != nil && v.seen.Contains(entry.txHash) {
+	cur, ok := v.retryByHash[txHash]
+	if !ok || cur != entry {
 		return
 	}
-	if _, exists := v.retryByHash[entry.txHash]; exists {
+	if ctx.Err() != nil || (v.seen != nil && v.seen.Contains(txHash)) {
+		v.deleteRetryLocked(txHash)
 		return
 	}
-	if len(v.retryByHash) >= _frameTxGossipRetryMaxEntries {
-		return
-	}
-	if v.retryPerPeer[peerKey] >= _frameTxGossipRetryMaxPerPeer {
+	nextIdx := entry.attempts + 1
+	if nextIdx >= len(backoffs) {
+		v.deleteRetryLocked(txHash)
 		return
 	}
 	entry.attempts = nextIdx
+	peerCount := 1 + len(entry.altPeers)
+	entry.nextPeerIdx = (lastPeerIdx + 1) % peerCount
 	entry.nextAttempt = time.Now().Add(backoffs[nextIdx])
-	v.retryByHash[entry.txHash] = entry
-	v.retryPerPeer[peerKey]++
+	entry.inProgress = false
 }
 
-func (v *frameTxGossipValidator) popNextDueRetry(now time.Time) (*frameGossipRetryEntry, time.Time) {
+func (v *frameTxGossipValidator) claimNextDueRetry(now time.Time) (hash.Hash256, time.Time) {
 	v.retryMu.Lock()
 	defer v.retryMu.Unlock()
 	var earliest *frameGossipRetryEntry
 	for _, entry := range v.retryByHash {
+		if entry.inProgress {
+			continue
+		}
 		if earliest == nil || entry.nextAttempt.Before(earliest.nextAttempt) {
 			earliest = entry
 		}
 	}
 	if earliest == nil {
-		return nil, time.Time{}
+		return hash.ZeroHash256, time.Time{}
 	}
 	if earliest.nextAttempt.After(now) {
-		return nil, earliest.nextAttempt
+		return hash.ZeroHash256, earliest.nextAttempt
 	}
-	v.deleteRetryLocked(earliest.txHash)
-	return earliest, time.Time{}
+	earliest.inProgress = true
+	return earliest.txHash, time.Time{}
 }
 
-func (v *frameTxGossipValidator) processRetryEntry(ctx context.Context, entry *frameGossipRetryEntry) {
-	if ctx.Err() != nil {
+func (v *frameTxGossipValidator) processRetryEntry(ctx context.Context, txHash hash.Hash256) {
+	v.retryMu.Lock()
+	entry, exists := v.retryByHash[txHash]
+	if !exists {
+		v.retryMu.Unlock()
 		return
 	}
-	if v.seen != nil && v.seen.Contains(entry.txHash) {
+	if ctx.Err() != nil || (v.seen != nil && v.seen.Contains(txHash)) {
+		v.deleteRetryLocked(txHash)
+		v.retryMu.Unlock()
 		return
 	}
-	_, _, outcome := v.validateOneFrameTx(entry.forwardingPeer, entry.act)
-	switch outcome {
-	case frameGossipValid:
+	act := entry.act
+	publisher := entry.publisher
+	startIdx := entry.nextPeerIdx
+	v.retryMu.Unlock()
+
+	var (
+		finalOutcome     = frameGossipInvalid
+		anyPeerRetryable bool
+		lastPeerIdx      = startIdx
+		allPeerScoped    = true
+		triedCount       = 0
+	)
+	for {
 		if ctx.Err() != nil {
+			v.removeRetryIfMatch(txHash, entry)
 			return
 		}
-		batch := &iotextypes.Actions{Actions: []*iotextypes.Action{entry.act}}
+		v.retryMu.Lock()
+		cur, ok := v.retryByHash[txHash]
+		if !ok || cur != entry {
+			v.retryMu.Unlock()
+			return
+		}
+		if v.seen != nil && v.seen.Contains(txHash) {
+			v.deleteRetryLocked(txHash)
+			v.retryMu.Unlock()
+			return
+		}
+		peers := cur.allPeersLocked()
+		v.retryMu.Unlock()
+
+		if triedCount >= len(peers) {
+			break
+		}
+		idx := (startIdx + triedCount) % len(peers)
+		lastPeerIdx = idx
+		candidatePeer := peers[idx]
+		triedCount++
+
+		_, _, outcome, reason := v.validateOneFrameTxWithReason(candidatePeer, act)
+		finalOutcome = outcome
+		if outcome == frameGossipValid {
+			allPeerScoped = false
+			break
+		}
+		if reason == frameGossipReasonPeerScoped {
+			if outcome == frameGossipRetry {
+				anyPeerRetryable = true
+			}
+			continue
+		}
+		if reason == frameGossipReasonInFlight {
+			finalOutcome = frameGossipRetry
+			allPeerScoped = false
+			break
+		}
+		allPeerScoped = false
+		break
+	}
+
+	if allPeerScoped && anyPeerRetryable {
+		finalOutcome = frameGossipRetry
+	}
+
+	switch finalOutcome {
+	case frameGossipValid:
+		v.retryMu.Lock()
+		cur, ok := v.retryByHash[txHash]
+		alreadySeen := v.seen != nil && v.seen.Contains(txHash)
+		if ok && cur == entry {
+			v.deleteRetryLocked(txHash)
+		}
+		v.retryMu.Unlock()
+		if !ok || cur != entry || alreadySeen || ctx.Err() != nil {
+			return
+		}
+		batch := &iotextypes.Actions{Actions: []*iotextypes.Action{act}}
 		if v.deliverLocal != nil {
-			v.deliverLocal(entry.publisher, batch)
+			v.deliverLocal(publisher, batch)
 		}
 		if v.relaySubset != nil {
 			v.relaySubset(batch)
 		}
 	case frameGossipRetry:
-		v.rescheduleRetry(ctx, entry)
+		v.rescheduleInProgressRetry(ctx, txHash, entry, lastPeerIdx)
 	case frameGossipInvalid, frameGossipAlreadySeen, frameGossipOverQuota:
-		// Non-retryable outcome: drop immediately.
+		// Non-retryable outcome: release slot immediately.
+		v.removeRetryIfMatch(txHash, entry)
 	}
 }
 
@@ -420,9 +555,9 @@ func (v *frameTxGossipValidator) runRetryWorker(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		entry, nextDue := v.popNextDueRetry(time.Now())
-		if entry != nil {
-			v.processRetryEntry(ctx, entry)
+		txHash, nextDue := v.claimNextDueRetry(time.Now())
+		if txHash != hash.ZeroHash256 {
+			v.processRetryEntry(ctx, txHash)
 			continue
 		}
 		if nextDue.IsZero() {
@@ -441,6 +576,12 @@ func (v *frameTxGossipValidator) runRetryWorker(ctx context.Context) {
 		if timer == nil {
 			timer = time.NewTimer(wait)
 		} else {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
 			timer.Reset(wait)
 		}
 		select {
@@ -454,34 +595,35 @@ func (v *frameTxGossipValidator) runRetryWorker(ctx context.Context) {
 
 // beginPrefixCheck claims one worker and one hash for the selected parent.
 func (v *frameTxGossipValidator) beginPrefixCheck(txHash hash.Hash256, peerKey string) (chainservice.FrameTxBroadcastVersion, frameGossipOutcome) {
-	return v.beginPrefixCheckInternal(txHash, peerKey, false)
+	version, outcome, _ := v.beginPrefixCheckInternal(txHash, peerKey, false)
+	return version, outcome
 }
 
-func (v *frameTxGossipValidator) beginPrefixCheckInternal(txHash hash.Hash256, peerKey string, allowRetryOutcome bool) (chainservice.FrameTxBroadcastVersion, frameGossipOutcome) {
+func (v *frameTxGossipValidator) beginPrefixCheckInternal(txHash hash.Hash256, peerKey string, allowRetryOutcome bool) (chainservice.FrameTxBroadcastVersion, frameGossipOutcome, frameGossipReason) {
 	var version chainservice.FrameTxBroadcastVersion
 	v.checkedMu.Lock()
 	if _, busy := v.inFlight[txHash]; busy {
 		v.checkedMu.Unlock()
-		return version, frameGossipOverQuota
+		return version, frameGossipOverQuota, frameGossipReasonInFlight
 	}
 	if len(v.inFlight) >= _frameTxGossipMaxConcurrentChecks {
 		v.checkedMu.Unlock()
 		if allowRetryOutcome && !v.isRecentFailingPeer(peerKey) {
-			return version, frameGossipRetry
+			return version, frameGossipRetry, frameGossipReasonNone
 		}
-		return version, frameGossipOverQuota
+		return version, frameGossipOverQuota, frameGossipReasonNone
 	}
 	if len(v.inFlight) >= _frameTxGossipMaxConcurrentChecks-_frameTxGossipReservedChecks && !v.hasReservedPrefixWorker(peerKey) {
 		v.checkedMu.Unlock()
 		if allowRetryOutcome && !v.isRecentFailingPeer(peerKey) {
-			return version, frameGossipRetry
+			return version, frameGossipRetry, frameGossipReasonPeerScoped
 		}
-		return version, frameGossipOverQuota
+		return version, frameGossipOverQuota, frameGossipReasonPeerScoped
 	}
 	v.inFlight[txHash] = true
 	v.checkedMu.Unlock()
 	if v.getVersion == nil {
-		return version, frameGossipValid
+		return version, frameGossipValid, frameGossipReasonNone
 	}
 
 	// The claimed slot also bounds slow parent lookups. OnRemoved can
@@ -491,10 +633,10 @@ func (v *frameTxGossipValidator) beginPrefixCheckInternal(txHash hash.Hash256, p
 	defer v.checkedMu.Unlock()
 	if err != nil || !v.inFlight[txHash] {
 		delete(v.inFlight, txHash)
-		if allowRetryOutcome {
-			return version, frameGossipRetry
+		if allowRetryOutcome && (err == nil || errors.Is(err, action.ErrFrameTxStateChanged)) {
+			return version, frameGossipRetry, frameGossipReasonNone
 		}
-		return version, frameGossipOverQuota
+		return version, frameGossipOverQuota, frameGossipReasonNone
 	}
 	if v.checkedVersion != version {
 		v.checked.Purge()
@@ -502,9 +644,9 @@ func (v *frameTxGossipValidator) beginPrefixCheckInternal(txHash hash.Hash256, p
 	}
 	if cached, ok := v.checked.Get(txHash); ok {
 		delete(v.inFlight, txHash)
-		return version, cached.(frameGossipOutcome)
+		return version, cached.(frameGossipOutcome), frameGossipReasonNone
 	}
-	return version, frameGossipValid
+	return version, frameGossipValid, frameGossipReasonNone
 }
 
 func (v *frameTxGossipValidator) finishPrefixCheck(txHash hash.Hash256, version chainservice.FrameTxBroadcastVersion, cacheDecision bool, outcome frameGossipOutcome) {
@@ -660,45 +802,78 @@ func isFrameGossipTimeoutErr(err error) bool {
 		errors.Is(err, context.Canceled)
 }
 
-func isFrameGossipOverQuotaErr(err error) bool {
-	return errors.Is(err, action.ErrNonceTooLow) ||
-		errors.Is(err, action.ErrTxPoolOverflow) ||
+func isFrameGossipRetryablePoolErr(err error) bool {
+	return errors.Is(err, action.ErrTxPoolOverflow) ||
 		errors.Is(err, action.ErrReplaceUnderpriced)
 }
 
+func (v *frameTxGossipValidator) classifyFrameGossipError(peerKey string, err error, cacheDecision *bool) frameGossipOutcome {
+	switch {
+	case errors.Is(err, action.ErrFrameTxStateChanged):
+		return frameGossipRetry
+	case errors.Is(err, chainservice.ErrFrameTxAlreadySeen), errors.Is(err, action.ErrExistedInPool):
+		return frameGossipAlreadySeen
+	case errors.Is(err, action.ErrNonceTooLow), errors.Is(err, action.ErrNonceTooHigh):
+		return frameGossipOverQuota
+	case isFrameGossipRetryablePoolErr(err):
+		if !v.isRecentFailingPeer(peerKey) {
+			return frameGossipRetry
+		}
+		return frameGossipOverQuota
+	case errors.Is(err, chainservice.ErrFrameTxNotAcceptedByPool):
+		// Bare ErrFrameTxNotAcceptedByPool (no wrapped cause) is treated as a
+		// transient pool refusal. Wrapped static or policy causes (minimum gas
+		// price, blacklist, insufficient funds, invalid action, etc.) are not
+		// retried and do not debit the forwarding peer.
+		if err == chainservice.ErrFrameTxNotAcceptedByPool && !v.isRecentFailingPeer(peerKey) {
+			return frameGossipRetry
+		}
+		return frameGossipOverQuota
+	default:
+		*cacheDecision = true
+		v.recordPrefixFailure(peerKey)
+		return frameGossipInvalid
+	}
+}
+
 func (v *frameTxGossipValidator) validateOneFrameTx(forwardingPeer string, pb *iotextypes.Action) (txHash hash.Hash256, isFrameTx bool, outcome frameGossipOutcome) {
+	txHash, isFrameTx, outcome, _ = v.validateOneFrameTxWithReason(forwardingPeer, pb)
+	return txHash, isFrameTx, outcome
+}
+
+func (v *frameTxGossipValidator) validateOneFrameTxWithReason(forwardingPeer string, pb *iotextypes.Action) (txHash hash.Hash256, isFrameTx bool, outcome frameGossipOutcome, reason frameGossipReason) {
 	if pb.GetEncoding() != iotextypes.Encoding_TX_CONTAINER {
-		return hash.ZeroHash256, false, frameGossipValid
+		return hash.ZeroHash256, false, frameGossipValid, frameGossipReasonNone
 	}
 	selp, err := v.deserializer.ActionToSealedEnvelope(pb)
 	if err != nil {
-		return hash.ZeroHash256, true, frameGossipInvalid
+		return hash.ZeroHash256, true, frameGossipInvalid, frameGossipReasonNone
 	}
 	if selp.TxType() != action.FrameTxType {
-		return hash.ZeroHash256, false, frameGossipValid
+		return hash.ZeroHash256, false, frameGossipValid, frameGossipReasonNone
 	}
 	if v.chainID != 0 && selp.ChainID() != v.chainID {
-		return hash.ZeroHash256, true, frameGossipInvalid
+		return hash.ZeroHash256, true, frameGossipInvalid, frameGossipReasonNone
 	}
 	ethTx, err := selp.ToEthTx()
 	if err != nil {
-		return hash.ZeroHash256, true, frameGossipInvalid
+		return hash.ZeroHash256, true, frameGossipInvalid, frameGossipReasonNone
 	}
 	ftx, ok := ethTx.FrameTxData()
 	if !ok {
-		return hash.ZeroHash256, true, frameGossipInvalid
+		return hash.ZeroHash256, true, frameGossipInvalid, frameGossipReasonNone
 	}
 	txHash, err = selp.Hash()
 	if err != nil {
-		return hash.ZeroHash256, true, frameGossipInvalid
+		return hash.ZeroHash256, true, frameGossipInvalid, frameGossipReasonNone
 	}
 	// Deduplicate by inner transaction hash before spending any limiter or CPU.
 	if v.seen != nil && v.seen.Contains(txHash) {
-		return txHash, true, frameGossipAlreadySeen
+		return txHash, true, frameGossipAlreadySeen, frameGossipReasonNone
 	}
 	// The caps bound both declarations before their sum is used as a reserve.
 	if evm.CheckFrameTxPrefixGasCaps(ftx) != nil {
-		return txHash, true, frameGossipInvalid
+		return txHash, true, frameGossipInvalid, frameGossipReasonNone
 	}
 	verifyGas, proofGas := evm.FrameTxPrefixDeclaredGas(ftx)
 	costGas := max(verifyGas+proofGas, _frameTxGossipMinPrefixGas)
@@ -706,21 +881,24 @@ func (v *frameTxGossipValidator) validateOneFrameTx(forwardingPeer string, pb *i
 	if peerKey == "" {
 		peerKey = "local"
 	}
-	version, previous := v.beginPrefixCheckInternal(txHash, peerKey, true)
+	version, previous, beginReason := v.beginPrefixCheckInternal(txHash, peerKey, true)
 	if previous != frameGossipValid {
-		return txHash, true, previous
+		if beginReason == frameGossipReasonInFlight {
+			v.recordRetryAltPeer(txHash, forwardingPeer)
+		}
+		return txHash, true, previous, beginReason
 	}
 	cacheDecision := false
 	defer func() { v.finishPrefixCheck(txHash, version, cacheDecision, outcome) }()
 	// Reject far-future nonces outside the pool's nonce window BEFORE charging
-	// gossip gas limiters or running prefix execution.
+	// gossip gas limiters or running prefix execution. Only a transient state
+	// change from the window lookup enters the retry queue.
 	if v.checkNonceWindow != nil {
 		if err := v.checkNonceWindow(selp.SenderAddress(), ftx.Nonce); err != nil {
-			if errors.Is(err, action.ErrFrameTxStateChanged) ||
-				(errors.Is(err, action.ErrNonceTooHigh) && !v.isRecentFailingPeer(peerKey)) {
-				return txHash, true, frameGossipRetry
+			if errors.Is(err, action.ErrFrameTxStateChanged) {
+				return txHash, true, frameGossipRetry, frameGossipReasonNone
 			}
-			return txHash, true, frameGossipOverQuota
+			return txHash, true, frameGossipOverQuota, frameGossipReasonNone
 		}
 	}
 	// Gas-metered rate limit by the direct forwarding libp2p peer (msg.ReceivedFrom),
@@ -732,16 +910,16 @@ func (v *frameTxGossipValidator) validateOneFrameTx(forwardingPeer string, pb *i
 	if peerKey != "local" {
 		if res = v.reserveGas(peerKey, costGas); res == nil {
 			if !v.isRecentFailingPeer(peerKey) {
-				return txHash, true, frameGossipRetry
+				return txHash, true, frameGossipRetry, frameGossipReasonPeerScoped
 			}
-			return txHash, true, frameGossipOverQuota
+			return txHash, true, frameGossipOverQuota, frameGossipReasonPeerScoped
 		}
 	}
 	charge := costGas
 	defer func() { res.settle(charge) }()
 	if !v.canRunPrefixCheck(peerKey) {
 		charge = 0
-		return txHash, true, frameGossipOverQuota
+		return txHash, true, frameGossipOverQuota, frameGossipReasonPeerScoped
 	}
 	var actualGas uint64
 	if v.validateAt != nil {
@@ -754,42 +932,28 @@ func (v *frameTxGossipValidator) validateOneFrameTx(forwardingPeer string, pb *i
 	}
 	if isFrameGossipTimeoutErr(err) {
 		// Timeouts keep the declared reservation without debiting the
-		// direct relay's failure budget, and are retryable.
-		return txHash, true, frameGossipRetry
+		// direct relay's failure budget, and are retryable for clean peers.
+		if !v.isRecentFailingPeer(peerKey) {
+			return txHash, true, frameGossipRetry, frameGossipReasonNone
+		}
+		return txHash, true, frameGossipOverQuota, frameGossipReasonNone
 	}
 	if errors.Is(err, action.ErrFrameTxExpired) {
 		// Expired transactions keep the declared reservation without
 		// debiting the direct relay's failure budget, and are not retried.
-		return txHash, true, frameGossipOverQuota
+		return txHash, true, frameGossipOverQuota, frameGossipReasonNone
 	}
 	charge = min(max(actualGas, _frameTxGossipMinPrefixGas), costGas)
 	if v.getVersion != nil {
 		if current, versionErr := v.getVersion(); versionErr != nil || current != version {
-			return txHash, true, frameGossipRetry
+			return txHash, true, frameGossipRetry, frameGossipReasonNone
 		}
 	}
 	if err != nil {
-		switch {
-		case errors.Is(err, action.ErrFrameTxStateChanged):
-			return txHash, true, frameGossipRetry
-		case errors.Is(err, chainservice.ErrFrameTxAlreadySeen), errors.Is(err, action.ErrExistedInPool):
-			return txHash, true, frameGossipAlreadySeen
-		case errors.Is(err, action.ErrNonceTooLow):
-			return txHash, true, frameGossipOverQuota
-		case isFrameGossipOverQuotaErr(err):
-			return txHash, true, frameGossipRetry
-		case errors.Is(err, chainservice.ErrFrameTxNotAcceptedByPool):
-			// Recheck a mutable slot refusal on retry. The evaluator can
-			// reuse a completed prefix on this parent.
-			return txHash, true, frameGossipRetry
-		default:
-			cacheDecision = true
-			v.recordPrefixFailure(peerKey)
-			return txHash, true, frameGossipInvalid
-		}
+		return txHash, true, v.classifyFrameGossipError(peerKey, err, &cacheDecision), frameGossipReasonNone
 	}
 	v.recordPrefixSuccess(peerKey)
-	return txHash, true, frameGossipValid
+	return txHash, true, frameGossipValid, frameGossipReasonNone
 }
 
 // shouldIgnore returns true when msg should be ignored (ValidationIgnore).

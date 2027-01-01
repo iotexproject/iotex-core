@@ -7,6 +7,7 @@ package chainservice
 
 import (
 	"context"
+	"fmt"
 	"math/big"
 	"sync"
 	"sync/atomic"
@@ -59,9 +60,18 @@ const maxConsensusVoteBytes = 4096
 const maxConsensusUnknownBytes = 512
 
 const (
-	_frameTxHandleActionMaxRetries = 4
-	_frameTxHandleActionRetryDelay = 50 * time.Millisecond
+	_frameTxHandleActionMaxRetries    = 4
+	_frameTxHandleActionRetryDelay    = 50 * time.Millisecond
+	_frameTxHandleActionRetryMaxQueue = 256
 )
+
+type frameTxRetryItem struct {
+	ctx         context.Context
+	act         *action.SealedEnvelope
+	txHash      hash.Hash256
+	attempts    int
+	nextAttempt time.Time
+}
 
 var (
 	// ErrBlockParentUnavailable indicates that sync must commit the parent first.
@@ -125,6 +135,14 @@ type ChainService struct {
 	minter                   *factory.Minter
 	frameTxAdmission         action.SealedEnvelopeValidator
 	frameTxAddRetryDelay     time.Duration
+	frameRetryMu             sync.Mutex
+	frameRetryQueue          map[hash.Hash256]*frameTxRetryItem
+	frameRetryWake           chan struct{}
+	frameRetryBaseCtx        context.Context
+	frameRetryCancel         context.CancelFunc
+	frameRetryRunning        bool
+	frameRetryStopped        bool
+	frameRetryWG             sync.WaitGroup
 
 	lastReceivedBlockHeight uint64
 	paused                  atomic.Bool
@@ -147,6 +165,10 @@ func (cs *ChainService) Start(ctx context.Context) error {
 		return errors.Wrap(err, "failed to start chain service")
 	}
 	ctx, cs.progressCancel = context.WithCancel(ctx)
+	cs.frameRetryMu.Lock()
+	cs.frameRetryStopped = false
+	cs.frameRetryBaseCtx = ctx
+	cs.frameRetryMu.Unlock()
 	cs.progressWG.Add(1)
 	go func() {
 		defer cs.progressWG.Done()
@@ -200,6 +222,7 @@ func (cs *ChainService) monitorChainProgress(ctx context.Context, ticks <-chan t
 func (cs *ChainService) Stop(ctx context.Context) error {
 	cs.lifecycleMu.Lock()
 	defer cs.lifecycleMu.Unlock()
+	cs.stopFrameTxRetryWorker()
 	if cs.progressCancel != nil {
 		cs.progressCancel()
 		cs.progressWG.Wait()
@@ -279,6 +302,176 @@ func (cs *ChainService) HandleBundle(ctx context.Context, bundlePb *iotextypes.B
 	return bp.AddBundle(ctx, zeroAddr, uuid.New().String(), bundle)
 }
 
+func (cs *ChainService) frameTxRetryDelay() time.Duration {
+	if cs.frameTxAddRetryDelay > 0 {
+		return cs.frameTxAddRetryDelay
+	}
+	return _frameTxHandleActionRetryDelay
+}
+
+func (cs *ChainService) enqueueFrameTxRetry(ctx context.Context, txHash hash.Hash256, act *action.SealedEnvelope) bool {
+	if act == nil || txHash == hash.ZeroHash256 || ctx.Err() != nil {
+		return false
+	}
+	delay := cs.frameTxRetryDelay()
+	cs.frameRetryMu.Lock()
+	defer cs.frameRetryMu.Unlock()
+	if cs.frameRetryStopped {
+		return false
+	}
+	if cs.frameRetryQueue == nil {
+		cs.frameRetryQueue = make(map[hash.Hash256]*frameTxRetryItem)
+	}
+	if cs.frameRetryWake == nil {
+		cs.frameRetryWake = make(chan struct{}, 1)
+	}
+	if _, exists := cs.frameRetryQueue[txHash]; exists {
+		return false
+	}
+	if len(cs.frameRetryQueue) >= _frameTxHandleActionRetryMaxQueue {
+		return false
+	}
+	cs.frameRetryQueue[txHash] = &frameTxRetryItem{
+		ctx:         ctx,
+		act:         act,
+		txHash:      txHash,
+		attempts:    0,
+		nextAttempt: time.Now().Add(delay),
+	}
+	if !cs.frameRetryRunning {
+		baseCtx := cs.frameRetryBaseCtx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		workerCtx, cancel := context.WithCancel(baseCtx)
+		cs.frameRetryCancel = cancel
+		cs.frameRetryRunning = true
+		cs.frameRetryWG.Add(1)
+		go cs.runFrameTxRetryWorker(workerCtx)
+	} else {
+		select {
+		case cs.frameRetryWake <- struct{}{}:
+		default:
+		}
+	}
+	return true
+}
+
+func (cs *ChainService) stopFrameTxRetryWorker() {
+	cs.frameRetryMu.Lock()
+	cs.frameRetryStopped = true
+	cs.frameRetryBaseCtx = nil
+	cancel := cs.frameRetryCancel
+	cs.frameRetryCancel = nil
+	clear(cs.frameRetryQueue)
+	cs.frameRetryMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	cs.frameRetryWG.Wait()
+}
+
+func (cs *ChainService) runFrameTxRetryWorker(workerCtx context.Context) {
+	defer cs.frameRetryWG.Done()
+	var timer *time.Timer
+	stopTimer := func() {
+		if timer != nil {
+			timer.Stop()
+			timer = nil
+		}
+	}
+	defer stopTimer()
+
+	for {
+		var (
+			due     *frameTxRetryItem
+			nextDue time.Time
+			wakeCh  chan struct{}
+		)
+		cs.frameRetryMu.Lock()
+		if workerCtx.Err() != nil || cs.frameRetryStopped {
+			clear(cs.frameRetryQueue)
+			cs.frameRetryRunning = false
+			cs.frameRetryCancel = nil
+			cs.frameRetryMu.Unlock()
+			return
+		}
+		now := time.Now()
+		var earliest *frameTxRetryItem
+		for h, item := range cs.frameRetryQueue {
+			if item.ctx.Err() != nil {
+				delete(cs.frameRetryQueue, h)
+				continue
+			}
+			if earliest == nil || item.nextAttempt.Before(earliest.nextAttempt) {
+				earliest = item
+			}
+		}
+		if earliest == nil {
+			cs.frameRetryRunning = false
+			cs.frameRetryCancel = nil
+			cs.frameRetryMu.Unlock()
+			return
+		}
+		if earliest.nextAttempt.After(now) {
+			nextDue = earliest.nextAttempt
+			wakeCh = cs.frameRetryWake
+		} else {
+			due = earliest
+		}
+		cs.frameRetryMu.Unlock()
+
+		if due == nil {
+			wait := time.Until(nextDue)
+			if wait <= 0 {
+				continue
+			}
+			if timer == nil {
+				timer = time.NewTimer(wait)
+			} else {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(wait)
+			}
+			select {
+			case <-workerCtx.Done():
+				continue
+			case <-wakeCh:
+				continue
+			case <-timer.C:
+				continue
+			}
+		}
+
+		addCtx, cancelAdd := context.WithCancel(due.ctx)
+		stopLink := context.AfterFunc(workerCtx, cancelAdd)
+		addErr := cs.actpool.Add(addCtx, due.act)
+		stopLink()
+		cancelAdd()
+
+		retryable := errors.Is(addErr, action.ErrFrameTxStateChanged) && workerCtx.Err() == nil && due.ctx.Err() == nil
+		delay := cs.frameTxRetryDelay()
+		cs.frameRetryMu.Lock()
+		cur, exists := cs.frameRetryQueue[due.txHash]
+		if exists && cur == due {
+			if retryable && due.attempts+1 < _frameTxHandleActionMaxRetries {
+				due.attempts++
+				due.nextAttempt = time.Now().Add(delay)
+			} else {
+				delete(cs.frameRetryQueue, due.txHash)
+			}
+		}
+		cs.frameRetryMu.Unlock()
+		if addErr != nil && !retryable {
+			log.L().Debug(addErr.Error())
+		}
+	}
+}
+
 // HandleAction handles incoming action request.
 func (cs *ChainService) HandleAction(ctx context.Context, actPb *iotextypes.Action) error {
 	if err := action.ValidateProtoDecimalLengths(actPb); err != nil {
@@ -289,36 +482,21 @@ func (cs *ChainService) HandleAction(ctx context.Context, actPb *iotextypes.Acti
 		return err
 	}
 	ctx = protocol.WithRegistry(ctx, cs.registry)
-	err = cs.actpool.Add(ctx, act)
-	if act.TxType() == action.FrameTxType && errors.Is(err, action.ErrFrameTxStateChanged) {
-		delay := cs.frameTxAddRetryDelay
-		if delay <= 0 {
-			delay = _frameTxHandleActionRetryDelay
-		}
-		timer := time.NewTimer(delay)
-		defer timer.Stop()
-		for attempt := 0; attempt < _frameTxHandleActionMaxRetries && errors.Is(err, action.ErrFrameTxStateChanged); attempt++ {
-			if attempt > 0 {
-				timer.Reset(delay)
-			}
-			select {
-			case <-ctx.Done():
-				err = ctx.Err()
-			case <-timer.C:
-				err = cs.actpool.Add(ctx, act)
-			}
-		}
-	}
-	if err != nil {
-		log.L().Debug(err.Error())
-	}
+	addErr := cs.actpool.Add(ctx, act)
 	// TODO: only update action sync for blob action
-	hash, err := act.Hash()
+	actHash, err := act.Hash()
 	if err != nil {
 		return err
 	}
+	if act.TxType() == action.FrameTxType && errors.Is(addErr, action.ErrFrameTxStateChanged) {
+		if !cs.enqueueFrameTxRetry(ctx, actHash, act) {
+			log.L().Debug(addErr.Error())
+		}
+	} else if addErr != nil {
+		log.L().Debug(addErr.Error())
+	}
 	if cs.actionsync != nil {
-		cs.actionsync.ReceiveAction(ctx, hash)
+		cs.actionsync.ReceiveAction(ctx, actHash)
 	}
 	return nil
 }
@@ -818,7 +996,7 @@ func (cs *ChainService) ValidateFrameTxBroadcastAt(selp *action.SealedEnvelope, 
 			CheckFrameTxReplacement(*action.SealedEnvelope) error
 		}); ok {
 			if err := pool.CheckFrameTxReplacement(selp); err != nil {
-				return 0, errors.Wrap(ErrFrameTxNotAcceptedByPool, err.Error())
+				return 0, fmt.Errorf("%w: %w", ErrFrameTxNotAcceptedByPool, err)
 			}
 		}
 	}
@@ -852,7 +1030,7 @@ func (cs *ChainService) ValidateFrameTxBroadcastAt(selp *action.SealedEnvelope, 
 				if errors.Is(perr, action.ErrFrameTxStateChanged) {
 					return gas, perr
 				}
-				return gas, errors.Wrap(ErrFrameTxNotAcceptedByPool, perr.Error())
+				return gas, fmt.Errorf("%w: %w", ErrFrameTxNotAcceptedByPool, perr)
 			}
 		}
 		return gas, nil

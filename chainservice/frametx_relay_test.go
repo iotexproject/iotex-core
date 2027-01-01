@@ -8,6 +8,7 @@ package chainservice
 import (
 	"context"
 	"math/big"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/holiman/uint256"
 	"github.com/iotexproject/iotex-address/address"
+	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -153,11 +155,16 @@ func (s *stubRelayFrameTxValidator) ValidateForRelay(context.Context, *action.Se
 
 type stubFrameTxCheckPool struct {
 	actpool.ActPool
-	checkErr error
+	checkErr   error
+	replaceErr error
 }
 
 func (p *stubFrameTxCheckPool) CheckFrameTxAcceptable(context.Context, *action.SealedEnvelope, address.Address, *big.Int) error {
 	return p.checkErr
+}
+
+func (p *stubFrameTxCheckPool) CheckFrameTxReplacement(*action.SealedEnvelope) error {
+	return p.replaceErr
 }
 
 func (p *stubFrameTxCheckPool) FrameTxRelayPoolVersion() (uint64, bool) {
@@ -204,11 +211,38 @@ func TestValidateFrameTxBroadcastAt_PreservesStateChangedFromPoolCheck(t *testin
 	r.Equal(uint64(42_000), gas)
 	r.ErrorIs(err, ErrFrameTxAlreadySeen)
 
-	// Other pool refusals remain wrapped in ErrFrameTxNotAcceptedByPool.
-	stubPool.checkErr = action.ErrInsufficientFunds
+	// Other pool refusals remain wrapped in ErrFrameTxNotAcceptedByPool while
+	// preserving their underlying sentinel errors via %w wrapping.
+	for _, tc := range []struct {
+		name     string
+		err      error
+		sentinel error
+	}{
+		{"insufficient funds", action.ErrInsufficientFunds, action.ErrInsufficientFunds},
+		{"underpriced", action.ErrUnderpriced, action.ErrUnderpriced},
+		{"blacklisted address", errors.Wrap(action.ErrAddress, "action source address is blacklisted"), action.ErrAddress},
+		{"nonce too high", action.ErrNonceTooHigh, action.ErrNonceTooHigh},
+		{"nonce too low", action.ErrNonceTooLow, action.ErrNonceTooLow},
+		{"pool overflow", errors.Wrap(action.ErrTxPoolOverflow, "payer limit"), action.ErrTxPoolOverflow},
+		{"invalid action", errors.Wrap(action.ErrInvalidAct, "disabled"), action.ErrInvalidAct},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubPool.replaceErr = nil
+			stubPool.checkErr = tc.err
+			gas, err := n.cs.ValidateFrameTxBroadcastAt(tx, version)
+			r.Equal(uint64(42_000), gas)
+			r.ErrorIs(err, ErrFrameTxNotAcceptedByPool)
+			r.ErrorIs(err, tc.sentinel)
+		})
+	}
+
+	// CheckFrameTxReplacement errors also preserve both sentinels.
+	stubPool.checkErr = nil
+	stubPool.replaceErr = errors.Wrap(action.ErrReplaceUnderpriced, "fee bump too small")
 	gas, err = n.cs.ValidateFrameTxBroadcastAt(tx, version)
-	r.Equal(uint64(42_000), gas)
+	r.Zero(gas)
 	r.ErrorIs(err, ErrFrameTxNotAcceptedByPool)
+	r.ErrorIs(err, action.ErrReplaceUnderpriced)
 }
 
 func TestHandleAction_RetriesFrameTxOnStateChanged(t *testing.T) {
@@ -224,14 +258,16 @@ func TestHandleAction_RetriesFrameTxOnStateChanged(t *testing.T) {
 		chain.EXPECT().Genesis().Return(genesis.TestDefault()).AnyTimes()
 		ap := mock_actpool.NewMockActPool(ctrl)
 		ap.EXPECT().Add(gomock.Any(), gomock.Any()).DoAndReturn(addFn).AnyTimes()
-		return &ChainService{
+		cs := &ChainService{
 			chain:                chain,
 			actpool:              ap,
 			frameTxAddRetryDelay: 2 * time.Millisecond,
 		}
+		t.Cleanup(cs.stopFrameTxRetryWorker)
+		return cs
 	}
 
-	t.Run("recovers after transient state change", func(t *testing.T) {
+	t.Run("recovers asynchronously after transient state change", func(t *testing.T) {
 		r := require.New(t)
 		var attempts atomic.Int32
 		cs := newCS(t, func(_ context.Context, _ *action.SealedEnvelope) error {
@@ -241,7 +277,14 @@ func TestHandleAction_RetriesFrameTxOnStateChanged(t *testing.T) {
 			return nil
 		})
 		r.NoError(cs.HandleAction(context.Background(), pb))
-		r.Equal(int32(3), attempts.Load())
+		r.Eventually(func() bool {
+			return attempts.Load() == 3
+		}, time.Second, 2*time.Millisecond)
+		r.Eventually(func() bool {
+			cs.frameRetryMu.Lock()
+			defer cs.frameRetryMu.Unlock()
+			return len(cs.frameRetryQueue) == 0 && !cs.frameRetryRunning
+		}, time.Second, 2*time.Millisecond)
 	})
 
 	t.Run("bounded attempts when state keeps changing", func(t *testing.T) {
@@ -252,7 +295,11 @@ func TestHandleAction_RetriesFrameTxOnStateChanged(t *testing.T) {
 			return action.ErrFrameTxStateChanged
 		})
 		r.NoError(cs.HandleAction(context.Background(), pb))
-		r.Equal(int32(1+_frameTxHandleActionMaxRetries), attempts.Load())
+		r.Eventually(func() bool {
+			cs.frameRetryMu.Lock()
+			defer cs.frameRetryMu.Unlock()
+			return attempts.Load() == int32(1+_frameTxHandleActionMaxRetries) && len(cs.frameRetryQueue) == 0 && !cs.frameRetryRunning
+		}, time.Second, 2*time.Millisecond)
 	})
 
 	t.Run("does not retry non-state-changed error", func(t *testing.T) {
@@ -264,6 +311,9 @@ func TestHandleAction_RetriesFrameTxOnStateChanged(t *testing.T) {
 		})
 		r.NoError(cs.HandleAction(context.Background(), pb))
 		r.Equal(int32(1), attempts.Load())
+		cs.frameRetryMu.Lock()
+		r.Empty(cs.frameRetryQueue)
+		cs.frameRetryMu.Unlock()
 	})
 
 	t.Run("honors context cancellation during backoff", func(t *testing.T) {
@@ -279,7 +329,105 @@ func TestHandleAction_RetriesFrameTxOnStateChanged(t *testing.T) {
 		cs.frameTxAddRetryDelay = time.Second
 		start := time.Now()
 		r.NoError(cs.HandleAction(ctx, pb))
-		r.Less(time.Since(start), 200*time.Millisecond)
+		r.Less(time.Since(start), 50*time.Millisecond)
 		r.Equal(int32(1), attempts.Load())
+		cs.frameRetryMu.Lock()
+		r.Empty(cs.frameRetryQueue)
+		cs.frameRetryMu.Unlock()
+	})
+
+	t.Run("returns immediately so ordinary transfers proceed concurrently", func(t *testing.T) {
+		r := require.New(t)
+		var (
+			frameAttempts atomic.Int32
+			transfersDone atomic.Int32
+			allowFrame    atomic.Bool
+		)
+		cs := newCS(t, func(_ context.Context, act *action.SealedEnvelope) error {
+			if act.TxType() == action.FrameTxType {
+				frameAttempts.Add(1)
+				if !allowFrame.Load() {
+					return action.ErrFrameTxStateChanged
+				}
+				return nil
+			}
+			transfersDone.Add(1)
+			return nil
+		})
+		// Use the production retry delay (50ms -> 200ms total if synchronous).
+		cs.frameTxAddRetryDelay = _frameTxHandleActionRetryDelay
+
+		start := time.Now()
+		r.NoError(cs.HandleAction(context.Background(), pb))
+		for i := uint64(1); i <= 10; i++ {
+			tsf, err := action.SignedTransfer(
+				identityset.Address(2).String(),
+				identityset.PrivateKey(1),
+				i,
+				big.NewInt(1),
+				nil,
+				10_000,
+				big.NewInt(1),
+			)
+			r.NoError(err)
+			r.NoError(cs.HandleAction(context.Background(), tsf.Proto()))
+		}
+		elapsed := time.Since(start)
+		r.Less(elapsed, 40*time.Millisecond, "HandleAction must return immediately without stalling ordinary transfers")
+		r.Equal(int32(10), transfersDone.Load())
+		r.Equal(int32(1), frameAttempts.Load())
+
+		// Once the transient state change clears, the async worker admits the FrameTx.
+		allowFrame.Store(true)
+		r.Eventually(func() bool {
+			return frameAttempts.Load() == 2
+		}, time.Second, 5*time.Millisecond)
+	})
+
+	t.Run("deduplicates by hash, caps queue size, and stops cleanly", func(t *testing.T) {
+		r := require.New(t)
+		cs := newCS(t, func(_ context.Context, _ *action.SealedEnvelope) error {
+			return action.ErrFrameTxStateChanged
+		})
+		cs.frameTxAddRetryDelay = time.Hour
+
+		// Duplicate deliveries of the same hash occupy only one slot.
+		r.NoError(cs.HandleAction(context.Background(), pb))
+		r.NoError(cs.HandleAction(context.Background(), pb))
+		cs.frameRetryMu.Lock()
+		r.Len(cs.frameRetryQueue, 1)
+		cs.frameRetryMu.Unlock()
+
+		// Additional distinct transactions are bounded by _frameTxHandleActionRetryMaxQueue.
+		var wg sync.WaitGroup
+		for i := 1; i <= _frameTxHandleActionRetryMaxQueue+20; i++ {
+			wg.Add(1)
+			go func(nonce uint64) {
+				defer wg.Done()
+				other := sponsoredFrameTx(t, sender, payer, nonce, uint256.NewInt(1_000_000_000))
+				_ = cs.HandleAction(context.Background(), other.Proto())
+			}(uint64(i))
+		}
+		wg.Wait()
+
+		cs.frameRetryMu.Lock()
+		r.Equal(_frameTxHandleActionRetryMaxQueue, len(cs.frameRetryQueue))
+		cs.frameRetryMu.Unlock()
+
+		// Stop cancels and joins the background retry worker promptly.
+		stopDone := make(chan struct{})
+		go func() {
+			cs.stopFrameTxRetryWorker()
+			close(stopDone)
+		}()
+		select {
+		case <-stopDone:
+		case <-time.After(time.Second):
+			t.Fatal("stopFrameTxRetryWorker did not complete promptly")
+		}
+		cs.frameRetryMu.Lock()
+		r.Empty(cs.frameRetryQueue)
+		r.False(cs.frameRetryRunning)
+		cs.frameRetryMu.Unlock()
 	})
 }
