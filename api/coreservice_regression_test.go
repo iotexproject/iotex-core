@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/agiledragon/gomonkey/v2"
+	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
@@ -21,6 +22,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/state/factory"
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
 	"github.com/iotexproject/iotex-core/v2/test/mock/mock_blockchain"
+	"github.com/iotexproject/iotex-core/v2/test/mock/mock_blockdao"
 	"github.com/iotexproject/iotex-core/v2/test/mock/mock_factory"
 	"github.com/iotexproject/iotex-core/v2/test/mock/mock_poll"
 )
@@ -297,4 +299,47 @@ func TestEpochMetaStateHeight(t *testing.T) {
 	pp.EXPECT().ReadState(gomock.Any(), sf, []byte("ActiveBlockProducersByEpoch"), []byte("1")).Return([]byte{}, uint64(4), nil)
 	_, _, _, err := core.EpochMeta(1)
 	require.ErrorContains(t, err, ErrArchiveNotSupported.Error())
+}
+
+func TestReadStateCachedHistoricalHeightOnNonArchiveNode(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	bc := mock_blockchain.NewMockBlockchain(ctrl)
+	dao := mock_blockdao.NewMockBlockDAO(ctrl)
+	pp := mock_poll.NewMockProtocol(ctrl)
+	registry := protocol.NewRegistry()
+	require.NoError(t, registry.Register("poll", pp))
+
+	cache := NewReadCache()
+	core := &coreService{
+		bc:               bc,
+		dao:              dao,
+		registry:         registry,
+		archiveSupported: false,
+		readCache:        cache,
+	}
+
+	// Populate readCache for a historical epoch-start height (height=5 < tip=10),
+	// mirroring how GetEpochMeta populates ActiveBlockProducersByEpoch before
+	// ioctl node delegate calls ReadState at that height.
+	cachedKey := ReadKey{
+		Name:   "poll",
+		Height: "5",
+		Method: []byte("ActiveBlockProducersByEpoch"),
+		Args:   [][]byte{[]byte("2")},
+	}
+	cache.Put(cachedKey.Hash(), []byte("cached-producers"))
+
+	bc.EXPECT().TipHeight().Return(uint64(10)).Times(2)
+	pp.EXPECT().Name().Return("poll").Times(2)
+	dao.EXPECT().GetBlockHash(uint64(5)).Return(hash.ZeroHash256, nil)
+
+	// Cached historical height succeeds on a non-archive node.
+	resp, err := core.ReadState("poll", "5", []byte("ActiveBlockProducersByEpoch"), [][]byte{[]byte("2")})
+	require.NoError(t, err)
+	require.Equal(t, []byte("cached-producers"), resp.Data)
+	require.Equal(t, uint64(5), resp.BlockIdentifier.Height)
+
+	// Uncached historical height still returns ErrArchiveNotSupported on a non-archive node.
+	_, err = core.ReadState("poll", "4", []byte("ActiveBlockProducersByEpoch"), [][]byte{[]byte("1")})
+	require.ErrorIs(t, err, ErrArchiveNotSupported)
 }

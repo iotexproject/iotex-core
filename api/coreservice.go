@@ -1286,9 +1286,6 @@ func (core *coreService) readState(ctx context.Context, p protocol.Protocol, hei
 			return nil, 0, status.Errorf(codes.InvalidArgument, "requested height %d exceeds tip height %d", inputHeight, tipHeight)
 		}
 		if inputHeight < tipHeight {
-			if !core.archiveSupported {
-				return nil, 0, ErrArchiveNotSupported
-			}
 			isHistorical = true
 		}
 		targetHeight = inputHeight
@@ -1301,6 +1298,9 @@ func (core *coreService) readState(ctx context.Context, p protocol.Protocol, hei
 	}
 	if d, ok := core.readCache.Get(key.Hash()); ok {
 		return d, targetHeight, nil
+	}
+	if isHistorical && !core.archiveSupported {
+		return nil, 0, ErrArchiveNotSupported
 	}
 
 	var err error

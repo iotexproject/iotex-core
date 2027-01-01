@@ -279,6 +279,7 @@ func TestReadStateFutureAndHistoricalHeight(t *testing.T) {
 			readCache:        NewReadCache(),
 		}
 		bc.EXPECT().TipHeight().Return(uint64(10)).Times(2)
+		pp.EXPECT().Name().Return("poll").Times(2)
 
 		_, _, err := core.readState(context.Background(), pp, "5", []byte("method"))
 		r.ErrorIs(err, ErrArchiveNotSupported)
