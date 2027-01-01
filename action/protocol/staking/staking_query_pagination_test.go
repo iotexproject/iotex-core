@@ -334,6 +334,50 @@ func TestCompositeStakingStateReaderPaginationSinglePass(t *testing.T) {
 		r.EqualValues(101, h)
 		r.Equal([]uint64{501}, bucketIndices(got.Buckets))
 	})
+
+	t.Run("composite readStateBuckets falls back to nativeSR before earliest indexer snapshot", func(t *testing.T) {
+		r := require.New(t)
+		testPath, err := testutil.PathOfTempFile("test-composite-unindexed-earlier")
+		r.NoError(err)
+		defer testutil.CleanupPath(testPath)
+		cfg := db.DefaultConfig
+		cfg.DbPath = testPath
+		cbi, err := NewStakingCandidatesBucketsIndexer(db.NewBoltDB(cfg))
+		r.NoError(err)
+		r.NoError(cbi.Start(ctx))
+		defer func() { r.NoError(cbi.Stop(ctx)) }()
+
+		// First indexed snapshot is at epoch 3 start height 201 (even an empty
+		// snapshot writes a key because Hash160b(nil) is non-zero).
+		r.NoError(cbi.PutBuckets(201, &iotextypes.VoteBucketList{}))
+
+		// Querying epoch 2 start height 101 (< 201, before earliest snapshot)
+		// must return ok=false from the indexer and fall back to nativeSR.
+		bkts, ok, err := cbi.getAllBucketsAtExactHeight(101)
+		r.NoError(err)
+		r.False(ok)
+		r.Nil(bkts)
+
+		// Querying height 201 (an indexed empty snapshot) must return ok=true with 0 buckets.
+		bkts, ok, err = cbi.getAllBucketsAtExactHeight(201)
+		r.NoError(err)
+		r.True(ok)
+		r.Empty(bkts.Buckets)
+
+		ctrl := gomock.NewController(t)
+		sfHist := newMockSF(ctrl, 101, true)
+		ciHist := NewMockContractStakingIndexerWithBucketType(ctrl)
+		ciHist.EXPECT().Buckets(uint64(101)).Return(contractBuckets, nil).Times(1)
+		stakeSRHist, err := newCompositeStakingStateReader(cbi, sfHist, func(v *VoteBucket, _ bool) *big.Int { return v.StakedAmount }, ciHist)
+		r.NoError(err)
+
+		got, h, err := stakeSRHist.readStateBuckets(ctx, &iotexapi.ReadStakingDataRequest_VoteBuckets{
+			Pagination: &iotexapi.PaginationParam{Offset: 0, Limit: 10},
+		})
+		r.NoError(err)
+		r.EqualValues(101, h)
+		r.Equal([]uint64{0, 1, 2, 10, 11}, bucketIndices(got.Buckets))
+	})
 }
 
 func TestCandidateStateReaderDeterministicPaginationAndMissingCandidateHeight(t *testing.T) {

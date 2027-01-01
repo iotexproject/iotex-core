@@ -574,7 +574,10 @@ func (b *BoltDB) SeekPrev(name []byte, key uint64) ([]byte, error) {
 		// seek to start
 		cur := bucket.Cursor()
 		cur.Seek(byteutil.Uint64ToBytesBigEndian(key))
-		_, v := cur.Prev()
+		k, v := cur.Prev()
+		if k == nil {
+			return errors.Wrapf(ErrNotExist, "key before %d doesn't exist in bucket = %x", key, name)
+		}
 		value = make([]byte, len(v))
 		copy(value, v)
 		return nil

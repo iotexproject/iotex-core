@@ -205,9 +205,10 @@ func (cbi *CandidatesBucketsIndexer) GetBuckets(height uint64, offset, limit uin
 }
 
 // getAllBucketsAtExactHeight returns all native buckets from the indexer if
-// and only if the indexer has indexed up to at least height. Otherwise ok is
-// false so callers can fall back to the state reader at height without mixing
-// snapshots from different heights.
+// and only if the indexer has a snapshot covering height (i.e., height is at
+// most latestBucketsHeight and at or after the earliest indexed snapshot).
+// Otherwise ok is false so callers can fall back to the state reader at height
+// without mixing snapshots from different heights.
 func (cbi *CandidatesBucketsIndexer) getAllBucketsAtExactHeight(height uint64) (*iotextypes.VoteBucketList, bool, error) {
 	cbi.mu.RLock()
 	if height > cbi.latestBucketsHeight {
@@ -218,7 +219,7 @@ func (cbi *CandidatesBucketsIndexer) getAllBucketsAtExactHeight(height uint64) (
 	cbi.mu.RUnlock()
 	cause := errors.Cause(err)
 	if cause == db.ErrNotExist || cause == db.ErrBucketNotExist {
-		return &iotextypes.VoteBucketList{}, true, nil
+		return nil, false, nil
 	}
 	if err != nil {
 		return nil, false, err
