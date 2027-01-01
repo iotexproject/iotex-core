@@ -61,3 +61,37 @@ func TestProposalRecordsSigningAndRefusesConflictingMintAfterRestart(t *testing.
 
 	r.NoError(node.ctx.Stop(context.Background()))
 }
+
+func TestProposalRefusesMintAfterPersistedEmptyProposalVote(t *testing.T) {
+	r := require.New(t)
+	keys, delegates := roundLockKeys()
+	producer := identityset.PrivateKey(25)
+	round0 := time.Unix(rlRound0TS, 0)
+
+	dbPath := filepath.Join(t.TempDir(), "consensus-empty.db")
+	node := newRLNodeWithDB(t, producer, delegates, keys, 3, dbPath)
+	node.setClock(round0)
+	node.prepare(51, 0)
+	r.True(node.ctx.round.enforceLock)
+
+	// Persist an empty-block PROPOSAL(nil) vote for (height=51, round=0).
+	r.NoError(node.ctx.round.eManager.RecordSignedVote(PROPOSAL, &signedVote{
+		height:  51,
+		round:   0,
+		blkHash: nil,
+	}))
+	r.Nil(node.ctx.round.CachedMintedBlock())
+
+	// mintNewBlock / Proposal() must refuse before minting any new block.
+	msg, err := node.ctx.Proposal()
+	r.Error(err)
+	r.Nil(msg)
+	r.Contains(err.Error(), "refuse to sign")
+	r.Nil(node.ctx.round.CachedMintedBlock(), "must not mint a block after persisted PROPOSAL(nil) vote")
+
+	// When enforceLock is disabled, checkBeforeMintProposal is a no-op.
+	node.ctx.round.enforceLock = false
+	r.NoError(node.ctx.round.checkBeforeMintProposal())
+
+	r.NoError(node.ctx.Stop(context.Background()))
+}

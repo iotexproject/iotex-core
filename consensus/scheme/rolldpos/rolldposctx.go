@@ -1311,7 +1311,7 @@ func (ctx *rollDPoSCtx) mintNewBlock(privateKey crypto.PrivateKey) (*EndorsedCon
 	if blk == nil {
 		// If a PROPOSAL was already signed in this (height, round) and no
 		// cached block is available, refuse to mint a conflicting proposal.
-		if _, err := ctx.round.checkSigning(PROPOSAL, nil); err != nil {
+		if err := ctx.round.checkBeforeMintProposal(); err != nil {
 			return nil, err
 		}
 		// in case that there is no cached block in eManagerDB, it mints a new block.

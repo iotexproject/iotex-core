@@ -12,6 +12,8 @@ import (
 
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
+
+	"github.com/iotexproject/iotex-core/v2/db/batch"
 )
 
 func TestBoltDBZeroRetriesExecutesMutations(t *testing.T) {
@@ -59,6 +61,31 @@ func TestBoltDBZeroRetriesExecutesMutations(t *testing.T) {
 	val, err = ri.Get(30)
 	r.NoError(err)
 	r.Equal([]byte("val30"), val)
+}
+
+func TestBoltDBVersionedZeroRetriesCommitBatch(t *testing.T) {
+	r := require.New(t)
+	dbPath := filepath.Join(t.TempDir(), "versioned-zero-retries.db")
+	b := NewBoltDBVersioned(Config{
+		DbPath:     dbPath,
+		NumRetries: 0,
+	}, VnsOption(Namespace{ns: "vns", keyLen: 4}))
+	ctx := context.Background()
+	r.NoError(b.Start(ctx))
+	defer func() { r.NoError(b.Stop(ctx)) }()
+
+	kvsb := batch.NewBatch()
+	kvsb.Put("vns", []byte("key1"), []byte("val1"), "put versioned")
+	kvsb.Put("plain", []byte("pk1"), []byte("pv1"), "put non-versioned")
+	r.NoError(b.CommitBatch(1, kvsb))
+
+	gotV, err := b.Get(1, "vns", []byte("key1"))
+	r.NoError(err)
+	r.Equal([]byte("val1"), gotV)
+
+	gotP, err := b.Get(1, "plain", []byte("pk1"))
+	r.NoError(err)
+	r.Equal([]byte("pv1"), gotP)
 }
 
 type stubRangeKV struct {
