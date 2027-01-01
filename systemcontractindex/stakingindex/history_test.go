@@ -2,6 +2,7 @@ package stakingindex
 
 import (
 	"context"
+	"errors"
 	"math/big"
 	"path/filepath"
 	"testing"
@@ -71,4 +72,49 @@ func TestBucketsByCandidateExcludesMutedBuckets(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, all, 3)
 	require.Equal(t, address.ZeroAddress, all[1].Candidate.String())
+}
+
+func TestHistoryIndexerBucketsByIndicesSkipsMissingBuckets(t *testing.T) {
+	contract, candidate, owner := identityset.Address(0), identityset.Address(1), identityset.Address(3)
+	stored := map[uint64]*Bucket{
+		2: {Candidate: candidate, Owner: owner, StakedAmount: big.NewInt(200), StakedDuration: 10},
+		5: {Candidate: candidate, Owner: owner, StakedAmount: big.NewInt(500), StakedDuration: 20},
+	}
+
+	ctrl := gomock.NewController(t)
+	reader := mock_chainmanager.NewMockStateReader(ctrl)
+	reader.EXPECT().State(gomock.AssignableToTypeOf(&Bucket{}), gomock.Any()).DoAndReturn(func(obj any, opts ...protocol.StateOption) (uint64, error) {
+		cfg := &protocol.StateConfig{}
+		for _, opt := range opts {
+			require.NoError(t, opt(cfg))
+		}
+		idx := byteutil.BytesToUint64(cfg.Key)
+		if idx == 777 {
+			return 0, errors.New("backend failure")
+		}
+		b, ok := stored[idx]
+		if !ok {
+			return 0, state.ErrStateNotExist
+		}
+		*(obj.(*Bucket)) = *b
+		return 10, nil
+	}).AnyTimes()
+
+	gbdFn := func(view uint64) BlocksDurationFn {
+		return func(start, end uint64) time.Duration { return time.Duration(end-start) * time.Second }
+	}
+	history := NewHistoryIndexer(reader, contract, 1, nil, nil, gbdFn)
+
+	// Missing indices (1, 99) are skipped and returned indices stay aligned with found buckets.
+	got, err := history.BucketsByIndices([]uint64{1, 2, 99, 5}, 10)
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+	require.Equal(t, uint64(2), got[0].Index)
+	require.Equal(t, big.NewInt(200), got[0].StakedAmount)
+	require.Equal(t, uint64(5), got[1].Index)
+	require.Equal(t, big.NewInt(500), got[1].StakedAmount)
+
+	// Unexpected storage errors are still propagated.
+	_, err = history.BucketsByIndices([]uint64{2, 777}, 10)
+	require.ErrorContains(t, err, "backend failure")
 }

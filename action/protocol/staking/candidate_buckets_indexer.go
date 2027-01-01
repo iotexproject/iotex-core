@@ -7,6 +7,7 @@ package staking
 
 import (
 	"context"
+	"sync"
 
 	"github.com/pkg/errors"
 	"google.golang.org/protobuf/proto"
@@ -37,6 +38,7 @@ var (
 
 // CandidatesBucketsIndexer is an indexer to store candidates by given height
 type CandidatesBucketsIndexer struct {
+	mu                     sync.RWMutex
 	latestCandidatesHeight uint64
 	latestBucketsHeight    uint64
 	latestCandidatesHash   hash.Hash160
@@ -56,6 +58,8 @@ func NewStakingCandidatesBucketsIndexer(kv db.KVStoreForRangeIndex) (*Candidates
 
 // Start starts the indexer
 func (cbi *CandidatesBucketsIndexer) Start(ctx context.Context) error {
+	cbi.mu.Lock()
+	defer cbi.mu.Unlock()
 	if err := cbi.kvStore.Start(ctx); err != nil {
 		return err
 	}
@@ -103,6 +107,8 @@ func (cbi *CandidatesBucketsIndexer) Start(ctx context.Context) error {
 
 // Stop stops the indexer
 func (cbi *CandidatesBucketsIndexer) Stop(ctx context.Context) error {
+	cbi.mu.Lock()
+	defer cbi.mu.Unlock()
 	return cbi.kvStore.Stop(ctx)
 }
 
@@ -113,6 +119,8 @@ func (cbi *CandidatesBucketsIndexer) PutCandidates(height uint64, candidates *io
 		return err
 	}
 
+	cbi.mu.Lock()
+	defer cbi.mu.Unlock()
 	if err := cbi.putToIndexer(StakingCandidatesNamespace, height, candidatesBytes); err != nil {
 		return err
 	}
@@ -122,11 +130,13 @@ func (cbi *CandidatesBucketsIndexer) PutCandidates(height uint64, candidates *io
 
 // GetCandidates gets candidates from indexer given epoch start height
 func (cbi *CandidatesBucketsIndexer) GetCandidates(height uint64, offset, limit uint32) (*iotextypes.CandidateListV2, uint64, error) {
+	cbi.mu.RLock()
 	if height > cbi.latestCandidatesHeight {
 		height = cbi.latestCandidatesHeight
 	}
-	candidateList := &iotextypes.CandidateListV2{}
 	ret, err := getFromIndexer(cbi.kvStore, StakingCandidatesNamespace, height)
+	cbi.mu.RUnlock()
+	candidateList := &iotextypes.CandidateListV2{}
 	cause := errors.Cause(err)
 	if cause == db.ErrNotExist || cause == db.ErrBucketNotExist {
 		return candidateList, height, nil
@@ -158,6 +168,8 @@ func (cbi *CandidatesBucketsIndexer) PutBuckets(height uint64, buckets *iotextyp
 		return err
 	}
 
+	cbi.mu.Lock()
+	defer cbi.mu.Unlock()
 	if err := cbi.putToIndexer(StakingBucketsNamespace, height, bucketsBytes); err != nil {
 		return err
 	}
@@ -167,11 +179,13 @@ func (cbi *CandidatesBucketsIndexer) PutBuckets(height uint64, buckets *iotextyp
 
 // GetBuckets gets vote buckets from indexer given epoch start height
 func (cbi *CandidatesBucketsIndexer) GetBuckets(height uint64, offset, limit uint32) (*iotextypes.VoteBucketList, uint64, error) {
+	cbi.mu.RLock()
 	if height > cbi.latestBucketsHeight {
 		height = cbi.latestBucketsHeight
 	}
-	buckets := &iotextypes.VoteBucketList{}
 	ret, err := getFromIndexer(cbi.kvStore, StakingBucketsNamespace, height)
+	cbi.mu.RUnlock()
+	buckets := &iotextypes.VoteBucketList{}
 	cause := errors.Cause(err)
 	if cause == db.ErrNotExist || cause == db.ErrBucketNotExist {
 		return buckets, height, nil
@@ -188,6 +202,32 @@ func (cbi *CandidatesBucketsIndexer) GetBuckets(height uint64, offset, limit uin
 	}
 	buckets.Buckets = buckets.Buckets[start:end]
 	return buckets, height, nil
+}
+
+// getAllBucketsAtExactHeight returns all native buckets from the indexer if
+// and only if the indexer has indexed up to at least height. Otherwise ok is
+// false so callers can fall back to the state reader at height without mixing
+// snapshots from different heights.
+func (cbi *CandidatesBucketsIndexer) getAllBucketsAtExactHeight(height uint64) (*iotextypes.VoteBucketList, bool, error) {
+	cbi.mu.RLock()
+	if height > cbi.latestBucketsHeight {
+		cbi.mu.RUnlock()
+		return nil, false, nil
+	}
+	ret, err := getFromIndexer(cbi.kvStore, StakingBucketsNamespace, height)
+	cbi.mu.RUnlock()
+	cause := errors.Cause(err)
+	if cause == db.ErrNotExist || cause == db.ErrBucketNotExist {
+		return &iotextypes.VoteBucketList{}, true, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	buckets := &iotextypes.VoteBucketList{}
+	if err := proto.Unmarshal(ret, buckets); err != nil {
+		return nil, false, err
+	}
+	return buckets, true, nil
 }
 
 // pageBounds returns the [start, end) slice bounds of the page described by

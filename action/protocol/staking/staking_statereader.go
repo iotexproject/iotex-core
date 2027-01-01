@@ -16,6 +16,7 @@ import (
 
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
 	"github.com/iotexproject/iotex-core/v2/action/protocol/rolldpos"
+	"github.com/iotexproject/iotex-core/v2/state"
 )
 
 type (
@@ -53,27 +54,41 @@ func (c *compositeStakingStateReader) readStateBuckets(ctx context.Context, req 
 		epochStartHeight = rp.GetEpochHeight(rp.GetEpochNum(inputHeight))
 	}
 
-	var (
-		buckets *iotextypes.VoteBucketList
-		height  uint64
-	)
-	if epochStartHeight != 0 && c.nativeIndexer != nil {
-		// read native buckets from indexer
-		buckets, height, err = c.nativeIndexer.GetBuckets(epochStartHeight, req.GetPagination().GetOffset(), req.GetPagination().GetLimit())
-		if err != nil {
-			return nil, 0, err
-		}
-	} else {
-		// read native buckets from state
-		buckets, height, err = c.nativeSR.readStateBuckets(ctx, req)
-		if err != nil {
-			return nil, 0, err
-		}
-	}
+	offset := req.GetPagination().GetOffset()
+	limit := req.GetPagination().GetLimit()
 
 	if !c.isContractStakingEnabled() {
-		buckets.Buckets = getPageOfArray(buckets.Buckets, int(req.GetPagination().GetOffset()), int(req.GetPagination().GetLimit()))
-		return buckets, height, nil
+		if epochStartHeight != 0 && c.nativeIndexer != nil {
+			// read native buckets from indexer (paginated once)
+			return c.nativeIndexer.GetBuckets(epochStartHeight, offset, limit)
+		}
+		// read native buckets from state (paginated once)
+		return c.nativeSR.readStateBuckets(ctx, req)
+	}
+
+	var (
+		indexedNative *iotextypes.VoteBucketList
+		nativeBuckets []*VoteBucket
+		height        uint64
+	)
+	// Only reuse the native epoch-boundary snapshot when its height matches
+	// inputHeight; otherwise fall back to nativeSR so native and contract
+	// buckets come from the same height.
+	if epochStartHeight != 0 && epochStartHeight == inputHeight && c.nativeIndexer != nil {
+		bkts, ok, err := c.nativeIndexer.getAllBucketsAtExactHeight(inputHeight)
+		if err != nil {
+			return nil, 0, err
+		}
+		if ok {
+			indexedNative = bkts
+			height = inputHeight
+		}
+	}
+	if indexedNative == nil {
+		nativeBuckets, height, err = c.nativeSR.NativeBuckets()
+		if err != nil {
+			return nil, 0, err
+		}
 	}
 
 	// read nft buckets
@@ -85,25 +100,60 @@ func (c *compositeStakingStateReader) readStateBuckets(ctx context.Context, req 
 		}
 		nftBuckets = append(nftBuckets, bkts...)
 	}
-	lsdIoTeXBuckets, err := toIoTeXTypesVoteBucketList(c.nativeSR.SR(), nftBuckets)
-	if err != nil {
-		return nil, 0, err
+
+	nativeLen := len(nativeBuckets)
+	if indexedNative != nil {
+		nativeLen = len(indexedNative.Buckets)
 	}
-	// merge native and nft buckets
-	buckets.Buckets = append(buckets.Buckets, lsdIoTeXBuckets.Buckets...)
-	buckets.Buckets = getPageOfArray(buckets.Buckets, int(req.GetPagination().GetOffset()), int(req.GetPagination().GetLimit()))
-	return buckets, height, err
+	nStart, nEnd, cStart, cEnd := compositePageBounds(nativeLen, len(nftBuckets), offset, limit)
+
+	res := &iotextypes.VoteBucketList{
+		Buckets: make([]*iotextypes.VoteBucket, 0, (nEnd-nStart)+(cEnd-cStart)),
+	}
+	if nEnd > nStart {
+		if indexedNative != nil {
+			res.Buckets = append(res.Buckets, indexedNative.Buckets[nStart:nEnd]...)
+		} else {
+			nativeIoTeXBuckets, err := toIoTeXTypesVoteBucketList(c.nativeSR.SR(), nativeBuckets[nStart:nEnd])
+			if err != nil {
+				return nil, 0, err
+			}
+			res.Buckets = append(res.Buckets, nativeIoTeXBuckets.Buckets...)
+		}
+	}
+	if cEnd > cStart {
+		lsdIoTeXBuckets, err := toIoTeXTypesVoteBucketList(c.nativeSR.SR(), nftBuckets[cStart:cEnd])
+		if err != nil {
+			return nil, 0, err
+		}
+		res.Buckets = append(res.Buckets, lsdIoTeXBuckets.Buckets...)
+	}
+	return res, height, nil
 }
 
 func (c *compositeStakingStateReader) readStateBucketsByVoter(ctx context.Context, req *iotexapi.ReadStakingDataRequest_VoteBucketsByVoter) (*iotextypes.VoteBucketList, uint64, error) {
-	// read native buckets
-	buckets, height, err := c.nativeSR.readStateBucketsByVoter(ctx, req)
+	if !c.isContractStakingEnabled() {
+		return c.nativeSR.readStateBucketsByVoter(ctx, req)
+	}
+
+	voter, err := address.FromString(req.GetVoterAddress())
 	if err != nil {
 		return nil, 0, err
 	}
-	if !c.isContractStakingEnabled() {
-		buckets.Buckets = getPageOfArray(buckets.Buckets, int(req.GetPagination().GetOffset()), int(req.GetPagination().GetLimit()))
-		return buckets, height, err
+	indices, height, err := c.nativeSR.NativeBucketIndicesByVoter(voter)
+	var nativeBuckets []*VoteBucket
+	switch {
+	case errors.Cause(err) == state.ErrStateNotExist:
+		if height == 0 {
+			height = c.nativeSR.Height()
+		}
+	case err != nil:
+		return nil, height, err
+	case indices != nil:
+		nativeBuckets, err = c.nativeSR.NativeBucketsWithIndices(*indices)
+		if err != nil {
+			return nil, height, err
+		}
 	}
 
 	// read LSD buckets
@@ -116,33 +166,35 @@ func (c *compositeStakingStateReader) readStateBucketsByVoter(ctx context.Contex
 		nftBuckets = append(nftBuckets, bkts...)
 	}
 	nftBuckets = filterBucketsByVoter(nftBuckets, req.GetVoterAddress())
-	lsdIoTeXBuckets, err := toIoTeXTypesVoteBucketList(c.nativeSR.SR(), nftBuckets)
-	if err != nil {
-		return nil, 0, err
-	}
-	// merge native and LSD buckets
-	buckets.Buckets = append(buckets.Buckets, lsdIoTeXBuckets.Buckets...)
-	buckets.Buckets = getPageOfArray(buckets.Buckets, int(req.GetPagination().GetOffset()), int(req.GetPagination().GetLimit()))
-	return buckets, height, err
+	return c.paginateCompositeVoteBuckets(nativeBuckets, nftBuckets, height, req.GetPagination().GetOffset(), req.GetPagination().GetLimit())
 }
 
 func (c *compositeStakingStateReader) readStateBucketsByCandidate(ctx context.Context, req *iotexapi.ReadStakingDataRequest_VoteBucketsByCandidate) (*iotextypes.VoteBucketList, uint64, error) {
-	// read native buckets
-	buckets, height, err := c.nativeSR.readStateBucketsByCandidate(ctx, req)
-	if err != nil {
-		return nil, 0, err
+	if !c.isContractStakingEnabled() {
+		return c.nativeSR.readStateBucketsByCandidate(ctx, req)
 	}
 
-	if !c.isContractStakingEnabled() {
-		buckets.Buckets = getPageOfArray(buckets.Buckets, int(req.GetPagination().GetOffset()), int(req.GetPagination().GetLimit()))
-		return buckets, height, err
+	candidate := c.nativeSR.GetCandidateByName(req.GetCandName())
+	if candidate == nil {
+		return &iotextypes.VoteBucketList{}, c.nativeSR.Height(), nil
+	}
+	indices, height, err := c.nativeSR.NativeBucketIndicesByCandidate(candidate.GetIdentifier())
+	var nativeBuckets []*VoteBucket
+	switch {
+	case errors.Cause(err) == state.ErrStateNotExist:
+		if height == 0 {
+			height = c.nativeSR.Height()
+		}
+	case err != nil:
+		return nil, height, err
+	case indices != nil:
+		nativeBuckets, err = c.nativeSR.NativeBucketsWithIndices(*indices)
+		if err != nil {
+			return nil, height, err
+		}
 	}
 
 	// read nft buckets
-	candidate := c.nativeSR.GetCandidateByName(req.GetCandName())
-	if candidate == nil {
-		return &iotextypes.VoteBucketList{}, height, nil
-	}
 	nftBuckets := make([]*VoteBucket, 0)
 	for _, indexer := range c.contractIndexers {
 		bkts, err := indexer.BucketsByCandidate(candidate.GetIdentifier(), height)
@@ -151,14 +203,58 @@ func (c *compositeStakingStateReader) readStateBucketsByCandidate(ctx context.Co
 		}
 		nftBuckets = append(nftBuckets, bkts...)
 	}
-	lsdIoTeXBuckets, err := toIoTeXTypesVoteBucketList(c.nativeSR.SR(), nftBuckets)
-	if err != nil {
-		return nil, 0, err
+	return c.paginateCompositeVoteBuckets(nativeBuckets, nftBuckets, height, req.GetPagination().GetOffset(), req.GetPagination().GetLimit())
+}
+
+func (c *compositeStakingStateReader) paginateCompositeVoteBuckets(nativeBuckets, nftBuckets []*VoteBucket, height uint64, offset, limit uint32) (*iotextypes.VoteBucketList, uint64, error) {
+	nStart, nEnd, cStart, cEnd := compositePageBounds(len(nativeBuckets), len(nftBuckets), offset, limit)
+	res := &iotextypes.VoteBucketList{
+		Buckets: make([]*iotextypes.VoteBucket, 0, (nEnd-nStart)+(cEnd-cStart)),
 	}
-	// merge native and nft buckets
-	buckets.Buckets = append(buckets.Buckets, lsdIoTeXBuckets.Buckets...)
-	buckets.Buckets = getPageOfArray(buckets.Buckets, int(req.GetPagination().GetOffset()), int(req.GetPagination().GetLimit()))
-	return buckets, height, err
+	if nEnd > nStart {
+		nativeIoTeXBuckets, err := toIoTeXTypesVoteBucketList(c.nativeSR.SR(), nativeBuckets[nStart:nEnd])
+		if err != nil {
+			return nil, 0, err
+		}
+		res.Buckets = append(res.Buckets, nativeIoTeXBuckets.Buckets...)
+	}
+	if cEnd > cStart {
+		lsdIoTeXBuckets, err := toIoTeXTypesVoteBucketList(c.nativeSR.SR(), nftBuckets[cStart:cEnd])
+		if err != nil {
+			return nil, 0, err
+		}
+		res.Buckets = append(res.Buckets, lsdIoTeXBuckets.Buckets...)
+	}
+	return res, height, nil
+}
+
+// compositePageBounds splits a single (offset, limit) page request over the
+// logical concatenation of firstLen items followed by secondLen items without
+// uint32 overflow.
+func compositePageBounds(firstLen, secondLen int, offset, limit uint32) (firstStart, firstEnd, secondStart, secondEnd int) {
+	if limit == 0 {
+		return 0, 0, 0, 0
+	}
+	start := uint64(offset)
+	end := start + uint64(limit)
+	n1 := uint64(firstLen)
+	n2 := uint64(secondLen)
+
+	if start < n1 {
+		firstStart = int(start)
+		firstEnd = int(min(end, n1))
+	}
+	if end > n1 {
+		var s2 uint64
+		if start > n1 {
+			s2 = start - n1
+		}
+		if s2 < n2 {
+			secondStart = int(s2)
+			secondEnd = int(min(end-n1, n2))
+		}
+	}
+	return firstStart, firstEnd, secondStart, secondEnd
 }
 
 func (c *compositeStakingStateReader) readStateBucketByIndices(ctx context.Context, req *iotexapi.ReadStakingDataRequest_VoteBucketsByIndexes) (*iotextypes.VoteBucketList, uint64, error) {

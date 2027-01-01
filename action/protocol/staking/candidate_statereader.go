@@ -8,6 +8,7 @@ package staking
 import (
 	"context"
 	"math/big"
+	"sort"
 
 	"github.com/pkg/errors"
 
@@ -488,7 +489,7 @@ func (c *candSR) readStateBucketsByVoter(ctx context.Context, req *iotexapi.Read
 func (c *candSR) readStateBucketsByCandidate(ctx context.Context, req *iotexapi.ReadStakingDataRequest_VoteBucketsByCandidate) (*iotextypes.VoteBucketList, uint64, error) {
 	cand := c.GetCandidateByName(req.GetCandName())
 	if cand == nil {
-		return &iotextypes.VoteBucketList{}, 0, nil
+		return &iotextypes.VoteBucketList{}, c.Height(), nil
 	}
 
 	indices, height, err := c.NativeBucketIndicesByCandidate(cand.GetIdentifier())
@@ -548,7 +549,23 @@ func (c *candSR) readStateBucketCount(ctx context.Context, _ *iotexapi.ReadStaki
 func (c *candSR) readStateCandidates(ctx context.Context, req *iotexapi.ReadStakingDataRequest_Candidates) (*iotextypes.CandidateListV2, uint64, error) {
 	offset := int(req.GetPagination().GetOffset())
 	limit := int(req.GetPagination().GetLimit())
-	candidates := getPageOfCandidates(c.AllCandidates(), offset, limit)
+	all := c.AllCandidates()
+	sorted := make(CandidateList, len(all))
+	copy(sorted, all)
+	sort.Slice(sorted, func(i, j int) bool {
+		idI, idJ := "", ""
+		if id := sorted[i].GetIdentifier(); id != nil {
+			idI = id.String()
+		}
+		if id := sorted[j].GetIdentifier(); id != nil {
+			idJ = id.String()
+		}
+		if idI != idJ {
+			return idI < idJ
+		}
+		return sorted[i].Name < sorted[j].Name
+	})
+	candidates := getPageOfCandidates(sorted, offset, limit)
 
 	list, err := toIoTeXTypesCandidateListV2(c, candidates, protocol.MustGetFeatureCtx(ctx))
 	return list, c.Height(), err

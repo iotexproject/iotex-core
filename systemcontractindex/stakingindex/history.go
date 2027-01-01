@@ -70,15 +70,22 @@ func (h *historyIndexer) Buckets(height uint64) ([]*VoteBucket, error) {
 // BucketsByIndices returns active buckets by indices
 func (h *historyIndexer) BucketsByIndices(idxs []uint64, height uint64) ([]*VoteBucket, error) {
 	cssr := contractstaking.NewStateReader(h.sr)
-	var btks []*contractstaking.Bucket
+	var (
+		foundIdxs []uint64
+		btks      []*contractstaking.Bucket
+	)
 	for _, idx := range idxs {
 		bkt, err := cssr.Bucket(h.contractAddr, idx)
 		if err != nil {
+			if errors.Is(err, contractstaking.ErrBucketNotExist) {
+				continue
+			}
 			return nil, err
 		}
+		foundIdxs = append(foundIdxs, idx)
 		btks = append(btks, bkt)
 	}
-	return batchAssembleVoteBucket(idxs, btks, h.contractAddr.String(), h.gbdFn(height)), nil
+	return batchAssembleVoteBucket(foundIdxs, btks, h.contractAddr.String(), h.gbdFn(height)), nil
 }
 
 // BucketsByCandidate returns active buckets by candidate

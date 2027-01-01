@@ -130,9 +130,11 @@ func (sh *Slasher) ReadState(
 		return nil, uint64(0), err
 	}
 	epochNum := rp.GetEpochNum(targetHeight)
+	epochNumArg := epochNum
 	epochStartHeight := rp.GetEpochHeight(epochNum)
 	if len(args) != 0 {
-		epochNumArg, err := strconv.ParseUint(string(args[0]), 10, 64)
+		var err error
+		epochNumArg, err = strconv.ParseUint(string(args[0]), 10, 64)
 		if err != nil {
 			return nil, uint64(0), err
 		}
@@ -155,8 +157,11 @@ func (sh *Slasher) ReadState(
 				}
 				return data, epochStartHeight, nil
 			}
-			if err != nil && errors.Cause(err) != ErrIndexerNotExist {
+			if errors.Cause(err) != ErrIndexerNotExist {
 				return nil, uint64(0), err
+			}
+			if epochNum != epochNumArg {
+				return nil, uint64(0), errors.Wrapf(err, "epoch %d not found in indexer and does not match state reader epoch %d", epochNumArg, epochNum)
 			}
 		}
 		candidates, height, err := sh.GetCandidates(ctx, sr, false)
@@ -178,8 +183,11 @@ func (sh *Slasher) ReadState(
 				}
 				return data, epochStartHeight, nil
 			}
-			if err != nil && errors.Cause(err) != ErrIndexerNotExist {
+			if errors.Cause(err) != ErrIndexerNotExist {
 				return nil, uint64(0), err
+			}
+			if epochNum != epochNumArg {
+				return nil, uint64(0), errors.Wrapf(err, "epoch %d not found in indexer and does not match state reader epoch %d", epochNumArg, epochNum)
 			}
 		}
 		bp, height, err := sh.GetBlockProducers(ctx, sr, false)
@@ -201,8 +209,11 @@ func (sh *Slasher) ReadState(
 				}
 				return data, epochStartHeight, nil
 			}
-			if err != nil && errors.Cause(err) != ErrIndexerNotExist {
+			if errors.Cause(err) != ErrIndexerNotExist {
 				return nil, uint64(0), err
+			}
+			if epochNum != epochNumArg {
+				return nil, uint64(0), errors.Wrapf(err, "epoch %d not found in indexer and does not match state reader epoch %d", epochNumArg, epochNum)
 			}
 		}
 		abp, height, err := sh.GetActiveBlockProducers(ctx, sr, false)
@@ -224,8 +235,11 @@ func (sh *Slasher) ReadState(
 				}
 				return data, epochStartHeight, nil
 			}
-			if err != nil && errors.Cause(err) != ErrIndexerNotExist {
+			if errors.Cause(err) != ErrIndexerNotExist {
 				return nil, uint64(0), err
+			}
+			if epochNum != epochNumArg {
+				return nil, uint64(0), errors.Wrapf(err, "epoch %d not found in indexer and does not match state reader epoch %d", epochNumArg, epochNum)
 			}
 		}
 		probationList, height, err := sh.GetProbationList(ctx, sr, false)

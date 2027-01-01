@@ -406,7 +406,7 @@ func (s *Indexer) PutBlock(ctx context.Context, blk *block.Block) error {
 func (s *Indexer) IndexerAt(sr protocol.StateReader) staking.ContractStakingIndexer {
 	epb := newEventProcessorBuilder(s.contractAddr)
 	h := stakingindex.NewHistoryIndexer(sr, s.contractAddr, s.config.ContractDeployHeight, epb, s.calculateUnmutedVoteWeightAt, s.genBlockDurationFn)
-	return newHistoryIndexer(h)
+	return newHistoryIndexer(h, sr)
 }
 
 func (s *Indexer) commit(ctx context.Context, handler *contractStakingDirty, height uint64) error {

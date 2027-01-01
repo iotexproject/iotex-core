@@ -7,6 +7,7 @@ package poll
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -23,11 +24,32 @@ func (commandStateReader) Height() (uint64, error) { return 1, nil }
 
 type commandPoll struct {
 	Protocol
-	result map[string]uint64
+	result       map[string]uint64
+	readStateErr error
 }
 
 func (p commandPoll) CalculateUnproductiveDelegates(context.Context, protocol.StateReader) (map[string]uint64, error) {
 	return p.result, nil
+}
+
+func (p commandPoll) ReadState(context.Context, protocol.StateReader, []byte, ...[]byte) ([]byte, uint64, error) {
+	if p.readStateErr != nil {
+		return nil, 0, p.readStateErr
+	}
+	return []byte("ok"), 1, nil
+}
+
+func TestStakingCommandReadStatePropagatesV2ErrorInNativeMode(t *testing.T) {
+	expectedErr := errors.New("v2 readstate failed")
+	sc := &stakingCommand{
+		stakingV1: nil,
+		stakingV2: commandPoll{readStateErr: expectedErr},
+	}
+	g := genesis.TestDefault()
+	ctx := protocol.WithFeatureWithHeightCtx(genesis.WithGenesisContext(context.Background(), g))
+
+	_, _, err := sc.ReadState(ctx, commandStateReader{}, []byte("CandidatesByEpoch"))
+	require.ErrorIs(t, err, expectedErr)
 }
 
 func TestStakingCommandUnproductiveDelegates(t *testing.T) {

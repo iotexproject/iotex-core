@@ -152,7 +152,7 @@ func (sc *stakingCommand) ReadState(ctx context.Context, sr protocol.StateReader
 			// check if reading from v1 only method
 			return sc.stakingV1.ReadState(ctx, sr, method, args...)
 		}
-		return res, height, nil
+		return res, height, err
 	}
 	return sc.stakingV1.ReadState(ctx, sr, method, args...)
 }
