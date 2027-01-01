@@ -137,9 +137,15 @@ func ExtractTypeSigPubkey(tx *types.Transaction) (iotextypes.Encoding, []byte, c
 	copy(sig[64-len(s):64], s)
 	sig[64] = byte(V.Uint64())
 
-	// recover public key
+	// recover public key (check/populate verified secp256k1 recovery cache)
 	rawHash := signer.Hash(tx)
+	if cached, ok := lookupRecoveredSecp256k1(rawHash[:], sig); ok {
+		return encoding, sig, cached, nil
+	}
 	pubkey, err = crypto.RecoverPubkey(rawHash[:], sig)
+	if err == nil && pubkey != nil {
+		putVerifiedSecp256k1Recovery(rawHash[:], pubkey.Bytes(), sig)
+	}
 	return encoding, sig, pubkey, err
 }
 
