@@ -827,7 +827,7 @@ func loadSignatureFile(path string) (*SignatureFile, error) {
 	}
 	var doc SignatureFile
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil, output.NewError(output.SerializationError, "failed to parse signature JSON", jsonShapeError(err))
+		return nil, output.NewError(output.SerializationError, "failed to parse signature JSON", jsonShapeErrorFor("signature file", err))
 	}
 	if doc.Version != 0 && doc.Version != signatureFileVersion {
 		return nil, output.NewError(
