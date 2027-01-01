@@ -51,6 +51,9 @@ const (
 	// is a generous ceiling. A hex public-key file holds one key.
 	maxKeyFileBytes    = 64 << 10
 	maxPubKeyFileBytes = 8 << 10
+	// A signature file holds a hex signature (up to ~60 KiB for SLH-DSA-256s),
+	// a hex public key, and metadata fields, so 128 KiB is a generous ceiling.
+	maxSigFileBytes = 128 << 10
 	// A password file holds one passphrase.
 	maxPasswordFileBytes = 4 << 10
 )
@@ -212,11 +215,17 @@ func encryptKeyBytes(spec SchemeSpec, pubBytes, privBytes []byte, password strin
 // jsonShapeError describes a keyfile JSON failure without echoing any of the
 // input: encoding/json errors can quote values from the file.
 func jsonShapeError(err error) error {
+	return jsonShapeErrorFor("keyfile", err)
+}
+
+// jsonShapeErrorFor describes a JSON failure for a labeled file kind without
+// echoing any of the input.
+func jsonShapeErrorFor(kind string, err error) error {
 	var syn *json.SyntaxError
 	if errors.As(err, &syn) {
-		return fmt.Errorf("failed to parse keyfile JSON: syntax error at byte offset %d", syn.Offset)
+		return fmt.Errorf("failed to parse %s JSON: syntax error at byte offset %d", kind, syn.Offset)
 	}
-	return errors.New("failed to parse keyfile JSON: unexpected structure or field type")
+	return fmt.Errorf("failed to parse %s JSON: unexpected structure or field type", kind)
 }
 
 // ParseKeyFile parses and validates the public metadata of a serialized keyfile
