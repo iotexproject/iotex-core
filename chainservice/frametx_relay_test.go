@@ -8,15 +8,23 @@ package chainservice
 import (
 	"context"
 	"math/big"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/holiman/uint256"
+	"github.com/iotexproject/iotex-address/address"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
 
 	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/actpool"
+	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
+	"github.com/iotexproject/iotex-core/v2/test/identityset"
+	"github.com/iotexproject/iotex-core/v2/test/mock/mock_actpool"
+	"github.com/iotexproject/iotex-core/v2/test/mock/mock_blockchain"
 )
 
 func sponsoredFrameTx(t *testing.T, sender, payer common.Address, nonce uint64, maxFee *uint256.Int) *action.SealedEnvelope {
@@ -126,4 +134,152 @@ func TestFrameTxRelayReusesPrefixAfterSameParentPoolRefusal(t *testing.T) {
 	n.r.Zero(gas, "only the mutable pool decision was repeated")
 	n.r.Equal(parent, n.cs.Blockchain().TipHash())
 	n.r.NoError(n.cs.ActionPool().Add(context.Background(), next))
+}
+
+type stubRelayFrameTxValidator struct {
+	gas   uint64
+	payer address.Address
+	cost  *big.Int
+	err   error
+}
+
+func (s *stubRelayFrameTxValidator) Validate(context.Context, *action.SealedEnvelope) error {
+	return s.err
+}
+
+func (s *stubRelayFrameTxValidator) ValidateForRelay(context.Context, *action.SealedEnvelope) (uint64, address.Address, *big.Int, error) {
+	return s.gas, s.payer, s.cost, s.err
+}
+
+type stubFrameTxCheckPool struct {
+	actpool.ActPool
+	checkErr error
+}
+
+func (p *stubFrameTxCheckPool) CheckFrameTxAcceptable(context.Context, *action.SealedEnvelope, address.Address, *big.Int) error {
+	return p.checkErr
+}
+
+func (p *stubFrameTxCheckPool) FrameTxRelayPoolVersion() (uint64, bool) {
+	return 1, true
+}
+
+func TestValidateFrameTxBroadcastAt_PreservesStateChangedFromPoolCheck(t *testing.T) {
+	r := require.New(t)
+	n := newFrameNode(t)
+	sender := common.HexToAddress("0x000000000000000000000000000000000000aa11")
+	payer := common.HexToAddress("0x000000000000000000000000000000000000bb22")
+	tx := sponsoredFrameTx(t, sender, payer, 0, uint256.NewInt(1_000_000_000))
+
+	version, err := n.cs.FrameTxBroadcastState()
+	r.NoError(err)
+
+	stubPool := &stubFrameTxCheckPool{ActPool: n.cs.actpool}
+	origPool := n.cs.actpool
+	origAdmission := n.cs.frameTxAdmission
+	defer func() {
+		n.cs.actpool = origPool
+		n.cs.frameTxAdmission = origAdmission
+	}()
+	n.cs.actpool = stubPool
+	n.cs.frameTxAdmission = &stubRelayFrameTxValidator{
+		gas:   42_000,
+		payer: identityset.Address(1),
+		cost:  big.NewInt(1_000_000),
+	}
+
+	version, err = n.cs.FrameTxBroadcastState()
+	r.NoError(err)
+
+	// action.ErrFrameTxStateChanged from CheckFrameTxAcceptable must be preserved directly.
+	stubPool.checkErr = action.ErrFrameTxStateChanged
+	gas, err := n.cs.ValidateFrameTxBroadcastAt(tx, version)
+	r.Equal(uint64(42_000), gas)
+	r.ErrorIs(err, action.ErrFrameTxStateChanged)
+	r.NotErrorIs(err, ErrFrameTxNotAcceptedByPool)
+
+	// action.ErrExistedInPool maps to ErrFrameTxAlreadySeen.
+	stubPool.checkErr = action.ErrExistedInPool
+	gas, err = n.cs.ValidateFrameTxBroadcastAt(tx, version)
+	r.Equal(uint64(42_000), gas)
+	r.ErrorIs(err, ErrFrameTxAlreadySeen)
+
+	// Other pool refusals remain wrapped in ErrFrameTxNotAcceptedByPool.
+	stubPool.checkErr = action.ErrInsufficientFunds
+	gas, err = n.cs.ValidateFrameTxBroadcastAt(tx, version)
+	r.Equal(uint64(42_000), gas)
+	r.ErrorIs(err, ErrFrameTxNotAcceptedByPool)
+}
+
+func TestHandleAction_RetriesFrameTxOnStateChanged(t *testing.T) {
+	sender := common.HexToAddress("0x000000000000000000000000000000000000cc33")
+	payer := common.HexToAddress("0x000000000000000000000000000000000000dd44")
+	tx := sponsoredFrameTx(t, sender, payer, 0, uint256.NewInt(1_000_000_000))
+	pb := tx.Proto()
+
+	newCS := func(t *testing.T, addFn func(context.Context, *action.SealedEnvelope) error) *ChainService {
+		ctrl := gomock.NewController(t)
+		chain := mock_blockchain.NewMockBlockchain(ctrl)
+		chain.EXPECT().EvmNetworkID().Return(uint32(4689)).AnyTimes()
+		chain.EXPECT().Genesis().Return(genesis.TestDefault()).AnyTimes()
+		ap := mock_actpool.NewMockActPool(ctrl)
+		ap.EXPECT().Add(gomock.Any(), gomock.Any()).DoAndReturn(addFn).AnyTimes()
+		return &ChainService{
+			chain:                chain,
+			actpool:              ap,
+			frameTxAddRetryDelay: 2 * time.Millisecond,
+		}
+	}
+
+	t.Run("recovers after transient state change", func(t *testing.T) {
+		r := require.New(t)
+		var attempts atomic.Int32
+		cs := newCS(t, func(_ context.Context, _ *action.SealedEnvelope) error {
+			if attempts.Add(1) <= 2 {
+				return action.ErrFrameTxStateChanged
+			}
+			return nil
+		})
+		r.NoError(cs.HandleAction(context.Background(), pb))
+		r.Equal(int32(3), attempts.Load())
+	})
+
+	t.Run("bounded attempts when state keeps changing", func(t *testing.T) {
+		r := require.New(t)
+		var attempts atomic.Int32
+		cs := newCS(t, func(_ context.Context, _ *action.SealedEnvelope) error {
+			attempts.Add(1)
+			return action.ErrFrameTxStateChanged
+		})
+		r.NoError(cs.HandleAction(context.Background(), pb))
+		r.Equal(int32(1+_frameTxHandleActionMaxRetries), attempts.Load())
+	})
+
+	t.Run("does not retry non-state-changed error", func(t *testing.T) {
+		r := require.New(t)
+		var attempts atomic.Int32
+		cs := newCS(t, func(_ context.Context, _ *action.SealedEnvelope) error {
+			attempts.Add(1)
+			return action.ErrInvalidAct
+		})
+		r.NoError(cs.HandleAction(context.Background(), pb))
+		r.Equal(int32(1), attempts.Load())
+	})
+
+	t.Run("honors context cancellation during backoff", func(t *testing.T) {
+		r := require.New(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		var attempts atomic.Int32
+		cs := newCS(t, func(_ context.Context, _ *action.SealedEnvelope) error {
+			if attempts.Add(1) == 1 {
+				cancel()
+			}
+			return action.ErrFrameTxStateChanged
+		})
+		cs.frameTxAddRetryDelay = time.Second
+		start := time.Now()
+		r.NoError(cs.HandleAction(ctx, pb))
+		r.Less(time.Since(start), 200*time.Millisecond)
+		r.Equal(int32(1), attempts.Load())
+	})
 }

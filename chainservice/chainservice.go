@@ -58,6 +58,11 @@ const maxLiveBlockActions = 10000
 const maxConsensusVoteBytes = 4096
 const maxConsensusUnknownBytes = 512
 
+const (
+	_frameTxHandleActionMaxRetries = 4
+	_frameTxHandleActionRetryDelay = 50 * time.Millisecond
+)
+
 var (
 	// ErrBlockParentUnavailable indicates that sync must commit the parent first.
 	ErrBlockParentUnavailable = errors.New("block parent is not available yet")
@@ -119,6 +124,7 @@ type ChainService struct {
 	actionsync               *actsync.ActionSync
 	minter                   *factory.Minter
 	frameTxAdmission         action.SealedEnvelopeValidator
+	frameTxAddRetryDelay     time.Duration
 
 	lastReceivedBlockHeight uint64
 	paused                  atomic.Bool
@@ -284,6 +290,25 @@ func (cs *ChainService) HandleAction(ctx context.Context, actPb *iotextypes.Acti
 	}
 	ctx = protocol.WithRegistry(ctx, cs.registry)
 	err = cs.actpool.Add(ctx, act)
+	if act.TxType() == action.FrameTxType && errors.Is(err, action.ErrFrameTxStateChanged) {
+		delay := cs.frameTxAddRetryDelay
+		if delay <= 0 {
+			delay = _frameTxHandleActionRetryDelay
+		}
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		for attempt := 0; attempt < _frameTxHandleActionMaxRetries && errors.Is(err, action.ErrFrameTxStateChanged); attempt++ {
+			if attempt > 0 {
+				timer.Reset(delay)
+			}
+			select {
+			case <-ctx.Done():
+				err = ctx.Err()
+			case <-timer.C:
+				err = cs.actpool.Add(ctx, act)
+			}
+		}
+	}
 	if err != nil {
 		log.L().Debug(err.Error())
 	}
@@ -292,7 +317,9 @@ func (cs *ChainService) HandleAction(ctx context.Context, actPb *iotextypes.Acti
 	if err != nil {
 		return err
 	}
-	cs.actionsync.ReceiveAction(ctx, hash)
+	if cs.actionsync != nil {
+		cs.actionsync.ReceiveAction(ctx, hash)
+	}
 	return nil
 }
 
@@ -821,6 +848,9 @@ func (cs *ChainService) ValidateFrameTxBroadcastAt(selp *action.SealedEnvelope, 
 			if perr := pc.CheckFrameTxAcceptable(ctx, selp, payer, cost); perr != nil {
 				if errors.Is(perr, action.ErrExistedInPool) {
 					return gas, ErrFrameTxAlreadySeen
+				}
+				if errors.Is(perr, action.ErrFrameTxStateChanged) {
+					return gas, perr
 				}
 				return gas, errors.Wrap(ErrFrameTxNotAcceptedByPool, perr.Error())
 			}

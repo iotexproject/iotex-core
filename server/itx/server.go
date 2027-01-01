@@ -51,6 +51,7 @@ type Server struct {
 	apiServers           map[uint32]*api.ServerV2
 	p2pAgent             p2p.Agent
 	dispatcher           dispatcher.Dispatcher
+	frameGossip          *frameTxGossipValidator
 	nodeStats            *nodestats.NodeStats
 	pauseMgr             *PauseMgr
 	initializedSubChains map[uint32]bool
@@ -100,7 +101,19 @@ const (
 	// checks per block; past the bound the oldest entries go and are simply
 	// checked again.
 	_frameTxGossipCheckedPerBlock = 16384
+
+	// Bounded deferred retry queue for FrameTxs that hit a transient local
+	// refusal during gossip admission.
+	_frameTxGossipRetryMaxEntries = 256
+	_frameTxGossipRetryMaxPerPeer = 16
 )
+
+var _defaultFrameTxGossipRetryBackoffs = []time.Duration{
+	100 * time.Millisecond,
+	250 * time.Millisecond,
+	500 * time.Millisecond,
+	1000 * time.Millisecond,
+}
 
 type frameGossipOutcome uint8
 
@@ -108,8 +121,18 @@ const (
 	frameGossipValid frameGossipOutcome = iota
 	frameGossipAlreadySeen
 	frameGossipOverQuota
+	frameGossipRetry
 	frameGossipInvalid
 )
+
+type frameGossipRetryEntry struct {
+	txHash         hash.Hash256
+	publisher      string
+	forwardingPeer string
+	act            *iotextypes.Action
+	attempts       int
+	nextAttempt    time.Time
+}
 
 type frameTxGossipValidator struct {
 	chainID           uint32
@@ -138,6 +161,14 @@ type frameTxGossipValidator struct {
 	validateAt        func(*action.SealedEnvelope, chainservice.FrameTxBroadcastVersion) (uint64, error)
 	deliverLocal      func(publisher string, batch *iotextypes.Actions)
 	relaySubset       func(batch *iotextypes.Actions)
+
+	retryMu       sync.Mutex
+	retryByHash   map[hash.Hash256]*frameGossipRetryEntry
+	retryPerPeer  map[string]int
+	retryBackoffs []time.Duration
+	retryWake     chan struct{}
+	retryCancel   context.CancelFunc
+	retryWG       sync.WaitGroup
 }
 
 func newFrameTxGossipValidator(chainID, evmNetworkID uint32, validate func(*action.SealedEnvelope) error) *frameTxGossipValidator {
@@ -164,22 +195,287 @@ func newFrameTxGossipValidator(chainID, evmNetworkID uint32, validate func(*acti
 		mixedSeen:         mixedSeen,
 		approved:          approved,
 		validate:          validate,
+		retryByHash:       make(map[hash.Hash256]*frameGossipRetryEntry),
+		retryPerPeer:      make(map[string]int),
+		retryWake:         make(chan struct{}, 1),
 	}
 	v.peerConns.peers = make(map[string]connectedPeerBudget)
 	v.peerConns.now = func() time.Time { return v.now() }
 	return v
 }
 
+func (v *frameTxGossipValidator) retrySchedule() []time.Duration {
+	if len(v.retryBackoffs) > 0 {
+		return v.retryBackoffs
+	}
+	return _defaultFrameTxGossipRetryBackoffs
+}
+
+func (v *frameTxGossipValidator) start(ctx context.Context) {
+	if v == nil {
+		return
+	}
+	v.retryMu.Lock()
+	if v.retryCancel != nil {
+		v.retryMu.Unlock()
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rctx, cancel := context.WithCancel(ctx)
+	v.retryCancel = cancel
+	v.retryWG.Add(1)
+	v.retryMu.Unlock()
+
+	go func() {
+		defer v.retryWG.Done()
+		v.runRetryWorker(rctx)
+	}()
+}
+
+func (v *frameTxGossipValidator) stop() {
+	if v == nil {
+		return
+	}
+	v.retryMu.Lock()
+	cancel := v.retryCancel
+	v.retryCancel = nil
+	v.retryMu.Unlock()
+	if cancel != nil {
+		cancel()
+		v.retryWG.Wait()
+	}
+}
+
+func (v *frameTxGossipValidator) signalRetryWorker() {
+	if v.retryWake == nil {
+		return
+	}
+	select {
+	case v.retryWake <- struct{}{}:
+	default:
+	}
+}
+
+func (v *frameTxGossipValidator) retryPeerKey(forwardingPeer string) string {
+	if forwardingPeer == "" {
+		return "local"
+	}
+	return forwardingPeer
+}
+
+func (v *frameTxGossipValidator) deleteRetryLocked(txHash hash.Hash256) {
+	entry, ok := v.retryByHash[txHash]
+	if !ok {
+		return
+	}
+	delete(v.retryByHash, txHash)
+	peerKey := v.retryPeerKey(entry.forwardingPeer)
+	if count := v.retryPerPeer[peerKey] - 1; count > 0 {
+		v.retryPerPeer[peerKey] = count
+	} else {
+		delete(v.retryPerPeer, peerKey)
+	}
+}
+
+func (v *frameTxGossipValidator) removeRetry(txHash hash.Hash256) {
+	if v == nil || txHash == hash.ZeroHash256 {
+		return
+	}
+	v.retryMu.Lock()
+	v.deleteRetryLocked(txHash)
+	v.retryMu.Unlock()
+}
+
+func (v *frameTxGossipValidator) enqueueRetry(txHash hash.Hash256, publisher, forwardingPeer string, act *iotextypes.Action) bool {
+	if v == nil || act == nil || txHash == hash.ZeroHash256 {
+		return false
+	}
+	backoffs := v.retrySchedule()
+	if len(backoffs) == 0 {
+		return false
+	}
+	peerKey := v.retryPeerKey(forwardingPeer)
+	v.retryMu.Lock()
+	defer v.retryMu.Unlock()
+	if v.seen != nil && v.seen.Contains(txHash) {
+		return false
+	}
+	if v.retryByHash == nil {
+		v.retryByHash = make(map[hash.Hash256]*frameGossipRetryEntry)
+	}
+	if v.retryPerPeer == nil {
+		v.retryPerPeer = make(map[string]int)
+	}
+	if _, exists := v.retryByHash[txHash]; exists {
+		return false
+	}
+	if len(v.retryByHash) >= _frameTxGossipRetryMaxEntries {
+		return false
+	}
+	if v.retryPerPeer[peerKey] >= _frameTxGossipRetryMaxPerPeer {
+		return false
+	}
+	v.retryByHash[txHash] = &frameGossipRetryEntry{
+		txHash:         txHash,
+		publisher:      publisher,
+		forwardingPeer: forwardingPeer,
+		act:            act,
+		attempts:       0,
+		nextAttempt:    time.Now().Add(backoffs[0]),
+	}
+	v.retryPerPeer[peerKey]++
+	v.signalRetryWorker()
+	return true
+}
+
+func (v *frameTxGossipValidator) rescheduleRetry(ctx context.Context, entry *frameGossipRetryEntry) {
+	if ctx.Err() != nil {
+		return
+	}
+	backoffs := v.retrySchedule()
+	nextIdx := entry.attempts + 1
+	if nextIdx >= len(backoffs) {
+		return
+	}
+	peerKey := v.retryPeerKey(entry.forwardingPeer)
+	v.retryMu.Lock()
+	defer v.retryMu.Unlock()
+	if v.seen != nil && v.seen.Contains(entry.txHash) {
+		return
+	}
+	if _, exists := v.retryByHash[entry.txHash]; exists {
+		return
+	}
+	if len(v.retryByHash) >= _frameTxGossipRetryMaxEntries {
+		return
+	}
+	if v.retryPerPeer[peerKey] >= _frameTxGossipRetryMaxPerPeer {
+		return
+	}
+	entry.attempts = nextIdx
+	entry.nextAttempt = time.Now().Add(backoffs[nextIdx])
+	v.retryByHash[entry.txHash] = entry
+	v.retryPerPeer[peerKey]++
+}
+
+func (v *frameTxGossipValidator) popNextDueRetry(now time.Time) (*frameGossipRetryEntry, time.Time) {
+	v.retryMu.Lock()
+	defer v.retryMu.Unlock()
+	var earliest *frameGossipRetryEntry
+	for _, entry := range v.retryByHash {
+		if earliest == nil || entry.nextAttempt.Before(earliest.nextAttempt) {
+			earliest = entry
+		}
+	}
+	if earliest == nil {
+		return nil, time.Time{}
+	}
+	if earliest.nextAttempt.After(now) {
+		return nil, earliest.nextAttempt
+	}
+	v.deleteRetryLocked(earliest.txHash)
+	return earliest, time.Time{}
+}
+
+func (v *frameTxGossipValidator) processRetryEntry(ctx context.Context, entry *frameGossipRetryEntry) {
+	if ctx.Err() != nil {
+		return
+	}
+	if v.seen != nil && v.seen.Contains(entry.txHash) {
+		return
+	}
+	_, _, outcome := v.validateOneFrameTx(entry.forwardingPeer, entry.act)
+	switch outcome {
+	case frameGossipValid:
+		if ctx.Err() != nil {
+			return
+		}
+		batch := &iotextypes.Actions{Actions: []*iotextypes.Action{entry.act}}
+		if v.deliverLocal != nil {
+			v.deliverLocal(entry.publisher, batch)
+		}
+		if v.relaySubset != nil {
+			v.relaySubset(batch)
+		}
+	case frameGossipRetry:
+		v.rescheduleRetry(ctx, entry)
+	case frameGossipInvalid, frameGossipAlreadySeen, frameGossipOverQuota:
+		// Non-retryable outcome: drop immediately.
+	}
+}
+
+func (v *frameTxGossipValidator) runRetryWorker(ctx context.Context) {
+	var timer *time.Timer
+	stopTimer := func() {
+		if timer != nil {
+			timer.Stop()
+			timer = nil
+		}
+	}
+	defer stopTimer()
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		entry, nextDue := v.popNextDueRetry(time.Now())
+		if entry != nil {
+			v.processRetryEntry(ctx, entry)
+			continue
+		}
+		if nextDue.IsZero() {
+			stopTimer()
+			select {
+			case <-ctx.Done():
+				return
+			case <-v.retryWake:
+			}
+			continue
+		}
+		wait := time.Until(nextDue)
+		if wait <= 0 {
+			continue
+		}
+		if timer == nil {
+			timer = time.NewTimer(wait)
+		} else {
+			timer.Reset(wait)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-v.retryWake:
+		case <-timer.C:
+		}
+	}
+}
+
 // beginPrefixCheck claims one worker and one hash for the selected parent.
 func (v *frameTxGossipValidator) beginPrefixCheck(txHash hash.Hash256, peerKey string) (chainservice.FrameTxBroadcastVersion, frameGossipOutcome) {
+	return v.beginPrefixCheckInternal(txHash, peerKey, false)
+}
+
+func (v *frameTxGossipValidator) beginPrefixCheckInternal(txHash hash.Hash256, peerKey string, allowRetryOutcome bool) (chainservice.FrameTxBroadcastVersion, frameGossipOutcome) {
 	var version chainservice.FrameTxBroadcastVersion
 	v.checkedMu.Lock()
-	if _, busy := v.inFlight[txHash]; busy || len(v.inFlight) >= _frameTxGossipMaxConcurrentChecks {
+	if _, busy := v.inFlight[txHash]; busy {
 		v.checkedMu.Unlock()
+		return version, frameGossipOverQuota
+	}
+	if len(v.inFlight) >= _frameTxGossipMaxConcurrentChecks {
+		v.checkedMu.Unlock()
+		if allowRetryOutcome && !v.isRecentFailingPeer(peerKey) {
+			return version, frameGossipRetry
+		}
 		return version, frameGossipOverQuota
 	}
 	if len(v.inFlight) >= _frameTxGossipMaxConcurrentChecks-_frameTxGossipReservedChecks && !v.hasReservedPrefixWorker(peerKey) {
 		v.checkedMu.Unlock()
+		if allowRetryOutcome && !v.isRecentFailingPeer(peerKey) {
+			return version, frameGossipRetry
+		}
 		return version, frameGossipOverQuota
 	}
 	v.inFlight[txHash] = true
@@ -195,6 +491,9 @@ func (v *frameTxGossipValidator) beginPrefixCheck(txHash hash.Hash256, peerKey s
 	defer v.checkedMu.Unlock()
 	if err != nil || !v.inFlight[txHash] {
 		delete(v.inFlight, txHash)
+		if allowRetryOutcome {
+			return version, frameGossipRetry
+		}
 		return version, frameGossipOverQuota
 	}
 	if v.checkedVersion != version {
@@ -253,6 +552,15 @@ func (v *frameTxGossipValidator) reserveGas(peerKey string, gas uint64) *gasRese
 	}
 	peerB.give(gas)
 	return nil
+}
+
+func (v *frameTxGossipValidator) isRecentFailingPeer(peerKey string) bool {
+	if peerKey == "" || peerKey == "local" {
+		return false
+	}
+	v.failMu.Lock()
+	defer v.failMu.Unlock()
+	return v.isRecentFailingPeerLocked(peerKey)
 }
 
 func (v *frameTxGossipValidator) isRecentFailingPeerLocked(peerKey string) bool {
@@ -398,7 +706,7 @@ func (v *frameTxGossipValidator) validateOneFrameTx(forwardingPeer string, pb *i
 	if peerKey == "" {
 		peerKey = "local"
 	}
-	version, previous := v.beginPrefixCheck(txHash, peerKey)
+	version, previous := v.beginPrefixCheckInternal(txHash, peerKey, true)
 	if previous != frameGossipValid {
 		return txHash, true, previous
 	}
@@ -408,6 +716,10 @@ func (v *frameTxGossipValidator) validateOneFrameTx(forwardingPeer string, pb *i
 	// gossip gas limiters or running prefix execution.
 	if v.checkNonceWindow != nil {
 		if err := v.checkNonceWindow(selp.SenderAddress(), ftx.Nonce); err != nil {
+			if errors.Is(err, action.ErrFrameTxStateChanged) ||
+				(errors.Is(err, action.ErrNonceTooHigh) && !v.isRecentFailingPeer(peerKey)) {
+				return txHash, true, frameGossipRetry
+			}
 			return txHash, true, frameGossipOverQuota
 		}
 	}
@@ -419,6 +731,9 @@ func (v *frameTxGossipValidator) validateOneFrameTx(forwardingPeer string, pb *i
 	var res *gasReservation
 	if peerKey != "local" {
 		if res = v.reserveGas(peerKey, costGas); res == nil {
+			if !v.isRecentFailingPeer(peerKey) {
+				return txHash, true, frameGossipRetry
+			}
 			return txHash, true, frameGossipOverQuota
 		}
 	}
@@ -437,29 +752,36 @@ func (v *frameTxGossipValidator) validateOneFrameTx(forwardingPeer string, pb *i
 		err = v.validate(selp)
 		actualGas = costGas
 	}
-	if isFrameGossipTimeoutErr(err) || errors.Is(err, action.ErrFrameTxExpired) {
-		// Timeouts and expired transactions keep the declared reservation
-		// without debiting the direct relay's failure budget.
+	if isFrameGossipTimeoutErr(err) {
+		// Timeouts keep the declared reservation without debiting the
+		// direct relay's failure budget, and are retryable.
+		return txHash, true, frameGossipRetry
+	}
+	if errors.Is(err, action.ErrFrameTxExpired) {
+		// Expired transactions keep the declared reservation without
+		// debiting the direct relay's failure budget, and are not retried.
 		return txHash, true, frameGossipOverQuota
 	}
 	charge = min(max(actualGas, _frameTxGossipMinPrefixGas), costGas)
 	if v.getVersion != nil {
 		if current, versionErr := v.getVersion(); versionErr != nil || current != version {
-			return txHash, true, frameGossipOverQuota
+			return txHash, true, frameGossipRetry
 		}
 	}
 	if err != nil {
 		switch {
 		case errors.Is(err, action.ErrFrameTxStateChanged):
-			return txHash, true, frameGossipOverQuota
+			return txHash, true, frameGossipRetry
 		case errors.Is(err, chainservice.ErrFrameTxAlreadySeen), errors.Is(err, action.ErrExistedInPool):
 			return txHash, true, frameGossipAlreadySeen
-		case isFrameGossipOverQuotaErr(err):
+		case errors.Is(err, action.ErrNonceTooLow):
 			return txHash, true, frameGossipOverQuota
+		case isFrameGossipOverQuotaErr(err):
+			return txHash, true, frameGossipRetry
 		case errors.Is(err, chainservice.ErrFrameTxNotAcceptedByPool):
 			// Recheck a mutable slot refusal on retry. The evaluator can
 			// reuse a completed prefix on this parent.
-			return txHash, true, frameGossipOverQuota
+			return txHash, true, frameGossipRetry
 		default:
 			cacheDecision = true
 			v.recordPrefixFailure(peerKey)
@@ -491,6 +813,7 @@ func (v *frameTxGossipValidator) OnAdded(_ context.Context, act *action.SealedEn
 	}
 	if h, err := act.Hash(); err == nil {
 		v.seen.Add(h, struct{}{})
+		v.removeRetry(h)
 	}
 }
 
@@ -519,7 +842,15 @@ func (v *frameTxGossipValidator) shouldIgnoreWithPublisher(publisher, forwarding
 	}
 	switch pb := msg.(type) {
 	case *iotextypes.Action:
-		_, _, outcome := v.validateOneFrameTx(forwardingPeer, pb)
+		txHash, isFrameTx, outcome := v.validateOneFrameTx(forwardingPeer, pb)
+		if isFrameTx {
+			switch outcome {
+			case frameGossipRetry:
+				v.enqueueRetry(txHash, publisher, forwardingPeer, pb)
+			case frameGossipValid, frameGossipAlreadySeen, frameGossipInvalid:
+				v.removeRetry(txHash)
+			}
+		}
 		return outcome != frameGossipValid
 	case *iotextypes.Actions:
 		actions := pb.GetActions()
@@ -536,17 +867,31 @@ func (v *frameTxGossipValidator) shouldIgnoreWithPublisher(publisher, forwarding
 			containsFrame = containsFrame || isFrameTx
 			containsOrdinary = containsOrdinary || !isFrameTx
 			switch outcome {
-			case frameGossipInvalid, frameGossipOverQuota:
-				// Item E / IIP-64 §8.2(5): never re-forward a batch containing an
-				// invalid or over-quota (unchecked) FrameTx.
+			case frameGossipRetry:
+				if isFrameTx {
+					v.enqueueRetry(txHash, publisher, forwardingPeer, act)
+				}
+				polluted = true
+			case frameGossipInvalid:
+				if isFrameTx {
+					v.removeRetry(txHash)
+				}
+				polluted = true
+			case frameGossipOverQuota:
+				// Never re-forward a batch containing an invalid or over-quota
+				// (unchecked) FrameTx.
 				polluted = true
 			case frameGossipAlreadySeen:
+				if isFrameTx {
+					v.removeRetry(txHash)
+				}
 				// Already-validated FrameTx: strip from local delivery via
 				// filterDeliveredBatch, while letting co-batched ordinary transfers
 				// keep propagating across hops.
 			case frameGossipValid:
 				validActions = append(validActions, act)
 				if isFrameTx {
+					v.removeRetry(txHash)
 					validFrameHashes = append(validFrameHashes, txHash)
 					validFrames = append(validFrames, act)
 				}
@@ -847,6 +1192,7 @@ func newServer(cfg config.Config, testing bool, opts ...chainservice.BuildOption
 		cfg:                  cfg,
 		p2pAgent:             p2pAgent,
 		dispatcher:           dispatcher,
+		frameGossip:          frameGossip,
 		rootChainService:     cs,
 		chainservices:        chains,
 		apiServers:           apiServers,
@@ -895,6 +1241,13 @@ func (s *Server) Start(ctx context.Context) (err error) {
 		return errors.Wrap(err, "error when starting dispatcher")
 	}
 	started = append(started, s.dispatcher.Stop)
+	if s.frameGossip != nil {
+		s.frameGossip.start(cctx)
+		started = append(started, func(context.Context) error {
+			s.frameGossip.stop()
+			return nil
+		})
+	}
 	if err := s.nodeStats.Start(cctx); err != nil {
 		return errors.Wrap(err, "error when starting node stats")
 	}
@@ -914,7 +1267,13 @@ func (s *Server) Stop(ctx context.Context) error {
 	}
 	if err := s.p2pAgent.Stop(ctx); err != nil {
 		// notest
+		if s.frameGossip != nil {
+			s.frameGossip.stop()
+		}
 		return errors.Wrap(err, "error when stopping P2P agent")
+	}
+	if s.frameGossip != nil {
+		s.frameGossip.stop()
 	}
 	if err := s.dispatcher.Stop(ctx); err != nil {
 		// notest
