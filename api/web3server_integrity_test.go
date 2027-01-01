@@ -317,6 +317,17 @@ func ethCall(t *testing.T, handler *hTTPHandler) {
 		{
 			`[{
 				"from":     "",
+				"to":       "0x7c13866F9253DEf79e20034eDD011e1d69E67fe5",
+				"gas":      "0x4e20",
+				"gasPrice": "0xe8d4a51000",
+				"value":    "0x0",
+				"data":     "0x1"
+			  }]`,
+			1,
+		},
+		{
+			`[{
+				"from":     "",
 				"to":       "0xb1f8e55c7f64d203c1400b9d8555d050f94adf39",
 				"gas":      "0x4e20",
 				"gasPrice": "0xe8d4a51000",
@@ -337,7 +348,10 @@ func ethCall(t *testing.T, handler *hTTPHandler) {
 	}
 
 	// Non-success EVM receipt (unfunded sender transferring non-zero value)
-	// must return an RPC error instead of "0x".
+	// must skip gas-fee deposit in ReadOnly mode, fail EVM value transfer, and
+	// return an RPC error from receiptStatusError instead of "0x" or
+	// securityDeposit's "insufficient funds" (pre-Bering height 5 maps
+	// vm.ErrInsufficientBalance to ReceiptStatus_Failure).
 	req, _ := http.NewRequest(http.MethodPost, "http://url.com",
 		strings.NewReader(`[{"jsonrpc":"2.0","method":"eth_call","params":[{"from":"","to":"0x7c13866F9253DEf79e20034eDD011e1d69E67fe5","gas":"0x4e20","gasPrice":"0xe8d4a51000","value":"0x1","data":"0x1"}],"id":1}]`))
 	resp := httptest.NewRecorder()
@@ -350,7 +364,7 @@ func ethCall(t *testing.T, handler *hTTPHandler) {
 	require.NoError(json.NewDecoder(resp.Body).Decode(&vals))
 	require.NotEmpty(vals)
 	require.NotNil(vals[0].Error)
-	require.Contains(vals[0].Error.Message, "insufficient funds")
+	require.Contains(vals[0].Error.Message, "execution error: Failure")
 }
 
 func getNodeInfo(t *testing.T, handler *hTTPHandler) {

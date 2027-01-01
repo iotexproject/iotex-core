@@ -666,7 +666,7 @@ func (svr *web3Handler) getTransactionCount(in *gjson.Result) (interface{}, erro
 }
 
 func (svr *web3Handler) call(ctx context.Context, in *gjson.Result) (interface{}, error) {
-	if overrides := in.Get("params.2"); overrides.Exists() && overrides.Type != gjson.Null {
+	if overrides := in.Get("params.2"); overrides.Exists() && overrides.Type != gjson.Null && !(overrides.IsObject() && len(overrides.Map()) == 0) {
 		return nil, status.Error(codes.Unimplemented, "state overrides are not supported")
 	}
 	callMsg, err := parseCallObject(in)
@@ -748,8 +748,11 @@ func (svr *web3Handler) call(ctx context.Context, in *gjson.Result) (interface{}
 		}
 		return "0x" + ret, nil
 	}
+	elp, err := callMsg.toCallEnvelope()
+	if err != nil {
+		return nil, err
+	}
 	var (
-		elp     = callMsg.toCallEnvelope()
 		ret     string
 		receipt *iotextypes.Receipt
 	)

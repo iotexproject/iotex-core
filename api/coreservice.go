@@ -811,7 +811,7 @@ func (core *coreService) readContract(
 	if elp.Gas() == 0 || blockGasLimit < elp.Gas() {
 		elp.SetGas(blockGasLimit)
 	}
-	retval, receipt, err := core.simulateExecution(ctx, height, archive, callerAddr, elp)
+	retval, receipt, err := core.simulateExecution(evm.WithSkipGasChargeCtx(ctx), height, archive, callerAddr, elp)
 	if err != nil {
 		return "", nil, simulationError(err)
 	}
@@ -1759,11 +1759,14 @@ func senderAddressString(selp *action.SealedEnvelope) string {
 }
 
 func actionGasFee(selp *action.SealedEnvelope, receipt *action.Receipt) *big.Int {
+	if receipt == nil {
+		return big.NewInt(0)
+	}
 	gasPrice := selp.GasPrice()
-	if receipt != nil && receipt.EffectiveGasPrice != nil && receipt.EffectiveGasPrice.Sign() > 0 {
+	if receipt.EffectiveGasPrice != nil {
 		gasPrice = receipt.EffectiveGasPrice
 	}
-	if gasPrice == nil || receipt == nil {
+	if gasPrice == nil {
 		return big.NewInt(0)
 	}
 	return new(big.Int).Mul(gasPrice, new(big.Int).SetUint64(receipt.GasConsumed))

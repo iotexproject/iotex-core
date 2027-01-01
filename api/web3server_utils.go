@@ -660,7 +660,10 @@ func (svr *web3Handler) blockNumberOrHashToHeight(bn rpc.BlockNumberOrHash) (uin
 	}
 }
 
-func (call *callMsg) toCallEnvelope() action.Envelope {
+func (call *callMsg) toCallEnvelope() (action.Envelope, error) {
+	if len(call.AuthorizationList) > 0 && call.To == "" {
+		return nil, errors.Wrap(action.ErrSetCodeTxCreate, "contract creation with SetCodeTx is not supported")
+	}
 	b := (&action.EnvelopeBuilder{}).
 		SetAction(action.NewExecution(call.To, call.Value, call.Data)).
 		SetGasLimit(call.Gas)
@@ -707,7 +710,7 @@ func (call *callMsg) toCallEnvelope() action.Envelope {
 		b.SetTxType(action.LegacyTxType).
 			SetGasPrice(gasPrice)
 	}
-	return b.Build()
+	return b.Build(), nil
 }
 
 func receiptStatusError(receiptStatus uint64) error {

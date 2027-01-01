@@ -199,12 +199,28 @@ func TestWeb3EthCallStateOverridesRejected(t *testing.T) {
 	r.Equal(codes.Unimplemented, status.Code(err))
 	r.Contains(err.Error(), "state overrides are not supported")
 
-	// Explicit null third param is accepted.
-	core.EXPECT().ReadContract(gomock.Any(), gomock.Any(), gomock.Any()).Return("01", &iotextypes.Receipt{Status: uint64(iotextypes.ReceiptStatus_Success)}, nil).Times(1)
-	inNull := gjson.Parse(`{"params":[{"to":"0x7c13866F9253DEf79e20034eDD011e1d69E67fe5"},"latest",null]}`)
-	ret, err := svr.call(context.Background(), &inNull)
-	r.NoError(err)
-	r.Equal("0x01", ret)
+	// Explicit null and empty {} third param are accepted as no-ops.
+	core.EXPECT().ReadContract(gomock.Any(), gomock.Any(), gomock.Any()).Return("01", &iotextypes.Receipt{Status: uint64(iotextypes.ReceiptStatus_Success)}, nil).Times(2)
+	for _, raw := range []string{
+		`{"params":[{"to":"0x7c13866F9253DEf79e20034eDD011e1d69E67fe5"},"latest",null]}`,
+		`{"params":[{"to":"0x7c13866F9253DEf79e20034eDD011e1d69E67fe5"},"latest",{}]}`,
+	} {
+		inOK := gjson.Parse(raw)
+		ret, err := svr.call(context.Background(), &inOK)
+		r.NoError(err)
+		r.Equal("0x01", ret)
+	}
+}
+
+func TestWeb3EthCallSetCodeRejectsEmptyTo(t *testing.T) {
+	r := require.New(t)
+	ctrl := gomock.NewController(t)
+	core := NewMockCoreService(ctrl)
+	svr := &web3Handler{coreService: core, batchRequestLimit: _defaultBatchRequestLimit}
+
+	in := gjson.Parse(`{"params":[{"maxFeePerGas":"0x64","authorizationList":[{"chainId":"0x1252","address":"0x0000000000000000000000000000000000000009","nonce":"0x1","yParity":"0x0","r":"0x1","s":"0x2"}]}]}`)
+	_, err := svr.call(context.Background(), &in)
+	r.ErrorIs(err, action.ErrSetCodeTxCreate)
 }
 
 func TestGetBlockReceiptsTransferEventsAndCumulativeGasMatchGetTransactionReceipt(t *testing.T) {
@@ -461,19 +477,31 @@ func TestActionInfoGasFeeUsesEffectiveGasPrice(t *testing.T) {
 		r.Equal("630000", revInfos[0].GasFee)
 	})
 
-	t.Run("falls back to selp.GasPrice when EffectiveGasPrice is nil or zero", func(t *testing.T) {
-		for _, eff := range []*big.Int{nil, big.NewInt(0)} {
-			receipt := &action.Receipt{
-				Status:            uint64(iotextypes.ReceiptStatus_Success),
-				BlockHeight:       5,
-				ActionHash:        actHash,
-				GasConsumed:       21000,
-				EffectiveGasPrice: eff,
-			}
-			infos, err := actionsInBlock(context.Background(), &blk, []*action.Receipt{receipt}, 0, 1)
-			r.NoError(err)
-			r.Len(infos, 1)
-			r.Equal("2100000", infos[0].GasFee) // 100 * 21000
+	t.Run("honors explicit zero EffectiveGasPrice", func(t *testing.T) {
+		receipt := &action.Receipt{
+			Status:            uint64(iotextypes.ReceiptStatus_Success),
+			BlockHeight:       5,
+			ActionHash:        actHash,
+			GasConsumed:       21000,
+			EffectiveGasPrice: big.NewInt(0),
 		}
+		infos, err := actionsInBlock(context.Background(), &blk, []*action.Receipt{receipt}, 0, 1)
+		r.NoError(err)
+		r.Len(infos, 1)
+		r.Equal("0", infos[0].GasFee)
+	})
+
+	t.Run("falls back to selp.GasPrice when EffectiveGasPrice is nil", func(t *testing.T) {
+		receipt := &action.Receipt{
+			Status:            uint64(iotextypes.ReceiptStatus_Success),
+			BlockHeight:       5,
+			ActionHash:        actHash,
+			GasConsumed:       21000,
+			EffectiveGasPrice: nil,
+		}
+		infos, err := actionsInBlock(context.Background(), &blk, []*action.Receipt{receipt}, 0, 1)
+		r.NoError(err)
+		r.Len(infos, 1)
+		r.Equal("2100000", infos[0].GasFee) // 100 * 21000
 	})
 }
