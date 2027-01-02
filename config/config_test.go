@@ -294,6 +294,35 @@ func TestValidateActPool(t *testing.T) {
 	)
 }
 
+func TestValidateActionSync(t *testing.T) {
+	cfg := Default
+	require.NoError(t, ValidateActionSync(cfg))
+
+	for _, size := range []int{0, -1} {
+		bad := Default
+		bad.ActionSync.Size = size
+		err := ValidateActionSync(bad)
+		require.Error(t, err)
+		require.Equal(t, ErrInvalidCfg, errors.Cause(err))
+		require.Contains(t, err.Error(), "actionSync syncSize should be greater than 0")
+	}
+
+	for _, interval := range []time.Duration{0, -time.Second} {
+		bad := Default
+		bad.ActionSync.Interval = interval
+		err := ValidateActionSync(bad)
+		require.Error(t, err)
+		require.Equal(t, ErrInvalidCfg, errors.Cause(err))
+		require.Contains(t, err.Error(), "actionSync syncInterval should be greater than 0")
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "bad-actionsync.yaml")
+	require.NoError(t, os.WriteFile(cfgPath, []byte("actionSync:\n  syncSize: 0\n  syncInterval: 0s\n"), 0600))
+	_, err := New([]string{cfgPath}, nil)
+	require.Error(t, err)
+	require.Equal(t, ErrInvalidCfg, errors.Cause(err))
+}
+
 func TestBlobConfig(t *testing.T) {
 	r := require.New(t)
 	cfg := Default

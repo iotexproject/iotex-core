@@ -15,6 +15,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	stderrors "errors"
 	"flag"
 	"fmt"
 	"os"
@@ -54,7 +55,6 @@ func init() {
 		fmt.Fprintf(os.Stderr, "Provide addresses via --contracts, --contracts-file, or both.\n\n")
 		flag.PrintDefaults()
 	}
-	flag.Parse()
 }
 
 // rawStateReader implements protocol.StateReader by reading directly from a raw db.KVStore.
@@ -302,24 +302,44 @@ func loadAddresses(csv, filePath string) ([]address.Address, error) {
 	return addrs, nil
 }
 
-func main() {
-	if _sourcePath == "" || _outputPath == "" {
-		flag.Usage()
-		os.Exit(1)
+// exportContracts exports every requested contract and records CurrentHeightKey
+// only after all contract exports succeed.
+func exportContracts(
+	srcReader *rawStateReader,
+	outDAO db.KVStore,
+	addrs []address.Address,
+) (totalNodes, totalLeaves int, err error) {
+	var exportErrs []error
+	for _, addr := range addrs {
+		nodes, leaves, exportErr := exportContract(srcReader, outDAO, addr)
+		if exportErr != nil {
+			log.L().Error("failed to export contract",
+				zap.String("address", addr.String()),
+				zap.Error(exportErr),
+			)
+			exportErrs = append(exportErrs, fmt.Errorf("contract %s: %w", addr.String(), exportErr))
+			continue
+		}
+		totalNodes += nodes
+		totalLeaves += leaves
 	}
-	if _contractAddrs == "" && _contractsFile == "" {
-		fmt.Fprintf(os.Stderr, "Error: at least one of --contracts or --contracts-file is required\n\n")
-		flag.Usage()
-		os.Exit(1)
+	if len(exportErrs) > 0 {
+		return totalNodes, totalLeaves, stderrors.Join(exportErrs...)
 	}
+	if err := outDAO.Put(factory.AccountKVNamespace, []byte(factory.CurrentHeightKey), byteutil.Uint64ToBytes(srcReader.height)); err != nil {
+		return totalNodes, totalLeaves, errors.Wrap(err, "failed to write height to output DB")
+	}
+	return totalNodes, totalLeaves, nil
+}
 
+func run() (retErr error) {
 	// Collect contract addresses from both sources
 	addrs, err := loadAddresses(_contractAddrs, _contractsFile)
 	if err != nil {
-		log.L().Fatal("failed to load contract addresses", zap.Error(err))
+		return errors.Wrap(err, "failed to load contract addresses")
 	}
 	if len(addrs) == 0 {
-		log.L().Fatal("no valid contract addresses provided")
+		return errors.New("no valid contract addresses provided")
 	}
 
 	ctx := context.Background()
@@ -329,16 +349,20 @@ func main() {
 	srcCfg.ReadOnly = true
 	srcDAO, err := db.CreateKVStore(srcCfg, _sourcePath)
 	if err != nil {
-		log.L().Fatal("failed to create source KVStore", zap.Error(err))
+		return errors.Wrap(err, "failed to create source KVStore")
 	}
 	if err := srcDAO.Start(ctx); err != nil {
-		log.L().Fatal("failed to start source DB", zap.Error(err))
+		return errors.Wrap(err, "failed to start source DB")
 	}
-	defer srcDAO.Stop(ctx)
+	defer func() {
+		if stopErr := srcDAO.Stop(ctx); stopErr != nil {
+			retErr = stderrors.Join(retErr, errors.Wrap(stopErr, "failed to stop source DB"))
+		}
+	}()
 
 	srcReader, err := newRawStateReader(srcDAO)
 	if err != nil {
-		log.L().Fatal("failed to create state reader", zap.Error(err))
+		return errors.Wrap(err, "failed to create state reader")
 	}
 	log.L().Info("source DB opened",
 		zap.String("path", _sourcePath),
@@ -350,32 +374,20 @@ func main() {
 	outCfg.DBType = db.DBPebble
 	outDAO, err := db.CreateKVStore(outCfg, _outputPath)
 	if err != nil {
-		log.L().Fatal("failed to create output KVStore", zap.Error(err))
+		return errors.Wrap(err, "failed to create output KVStore")
 	}
 	if err := outDAO.Start(ctx); err != nil {
-		log.L().Fatal("failed to start output DB", zap.Error(err))
+		return errors.Wrap(err, "failed to start output DB")
 	}
-	defer outDAO.Stop(ctx)
-
-	// Write height to output
-	if err := outDAO.Put(factory.AccountKVNamespace, []byte(factory.CurrentHeightKey), byteutil.Uint64ToBytes(srcReader.height)); err != nil {
-		log.L().Fatal("failed to write height to output DB", zap.Error(err))
-	}
-
-	// Export each contract
-	totalNodes := 0
-	totalLeaves := 0
-	for _, addr := range addrs {
-		nodes, leaves, err := exportContract(srcReader, outDAO, addr)
-		if err != nil {
-			log.L().Error("failed to export contract",
-				zap.String("address", addr.String()),
-				zap.Error(err),
-			)
-			continue
+	defer func() {
+		if stopErr := outDAO.Stop(ctx); stopErr != nil {
+			retErr = stderrors.Join(retErr, errors.Wrap(stopErr, "failed to stop output DB"))
 		}
-		totalNodes += nodes
-		totalLeaves += leaves
+	}()
+
+	totalNodes, totalLeaves, err := exportContracts(srcReader, outDAO, addrs)
+	if err != nil {
+		return err
 	}
 
 	log.L().Info("export complete",
@@ -385,4 +397,22 @@ func main() {
 		zap.Uint64("height", srcReader.height),
 		zap.String("output", _outputPath),
 	)
+	return nil
+}
+
+func main() {
+	flag.Parse()
+	if _sourcePath == "" || _outputPath == "" {
+		flag.Usage()
+		os.Exit(1)
+	}
+	if _contractAddrs == "" && _contractsFile == "" {
+		fmt.Fprintf(os.Stderr, "Error: at least one of --contracts or --contracts-file is required\n\n")
+		flag.Usage()
+		os.Exit(1)
+	}
+	if err := run(); err != nil {
+		log.L().Error("export failed", zap.Error(err))
+		os.Exit(1)
+	}
 }

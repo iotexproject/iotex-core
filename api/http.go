@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"go.uber.org/zap"
@@ -36,6 +37,10 @@ type (
 	// HTTPServer crates a http server
 	HTTPServer struct {
 		svr *http.Server
+
+		mu        sync.Mutex
+		lis       net.Listener
+		serveDone chan struct{}
 	}
 
 	// hTTPHandler handles requests from http protocol
@@ -64,9 +69,23 @@ func NewHTTPServer(route string, port int, handler http.Handler) *HTTPServer {
 
 // Start starts the http server
 func (hSvr *HTTPServer) Start(_ context.Context) error {
+	addr := hSvr.svr.Addr
+	if addr == "" {
+		addr = ":http"
+	}
+	lis, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	hSvr.mu.Lock()
+	hSvr.lis = lis
+	hSvr.serveDone = done
+	hSvr.mu.Unlock()
 	go func() {
-		if err := hSvr.svr.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.L().Fatal("Node failed to serve.", zap.Error(err))
+		defer close(done)
+		if err := hSvr.svr.Serve(lis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.L().Error("Node failed to serve.", zap.Error(err))
 		}
 	}()
 	return nil
@@ -74,19 +93,30 @@ func (hSvr *HTTPServer) Start(_ context.Context) error {
 
 // Stop stops the http server
 func (hSvr *HTTPServer) Stop(ctx context.Context) error {
+	hSvr.mu.Lock()
+	lis := hSvr.lis
+	done := hSvr.serveDone
+	hSvr.lis = nil
+	hSvr.serveDone = nil
+	hSvr.mu.Unlock()
+
 	shutdownCtx := ctx
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		shutdownCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 	}
-	if err := hSvr.svr.Shutdown(shutdownCtx); err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return hSvr.svr.Close()
-		}
-		return err
+	err := hSvr.svr.Shutdown(shutdownCtx)
+	if err != nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+		err = hSvr.svr.Close()
 	}
-	return nil
+	if lis != nil {
+		_ = lis.Close()
+	}
+	if done != nil {
+		<-done
+	}
+	return err
 }
 
 // newHTTPHandler creates a new http handler

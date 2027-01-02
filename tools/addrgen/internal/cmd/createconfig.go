@@ -8,6 +8,7 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/iotexproject/go-pkgs/crypto"
 	"github.com/spf13/cobra"
@@ -36,10 +37,48 @@ var createConfigCmd = &cobra.Command{
 			priKeyBytes,
 			pubKeyBytes,
 		)
-		if err := os.WriteFile(_outputFile, []byte(cfgStr), 0600); err != nil {
+		if err := writeConfigFile(_outputFile, []byte(cfgStr)); err != nil {
 			log.L().Fatal("failed to write file", zap.Error(err))
 		}
 	},
+}
+
+// writeConfigFile writes content to a 0600 temp file in the destination
+// directory, syncs and closes it, and atomically renames it into outputFile so
+// pre-existing broader file permissions are never inherited.
+func writeConfigFile(outputFile string, content []byte) error {
+	dir := filepath.Dir(outputFile)
+	tmpFile, err := os.CreateTemp(dir, ".addrgen-config-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmpFile.Chmod(0600); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if _, err := tmpFile.Write(content); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, outputFile); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 var _outputFile string

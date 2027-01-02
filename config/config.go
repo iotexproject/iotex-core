@@ -96,6 +96,7 @@ var (
 		ValidateDispatcher,
 		ValidateAPI,
 		ValidateActPool,
+		ValidateActionSync,
 		ValidateForkHeights,
 	}
 )
@@ -270,6 +271,17 @@ func ValidateRollDPoS(cfg Config) error {
 func ValidateAPI(cfg Config) error {
 	if cfg.API.TpsWindow <= 0 {
 		return errors.Wrap(ErrInvalidCfg, "tps window is not a positive integer when the api is enabled")
+	}
+	return nil
+}
+
+// ValidateActionSync validates the action sync configs
+func ValidateActionSync(cfg Config) error {
+	if cfg.ActionSync.Size <= 0 {
+		return errors.Wrap(ErrInvalidCfg, "actionSync syncSize should be greater than 0")
+	}
+	if cfg.ActionSync.Interval <= 0 {
+		return errors.Wrap(ErrInvalidCfg, "actionSync syncInterval should be greater than 0")
 	}
 	return nil
 }
