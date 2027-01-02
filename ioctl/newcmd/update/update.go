@@ -46,8 +46,8 @@ var (
 		config.Chinese: "正在下载最新的 %s 版本 ...\n",
 	}
 	_infoWarn = map[config.Language]string{
-		config.English: "Type 'YES' to continue, quit for anything else.",
-		config.Chinese: "输入 'YES' 以继续, 否则退出",
+		config.English: "This will download and execute an external installer script.\nType 'YES' to continue, quit for anything else.",
+		config.Chinese: "这将下载并执行外部安装脚本。\n输入 'YES' 以继续, 否则退出",
 	}
 	_infoQuit = map[config.Language]string{
 		config.English: "quit",
@@ -78,14 +78,14 @@ func NewUpdateCmd(c ioctl.Client) *cobra.Command {
 			var cmdString string
 			switch versionType {
 			case "stable":
-				cmdString = "curl --silent https://raw.githubusercontent.com/iotexproject/" + "iotex-core/master/install-cli.sh | sh"
+				cmdString = "curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/iotexproject/" + "iotex-core/master/install-cli.sh | sh"
 			case "unstable":
-				cmdString = "curl --silent https://raw.githubusercontent.com/iotexproject/" + "iotex-core/master/install-cli.sh | sh -s \"unstable\""
+				cmdString = "curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/iotexproject/" + "iotex-core/master/install-cli.sh | sh -s \"unstable\""
 			default:
 				return errors.New(fmt.Sprintf(invalidVersionType, versionType))
 			}
 
-			confirmed, err := c.AskToConfirm(_infoWarn)
+			confirmed, err := c.AskToConfirm(_infoWarn + "\n" + cmdString)
 			if err != nil {
 				return errors.Wrap(err, "failed to ask confirm")
 			}

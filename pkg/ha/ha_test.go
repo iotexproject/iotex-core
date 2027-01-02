@@ -41,3 +41,40 @@ func TestHandleActivateError(t *testing.T) {
 		ctrl.Finish()
 	}
 }
+
+type countingResponseWriter struct {
+	*httptest.ResponseRecorder
+	headerWrites int
+}
+
+func (c *countingResponseWriter) WriteHeader(code int) {
+	c.headerWrites++
+	c.ResponseRecorder.WriteHeader(code)
+}
+
+func TestHandleStatusAndValidation(t *testing.T) {
+	t.Run("GET status writes header exactly once", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		cs := mock_consensus.NewMockConsensus(ctrl)
+		cs.EXPECT().Active().Return(true).Times(1)
+
+		w := &countingResponseWriter{ResponseRecorder: httptest.NewRecorder()}
+		New(cs).Handle(w, httptest.NewRequest(http.MethodGet, "/ha", nil))
+		require.Equal(t, http.StatusOK, w.Code)
+		require.Equal(t, 1, w.headerWrites)
+		require.Equal(t, "application/json", w.Header().Get("Content-Type"))
+		require.JSONEq(t, `{"active":true}`, w.Body.String())
+	})
+
+	t.Run("invalid activate value returns 400", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+		cs := mock_consensus.NewMockConsensus(ctrl)
+
+		w := &countingResponseWriter{ResponseRecorder: httptest.NewRecorder()}
+		New(cs).Handle(w, httptest.NewRequest(http.MethodGet, "/ha?activate=maybe", nil))
+		require.Equal(t, http.StatusBadRequest, w.Code)
+		require.Equal(t, 1, w.headerWrites)
+	})
+}

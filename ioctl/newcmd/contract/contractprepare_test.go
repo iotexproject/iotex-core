@@ -31,3 +31,32 @@ func TestNewContractPrepareCmd(t *testing.T) {
 		require.Equal("Solidity compiler is ready now.\n", result)
 	})
 }
+
+func TestContractPrepareRequiresConfirmation(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	t.Run("declined skips execute", func(t *testing.T) {
+		client := mock_ioctlclient.NewMockClient(ctrl)
+		client.EXPECT().SelectTranslation(gomock.Any()).Return("quit", config.English).Times(3)
+		client.EXPECT().AskToConfirm(gomock.Any()).Return(false, nil).Times(1)
+
+		cmd := NewContractPrepareCmd(client)
+		result, err := util.ExecuteCmd(cmd)
+		require.NoError(t, err)
+		require.Contains(t, result, "quit")
+	})
+
+	t.Run("confirmed invokes execute", func(t *testing.T) {
+		client := mock_ioctlclient.NewMockClient(ctrl)
+		client.EXPECT().SelectTranslation(gomock.Any()).Return("prepare", config.English).Times(3)
+		client.EXPECT().AskToConfirm(gomock.Any()).Return(true, nil).Times(1)
+		client.EXPECT().Execute(gomock.Any()).Return(nil).Times(1)
+
+		cmd := NewContractPrepareCmd(client)
+		_, err := util.ExecuteCmd(cmd)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "solidity compiler not ready")
+	})
+}

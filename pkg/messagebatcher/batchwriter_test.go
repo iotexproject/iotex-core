@@ -583,3 +583,85 @@ func TestBatchManagerConcurrentPutCleanup(t *testing.T) {
 	}
 	receiveBatchMessages(t, manager.assembleQueue, count)
 }
+
+func TestManagerStopBeforeStartAndClosesWriters(t *testing.T) {
+	t.Run("stop before start does not panic", func(t *testing.T) {
+		m := NewManager(func(*Message) error { return nil })
+		require.NoError(t, m.Stop())
+		require.NoError(t, m.Stop())
+	})
+
+	t.Run("stop closes and removes all writers", func(t *testing.T) {
+		m := NewManager(func(*Message) error { return nil })
+		require.NoError(t, m.Start())
+		require.NoError(t, m.Put(&Message{ChainID: 1, Data: txProto1}, WithInterval(time.Hour)))
+		require.NoError(t, m.Put(&Message{ChainID: 2, Data: txProto2}, WithInterval(time.Hour)))
+
+		m.mu.RLock()
+		writers := make([]*batchWriter, 0, len(m.writerMap))
+		for _, w := range m.writerMap {
+			writers = append(writers, w)
+		}
+		m.mu.RUnlock()
+		require.Len(t, writers, 2)
+
+		require.NoError(t, m.Stop())
+		require.NoError(t, m.Stop())
+
+		m.mu.RLock()
+		require.Empty(t, m.writerMap)
+		m.mu.RUnlock()
+		for _, w := range writers {
+			require.Error(t, w.Put(_messages[0]))
+		}
+	})
+
+	t.Run("put after stop returns error and spawns no writers", func(t *testing.T) {
+		m := NewManager(func(*Message) error { return nil })
+		require.NoError(t, m.Start())
+		require.NoError(t, m.Stop())
+
+		err := m.Put(&Message{ChainID: 1, Data: txProto1}, WithInterval(time.Hour))
+		require.ErrorContains(t, err, "manager is stopped")
+
+		m.mu.RLock()
+		require.Empty(t, m.writerMap)
+		m.mu.RUnlock()
+	})
+
+	t.Run("concurrent put and stop leaves no writers", func(t *testing.T) {
+		for round := 0; round < 20; round++ {
+			m := NewManager(func(*Message) error { return nil })
+			require.NoError(t, m.Start())
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for i := 0; i < 8; i++ {
+				chainID := uint32(i + 1)
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					for j := 0; j < 20; j++ {
+						_ = m.Put(&Message{ChainID: chainID, Data: txProto1}, WithInterval(time.Hour))
+					}
+				}()
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				runtime.Gosched()
+				require.NoError(t, m.Stop())
+			}()
+
+			close(start)
+			wg.Wait()
+
+			require.ErrorContains(t, m.Put(&Message{ChainID: 99, Data: txProto1}), "manager is stopped")
+			m.mu.RLock()
+			require.Empty(t, m.writerMap)
+			m.mu.RUnlock()
+		}
+	})
+}

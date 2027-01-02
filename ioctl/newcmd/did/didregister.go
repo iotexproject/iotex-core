@@ -15,6 +15,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/ioctl"
 	"github.com/iotexproject/iotex-core/v2/ioctl/config"
 	"github.com/iotexproject/iotex-core/v2/ioctl/newcmd/action"
+	"github.com/iotexproject/iotex-core/v2/ioctl/util"
 )
 
 // Multi-language support
@@ -60,9 +61,12 @@ func NewDidRegisterCmd(client ioctl.Client) *cobra.Command {
 }
 
 func encode(method, didHash, uri string) ([]byte, error) {
-	hashSlice, err := hex.DecodeString(didHash)
+	hashSlice, err := hex.DecodeString(util.TrimHexPrefix(didHash))
 	if err != nil {
 		return nil, err
+	}
+	if len(hashSlice) != 32 {
+		return nil, errors.Errorf("invalid hash length: got %d bytes, expected 32", len(hashSlice))
 	}
 	var hashArray [32]byte
 	copy(hashArray[:], hashSlice)

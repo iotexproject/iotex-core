@@ -77,14 +77,19 @@ func NewJwtSignCmd(client ioctl.Client) *cobra.Command {
 			if err != nil {
 				return errors.Wrap(err, "failed to get flag signer")
 			}
+			password, err := cmd.Flags().GetString("password")
+			if err != nil {
+				return errors.Wrap(err, "failed to get flag password")
+			}
 			signer, err = action.Signer(client, signer)
 			if err != nil {
 				return errors.Wrap(err, "failed to get signer address")
 			}
-			prvKey, err := account.PrivateKeyFromSigner(client, cmd, signer, "")
+			prvKey, err := account.PrivateKeyFromSigner(client, cmd, signer, password)
 			if err != nil {
 				return err
 			}
+			defer prvKey.Zero()
 			pubKey := prvKey.PublicKey()
 			addr := pubKey.Address()
 
@@ -94,7 +99,6 @@ func NewJwtSignCmd(client ioctl.Client) *cobra.Command {
 			if err != nil {
 				return errors.Wrap(err, "failed to sign JWT token")
 			}
-			prvKey.Zero()
 
 			// format output
 			input.Iat = strconv.FormatInt(now, 10)

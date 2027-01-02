@@ -13,12 +13,15 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/iotexproject/iotex-proto/golang/iotexapi"
@@ -34,7 +37,9 @@ import (
 )
 
 const (
-	_urlPattern = `[-a-zA-Z0-9@:%._\+~#=]{1,256}\.[a-zA-Z0-9()]{1,6}\b([-a-zA-Z0-9()@:%_\+.~#?&//=]*)`
+	_urlPattern               = `[-a-zA-Z0-9@:%._\+~#=]{1,256}\.[a-zA-Z0-9()]{1,6}\b([-a-zA-Z0-9()@:%_\+.~#?&//=]*)`
+	_analyserTimeout          = 30 * time.Second
+	_maxAnalyserResponseBytes = 10 << 20 // 10 MiB
 )
 
 var (
@@ -110,6 +115,7 @@ type (
 	client struct {
 		cfg                config.Config
 		conn               *grpc.ClientConn
+		httpClient         *http.Client
 		cryptoSm2          bool
 		configFilePath     string
 		endpoint           string
@@ -243,7 +249,11 @@ func (c *client) APIServiceClient() (iotexapi.APIServiceClient, error) {
 
 	var err error
 	if c.insecure {
-		c.conn, err = grpc.Dial(c.endpoint, grpc.WithInsecure())
+		opts := []grpc.DialOption{grpc.WithInsecure()}
+		if !util.IsLoopbackEndpoint(c.endpoint) {
+			opts = append(opts, util.InsecureNoAuthDialOptions()...)
+		}
+		c.conn, err = grpc.Dial(c.endpoint, opts...)
 	} else {
 		c.conn, err = grpc.Dial(c.endpoint, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12})))
 	}
@@ -363,16 +373,53 @@ func (c *client) IsCryptoSm2() bool {
 	return c.cryptoSm2
 }
 
+func checkHTTPSRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if !strings.EqualFold(req.URL.Scheme, "https") {
+		return errors.Errorf("refusing redirect to non-https scheme %q", req.URL.Scheme)
+	}
+	return nil
+}
+
 func (c *client) QueryAnalyser(reqData interface{}) (*http.Response, error) {
+	parsedURL, err := url.Parse(c.cfg.AnalyserEndpoint)
+	if err != nil || !strings.EqualFold(parsedURL.Scheme, "https") || parsedURL.Host == "" {
+		return nil, errors.Errorf("invalid analyser endpoint %q: must be a valid https URL", c.cfg.AnalyserEndpoint)
+	}
 	jsonData, err := json.Marshal(reqData)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to pack in json")
 	}
-	resp, err := http.Post(c.cfg.AnalyserEndpoint+"/api.ActionsService.GetActionsByAddress", "application/json",
-		bytes.NewBuffer(jsonData))
+	var httpClient http.Client
+	if c.httpClient != nil {
+		httpClient = *c.httpClient
+	}
+	if httpClient.Timeout == 0 {
+		httpClient.Timeout = _analyserTimeout
+	}
+	if httpClient.CheckRedirect == nil {
+		httpClient.CheckRedirect = checkHTTPSRedirect
+	}
+	target := strings.TrimRight(c.cfg.AnalyserEndpoint, "/") + "/api.ActionsService.GetActionsByAddress"
+	resp, err := httpClient.Post(target, "application/json", bytes.NewBuffer(jsonData))
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to send request")
 	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, errors.Errorf("analyser returned unexpected HTTP status %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, _maxAnalyserResponseBytes+1))
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to read analyser response")
+	}
+	if len(body) > _maxAnalyserResponseBytes {
+		return nil, errors.Errorf("analyser response exceeds maximum size of %d bytes", _maxAnalyserResponseBytes)
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
 	return resp, nil
 }
 

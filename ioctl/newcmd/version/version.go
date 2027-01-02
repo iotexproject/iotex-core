@@ -51,9 +51,8 @@ func NewVersionCmd(cli ioctl.Client) *cobra.Command {
 				return err
 			}
 
-			jwtMD, err := util.JwtAuth()
-			var ctx context.Context
-			if err == nil {
+			ctx := context.Background()
+			if jwtMD, err := util.JwtAuth(); err == nil {
 				ctx = metautils.NiceMD(jwtMD).ToOutgoing(ctx)
 			}
 			response, err := apiClient.GetServerMeta(

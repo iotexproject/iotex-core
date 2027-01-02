@@ -122,6 +122,7 @@ func main() {
 // unchanged. In strip mode a log whose transactions all get removed is dropped.
 func apply(logs *iotextypes.TransactionLogs, recs []patchRec, correct bool) (*iotextypes.TransactionLogs, int) {
 	out := &iotextypes.TransactionLogs{}
+	used := make([]bool, len(recs))
 	matched := 0
 	for _, lg := range logs.GetLogs() {
 		ah := hex.EncodeToString(lg.GetActionHash())
@@ -129,12 +130,16 @@ func apply(logs *iotextypes.TransactionLogs, recs []patchRec, correct bool) (*io
 		for _, tx := range lg.GetTransactions() {
 			var hit *patchRec
 			for i := range recs {
+				if used[i] {
+					continue
+				}
 				f := &recs[i]
 				if f.actHash == ah &&
 					tx.GetType() == iotextypes.TransactionLogType_IN_CONTRACT_TRANSFER &&
 					tx.GetSender() == f.sender &&
 					tx.GetRecipient() == f.recipient &&
 					tx.GetAmount() == f.amountRau {
+					used[i] = true
 					hit = f
 					break
 				}
@@ -145,8 +150,14 @@ func apply(logs *iotextypes.TransactionLogs, recs []patchRec, correct bool) (*io
 			}
 			matched++
 			if correct {
-				tx.Amount = hit.newRau // rewrite the amount, keep the record
-				kept = append(kept, tx)
+				rewritten := &iotextypes.TransactionLog_Transaction{
+					Topic:     tx.GetTopic(),
+					Amount:    hit.newRau,
+					Sender:    tx.GetSender(),
+					Recipient: tx.GetRecipient(),
+					Type:      tx.GetType(),
+				}
+				kept = append(kept, rewritten)
 			}
 			// strip mode: drop the record (do not append)
 		}
@@ -187,6 +198,9 @@ func readCSV(path string, correct bool) ([]patchRec, error) {
 	var out []patchRec
 	oneIOTX := new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)
 	for i, r := range rows {
+		if len(r) == 0 {
+			continue
+		}
 		if i == 0 && strings.HasPrefix(r[0], "block") { // header
 			continue
 		}
@@ -206,7 +220,8 @@ func readCSV(path string, correct bool) ([]patchRec, error) {
 		if correct {
 			// amounts already in RAU
 			for _, c := range []string{r[4], r[5]} {
-				if _, ok := new(big.Int).SetString(strings.TrimSpace(c), 10); !ok {
+				amt, ok := new(big.Int).SetString(strings.TrimSpace(c), 10)
+				if !ok || amt.Sign() < 0 {
 					return nil, fmt.Errorf("row %d: bad RAU amount %q", i, c)
 				}
 			}
@@ -214,7 +229,7 @@ func readCSV(path string, correct bool) ([]patchRec, error) {
 			rec.newRau = strings.TrimSpace(r[5])
 		} else {
 			iotx, ok := new(big.Int).SetString(strings.TrimSpace(r[4]), 10)
-			if !ok {
+			if !ok || iotx.Sign() < 0 {
 				return nil, fmt.Errorf("row %d: bad amount %q", i, r[4])
 			}
 			rec.amountRau = new(big.Int).Mul(iotx, oneIOTX).String()

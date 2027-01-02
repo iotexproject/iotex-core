@@ -29,13 +29,19 @@ var (
 		config.English: "Set config fields for ioctl\nValid Variables: [" + strings.Join(_validArgs, ", ") + "]",
 		config.Chinese: "为 ioctl 设置配置字段\n有效变量: [" + strings.Join(_validArgs, ", ") + "]",
 	}
+	_flagInsecureUsage = map[config.Language]string{
+		config.English: "set insecure connection as default",
+		config.Chinese: "将不安全连接设为默认",
+	}
 )
 
 // NewConfigSetCmd is a command to set config fields from iotcl.
 func NewConfigSetCmd(client ioctl.Client) *cobra.Command {
+	var insecure bool
 	use, _ := client.SelectTranslation(_configSetUse)
 	short, _ := client.SelectTranslation(_configSetUseCmdShorts)
 	long, _ := client.SelectTranslation(_configSetUseCmdLong)
+	insecureUsage, _ := client.SelectTranslation(_flagInsecureUsage)
 
 	cmd := &cobra.Command{
 		Use:       use,
@@ -51,7 +57,7 @@ func NewConfigSetCmd(client ioctl.Client) *cobra.Command {
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cmd.SilenceUsage = true
-			result, err := newInfo(client.Config(), client.ConfigFilePath()).set(args, client.Insecure(), client)
+			result, err := newInfo(client.Config(), client.ConfigFilePath()).set(args, insecure, client)
 			if err != nil {
 				return errors.Wrap(err, fmt.Sprintf("problem setting config fields %+v", args))
 			}
@@ -60,6 +66,6 @@ func NewConfigSetCmd(client ioctl.Client) *cobra.Command {
 		},
 	}
 
-	client.SetInsecureWithFlag(cmd.PersistentFlags().BoolVar)
+	cmd.PersistentFlags().BoolVar(&insecure, "insecure", false, insecureUsage)
 	return cmd
 }

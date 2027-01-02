@@ -42,3 +42,30 @@ func TestRecurringTask(t *testing.T) {
 	require.True(h.Count >= 5)
 	h.mu.RUnlock()
 }
+
+func TestRecurringTaskInvalidIntervalAndRestart(t *testing.T) {
+	ctx := context.Background()
+
+	for _, d := range []time.Duration{0, -time.Millisecond} {
+		task := routine.NewRecurringTask(func() {}, d)
+		require.Error(t, task.Start(ctx))
+	}
+
+	h := &MockHandler{}
+	ck := clock.NewMock()
+	task := routine.NewRecurringTask(h.Do, 50*time.Millisecond, routine.WithClock(ck))
+
+	require.NoError(t, task.Start(ctx))
+	require.Error(t, task.Start(ctx))
+	ck.Add(120 * time.Millisecond)
+	require.NoError(t, task.Stop(ctx))
+
+	// Clean restart after Stop must not panic.
+	require.NoError(t, task.Start(ctx))
+	ck.Add(120 * time.Millisecond)
+	require.NoError(t, task.Stop(ctx))
+
+	h.mu.RLock()
+	require.GreaterOrEqual(t, h.Count, uint(4))
+	h.mu.RUnlock()
+}

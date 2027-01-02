@@ -65,4 +65,18 @@ func TestNewUpdateCmd(t *testing.T) {
 		require.Error(err)
 		require.Equal(expectedError.Error(), err.Error())
 	})
+
+	t.Run("declined confirmation skips execute", func(t *testing.T) {
+		cli := mock_ioctlclient.NewMockClient(ctrl)
+		cli.EXPECT().SelectTranslation(gomock.Any()).Return("quit", config.English).Times(9)
+		cli.EXPECT().AskToConfirm(gomock.Any()).DoAndReturn(func(msg string) (bool, error) {
+			require.Contains(msg, "install-cli.sh")
+			return false, nil
+		}).Times(1)
+
+		cmd := NewUpdateCmd(cli)
+		result, err := util.ExecuteCmd(cmd)
+		require.NoError(err)
+		require.Contains(result, "quit")
+	})
 }

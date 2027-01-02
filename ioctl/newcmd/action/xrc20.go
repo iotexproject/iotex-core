@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math/big"
-	"strconv"
 
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/pkg/errors"
@@ -90,14 +89,28 @@ func parseAmount(client ioctl.Client, cmd *cobra.Command, contract address.Addre
 		return nil, errors.New("failed to read contract")
 	}
 
-	var decimal int64
-	if result != "" {
-		decimal, err = strconv.ParseInt(result, 16, 8)
-		if err != nil {
-			return nil, errors.Wrapf(err, "failed to convert string into int64")
-		}
-	} else {
-		decimal = int64(0)
+	decimal, err := parseXrc20Decimals(result)
+	if err != nil {
+		return nil, err
 	}
-	return util.StringToRau(amount, int(decimal))
+	return util.StringToRau(amount, decimal)
+}
+
+func parseXrc20Decimals(result string) (int, error) {
+	if result == "" {
+		return 0, nil
+	}
+	raw, err := hex.DecodeString(util.TrimHexPrefix(result))
+	if err != nil {
+		return 0, errors.Wrap(err, "failed to decode decimals response")
+	}
+	if len(raw) != 32 {
+		return 0, errors.Errorf("invalid decimals ABI response length: got %d bytes, want 32", len(raw))
+	}
+	for _, b := range raw[:31] {
+		if b != 0 {
+			return 0, errors.New("decimals value exceeds uint8 range")
+		}
+	}
+	return int(raw[31]), nil
 }

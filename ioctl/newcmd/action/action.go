@@ -338,6 +338,7 @@ func SendAction(client ioctl.Client,
 	if err != nil {
 		return errors.Wrap(err, "failed to get privateKey")
 	}
+	defer sk.Zero()
 
 	chainMeta, err := bc.GetChainMeta(client)
 	if err != nil {
@@ -356,6 +357,7 @@ func SendAction(client ioctl.Client,
 	}
 
 	sealed, err := action.Sign(elp, sk)
+	sk.Zero()
 	if err != nil {
 		return errors.Wrap(err, "failed to sign action")
 	}
@@ -364,7 +366,6 @@ func SendAction(client ioctl.Client,
 	}
 
 	selp := sealed.Proto()
-	sk.Zero()
 	actionInfo, err := printActionProto(client, selp)
 	if err != nil {
 		return errors.Wrap(err, "failed to print action proto message")

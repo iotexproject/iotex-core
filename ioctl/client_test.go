@@ -9,6 +9,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -437,6 +440,103 @@ func TestDecryptPrivateKey(t *testing.T) {
 	r.NotNil(key.D)
 	r.NotZero(key.D.Sign(), "decrypted private key scalar D must not be zeroed before returning")
 	r.Equal(acc.Address, crypto.PubkeyToAddress(key.PublicKey))
+}
+
+func TestQueryAnalyser(t *testing.T) {
+	t.Run("rejects non-https and invalid endpoints", func(t *testing.T) {
+		for _, ep := range []string{"", "http://example.com", "ftp://example.com", "https://", "://bad"} {
+			c := NewClient(config.Config{AnalyserEndpoint: ep}, "")
+			_, err := c.QueryAnalyser(map[string]string{"address": "io1"})
+			require.Error(t, err, ep)
+		}
+	})
+
+	t.Run("https success, non-2xx rejection, and size limit", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			status  int
+			body    string
+			wantErr bool
+		}{
+			{"ok", http.StatusOK, `{"Count":"0"}`, false},
+			{"server error", http.StatusBadGateway, "bad gateway", true},
+			{"oversized body", http.StatusOK, strings.Repeat("a", _maxAnalyserResponseBytes+1), true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, tc.body)
+				}))
+				defer ts.Close()
+
+				c := NewClient(config.Config{AnalyserEndpoint: ts.URL}, "").(*client)
+				c.httpClient = ts.Client()
+				resp, err := c.QueryAnalyser(map[string]string{"address": "io1"})
+				if tc.wantErr {
+					require.Error(t, err)
+					return
+				}
+				require.NoError(t, err)
+				defer resp.Body.Close()
+				got, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				require.Equal(t, tc.body, string(got))
+			})
+		}
+	})
+
+	t.Run("rejects https to http redirect downgrade", func(t *testing.T) {
+		hitHTTP := false
+		httpTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hitHTTP = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer httpTarget.Close()
+
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, httpTarget.URL+"/downgraded", http.StatusTemporaryRedirect)
+		}))
+		defer ts.Close()
+
+		c := NewClient(config.Config{AnalyserEndpoint: ts.URL}, "").(*client)
+		c.httpClient = ts.Client()
+		_, err := c.QueryAnalyser(map[string]string{"address": "io1"})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "non-https")
+		require.False(t, hitHTTP, "must not follow redirect downgrade to http")
+	})
+
+	t.Run("allows https redirect and enforces redirect cap", func(t *testing.T) {
+		var ts *httptest.Server
+		ts = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/loop" {
+				http.Redirect(w, r, ts.URL+"/loop", http.StatusTemporaryRedirect)
+				return
+			}
+			if r.URL.Path == "/api.ActionsService.GetActionsByAddress" {
+				http.Redirect(w, r, ts.URL+"/final", http.StatusTemporaryRedirect)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		}))
+		defer ts.Close()
+
+		c := NewClient(config.Config{AnalyserEndpoint: ts.URL}, "").(*client)
+		c.httpClient = ts.Client()
+		resp, err := c.QueryAnalyser(map[string]string{"address": "io1"})
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		got, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, `{"ok":true}`, string(got))
+
+		// Exceeding 10 redirects is rejected.
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/loop", nil)
+		require.NoError(t, err)
+		via := make([]*http.Request, 10)
+		require.ErrorContains(t, checkHTTPSRedirect(req, via), "10 redirects")
+	})
 }
 
 func writeTempConfig(t *testing.T, cfg *config.Config) string {

@@ -7,6 +7,7 @@ package routine
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/facebookgo/clock"
@@ -25,7 +26,8 @@ type DelayTaskOption interface {
 type DelayTask struct {
 	cb       Task
 	duration time.Duration
-	ch       chan interface{}
+	ch       chan struct{}
+	stopOnce sync.Once
 	clock    clock.Clock
 }
 
@@ -34,7 +36,7 @@ func NewDelayTask(cb Task, d time.Duration, ops ...DelayTaskOption) *DelayTask {
 	dt := &DelayTask{
 		cb:       cb,
 		duration: d,
-		ch:       make(chan interface{}, 1),
+		ch:       make(chan struct{}),
 		clock:    clock.New(),
 	}
 	for _, opt := range ops {
@@ -47,13 +49,15 @@ func NewDelayTask(cb Task, d time.Duration, ops ...DelayTaskOption) *DelayTask {
 func (t *DelayTask) Start(ctx context.Context) error {
 	ready := make(chan struct{})
 	go func() {
+		timer := t.clock.Timer(t.duration)
+		defer timer.Stop()
 		close(ready)
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.ch:
 			return
-		case <-t.clock.After(t.duration):
+		case <-timer.C:
 			t.cb()
 		}
 	}()
@@ -64,6 +68,8 @@ func (t *DelayTask) Start(ctx context.Context) error {
 
 // Stop stops the timeout
 func (t *DelayTask) Stop(ctx context.Context) error {
-	t.ch <- struct{}{}
+	t.stopOnce.Do(func() {
+		close(t.ch)
+	})
 	return nil
 }

@@ -62,10 +62,10 @@ func init() {
 		flag.PrintDefaults()
 		os.Exit(2)
 	}
-	flag.Parse()
 }
 
 func main() {
+	flag.Parse()
 	genesisCfg, err := genesis.New(genesisPath)
 	if err != nil {
 		glog.Fatalln("Failed to new genesis config.", zap.Error(err))
@@ -78,7 +78,7 @@ func main() {
 
 	cfg.Genesis = genesisCfg
 
-	log.S().Infof("Config in use: %+v", cfg)
+	log.S().Infof("Config in use: %+v", redactConfig(cfg))
 
 	// create server
 	svr, err := itx.NewServer(cfg)
@@ -126,4 +126,17 @@ func recoverChainAndState(dao blockdao.BlockDAO, sf factory.Factory, cfg config.
 		}
 	*/
 	panic("not implemented")
+}
+
+func redactConfig(cfg config.Config) config.Config {
+	if cfg.Chain.ProducerPrivKey != "" {
+		cfg.Chain.ProducerPrivKey = "[REDACTED]"
+	}
+	if cfg.Chain.ProducerPrivKeyRange != "" {
+		cfg.Chain.ProducerPrivKeyRange = "[REDACTED]"
+	}
+	if cfg.Network.MasterKey != "" {
+		cfg.Network.MasterKey = "[REDACTED]"
+	}
+	return cfg
 }

@@ -18,7 +18,7 @@ RUN mkdir -p $GOPATH/pkg/linux_amd64/github.com/iotexproject/ && \
     PACKAGE_VERSION=$PACKAGE_VERSION PACKAGE_COMMIT_ID=$PACKAGE_COMMIT_ID GIT_STATUS=$GIT_STATUS \
     make clean build build-actioninjector build-addrgen
 
-FROM alpine
+FROM alpine:3.21
 
 RUN apk add --no-cache --no-scripts libstdc++ logrotate
 

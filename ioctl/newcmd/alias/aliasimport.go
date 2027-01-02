@@ -15,6 +15,7 @@ import (
 
 	"github.com/iotexproject/iotex-core/v2/ioctl"
 	"github.com/iotexproject/iotex-core/v2/ioctl/config"
+	"github.com/iotexproject/iotex-core/v2/ioctl/validator"
 )
 
 // Multi-language support
@@ -82,13 +83,36 @@ func NewAliasImport(c ioctl.Client) *cobra.Command {
 				return errors.New(fmt.Sprintf("invalid flag%s", format))
 			}
 
+			for _, importedAlias := range importedAliases.Aliases {
+				if importedAlias.Name == "" {
+					return errors.New("invalid empty alias name")
+				}
+				if err := validator.ValidateAlias(importedAlias.Name); err != nil {
+					return errors.Wrapf(err, "invalid alias %q", importedAlias.Name)
+				}
+				if err := validator.ValidateAddress(importedAlias.Address); err != nil {
+					return errors.Wrapf(err, "invalid address %q for alias %q", importedAlias.Address, importedAlias.Name)
+				}
+			}
+
+			existingAliases := make(map[string]string)
+			existingAddrs := make(map[string]string)
+			if !forceImport {
+				for name, addr := range c.Config().Aliases {
+					existingAliases[name] = addr
+					existingAddrs[addr] = name
+				}
+			}
+
 			message := importMessage{TotalNumber: len(importedAliases.Aliases), ImportedNumber: 0}
 			for _, importedAlias := range importedAliases.Aliases {
-				if !forceImport && c.Config().Aliases[importedAlias.Name] != "" {
+				if !forceImport && (existingAliases[importedAlias.Name] != "" || existingAddrs[importedAlias.Address] != "") {
 					message.Unimported = append(message.Unimported, importedAlias)
 					continue
 				}
 				c.SetAlias(importedAlias.Name, importedAlias.Address)
+				existingAliases[importedAlias.Name] = importedAlias.Address
+				existingAddrs[importedAlias.Address] = importedAlias.Name
 				message.Imported = append(message.Imported, importedAlias)
 				message.ImportedNumber++
 			}

@@ -82,9 +82,9 @@ func Sign(client ioctl.Client, cmd *cobra.Command, signer, password, message str
 	if err != nil {
 		return "", err
 	}
+	defer pri.Zero()
 	mes := message
-	head := message[:2]
-	if strings.EqualFold(head, "0x") {
+	if len(message) >= 2 && strings.EqualFold(message[:2], "0x") {
 		mes = message[2:]
 	}
 	b, err := hex.DecodeString(mes)
@@ -258,6 +258,7 @@ func newAccountSm2(client ioctl.Client, cmd *cobra.Command, alias string) (strin
 	if err != nil {
 		return "", errors.Wrap(err, "failed to generate sm2 private key")
 	}
+	defer priKey.Zero()
 
 	addr := priKey.PublicKey().Address()
 	if addr == nil {

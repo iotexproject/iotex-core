@@ -74,6 +74,7 @@ func (s *Xrc20) startTransfer() error {
 	if err != nil {
 		return err
 	}
+	defer sk.Zero()
 	hs, err := s.transfer(sk)
 	if err != nil {
 		return err
@@ -89,7 +90,7 @@ func (s *Xrc20) checkAndAlert(hs string) {
 
 	select {
 	case <-t.C:
-		err := grpcutil.GetReceiptByActionHash(s.cfg.API.URL, hs)
+		err := grpcutil.GetReceiptByActionHash(s.cfg.API.URL, s.cfg.API.Insecure, hs)
 		if err != nil {
 			log.L().Fatal("xrc20 transfer timeout:", zap.String("xrc20 transfer hash", hs), zap.Error(err))
 			return
@@ -105,13 +106,17 @@ func (s *Xrc20) transfer(pri crypto.PrivateKey) (txhash string, err error) {
 		err = errors.New("failed to get address")
 		return
 	}
-	nonce, err := grpcutil.GetNonce(s.cfg.API.URL, addr.String())
+	nonce, err := grpcutil.GetNonce(s.cfg.API.URL, s.cfg.API.Insecure, addr.String())
+	if err != nil {
+		return
+	}
+	chainID, err := grpcutil.GetChainID(s.cfg.API.URL, s.cfg.API.Insecure)
 	if err != nil {
 		return
 	}
 	gasprice := big.NewInt(0).SetUint64(s.cfg.GasPrice)
 	amount, ok := new(big.Int).SetString(s.cfg.Xrc20.Amount, 10)
-	if !ok {
+	if !ok || amount.Sign() < 0 || amount.BitLen() > 256 {
 		err = errors.New("amount convert error")
 		return
 	}
@@ -125,17 +130,18 @@ func (s *Xrc20) transfer(pri crypto.PrivateKey) (txhash string, err error) {
 	}
 
 	tx := action.NewExecution(s.cfg.Xrc20.Contract, big.NewInt(0), dataBytes)
-	gas, err := grpcutil.FixGasLimit(s.cfg.API.URL, addr.String(), tx)
+	gas, err := grpcutil.FixGasLimit(s.cfg.API.URL, s.cfg.API.Insecure, addr.String(), tx)
 	if err != nil {
 		return
 	}
+	gas = capGasLimit(gas, s.cfg.GasLimit)
 	elp := (&action.EnvelopeBuilder{}).SetNonce(nonce).SetGasLimit(gas).
-		SetGasPrice(gasprice).SetAction(tx).Build()
+		SetGasPrice(gasprice).SetChainID(chainID).SetAction(tx).Build()
 	selp, err := action.Sign(elp, pri)
 	if err != nil {
 		return
 	}
-	err = grpcutil.SendAction(s.cfg.API.URL, selp.Proto())
+	err = grpcutil.SendAction(s.cfg.API.URL, s.cfg.API.Insecure, selp.Proto())
 	if err != nil {
 		return
 	}
@@ -143,4 +149,11 @@ func (s *Xrc20) transfer(pri crypto.PrivateKey) (txhash string, err error) {
 	txhash = hex.EncodeToString(shash[:])
 	log.L().Info("xrc20 transfer:", zap.String("xrc20 transfer hash", txhash), zap.Uint64("nonce", nonce), zap.String("from", addr.String()), zap.String("to", addr.String()))
 	return
+}
+
+func capGasLimit(estimated, maxGasLimit uint64) uint64 {
+	if maxGasLimit > 0 && estimated > maxGasLimit {
+		return maxGasLimit
+	}
+	return estimated
 }

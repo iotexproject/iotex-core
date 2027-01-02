@@ -34,7 +34,7 @@ func TestNewXrc20TransferFromCmd(t *testing.T) {
 		dftRecipient    = identityset.Address(1).String()
 		dftContract     = identityset.Address(2).String()
 		dftAmount       = "100"
-		dftContractData = "2F"
+		dftContractData = strings.Repeat("00", 31) + "12"
 		dftBalance      = "20000000000000100000"
 	)
 
@@ -131,7 +131,7 @@ func TestNewXrc20TransferFromCmd(t *testing.T) {
 			"WrongContractDataRsp",
 			[]string{dftOwner, dftRecipient, dftAmount},
 			newcmd(dftContract, wrongContractData, dftOwner, dftBalance),
-			fmt.Sprintf("failed to parse amount: failed to convert string into int64: strconv.ParseInt: parsing \"%s\": invalid syntax", wrongContractData),
+			"failed to parse amount: failed to decode decimals response: encoding/hex: invalid byte: U+0078 'x'",
 		}, {
 			"BalanceNotEnough",
 			[]string{dftOwner, dftRecipient, dftAmount},
