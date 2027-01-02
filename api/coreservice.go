@@ -2153,19 +2153,20 @@ func (core *coreService) EstimateGasForNonExecution(actType action.Action) (uint
 
 // EstimateMigrateStakeGasConsumption estimates gas consumption for migrate stake action
 func (core *coreService) EstimateMigrateStakeGasConsumption(ctx context.Context, ms *action.MigrateStake, caller address.Address) (uint64, []byte, error) {
-	return core.estimateMigrateStakeGasConsumptionAt(ctx, ms, caller, core.bc.TipHeight())
+	return core.estimateMigrateStakeGasConsumptionAt(ctx, ms, caller, 0)
 }
 
 func (core *coreService) EstimateMigrateStakeGasConsumptionAt(ctx context.Context, ms *action.MigrateStake, caller address.Address, height uint64) (uint64, []byte, error) {
-	if height == 0 {
-		height = core.bc.TipHeight()
-	}
 	return core.estimateMigrateStakeGasConsumptionAt(ctx, ms, caller, height)
 }
 
 func (core *coreService) estimateMigrateStakeGasConsumptionAt(ctx context.Context, ms *action.MigrateStake, caller address.Address, height uint64) (uint64, []byte, error) {
 	g := core.bc.Genesis()
-	header, err := core.bc.BlockHeaderByHeight(height)
+	targetHeight := height
+	if targetHeight == 0 {
+		targetHeight = core.bc.TipHeight()
+	}
+	header, err := core.bc.BlockHeaderByHeight(targetHeight)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -2173,7 +2174,7 @@ func (core *coreService) estimateMigrateStakeGasConsumptionAt(ctx context.Contex
 	if err != nil {
 		return 0, nil, err
 	}
-	ctx, err = core.bc.ContextAtHeight(ctx, height)
+	ctx, err = core.bc.ContextAtHeight(ctx, targetHeight)
 	if err != nil {
 		return 0, nil, err
 	}

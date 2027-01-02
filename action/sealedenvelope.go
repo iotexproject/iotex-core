@@ -288,7 +288,7 @@ func protoToEnvelope(pbAct *iotextypes.Action) (Envelope, error) {
 // signature (including recovery ID), and recovered sender public key strictly
 // match the outer envelope fields and evmID.
 func validateContainerBinding(etx *txContainer, evmID uint32, srcPub crypto.PublicKey, sig []byte) error {
-	if etx == nil || etx.tx == nil {
+	if etx == nil || etx.tx == nil || srcPub == nil {
 		return ErrInvalidAct
 	}
 	if etx.tx.Protected() {

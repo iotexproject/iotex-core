@@ -1276,6 +1276,15 @@ func TestWorkingSetOnCommitHooks(t *testing.T) {
 
 	r.NoError(ws.Commit(context.Background(), 0))
 	r.Equal([]string{"kept", "after-revert"}, calls)
+	r.Nil(ws.postCommitHooks)
+
+	// Hook failure still clears postCommitHooks so closures are not retained.
+	flusher2, err := db.NewKVStoreFlusher(db.NewMemKVStore(), batch.NewCachedBatch())
+	r.NoError(err)
+	ws2 := newWorkingSet(2, protocol.NewViews(), newStateDBWorkingSetStore(flusher2, true), nil)
+	ws2.OnCommit(func() error { return errors.New("hook failed") })
+	r.ErrorContains(ws2.Commit(context.Background(), 0), "hook failed")
+	r.Nil(ws2.postCommitHooks)
 }
 
 func TestWorkingSet_BlobSunsetHeaders(t *testing.T) {

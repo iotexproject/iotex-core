@@ -1216,6 +1216,9 @@ func SimulateExecution(
 		if tErr == nil {
 			TraceEnd(ctx, receipt)
 		}
+		if tCtx, ok := GetTracerCtx(ctx); ok && tCtx.CaptureTx != nil {
+			tCtx.CaptureTx(retval, receipt)
+		}
 	}()
 	retval, receipt, err = ExecuteContract(ctx, sm, ex)
 	return retval, receipt, err

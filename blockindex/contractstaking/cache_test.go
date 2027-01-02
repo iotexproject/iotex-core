@@ -626,3 +626,18 @@ func TestContractStakingCache_DeleteBucketInfo(t *testing.T) {
 	delete(cache.candidateBucketMap, bi2.Delegate.String())
 	cache.DeleteBucketInfo(2)
 }
+
+func TestContractStakingCache_CloneTombstone(t *testing.T) {
+	r := require.New(t)
+	base := newContractStakingCache()
+	base.PutBucketType(1, &BucketType{Amount: big.NewInt(100), Duration: 10})
+	base.PutBucketInfo(1, &bucketInfo{TypeIndex: 1, Delegate: identityset.Address(0), Owner: identityset.Address(1)})
+	base.PutBucketInfo(2, &bucketInfo{TypeIndex: 1, Delegate: identityset.Address(0), Owner: identityset.Address(2)})
+
+	// Deleting a bucket records a nil tombstone in deltaBuckets; Clone must not panic.
+	base.DeleteBucketInfo(2)
+	cloned := base.Clone().(*contractStakingCache)
+	v, hasTombstone := cloned.deltaBuckets[2]
+	r.True(hasTombstone)
+	r.Nil(v)
+}

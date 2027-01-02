@@ -477,12 +477,13 @@ func (ws *workingSet) Commit(ctx context.Context, retention uint64) error {
 		// TODO (zhi): wrap the error and eventually panic it in caller side
 		return err
 	}
-	for _, hook := range ws.postCommitHooks {
+	hooks := ws.postCommitHooks
+	ws.postCommitHooks = nil
+	for _, hook := range hooks {
 		if err := hook(); err != nil {
 			return err
 		}
 	}
-	ws.postCommitHooks = nil
 	return nil
 }
 

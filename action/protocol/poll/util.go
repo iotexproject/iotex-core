@@ -412,7 +412,7 @@ func setNextEpochProbationList(
 	height uint64,
 	probationlist *vote.ProbationList,
 ) error {
-	if indexer != nil {
+	if indexer != nil && probationlist != nil {
 		plCopy := &vote.ProbationList{
 			IntensityRate: probationlist.IntensityRate,
 		}

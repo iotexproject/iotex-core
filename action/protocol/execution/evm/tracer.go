@@ -98,7 +98,7 @@ func TraceEnd(ctx context.Context, receipt *action.Receipt) {
 	if vmCtx.Tracer.OnTxEnd != nil {
 		vmCtx.Tracer.OnTxEnd(ethReceipt, nil)
 	}
-	if t, ok := GetTracerCtx(ctx); ok && t.CaptureTx != nil {
+	if t, ok := GetTracerCtx(ctx); ok {
 		t.CaptureTx(output, receipt)
 	}
 }

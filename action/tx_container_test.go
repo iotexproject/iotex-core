@@ -419,6 +419,7 @@ func TestTxContainerOuterBindingValidation(t *testing.T) {
 			require.ErrorIs(t, err, tc.wantErr)
 		})
 	}
+	r.ErrorIs(validateContainerBinding(&txContainer{tx: validTx}, evmID, nil, nil), ErrInvalidAct)
 }
 
 func TestBuildStakingRewardingRejectsSetCodeTx(t *testing.T) {

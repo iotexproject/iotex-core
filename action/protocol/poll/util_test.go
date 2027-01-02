@@ -323,4 +323,7 @@ func TestCandidateIndexerWritesDeferredUntilCommit(t *testing.T) {
 	gotPL, err := indexer.ProbationList(1)
 	r.NoError(err)
 	r.Equal(uint32(50), gotPL.IntensityRate)
+
+	// Nil probation list must not panic when indexer is configured.
+	r.NoError(setNextEpochProbationList(sm, indexer, 2, nil))
 }
