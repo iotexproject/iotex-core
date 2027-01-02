@@ -350,8 +350,7 @@ func (etx *txContainer) SanityCheck() error {
 		// gas price is same as fee cap
 		return errors.Wrap(ErrNegativeValue, "negative gas fee cap")
 	}
-	switch etx.tx.Type() {
-	case types.BlobTxType:
+	if etx.tx.Type() == types.BlobTxType {
 		size := len(etx.tx.BlobHashes())
 		if size == 0 {
 			return errors.New("blobless blob transaction")
@@ -359,8 +358,9 @@ func (etx *txContainer) SanityCheck() error {
 		if permitted := MaxBlobGasPerBlock / params.BlobTxBlobGasPerBlob; size > permitted {
 			return errors.Errorf("too many blobs in transaction: have %d, permitted %d", size, MaxBlobGasPerBlock/params.BlobTxBlobGasPerBlob)
 		}
-		fallthrough
-	case types.DynamicFeeTxType:
+	}
+	switch etx.tx.Type() {
+	case types.BlobTxType, types.SetCodeTxType, types.DynamicFeeTxType:
 		if feeCap.Cmp(tipCap) < 0 {
 			return ErrGasTipOverFeeCap
 		}

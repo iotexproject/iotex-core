@@ -137,6 +137,11 @@ func nonce(executor string) (uint64, error) {
 	return accountMeta.PendingNonce, nil
 }
 
+// AssumeYes returns true if the -y/--assume-yes flag is set.
+func AssumeYes() bool {
+	return _yesFlag.Value() == true
+}
+
 // RegisterWriteCommand registers action flags for command
 func RegisterWriteCommand(cmd *cobra.Command) {
 	_gasLimitFlag.RegisterCommand(cmd)
@@ -270,6 +275,7 @@ func SendActionAndResponse(elp action.Envelope, signer string) (*iotexapi.SendAc
 	if err != nil {
 		return nil, err
 	}
+	defer prvKey.Zero()
 
 	chainMeta, err := bc.GetChainMeta()
 	if err != nil {

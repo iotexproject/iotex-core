@@ -115,34 +115,46 @@ func (q *actQueue) Put(act *action.SealedEnvelope) error {
 	defer q.mu.Unlock()
 	nonce := act.Nonce()
 
-	if cost, _ := act.Cost(); q.getPendingBalanceAtNonce(nonce).Cmp(cost) < 0 {
+	pendingBal := q.getPendingBalanceAtNonce(nonce)
+	if cost, _ := act.Cost(); pendingBal.Cmp(cost) < 0 {
 		return action.ErrInsufficientFunds
 	}
 
 	if actInPool, exist := q.items[nonce]; exist {
-		// act of higher gas price can cut in line
-		if nonce < q.pendingNonce && act.GasFeeCap().Cmp(actInPool.GasFeeCap()) != 1 {
-			return errors.Wrapf(action.ErrReplaceUnderpriced, "gas fee cap %s < %s", act.GasFeeCap(), actInPool.GasFeeCap())
-		}
-		// 2x bumps in gas price are allowed for blob tx
-		isPrevBlobTx, isBlobTx := len(actInPool.BlobHashes()) > 0, len(act.BlobHashes()) > 0
-		if isPrevBlobTx {
-			if !isBlobTx {
-				return errors.Wrap(action.ErrReplaceUnderpriced, "blob tx can only replace blob tx")
+		// Only enforce replacement fee bumps when the existing action is still
+		// affordable. If the account's balance dropped below actInPool.Cost(),
+		// requiring a higher fee would make both cheaper replacements (underpriced)
+		// and pricier replacements (insufficient funds) fail, wedging the sender.
+		existingCost, _ := actInPool.Cost()
+		if pendingBal.Cmp(existingCost) >= 0 {
+			// Replacement requires a strictly higher gas fee cap and non-decreasing gas tip cap
+			// for both executable and queued nonces.
+			if act.GasFeeCap().Cmp(actInPool.GasFeeCap()) <= 0 {
+				return errors.Wrapf(action.ErrReplaceUnderpriced, "gas fee cap %s <= %s", act.GasFeeCap(), actInPool.GasFeeCap())
 			}
-			var (
-				priceBump        = big.NewInt(2)
-				minGasFeeCap     = new(big.Int).Mul(actInPool.GasFeeCap(), priceBump)
-				minGasTipCap     = new(big.Int).Mul(actInPool.GasTipCap(), priceBump)
-				minBlobGasFeeCap = new(big.Int).Mul(actInPool.BlobGasFeeCap(), priceBump)
-			)
-			switch {
-			case act.GasFeeCap().Cmp(minGasFeeCap) < 0:
-				return errors.Wrapf(action.ErrReplaceUnderpriced, "gas fee cap %s < %s", act.GasFeeCap(), minGasFeeCap)
-			case act.GasTipCap().Cmp(minGasTipCap) < 0:
-				return errors.Wrapf(action.ErrReplaceUnderpriced, "gas tip cap %s < %s", act.GasTipCap(), minGasTipCap)
-			case act.BlobGasFeeCap().Cmp(minBlobGasFeeCap) < 0:
-				return errors.Wrapf(action.ErrReplaceUnderpriced, "blob gas fee cap %s < %s", act.BlobGasFeeCap(), minBlobGasFeeCap)
+			if act.GasTipCap().Cmp(actInPool.GasTipCap()) < 0 {
+				return errors.Wrapf(action.ErrReplaceUnderpriced, "gas tip cap %s < %s", act.GasTipCap(), actInPool.GasTipCap())
+			}
+			// 2x bumps in gas price are allowed for blob tx
+			isPrevBlobTx, isBlobTx := len(actInPool.BlobHashes()) > 0, len(act.BlobHashes()) > 0
+			if isPrevBlobTx {
+				if !isBlobTx {
+					return errors.Wrap(action.ErrReplaceUnderpriced, "blob tx can only replace blob tx")
+				}
+				var (
+					priceBump        = big.NewInt(2)
+					minGasFeeCap     = new(big.Int).Mul(actInPool.GasFeeCap(), priceBump)
+					minGasTipCap     = new(big.Int).Mul(actInPool.GasTipCap(), priceBump)
+					minBlobGasFeeCap = new(big.Int).Mul(actInPool.BlobGasFeeCap(), priceBump)
+				)
+				switch {
+				case act.GasFeeCap().Cmp(minGasFeeCap) < 0:
+					return errors.Wrapf(action.ErrReplaceUnderpriced, "gas fee cap %s < %s", act.GasFeeCap(), minGasFeeCap)
+				case act.GasTipCap().Cmp(minGasTipCap) < 0:
+					return errors.Wrapf(action.ErrReplaceUnderpriced, "gas tip cap %s < %s", act.GasTipCap(), minGasTipCap)
+				case act.BlobGasFeeCap().Cmp(minBlobGasFeeCap) < 0:
+					return errors.Wrapf(action.ErrReplaceUnderpriced, "blob gas fee cap %s < %s", act.BlobGasFeeCap(), minBlobGasFeeCap)
+				}
 			}
 		}
 		// update action in q.items and q.index

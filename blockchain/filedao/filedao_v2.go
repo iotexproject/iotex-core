@@ -84,10 +84,15 @@ func openFileDAOv2(cfg db.Config, deser *block.Deserializer) *fileDAOv2 {
 	}
 }
 
-func (fd *fileDAOv2) Start(ctx context.Context) error {
+func (fd *fileDAOv2) Start(ctx context.Context) (retErr error) {
 	if err := fd.kvStore.Start(ctx); err != nil {
 		return err
 	}
+	defer func() {
+		if retErr != nil {
+			_ = fd.kvStore.Stop(ctx)
+		}
+	}()
 
 	// check file header
 	header, err := ReadHeaderV2(fd.kvStore)

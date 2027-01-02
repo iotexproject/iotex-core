@@ -32,7 +32,7 @@ var (
 
 			out, err := bindDapp(projectID, dapp)
 			if err != nil {
-				return output.PrintError(err)
+				return handleCommandError(err)
 			}
 			output.PrintResult(out)
 			return nil
@@ -83,7 +83,7 @@ func bindDapp(projectID uint64, dapp string) (string, error) {
 		big.NewInt(int64(projectID)),
 		newAddr,
 	}, result); err != nil {
-		return "", errors.Wrap(err, "failed to read contract")
+		return "", handleCallError(err, "failed to call contract")
 	}
 	if _, err = result.Result(); err != nil {
 		return "", err

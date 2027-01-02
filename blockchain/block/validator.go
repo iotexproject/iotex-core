@@ -36,13 +36,8 @@ func NewValidator(subsequenceValidator Validator, validators ...action.SealedEnv
 }
 
 func (v *validator) Validate(ctx context.Context, blk *Block) error {
-	actions := blk.Actions
 	// Verify transfers, votes, executions, witness, and secrets
-	errChan := make(chan error, len(actions))
-
-	v.validateActions(ctx, actions, errChan)
-	close(errChan)
-	for err := range errChan {
+	if err := v.validateActions(ctx, blk.Actions); err != nil {
 		return errors.Wrap(err, "failed to validate action")
 	}
 
@@ -74,23 +69,21 @@ func validateActionSafe(
 func (v *validator) validateActions(
 	ctx context.Context,
 	actions []*action.SealedEnvelope,
-	errChan chan error,
-) {
+) error {
 	n := len(actions)
 	if n == 0 {
-		return
+		return nil
 	}
 	workers := runtime.GOMAXPROCS(0)
 	if n <= 4 || workers <= 1 {
 		for i, selp := range actions {
 			for _, sev := range v.validators {
 				if err := validateActionSafe(ctx, sev, selp, i); err != nil {
-					errChan <- err
-					return
+					return err
 				}
 			}
 		}
-		return
+		return nil
 	}
 	if workers > n {
 		workers = n
@@ -99,27 +92,31 @@ func (v *validator) validateActions(
 		workers = 16
 	}
 	var (
-		nextIdx atomic.Int64
-		stop    atomic.Bool
-		wg      sync.WaitGroup
+		nextIdx  atomic.Int64
+		firstIdx atomic.Int64
+		errMu    sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
 	)
+	firstIdx.Store(int64(n))
 	wg.Add(workers)
 	for w := 0; w < workers; w++ {
 		go func() {
 			defer wg.Done()
 			for {
-				if stop.Load() {
-					return
-				}
 				i := int(nextIdx.Add(1) - 1)
-				if i >= n {
+				if i >= n || int64(i) >= firstIdx.Load() {
 					return
 				}
 				s := actions[i]
 				for _, sev := range v.validators {
 					if err := validateActionSafe(ctx, sev, s, i); err != nil {
-						stop.Store(true)
-						errChan <- err
+						errMu.Lock()
+						if int64(i) < firstIdx.Load() {
+							firstIdx.Store(int64(i))
+							firstErr = err
+						}
+						errMu.Unlock()
 						return
 					}
 				}
@@ -127,4 +124,5 @@ func (v *validator) validateActions(
 		}()
 	}
 	wg.Wait()
+	return firstErr
 }
