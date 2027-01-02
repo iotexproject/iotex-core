@@ -61,10 +61,11 @@ func (s *Transfer) Name() string {
 }
 
 func (s *Transfer) startTransfer() error {
-	sk, err := crypto.HexStringToPrivateKey(s.cfg.Xrc20.Signer)
+	sk, err := crypto.HexStringToPrivateKey(s.cfg.Transfer.Signer)
 	if err != nil {
 		return err
 	}
+	defer sk.Zero()
 	hs, err := s.transfer(sk)
 	if err != nil {
 		return err
@@ -80,7 +81,7 @@ func (s *Transfer) checkAndAlert(hs string) {
 
 	select {
 	case <-t.C:
-		err := grpcutil.GetReceiptByActionHash(s.cfg.API.URL, hs)
+		err := grpcutil.GetReceiptByActionHash(s.cfg.API.URL, s.cfg.API.Insecure, hs)
 		if err != nil {
 			log.L().Fatal("transfer timeout:", zap.String("transfer hash", hs), zap.Error(err))
 			return
@@ -97,7 +98,7 @@ func (s *Transfer) transfer(pri crypto.PrivateKey) (txhash string, err error) {
 		return
 	}
 	gasprice := big.NewInt(0).SetUint64(s.cfg.GasPrice)
-	nonce, err := grpcutil.GetNonce(s.cfg.API.URL, addr.String())
+	nonce, err := grpcutil.GetNonce(s.cfg.API.URL, s.cfg.API.Insecure, addr.String())
 	if err != nil {
 		return
 	}
@@ -106,7 +107,7 @@ func (s *Transfer) transfer(pri crypto.PrivateKey) (txhash string, err error) {
 		err = errors.New("amount convert error")
 		return
 	}
-	conn, err := grpcutil.ConnectToEndpoint(s.cfg.API.URL)
+	conn, err := grpcutil.ConnectToEndpoint(s.cfg.API.URL, s.cfg.API.Insecure)
 	if err != nil {
 		return
 	}

@@ -9,6 +9,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -437,6 +440,50 @@ func TestDecryptPrivateKey(t *testing.T) {
 	r.NotNil(key.D)
 	r.NotZero(key.D.Sign(), "decrypted private key scalar D must not be zeroed before returning")
 	r.Equal(acc.Address, crypto.PubkeyToAddress(key.PublicKey))
+}
+
+func TestQueryAnalyser(t *testing.T) {
+	t.Run("rejects non-https and invalid endpoints", func(t *testing.T) {
+		for _, ep := range []string{"", "http://example.com", "ftp://example.com", "https://", "://bad"} {
+			c := NewClient(config.Config{AnalyserEndpoint: ep}, "")
+			_, err := c.QueryAnalyser(map[string]string{"address": "io1"})
+			require.Error(t, err, ep)
+		}
+	})
+
+	t.Run("https success, non-2xx rejection, and size limit", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			status  int
+			body    string
+			wantErr bool
+		}{
+			{"ok", http.StatusOK, `{"Count":"0"}`, false},
+			{"server error", http.StatusBadGateway, "bad gateway", true},
+			{"oversized body", http.StatusOK, strings.Repeat("a", _maxAnalyserResponseBytes+1), true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, tc.body)
+				}))
+				defer ts.Close()
+
+				c := NewClient(config.Config{AnalyserEndpoint: ts.URL}, "").(*client)
+				c.httpClient = ts.Client()
+				resp, err := c.QueryAnalyser(map[string]string{"address": "io1"})
+				if tc.wantErr {
+					require.Error(t, err)
+					return
+				}
+				require.NoError(t, err)
+				defer resp.Body.Close()
+				got, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				require.Equal(t, tc.body, string(got))
+			})
+		}
+	})
 }
 
 func writeTempConfig(t *testing.T, cfg *config.Config) string {

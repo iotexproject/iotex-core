@@ -583,3 +583,36 @@ func TestBatchManagerConcurrentPutCleanup(t *testing.T) {
 	}
 	receiveBatchMessages(t, manager.assembleQueue, count)
 }
+
+func TestManagerStopBeforeStartAndClosesWriters(t *testing.T) {
+	t.Run("stop before start does not panic", func(t *testing.T) {
+		m := NewManager(func(*Message) error { return nil })
+		require.NoError(t, m.Stop())
+		require.NoError(t, m.Stop())
+	})
+
+	t.Run("stop closes and removes all writers", func(t *testing.T) {
+		m := NewManager(func(*Message) error { return nil })
+		require.NoError(t, m.Start())
+		require.NoError(t, m.Put(&Message{ChainID: 1, Data: txProto1}, WithInterval(time.Hour)))
+		require.NoError(t, m.Put(&Message{ChainID: 2, Data: txProto2}, WithInterval(time.Hour)))
+
+		m.mu.RLock()
+		writers := make([]*batchWriter, 0, len(m.writerMap))
+		for _, w := range m.writerMap {
+			writers = append(writers, w)
+		}
+		m.mu.RUnlock()
+		require.Len(t, writers, 2)
+
+		require.NoError(t, m.Stop())
+		require.NoError(t, m.Stop())
+
+		m.mu.RLock()
+		require.Empty(t, m.writerMap)
+		m.mu.RUnlock()
+		for _, w := range writers {
+			require.Error(t, w.Put(_messages[0]))
+		}
+	})
+}

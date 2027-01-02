@@ -77,6 +77,9 @@ func multiSend(args []string) (string, error) {
 		if !ok {
 			return "", fmt.Errorf("failed to convert string to big int")
 		}
+		if amount.Sign() <= 0 || amount.BitLen() > 256 {
+			return "", fmt.Errorf("invalid amount %q: must be positive and fit in uint256", target.Amount)
+		}
 		amounts = append(amounts, amount)
 	}
 	reader := strings.NewReader(abiJSON)

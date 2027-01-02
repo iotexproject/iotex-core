@@ -6,10 +6,14 @@
 package util
 
 import (
+	"context"
 	"math/big"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/metadata"
 
 	"github.com/iotexproject/iotex-core/v2/ioctl/config"
 )
@@ -119,4 +123,82 @@ func TestAddress(t *testing.T) {
 	_, err = Address("invalidalias")
 	require.Error(err)
 	require.ErrorContains(err, "cannot find address for alias")
+}
+
+func TestIsLoopbackEndpoint(t *testing.T) {
+	tests := []struct {
+		endpoint string
+		want     bool
+	}{
+		{"localhost:14014", true},
+		{"LOCALHOST:14014", true},
+		{"127.0.0.1:14014", true},
+		{"127.0.0.2:14014", true},
+		{"[::1]:14014", true},
+		{"::1", true},
+		{"api.mainnet.iotex.one:443", false},
+		{"192.168.1.10:14014", false},
+		{"0.0.0.0:14014", false},
+		{"", false},
+	}
+	for _, tc := range tests {
+		require.Equal(t, tc.want, IsLoopbackEndpoint(tc.endpoint), tc.endpoint)
+	}
+}
+
+func TestJwtAuthSecurity(t *testing.T) {
+	tmpHome := t.TempDir()
+	jwtDir := filepath.Join(tmpHome, ".config", "ioctl", "default")
+	require.NoError(t, os.MkdirAll(jwtDir, 0700))
+	require.NoError(t, os.WriteFile(filepath.Join(jwtDir, "auth.jwt"), []byte("tok123\n"), 0600))
+	t.Setenv("HOME", tmpHome)
+
+	origEndpoint := config.ReadConfig.Endpoint
+	origSecure := config.ReadConfig.SecureConnect
+	origInsecure := config.Insecure
+	t.Cleanup(func() {
+		config.ReadConfig.Endpoint = origEndpoint
+		config.ReadConfig.SecureConnect = origSecure
+		config.Insecure = origInsecure
+	})
+
+	tests := []struct {
+		name     string
+		endpoint string
+		secure   bool
+		insecure bool
+		wantErr  error
+	}{
+		{"TLS remote allowed", "api.mainnet.iotex.one:443", true, false, nil},
+		{"insecure loopback allowed", "127.0.0.1:14014", false, true, nil},
+		{"insecure ipv6 loopback allowed", "[::1]:14014", false, true, nil},
+		{"insecure remote refused via config", "api.mainnet.iotex.one:443", false, false, ErrInsecureJwtAuth},
+		{"insecure remote refused via flag", "api.mainnet.iotex.one:443", true, true, ErrInsecureJwtAuth},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			config.ReadConfig.Endpoint = tc.endpoint
+			config.ReadConfig.SecureConnect = tc.secure
+			config.Insecure = tc.insecure
+			md, err := JwtAuth()
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, []string{"bearer tok123"}, md.Get("authorization"))
+		})
+	}
+}
+
+func TestStripAuthorizationMD(t *testing.T) {
+	ctx := metadata.NewOutgoingContext(context.Background(), metadata.Pairs(
+		"authorization", "bearer secret",
+		"x-custom", "keep",
+	))
+	cleaned := stripAuthorizationMD(ctx)
+	md, ok := metadata.FromOutgoingContext(cleaned)
+	require.True(t, ok)
+	require.Empty(t, md.Get("authorization"))
+	require.Equal(t, []string{"keep"}, md.Get("x-custom"))
 }

@@ -44,7 +44,7 @@ func TestNewActionClaimCmd(t *testing.T) {
 	client.EXPECT().Address(gomock.Any()).Return(accAddr.String(), nil).Times(3)
 	client.EXPECT().AddressWithDefaultIfNotExist(gomock.Any()).Return(accAddr.String(), nil).Times(4)
 	client.EXPECT().NewKeyStore().Return(ks).Times(6)
-	client.EXPECT().AskToConfirm(gomock.Any()).Return(true, nil).Times(2)
+	client.EXPECT().AskToConfirm(gomock.Any()).Return(true, nil).Times(3)
 	client.EXPECT().Config().Return(config.Config{
 		Explorer: "iotexscan",
 		Endpoint: "testnet1",

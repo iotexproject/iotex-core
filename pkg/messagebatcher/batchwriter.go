@@ -54,6 +54,8 @@ type (
 		assembleQueue  chan *batch   // batch queue which collects batches sent from writers
 		messageHandler messageOutbound
 		cancelHanlders context.CancelFunc
+		stopCh         chan struct{}
+		stopped        bool
 	}
 
 	batchID uint64
@@ -68,11 +70,21 @@ func NewManager(handler messageOutbound) *Manager {
 		outputQueue:    make(chan *Message, _bufferLength),
 		assembleQueue:  make(chan *batch, _bufferLength),
 		messageHandler: handler,
+		stopCh:         make(chan struct{}),
 	}
 }
 
 // Start start the Manager
 func (bm *Manager) Start() error {
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+	if bm.cancelHanlders != nil {
+		return nil
+	}
+	if bm.stopped || bm.stopCh == nil {
+		bm.stopCh = make(chan struct{})
+		bm.stopped = false
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	go bm.assemble(ctx)
 	go bm.cleanup(ctx, _cleanupInterval)
@@ -83,7 +95,30 @@ func (bm *Manager) Start() error {
 
 // Stop stops the Manager
 func (bm *Manager) Stop() error {
-	bm.cancelHanlders()
+	bm.mu.Lock()
+	cancel := bm.cancelHanlders
+	bm.cancelHanlders = nil
+	var stopCh chan struct{}
+	if !bm.stopped && bm.stopCh != nil {
+		bm.stopped = true
+		stopCh = bm.stopCh
+	}
+	writers := make([]*batchWriter, 0, len(bm.writerMap))
+	for k, v := range bm.writerMap {
+		writers = append(writers, v)
+		delete(bm.writerMap, k)
+	}
+	bm.mu.Unlock()
+
+	if stopCh != nil {
+		close(stopCh)
+	}
+	for _, w := range writers {
+		w.Close()
+	}
+	if cancel != nil {
+		cancel()
+	}
 	return nil
 }
 
@@ -137,11 +172,15 @@ func (bm *Manager) assemble(ctx context.Context) {
 			var (
 				msg0 = batch.msgs[0]
 			)
-			bm.outputQueue <- &Message{
+			select {
+			case bm.outputQueue <- &Message{
 				msgType: msg0.msgType,
 				ChainID: msg0.ChainID,
 				Target:  msg0.Target,
 				Data:    packMessageData(msg0.msgType, batch.msgs),
+			}:
+			case <-ctx.Done():
+				return
 			}
 		case <-ctx.Done():
 			return
@@ -311,7 +350,17 @@ func (bw *batchWriter) awaitBatch(b *batch) {
 		bw.curBatch = nil
 	}
 	bw.mu.Unlock()
-	bw.manager.assembleQueue <- b
+	bw.manager.mu.RLock()
+	stopCh := bw.manager.stopCh
+	bw.manager.mu.RUnlock()
+	if stopCh != nil {
+		select {
+		case bw.manager.assembleQueue <- b:
+		case <-stopCh:
+		}
+	} else {
+		bw.manager.assembleQueue <- b
+	}
 }
 
 func (bw *batchWriter) extendTimeout() {

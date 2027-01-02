@@ -2,9 +2,12 @@ package grpcutil
 
 import (
 	"context"
+	"crypto/tls"
 
 	"github.com/pkg/errors"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-antenna-go/v2/iotex"
@@ -13,18 +16,35 @@ import (
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 )
 
-// ConnectToEndpoint connect to endpoint
-func ConnectToEndpoint(url string) (*grpc.ClientConn, error) {
-	endpoint := url
-	if endpoint == "" {
+// ConnectToEndpoint connects to an IoTeX gRPC API endpoint using TLS by default.
+func ConnectToEndpoint(url string, useInsecure bool) (*grpc.ClientConn, error) {
+	if url == "" {
 		return nil, errors.New(`endpoint is empty`)
 	}
-	return grpc.Dial(endpoint, grpc.WithInsecure())
+	if useInsecure {
+		return grpc.Dial(url, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	}
+	return grpc.Dial(url, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12})))
+}
+
+// GetChainID fetches the chain ID from the endpoint.
+func GetChainID(url string, useInsecure bool) (uint32, error) {
+	conn, err := ConnectToEndpoint(url, useInsecure)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	cli := iotexapi.NewAPIServiceClient(conn)
+	resp, err := cli.GetChainMeta(context.Background(), &iotexapi.GetChainMetaRequest{})
+	if err != nil {
+		return 0, err
+	}
+	return resp.GetChainMeta().GetChainID(), nil
 }
 
 // GetReceiptByActionHash get receipt by action hash
-func GetReceiptByActionHash(url, hs string) error {
-	conn, err := ConnectToEndpoint(url)
+func GetReceiptByActionHash(url string, useInsecure bool, hs string) error {
+	conn, err := ConnectToEndpoint(url, useInsecure)
 	if err != nil {
 		return err
 	}
@@ -34,11 +54,11 @@ func GetReceiptByActionHash(url, hs string) error {
 		return errors.New("NewAPIServiceClient error")
 	}
 	cli := iotex.NewReadOnlyClient(c)
-	hash, err := hash.HexStringToHash256(hs)
+	h, err := hash.HexStringToHash256(hs)
 	if err != nil {
 		return err
 	}
-	caller := cli.GetReceipt(hash)
+	caller := cli.GetReceipt(h)
 	response, err := caller.Call(context.Background())
 	if err != nil {
 		return err
@@ -53,8 +73,8 @@ func GetReceiptByActionHash(url, hs string) error {
 }
 
 // SendAction send action to endpoint
-func SendAction(url string, action *iotextypes.Action) error {
-	conn, err := ConnectToEndpoint(url)
+func SendAction(url string, useInsecure bool, action *iotextypes.Action) error {
+	conn, err := ConnectToEndpoint(url, useInsecure)
 	if err != nil {
 		return err
 	}
@@ -68,8 +88,8 @@ func SendAction(url string, action *iotextypes.Action) error {
 }
 
 // GetNonce get nonce of address
-func GetNonce(url string, address string) (nonce uint64, err error) {
-	conn, err := ConnectToEndpoint(url)
+func GetNonce(url string, useInsecure bool, address string) (nonce uint64, err error) {
+	conn, err := ConnectToEndpoint(url, useInsecure)
 	if err != nil {
 		return
 	}
@@ -85,8 +105,8 @@ func GetNonce(url string, address string) (nonce uint64, err error) {
 }
 
 // FixGasLimit estimate action gas
-func FixGasLimit(url string, caller string, execution *action.Execution) (uint64, error) {
-	conn, err := ConnectToEndpoint(url)
+func FixGasLimit(url string, useInsecure bool, caller string, execution *action.Execution) (uint64, error) {
+	conn, err := ConnectToEndpoint(url, useInsecure)
 	if err != nil {
 		return 0, err
 	}

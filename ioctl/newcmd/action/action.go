@@ -334,10 +334,24 @@ func SendAction(client ioctl.Client,
 	nonce uint64,
 	assumeYes bool,
 ) error {
+	if !assumeYes {
+		infoWarn := selectTranslation(client, _infoWarn)
+		infoQuit := selectTranslation(client, _infoQuit)
+		confirmed, err := client.AskToConfirm(infoWarn)
+		if err != nil {
+			return errors.Wrap(err, "failed to ask confirm")
+		}
+		if !confirmed {
+			cmd.Println(infoQuit)
+			return nil
+		}
+	}
+
 	sk, err := account.PrivateKeyFromSigner(client, cmd, signer, password)
 	if err != nil {
 		return errors.Wrap(err, "failed to get privateKey")
 	}
+	defer sk.Zero()
 
 	chainMeta, err := bc.GetChainMeta(client)
 	if err != nil {
@@ -364,25 +378,11 @@ func SendAction(client ioctl.Client,
 	}
 
 	selp := sealed.Proto()
-	sk.Zero()
 	actionInfo, err := printActionProto(client, selp)
 	if err != nil {
 		return errors.Wrap(err, "failed to print action proto message")
 	}
 	cmd.Println(actionInfo)
-
-	if !assumeYes {
-		infoWarn := selectTranslation(client, _infoWarn)
-		infoQuit := selectTranslation(client, _infoQuit)
-		confirmed, err := client.AskToConfirm(infoWarn)
-		if err != nil {
-			return errors.Wrap(err, "failed to ask confirm")
-		}
-		if !confirmed {
-			cmd.Println(infoQuit)
-			return nil
-		}
-	}
 
 	return SendRaw(client, cmd, selp)
 }

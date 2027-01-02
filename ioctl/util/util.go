@@ -8,9 +8,12 @@ package util
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"math/big"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -41,6 +44,63 @@ const (
 	GasPriceDecimalNum = 12
 )
 
+// ErrInsecureJwtAuth indicates that attaching a JWT bearer token was refused on an insecure non-loopback connection.
+var ErrInsecureJwtAuth = errors.New("refusing to attach JWT bearer token over insecure non-loopback connection")
+
+// IsLoopbackEndpoint reports whether endpoint targets a loopback host (localhost, 127.0.0.0/8, or ::1).
+func IsLoopbackEndpoint(endpoint string) bool {
+	if endpoint == "" {
+		return false
+	}
+	host := endpoint
+	if h, _, err := net.SplitHostPort(endpoint); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func stripAuthorizationMD(ctx context.Context) context.Context {
+	md, ok := metadata.FromOutgoingContext(ctx)
+	if !ok {
+		return ctx
+	}
+	hasAuth := false
+	for k := range md {
+		if strings.EqualFold(k, "authorization") {
+			hasAuth = true
+			break
+		}
+	}
+	if !hasAuth {
+		return ctx
+	}
+	mdCopy := md.Copy()
+	for k := range mdCopy {
+		if strings.EqualFold(k, "authorization") {
+			delete(mdCopy, k)
+		}
+	}
+	return metadata.NewOutgoingContext(ctx, mdCopy)
+}
+
+// InsecureNoAuthDialOptions returns gRPC dial options that strip authorization headers
+// so bearer tokens are never sent over plaintext non-loopback connections.
+func InsecureNoAuthDialOptions() []grpc.DialOption {
+	return []grpc.DialOption{
+		grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply interface{}, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+			return invoker(stripAuthorizationMD(ctx), method, req, reply, cc, opts...)
+		}),
+		grpc.WithStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+			return streamer(stripAuthorizationMD(ctx), desc, cc, method, opts...)
+		}),
+	}
+}
+
 // ExecuteCmd executes cmd with args, and return system output, e.g., help info, and error
 func ExecuteCmd(cmd *cobra.Command, args ...string) (string, error) {
 	buf := new(bytes.Buffer)
@@ -58,7 +118,11 @@ func ConnectToEndpoint(secure bool) (*grpc.ClientConn, error) {
 		return nil, output.NewError(output.ConfigError, `use "ioctl config set endpoint" to config endpoint first`, nil)
 	}
 	if !secure {
-		return grpc.Dial(endpoint, grpc.WithInsecure())
+		opts := []grpc.DialOption{grpc.WithInsecure()}
+		if !IsLoopbackEndpoint(endpoint) {
+			opts = append(opts, InsecureNoAuthDialOptions()...)
+		}
+		return grpc.Dial(endpoint, opts...)
 	}
 	return grpc.Dial(endpoint, grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12})))
 }
@@ -199,12 +263,18 @@ func Address(in string) (string, error) {
 
 // JwtAuth used for ioctl set auth and send for every grpc request
 func JwtAuth() (jwt metadata.MD, err error) {
-	jwtFile := os.Getenv("HOME") + "/.config/ioctl/default/auth.jwt"
+	if config.ReadConfig.Endpoint != "" {
+		secure := config.ReadConfig.SecureConnect && !config.Insecure
+		if !secure && !IsLoopbackEndpoint(config.ReadConfig.Endpoint) {
+			return nil, ErrInsecureJwtAuth
+		}
+	}
+	jwtFile := filepath.Join(os.Getenv("HOME"), ".config", "ioctl", "default", "auth.jwt")
 	jwtString, err := os.ReadFile(filepath.Clean(jwtFile))
 	if err != nil {
 		return nil, err
 	}
-	return metadata.Pairs("authorization", "bearer "+string(jwtString)), nil
+	return metadata.Pairs("authorization", "bearer "+strings.TrimSpace(string(jwtString))), nil
 }
 
 // CheckArgs used for check ioctl cmd arg(s)'s num

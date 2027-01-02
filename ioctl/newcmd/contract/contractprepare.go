@@ -6,8 +6,6 @@
 package contract
 
 import (
-	"os/exec"
-
 	"github.com/pkg/errors"
 	"github.com/spf13/cobra"
 
@@ -21,6 +19,14 @@ var (
 	_prepareCmdShorts = map[config.Language]string{
 		config.English: "Prepare solidity compiler",
 		config.Chinese: "准备solidity编译器",
+	}
+	_prepareInfoWarn = map[config.Language]string{
+		config.English: "This will download and execute an external installer script to install solc.\nType 'YES' to continue, quit for anything else.",
+		config.Chinese: "这将下载并执行外部安装脚本来安装 solc。\n输入 'YES' 以继续, 否则退出",
+	}
+	_prepareInfoQuit = map[config.Language]string{
+		config.English: "quit",
+		config.Chinese: "退出",
 	}
 )
 
@@ -36,12 +42,20 @@ func NewContractPrepareCmd(client ioctl.Client) *cobra.Command {
 			cmd.SilenceUsage = true
 			_, err := util.SolidityVersion(_solCompiler)
 			if err != nil {
-				cmdString := "curl --silent https://raw.githubusercontent.com/iotexproject/iotex-core/master/install-solc.sh | sh"
-				installCmd := exec.Command("bash", "-c", cmdString)
+				cmdString := "curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/iotexproject/iotex-core/master/install-solc.sh | sh"
+				infoWarn, _ := client.SelectTranslation(_prepareInfoWarn)
+				infoQuit, _ := client.SelectTranslation(_prepareInfoQuit)
+				confirmed, confirmErr := client.AskToConfirm(infoWarn + "\n" + cmdString)
+				if confirmErr != nil {
+					return errors.Wrap(confirmErr, "failed to ask confirm")
+				}
+				if !confirmed {
+					cmd.Println(infoQuit)
+					return nil
+				}
 				cmd.Println("Preparing solidity compiler ...")
 
-				err = installCmd.Run()
-				if err != nil {
+				if err = client.Execute(cmdString); err != nil {
 					return errors.Wrap(err, "failed to prepare solc")
 				}
 			}

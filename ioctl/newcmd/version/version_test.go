@@ -46,7 +46,7 @@ func TestVersionCommand(t *testing.T) {
 
 	t.Run("get ioctl version", func(t *testing.T) {
 		expectedValue := "packageVersion:\"1.0\""
-		apiServiceClient.EXPECT().GetServerMeta(gomock.Any(), gomock.Any()).Return(&response, nil).Times(1)
+		apiServiceClient.EXPECT().GetServerMeta(gomock.Not(gomock.Nil()), gomock.Any()).Return(&response, nil).Times(1)
 
 		cmd := NewVersionCmd(client)
 		result, err := util.ExecuteCmd(cmd)
@@ -56,7 +56,7 @@ func TestVersionCommand(t *testing.T) {
 
 	t.Run("failed to get version from server", func(t *testing.T) {
 		expectedErr := errors.New("failed to get version from server")
-		apiServiceClient.EXPECT().GetServerMeta(gomock.Any(), gomock.Any()).Return(nil, expectedErr).Times(1)
+		apiServiceClient.EXPECT().GetServerMeta(gomock.Not(gomock.Nil()), gomock.Any()).Return(nil, expectedErr).Times(1)
 
 		cmd := NewVersionCmd(client)
 		_, err := util.ExecuteCmd(cmd)

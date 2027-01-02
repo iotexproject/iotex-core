@@ -2,10 +2,13 @@ package config
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"gopkg.in/yaml.v2"
 
 	"github.com/iotexproject/iotex-core/v2/ioctl/config"
 	"github.com/iotexproject/iotex-core/v2/ioctl/util"
@@ -62,5 +65,34 @@ func TestConfigSetCommand(t *testing.T) {
 		cmd := NewConfigSetCmd(client)
 		_, err := util.ExecuteCmd(cmd, "explorer", "iotxplorer")
 		require.Contains(err.Error(), "problem setting config fields [explorer iotxplorer]: failed to write to config file")
+	})
+
+	t.Run("endpoint defaults to TLS even when previous config was insecure", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			args       []string
+			wantSecure bool
+		}{
+			{"without --insecure restores TLS", []string{"endpoint", "api.mainnet.iotex.one:443"}, true},
+			{"with --insecure disables TLS", []string{"endpoint", "localhost:14014", "--insecure"}, false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfgPath := filepath.Join(t.TempDir(), "config.default")
+				cli := mock_ioctlclient.NewMockClient(ctrl)
+				cli.EXPECT().SelectTranslation(gomock.Any()).Return("config set", config.English).AnyTimes()
+				cli.EXPECT().Config().Return(config.Config{SecureConnect: false}).Times(1)
+				cli.EXPECT().ConfigFilePath().Return(cfgPath).Times(1)
+
+				cmd := NewConfigSetCmd(cli)
+				_, err := util.ExecuteCmd(cmd, tc.args...)
+				require.NoError(err)
+
+				raw, err := os.ReadFile(cfgPath)
+				require.NoError(err)
+				var saved config.Config
+				require.NoError(yaml.Unmarshal(raw, &saved))
+				require.Equal(tc.wantSecure, saved.SecureConnect)
+			})
+		}
 	})
 }

@@ -114,6 +114,28 @@ func TestSign(t *testing.T) {
 	require.Error(err)
 	require.Contains(err.Error(), "odd length hex string")
 
+	// short messages must not panic on prefix check
+	for _, tc := range []struct {
+		msg     string
+		wantErr bool
+	}{
+		{"", false},
+		{"0x", false},
+		{"0X", false},
+		{"a", true},
+	} {
+		client.EXPECT().NewKeyStore().Return(ks).Times(2)
+		client.EXPECT().IsCryptoSm2().Return(false).Times(2)
+		client.EXPECT().Address(gomock.Any()).Return(addr.String(), nil)
+		sig, signErr := Sign(client, cmd, addr.String(), passwd, tc.msg)
+		if tc.wantErr {
+			require.Error(signErr, tc.msg)
+		} else {
+			require.NoError(signErr, tc.msg)
+			require.NotEmpty(sig, tc.msg)
+		}
+	}
+
 	// invalid singer
 	_, err = Sign(client, cmd, "hdw::aaaa", passwd, "0xe3a1")
 	require.Error(err)

@@ -65,4 +65,24 @@ func TestNewJwtSignCmd(t *testing.T) {
 		_, err := util.ExecuteCmd(cmd, "--with-arguments", "test")
 		require.Contains(err.Error(), expectedErr.Error())
 	})
+
+	t.Run("honors -P password flag", func(t *testing.T) {
+		ksProtected := keystore.NewKeyStore(t.TempDir(), 2, 1)
+		protectedAcc, err := ksProtected.NewAccount("s3cr3t")
+		require.NoError(err)
+		protectedAddr, err := address.FromBytes(protectedAcc.Address.Bytes())
+		require.NoError(err)
+
+		cli := mock_ioctlclient.NewMockClient(ctrl)
+		cli.EXPECT().SelectTranslation(gomock.Any()).Return("jwt", config.English).AnyTimes()
+		cli.EXPECT().AddressWithDefaultIfNotExist(gomock.Any()).Return(protectedAddr.String(), nil)
+		cli.EXPECT().Address(gomock.Any()).Return(protectedAddr.String(), nil)
+		cli.EXPECT().IsCryptoSm2().Return(false).Times(2)
+		cli.EXPECT().NewKeyStore().Return(ksProtected).Times(2)
+
+		cmd := NewJwtSignCmd(cli)
+		result, err := util.ExecuteCmd(cmd, "-P", "s3cr3t")
+		require.NoError(err)
+		require.Contains(result, "address: "+protectedAddr.String())
+	})
 }

@@ -43,3 +43,28 @@ func TestDelayTaskStop(t *testing.T) {
 	case <-time.After(600 * time.Millisecond):
 	}
 }
+
+func TestDelayTaskStopIdempotent(t *testing.T) {
+	fired := make(chan struct{}, 1)
+	ctx := context.Background()
+	ck := clock.NewMock()
+	task := routine.NewDelayTask(func() { fired <- struct{}{} }, 50*time.Millisecond, routine.WithClock(ck))
+	assert.NoError(t, task.Start(ctx))
+
+	ck.Add(100 * time.Millisecond)
+	<-fired
+
+	// Calling Stop multiple times after fire must not deadlock.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		assert.NoError(t, task.Stop(ctx))
+		assert.NoError(t, task.Stop(ctx))
+		assert.NoError(t, task.Stop(ctx))
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("DelayTask.Stop deadlocked on repeated calls")
+	}
+}

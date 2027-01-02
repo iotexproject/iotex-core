@@ -7,6 +7,8 @@ package routine
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"time"
 
 	"github.com/facebookgo/clock"
@@ -24,6 +26,7 @@ type RecurringTaskOption interface {
 // RecurringTask represents a recurring task
 type RecurringTask struct {
 	lifecycle.Readiness
+	mu         sync.Mutex
 	t          Task
 	interval   time.Duration
 	ticker     *clock.Ticker
@@ -36,8 +39,6 @@ func NewRecurringTask(t Task, i time.Duration, ops ...RecurringTaskOption) *Recu
 	rt := &RecurringTask{
 		t:        t,
 		interval: i,
-		done:     make(chan struct{}),
-		exit:     make(chan struct{}),
 		clock:    clock.New(),
 	}
 	for _, opt := range ops {
@@ -48,33 +49,49 @@ func NewRecurringTask(t Task, i time.Duration, ops ...RecurringTaskOption) *Recu
 
 // Start starts the timer
 func (t *RecurringTask) Start(_ context.Context) error {
-	t.ticker = t.clock.Ticker(t.interval)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.interval <= 0 {
+		return errors.New("recurring task interval must be positive")
+	}
+	if err := t.TurnOn(); err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	exit := make(chan struct{})
+	ticker := t.clock.Ticker(t.interval)
+	t.done = done
+	t.exit = exit
+	t.ticker = ticker
 	ready := make(chan struct{})
 	go func() {
 		close(ready)
 		for {
 			select {
-			case <-t.done:
-				close(t.exit)
+			case <-done:
+				close(exit)
 				return
-			case <-t.ticker.C:
+			case <-ticker.C:
 				t.t()
 			}
 		}
 	}()
 	// ensure the goroutine has been running
 	<-ready
-	return t.TurnOn()
+	return nil
 }
 
 // Stop stops the timer
 func (t *RecurringTask) Stop(_ context.Context) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	// prevent stop is called before start.
 	if err := t.TurnOff(); err != nil {
 		return err
 	}
 	if t.ticker != nil {
 		t.ticker.Stop()
+		t.ticker = nil
 	}
 	close(t.done)
 	// ensure the goroutine has exited

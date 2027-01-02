@@ -8,6 +8,7 @@ package account
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"strconv"
 
 	"github.com/pkg/errors"
@@ -81,9 +82,10 @@ func NewAccountActions(client ioctl.Client) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer resp.Body.Close()
 
 			var respData allActionsByAddressResponse
-			err = json.NewDecoder(resp.Body).Decode(&respData)
+			err = json.NewDecoder(io.LimitReader(resp.Body, 10<<20)).Decode(&respData)
 			if err != nil {
 				return errors.Wrap(err, "failed to deserialize the response")
 			}

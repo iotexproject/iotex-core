@@ -6,6 +6,7 @@
 package contract
 
 import (
+	"encoding/json"
 	"math/big"
 	"strconv"
 	"testing"
@@ -159,7 +160,13 @@ func Test_parseInput(t *testing.T) {
 		{
 			`{"age": 12}`,
 			map[string]interface{}{
-				"age": float64(12),
+				"age": json.Number("12"),
+			},
+		},
+		{
+			`{"big": 9007199254740993}`,
+			map[string]interface{}{
+				"big": json.Number("9007199254740993"),
 			},
 		},
 		{
@@ -200,6 +207,62 @@ func Test_parseInputArgument(t *testing.T) {
 			got, err := parseInputArgument(tt.t, tt.arg)
 			require.NoError(err)
 			require.Equal(tt.want, got)
+		})
+	}
+}
+
+func Test_parseInputArgument_Hardening(t *testing.T) {
+	maxUint256 := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
+	overUint256 := new(big.Int).Lsh(big.NewInt(1), 256)
+	minInt256 := new(big.Int).Neg(new(big.Int).Lsh(big.NewInt(1), 255))
+	maxInt256 := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 255), big.NewInt(1))
+	overInt256 := new(big.Int).Lsh(big.NewInt(1), 255)
+	underInt256 := new(big.Int).Sub(minInt256, big.NewInt(1))
+
+	tests := []struct {
+		name    string
+		abiType string
+		arg     interface{}
+		want    interface{}
+		wantErr bool
+	}{
+		{"nil arg rejected", "uint256", nil, nil, true},
+		{"nil bool rejected", "bool", nil, nil, true},
+		{"array exact length", "uint8[2]", []interface{}{json.Number("1"), json.Number("2")}, [2]uint8{1, 2}, false},
+		{"array too short", "uint8[2]", []interface{}{json.Number("1")}, nil, true},
+		{"array too long", "uint8[2]", []interface{}{json.Number("1"), json.Number("2"), json.Number("3")}, nil, true},
+		{"uint8 max", "uint8", json.Number("255"), uint8(255), false},
+		{"uint8 overflow", "uint8", json.Number("256"), nil, true},
+		{"uint8 negative", "uint8", json.Number("-1"), nil, true},
+		{"int8 min", "int8", json.Number("-128"), int8(-128), false},
+		{"int8 max", "int8", json.Number("127"), int8(127), false},
+		{"int8 overflow", "int8", json.Number("128"), nil, true},
+		{"int8 underflow", "int8", json.Number("-129"), nil, true},
+		{"uint64 >2^53 precision", "uint64", json.Number("9007199254740993"), uint64(9007199254740993), false},
+		{"uint24 max", "uint24", json.Number("16777215"), big.NewInt(16777215), false},
+		{"uint24 overflow", "uint24", json.Number("16777216"), nil, true},
+		{"uint256 max", "uint256", json.Number(maxUint256.String()), maxUint256, false},
+		{"uint256 overflow", "uint256", json.Number(overUint256.String()), nil, true},
+		{"uint256 negative", "uint256", "-1", nil, true},
+		{"int256 min", "int256", json.Number(minInt256.String()), minInt256, false},
+		{"int256 max", "int256", json.Number(maxInt256.String()), maxInt256, false},
+		{"int256 overflow", "int256", json.Number(overInt256.String()), nil, true},
+		{"int256 underflow", "int256", json.Number(underInt256.String()), nil, true},
+		{"fractional json.Number rejected", "uint256", json.Number("1.5"), nil, true},
+		{"float64 rejected", "uint256", float64(42), nil, true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			abiT, err := abi.NewType(tc.abiType, "", nil)
+			require.NoError(t, err)
+			got, err := parseInputArgument(&abiT, tc.arg)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
 		})
 	}
 }

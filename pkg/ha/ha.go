@@ -45,15 +45,20 @@ func (ha *Controller) Handle(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "failed to change the node's active mode: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
+		w.WriteHeader(http.StatusOK)
 	case "":
 		type payload struct {
 			Active bool `json:"active"`
 		}
-		enc := json.NewEncoder(w)
-		if err := enc.Encode(&payload{Active: ha.c.Active()}); err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
+		body, err := json.Marshal(&payload{Active: ha.c.Active()})
+		if err != nil {
+			http.Error(w, "failed to encode active status", http.StatusInternalServerError)
 			return
 		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(append(body, '\n'))
+	default:
+		http.Error(w, "invalid activate parameter: expected true or false", http.StatusBadRequest)
 	}
-	w.WriteHeader(http.StatusOK)
 }

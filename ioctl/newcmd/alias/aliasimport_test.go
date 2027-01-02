@@ -27,7 +27,7 @@ func TestNewAliasImportCmd(t *testing.T) {
 			"yqr":  "io1cl6rl2ev5dfa988qmgzg2x4hfazmp9vn2g66ng",
 			"mhs":  "io1tyc2yt68qx7hmxl2rhssm99jxnhrccz9sneh08",
 		},
-	}).Times(4)
+	}).Times(2)
 
 	t.Run("invalid flag", func(t *testing.T) {
 		cmd := NewAliasImport(client)
@@ -80,4 +80,49 @@ func TestNewAliasImportCmd(t *testing.T) {
 		require.Error(err)
 		require.Contains(err.Error(), "failed to unmarshal imported aliases")
 	})
+}
+
+func TestAliasImportHijackAndValidation(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	existingCfg := config.Config{
+		Aliases: map[string]string{
+			"victim": "io19sdfxkwegeaenvxk2kjqf98al52gm56wa2eqks",
+		},
+	}
+
+	t.Run("blocks two-step alias hijack without force-import", func(t *testing.T) {
+		cli := mock_ioctlclient.NewMockClient(ctrl)
+		cli.EXPECT().SelectTranslation(gomock.Any()).Return("mock", config.English).AnyTimes()
+		cli.EXPECT().Config().Return(existingCfg).Times(1)
+		cli.EXPECT().WriteConfig().Return(nil).Times(1)
+		// SetAlias must NEVER be called for either entry.
+
+		payload := `{"aliases":[` +
+			`{"name":"decoy","address":"io19sdfxkwegeaenvxk2kjqf98al52gm56wa2eqks"},` +
+			`{"name":"victim","address":"io1cl6rl2ev5dfa988qmgzg2x4hfazmp9vn2g66ng"}` +
+			`]}`
+		cmd := NewAliasImport(cli)
+		res, err := util.ExecuteCmd(cmd, payload)
+		require.NoError(t, err)
+		require.Contains(t, res, "0/2 aliases imported")
+	})
+
+	for _, tc := range []struct {
+		name    string
+		payload string
+	}{
+		{"empty alias", `{"aliases":[{"name":"","address":"io19sdfxkwegeaenvxk2kjqf98al52gm56wa2eqks"}]}`},
+		{"too long alias", `{"aliases":[{"name":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","address":"io19sdfxkwegeaenvxk2kjqf98al52gm56wa2eqks"}]}`},
+		{"invalid address", `{"aliases":[{"name":"good","address":"not-an-address"}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cli := mock_ioctlclient.NewMockClient(ctrl)
+			cli.EXPECT().SelectTranslation(gomock.Any()).Return("mock", config.English).AnyTimes()
+			cmd := NewAliasImport(cli)
+			_, err := util.ExecuteCmd(cmd, tc.payload)
+			require.Error(t, err)
+		})
+	}
 }
