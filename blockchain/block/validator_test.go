@@ -7,9 +7,11 @@ package block
 
 import (
 	"context"
+	"fmt"
 	"math/big"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
@@ -106,4 +108,37 @@ func TestValidatorParallelRecoversPanic(t *testing.T) {
 	r.Equal(int64(9), ctxMap["index"])
 	r.Equal("validator boom", ctxMap["panic"])
 	r.Contains(ctxMap["stack"], "validateActionSafe")
+}
+
+type orderedErrValidator struct {
+	slowNonce uint64
+	fastNonce uint64
+}
+
+func (o orderedErrValidator) Validate(_ context.Context, act *action.SealedEnvelope) error {
+	switch act.Nonce() {
+	case o.slowNonce:
+		time.Sleep(30 * time.Millisecond)
+		return fmt.Errorf("err-nonce-%d", act.Nonce())
+	case o.fastNonce:
+		return fmt.Errorf("err-nonce-%d", act.Nonce())
+	}
+	return nil
+}
+
+func TestValidatorParallelDeterministicLowestIndexError(t *testing.T) {
+	r := require.New(t)
+	acts := make([]*action.SealedEnvelope, 16)
+	for i := range acts {
+		tsf, err := action.SignedTransfer(identityset.Address(28).String(), identityset.PrivateKey(27), uint64(i+1), big.NewInt(1), nil, 100000, big.NewInt(10))
+		r.NoError(err)
+		acts[i] = tsf
+	}
+	blk := &Block{Body: Body{Actions: acts}}
+	v := NewValidator(nil, orderedErrValidator{slowNonce: 3, fastNonce: 8})
+	for iter := 0; iter < 5; iter++ {
+		err := v.Validate(context.Background(), blk)
+		r.Error(err)
+		r.ErrorContains(err, "err-nonce-3", "must deterministically report lowest-index action error")
+	}
 }

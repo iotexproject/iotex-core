@@ -440,3 +440,41 @@ func TestSigCacheConcurrentAccess(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestSigCacheConcurrentPutSigNeverDowngradesRecovery(t *testing.T) {
+	r := require.New(t)
+	ResetSigCaches()
+
+	sk := identityset.PrivateKey(0)
+	pub := sk.PublicKey().Bytes()
+
+	for round := 0; round < 64; round++ {
+		msgHash := hash.Hash256b(append([]byte("cas-no-downgrade"), byte(round)))
+		sig, err := sk.Sign(msgHash[:])
+		r.NoError(err)
+		ResetSigCaches()
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(5)
+		go func() {
+			defer wg.Done()
+			<-start
+			putVerifiedSecp256k1Recovery(msgHash[:], pub, sig)
+		}()
+		for g := 0; g < 4; g++ {
+			go func() {
+				defer wg.Done()
+				<-start
+				for i := 0; i < 64; i++ {
+					putVerifiedSecp256k1Sig(msgHash[:], pub, sig)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		r.True(hasVerifiedSecp256k1Recovery(msgHash[:], pub, sig),
+			"concurrent putVerifiedSecp256k1Sig must never downgrade a recovered entry (round %d)", round)
+	}
+}

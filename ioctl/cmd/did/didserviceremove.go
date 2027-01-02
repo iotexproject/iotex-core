@@ -45,6 +45,9 @@ func removeService(args []string) error {
 	if err != nil {
 		return err
 	}
+	if signature == nil {
+		return nil
+	}
 
 	serviceReq := &ServiceRemoveRequest{
 		Signature: *signature,

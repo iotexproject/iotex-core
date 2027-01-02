@@ -9,6 +9,7 @@ import (
 	"crypto/ecdsa"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"math/big"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -87,7 +88,10 @@ type EthTxBuilder func(senderECKey *ecdsa.PrivateKey, nonce uint64, evmChainID *
 // existing --gas-price UX working for both legacy and SetCodeTx paths).
 func SetCodeTxBuilder(to common.Address, value, gasPrice *big.Int, gasLimit uint64, data []byte, auths []types.SetCodeAuthorization) EthTxBuilder {
 	return func(key *ecdsa.PrivateKey, nonce uint64, evmChainID *big.Int) (*types.Transaction, error) {
-		chainID256, _ := uint256.FromBig(evmChainID)
+		chainID256, overflow := uint256.FromBig(evmChainID)
+		if overflow {
+			return nil, fmt.Errorf("evmChainID overflows uint256")
+		}
 		value256, overflow := uint256.FromBig(value)
 		if overflow {
 			return nil, fmt.Errorf("value overflows uint256")
@@ -136,6 +140,10 @@ func SignAndSendEthTx(signer string, build EthTxBuilder) error {
 	if err != nil {
 		return err
 	}
+	evmNetworkID, err := evmChainIDToNetworkID(evmChainID)
+	if err != nil {
+		return err
+	}
 
 	signerAddr := signer
 	if util.AliasIsHdwalletKey(signer) {
@@ -174,7 +182,7 @@ func SignAndSendEthTx(signer string, build EthTxBuilder) error {
 		Signature:    sig,
 		Encoding:     iotextypes.Encoding_TX_CONTAINER,
 	}
-	selp, err := (&action.Deserializer{}).SetEvmNetworkID(uint32(evmChainID)).ActionToSealedEnvelope(req)
+	selp, err := (&action.Deserializer{}).SetEvmNetworkID(evmNetworkID).ActionToSealedEnvelope(req)
 	if err != nil {
 		return output.NewError(output.SerializationError, "failed to seal envelope", err)
 	}
@@ -199,6 +207,14 @@ func SignAndSendEthTx(signer string, build EthTxBuilder) error {
 		return err
 	}
 	return outputActionInfo(resp.ActionHash)
+}
+
+func evmChainIDToNetworkID(evmChainID uint64) (uint32, error) {
+	if evmChainID > math.MaxUint32 {
+		return 0, output.NewError(output.InputError,
+			fmt.Sprintf("evmChainID %d exceeds maximum supported uint32 value (%d)", evmChainID, uint32(math.MaxUint32)), nil)
+	}
+	return uint32(evmChainID), nil
 }
 
 func printEthTxSummary(tx *types.Transaction, sender string, evmChainID, nonce uint64) string {

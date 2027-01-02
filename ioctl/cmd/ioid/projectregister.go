@@ -3,6 +3,7 @@ package ioid
 import (
 	"bytes"
 	_ "embed" // used to embed contract abi
+	"errors"
 	"fmt"
 	"math/big"
 
@@ -85,7 +86,10 @@ func register(args []string) error {
 		projectType,
 	})
 	if err != nil {
-		return output.NewError(output.SerializationError, "failed to call contract", err)
+		if errors.Is(err, ws.ErrUserCancelled) {
+			return nil
+		}
+		return wrapContractCallError(err)
 	}
 
 	receipt, err := waitReceiptByActionHash(tx)

@@ -111,9 +111,14 @@ func (fd *fileDAOLegacy) Start(ctx context.Context) error {
 }
 
 func (fd *fileDAOLegacy) Stop(ctx context.Context) error {
+	fd.mutex.Lock()
+	defer fd.mutex.Unlock()
 	if err := fd.lifecycle.OnStop(ctx); err != nil {
 		return err
 	}
+	fd.kvStores.Clear()
+	fd.lifecycle = lifecycle.Lifecycle{}
+	fd.htf = nil
 	return fd.kvStore.Stop(ctx)
 }
 
@@ -461,8 +466,15 @@ func (fd *fileDAOLegacy) indexFile(height uint64, index []byte) error {
 // getFileIndex return the db filename
 func (fd *fileDAOLegacy) getFileIndex(height uint64) ([]byte, error) {
 	fd.mutex.RLock()
-	defer fd.mutex.RUnlock()
+	if fd.htf != nil {
+		val, err := fd.htf.Get(height)
+		fd.mutex.RUnlock()
+		return val, err
+	}
+	fd.mutex.RUnlock()
 
+	fd.mutex.Lock()
+	defer fd.mutex.Unlock()
 	if fd.htf == nil {
 		htf, err := db.NewRangeIndex(fd.kvStore, _heightToFileBucket, make([]byte, 8))
 		if err != nil {
@@ -598,6 +610,15 @@ func (fd *fileDAOLegacy) openDB(idx uint64) (kvStore db.KVStore, index uint64, e
 
 	fd.mutex.Lock()
 	defer fd.mutex.Unlock()
+	if kv, ok := fd.kvStores.Get(idx); ok {
+		kvStore, ok = kv.(db.KVStore)
+		if !ok {
+			err = errors.New("db convert error")
+			return
+		}
+		index = idx
+		return
+	}
 	// open or create this db file
 	var newFile bool
 	_, err = os.Stat(cfg.DbPath)

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v2"
 
@@ -417,6 +418,25 @@ func TestClient_ConfigFilePath(t *testing.T) {
 	c := NewClient(config.Config{}, testConfigPath)
 
 	r.Equal(testConfigPath, c.ConfigFilePath())
+}
+
+func TestDecryptPrivateKey(t *testing.T) {
+	r := require.New(t)
+	testWallet := t.TempDir()
+	c := NewClient(config.Config{
+		Wallet: testWallet,
+	}, testWallet+"/config.default")
+
+	ks := c.NewKeyStore()
+	acc, err := ks.NewAccount("secret-pass")
+	r.NoError(err)
+
+	key, err := c.DecryptPrivateKey("secret-pass", acc.URL.Path)
+	r.NoError(err)
+	r.NotNil(key)
+	r.NotNil(key.D)
+	r.NotZero(key.D.Sign(), "decrypted private key scalar D must not be zeroed before returning")
+	r.Equal(acc.Address, crypto.PubkeyToAddress(key.PublicKey))
 }
 
 func writeTempConfig(t *testing.T, cfg *config.Config) string {

@@ -436,7 +436,7 @@ func (g *GenericStorageContract) Clear() error {
 
 	// Execute the transaction
 	callMsg := &ethereum.CallMsg{
-		From:  common.Address{},
+		From:  g.owner,
 		To:    &g.contractAddress,
 		Data:  data,
 		Value: big.NewInt(0),

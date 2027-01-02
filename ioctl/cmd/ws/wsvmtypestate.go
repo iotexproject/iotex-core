@@ -21,7 +21,7 @@ var wsVmTypePauseCmd = &cobra.Command{
 		id := big.NewInt(int64(vmTypeID.Value().(uint64)))
 		out, err := pauseVmType(id)
 		if err != nil {
-			return output.PrintError(err)
+			return handleCommandError(err)
 		}
 		output.PrintResult(fmt.Sprintf("vmType %d paused", id))
 		output.PrintResult(output.JSONString(out))
@@ -39,7 +39,7 @@ var wsVmTypeResumeCmd = &cobra.Command{
 		id := big.NewInt(int64(vmTypeID.Value().(uint64)))
 		out, err := resumeVmType(id)
 		if err != nil {
-			return output.PrintError(err)
+			return handleCommandError(err)
 		}
 		output.PrintResult(fmt.Sprintf("vmType %d resumed", id))
 		output.PrintResult(output.JSONString(out))
@@ -67,7 +67,7 @@ func pauseVmType(vmTypeID *big.Int) (any, error) {
 	result := NewContractResult(&vmTypeABI, eventOnVmTypePaused, nil)
 	_, err = caller.CallAndRetrieveResult(funcVmTypePause, []any{vmTypeID}, result)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to call contract")
+		return nil, handleCallError(err, "failed to call contract")
 	}
 	_, err = result.Result()
 	if err != nil {
@@ -85,7 +85,7 @@ func resumeVmType(vmTypeID *big.Int) (any, error) {
 	result := NewContractResult(&vmTypeABI, eventOnVmTypeResumed, nil)
 	_, err = caller.CallAndRetrieveResult(funcVmTypeResume, []any{vmTypeID}, result)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to call contract")
+		return nil, handleCallError(err, "failed to call contract")
 	}
 	_, err = result.Result()
 	if err != nil {

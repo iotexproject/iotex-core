@@ -8,7 +8,9 @@ package output
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
+	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -294,21 +296,34 @@ func RequireInteractive(prompt string) error {
 	return nil
 }
 
-// Confirm displays a confirmation prompt and waits for user to type "yes".
+// Confirm displays a confirmation prompt to stdout and waits for user to type "yes".
 // In non-interactive mode it returns (false, error). If the user types anything
 // other than "yes", it returns (false, nil). Only returns (true, nil) on "yes".
 func Confirm(info string) (bool, error) {
+	return ConfirmWithWriter(os.Stdout, info)
+}
+
+// ConfirmStderr displays a confirmation prompt to stderr and waits for user to
+// type "yes". Use this for commands whose stdout is captured by scripts
+// (e.g. AUTH=$(ioctl action sign-auth ...)).
+func ConfirmStderr(info string) (bool, error) {
+	return ConfirmWithWriter(os.Stderr, info)
+}
+
+// ConfirmWithWriter displays a confirmation prompt to w and waits for user to
+// type "yes".
+func ConfirmWithWriter(w io.Writer, info string) (bool, error) {
 	if err := RequireInteractive("confirmation"); err != nil {
 		return false, err
 	}
 	message := ConfirmationMessage{Info: info, Options: []string{"yes"}}
-	fmt.Println(message.String())
+	fmt.Fprintln(w, message.String())
 	var confirm string
 	if _, err := fmt.Scanf("%s", &confirm); err != nil {
 		return false, NewError(InputError, "failed to read confirmation", err)
 	}
 	if !strings.EqualFold(confirm, "yes") {
-		PrintResult("quit")
+		fmt.Fprintln(w, StringMessage("quit").String())
 		return false, nil
 	}
 	return true, nil

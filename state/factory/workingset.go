@@ -684,6 +684,9 @@ func (ws *workingSet) newMintNonceGate(ctx context.Context, pending map[string][
 		included: make(map[string][]uint64),
 	}
 	for _, acts := range pending {
+		if ctx.Err() != nil {
+			return nil, errMintDeadline
+		}
 		if len(acts) == 0 {
 			continue
 		}
@@ -698,7 +701,13 @@ func (ws *workingSet) newMintNonceGate(ctx context.Context, pending map[string][
 // before any action does
 func (g *mintNonceGate) addBundles(ctx context.Context, ws *workingSet, bundles []*action.Bundle) error {
 	for _, bundle := range bundles {
+		if ctx.Err() != nil {
+			return errMintDeadline
+		}
 		if err := bundle.ForEach(func(selp *action.SealedEnvelope) error {
+			if ctx.Err() != nil {
+				return errMintDeadline
+			}
 			return g.addBase(ctx, ws, selp)
 		}); err != nil {
 			return err
@@ -1058,240 +1067,258 @@ func (ws *workingSet) pickAndRunActions(
 		if dl, ok := ctx.Deadline(); ok {
 			deadline = &dl
 		}
-		pending := ap.PendingActionMap()
-		nonceGate, err := ws.newMintNonceGate(ctx, pending)
-		if err != nil {
-			return nil, err
+		mintExpired := func() bool {
+			return ctx.Err() != nil || (deadline != nil && !time.Now().Before(*deadline))
 		}
-		bp := ap.BundlePool()
-		if bp != nil {
-			bids, _, bundles, err := bp.BundlesAtHeight(ws.height)
-			switch errors.Cause(err) {
-			case nil:
-				if err := nonceGate.addBundles(ctx, ws, bundles); err != nil {
-					return nil, err
-				}
-				// This deadline only governs proposer selection, never validation.
-				var bundleDeadline *time.Time
-				bCtx := ctx
-				if deadline != nil {
-					now := time.Now()
-					dl := now.Add(deadline.Sub(now) / 2)
-					bundleDeadline = &dl
-					var bCancel context.CancelFunc
-					bCtx, bCancel = context.WithDeadline(ctx, dl)
-					defer bCancel()
-				}
-				rollbackGasBudget := fullGas / 10
-				failedBundles := 0
-				var revertedBundleGas uint64
-				_, erigonErr := ws.store.ErigonStore()
-				for i, bundle := range bundles {
-					// Erigon FinalizeTx discards the journal after each action, so a
-					// multi-action bundle cannot be rolled back atomically without
-					// failing the entire Mint draft.
-					if erigonErr == nil && bundle.Len() > 1 {
-						log.L().Debug("Skip multi-action bundle on erigon store", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height))
-						continue
-					}
-					// Bound work discarded by rollback while leaving time for pending actions.
-					if failedBundles >= 3 || revertedBundleGas >= rollbackGasBudget {
-						break
-					}
+		if mintExpired() {
+			duration := time.Since(blkCtx.BlockTimeStamp)
+			log.L().Warn("Stop processing actions due to deadline, please consider increasing hardware", zap.Timep("deadline", deadline), zap.Duration("duration", duration), zap.Int("actions", len(executedActions)), zap.Uint64("gas", fullGas-blkCtx.GasLimit))
+			_mintAbility.WithLabelValues("saturation").Set(1)
+		} else {
+			pending := ap.PendingActionMap()
+			nonceGate, err := ws.newMintNonceGate(ctx, pending)
+			if errors.Is(err, errMintDeadline) {
+				duration := time.Since(blkCtx.BlockTimeStamp)
+				log.L().Warn("Stop processing actions due to deadline, please consider increasing hardware", zap.Timep("deadline", deadline), zap.Duration("duration", duration), zap.Int("actions", len(executedActions)), zap.Uint64("gas", fullGas-blkCtx.GasLimit))
+				_mintAbility.WithLabelValues("saturation").Set(1)
+			} else if err != nil {
+				return nil, err
+			} else {
+				bp := ap.BundlePool()
+				if bp != nil && !mintExpired() {
+					bids, _, bundles, err := bp.BundlesAtHeight(ws.height)
+					switch errors.Cause(err) {
+					case nil:
+						if err := nonceGate.addBundles(ctx, ws, bundles); errors.Is(err, errMintDeadline) {
+							log.L().Warn("Stop processing actions due to deadline, please consider increasing hardware", zap.Timep("deadline", deadline), zap.Duration("duration", time.Since(blkCtx.BlockTimeStamp)), zap.Int("actions", len(executedActions)), zap.Uint64("gas", fullGas-blkCtx.GasLimit))
+							_mintAbility.WithLabelValues("saturation").Set(1)
+						} else if err != nil {
+							return nil, err
+						} else {
+							// This deadline only governs proposer selection, never validation.
+							var bundleDeadline *time.Time
+							bCtx := ctx
+							if deadline != nil {
+								now := time.Now()
+								dl := now.Add(deadline.Sub(now) / 2)
+								bundleDeadline = &dl
+								var bCancel context.CancelFunc
+								bCtx, bCancel = context.WithDeadline(ctx, dl)
+								defer bCancel()
+							}
+							rollbackGasBudget := fullGas / 10
+							failedBundles := 0
+							var revertedBundleGas uint64
+							_, erigonErr := ws.store.ErigonStore()
+							for i, bundle := range bundles {
+								// Erigon FinalizeTx discards the journal after each action, so a
+								// multi-action bundle cannot be rolled back atomically without
+								// failing the entire Mint draft.
+								if erigonErr == nil && bundle.Len() > 1 {
+									log.L().Debug("Skip multi-action bundle on erigon store", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height))
+									continue
+								}
+								// Bound work discarded by rollback while leaving time for pending actions.
+								if failedBundles >= 3 || revertedBundleGas >= rollbackGasBudget {
+									break
+								}
 
-					// Reserve the full declared gas before executing even one action.
-					// Oversized bundles consume neither rollback gas nor the failure allowance.
-					if bundle.Gas() > rollbackGasBudget-revertedBundleGas {
-						log.L().Debug("Skip bundle exceeding remaining rollback gas budget", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height), zap.Uint64("gas", bundle.Gas()), zap.Uint64("remainingRollbackGas", rollbackGasBudget-revertedBundleGas))
-						continue
-					}
+								// Reserve the full declared gas before executing even one action.
+								// Oversized bundles consume neither rollback gas nor the failure allowance.
+								if bundle.Gas() > rollbackGasBudget-revertedBundleGas {
+									log.L().Debug("Skip bundle exceeding remaining rollback gas budget", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height), zap.Uint64("gas", bundle.Gas()), zap.Uint64("remainingRollbackGas", rollbackGasBudget-revertedBundleGas))
+									continue
+								}
 
-					bh := bundle.Hash()
-					log.L().Info("processing bundle", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height), zap.String("hash", hex.EncodeToString(bh[:])), zap.Int("size", bundle.Len()), zap.Uint64("gas", bundle.Gas()))
-					bBlkCtx := blkCtx
-					// A struct copy shares the big.Int's words, and adding the
-					// bundle's tips to them in place would also change blkCtx.
-					bBlkCtx.AccumulatedTips = *new(big.Int).Set(&blkCtx.AccumulatedTips)
-					bGasLimit := bBlkCtx.GasLimit
-					if bundleDeadline != nil && !time.Now().Before(*bundleDeadline) {
-						duration := time.Since(bBlkCtx.BlockTimeStamp)
-						log.L().Warn("Stop processing actions due to deadline, please consider increasing hardware", zap.Time("deadline", *bundleDeadline), zap.Duration("duration", duration), zap.Int("actions", len(executedActions)), zap.Uint64("gas", fullGas-bGasLimit))
+								bh := bundle.Hash()
+								log.L().Info("processing bundle", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height), zap.String("hash", hex.EncodeToString(bh[:])), zap.Int("size", bundle.Len()), zap.Uint64("gas", bundle.Gas()))
+								bBlkCtx := blkCtx
+								// A struct copy shares the big.Int's words, and adding the
+								// bundle's tips to them in place would also change blkCtx.
+								bBlkCtx.AccumulatedTips = *new(big.Int).Set(&blkCtx.AccumulatedTips)
+								bGasLimit := bBlkCtx.GasLimit
+								if bundleDeadline != nil && !time.Now().Before(*bundleDeadline) {
+									duration := time.Since(bBlkCtx.BlockTimeStamp)
+									log.L().Warn("Stop processing actions due to deadline, please consider increasing hardware", zap.Time("deadline", *bundleDeadline), zap.Duration("duration", duration), zap.Int("actions", len(executedActions)), zap.Uint64("gas", fullGas-bGasLimit))
+									_mintAbility.WithLabelValues("saturation").Set(1)
+									break
+								}
+								if bundle.Gas() > bGasLimit {
+									log.L().Info("Skip bundle exceeds gas limit", zap.String("hash", hex.EncodeToString(bh[:])), zap.Uint64("height", ws.height), zap.Uint64("gas", bundle.Gas()), zap.Uint64("blkGasLimit", bGasLimit))
+									continue
+								}
+								// see mintHoldBackReason; the bundle goes in whole or
+								// not at all
+								if reason := ws.bundleMintHoldBackReason(ctxWithBlockContext, bundle); reason != "" {
+									log.L().Info("Skip bundle held back by the mint policy", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height), zap.String("reason", reason))
+									_mintSkipMtc.WithLabelValues(reason, "Bundle").Inc()
+									continue
+								}
+								// Block validation runs checkNonceContinuity over the whole
+								// block, while the per-action mint check only rejects a nonce
+								// that is too low. Check the bundle's nonces the way block
+								// validation will before any of its actions runs.
+								bundleNonces, err := nonceGate.admit(bundle)
+								if err != nil {
+									log.L().Info("Skip bundle with non-continuous nonces", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height), zap.Error(err))
+									continue
+								}
+								bBlobCnt := blobCnt
+								bReceipts := make([]*action.Receipt, 0, bundle.Len())
+								// ws.Snapshot() rather than ws.store.Snapshot(): a bundle
+								// that gives up part way through has to put the protocol
+								// views back as well as the store, and only the working
+								// set snapshot records both. Mint is the only caller of
+								// this path, so a proposer that skips a bundle carries on
+								// from the state it held before the bundle ran.
+								si, ownerOrOpChanged, deferred := ws.Snapshot(), ws.mintOwnerOrOpChanged, maps.Clone(ws.mintDeferred)
+								bActions := make([]*action.SealedEnvelope, 0, bundle.Len())
+								var bundleGas uint64
+								executionStarted := false
+								if err := bundle.ForEach(func(selp *action.SealedEnvelope) error {
+									if bundleDeadline != nil && !time.Now().Before(*bundleDeadline) {
+										return errMintDeadline
+									}
+									// Unfold replaces fields on the envelope during validation.
+									cloned := *selp
+									selp = &cloned
+									executionStarted = true
+									_, _, receipt, err := ws.validateAndRun(protocol.WithBlockCtx(bCtx, bBlkCtx), reg, selp, bGasLimit, bBlobCnt, uint64(blobLimit), false)
+									if err != nil {
+										return errors.Wrapf(err, "failed to run action in bundle %s at height %d", bids[i], ws.height)
+									}
+									if receipt == nil {
+										h, err := selp.Hash()
+										if err != nil {
+											log.L().Error("failed to get hash for action in bundle", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height), zap.Error(err))
+										}
+										return errors.Errorf("receipt is nil for transaction %x", h)
+									}
+									bundleGas += receipt.GasConsumed
+									bGasLimit = deductBlockGas(fCtx, bGasLimit, receipt.GasConsumed)
+									if fCtx.EnableDynamicFeeTx && receipt.PriorityFee() != nil {
+										(&bBlkCtx.AccumulatedTips).Add(&bBlkCtx.AccumulatedTips, receipt.PriorityFee())
+									}
+									ctxWithBlockContext = protocol.WithBlockCtx(ctx, bBlkCtx)
+									bReceipts = append(bReceipts, receipt)
+									bActions = append(bActions, selp)
+									bBlobCnt += uint64(len(selp.BlobHashes()))
+
+									return nil
+								}); err != nil {
+									failedBundles++
+									if executionStarted {
+										// A failed action may have consumed gas without returning a receipt.
+										charge := max(bundleGas, bundle.Gas())
+										if charge > math.MaxUint64-revertedBundleGas {
+											revertedBundleGas = math.MaxUint64
+										} else {
+											revertedBundleGas += charge
+										}
+									}
+									log.L().Warn("failed to process bundle", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height), zap.Error(err))
+									// A rollback failure means the draft cannot safely be kept.
+									// Convert a store panic into an error as for individual actions.
+									if err := ws.revertDuringMint(si); err != nil {
+										return nil, errors.Wrapf(err, "failed to revert snapshot %d for bundle %s at height %d", si, bids[i], ws.height)
+									}
+									// drop the bundle's block context too, or what runs
+									// next sees the tips of actions that are not in the block
+									ctxWithBlockContext = protocol.WithBlockCtx(ctx, blkCtx)
+									ws.mintOwnerOrOpChanged, ws.mintDeferred = ownerOrOpChanged, deferred
+									continue
+								}
+								nonceGate.include(bundleNonces)
+								for _, receipt := range bReceipts {
+									blkCtx.GasLimit = deductBlockGas(fCtx, blkCtx.GasLimit, receipt.GasConsumed)
+									if fCtx.EnableDynamicFeeTx && receipt.PriorityFee() != nil {
+										(&blkCtx.AccumulatedTips).Add(&blkCtx.AccumulatedTips, receipt.PriorityFee())
+									}
+									receipts = append(receipts, receipt)
+								}
+								ctxWithBlockContext = protocol.WithBlockCtx(ctx, blkCtx)
+								for _, selp := range bActions {
+									executedActions = append(executedActions, selp)
+									blobCnt += uint64(len(selp.BlobHashes()))
+								}
+								log.L().Info("processed bundle", zap.String("hash", hex.EncodeToString(bh[:])), zap.Uint64("height", ws.height))
+							}
+						}
+					case actpool.ErrNoBundlesForHeight:
+						log.L().Debug("no bundles for height", zap.Uint64("height", ws.height))
+					default:
+						return nil, errors.Wrapf(err, "failed to get bundles at height %d", ws.height)
+					}
+				}
+				actionIterator := actioniterator.NewActionIterator(pending)
+				for {
+					if mintExpired() {
+						duration := time.Since(blkCtx.BlockTimeStamp)
+						log.L().Warn("Stop processing actions due to deadline, please consider increasing hardware", zap.Timep("deadline", deadline), zap.Duration("duration", duration), zap.Int("actions", len(executedActions)), zap.Uint64("gas", fullGas-blkCtx.GasLimit))
 						_mintAbility.WithLabelValues("saturation").Set(1)
 						break
 					}
-					if bundle.Gas() > bGasLimit {
-						log.L().Info("Skip bundle exceeds gas limit", zap.String("hash", hex.EncodeToString(bh[:])), zap.Uint64("height", ws.height), zap.Uint64("gas", bundle.Gas()), zap.Uint64("blkGasLimit", bGasLimit))
+					nextAction, ok := actionIterator.Next()
+					if !ok {
+						_mintAbility.WithLabelValues("saturation").Set(0)
+						break
+					}
+					// the live check below only rejects a nonce that is too low
+					if nonceGate.pastNext(nextAction) {
+						countMintSkip("nonce_gap", nextAction)
+						actionIterator.SkipAccount(nextAction.SenderAddress())
 						continue
 					}
-					// see mintHoldBackReason; the bundle goes in whole or
-					// not at all
-					if reason := ws.bundleMintHoldBackReason(ctxWithBlockContext, bundle); reason != "" {
-						log.L().Info("Skip bundle held back by the mint policy", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height), zap.String("reason", reason))
-						_mintSkipMtc.WithLabelValues(reason, "Bundle").Inc()
+					// see mintHoldBackReason; the action stays in the pool
+					if reason := ws.mintHoldBackReason(ctxWithBlockContext, nextAction); reason != "" {
+						countMintSkip(reason, nextAction)
+						if ws.mintHoldBackSkips < _mintDropLogLimit {
+							h, _ := nextAction.Hash()
+							log.L().Info("leaving out an action held back by the mint policy", zap.Uint64("height", ws.height), log.Hex("action", h[:]), zap.Stringer("sender", nextAction.SenderAddress()), zap.String("reason", reason))
+						}
+						ws.mintHoldBackSkips++
+						actionIterator.SkipAccount(nextAction.SenderAddress())
 						continue
 					}
-					// Block validation runs checkNonceContinuity over the whole
-					// block, while the per-action mint check only rejects a nonce
-					// that is too low. Check the bundle's nonces the way block
-					// validation will before any of its actions runs.
-					bundleNonces, err := nonceGate.admit(bundle)
+					// Unfold replaces fields on the envelope during validation; the
+					// iterator hands out the actpool's own objects, so work on a copy.
+					cloned := *nextAction
+					nextAction = &cloned
+					popAccount, deleteAction, receipt, err := ws.validateAndRun(ctxWithBlockContext, reg, nextAction, blkCtx.GasLimit, blobCnt, uint64(blobLimit), true)
+					if popAccount {
+						actionIterator.SkipAccount(nextAction.SenderAddress())
+					}
+					if deleteAction {
+						ap.DeleteAction(nextAction.SenderAddress())
+					}
+					if errors.Is(err, errMintDeadline) {
+						log.L().Warn("Stop processing actions due to deadline, please consider increasing hardware", zap.Timep("deadline", deadline), zap.Duration("duration", time.Since(blkCtx.BlockTimeStamp)), zap.Int("actions", len(executedActions)), zap.Uint64("gas", fullGas-blkCtx.GasLimit))
+						_mintAbility.WithLabelValues("saturation").Set(1)
+						break
+					}
 					if err != nil {
-						log.L().Info("Skip bundle with non-continuous nonces", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height), zap.Error(err))
+						return nil, err
+					}
+					if receipt == nil {
 						continue
 					}
-					bBlobCnt := blobCnt
-					bReceipts := make([]*action.Receipt, 0, bundle.Len())
-					// ws.Snapshot() rather than ws.store.Snapshot(): a bundle
-					// that gives up part way through has to put the protocol
-					// views back as well as the store, and only the working
-					// set snapshot records both. Mint is the only caller of
-					// this path, so a proposer that skips a bundle carries on
-					// from the state it held before the bundle ran.
-					si, ownerOrOpChanged, deferred := ws.Snapshot(), ws.mintOwnerOrOpChanged, maps.Clone(ws.mintDeferred)
-					bActions := make([]*action.SealedEnvelope, 0, bundle.Len())
-					var bundleGas uint64
-					executionStarted := false
-					if err := bundle.ForEach(func(selp *action.SealedEnvelope) error {
-						if bundleDeadline != nil && !time.Now().Before(*bundleDeadline) {
-							return errMintDeadline
-						}
-						// Unfold replaces fields on the envelope during validation.
-						cloned := *selp
-						selp = &cloned
-						executionStarted = true
-						_, _, receipt, err := ws.validateAndRun(protocol.WithBlockCtx(bCtx, bBlkCtx), reg, selp, bGasLimit, bBlobCnt, uint64(blobLimit), false)
-						if err != nil {
-							return errors.Wrapf(err, "failed to run action in bundle %s at height %d", bids[i], ws.height)
-						}
-						if receipt == nil {
-							h, err := selp.Hash()
-							if err != nil {
-								log.L().Error("failed to get hash for action in bundle", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height), zap.Error(err))
-							}
-							return errors.Errorf("receipt is nil for transaction %x", h)
-						}
-						bundleGas += receipt.GasConsumed
-						bGasLimit = deductBlockGas(fCtx, bGasLimit, receipt.GasConsumed)
-						if fCtx.EnableDynamicFeeTx && receipt.PriorityFee() != nil {
-							(&bBlkCtx.AccumulatedTips).Add(&bBlkCtx.AccumulatedTips, receipt.PriorityFee())
-						}
-						ctxWithBlockContext = protocol.WithBlockCtx(ctx, bBlkCtx)
-						bReceipts = append(bReceipts, receipt)
-						bActions = append(bActions, selp)
-						bBlobCnt += uint64(len(selp.BlobHashes()))
-
-						return nil
-					}); err != nil {
-						failedBundles++
-						if executionStarted {
-							// A failed action may have consumed gas without returning a receipt.
-							charge := max(bundleGas, bundle.Gas())
-							if charge > math.MaxUint64-revertedBundleGas {
-								revertedBundleGas = math.MaxUint64
-							} else {
-								revertedBundleGas += charge
-							}
-						}
-						log.L().Warn("failed to process bundle", zap.String("uuid", bids[i]), zap.Uint64("height", ws.height), zap.Error(err))
-						// A rollback failure means the draft cannot safely be kept.
-						// Convert a store panic into an error as for individual actions.
-						if err := ws.revertDuringMint(si); err != nil {
-							return nil, errors.Wrapf(err, "failed to revert snapshot %d for bundle %s at height %d", si, bids[i], ws.height)
-						}
-						// drop the bundle's block context too, or what runs
-						// next sees the tips of actions that are not in the block
-						ctxWithBlockContext = protocol.WithBlockCtx(ctx, blkCtx)
-						ws.mintOwnerOrOpChanged, ws.mintDeferred = ownerOrOpChanged, deferred
-						continue
-					}
-					nonceGate.include(bundleNonces)
-					for _, receipt := range bReceipts {
-						blkCtx.GasLimit = deductBlockGas(fCtx, blkCtx.GasLimit, receipt.GasConsumed)
-						if fCtx.EnableDynamicFeeTx && receipt.PriorityFee() != nil {
-							(&blkCtx.AccumulatedTips).Add(&blkCtx.AccumulatedTips, receipt.PriorityFee())
-						}
-						receipts = append(receipts, receipt)
+					blkCtx.GasLimit = deductBlockGas(fCtx, blkCtx.GasLimit, receipt.GasConsumed)
+					if fCtx.EnableDynamicFeeTx && receipt.PriorityFee() != nil {
+						(&blkCtx.AccumulatedTips).Add(&blkCtx.AccumulatedTips, receipt.PriorityFee())
 					}
 					ctxWithBlockContext = protocol.WithBlockCtx(ctx, blkCtx)
-					for _, selp := range bActions {
-						executedActions = append(executedActions, selp)
-						blobCnt += uint64(len(selp.BlobHashes()))
-					}
-					log.L().Info("processed bundle", zap.String("hash", hex.EncodeToString(bh[:])), zap.Uint64("height", ws.height))
-				}
-			case actpool.ErrNoBundlesForHeight:
-				log.L().Debug("no bundles for height", zap.Uint64("height", ws.height))
-			default:
-				return nil, errors.Wrapf(err, "failed to get bundles at height %d", ws.height)
-			}
-		}
-		actionIterator := actioniterator.NewActionIterator(pending)
-		for {
-			if deadline != nil && time.Now().After(*deadline) {
-				duration := time.Since(blkCtx.BlockTimeStamp)
-				log.L().Warn("Stop processing actions due to deadline, please consider increasing hardware", zap.Time("deadline", *deadline), zap.Duration("duration", duration), zap.Int("actions", len(executedActions)), zap.Uint64("gas", fullGas-blkCtx.GasLimit))
-				_mintAbility.WithLabelValues("saturation").Set(1)
-				break
-			}
-			nextAction, ok := actionIterator.Next()
-			if !ok {
-				_mintAbility.WithLabelValues("saturation").Set(0)
-				break
-			}
-			// the live check below only rejects a nonce that is too low
-			if nonceGate.pastNext(nextAction) {
-				countMintSkip("nonce_gap", nextAction)
-				actionIterator.SkipAccount(nextAction.SenderAddress())
-				continue
-			}
-			// see mintHoldBackReason; the action stays in the pool
-			if reason := ws.mintHoldBackReason(ctxWithBlockContext, nextAction); reason != "" {
-				countMintSkip(reason, nextAction)
-				if ws.mintHoldBackSkips < _mintDropLogLimit {
-					h, _ := nextAction.Hash()
-					log.L().Info("leaving out an action held back by the mint policy", zap.Uint64("height", ws.height), log.Hex("action", h[:]), zap.Stringer("sender", nextAction.SenderAddress()), zap.String("reason", reason))
-				}
-				ws.mintHoldBackSkips++
-				actionIterator.SkipAccount(nextAction.SenderAddress())
-				continue
-			}
-			// Unfold replaces fields on the envelope during validation; the
-			// iterator hands out the actpool's own objects, so work on a copy.
-			cloned := *nextAction
-			nextAction = &cloned
-			popAccount, deleteAction, receipt, err := ws.validateAndRun(ctxWithBlockContext, reg, nextAction, blkCtx.GasLimit, blobCnt, uint64(blobLimit), true)
-			if popAccount {
-				actionIterator.SkipAccount(nextAction.SenderAddress())
-			}
-			if deleteAction {
-				ap.DeleteAction(nextAction.SenderAddress())
-			}
-			if errors.Is(err, errMintDeadline) {
-				log.L().Warn("Stop processing actions due to deadline, please consider increasing hardware", zap.Timep("deadline", deadline), zap.Duration("duration", time.Since(blkCtx.BlockTimeStamp)), zap.Int("actions", len(executedActions)), zap.Uint64("gas", fullGas-blkCtx.GasLimit))
-				_mintAbility.WithLabelValues("saturation").Set(1)
-				break
-			}
-			if err != nil {
-				return nil, err
-			}
-			if receipt == nil {
-				continue
-			}
-			blkCtx.GasLimit = deductBlockGas(fCtx, blkCtx.GasLimit, receipt.GasConsumed)
-			if fCtx.EnableDynamicFeeTx && receipt.PriorityFee() != nil {
-				(&blkCtx.AccumulatedTips).Add(&blkCtx.AccumulatedTips, receipt.PriorityFee())
-			}
-			ctxWithBlockContext = protocol.WithBlockCtx(ctx, blkCtx)
-			nonceGate.includeAction(nextAction)
-			receipts = append(receipts, receipt)
-			executedActions = append(executedActions, nextAction)
-			blobCnt += uint64(len(nextAction.BlobHashes()))
+					nonceGate.includeAction(nextAction)
+					receipts = append(receipts, receipt)
+					executedActions = append(executedActions, nextAction)
+					blobCnt += uint64(len(nextAction.BlobHashes()))
 
-			// To prevent loop all actions in act_pool, we stop processing action when remaining gas is below
-			// than certain threshold
-			if blkCtx.GasLimit < allowedBlockGasResidue {
-				_mintAbility.WithLabelValues("saturation").Set(0)
-				break
+					// To prevent loop all actions in act_pool, we stop processing action when remaining gas is below
+					// than certain threshold
+					if blkCtx.GasLimit < allowedBlockGasResidue {
+						_mintAbility.WithLabelValues("saturation").Set(0)
+						break
+					}
+				}
 			}
 		}
 	}

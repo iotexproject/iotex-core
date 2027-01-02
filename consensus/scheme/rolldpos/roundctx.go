@@ -65,11 +65,14 @@ type roundCtx struct {
 	nextRoundStartTime time.Time
 
 	blockInLock []byte
-	// lockBroadcasted records the block hash for which this node already
-	// signed and returned a LOCK endorsement in the current round (accessed
-	// exclusively by the consensus FSM goroutine in NewLockEndorsement).
-	// Prevents surplus proposal votes beyond 2/3 quorum from triggering
-	// redundant LOCK re-signings and broadcast storms.
+	// lockSignedHash records the block hash for which this node already signed
+	// LOCK endorsement(s) in the current round; lockPending holds the signed
+	// LOCK messages that have not yet been successfully delivered by Broadcast.
+	// Once every pending LOCK message is delivered, lockBroadcasted is set to
+	// that block hash so surplus proposal votes beyond 2/3 quorum return nil
+	// without re-signing or re-broadcasting.
+	lockSignedHash  []byte
+	lockPending     []*EndorsedConsensusMessage
 	lockBroadcasted []byte
 	proofOfLock     []*endorsement.Endorsement
 	status          status
@@ -295,6 +298,24 @@ func (ctx *roundCtx) checkSigning(topic ConsensusVoteTopic, blkHash []byte) (sig
 		"refuse to sign topic %d for %x at height %d round %d: already signed %x",
 		topic, blkHash, ctx.height, ctx.roundNum, sv.blkHash,
 	)
+}
+
+// checkBeforeMintProposal refuses to mint a new block if this node has already
+// signed any PROPOSAL (whether for a real block or an empty nil-hash block) in
+// the current (height, round). It has no side effect and returns nil when
+// enforceLock is disabled.
+func (ctx *roundCtx) checkBeforeMintProposal() error {
+	if !ctx.enforceLock || ctx.eManager == nil {
+		return nil
+	}
+	sv := ctx.eManager.SignedVote(PROPOSAL)
+	if sv != nil && sv.height == ctx.height && sv.round == ctx.roundNum {
+		return errors.Errorf(
+			"refuse to sign topic %d at height %d round %d: already signed %x",
+			PROPOSAL, ctx.height, ctx.roundNum, sv.blkHash,
+		)
+	}
+	return nil
 }
 
 // hasValidProofOfLock reports whether the proof of lock held for blockInLock
