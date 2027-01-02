@@ -7,10 +7,13 @@ import (
 	"testing"
 
 	"github.com/agiledragon/gomonkey/v2"
+	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
@@ -21,6 +24,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/state/factory"
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
 	"github.com/iotexproject/iotex-core/v2/test/mock/mock_blockchain"
+	"github.com/iotexproject/iotex-core/v2/test/mock/mock_blockdao"
 	"github.com/iotexproject/iotex-core/v2/test/mock/mock_factory"
 	"github.com/iotexproject/iotex-core/v2/test/mock/mock_poll"
 )
@@ -99,7 +103,18 @@ func TestReaderWithHeightClosesWorkingSet(t *testing.T) {
 	core := &coreServiceReaderWithHeight{cs: &coreService{bc: bc, sf: sf}, height: 10}
 	ws := &accountReadWorkingSet{}
 	bc.EXPECT().Genesis().Return(genesis.Default)
-	sf.EXPECT().WorkingSetAtHeight(gomock.Any(), uint64(10)).Return(ws, nil)
+	bc.EXPECT().ContextAtHeight(gomock.Any(), uint64(10)).Return(readTestContext(10), nil)
+	sf.EXPECT().WorkingSetAtHeight(gomock.Any(), uint64(10)).DoAndReturn(
+		func(ctx context.Context, _ uint64) (protocol.StateManagerWithCloser, error) {
+			blkCtx, ok := protocol.GetBlockCtx(ctx)
+			require.True(t, ok)
+			require.Equal(t, uint64(10), blkCtx.BlockHeight)
+			_, ok = protocol.GetBlockchainCtx(ctx)
+			require.True(t, ok)
+			_, ok = protocol.GetFeatureCtx(ctx)
+			require.True(t, ok)
+			return ws, nil
+		})
 	_, _, err := core.stateAndNonce(identityset.Address(0))
 	require.NoError(t, err)
 	require.True(t, ws.closed)
@@ -139,6 +154,7 @@ func TestEpochMetaStateReader(t *testing.T) {
 			pp.EXPECT().ReadState(gomock.Any(), sf, []byte("GetGravityChainStartHeight"), gomock.Any()).Return([]byte("1"), uint64(4), nil)
 			var reader protocol.StateReader = sf
 			if test.archive && test.epoch == 1 {
+				bc.EXPECT().ContextAtHeight(gomock.Any(), uint64(1)).Return(readTestContext(1), nil).Times(2)
 				ws := &mockWS{}
 				sf.EXPECT().WorkingSetAtHeight(gomock.Any(), uint64(1)).Return(ws, nil).Times(2)
 				reader = ws
@@ -285,4 +301,53 @@ func TestEpochMetaStateHeight(t *testing.T) {
 	pp.EXPECT().ReadState(gomock.Any(), sf, []byte("ActiveBlockProducersByEpoch"), []byte("1")).Return([]byte{}, uint64(4), nil)
 	_, _, _, err := core.EpochMeta(1)
 	require.ErrorContains(t, err, ErrArchiveNotSupported.Error())
+}
+
+func TestReadStateCachedHistoricalHeightOnNonArchiveNode(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	bc := mock_blockchain.NewMockBlockchain(ctrl)
+	dao := mock_blockdao.NewMockBlockDAO(ctrl)
+	pp := mock_poll.NewMockProtocol(ctrl)
+	registry := protocol.NewRegistry()
+	require.NoError(t, registry.Register("poll", pp))
+
+	cache := NewReadCache()
+	core := &coreService{
+		bc:               bc,
+		dao:              dao,
+		registry:         registry,
+		archiveSupported: false,
+		readCache:        cache,
+	}
+
+	// Populate readCache for a historical epoch-start height (height=5 < tip=10),
+	// mirroring how GetEpochMeta populates ActiveBlockProducersByEpoch before
+	// ioctl node delegate reads ProbationListByEpoch and ActiveBlockProducersByEpoch.
+	cachedKey := ReadKey{
+		Name:   "poll",
+		Height: "5",
+		Method: []byte("ActiveBlockProducersByEpoch"),
+		Args:   [][]byte{[]byte("2")},
+	}
+	cache.Put(cachedKey.Hash(), []byte("cached-producers"))
+
+	bc.EXPECT().TipHeight().Return(uint64(10)).Times(3)
+	pp.EXPECT().Name().Return("poll").Times(2)
+	dao.EXPECT().GetBlockHash(uint64(5)).Return(hash.ZeroHash256, nil)
+
+	// 1. Uncached ProbationListByEpoch at epoch start height returns codes.NotFound
+	// with ErrArchiveNotSupported's message so released ioctl skips probation data.
+	_, err := core.ReadState("poll", "5", []byte("ProbationListByEpoch"), [][]byte{[]byte("2")})
+	require.Equal(t, codes.NotFound, status.Code(err))
+	require.ErrorContains(t, err, ErrArchiveNotSupported.Error())
+
+	// 2. Cached ActiveBlockProducersByEpoch at epoch start height succeeds.
+	resp, err := core.ReadState("poll", "5", []byte("ActiveBlockProducersByEpoch"), [][]byte{[]byte("2")})
+	require.NoError(t, err)
+	require.Equal(t, []byte("cached-producers"), resp.Data)
+	require.Equal(t, uint64(5), resp.BlockIdentifier.Height)
+
+	// 3. Future height (tip + 1) still returns codes.InvalidArgument.
+	_, err = core.ReadState("poll", "11", []byte("ActiveBlockProducersByEpoch"), [][]byte{[]byte("3")})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
 }

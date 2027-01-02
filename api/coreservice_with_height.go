@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"strconv"
 
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
@@ -47,7 +48,7 @@ func (core *coreServiceReaderWithHeight) Account(addr address.Address) (*iotexty
 	defer span.End()
 	addrStr := addr.String()
 	if addrStr == address.RewardingPoolAddr || addrStr == address.StakingBucketPoolAddr {
-		return core.cs.getProtocolAccount(ctx, addrStr)
+		return core.cs.getProtocolAccount(ctx, addrStr, strconv.FormatUint(core.height, 10))
 	}
 	state, pendingNonce, err := core.stateAndNonce(addr)
 	if err != nil {
@@ -57,13 +58,10 @@ func (core *coreServiceReaderWithHeight) Account(addr address.Address) (*iotexty
 }
 
 func (core *coreServiceReaderWithHeight) stateAndNonce(addr address.Address) (*state.Account, uint64, error) {
-	var (
-		g   = core.cs.bc.Genesis()
-		ctx = genesis.WithGenesisContext(context.Background(), g)
-	)
-	ws, err := core.cs.sf.WorkingSetAtHeight(ctx, core.height)
+	g := core.cs.bc.Genesis()
+	ctx, ws, err := core.cs.workingSetAt(genesis.WithGenesisContext(context.Background(), g), core.height)
 	if err != nil {
-		return nil, 0, status.Error(codes.Internal, err.Error())
+		return nil, 0, err
 	}
 	defer ws.Close()
 	state, err := accountutil.AccountState(ctx, ws, addr)

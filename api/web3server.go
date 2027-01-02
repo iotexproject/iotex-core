@@ -682,7 +682,7 @@ func (svr *web3Handler) call(ctx context.Context, in *gjson.Result) (interface{}
 		return nil, err
 	}
 	heightStr := ""
-	if height > 0 {
+	if archive || height > 0 {
 		heightStr = strconv.FormatUint(height, 10)
 	}
 	if to == _metamaskBalanceContractAddr {
@@ -723,7 +723,7 @@ func (svr *web3Handler) call(ctx context.Context, in *gjson.Result) (interface{}
 		if err != nil {
 			return nil, err
 		}
-		states, err := svr.coreService.ReadState("poll", "", sctx.Parameters().MethodName, sctx.Parameters().Arguments)
+		states, err := svr.coreService.ReadState("poll", heightStr, sctx.Parameters().MethodName, sctx.Parameters().Arguments)
 		if err != nil {
 			return nil, err
 		}
@@ -738,7 +738,7 @@ func (svr *web3Handler) call(ctx context.Context, in *gjson.Result) (interface{}
 		if err != nil {
 			return nil, err
 		}
-		states, err := svr.coreService.ReadState("rolldpos", "", sctx.Parameters().MethodName, sctx.Parameters().Arguments)
+		states, err := svr.coreService.ReadState("rolldpos", heightStr, sctx.Parameters().MethodName, sctx.Parameters().Arguments)
 		if err != nil {
 			return nil, err
 		}
