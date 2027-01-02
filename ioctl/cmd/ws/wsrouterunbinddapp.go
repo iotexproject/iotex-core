@@ -46,7 +46,7 @@ func init() {
 }
 
 func unbindDapp(projectID uint64) (string, error) {
-	caller, err := NewContractCaller(routerABI, routerAddress)
+	caller, err := NewContractCaller(routerABI, config.ReadConfig.WsRouterContract)
 	if err != nil {
 		return "", errors.Wrap(err, "failed to create contract caller")
 	}

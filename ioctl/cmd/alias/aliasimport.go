@@ -15,6 +15,7 @@ import (
 
 	"github.com/iotexproject/iotex-core/v2/ioctl/config"
 	"github.com/iotexproject/iotex-core/v2/ioctl/output"
+	"github.com/iotexproject/iotex-core/v2/ioctl/validator"
 )
 
 // Multi-language support
@@ -63,32 +64,65 @@ func init() {
 		"force-import", "F", false, config.TranslateInLang(_flagForceImportUsages, config.UILanguage))
 }
 
-func aliasImport(cmd *cobra.Command, args []string) error {
+func parseImportedAliases(format, raw string) (aliases, error) {
 	var importedAliases aliases
-	switch _format {
+	switch format {
 	default:
-		return output.NewError(output.FlagError, fmt.Sprintf("invalid format flag %s", _format), nil)
+		return importedAliases, output.NewError(output.FlagError, fmt.Sprintf("invalid format flag %s", format), nil)
 	case "json":
-		if err := json.Unmarshal([]byte(args[0]), &importedAliases); err != nil {
-			return output.NewError(output.SerializationError, "failed to unmarshal imported aliases", err)
+		if err := json.Unmarshal([]byte(raw), &importedAliases); err != nil {
+			return importedAliases, output.NewError(output.SerializationError, "failed to unmarshal imported aliases", err)
 		}
 	case "yaml":
-		if err := yaml.Unmarshal([]byte(args[0]), &importedAliases); err != nil {
-			return output.NewError(output.SerializationError, "failed to unmarshal imported aliases", err)
+		if err := yaml.Unmarshal([]byte(raw), &importedAliases); err != nil {
+			return importedAliases, output.NewError(output.SerializationError, "failed to unmarshal imported aliases", err)
 		}
+	}
+	return importedAliases, nil
+}
+
+func validateImportedAliases(entries []alias) error {
+	for _, importedAlias := range entries {
+		if importedAlias.Name == "" {
+			return output.NewError(output.ValidationError, "alias name cannot be empty", nil)
+		}
+		if err := validator.ValidateAlias(importedAlias.Name); err != nil {
+			return output.NewError(output.ValidationError, fmt.Sprintf("invalid alias %q", importedAlias.Name), err)
+		}
+		if err := validator.ValidateAddress(importedAlias.Address); err != nil {
+			return output.NewError(output.ValidationError, fmt.Sprintf("invalid address %q for alias %q", importedAlias.Address, importedAlias.Name), err)
+		}
+	}
+	return nil
+}
+
+func aliasImport(cmd *cobra.Command, args []string) error {
+	importedAliases, err := parseImportedAliases(_format, args[0])
+	if err != nil {
+		return err
+	}
+	if err := validateImportedAliases(importedAliases.Aliases); err != nil {
+		return err
+	}
+	if config.ReadConfig.Aliases == nil {
+		config.ReadConfig.Aliases = make(map[string]string)
 	}
 	aliases := GetAliasMap()
 	message := importMessage{TotalNumber: len(importedAliases.Aliases), ImportedNumber: 0}
 	for _, importedAlias := range importedAliases.Aliases {
-		if !_forceImport && config.ReadConfig.Aliases[importedAlias.Name] != "" {
+		if !_forceImport && (config.ReadConfig.Aliases[importedAlias.Name] != "" || aliases[importedAlias.Address] != "") {
 			message.Unimported = append(message.Unimported, importedAlias)
 			continue
+		}
+		if oldAddr := config.ReadConfig.Aliases[importedAlias.Name]; oldAddr != "" {
+			delete(aliases, oldAddr)
 		}
 		for aliases[importedAlias.Address] != "" {
 			delete(config.ReadConfig.Aliases, aliases[importedAlias.Address])
 			aliases = GetAliasMap()
 		}
 		config.ReadConfig.Aliases[importedAlias.Name] = importedAlias.Address
+		aliases[importedAlias.Address] = importedAlias.Name
 		message.Imported = append(message.Imported, importedAlias)
 		message.ImportedNumber++
 	}

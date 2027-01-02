@@ -135,14 +135,48 @@ func TestGetPermit(t *testing.T) {
 
 func TestFormatPermitSummary(t *testing.T) {
 	r := require.New(t)
+	validSep := hexutil.Encode(bytes.Repeat([]byte{0x11}, 32))
+	validHash := hexutil.Encode(bytes.Repeat([]byte{0x22}, 32))
 	summary := formatPermitSummary("https://resolver.example.com", "0xabc", &Permit{
-		Separator:  "0x1111",
-		PermitHash: "0x2222",
+		Separator:  validSep,
+		PermitHash: validHash,
 	})
 	r.Contains(summary, "https://resolver.example.com")
 	r.Contains(summary, "0xabc")
-	r.Contains(summary, "0x1111")
-	r.Contains(summary, "0x2222")
+	r.Contains(summary, validSep)
+	r.Contains(summary, validHash)
+	r.Contains(summary, "signingDigest:")
+	r.Contains(summary, "WARNING:")
+}
+
+func TestNormalizeDIDAddressAndGetTraversal(t *testing.T) {
+	r := require.New(t)
+
+	got, err := normalizeDIDAddress("0x1111111111111111111111111111111111111111")
+	r.NoError(err)
+	r.Equal("0x1111111111111111111111111111111111111111", got)
+
+	got, err = normalizeDIDAddress("io1cl6rl2ev5dfa988qmgzg2x4hfazmp9vn2g66ng")
+	r.NoError(err)
+	r.Equal("0xc7F43FaB2ca353d29cE0DA04851aB74f45B09593", got)
+
+	for _, bad := range []string{"../admin", "0x1234/../../secret", "not-an-address", ""} {
+		_, err := normalizeDIDAddress(bad)
+		r.Error(err, bad)
+	}
+
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		gotPath = req.URL.Path
+		_, _ = w.Write([]byte(`{"id":"did:io:ok"}`))
+	}))
+	defer srv.Close()
+
+	r.Error(get([]string{srv.URL, "../../admin"}))
+	r.Empty(gotPath)
+
+	r.NoError(get([]string{srv.URL, "0x1111111111111111111111111111111111111111"}))
+	r.Equal("/did/0x1111111111111111111111111111111111111111", gotPath)
 }
 
 func TestResolverHTTPClientCheckRedirect(t *testing.T) {

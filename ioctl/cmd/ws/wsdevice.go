@@ -27,9 +27,8 @@ var wsProjectDeviceCmd = &cobra.Command{
 
 var (
 	//go:embed contracts/abis/ProjectDevice.json
-	projectDeviceJSON    []byte
-	projectDeviceAddress string
-	projectDeviceABI     abi.ABI
+	projectDeviceJSON []byte
+	projectDeviceABI  abi.ABI
 )
 
 const (
@@ -49,7 +48,6 @@ func init() {
 	if err != nil {
 		panic(err)
 	}
-	projectDeviceAddress = config.ReadConfig.WsProjectDevicesContract
 
 	WsCmd.AddCommand(wsProjectDeviceCmd)
 }

@@ -1,110 +1,175 @@
 #!/bin/sh
 
 # This install script is intended to download and install the latest available
-# release of the ioctl dependency manager for Golang.
+# release of the ioctl CLI tool.
 #
 # It attempts to identify the current platform and an error will be thrown if
 # the platform is not supported.
 #
 # Environment variables:
-# - INSTALL_DIRECTORY (optional): defaults to $GOPATH/bin (if $GOPATH exists) 
-#   or /usr/local/bin (else)
+# - INSTALL_DIRECTORY (optional): defaults to /usr/local/bin
 # - CLI_RELEASE_TAG (optional): defaults to fetching the latest release
+# - EXPECTED_SHA256 (optional): expected SHA-256 hex digest for the downloaded binary
+# - VERIFY_SIGNATURE_URL (optional): HTTPS URL of a detached GPG signature (.asc/.sig)
 #
 # You can install using this script:
-# $ curl https://raw.githubusercontent.com/iotexproject/iotex-core/master/install-cli.sh | sh
+# $ curl -fsSL https://raw.githubusercontent.com/iotexproject/iotex-core/master/install-cli.sh | sh
 
-set -e
+set -eu
 
 RELEASES_URL="https://github.com/iotexproject/iotex-core/releases"
 S3URL="https://s3-ap-southeast-1.amazonaws.com/ioctl"
-INSTALL_DIRECTORY='/usr/local/bin'
+INSTALL_DIRECTORY="${INSTALL_DIRECTORY:-/usr/local/bin}"
+CHANNEL="${1:-}"
+CLI_RELEASE_TAG="${CLI_RELEASE_TAG:-}"
+EXPECTED_SHA256="${EXPECTED_SHA256:-}"
+VERIFY_SIGNATURE_URL="${VERIFY_SIGNATURE_URL:-}"
 
-BREW_UPDATE_CMD="brew update"
-BREW_INSTALL_CMD="brew install ioctl"
-BREW_REINSTALL_CMD="brew reinstall ioctl"
-BREW_UNSTABLE_TAP_CMD="brew tap iotexproject/ioctl-unstable"
-BREW_UNSTABLE_INSTALL_CMD="brew install iotexproject/ioctl-unstable/ioctl-unstable"
-BREW_UNSTABLE_REINSTALL_CMD="brew reinstall ioctl-unstable"
-BREW_INSTALLED_PATH="/usr/local/bin"
+DOWNLOAD_FILE=""
+SIG_FILE=""
+cleanup() {
+    if [ -n "${DOWNLOAD_FILE:-}" ]; then
+        rm -f "$DOWNLOAD_FILE" || true
+    fi
+    if [ -n "${SIG_FILE:-}" ]; then
+        rm -f "$SIG_FILE" || true
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-downloadJSON() {
-    url="$2"
+requireHTTPS() {
+    case "$1" in
+        https://*) ;;
+        *)
+            echo "Refusing non-HTTPS URL: $1" >&2
+            exit 1
+            ;;
+    esac
+}
 
-    echo "Fetching $url.."
-    if test -x "$(command -v curl)"; then
-        response=$(curl -s -L -w 'HTTPSTATUS:%{http_code}' -H 'Accept: application/json' "$url")
-        body=$(echo "$response" | sed -e 's/HTTPSTATUS\:.*//g')
-        code=$(echo "$response" | tr -d '\n' | sed -e 's/.*HTTPSTATUS://')
-    elif test -x "$(command -v wget)"; then
-        temp=$(mktemp)
-        body=$(wget -q --header='Accept: application/json' -O - --server-response "$url" 2> "$temp")
-        code=$(awk '/^  HTTP/{print $2}' < "$temp" | tail -1)
-        rm "$temp"
+fetchJSON() {
+    url="$1"
+    requireHTTPS "$url"
+
+    echo "Fetching $url.." >&2
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL -H 'Accept: application/json' "$url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q --header='Accept: application/json' -O - "$url"
     else
-        echo "Neither curl nor wget was available to perform http requests."
+        echo "Neither curl nor wget was available to perform http requests." >&2
         exit 1
     fi
-    if [ "$code" != 200 ]; then
-        echo "Request failed with code $code"
-        exit 1
-    fi
+}
 
-    eval "$1='$body'"
+extractTagName() {
+    json="$1"
+    if command -v jq >/dev/null 2>&1; then
+        printf '%s' "$json" | jq -r '.tag_name // empty'
+    else
+        printf '%s' "$json" | tr -d '\n' | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+    fi
+}
+
+validateTag() {
+    tag="$1"
+    case "$tag" in
+        ""|.|..|-*|*..*|*[!A-Za-z0-9._+-]*)
+            echo "Invalid or empty release tag: $tag" >&2
+            exit 1
+            ;;
+        *) ;;
+    esac
 }
 
 downloadFile() {
     url="$1"
     destination="$2"
+    requireHTTPS "$url"
 
     echo "Fetching $url.."
-    if test -x "$(command -v curl)"; then
-        code=$(curl -s -w '%{http_code}' -L "$url" -o "$destination")
-    elif test -x "$(command -v wget)"; then
-        code=$(wget -q -O "$destination" --server-response "$url" 2>&1 | awk '/^  HTTP/{print $2}' | tail -1)
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$url" -o "$destination"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -O "$destination" "$url"
     else
-        echo "Neither curl nor wget was available to perform http requests."
+        echo "Neither curl nor wget was available to perform http requests." >&2
         exit 1
     fi
 
-    if [ "$code" != 200 ]; then
-        echo "Request failed with code $code"
+    if [ ! -s "$destination" ]; then
+        echo "Downloaded file is empty: $url" >&2
         exit 1
+    fi
+}
+
+computeSHA256() {
+    file="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$file" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$file" | awk '{print $1}'
+    else
+        return 1
+    fi
+}
+
+verifyDownload() {
+    file="$1"
+    actual=""
+    if actual=$(computeSHA256 "$file"); then
+        echo "SHA-256: $actual"
+    elif [ -n "$EXPECTED_SHA256" ]; then
+        echo "EXPECTED_SHA256 is set, but neither sha256sum nor shasum is available." >&2
+        exit 1
+    fi
+
+    if [ -n "$EXPECTED_SHA256" ]; then
+        expected_lower=$(printf '%s' "$EXPECTED_SHA256" | tr '[:upper:]' '[:lower:]')
+        actual_lower=$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')
+        if [ "$actual_lower" != "$expected_lower" ]; then
+            echo "SHA-256 mismatch: expected $expected_lower, got $actual_lower" >&2
+            exit 1
+        fi
+        echo "SHA-256 checksum verified."
+    fi
+
+    if [ -n "$VERIFY_SIGNATURE_URL" ]; then
+        if ! command -v gpg >/dev/null 2>&1; then
+            echo "VERIFY_SIGNATURE_URL is set, but gpg is not available." >&2
+            exit 1
+        fi
+        SIG_FILE=$(mktemp)
+        downloadFile "$VERIFY_SIGNATURE_URL" "$SIG_FILE"
+        gpg --verify "$SIG_FILE" "$file"
     fi
 }
 
 initArch() {
     ARCH=$(uname -m)
-    case $ARCH in
-        amd64) ARCH="amd64";;
-        x86_64) ARCH="amd64";;
+    case "$ARCH" in
+        amd64|x86_64) ARCH="amd64";;
         i386) ARCH="386";;
         ppc64) ARCH="ppc64";;
         ppc64le) ARCH="ppc64le";;
         s390x) ARCH="s390x";;
-        armv6*) ARCH="arm";;
-        armv7*) ARCH="arm";;
-        aarch64) ARCH="arm64";;
-        arm64) ARCH="arm64";;
-        *) echo "Architecture ${ARCH} is not supported by this installation script"; exit 1;;
+        armv6*|armv7*) ARCH="arm";;
+        aarch64|arm64) ARCH="arm64";;
+        *) echo "Architecture ${ARCH} is not supported by this installation script" >&2; exit 1;;
     esac
     echo "ARCH = $ARCH"
 }
 
 initOS() {
     OS=$(uname | tr '[:upper:]' '[:lower:]')
-    OS_CYGWIN=0
     case "$OS" in
         darwin) OS='darwin';;
         linux) OS='linux';;
         freebsd) OS='freebsd';;
-        mingw*) OS='windows';;
-        msys*) OS='windows';;
-	cygwin*)
-	    OS='windows'
-	    OS_CYGWIN=1
-	    ;;
-        *) echo "OS ${OS} is not supported by this installation script"; exit 1;;
+        mingw*|msys*|cygwin*) OS='windows';;
+        *) echo "OS ${OS} is not supported by this installation script" >&2; exit 1;;
     esac
     echo "OS = $OS"
 }
@@ -114,33 +179,33 @@ initArch
 initOS
 
 # assemble expected release artifact name
-if [ "${OS}" != "linux" ] && { [ "${ARCH}" = "ppc64" ] || [ "${ARCH}" = "ppc64le" ];}; then
+if [ "${OS}" != "linux" ] && { [ "${ARCH}" = "ppc64" ] || [ "${ARCH}" = "ppc64le" ]; }; then
     # ppc64 and ppc64le are only supported on Linux.
-    echo "${OS}-${ARCH} is not supported by this installation script"
-else
-    BINARY="ioctl-${OS}-${ARCH}"
+    echo "${OS}-${ARCH} is not supported by this installation script" >&2
+    exit 1
 fi
+BINARY="ioctl-${OS}-${ARCH}"
 
-if [ "${OS}" = "darwin" ];then
-    if test -x "$(command -v brew)"; then
-        if [ "$1" = "unstable" ]; then
-            if [ `command -v ioctl-unstable` ]; then
-                $BREW_UNSTABLE_REINSTALL_CMD
+if [ "${OS}" = "darwin" ]; then
+    if command -v brew >/dev/null 2>&1; then
+        if [ "$CHANNEL" = "unstable" ]; then
+            if command -v ioctl-unstable >/dev/null 2>&1; then
+                brew reinstall ioctl-unstable
             else
-                $BREW_UNSTABLE_TAP_CMD && $BREW_UNSTABLE_INSTALL_CMD
+                brew tap iotexproject/ioctl-unstable && brew install iotexproject/ioctl-unstable/ioctl-unstable
             fi
-            echo "Command-line tools is installed to `command -v ioctl-unstable`"
+            echo "Command-line tools is installed to $(command -v ioctl-unstable)"
         else
-            if [ `command -v ioctl` ]; then
-                $BREW_UPDATE_CMD && $BREW_REINSTALL_CMD
+            if command -v ioctl >/dev/null 2>&1; then
+                brew update && brew reinstall ioctl
             else
-                $BREW_UPDATE_CMD && $BREW_INSTALL_CMD
+                brew update && brew install ioctl
             fi
-            echo "Command-line tools is installed to `command -v ioctl`"
+            echo "Command-line tools is installed to $(command -v ioctl)"
         fi
         exit 0
     else
-        echo "None command 'brew' is available to perform installed."
+        echo "No command 'brew' is available to perform install." >&2
         exit 1
     fi
 fi
@@ -150,23 +215,23 @@ if [ "$OS" = "windows" ]; then
     BINARY="$BINARY.exe"
 fi
 
-if [ -z "$CLI_RELEASE_TAG" ]; then
-    downloadJSON LATEST_RELEASE "$RELEASES_URL/latest"
-    CLI_RELEASE_TAG=$(echo "${LATEST_RELEASE}" | tr -s '\n' ' ' | sed 's/.*"tag_name":"//' | sed 's/".*//' )
-fi
-
-if [ "$1" = "unstable" ]; then
+if [ "$CHANNEL" = "unstable" ]; then
     BINARY_URL="$S3URL/$BINARY"
-
 else
+    if [ -z "$CLI_RELEASE_TAG" ]; then
+        LATEST_RELEASE=$(fetchJSON "$RELEASES_URL/latest")
+        CLI_RELEASE_TAG=$(extractTagName "$LATEST_RELEASE")
+    fi
+    validateTag "$CLI_RELEASE_TAG"
     # fetch the real release data to make sure it exists before we attempt a download
-    downloadJSON RELEASE_DATA "$RELEASES_URL/tag/$CLI_RELEASE_TAG"
+    fetchJSON "$RELEASES_URL/tag/$CLI_RELEASE_TAG" >/dev/null
     BINARY_URL="$RELEASES_URL/download/$CLI_RELEASE_TAG/$BINARY"
 fi
 
 DOWNLOAD_FILE=$(mktemp)
 
 downloadFile "$BINARY_URL" "$DOWNLOAD_FILE"
+verifyDownload "$DOWNLOAD_FILE"
 
 echo "Setting executable permissions."
 chmod +x "$DOWNLOAD_FILE"
@@ -181,3 +246,4 @@ else
     echo "Moving executable to $INSTALL_DIRECTORY/$INSTALL_NAME"
     sudo mv "$DOWNLOAD_FILE" "$INSTALL_DIRECTORY/$INSTALL_NAME"
 fi
+DOWNLOAD_FILE=""

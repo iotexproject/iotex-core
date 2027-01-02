@@ -70,7 +70,7 @@ func approveProjectDevice(projectID uint64, devices string) (string, error) {
 		deviceAddress = append(deviceAddress, common.BytesToAddress(addr.Bytes()))
 	}
 
-	caller, err := NewContractCaller(projectDeviceABI, projectDeviceAddress)
+	caller, err := NewContractCaller(projectDeviceABI, config.ReadConfig.WsProjectDevicesContract)
 	if err != nil {
 		return "", errors.Wrap(err, "failed to create contract caller")
 	}

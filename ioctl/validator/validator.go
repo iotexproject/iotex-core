@@ -59,6 +59,9 @@ func ValidatePositiveNumber(number int64) error {
 
 // ValidateStakeDuration validates stake duration for native staking
 func ValidateStakeDuration(stakeDuration *big.Int) error {
+	if stakeDuration == nil || !stakeDuration.IsInt64() {
+		return ErrInvalidStakeDuration
+	}
 	stakeDurationInt := stakeDuration.Int64()
 	if stakeDurationInt%7 != 0 || stakeDurationInt < 0 || stakeDurationInt > 1050 {
 		return ErrInvalidStakeDuration

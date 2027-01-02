@@ -82,7 +82,7 @@ func init() {
 }
 
 func getAttribute(projectID *big.Int, key string) (any, error) {
-	caller, err := NewContractCaller(projectStoreABI, projectStoreAddress)
+	caller, err := NewContractCaller(projectStoreABI, config.ReadConfig.WsProjectStoreContract)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to create contract caller")
 	}
@@ -109,7 +109,7 @@ func getAttribute(projectID *big.Int, key string) (any, error) {
 }
 
 func setAttribute(projectID *big.Int, key, val string) (any, error) {
-	caller, err := NewContractCaller(projectStoreABI, projectStoreAddress)
+	caller, err := NewContractCaller(projectStoreABI, config.ReadConfig.WsProjectStoreContract)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to create contract caller")
 	}

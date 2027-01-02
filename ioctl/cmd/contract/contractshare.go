@@ -6,6 +6,9 @@
 package contract
 
 import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
 	"flag"
 	"fmt"
 	"log"
@@ -13,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -22,10 +26,16 @@ import (
 	"github.com/iotexproject/iotex-core/v2/ioctl/output"
 )
 
+const (
+	_maxContractShareFrameBytes = 16 << 20 // 16 MiB
+	_sessionTokenBytes          = 32
+)
+
 var (
-	_iotexIDE  string
-	_fileList  []string
-	_givenPath string
+	_iotexIDE             string
+	_allowUnauthenticated bool
+	_fileList             []string
+	_givenPath            string
 
 	_addr = flag.String("_addr", "localhost:65520", "http service _address")
 
@@ -51,6 +61,10 @@ var (
 		config.English: "set your IoTeX IDE url instance",
 		config.Chinese: "设置自定义IoTeX IDE Url",
 	}
+	_flagAllowUnauthenticatedUsage = map[config.Language]string{
+		config.English: "allow unauthenticated local WebSocket connections (unsafe; for legacy IDE clients that cannot send a session token)",
+		config.Chinese: "允许未认证的本地WebSocket连接(不安全；仅用于无法发送会话令牌的旧版IDE客户端)",
+	}
 )
 
 // _contractShareCmd represents the contract share command
@@ -67,6 +81,7 @@ var _contractShareCmd = &cobra.Command{
 
 func init() {
 	_contractShareCmd.Flags().StringVar(&_iotexIDE, "iotex-ide", "https://ide.iotex.io", config.TranslateInLang(_flagIoTexIDEUrlUsage, config.UILanguage))
+	_contractShareCmd.Flags().BoolVar(&_allowUnauthenticated, "allow-unauthenticated", false, config.TranslateInLang(_flagAllowUnauthenticatedUsage, config.UILanguage))
 }
 
 type requestMessage struct {
@@ -129,17 +144,265 @@ func isExist(path string) bool {
 	return true
 }
 
-func rename(oldPath string, newPath string, c chan bool) {
-	if !isExist(oldPath) {
-		c <- false
-		return
+func renameSync(oldPath, newPath string) (bool, error) {
+	fi, err := os.Lstat(oldPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("refusing to rename symbolic link %q", oldPath)
 	}
 	if err := os.Rename(oldPath, newPath); err != nil {
 		log.Println("Rename file failed: ", err)
+		return false, nil
+	}
+	return true, nil
+}
+
+func rename(oldPath string, newPath string, c chan bool) {
+	ok, err := renameSync(oldPath, newPath)
+	if err != nil {
+		log.Println("Rename file rejected: ", err)
 		c <- false
 		return
 	}
-	c <- true
+	c <- ok
+}
+
+func generateSessionToken() (string, error) {
+	b := make([]byte, _sessionTokenBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func validateSessionToken(r *http.Request, expected string) bool {
+	if expected == "" {
+		return false
+	}
+	provided := r.URL.Query().Get("token")
+	if provided == "" {
+		provided = r.Header.Get("X-IoTeX-Token")
+	}
+	if provided == "" {
+		if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+			provided = strings.TrimPrefix(auth, "Bearer ")
+		}
+	}
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) == 1
+}
+
+type shareHandler struct {
+	baseDir              string
+	token                string
+	allowUnauthenticated bool
+	fileList             []string
+	fsMu                 sync.Mutex
+}
+
+func newShareHandler(baseDir, token string, fileList []string, allowUnauthenticated bool) *shareHandler {
+	return &shareHandler{
+		baseDir:              baseDir,
+		token:                token,
+		allowUnauthenticated: allowUnauthenticated,
+		fileList:             fileList,
+	}
+}
+
+func (h *shareHandler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
+	if !h.allowUnauthenticated && !validateSessionToken(request, h.token) {
+		http.Error(writer, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+	conn, err := _upgrade.Upgrade(writer, request, nil)
+	if err != nil {
+		log.Println("websocket error:", err)
+		return
+	}
+	defer conn.Close()
+	conn.SetReadLimit(_maxContractShareFrameBytes)
+
+	for {
+		var req requestMessage
+		var response responseMessage
+
+		if err := conn.ReadJSON(&req); err != nil {
+			log.Println("read json error: ", err)
+			return
+		}
+		response.ID = req.ID
+		response.Action = "response"
+		response.Key = req.Key
+
+		switch req.Key {
+		case "handshake":
+			response.Payload = nil
+			if err := conn.WriteJSON(&response); err != nil {
+				log.Println("send handshake response", err)
+			}
+		case "list":
+			h.handleList(conn, response)
+		case "get":
+			h.handleGet(conn, req.Payload, response)
+		case "rename":
+			h.handleRename(conn, req.Payload, response)
+		case "set":
+			h.handleSet(conn, req.Payload, response)
+		default:
+			log.Printf("Don't support this IDE yet. Can not handle websocket method: %s\n", easpcapeString(req.Key))
+		}
+	}
+}
+
+func (h *shareHandler) handleList(conn *websocket.Conn, response responseMessage) {
+	h.fsMu.Lock()
+	payload := make(map[string]bool)
+	for _, ele := range h.fileList {
+		safePath, err := safeJoinPath(h.baseDir, ele)
+		if err != nil {
+			continue
+		}
+		payload[ele] = isReadOnly(safePath)
+	}
+	h.fsMu.Unlock()
+
+	response.Payload = payload
+	if err := conn.WriteJSON(&response); err != nil {
+		log.Println("send list response", err)
+	}
+}
+
+func (h *shareHandler) handleGet(conn *websocket.Conn, rawPayload []interface{}, response responseMessage) {
+	getPayload, ok := extractPayloadMap(rawPayload)
+	if !ok {
+		log.Println("invalid get payload")
+		sendErrorResponse(conn, response, "invalid get payload")
+		return
+	}
+	rawPath, ok := extractStringField(getPayload, "path")
+	if !ok {
+		log.Println("invalid get payload path")
+		sendErrorResponse(conn, response, "invalid get payload path")
+		return
+	}
+
+	h.fsMu.Lock()
+	getPayloadPath, err := safeJoinPath(h.baseDir, rawPath)
+	var upload []byte
+	var readOnly bool
+	if err == nil {
+		upload, err = os.ReadFile(filepath.Clean(getPayloadPath))
+		if err == nil {
+			readOnly = isReadOnly(getPayloadPath)
+		}
+	}
+	h.fsMu.Unlock()
+
+	if err != nil {
+		log.Println("get file failed: ", err)
+		sendErrorResponse(conn, response, err.Error())
+		return
+	}
+	response.Payload = map[string]interface{}{
+		"content":  string(upload),
+		"readonly": readOnly,
+	}
+	if err := conn.WriteJSON(&response); err != nil {
+		log.Println("send get response: ", err)
+		return
+	}
+	log.Printf("share: %s\n", easpcapeString(getPayloadPath))
+}
+
+func (h *shareHandler) handleRename(conn *websocket.Conn, rawPayload []interface{}, response responseMessage) {
+	renamePayload, ok := extractPayloadMap(rawPayload)
+	if !ok {
+		log.Println("invalid rename payload")
+		sendErrorResponse(conn, response, "invalid rename payload")
+		return
+	}
+	rawOldPath, ok := extractStringField(renamePayload, "oldPath")
+	if !ok {
+		log.Println("invalid rename oldPath")
+		sendErrorResponse(conn, response, "invalid rename oldPath")
+		return
+	}
+	rawNewPath, ok := extractStringField(renamePayload, "newPath")
+	if !ok {
+		log.Println("invalid rename newPath")
+		sendErrorResponse(conn, response, "invalid rename newPath")
+		return
+	}
+
+	h.fsMu.Lock()
+	oldRenamePath, err := safeJoinParentPath(h.baseDir, rawOldPath)
+	var newRenamePath string
+	var renamed bool
+	if err == nil {
+		newRenamePath, err = safeJoinRenameDestPath(h.baseDir, rawNewPath)
+	}
+	if err == nil {
+		renamed, err = renameSync(oldRenamePath, newRenamePath)
+	}
+	h.fsMu.Unlock()
+
+	if err != nil {
+		log.Println("rename rejected: ", err)
+		sendErrorResponse(conn, response, err.Error())
+		return
+	}
+	response.Payload = renamed
+	if err := conn.WriteJSON(&response); err != nil {
+		log.Println("send rename response: ", err)
+		return
+	}
+	log.Printf("rename: %s to %s\n", easpcapeString(oldRenamePath), easpcapeString(newRenamePath))
+}
+
+func (h *shareHandler) handleSet(conn *websocket.Conn, rawPayload []interface{}, response responseMessage) {
+	setPayload, ok := extractPayloadMap(rawPayload)
+	if !ok {
+		log.Println("invalid set payload")
+		sendErrorResponse(conn, response, "invalid set payload")
+		return
+	}
+	content, ok := extractStringField(setPayload, "content")
+	if !ok {
+		log.Println("invalid set content")
+		sendErrorResponse(conn, response, "invalid set content")
+		return
+	}
+	rawSetPath, ok := extractStringField(setPayload, "path")
+	if !ok {
+		log.Println("invalid set path")
+		sendErrorResponse(conn, response, "invalid set path")
+		return
+	}
+
+	h.fsMu.Lock()
+	setPath, err := safeJoinPath(h.baseDir, rawSetPath)
+	if err == nil {
+		err = os.MkdirAll(filepath.Dir(setPath), 0750)
+	}
+	if err == nil {
+		err = os.WriteFile(setPath, []byte(content), 0600)
+	}
+	h.fsMu.Unlock()
+
+	if err != nil {
+		log.Println("set file failed: ", err)
+		sendErrorResponse(conn, response, err.Error())
+		return
+	}
+	if err := conn.WriteJSON(&response); err != nil {
+		log.Println("send set response: ", err)
+		return
+	}
+	log.Printf("set: %s\n", easpcapeString(setPath))
 }
 
 func extractPayloadMap(payload []interface{}) (map[string]interface{}, bool) {
@@ -182,18 +445,21 @@ func share(args []string) error {
 		return output.NewError(output.ReadFileError, "failed to get absolute base directory", err)
 	}
 	_givenPath = resolvedBase
+	_fileList = nil
 
 	if err := filepath.Walk(_givenPath, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
-		if !isDir(path) {
+		if path != _givenPath && info.IsDir() && strings.HasPrefix(info.Name(), ".") {
+			return filepath.SkipDir
+		}
+		if !info.IsDir() {
 			relPath, err := filepath.Rel(_givenPath, path)
 			if err != nil {
 				return err
 			}
-
-			if !strings.HasPrefix(relPath, ".") {
+			if !hasDotComponent(relPath) {
 				_fileList = append(_fileList, relPath)
 			}
 		}
@@ -202,169 +468,21 @@ func share(args []string) error {
 		return output.NewError(output.ReadFileError, "failed to walk directory", err)
 	}
 
-	log.Printf("Listening on 127.0.0.1:65520, Please open your IDE ( %s ) to connect to local files", _iotexIDE)
+	var sessionToken string
+	if _allowUnauthenticated {
+		log.Printf("WARNING: --allow-unauthenticated is enabled; any local client or page matching Origin %s can read, write, and rename files under %s without a session token", _iotexIDE, _givenPath)
+		log.Printf("Listening on %s (authentication disabled), Please open your IDE ( %s ) to connect to local files", *_addr, _iotexIDE)
+	} else {
+		sessionToken, err = generateSessionToken()
+		if err != nil {
+			return output.NewError(output.CryptoError, "failed to generate session token", err)
+		}
+		log.Printf("Listening on %s (session token: %s). Authenticate with ws://%s/?token=%s, header X-IoTeX-Token: %s, or header Authorization: Bearer %s. Please open your IDE ( %s ) to connect to local files (pass --allow-unauthenticated for legacy IDE clients that cannot send a token).",
+			*_addr, sessionToken, *_addr, sessionToken, sessionToken, sessionToken, _iotexIDE)
+	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(writer http.ResponseWriter, request *http.Request) {
-		conn, err := _upgrade.Upgrade(writer, request, nil)
-		if err != nil {
-			log.Println("websocket error:", err)
-			return
-		}
-		defer conn.Close()
-
-		for {
-			var req requestMessage
-			var response responseMessage
-
-			if err := conn.ReadJSON(&req); err != nil {
-				log.Println("read json error: ", err)
-				return
-			}
-			response.ID = req.ID
-			response.Action = "response"
-			response.Key = req.Key
-
-			switch req.Key {
-			case "handshake":
-				response.Payload = nil
-				if err := conn.WriteJSON(&response); err != nil {
-					log.Println("send handshake response", err)
-				}
-			case "list":
-				payload := make(map[string]bool)
-				for _, ele := range _fileList {
-					safePath, err := safeJoinPath(_givenPath, ele)
-					if err != nil {
-						continue
-					}
-					payload[ele] = isReadOnly(safePath)
-				}
-				response.Payload = payload
-				if err := conn.WriteJSON(&response); err != nil {
-					log.Println("send list response", err)
-				}
-			case "get":
-				payload := map[string]interface{}{}
-				getPayload, ok := extractPayloadMap(req.Payload)
-				if !ok {
-					log.Println("invalid get payload")
-					sendErrorResponse(conn, response, "invalid get payload")
-					break
-				}
-				rawPath, ok := extractStringField(getPayload, "path")
-				if !ok {
-					log.Println("invalid get payload path")
-					sendErrorResponse(conn, response, "invalid get payload path")
-					break
-				}
-				getPayloadPath, err := safeJoinPath(_givenPath, rawPath)
-				if err != nil {
-					log.Println("clean file path failed: ", err)
-					sendErrorResponse(conn, response, err.Error())
-					break
-				}
-				upload, err := os.ReadFile(filepath.Clean(getPayloadPath))
-				if err != nil {
-					log.Println("read file failed: ", err)
-					sendErrorResponse(conn, response, err.Error())
-					break
-				}
-				payload["content"] = string(upload)
-				payload["readonly"] = isReadOnly(getPayloadPath)
-				response.Payload = payload
-				if err := conn.WriteJSON(&response); err != nil {
-					log.Println("send get response: ", err)
-					break
-				}
-				log.Printf("share: %s\n", easpcapeString(getPayloadPath))
-
-			case "rename":
-				renamePayload, ok := extractPayloadMap(req.Payload)
-				if !ok {
-					log.Println("invalid rename payload")
-					sendErrorResponse(conn, response, "invalid rename payload")
-					break
-				}
-				rawOldPath, ok := extractStringField(renamePayload, "oldPath")
-				if !ok {
-					log.Println("invalid rename oldPath")
-					sendErrorResponse(conn, response, "invalid rename oldPath")
-					break
-				}
-				rawNewPath, ok := extractStringField(renamePayload, "newPath")
-				if !ok {
-					log.Println("invalid rename newPath")
-					sendErrorResponse(conn, response, "invalid rename newPath")
-					break
-				}
-				oldRenamePath, err := safeJoinParentPath(_givenPath, rawOldPath)
-				if err != nil {
-					log.Println("clean file path failed: ", err)
-					sendErrorResponse(conn, response, err.Error())
-					break
-				}
-				newRenamePath, err := safeJoinRenameDestPath(_givenPath, rawNewPath)
-				if err != nil {
-					log.Println("clean file path failed: ", err)
-					sendErrorResponse(conn, response, err.Error())
-					break
-				}
-				c := make(chan bool, 1)
-				go rename(oldRenamePath, newRenamePath, c)
-				response.Payload = <-c
-				if err := conn.WriteJSON(&response); err != nil {
-					log.Println("send get response: ", err)
-					break
-				}
-				log.Printf("rename: %s to %s\n", easpcapeString(oldRenamePath), easpcapeString(newRenamePath))
-
-			case "set":
-				setPayload, ok := extractPayloadMap(req.Payload)
-				if !ok {
-					log.Println("invalid set payload")
-					sendErrorResponse(conn, response, "invalid set payload")
-					break
-				}
-				content, ok := extractStringField(setPayload, "content")
-				if !ok {
-					log.Println("invalid set content")
-					sendErrorResponse(conn, response, "invalid set content")
-					break
-				}
-				rawSetPath, ok := extractStringField(setPayload, "path")
-				if !ok {
-					log.Println("invalid set path")
-					sendErrorResponse(conn, response, "invalid set path")
-					break
-				}
-				setPath, err := safeJoinPath(_givenPath, rawSetPath)
-				if err != nil {
-					log.Println("clean file path failed: ", err)
-					sendErrorResponse(conn, response, err.Error())
-					break
-				}
-				if err := os.MkdirAll(filepath.Dir(setPath), 0750); err != nil {
-					log.Println("mkdir failed: ", err)
-					sendErrorResponse(conn, response, err.Error())
-					break
-				}
-				if err := os.WriteFile(setPath, []byte(content), 0600); err != nil {
-					log.Println("set file failed: ", err)
-					sendErrorResponse(conn, response, err.Error())
-					break
-				}
-				if err := conn.WriteJSON(&response); err != nil {
-					log.Println("send set response: ", err)
-					break
-				}
-				log.Printf("set: %s\n", easpcapeString(setPath))
-
-			default:
-				log.Printf("Don't support this IDE yet. Can not handle websocket method: %s\n", easpcapeString(req.Key))
-			}
-		}
-	})
+	mux.Handle("/", newShareHandler(_givenPath, sessionToken, _fileList, _allowUnauthenticated))
 
 	srv := &http.Server{
 		Addr:              *_addr,
@@ -390,12 +508,36 @@ func cleanPath(path string) (string, error) {
 	return real, nil
 }
 
+func hasDotComponent(rel string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if strings.HasPrefix(seg, ".") {
+			return true
+		}
+	}
+	return false
+}
+
+func rejectDotComponents(rel, userPath string, allowSelf bool) error {
+	if allowSelf && rel == "." {
+		return nil
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(rel), "/") {
+		if strings.HasPrefix(seg, ".") {
+			return fmt.Errorf("path %q accesses disallowed hidden component %q", userPath, seg)
+		}
+	}
+	return nil
+}
+
 // safeJoinPath joins baseDir with a user-supplied relative path, resolving
 // symlinks along both baseDir and the deepest existing ancestor of the target,
-// and rejects any path that escapes baseDir.
+// and rejects any path that escapes baseDir or accesses any dot-prefixed component.
 func safeJoinPath(baseDir, userPath string) (string, error) {
 	rel, err := cleanPath(userPath)
 	if err != nil {
+		return "", err
+	}
+	if err := rejectDotComponents(rel, userPath, false); err != nil {
 		return "", err
 	}
 	absBase, err := filepath.Abs(baseDir)
@@ -420,13 +562,15 @@ func safeJoinPath(baseDir, userPath string) (string, error) {
 	if relToBase == ".." || strings.HasPrefix(relToBase, ".."+string(filepath.Separator)) || filepath.IsAbs(relToBase) {
 		return "", fmt.Errorf("path %q escapes shared directory", userPath)
 	}
+	if err := rejectDotComponents(relToBase, userPath, false); err != nil {
+		return "", err
+	}
 	return resolvedTarget, nil
 }
 
 // safeJoinParentPath joins baseDir with userPath while resolving symlinks ONLY
-// for baseDir and the parent directory of userPath (not the final path element).
-// This is required for rename so renaming a symlink moves the symlink itself
-// rather than its target.
+// for baseDir and the parent directory of userPath (not the final path element),
+// rejecting any path that escapes baseDir or accesses any dot-prefixed component.
 func safeJoinParentPath(baseDir, userPath string) (string, error) {
 	rel, err := cleanPath(userPath)
 	if err != nil {
@@ -434,6 +578,9 @@ func safeJoinParentPath(baseDir, userPath string) (string, error) {
 	}
 	if rel == "" || rel == "." || rel == ".." {
 		return "", fmt.Errorf("invalid path %q", userPath)
+	}
+	if err := rejectDotComponents(rel, userPath, false); err != nil {
+		return "", err
 	}
 	baseName := filepath.Base(rel)
 	if baseName == "" || baseName == "." || baseName == ".." {
@@ -460,6 +607,9 @@ func safeJoinParentPath(baseDir, userPath string) (string, error) {
 	}
 	if relParent == ".." || strings.HasPrefix(relParent, ".."+string(filepath.Separator)) || filepath.IsAbs(relParent) {
 		return "", fmt.Errorf("path %q escapes shared directory", userPath)
+	}
+	if err := rejectDotComponents(relParent, userPath, true); err != nil {
+		return "", err
 	}
 	return filepath.Join(resolvedParent, baseName), nil
 }

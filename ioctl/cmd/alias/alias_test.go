@@ -81,3 +81,43 @@ func testInit(t *testing.T) (string, error) {
 	}
 	return testPathd, nil
 }
+
+func TestAliasImportHardening(t *testing.T) {
+	r := require.New(t)
+	_, err := testInit(t)
+	r.NoError(err)
+
+	origFormat, origForce := _format, _forceImport
+	t.Cleanup(func() {
+		_format = origFormat
+		_forceImport = origForce
+	})
+
+	realAddr := "io1uwnr55vqmhf3xeg5phgurlyl702af6eju542sx"
+	attackerAddr := "io188fptstp82y53l3x0eadfhxg6qmywgny24mgfp"
+	r.NoError(set([]string{"treasury", realAddr}))
+
+	_format = "json"
+	_forceImport = false
+
+	// 2-entry hijack attempt without --force-import must skip both and keep existing alias intact.
+	hijackPayload := `{"aliases":[{"name":"decoy","address":"` + realAddr + `"},{"name":"treasury","address":"` + attackerAddr + `"}]}`
+	r.NoError(aliasImport(nil, []string{hijackPayload}))
+	r.Equal(realAddr, config.ReadConfig.Aliases["treasury"])
+	r.Empty(config.ReadConfig.Aliases["decoy"])
+
+	// Invalid alias or address must be rejected without mutating config.
+	for _, bad := range []string{
+		`{"aliases":[{"name":"","address":"` + attackerAddr + `"}]}`,
+		`{"aliases":[{"name":"` + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + `","address":"` + attackerAddr + `"}]}`,
+		`{"aliases":[{"name":"badaddr","address":"not-an-address"}]}`,
+	} {
+		r.Error(aliasImport(nil, []string{bad}), bad)
+	}
+	r.Equal(realAddr, config.ReadConfig.Aliases["treasury"])
+
+	// With --force-import, valid override succeeds.
+	_forceImport = true
+	r.NoError(aliasImport(nil, []string{`{"aliases":[{"name":"treasury","address":"` + attackerAddr + `"}]}`}))
+	r.Equal(attackerAddr, config.ReadConfig.Aliases["treasury"])
+}

@@ -8,6 +8,7 @@ package hdwallet
 import (
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -190,4 +191,53 @@ func TestDeriveKeyWalletFormats(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+}
+
+func TestHdwalletImportDoesNotEchoMnemonic(t *testing.T) {
+	r := require.New(t)
+	mnemonic := "lake stove quarter shove dry matrix hire split wide attract argue core"
+	password := "s3cretPass!"
+
+	origFile := _hdWalletConfigFile
+	origReadSecret := _readSecret
+	origStdout := os.Stdout
+	t.Cleanup(func() {
+		_hdWalletConfigFile = origFile
+		_readSecret = origReadSecret
+		os.Stdout = origStdout
+	})
+
+	_hdWalletConfigFile = filepath.Join(t.TempDir(), "hdwallet")
+
+	inputs := []string{mnemonic, password, password}
+	idx := 0
+	_readSecret = func() (string, error) {
+		if idx >= len(inputs) {
+			return "", io.EOF
+		}
+		v := inputs[idx]
+		idx++
+		return v, nil
+	}
+
+	outR, outW, err := os.Pipe()
+	r.NoError(err)
+	os.Stdout = outW
+
+	err = hdwalletImport()
+	r.NoError(outW.Close())
+	outBytes, readErr := io.ReadAll(outR)
+	r.NoError(readErr)
+	r.NoError(outR.Close())
+	r.NoError(err)
+
+	r.Equal(len(inputs), idx)
+	r.NotContains(string(outBytes), mnemonic)
+	r.Contains(string(outBytes), "HDWallet imported successfully")
+
+	raw, err := os.ReadFile(_hdWalletConfigFile)
+	r.NoError(err)
+	recovered, _, err := util.DecryptMnemonic(raw, password)
+	r.NoError(err)
+	r.Equal(mnemonic, recovered)
 }

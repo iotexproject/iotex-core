@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/ethereum/go-ethereum/common/compiler"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
@@ -67,4 +68,65 @@ func TestAliasInitAmount(t *testing.T) {
 	// the historical --init-amount spelling keeps working.
 	r.NoError(cmd.Flags().Set("init-amount", "7"))
 	r.Equal("7", _initialAmountFlag.Value().(string))
+}
+
+func TestSelectCompiledContract(t *testing.T) {
+	r := require.New(t)
+	contracts := map[string]*compiler.Contract{
+		"A.sol:Token":   {Code: "0x01"},
+		"B.sol:Token":   {Code: "0x02"},
+		"C.sol:MyToken": {Code: "0x03"},
+		"Solo.sol:Solo": {Code: "0x04"},
+	}
+
+	// Exact file:name match succeeds.
+	name, c, err := selectCompiledContract(contracts, "A.sol:Token")
+	r.NoError(err)
+	r.Equal("A.sol:Token", name)
+	r.Equal("0x01", c.Code)
+
+	// Unambiguous :ContractName match succeeds and does not match partial suffix "MyToken".
+	name, c, err = selectCompiledContract(contracts, "Solo")
+	r.NoError(err)
+	r.Equal("Solo.sol:Solo", name)
+	r.Equal("0x04", c.Code)
+
+	// Ambiguous contract name across files is deterministically rejected.
+	_, _, err = selectCompiledContract(contracts, "Token")
+	r.Error(err)
+	r.Contains(err.Error(), "A.sol:Token, B.sol:Token")
+
+	// Partial suffix ("MyToken" should not match "oken").
+	_, _, err = selectCompiledContract(contracts, "oken")
+	r.Error(err)
+}
+
+func TestPackConstructorArguments(t *testing.T) {
+	r := require.New(t)
+	ctorWithInputs := []map[string]interface{}{
+		{
+			"type": "constructor",
+			"inputs": []map[string]interface{}{
+				{"name": "supply", "type": "uint256"},
+			},
+		},
+	}
+	ctorNoInputs := []map[string]interface{}{
+		{"type": "constructor", "inputs": []map[string]interface{}{}},
+	}
+
+	// Missing --with-arguments when constructor requires inputs must error.
+	_, err := packConstructorArguments(ctorWithInputs, "")
+	r.Error(err)
+	r.Contains(err.Error(), "constructor requires 1 argument")
+
+	// Supplying arguments packs cleanly.
+	packed, err := packConstructorArguments(ctorWithInputs, `{"supply":"100"}`)
+	r.NoError(err)
+	r.Len(packed, 32)
+
+	// No-arg constructor with empty arguments succeeds.
+	packed, err = packConstructorArguments(ctorNoInputs, "")
+	r.NoError(err)
+	r.Empty(packed)
 }

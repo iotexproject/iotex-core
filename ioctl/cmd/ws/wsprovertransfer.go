@@ -51,7 +51,7 @@ func init() {
 }
 
 func transfer(proverID *big.Int, operator common.Address) (any, error) {
-	caller, err := NewContractCaller(proverStoreABI, proverStoreAddress)
+	caller, err := NewContractCaller(proverStoreABI, config.ReadConfig.WsProverStoreContract)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to create contract caller")
 	}

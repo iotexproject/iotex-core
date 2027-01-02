@@ -53,7 +53,7 @@ func xrc20Transfer(args []string) error {
 	if err != nil {
 		return output.NewError(output.AddressError, "failed to get contract address", err)
 	}
-	amount, err := parseAmount(contract, args[1])
+	amount, decimals, err := parseAmount(contract, args[1])
 	if err != nil {
 		return output.NewError(0, "failed to parse amount", err)
 	}
@@ -61,5 +61,6 @@ func xrc20Transfer(args []string) error {
 	if err != nil {
 		return output.NewError(output.ConvertError, "cannot generate bytecode from given command", err)
 	}
-	return Execute(contract.String(), big.NewInt(0), bytecode)
+	note := formatXrc20ConfirmNote("transfer", contract, args[1], decimals, amount)
+	return executeWithConfirmNote(contract.String(), big.NewInt(0), bytecode, note)
 }

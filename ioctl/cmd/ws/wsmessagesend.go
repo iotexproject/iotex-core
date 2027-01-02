@@ -3,9 +3,7 @@ package ws
 import (
 	"bytes"
 	"encoding/json"
-	"io"
 	"net/http"
-	"net/url"
 
 	"github.com/pkg/errors"
 	"github.com/spf13/cobra"
@@ -82,21 +80,21 @@ func sendMessage(projectID uint64, projectVersion string, data string, tok strin
 		return "", errors.Wrap(err, "failed to build call message")
 	}
 
-	u := &url.URL{
-		Scheme: "http",
-		Host:   config.ReadConfig.WsEndpoint,
-		Path:   "/message",
+	targetURL, err := buildWsMessageURL(config.ReadConfig.WsEndpoint, "/message", tok != "")
+	if err != nil {
+		return "", err
 	}
-	req, err := http.NewRequest(http.MethodPost, u.String(), bytes.NewReader(reqbody))
+	req, err := http.NewRequest(http.MethodPost, targetURL, bytes.NewReader(reqbody))
 	if err != nil {
 		return "", errors.Wrap(err, "failed to new http request")
 	}
+	req.Header.Set("Content-Type", "application/json")
 
 	if tok != "" {
 		req.Header.Set("Authorization", tok)
 	}
 
-	rsp, err := http.DefaultClient.Do(req)
+	rsp, err := wsHTTPClient(tok != "").Do(req)
 	if err != nil {
 		return "", errors.Wrap(err, "call w3bsteam failed")
 	}
@@ -106,7 +104,7 @@ func sendMessage(projectID uint64, projectVersion string, data string, tok strin
 		return "", errors.Errorf("call w3bsteam failed: %s", rsp.Status)
 	}
 
-	rspbody, err := io.ReadAll(rsp.Body)
+	rspbody, err := readBoundedWsBody(rsp.Body)
 	if err != nil {
 		return "", errors.Wrap(err, "failed to read responded content")
 	}

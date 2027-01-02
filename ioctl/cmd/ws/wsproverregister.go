@@ -34,7 +34,7 @@ func init() {
 }
 
 func registerProver() (any, error) {
-	caller, err := NewContractCaller(fleetManagementABI, fleetManagementAddress)
+	caller, err := NewContractCaller(fleetManagementABI, config.ReadConfig.WsFleetManagementContract)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to create contract caller")
 	}

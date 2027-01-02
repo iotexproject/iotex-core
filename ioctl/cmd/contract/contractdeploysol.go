@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
+	"github.com/ethereum/go-ethereum/common/compiler"
 	"github.com/spf13/cobra"
 
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/action"
@@ -72,19 +74,9 @@ func contractDeploySol(args []string) error {
 		return output.NewError(0, "failed to compile", err)
 	}
 
-	for name := range contracts {
-		if strings.HasSuffix(name, contractName) {
-			if contractName != args[0] {
-				return output.NewError(output.CompilerError,
-					fmt.Sprintf("there are more than one %s contract", args[0]), nil)
-			}
-			contractName = name
-		}
-	}
-
-	contract, ok := contracts[contractName]
-	if !ok {
-		return output.NewError(output.CompilerError, fmt.Sprintf("failed to find out contract %s", contractName), nil)
+	_, contract, err := selectCompiledContract(contracts, contractName)
+	if err != nil {
+		return err
 	}
 
 	bytecode, err := decodeBytecode(contract.Code)
@@ -92,25 +84,11 @@ func contractDeploySol(args []string) error {
 		return output.NewError(output.ConvertError, "failed to decode bytecode", err)
 	}
 
-	if flag.WithArgumentsFlag.Value().(string) != "" {
-		abiByte, err := json.Marshal(contract.Info.AbiDefinition)
-		if err != nil {
-			return output.NewError(output.SerializationError, "failed to marshal abi", err)
-		}
-
-		abi, err := parseAbi(abiByte)
-		if err != nil {
-			return err
-		}
-
-		// Constructor's method name is "" (empty string)
-		packedArg, err := packArguments(abi, "", flag.WithArgumentsFlag.Value().(string))
-		if err != nil {
-			return output.NewError(output.ConvertError, "failed to pack given arguments", err)
-		}
-
-		bytecode = append(bytecode, packedArg...)
+	packedArg, err := packConstructorArguments(contract.Info.AbiDefinition, flag.WithArgumentsFlag.Value().(string))
+	if err != nil {
+		return err
 	}
+	bytecode = append(bytecode, packedArg...)
 
 	amount, err := util.StringToRau(_initialAmountFlag.Value().(string), util.IotxDecimalNum)
 	if err != nil {
@@ -118,6 +96,55 @@ func contractDeploySol(args []string) error {
 	}
 
 	return action.Execute("", amount, bytecode)
+}
+
+func selectCompiledContract(contracts map[string]*compiler.Contract, target string) (string, *compiler.Contract, error) {
+	names := make([]string, 0, len(contracts))
+	for name := range contracts {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var matches []string
+	for _, name := range names {
+		if name == target || strings.HasSuffix(name, ":"+target) {
+			matches = append(matches, name)
+		}
+	}
+	if len(matches) == 0 {
+		return "", nil, output.NewError(output.CompilerError, fmt.Sprintf("failed to find out contract %s", target), nil)
+	}
+	if len(matches) > 1 {
+		return "", nil, output.NewError(output.CompilerError,
+			fmt.Sprintf("there are more than one %s contract: %s", target, strings.Join(matches, ", ")), nil)
+	}
+	return matches[0], contracts[matches[0]], nil
+}
+
+func packConstructorArguments(abiDef interface{}, rawArgs string) ([]byte, error) {
+	if abiDef == nil && rawArgs == "" {
+		return nil, nil
+	}
+	abiByte, err := json.Marshal(abiDef)
+	if err != nil {
+		return nil, output.NewError(output.SerializationError, "failed to marshal abi", err)
+	}
+	parsedAbi, err := parseAbi(abiByte)
+	if err != nil {
+		return nil, err
+	}
+	if rawArgs == "" {
+		if len(parsedAbi.Constructor.Inputs) > 0 {
+			return nil, output.NewError(output.InputError,
+				fmt.Sprintf("constructor requires %d argument(s); pass them with --with-arguments", len(parsedAbi.Constructor.Inputs)), nil)
+		}
+		return nil, nil
+	}
+	packedArg, err := packArguments(parsedAbi, "", rawArgs)
+	if err != nil {
+		return nil, output.NewError(output.ConvertError, "failed to pack given arguments", err)
+	}
+	return packedArg, nil
 }
 
 // expandSolSources expands any directory entries in sources into the .sol files

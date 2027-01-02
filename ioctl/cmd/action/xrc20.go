@@ -9,7 +9,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math/big"
-	"strconv"
+	"strings"
 
 	"github.com/iotexproject/iotex-address/address"
 	"github.com/spf13/cobra"
@@ -86,25 +86,53 @@ func init() {
 	}
 }
 
-func parseAmount(contract address.Address, amount string) (*big.Int, error) {
+func parseDecimalsResult(resultHex string) (uint8, error) {
+	clean := strings.TrimSpace(resultHex)
+	clean = strings.TrimPrefix(strings.TrimPrefix(clean, "0x"), "0X")
+	if clean == "" {
+		return 0, nil
+	}
+	raw, err := hex.DecodeString(clean)
+	if err != nil {
+		return 0, output.NewError(output.ConvertError, "failed to decode decimals() result hex", err)
+	}
+	if len(raw) != 32 {
+		return 0, output.NewError(output.ConvertError,
+			fmt.Sprintf("invalid decimals() ABI return length: got %d bytes, want 32", len(raw)), nil)
+	}
+	for _, b := range raw[:31] {
+		if b != 0 {
+			return 0, output.NewError(output.ConvertError, "decimals() value exceeds uint8 range (0-255)", nil)
+		}
+	}
+	return raw[31], nil
+}
+
+func formatXrc20ConfirmNote(actionName string, contract address.Address, humanAmount string, decimals uint8, rawAmount *big.Int) string {
+	return fmt.Sprintf(
+		"XRC20 %s:\n  contract: %s\n  amount: %s\n  resolved decimals: %d\n  raw base units: %s",
+		actionName, contract.String(), humanAmount, decimals, rawAmount.String(),
+	)
+}
+
+func parseAmount(contract address.Address, amount string) (*big.Int, uint8, error) {
 	decimalBytecode, err := hex.DecodeString("313ce567")
 	if err != nil {
-		return nil, output.NewError(output.ConvertError, "failed to decode 313ce567", err)
+		return nil, 0, output.NewError(output.ConvertError, "failed to decode 313ce567", err)
 	}
 	result, err := Read(contract, "0", decimalBytecode)
 	if err != nil {
-		return nil, output.NewError(0, "failed to read contract", err)
+		return nil, 0, output.NewError(0, "failed to read contract", err)
 	}
 
-	var decimal int64
-	if result != "" {
-		decimal, err = strconv.ParseInt(result, 16, 8)
-		if err != nil {
-			return nil, output.NewError(output.ConvertError, "failed to convert string into int64", err)
-		}
-	} else {
-		decimal = int64(0)
+	decimals, err := parseDecimalsResult(result)
+	if err != nil {
+		return nil, 0, err
 	}
 
-	return util.StringToRau(amount, int(decimal))
+	rawAmount, err := util.StringToRau(amount, int(decimals))
+	if err != nil {
+		return nil, 0, err
+	}
+	return rawAmount, decimals, nil
 }

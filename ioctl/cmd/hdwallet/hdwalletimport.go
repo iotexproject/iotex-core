@@ -6,9 +6,7 @@
 package hdwallet
 
 import (
-	"bufio"
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -27,6 +25,7 @@ var (
 		config.English: "import hdwallet using mnemonic",
 		config.Chinese: "通过助记词导入钱包",
 	}
+	_readSecret = util.ReadSecretFromStdin
 )
 
 // _hdwalletImportCmd represents the hdwallet import command
@@ -49,10 +48,9 @@ func hdwalletImport() error {
 
 	output.PrintQuery("Enter 12 mnemonic words you saved, separated by space\n")
 
-	in := bufio.NewReader(os.Stdin)
-	line, err := in.ReadString('\n')
+	line, err := _readSecret()
 	if err != nil {
-		return err
+		return output.NewError(output.InputError, "failed to get mnemonic", err)
 	}
 	mnemonic := strings.TrimSpace(line)
 	if _, err = bip39.MnemonicToByteArray(mnemonic); err != nil {
@@ -60,12 +58,12 @@ func hdwalletImport() error {
 	}
 
 	output.PrintQuery("Set password\n")
-	password, err := util.ReadSecretFromStdin()
+	password, err := _readSecret()
 	if err != nil {
 		return output.NewError(output.InputError, "failed to get password", err)
 	}
 	output.PrintQuery("Enter password again\n")
-	passwordAgain, err := util.ReadSecretFromStdin()
+	passwordAgain, err := _readSecret()
 	if err != nil {
 		return output.NewError(output.InputError, "failed to get password", err)
 	}
@@ -83,8 +81,7 @@ func hdwalletImport() error {
 			fmt.Sprintf("failed to write to config file %s", _hdWalletConfigFile), err)
 	}
 
-	output.PrintResult(fmt.Sprintf("Mnemonic phrase: %s\n"+
-		"It is used to recover your wallet in case you forgot the password. Write them down and store it in a safe place.", mnemonic))
+	output.PrintResult("HDWallet imported successfully. Keep your mnemonic phrase stored in a safe place.")
 
-	return err
+	return nil
 }

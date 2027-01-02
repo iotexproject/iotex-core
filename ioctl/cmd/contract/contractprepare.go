@@ -24,6 +24,12 @@ var (
 	}
 )
 
+var (
+	_prepareAssumeYes  bool
+	_solVersionChecker = util.SolidityVersion
+	_prepareExecCmd    = exec.Command
+)
+
 // ContractPrepareCmd represents the contract prepare command
 var ContractPrepareCmd = &cobra.Command{
 	Use:   "prepare",
@@ -36,11 +42,28 @@ var ContractPrepareCmd = &cobra.Command{
 	},
 }
 
+func init() {
+	ContractPrepareCmd.Flags().BoolVarP(&_prepareAssumeYes, "assume-yes", "y", false,
+		"answer yes for all confirmations")
+}
+
 func prepare() error {
-	_, err := util.SolidityVersion(_solCompiler)
+	_, err := _solVersionChecker(_solCompiler)
 	if err != nil {
-		cmdString := "curl --silent https://raw.githubusercontent.com/iotexproject/iotex-core/master/install-solc.sh | sh"
-		cmd := exec.Command("bash", "-c", cmdString)
+		cmdString := "curl -fsSL https://raw.githubusercontent.com/iotexproject/iotex-core/master/install-solc.sh | sh"
+		if !_prepareAssumeYes {
+			confirmed, confirmErr := output.Confirm(fmt.Sprintf(
+				"This will download and execute an external install script:\n  %s\nPlease confirm your action.\n",
+				cmdString,
+			))
+			if confirmErr != nil {
+				return output.NewError(output.InputError, "use -y flag to skip confirmation", confirmErr)
+			}
+			if !confirmed {
+				return nil
+			}
+		}
+		cmd := _prepareExecCmd("bash", "-c", "set -o pipefail; "+cmdString)
 		output.PrintResult("Preparing solidity compiler ...\n")
 
 		err = cmd.Run()
@@ -48,7 +71,7 @@ func prepare() error {
 			return output.NewError(output.UpdateError, "failed to prepare solc", err)
 		}
 	}
-	solc, err := util.SolidityVersion(_solCompiler)
+	solc, err := _solVersionChecker(_solCompiler)
 	if err != nil {
 		return output.NewError(output.CompilerError, "solidity compiler not ready", err)
 	}

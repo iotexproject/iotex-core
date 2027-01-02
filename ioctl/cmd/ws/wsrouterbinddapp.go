@@ -73,7 +73,7 @@ func bindDapp(projectID uint64, dapp string) (string, error) {
 
 	newAddr := common.BytesToAddress(addr.Bytes())
 
-	caller, err := NewContractCaller(routerABI, routerAddress)
+	caller, err := NewContractCaller(routerABI, config.ReadConfig.WsRouterContract)
 	if err != nil {
 		return "", errors.Wrap(err, "failed to create contract caller")
 	}

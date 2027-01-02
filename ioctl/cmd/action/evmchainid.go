@@ -8,14 +8,22 @@ package action
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/iotexproject/iotex-core/v2/ioctl/config"
 	"github.com/iotexproject/iotex-core/v2/ioctl/output"
+	"github.com/iotexproject/iotex-core/v2/ioctl/util"
+)
+
+const (
+	_maxEthChainIDResponseBytes = 1 << 20 // 1 MiB
+	_maxEthChainIDRedirects     = 5
 )
 
 // The EVM chain id (a.k.a. evmNetworkID) is required to sign an eth-style tx and
@@ -62,6 +70,9 @@ func resolveEVMChainIDWithSource(iotexChainID uint32, fetchFromNode func() (uint
 	}
 	if fetchFromNode != nil {
 		if v, err := fetchFromNode(); err == nil && v != 0 {
+			if err := checkEVMChainIDMismatch(iotexChainID, v); err != nil {
+				return 0, "", err
+			}
 			return v, evmChainIDSourceRPC, nil
 		}
 	}
@@ -72,14 +83,15 @@ func resolveEVMChainIDWithSource(iotexChainID uint32, fetchFromNode func() (uint
 		fmt.Sprintf("could not determine EVM chain id for iotex chain id %d; set --evm-chain-id explicitly", iotexChainID), nil)
 }
 
-// checkEVMChainIDMismatch returns a warning if iotexChainID is a known IoTeX
+// checkEVMChainIDMismatch returns an error if iotexChainID is a known IoTeX
 // network whose expected EVM chain ID differs from evmChainID.
-func checkEVMChainIDMismatch(iotexChainID uint32, evmChainID uint64) string {
+func checkEVMChainIDMismatch(iotexChainID uint32, evmChainID uint64) error {
 	if expected, ok := _evmChainIDFallback[iotexChainID]; ok && expected != evmChainID {
-		return fmt.Sprintf("WARNING: resolved EVM chain ID %d does not match expected %d for IoTeX chain ID %d",
-			evmChainID, expected, iotexChainID)
+		return output.NewError(output.ValidationError,
+			fmt.Sprintf("resolved EVM chain ID %d does not match expected %d for IoTeX chain ID %d (pass --evm-chain-id to override)",
+				evmChainID, expected, iotexChainID), nil)
 	}
-	return ""
+	return nil
 }
 
 // nodeEVMChainID queries the configured node's Web3 JSON-RPC eth_chainId and
@@ -124,17 +136,48 @@ func deriveWeb3Endpoint(grpcEndpoint string, secure bool) string {
 	return fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(host, strconv.Itoa(_web3Port)))
 }
 
+// validateEthChainIDRedirect validates redirect targets when querying eth_chainId.
+func validateEthChainIDRedirect(target string, allowHTTP bool) error {
+	u, err := url.Parse(target)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("invalid redirect URL %q", target)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		if allowHTTP || config.Insecure || util.IsLoopbackHost(u.Hostname()) {
+			return nil
+		}
+		return fmt.Errorf("refusing non-HTTPS redirect to %s", u.Host)
+	default:
+		return fmt.Errorf("unsupported redirect scheme %q", u.Scheme)
+	}
+}
+
 // fetchEthChainID calls eth_chainId on a Web3 JSON-RPC endpoint and parses the
 // hex-encoded result into a uint64.
-func fetchEthChainID(url string) (uint64, error) {
+func fetchEthChainID(rawURL string) (uint64, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Host == "" {
+		return 0, fmt.Errorf("invalid web3 endpoint URL %q", rawURL)
+	}
+	initialScheme := strings.ToLower(parsed.Scheme)
+	if initialScheme != "https" && initialScheme != "http" {
+		return 0, fmt.Errorf("unsupported web3 endpoint scheme %q", parsed.Scheme)
+	}
+	allowHTTP := initialScheme == "http"
+
 	const body = `{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}`
-	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
+	req, err := http.NewRequest(http.MethodPost, rawURL, strings.NewReader(body))
 	if err != nil {
 		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := util.NewHardenedHTTPClient(5*time.Second, _maxEthChainIDRedirects, func(target string) error {
+		return validateEthChainIDRedirect(target, allowHTTP)
+	})
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, err
@@ -150,7 +193,7 @@ func fetchEthChainID(url string) (uint64, error) {
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, _maxEthChainIDResponseBytes)).Decode(&out); err != nil {
 		return 0, err
 	}
 	if out.Error != nil {

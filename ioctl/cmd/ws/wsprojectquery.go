@@ -38,7 +38,7 @@ func init() {
 }
 
 func queryProject(projectID *big.Int) (any, error) {
-	caller, err := NewContractCaller(projectStoreABI, projectStoreAddress)
+	caller, err := NewContractCaller(projectStoreABI, config.ReadConfig.WsProjectStoreContract)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to new contract caller")
 	}

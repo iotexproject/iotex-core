@@ -42,14 +42,12 @@ var (
 
 var (
 	//go:embed contracts/abis/W3bstreamProver.json
-	proverStoreJSON    []byte
-	proverStoreAddress string
-	proverStoreABI     abi.ABI
+	proverStoreJSON []byte
+	proverStoreABI  abi.ABI
 
 	//go:embed contracts/abis/FleetManagement.json
-	fleetManagementJSON    []byte
-	fleetManagementAddress string
-	fleetManagementABI     abi.ABI
+	fleetManagementJSON []byte
+	fleetManagementABI  abi.ABI
 )
 
 const (
@@ -80,12 +78,10 @@ func init() {
 	if err != nil {
 		panic(err)
 	}
-	proverStoreAddress = config.ReadConfig.WsProverStoreContract
 	fleetManagementABI, err = abi.JSON(bytes.NewReader(fleetManagementJSON))
 	if err != nil {
 		panic(err)
 	}
-	fleetManagementAddress = config.ReadConfig.WsFleetManagementContract
 
 	WsCmd.AddCommand(wsProverCmd)
 }

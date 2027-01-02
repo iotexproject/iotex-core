@@ -60,7 +60,7 @@ func init() {
 }
 
 func project() error {
-	ioioIDStore, err := address.FromHex(ioIDStore)
+	ioioIDStore, err := parseIoAddress(ioIDStore)
 	if err != nil {
 		return output.NewError(output.AddressError, "failed to convert ioIDStore address", err)
 	}
@@ -69,8 +69,15 @@ func project() error {
 	if err != nil {
 		return output.NewError(output.ConvertError, "failed to read project", err)
 	}
+	projectEthAddr, err := unpackAddressResult(projectAddr)
+	if err != nil {
+		return output.NewError(output.ConvertError, "failed to parse project address", err)
+	}
 
-	ioProjectAddr, _ := address.FromHex(projectAddr[0].(address.Address).String())
+	ioProjectAddr, err := address.FromBytes(projectEthAddr.Bytes())
+	if err != nil {
+		return output.NewError(output.AddressError, "failed to convert project address", err)
+	}
 	name, err := readContract(ioProjectAddr, projectABI, "name", "0", new(big.Int).SetUint64(projectId))
 	if err != nil {
 		return output.NewError(output.ConvertError, "failed to read project name", err)
@@ -79,10 +86,18 @@ func project() error {
 	if err != nil {
 		return output.NewError(output.ConvertError, "failed to read project owner", err)
 	}
+	ownerEthAddr, err := unpackAddressResult(owner)
+	if err != nil {
+		return output.NewError(output.ConvertError, "failed to parse project owner address", err)
+	}
 
 	deviceContractAddr, err := readContract(ioioIDStore, ioIDStoreABI, "projectDeviceContract", "0", new(big.Int).SetUint64(projectId))
 	if err != nil {
 		return output.NewError(output.ConvertError, "failed to read project device contract", err)
+	}
+	deviceEthAddr, err := unpackAddressResult(deviceContractAddr)
+	if err != nil {
+		return output.NewError(output.ConvertError, "failed to parse project device contract address", err)
 	}
 	projectAppliedAmount, err := readContract(ioioIDStore, ioIDStoreABI, "projectAppliedAmount", "0", new(big.Int).SetUint64(projectId))
 	if err != nil {
@@ -91,6 +106,21 @@ func project() error {
 	projectActivedAmount, err := readContract(ioioIDStore, ioIDStoreABI, "projectActivedAmount", "0", new(big.Int).SetUint64(projectId))
 	if err != nil {
 		return output.NewError(output.ConvertError, "failed to read project actived amount", err)
+	}
+	if len(name) == 0 || len(projectAppliedAmount) == 0 || len(projectActivedAmount) == 0 {
+		return output.NewError(output.ConvertError, "incomplete project detail response", nil)
+	}
+	nameStr, ok := name[0].(string)
+	if !ok {
+		return output.NewError(output.ConvertError, "unexpected project name type", nil)
+	}
+	applied, ok := projectAppliedAmount[0].(*big.Int)
+	if !ok {
+		return output.NewError(output.ConvertError, "unexpected applied amount type", nil)
+	}
+	actived, ok := projectActivedAmount[0].(*big.Int)
+	if !ok {
+		return output.NewError(output.ConvertError, "unexpected actived amount type", nil)
 	}
 
 	fmt.Printf(`Project #%d detail:
@@ -104,12 +134,12 @@ func project() error {
 }
 `,
 		projectId,
-		projectAddr[0].(address.Address).String(),
-		name[0].(string),
-		owner[0].(address.Address).String(),
-		deviceContractAddr[0].(address.Address).String(),
-		projectAppliedAmount[0].(*big.Int).String(),
-		projectActivedAmount[0].(*big.Int).String(),
+		projectEthAddr.Hex(),
+		nameStr,
+		ownerEthAddr.Hex(),
+		deviceEthAddr.Hex(),
+		applied.String(),
+		actived.String(),
 	)
 
 	return nil

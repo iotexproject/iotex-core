@@ -34,7 +34,7 @@ func init() {
 }
 
 func queryVmType(vmTypeID *big.Int) (any, error) {
-	caller, err := NewContractCaller(vmTypeABI, vmTypeAddress)
+	caller, err := NewContractCaller(vmTypeABI, config.ReadConfig.WsVmTypeContract)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to new contract caller")
 	}

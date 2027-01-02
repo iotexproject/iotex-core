@@ -1,6 +1,7 @@
 package ins
 
 import (
+	"crypto/rand"
 	"encoding/hex"
 	"fmt"
 	"math/big"
@@ -16,6 +17,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/action"
 	"github.com/iotexproject/iotex-core/v2/ioctl/config"
 	"github.com/iotexproject/iotex-core/v2/ioctl/output"
+	"github.com/iotexproject/iotex-core/v2/ioctl/util"
 )
 
 // Multi-language support
@@ -44,7 +46,6 @@ var (
 
 var (
 	duration   = big.NewInt(365 * 24 * 60 * 60)
-	secret     = [32]byte{}
 	controller string
 	resolver   string
 	owner      string
@@ -197,24 +198,67 @@ func init() {
 		"",
 		config.TranslateInLang(_registerOwnerUsages, config.UILanguage),
 	)
+}
 
-	// init secret
-	sha := sha3.NewLegacyKeccak256()
-	sha.Write([]byte("secret"))
-	hash := sha.Sum(nil)
-	copy(secret[:], hash)
+func generateRegisterSecret() ([32]byte, error) {
+	var s [32]byte
+	if _, err := rand.Read(s[:]); err != nil {
+		return [32]byte{}, err
+	}
+	return s, nil
+}
+
+func parseINSAddress(raw string) (common.Address, address.Address, error) {
+	ethAddr, err := util.ParseEVMAddress(raw)
+	if err != nil {
+		return common.Address{}, nil, err
+	}
+	ioAddr, err := address.FromBytes(ethAddr.Bytes())
+	if err != nil {
+		return common.Address{}, nil, output.NewError(output.AddressError, fmt.Sprintf("invalid address %q", raw), err)
+	}
+	return ethAddr, ioAddr, nil
+}
+
+func unpackRentPrice(controllerAbi abi.ABI, priceHex string) (*big.Int, error) {
+	clean := strings.TrimSpace(priceHex)
+	clean = strings.TrimPrefix(strings.TrimPrefix(clean, "0x"), "0X")
+	raw, err := hex.DecodeString(clean)
+	if err != nil {
+		return nil, output.NewError(output.ConvertError, "failed to decode rentPrice hex", err)
+	}
+	if len(raw) < 64 {
+		return nil, output.NewError(output.ConvertError,
+			fmt.Sprintf("invalid rentPrice response length: got %d bytes, want at least 64", len(raw)), nil)
+	}
+	vals, err := controllerAbi.Unpack("rentPrice", raw)
+	if err != nil {
+		return nil, output.NewError(output.SerializationError, "failed to unpack rentPrice", err)
+	}
+	if len(vals) == 0 {
+		return nil, output.NewError(output.SerializationError, "empty rentPrice response", nil)
+	}
+	type rentPriceResult struct {
+		Base    *big.Int
+		Premium *big.Int
+	}
+	priceTuple, ok := abi.ConvertType(vals[0], new(rentPriceResult)).(*rentPriceResult)
+	if !ok || priceTuple == nil || priceTuple.Base == nil || priceTuple.Premium == nil {
+		return nil, output.NewError(output.SerializationError, "incomplete rentPrice response", nil)
+	}
+	return new(big.Int).Add(priceTuple.Base, priceTuple.Premium), nil
 }
 
 func makeCommitment(
 	name string,
-	owner common.Address,
+	ownerAddr common.Address,
+	resolverAddr common.Address,
 	duration *big.Int,
 	secret [32]byte,
 	data [][]byte,
 	reverseRecord bool,
 	ownerControlledFuses uint16,
 ) ([32]byte, error) {
-	resolver := common.HexToAddress(resolver)
 	sha := sha3.NewLegacyKeccak256()
 	sha.Write([]byte(name))
 	lable := [32]byte{}
@@ -237,7 +281,7 @@ func makeCommitment(
 		{Type: Uint16, Name: "ownerControlledFuses"},
 	}
 
-	packed, err := args.Pack(lable, owner, duration, secret, resolver, data, reverseRecord, ownerControlledFuses)
+	packed, err := args.Pack(lable, ownerAddr, duration, secret, resolverAddr, data, reverseRecord, ownerControlledFuses)
 	if err != nil {
 		return [32]byte{}, err
 	}
@@ -250,10 +294,11 @@ func makeCommitment(
 	return result, nil
 }
 
-func commit(name string, data []byte, ioController address.Address, controllerAbi abi.ABI) error {
+func commit(name string, ownerAddr, resolverAddr common.Address, secret [32]byte, data []byte, ioController address.Address, controllerAbi abi.ABI) error {
 	commitment, err := makeCommitment(
 		name,
-		common.HexToAddress(owner),
+		ownerAddr,
+		resolverAddr,
 		duration,
 		secret,
 		[][]byte{data},
@@ -279,16 +324,30 @@ func commit(name string, data []byte, ioController address.Address, controllerAb
 func register(args []string) error {
 	name := args[0]
 
-	if owner == "" {
+	ownerInput := owner
+	if ownerInput == "" {
 		signer, err := action.Signer()
 		if err != nil {
 			return output.NewError(output.AddressError, "failed to get signer address", err)
 		}
-		signerAddr, err := address.FromString(signer)
-		if err != nil {
-			return output.NewError(output.AddressError, "failed to convert signer address", err)
-		}
-		owner = signerAddr.Hex()
+		ownerInput = signer
+	}
+	ownerAddr, _, err := parseINSAddress(ownerInput)
+	if err != nil {
+		return output.NewError(output.AddressError, "invalid owner address", err)
+	}
+	resolverAddr, _, err := parseINSAddress(resolver)
+	if err != nil {
+		return output.NewError(output.AddressError, "invalid resolver address", err)
+	}
+	_, ioController, err := parseINSAddress(controller)
+	if err != nil {
+		return output.NewError(output.AddressError, "invalid controller address", err)
+	}
+
+	secret, err := generateRegisterSecret()
+	if err != nil {
+		return output.NewError(output.CryptoError, "failed to generate registration secret", err)
 	}
 
 	hash, err := nameHash(name)
@@ -300,21 +359,17 @@ func register(args []string) error {
 	if err != nil {
 		return output.NewError(output.SerializationError, "failed to unmarshal abi", err)
 	}
-	setAddrData, err := setAddrAbi.Pack("setAddr", hash, common.HexToAddress(owner))
+	setAddrData, err := setAddrAbi.Pack("setAddr", hash, ownerAddr)
 	if err != nil {
 		return output.NewError(output.ConvertError, "failed to pack setAddr arguments", err)
 	}
 
-	ioController, err := address.FromHex(controller)
-	if err != nil {
-		return output.NewError(output.AddressError, "failed to convert controller address", err)
-	}
 	controllerAbi, err := abi.JSON(strings.NewReader(controllerABI))
 	if err != nil {
 		return output.NewError(output.SerializationError, "failed to unmarshal abi", err)
 	}
 
-	if err = commit(name, setAddrData, ioController, controllerAbi); err != nil {
+	if err = commit(name, ownerAddr, resolverAddr, secret, setAddrData, ioController, controllerAbi); err != nil {
 		return err
 	}
 
@@ -329,17 +384,18 @@ func register(args []string) error {
 	if err != nil {
 		return output.NewError(output.APIError, "failed to read contract", err)
 	}
-	basePrice, _ := hex.DecodeString(priceHex[:64])
-	premiumPrice, _ := hex.DecodeString(priceHex[64:])
-	price := new(big.Int).Add(new(big.Int).SetBytes(basePrice), new(big.Int).SetBytes(premiumPrice))
+	price, err := unpackRentPrice(controllerAbi, priceHex)
+	if err != nil {
+		return err
+	}
 
 	registerData, err := controllerAbi.Pack(
 		"register",
 		name,
-		common.HexToAddress(owner),
+		ownerAddr,
 		duration,
 		secret,
-		common.HexToAddress(resolver),
+		resolverAddr,
 		[][]byte{setAddrData},
 		true,
 		uint16(0),

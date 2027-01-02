@@ -34,6 +34,8 @@ var (
 
 var (
 	_versionType string
+	_assumeYes   bool
+	_execCommand = exec.Command
 )
 
 // UpdateCmd represents the update command
@@ -51,6 +53,8 @@ var UpdateCmd = &cobra.Command{
 func init() {
 	UpdateCmd.Flags().StringVarP(&_versionType, "version-type", "t", "stable",
 		config.TranslateInLang(_flagVersionTypeUsages, config.UILanguage))
+	UpdateCmd.Flags().BoolVarP(&_assumeYes, "assume-yes", "y", false,
+		"answer yes for all confirmations")
 }
 
 func update() error {
@@ -59,14 +63,25 @@ func update() error {
 	default:
 		return output.NewError(output.FlagError, "invalid version-type flag: "+_versionType, nil)
 	case "stable":
-		cmdString = "curl --silent https://raw.githubusercontent.com/iotexproject/" +
+		cmdString = "curl -fsSL https://raw.githubusercontent.com/iotexproject/" +
 			"iotex-core/master/install-cli.sh | sh"
 	case "unstable":
-		cmdString = "curl --silent https://raw.githubusercontent.com/iotexproject/" +
+		cmdString = "curl -fsSL https://raw.githubusercontent.com/iotexproject/" +
 			"iotex-core/master/install-cli.sh | sh -s \"unstable\""
-
 	}
-	cmd := exec.Command("bash", "-c", cmdString)
+	if !_assumeYes {
+		confirmed, err := output.Confirm(fmt.Sprintf(
+			"This will download and execute an external install script:\n  %s\nPlease confirm your action.\n",
+			cmdString,
+		))
+		if err != nil {
+			return output.NewError(output.InputError, "use -y flag to skip confirmation", err)
+		}
+		if !confirmed {
+			return nil
+		}
+	}
+	cmd := _execCommand("bash", "-c", "set -o pipefail; "+cmdString)
 	// surface the installer's stdout/stderr so failures are diagnosable instead
 	// of being swallowed behind a generic "failed to update ioctl" message.
 	cmd.Stdout = os.Stdout
