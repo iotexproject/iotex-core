@@ -8,9 +8,14 @@ package poll
 import (
 	"context"
 	"errors"
+	"math/big"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/core/tracing"
+	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -18,8 +23,13 @@ import (
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 
+	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/execution/evm"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/rolldpos"
+	"github.com/iotexproject/iotex-core/v2/action/protocol/vote"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
+	"github.com/iotexproject/iotex-core/v2/db"
 	"github.com/iotexproject/iotex-core/v2/state"
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
 	"github.com/iotexproject/iotex-core/v2/test/mock/mock_chainmanager"
@@ -247,4 +257,70 @@ func TestDelegateProfileContractReaderUsesCurrentCallerNonce(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 0, logs.FilterMessage("Inconsistent nonce.").Len())
 	require.Equal(t, []int{11}, sm.reverts)
+}
+
+func TestDelegateProfileContractReaderStripsTracer(t *testing.T) {
+	ctx := delegateProfileReaderCtx()
+	tracerCalls := 0
+	ctx = protocol.WithVMConfigCtx(ctx, vm.Config{
+		Tracer: &tracing.Hooks{
+			OnTxStart: func(*tracing.VMContext, *types.Transaction, common.Address) { tracerCalls++ },
+			OnTxEnd:   func(*types.Receipt, error) { tracerCalls++ },
+			OnEnter:   func(int, byte, common.Address, common.Address, []byte, uint64, *big.Int) { tracerCalls++ },
+		},
+	})
+	ctx = evm.WithTracerCtx(ctx, evm.TracerContext{
+		CaptureTx: func([]byte, *action.Receipt) { tracerCalls++ },
+	})
+	sm := &snapshotTrackingStateManager{snapshotID: 1}
+	_, err := delegateProfileContractReader(sm).Read(ctx, identityset.Address(1).String(), []byte{0, 0, 0, 0})
+	require.NoError(t, err)
+	require.Zero(t, tracerCalls, "internal DelegateProfile read must not invoke attached EVM tracers")
+}
+
+type commitHookStateManager struct {
+	emptyStateManager
+	hooks []func() error
+}
+
+func (m *commitHookStateManager) OnCommit(fn func() error) {
+	m.hooks = append(m.hooks, fn)
+}
+
+func TestCandidateIndexerWritesDeferredUntilCommit(t *testing.T) {
+	r := require.New(t)
+	indexer, err := NewCandidateIndexer(db.NewMemKVStore())
+	r.NoError(err)
+
+	sm := &commitHookStateManager{}
+	reg := protocol.NewRegistry()
+	r.NoError(rolldpos.NewProtocol(36, 6, 5).Register(reg))
+	g := genesis.TestDefault()
+	ctx := protocol.WithFeatureWithHeightCtx(protocol.WithFeatureCtx(protocol.WithBlockCtx(
+		genesis.WithGenesisContext(protocol.WithRegistry(context.Background(), reg), g),
+		protocol.BlockCtx{BlockHeight: 1},
+	)))
+
+	cands := state.CandidateList{{Address: identityset.Address(1).String(), Votes: big.NewInt(10)}}
+	_, err = setCandidates(ctx, sm, indexer, cands, 1)
+	r.NoError(err)
+	r.NoError(setNextEpochProbationList(sm, indexer, 1, vote.NewProbationList(50)))
+
+	// Before Commit, persistent CandidateIndexer must not be mutated.
+	_, err = indexer.CandidateList(1)
+	r.ErrorIs(err, ErrIndexerNotExist)
+	_, err = indexer.ProbationList(1)
+	r.ErrorIs(err, ErrIndexerNotExist)
+
+	// Flush commit hooks -> writes appear in CandidateIndexer.
+	r.Len(sm.hooks, 2)
+	for _, fn := range sm.hooks {
+		r.NoError(fn())
+	}
+	gotCands, err := indexer.CandidateList(1)
+	r.NoError(err)
+	r.Len(gotCands, 1)
+	gotPL, err := indexer.ProbationList(1)
+	r.NoError(err)
+	r.Equal(uint32(50), gotPL.IntensityRate)
 }

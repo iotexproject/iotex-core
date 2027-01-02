@@ -206,8 +206,12 @@ func (sealed *SealedEnvelope) loadProto(pbAct *iotextypes.Action, evmID uint32) 
 	switch encoding {
 	case iotextypes.Encoding_TX_CONTAINER:
 		// verify it is container format
-		if _, ok := elp.(TxContainer); !ok {
+		etx, ok := elp.(*txContainer)
+		if !ok {
 			return ErrInvalidAct
+		}
+		if err := validateContainerBinding(etx, evmID, srcPub, pbAct.GetSignature()); err != nil {
+			return err
 		}
 		sealed.evmNetworkID = evmID
 	case iotextypes.Encoding_ETHEREUM_EIP155, iotextypes.Encoding_ETHEREUM_UNPROTECTED:
@@ -279,10 +283,56 @@ func protoToEnvelope(pbAct *iotextypes.Action) (Envelope, error) {
 	return elp, nil
 }
 
+// validateContainerBinding verifies that an Encoding_TX_CONTAINER envelope's
+// inner Ethereum transaction chain ID (for protected txs), canonical legacy V,
+// signature (including recovery ID), and recovered sender public key strictly
+// match the outer envelope fields and evmID.
+func validateContainerBinding(etx *txContainer, evmID uint32, srcPub crypto.PublicKey, sig []byte) error {
+	if etx == nil || etx.tx == nil {
+		return ErrInvalidAct
+	}
+	if etx.tx.Protected() {
+		cid := etx.tx.ChainId()
+		if cid == nil || !cid.IsUint64() || cid.Uint64() != uint64(evmID) {
+			return errors.Wrapf(ErrChainID, "tx container chain ID %v does not match EVM network ID %d", cid, evmID)
+		}
+	} else if !etx.canonicalLegacyV() {
+		return errors.Wrap(ErrInvalidAct, "non-canonical V value in unprotected legacy tx container")
+	}
+	_, innerSig, rawHash, err := extractTxSigAndHash(etx.tx)
+	if err != nil {
+		return errors.Wrap(err, "failed to extract signature and hash from tx container")
+	}
+	if !bytes.Equal(innerSig, sig) {
+		return errors.Wrap(ErrInvalidSender, "signature does not match tx container")
+	}
+	srcPubBytes := srcPub.Bytes()
+	if !hasVerifiedSecp256k1Recovery(rawHash[:], srcPubBytes, sig) {
+		recovered, err := crypto.RecoverPubkey(rawHash[:], sig)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(recovered.Bytes(), srcPubBytes) {
+			return errors.Wrap(ErrInvalidSender, "sender public key does not match tx container")
+		}
+		putVerifiedSecp256k1Recovery(rawHash[:], srcPubBytes, sig)
+	}
+	return nil
+}
+
 // VerifySignature verifies the action using sender's public key
 func (sealed *SealedEnvelope) VerifySignature() error {
 	if sealed.SrcPubkey() == nil {
 		return errors.New("empty public key")
+	}
+	if sealed.encoding == iotextypes.Encoding_TX_CONTAINER {
+		etx, ok := sealed.Envelope.(*txContainer)
+		if !ok {
+			return ErrInvalidAct
+		}
+		if err := validateContainerBinding(etx, sealed.evmNetworkID, sealed.srcPubkey, sealed.signature); err != nil {
+			return err
+		}
 	}
 	h, err := sealed.envelopeHash()
 	if err != nil {

@@ -919,22 +919,45 @@ func (core *coreService) EstimateGasForAction(ctx context.Context, in *iotextype
 	if selp.HasBlob() && core.blobDisabledForNextBlock(ctx) {
 		return 0, status.Error(codes.InvalidArgument, errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled").Error())
 	}
-	if _, ok := selp.Action().(*action.Execution); !ok {
+	if container, ok := selp.Envelope.(action.TxContainer); ok {
+		unfoldCtx, err := core.bc.Context(ctx)
+		if err != nil {
+			return 0, status.Error(codes.Internal, err.Error())
+		}
+		cloned := *selp
+		selp = &cloned
+		if err := container.Unfold(selp, unfoldCtx, core.checkContract); err != nil {
+			return 0, status.Error(codes.Internal, err.Error())
+		}
+	}
+	switch act := selp.Action().(type) {
+	case *action.Execution:
+		callerAddr := selp.SenderAddress()
+		if callerAddr == nil {
+			return 0, status.Error(codes.Internal, "failed to get address")
+		}
+		_, receipt, err := core.SimulateExecution(ctx, callerAddr, selp.Envelope)
+		if err != nil {
+			return 0, status.Error(codes.Internal, err.Error())
+		}
+		return receipt.GasConsumed, nil
+	case *action.MigrateStake:
+		callerAddr := selp.SenderAddress()
+		if callerAddr == nil {
+			return 0, status.Error(codes.Internal, "failed to get address")
+		}
+		gas, _, err := core.EstimateMigrateStakeGasConsumption(ctx, act, callerAddr)
+		if err != nil {
+			return 0, status.Error(codes.Internal, err.Error())
+		}
+		return gas, nil
+	default:
 		gas, err := selp.IntrinsicGas()
 		if err != nil {
 			return 0, status.Error(codes.Internal, err.Error())
 		}
 		return gas, nil
 	}
-	callerAddr := selp.SenderAddress()
-	if callerAddr == nil {
-		return 0, status.Error(codes.Internal, "failed to get address")
-	}
-	_, receipt, err := core.SimulateExecution(ctx, callerAddr, selp.Envelope)
-	if err != nil {
-		return 0, status.Error(codes.Internal, err.Error())
-	}
-	return receipt.GasConsumed, nil
 }
 
 // blobDisabledForNextBlock reports whether the blob sunset is active for the
@@ -2164,11 +2187,24 @@ func (core *coreService) estimateMigrateStakeGasConsumptionAt(ctx context.Contex
 		ExcessBlobGas:  protocol.CalcExcessBlobGasForHeight(g.Blockchain, header.Height()+1, header.ExcessBlobGas(), header.BlobGasUsed()),
 	})
 	ctx = protocol.WithFeatureCtx(ctx)
-	exec, err := staking.FindProtocol(core.registry).ConstructExecution(ctx, ms, 0, 0, new(big.Int), core.sf)
+	sp := staking.FindProtocol(core.registry)
+	if sp == nil {
+		return 0, nil, errors.New("staking protocol is not registered")
+	}
+	var sr protocol.StateReader = core.sf
+	if height > 0 {
+		ws, err := core.sf.WorkingSetAtHeight(ctx, height)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer ws.Close()
+		sr = ws
+	}
+	exec, err := sp.ConstructExecution(ctx, ms, 0, 0, new(big.Int), sr)
 	if err != nil {
 		return 0, nil, err
 	}
-	gas, retval, err := core.EstimateExecutionGasConsumption(ctx, exec, caller, protocol.WithSimulatePreOpt(func(sm protocol.StateManager) error {
+	gas, retval, err := core.EstimateExecutionGasConsumptionAt(ctx, exec, caller, height, protocol.WithSimulatePreOpt(func(sm protocol.StateManager) error {
 		// add amount to the sender account
 		sender, err := accountutil.LoadAccount(sm, caller)
 		if err != nil {

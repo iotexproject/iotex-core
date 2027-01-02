@@ -217,8 +217,17 @@ func setCandidates(
 		)
 	}
 	if indexer != nil {
-		if err := indexer.PutCandidateList(height, &candidates); err != nil {
-			return nil, errors.Wrapf(err, "failed to put candidatelist into indexer at height %d", height)
+		candsCopy := make(state.CandidateList, len(candidates))
+		for i, c := range candidates {
+			candsCopy[i] = c.Clone()
+		}
+		if err := bufferIndexerWrite(sm, func() error {
+			if err := indexer.PutCandidateList(height, &candsCopy); err != nil {
+				return errors.Wrapf(err, "failed to put candidatelist into indexer at height %d", height)
+			}
+			return nil
+		}); err != nil {
+			return nil, err
 		}
 	}
 	freezeLogs, err := freezeIIP59RewardState(ctx, sm, epochNum)
@@ -371,9 +380,29 @@ func delegateProfileContractReader(sm protocol.StateManager) delegateprofile.Con
 				}
 			}
 		}()
+		// Strip any EVM tracer attached to ctx (e.g. during debug_traceBlock)
+		// so internal DelegateProfile view calls never pollute user traces.
+		if vmCfg, ok := protocol.GetVMConfigCtx(ctx); ok && vmCfg.Tracer != nil {
+			vmCfg.Tracer = nil
+			ctx = protocol.WithVMConfigCtx(ctx, vmCfg)
+		}
+		if _, ok := evm.GetTracerCtx(ctx); ok {
+			ctx = evm.WithTracerCtx(ctx, evm.TracerContext{})
+		}
 		ret, _, err = evm.SimulateExecution(ctx, sm, caller, elp)
 		return ret, err
 	})
+}
+
+// bufferIndexerWrite defers persistent CandidateIndexer mutations until sm is
+// committed when sm supports commit hooks (workingSet), preventing speculative
+// validation, mint drafts, and read-only replays from mutating the indexer DB.
+func bufferIndexerWrite(sm protocol.StateManager, write func() error) error {
+	if oc, ok := sm.(interface{ OnCommit(func() error) }); ok {
+		oc.OnCommit(write)
+		return nil
+	}
+	return write()
 }
 
 // setNextEpochProbationList sets the probation list with next key
@@ -384,8 +413,22 @@ func setNextEpochProbationList(
 	probationlist *vote.ProbationList,
 ) error {
 	if indexer != nil {
-		if err := indexer.PutProbationList(height, probationlist); err != nil {
-			return errors.Wrapf(err, "failed to put probationlist into indexer at height %d", height)
+		plCopy := &vote.ProbationList{
+			IntensityRate: probationlist.IntensityRate,
+		}
+		if probationlist.ProbationInfo != nil {
+			plCopy.ProbationInfo = make(map[string]uint32, len(probationlist.ProbationInfo))
+			for k, v := range probationlist.ProbationInfo {
+				plCopy.ProbationInfo[k] = v
+			}
+		}
+		if err := bufferIndexerWrite(sm, func() error {
+			if err := indexer.PutProbationList(height, plCopy); err != nil {
+				return errors.Wrapf(err, "failed to put probationlist into indexer at height %d", height)
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
 	}
 	probationListKey := candidatesutil.ConstructKey(candidatesutil.NxtProbationKey)

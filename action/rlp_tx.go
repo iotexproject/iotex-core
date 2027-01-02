@@ -86,8 +86,8 @@ func DecodeEtherTx(rawData string) (*types.Transaction, error) {
 	return &tx, nil
 }
 
-// ExtractTypeSigPubkey extracts tx type, signature, and pubkey
-func ExtractTypeSigPubkey(tx *types.Transaction) (iotextypes.Encoding, []byte, crypto.PublicKey, error) {
+// extractTxSigAndHash extracts the encoding, 65-byte signature, and signing hash from an Ethereum tx.
+func extractTxSigAndHash(tx *types.Transaction) (iotextypes.Encoding, []byte, hash.Hash256, error) {
 	var (
 		encoding = iotextypes.Encoding_ETHEREUM_EIP155
 		V, R, S  = tx.RawSignatureValues()
@@ -116,33 +116,41 @@ func ExtractTypeSigPubkey(tx *types.Transaction) (iotextypes.Encoding, []byte, c
 		// add 27 to become equivalent to unprotected Homestead signatures.
 		V = new(big.Int).Add(V, big.NewInt(27))
 	default:
-		return encoding, nil, nil, ErrNotSupported
+		return encoding, nil, hash.ZeroHash256, ErrNotSupported
 	}
 
 	// construct signature
-	if V.BitLen() > 8 {
-		return encoding, nil, nil, ErrNotSupported
+	if V == nil || V.Sign() < 0 || V.BitLen() > 8 {
+		return encoding, nil, hash.ZeroHash256, ErrNotSupported
 	}
 	if R == nil || S == nil || R.BitLen() > 256 || S.BitLen() > 256 {
-		return encoding, nil, nil, errors.Wrap(ErrNotSupported, "invalid signature R/S length")
+		return encoding, nil, hash.ZeroHash256, errors.Wrap(ErrNotSupported, "invalid signature R/S length")
 	}
 
 	var (
-		r, s   = R.Bytes(), S.Bytes()
-		sig    = make([]byte, 65)
-		pubkey crypto.PublicKey
-		err    error
+		r, s = R.Bytes(), S.Bytes()
+		sig  = make([]byte, 65)
 	)
 	copy(sig[32-len(r):32], r)
 	copy(sig[64-len(s):64], s)
 	sig[64] = byte(V.Uint64())
 
-	// recover public key (check/populate verified secp256k1 recovery cache)
 	rawHash := signer.Hash(tx)
+	return encoding, sig, hash.BytesToHash256(rawHash[:]), nil
+}
+
+// ExtractTypeSigPubkey extracts tx type, signature, and pubkey
+func ExtractTypeSigPubkey(tx *types.Transaction) (iotextypes.Encoding, []byte, crypto.PublicKey, error) {
+	encoding, sig, rawHash, err := extractTxSigAndHash(tx)
+	if err != nil {
+		return encoding, nil, nil, err
+	}
+
+	// recover public key (check/populate verified secp256k1 recovery cache)
 	if cached, ok := lookupRecoveredSecp256k1(rawHash[:], sig); ok {
 		return encoding, sig, cached, nil
 	}
-	pubkey, err = crypto.RecoverPubkey(rawHash[:], sig)
+	pubkey, err := crypto.RecoverPubkey(rawHash[:], sig)
 	if err == nil && pubkey != nil {
 		putVerifiedSecp256k1Recovery(rawHash[:], pubkey.Bytes(), sig)
 	}

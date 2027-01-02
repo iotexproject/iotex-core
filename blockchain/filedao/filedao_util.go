@@ -101,20 +101,25 @@ func checkAuxFiles(filename, fileType string) (uint64, []string) {
 
 // isAuxFile returns true if file is an auxiliary chain db filename, and its index
 func isAuxFile(file, base string) (uint64, bool) {
+	baseFile := path.Base(file)
+	base = path.Base(base)
 	extB := path.Ext(base)
-	ext := path.Ext(file)
+	ext := path.Ext(baseFile)
 	if extB != ext {
 		return 0, false
 	}
 
 	base = strings.TrimSuffix(base, extB)
-	file = strings.TrimSuffix(file, ext)
-	file = strings.TrimPrefix(file, base)
-	if len(file) != 9 || file[0] != '-' {
+	baseFile = strings.TrimSuffix(baseFile, ext)
+	if !strings.HasPrefix(baseFile, base) {
+		return 0, false
+	}
+	suffix := strings.TrimPrefix(baseFile, base)
+	if len(suffix) != 9 || suffix[0] != '-' {
 		return 0, false
 	}
 
-	index, err := strconv.Atoi(file[1:])
+	index, err := strconv.Atoi(suffix[1:])
 	if err != nil || index < 0 {
 		return 0, false
 	}

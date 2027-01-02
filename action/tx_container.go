@@ -6,7 +6,6 @@
 package action
 
 import (
-	"bytes"
 	"context"
 	"math/big"
 	"sync/atomic"
@@ -233,6 +232,16 @@ func verifyRebuiltTx(elp Envelope, signed *types.Transaction, signer types.Signe
 	return rebuilt, nil
 }
 
+// canonicalLegacyV reports whether an unprotected legacy tx uses canonical V (27 or 28).
+// Unprotected legacy txs with V of 0 or 1 hash differently before vs. after Unfold.
+func (etx *txContainer) canonicalLegacyV() bool {
+	if etx.tx.Type() != types.LegacyTxType || etx.tx.Protected() {
+		return true
+	}
+	v, _, _ := etx.tx.RawSignatureValues()
+	return v != nil && v.IsUint64() && (v.Uint64() == 27 || v.Uint64() == 28)
+}
+
 func (etx *txContainer) Unfold(selp *SealedEnvelope, ctx context.Context, checker func(context.Context, *common.Address) (bool, bool, bool, error)) error {
 	if etx.chainID != selp.ChainID() {
 		return errors.Wrapf(ErrInvalidAct, "Unfold() expect chainID = %d, got chainID = %d", etx.chainID, selp.ChainID())
@@ -240,15 +249,11 @@ func (etx *txContainer) Unfold(selp *SealedEnvelope, ctx context.Context, checke
 	if selp.Encoding() != uint32(iotextypes.Encoding_TX_CONTAINER) {
 		return errors.Wrapf(ErrInvalidAct, "Unfold() expect encoding = %d, got encoding = %d", iotextypes.Encoding_TX_CONTAINER, selp.Encoding())
 	}
-	_, sig, pubkey, err := ExtractTypeSigPubkey(etx.tx)
-	if err != nil {
-		return errors.Wrap(err, "Unfold() failed to extract sig and pubkey")
+	if selp.srcPubkey == nil {
+		return errors.Wrap(ErrInvalidSender, "Unfold() missing sender public key")
 	}
-	if !bytes.Equal(sig, selp.signature) {
-		return errors.Wrapf(ErrInvalidAct, "Unfold() expect sig = %x, got sig = %x", sig, selp.signature)
-	}
-	if !bytes.Equal(pubkey.Hash(), selp.srcPubkey.Hash()) {
-		return errors.Wrapf(ErrInvalidAct, "Unfold() expect sender = %x, got sender = %x", pubkey.Hash(), selp.srcPubkey.Hash())
+	if err := validateContainerBinding(etx, selp.evmNetworkID, selp.srcPubkey, selp.signature); err != nil {
+		return errors.Wrap(err, "Unfold() container binding check failed")
 	}
 	var (
 		elp        Envelope

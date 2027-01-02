@@ -123,28 +123,36 @@ func (wc *wrappedCache) bucketType(id uint64) (*BucketType, bool) {
 	if !ok {
 		return wc.base.BucketType(id)
 	}
-	return bt, ok
+	if bt == nil {
+		return nil, false
+	}
+	return bt.Clone(), true
 }
 
 func (wc *wrappedCache) Buckets() ([]uint64, []*BucketType, []*bucketInfo) {
 	wc.mu.RLock()
 	defer wc.mu.RUnlock()
-	ids, types, infos := wc.base.Buckets()
-	reverseMap := make(map[uint64]int, len(ids))
-	for i, id := range ids {
-		reverseMap[id] = i
+	baseIDs, _, baseInfos := wc.base.Buckets()
+	infoMap := make(map[uint64]*bucketInfo, len(baseIDs)+len(wc.updatedBucketInfos))
+	for i, id := range baseIDs {
+		infoMap[id] = baseInfos[i]
 	}
 	for id, info := range wc.updatedBucketInfos {
-		if i, ok := reverseMap[id]; ok {
-			infos[i] = info.Clone()
+		if info == nil {
+			delete(infoMap, id)
 		} else {
-			ids = append(ids, id)
-			infos = append(infos, info.Clone())
-			types = append(types, wc.mustGetBucketType(info.TypeIndex))
-			reverseMap[id] = len(infos) - 1
+			infoMap[id] = info.Clone()
 		}
 	}
-	return ids, types, infos
+	ids := make([]uint64, 0, len(infoMap))
+	types := make([]*BucketType, 0, len(infoMap))
+	infos := make([]*bucketInfo, 0, len(infoMap))
+	for id, info := range infoMap {
+		ids = append(ids, id)
+		types = append(types, wc.mustGetBucketType(info.TypeIndex))
+		infos = append(infos, info)
+	}
+	return sortByIds(ids, types, infos)
 }
 
 func (wc *wrappedCache) BucketsByCandidate(candidate address.Address) ([]uint64, []*BucketType, []*bucketInfo) {

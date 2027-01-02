@@ -220,3 +220,32 @@ func TestWrappedCacheDeleteBaseBucket(t *testing.T) {
 	_, exists = base.BucketInfo(1)
 	require.True(t, exists)
 }
+
+func TestCacheTombstoneCloneAndWrappedBucketsUpdate(t *testing.T) {
+	r := require.New(t)
+	base := newContractStakingCache()
+	base.PutBucketType(1, &BucketType{Amount: big.NewInt(100), Duration: 10})
+	base.PutBucketType(2, &BucketType{Amount: big.NewInt(200), Duration: 20})
+	base.PutBucketInfo(1, &bucketInfo{TypeIndex: 1, Delegate: identityset.Address(0), Owner: identityset.Address(1)})
+	base.PutBucketInfo(2, &bucketInfo{TypeIndex: 1, Delegate: identityset.Address(0), Owner: identityset.Address(2)})
+
+	// Deleting a bucket records a nil tombstone in deltaBuckets; Clone must not panic.
+	base.DeleteBucketInfo(2)
+	clonedBase := base.Clone().(*contractStakingCache)
+	v, hasTombstone := clonedBase.deltaBuckets[2]
+	r.True(hasTombstone)
+	r.Nil(v)
+
+	// Re-add bucket 2 to base, then test wrappedCache.Buckets() with a tombstone
+	// and a TypeIndex update on an existing bucket.
+	base.PutBucketInfo(2, &bucketInfo{TypeIndex: 1, Delegate: identityset.Address(0), Owner: identityset.Address(2)})
+	wc := newWrappedCache(base)
+	wc.DeleteBucketInfo(1)
+	wc.PutBucketInfo(2, &bucketInfo{TypeIndex: 2, Delegate: identityset.Address(0), Owner: identityset.Address(2)})
+	ids, types, infos := wc.Buckets()
+	r.Equal([]uint64{2}, ids)
+	r.Len(types, 1)
+	r.Equal(big.NewInt(200), types[0].Amount)
+	r.Len(infos, 1)
+	r.Equal(uint64(2), infos[0].TypeIndex)
+}

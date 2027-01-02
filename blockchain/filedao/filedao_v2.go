@@ -7,6 +7,7 @@ package filedao
 
 import (
 	"context"
+	"math"
 	"sync/atomic"
 	"unsafe"
 
@@ -54,6 +55,9 @@ type (
 func newFileDAOv2(bottom uint64, cfg db.Config, deser *block.Deserializer) (*fileDAOv2, error) {
 	if bottom == 0 {
 		return nil, ErrNotSupported
+	}
+	if cfg.BlockStoreBatchSize <= 0 {
+		return nil, ErrFileInvalid
 	}
 
 	fd := fileDAOv2{
@@ -122,6 +126,10 @@ func (fd *fileDAOv2) Start(ctx context.Context) (retErr error) {
 				return err
 			}
 		}
+	}
+
+	if fd.header == nil || fd.header.BlockStoreSize == 0 || fd.header.BlockStoreSize > math.MaxInt {
+		return ErrFileInvalid
 	}
 
 	// create counting index for hash, blk, and transaction log

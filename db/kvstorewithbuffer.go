@@ -232,8 +232,12 @@ func (kvb *kvStoreWithBuffer) Filter(ns string, cond Condition, minKey, maxKey [
 		}
 	}
 	if len(fk) == 0 {
-		return fk, fv, err
+		if err != nil {
+			return fk, fv, err
+		}
+		return nil, nil, ErrNotExist
 	}
+	fk, fv = sortAndTruncateScan(fk, fv, 0)
 	return fk, fv, nil
 }
 

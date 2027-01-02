@@ -72,3 +72,39 @@ func TestBucketsByCandidateExcludesMutedBuckets(t *testing.T) {
 	require.Len(t, all, 3)
 	require.Equal(t, address.ZeroAddress, all[1].Candidate.String())
 }
+
+func TestHistoryIndexerMissingBucketsAndCount(t *testing.T) {
+	r := require.New(t)
+	contract, cand, owner := identityset.Address(0), identityset.Address(1), identityset.Address(2)
+	bkt := &Bucket{Candidate: cand, Owner: owner, StakedAmount: big.NewInt(100), StakedDuration: 10}
+	bktData, err := bkt.Serialize()
+	r.NoError(err)
+
+	reader := mock_chainmanager.NewMockStateReader(gomock.NewController(t))
+	reader.EXPECT().State(gomock.Any(), gomock.Any()).DoAndReturn(func(s any, opts ...protocol.StateOption) (uint64, error) {
+		cfg, err := protocol.CreateStateConfig(opts...)
+		if err != nil {
+			return 0, err
+		}
+		if _, ok := s.(*Bucket); ok && string(cfg.Key) == string(byteutil.Uint64ToBytes(2)) {
+			return 10, state.Deserialize(s, bktData)
+		}
+		return 10, state.ErrStateNotExist
+	}).AnyTimes()
+
+	durationFn := func(uint64) BlocksDurationFn {
+		return func(start, end uint64) time.Duration { return time.Duration(end-start) * time.Second }
+	}
+	history := NewHistoryIndexer(reader, contract, 1, nil, nil, durationFn)
+
+	// BucketsByIndices skips ErrBucketNotExist and preserves matching indices.
+	got, err := history.BucketsByIndices([]uint64{1, 2, 3}, 10)
+	r.NoError(err)
+	r.Len(got, 1)
+	r.Equal(uint64(2), got[0].Index)
+
+	// TotalBucketCount returns (0, nil) when contract meta state does not exist yet.
+	cnt, err := history.TotalBucketCount(10)
+	r.NoError(err)
+	r.Zero(cnt)
+}

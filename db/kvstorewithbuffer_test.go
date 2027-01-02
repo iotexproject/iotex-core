@@ -638,4 +638,17 @@ func TestBufferedFilterWrites(t *testing.T) {
 	keys, _, err = buffered.Filter("new", cond, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{[]byte("a")}, keys)
+
+	// Deleting all remaining matching base keys must return ErrNotExist.
+	require.NoError(t, buffered.Delete("ns", []byte("d")))
+	_, _, err = buffered.Filter("ns", cond, []byte("a"), []byte("d"))
+	require.ErrorIs(t, err, ErrNotExist)
+
+	// Buffered writes inserted out of order must be returned sorted ascending.
+	require.NoError(t, buffered.Put("sorted", []byte("z"), []byte("match")))
+	require.NoError(t, buffered.Put("sorted", []byte("a"), []byte("match")))
+	require.NoError(t, buffered.Put("sorted", []byte("m"), []byte("match")))
+	keys, _, err = buffered.Filter("sorted", cond, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{[]byte("a"), []byte("m"), []byte("z")}, keys)
 }

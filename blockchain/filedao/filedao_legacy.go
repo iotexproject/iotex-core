@@ -70,10 +70,15 @@ func newFileDAOLegacy(cfg db.Config, deser *block.Deserializer) (FileDAO, error)
 	}, nil
 }
 
-func (fd *fileDAOLegacy) Start(ctx context.Context) error {
+func (fd *fileDAOLegacy) Start(ctx context.Context) (retErr error) {
 	if err := fd.kvStore.Start(ctx); err != nil {
 		return err
 	}
+	defer func() {
+		if retErr != nil {
+			_ = fd.Stop(ctx)
+		}
+	}()
 
 	// set init height value and transaction log flag
 	if _, err := fd.kvStore.Get(_blockNS, _topHeightKey); err != nil &&

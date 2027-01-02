@@ -39,6 +39,7 @@ import (
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
 	"github.com/iotexproject/iotex-core/v2/db"
+	"github.com/iotexproject/iotex-core/v2/db/batch"
 	"github.com/iotexproject/iotex-core/v2/pkg/unit"
 	"github.com/iotexproject/iotex-core/v2/test/identityset"
 	"github.com/iotexproject/iotex-core/v2/test/mock/mock_actpool"
@@ -1202,17 +1203,12 @@ func TestWorkingSet_Mint_SkipsLossyTxContainer(t *testing.T) {
 	canonical := newContainer(signTx(28, deposit))
 	canonicalHash, err := canonical.Hash()
 	require.NoError(err)
-	// decode refuses a lossy container, so decode a canonical one with the lossy
-	// tx's signature, then swap the lossy tx into it in place
+	// decode refuses a lossy container and mismatched outer signatures, so
+	// decode a canonical one and swap the lossy tx into it in place
 	lossyTx := signTx(29, append(append([]byte{}, deposit...), make([]byte, 32)...))
 	lossyRaw, err := lossyTx.MarshalBinary()
 	require.NoError(err)
-	_, lossySig, lossyPub, err := action.ExtractTypeSigPubkey(lossyTx)
-	require.NoError(err)
-	pb := newContainer(signTx(29, deposit)).Proto()
-	pb.SenderPubKey, pb.Signature = lossyPub.Bytes(), lossySig
-	lossy, err := (&action.Deserializer{}).SetEvmNetworkID(evmNetworkID).ActionToSealedEnvelope(pb)
-	require.NoError(err)
+	lossy := newContainer(signTx(29, deposit))
 	inner, err := lossy.Envelope.ToEthTx()
 	require.NoError(err)
 	require.NoError(inner.UnmarshalBinary(lossyRaw))
@@ -1260,6 +1256,26 @@ func TestWorkingSet_Mint_SkipsLossyTxContainer(t *testing.T) {
 	}
 	require.Contains(hashes, canonicalHash)
 	require.NotContains(senders, bad.String())
+}
+
+func TestWorkingSetOnCommitHooks(t *testing.T) {
+	r := require.New(t)
+	flusher, err := db.NewKVStoreFlusher(db.NewMemKVStore(), batch.NewCachedBatch())
+	r.NoError(err)
+	store := newStateDBWorkingSetStore(flusher, true)
+	ws := newWorkingSet(1, protocol.NewViews(), store, nil)
+
+	var calls []string
+	ws.OnCommit(func() error { calls = append(calls, "kept"); return nil })
+	snap := ws.Snapshot()
+	ws.OnCommit(func() error { calls = append(calls, "reverted"); return nil })
+	r.Empty(calls)
+	r.NoError(ws.Revert(snap))
+	ws.OnCommit(func() error { calls = append(calls, "after-revert"); return nil })
+	r.Empty(calls)
+
+	r.NoError(ws.Commit(context.Background(), 0))
+	r.Equal([]string{"kept", "after-revert"}, calls)
 }
 
 func TestWorkingSet_BlobSunsetHeaders(t *testing.T) {

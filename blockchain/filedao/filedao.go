@@ -128,6 +128,9 @@ func (fd *fileDAO) Start(ctx context.Context) error {
 	}
 	if fd.v2Fd != nil {
 		if err := fd.v2Fd.Start(ctx); err != nil {
+			if fd.legacyFd != nil {
+				_ = fd.legacyFd.Stop(ctx)
+			}
 			return err
 		}
 	}
