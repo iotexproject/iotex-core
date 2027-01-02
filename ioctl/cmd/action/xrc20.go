@@ -96,14 +96,12 @@ func parseAmount(contract address.Address, amount string) (*big.Int, error) {
 		return nil, output.NewError(0, "failed to read contract", err)
 	}
 
-	var decimal int64
+	var decimal uint64
 	if result != "" {
-		decimal, err = strconv.ParseInt(result, 16, 8)
+		decimal, err = strconv.ParseUint(result, 16, 8)
 		if err != nil {
-			return nil, output.NewError(output.ConvertError, "failed to convert string into int64", err)
+			return nil, output.NewError(output.ConvertError, "failed to convert string into uint8", err)
 		}
-	} else {
-		decimal = int64(0)
 	}
 
 	return util.StringToRau(amount, int(decimal))

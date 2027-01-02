@@ -90,14 +90,12 @@ func parseAmount(client ioctl.Client, cmd *cobra.Command, contract address.Addre
 		return nil, errors.New("failed to read contract")
 	}
 
-	var decimal int64
+	var decimal uint64
 	if result != "" {
-		decimal, err = strconv.ParseInt(result, 16, 8)
+		decimal, err = strconv.ParseUint(result, 16, 8)
 		if err != nil {
-			return nil, errors.Wrapf(err, "failed to convert string into int64")
+			return nil, errors.Wrap(err, "failed to convert string into uint8")
 		}
-	} else {
-		decimal = int64(0)
 	}
 	return util.StringToRau(amount, int(decimal))
 }
