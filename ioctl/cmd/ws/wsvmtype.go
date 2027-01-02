@@ -37,9 +37,8 @@ var (
 
 var (
 	//go:embed contracts/abis/W3bstreamVMType.json
-	vmTypeJSON    []byte
-	vmTypeAddress string
-	vmTypeABI     abi.ABI
+	vmTypeJSON []byte
+	vmTypeABI  abi.ABI
 )
 
 const (
@@ -62,7 +61,6 @@ func init() {
 	if err != nil {
 		panic(err)
 	}
-	vmTypeAddress = config.ReadConfig.WsVmTypeContract
 
 	WsCmd.AddCommand(wsVmTypeCmd)
 }

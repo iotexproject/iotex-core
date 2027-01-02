@@ -6,9 +6,7 @@
 package hdwallet
 
 import (
-	"bufio"
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -49,10 +47,9 @@ func hdwalletImport() error {
 
 	output.PrintQuery("Enter 12 mnemonic words you saved, separated by space\n")
 
-	in := bufio.NewReader(os.Stdin)
-	line, err := in.ReadString('\n')
+	line, err := util.ReadSecretFromStdin()
 	if err != nil {
-		return err
+		return output.NewError(output.InputError, "failed to get mnemonic", err)
 	}
 	mnemonic := strings.TrimSpace(line)
 	if _, err = bip39.MnemonicToByteArray(mnemonic); err != nil {
@@ -83,8 +80,7 @@ func hdwalletImport() error {
 			fmt.Sprintf("failed to write to config file %s", _hdWalletConfigFile), err)
 	}
 
-	output.PrintResult(fmt.Sprintf("Mnemonic phrase: %s\n"+
-		"It is used to recover your wallet in case you forgot the password. Write them down and store it in a safe place.", mnemonic))
+	output.PrintResult("HDWallet imported successfully. Keep your mnemonic phrase stored in a safe place.")
 
-	return err
+	return nil
 }

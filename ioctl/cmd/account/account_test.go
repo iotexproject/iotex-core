@@ -8,6 +8,8 @@ package account
 import (
 	"crypto/ecdsa"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 
@@ -123,4 +125,37 @@ func TestSignShortMessage(t *testing.T) {
 	sig2, err := Sign(addr.String(), "pass123", "1234")
 	r.NoError(err)
 	r.Equal(sig1, sig2)
+}
+
+func TestUpdateSm2PemPasswordAtomic(t *testing.T) {
+	r := require.New(t)
+	dir := t.TempDir()
+	pemPath := filepath.Join(dir, "sm2.pem")
+
+	sk, err := crypto.GenerateKeySm2()
+	r.NoError(err)
+	defer sk.Zero()
+
+	r.NoError(crypto.WritePrivateKeyToPem(pemPath, sk.(*crypto.P256sm2PrvKey), "old-pass"))
+
+	// Empty new password must be rejected and leave existing key intact.
+	r.Error(updateSm2PemPasswordAtomic(pemPath, "old-pass", ""))
+	gotKey, err := crypto.ReadPrivateKeyFromPem(pemPath, "old-pass")
+	r.NoError(err)
+	r.Equal(sk.Bytes(), gotKey.Bytes())
+	gotKey.Zero()
+
+	// Wrong current password must fail without corrupting PEM.
+	r.Error(updateSm2PemPasswordAtomic(pemPath, "wrong-pass", "new-pass"))
+
+	// Valid update writes atomically with 0600 permissions.
+	r.NoError(updateSm2PemPasswordAtomic(pemPath, "old-pass", "new-pass"))
+	fi, err := os.Stat(pemPath)
+	r.NoError(err)
+	r.Equal(os.FileMode(0600), fi.Mode().Perm())
+
+	updatedKey, err := crypto.ReadPrivateKeyFromPem(pemPath, "new-pass")
+	r.NoError(err)
+	r.Equal(sk.Bytes(), updatedKey.Bytes())
+	updatedKey.Zero()
 }

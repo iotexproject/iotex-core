@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math/big"
 
-	"github.com/ethereum/go-ethereum/common"
 	"github.com/spf13/cobra"
 
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/ws"
@@ -49,7 +48,10 @@ func init() {
 }
 
 func device(args []string) error {
-	contract := common.HexToAddress(args[0])
+	contract, err := parseEVMAddress(args[0])
+	if err != nil {
+		return err
+	}
 
 	caller, err := ws.NewContractCaller(ioIDStoreABI, ioIDStore)
 	if err != nil {

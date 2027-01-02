@@ -271,6 +271,10 @@ func SendAction(elp action.Envelope, signer string) error {
 
 // SendActionAndResponse sends signed action to blockchain with response and error return
 func SendActionAndResponse(elp action.Envelope, signer string) (*iotexapi.SendActionResponse, error) {
+	return sendActionAndResponseWithNote(elp, signer, "")
+}
+
+func sendActionAndResponseWithNote(elp action.Envelope, signer, confirmNote string) (*iotexapi.SendActionResponse, error) {
 	prvKey, err := account.PrivateKeyFromSigner(signer, account.PasswordByFlag())
 	if err != nil {
 		return nil, err
@@ -309,7 +313,11 @@ func SendActionAndResponse(elp action.Envelope, signer string) (*iotexapi.SendAc
 	}
 
 	if _yesFlag.Value() == false {
-		confirmed, err := output.Confirm(actionInfo + "\nPlease confirm your action.\n")
+		prompt := actionInfo
+		if confirmNote != "" {
+			prompt = confirmNote + "\n" + actionInfo
+		}
+		confirmed, err := output.Confirm(prompt + "\nPlease confirm your action.\n")
 		if err != nil {
 			return nil, output.NewError(output.InputError, "use -y flag to skip confirmation", err)
 		}
@@ -323,7 +331,11 @@ func SendActionAndResponse(elp action.Envelope, signer string) (*iotexapi.SendAc
 
 // Execute sends signed execution transaction to blockchain
 func Execute(contract string, amount *big.Int, bytecode []byte) error {
-	resp, err := ExecuteAndResponse(contract, amount, bytecode)
+	return executeWithConfirmNote(contract, amount, bytecode, "")
+}
+
+func executeWithConfirmNote(contract string, amount *big.Int, bytecode []byte, confirmNote string) error {
+	resp, err := executeAndResponseWithNote(contract, amount, bytecode, confirmNote)
 	if err != nil {
 		return err
 	}
@@ -338,6 +350,10 @@ func Execute(contract string, amount *big.Int, bytecode []byte) error {
 // action is rebuilt as an EIP-7702 SetCodeTx and dispatched via the TX_CONTAINER path; in that case
 // the helper handles its own output and returns (nil, nil) so the caller does not double-print.
 func ExecuteAndResponse(contract string, amount *big.Int, bytecode []byte) (*iotexapi.SendActionResponse, error) {
+	return executeAndResponseWithNote(contract, amount, bytecode, "")
+}
+
+func executeAndResponseWithNote(contract string, amount *big.Int, bytecode []byte, confirmNote string) (*iotexapi.SendActionResponse, error) {
 	if len(contract) == 0 && len(bytecode) == 0 {
 		return nil, output.NewError(output.InputError, "failed to deploy contract with empty bytecode", nil)
 	}
@@ -390,13 +406,14 @@ func ExecuteAndResponse(contract string, amount *big.Int, bytecode []byte) (*iot
 			return nil, output.NewError(0, "failed to fix Execution gaslimit", err)
 		}
 	}
-	return SendActionAndResponse(
+	return sendActionAndResponseWithNote(
 		(&action.EnvelopeBuilder{}).
 			SetNonce(nonce).
 			SetGasPrice(gasPriceRau).
 			SetGasLimit(gasLimit).
 			SetAction(tx).Build(),
 		signer,
+		confirmNote,
 	)
 }
 

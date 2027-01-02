@@ -59,7 +59,7 @@ func init() {
 }
 
 func pauseVmType(vmTypeID *big.Int) (any, error) {
-	caller, err := NewContractCaller(vmTypeABI, vmTypeAddress)
+	caller, err := NewContractCaller(vmTypeABI, config.ReadConfig.WsVmTypeContract)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to new contract caller")
 	}
@@ -77,7 +77,7 @@ func pauseVmType(vmTypeID *big.Int) (any, error) {
 }
 
 func resumeVmType(vmTypeID *big.Int) (any, error) {
-	caller, err := NewContractCaller(vmTypeABI, vmTypeAddress)
+	caller, err := NewContractCaller(vmTypeABI, config.ReadConfig.WsVmTypeContract)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to new contract caller")
 	}

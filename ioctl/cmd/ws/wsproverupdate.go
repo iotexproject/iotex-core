@@ -68,7 +68,7 @@ func init() {
 }
 
 func addProverVmType(proverID, vmType *big.Int) (string, error) {
-	caller, err := NewContractCaller(proverStoreABI, proverStoreAddress)
+	caller, err := NewContractCaller(proverStoreABI, config.ReadConfig.WsProverStoreContract)
 	if err != nil {
 		return "", errors.Wrap(err, "failed to create contract caller")
 	}
@@ -87,7 +87,7 @@ func addProverVmType(proverID, vmType *big.Int) (string, error) {
 }
 
 func delProverVmType(proverID, vmType *big.Int) (string, error) {
-	caller, err := NewContractCaller(proverStoreABI, proverStoreAddress)
+	caller, err := NewContractCaller(proverStoreABI, config.ReadConfig.WsProverStoreContract)
 	if err != nil {
 		return "", errors.Wrap(err, "failed to create contract caller")
 	}

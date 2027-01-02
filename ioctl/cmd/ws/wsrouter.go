@@ -20,9 +20,8 @@ var wsRouterCmd = &cobra.Command{
 
 var (
 	//go:embed contracts/abis/W3bstreamRouter.json
-	routerJSON    []byte
-	routerAddress string
-	routerABI     abi.ABI
+	routerJSON []byte
+	routerABI  abi.ABI
 )
 
 const (
@@ -41,7 +40,6 @@ func init() {
 	if err != nil {
 		panic(err)
 	}
-	routerAddress = config.ReadConfig.WsRouterContract
 
 	WsCmd.AddCommand(wsRouterCmd)
 }

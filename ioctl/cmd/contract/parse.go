@@ -9,9 +9,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math/big"
 	"reflect"
-	"strconv"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -38,8 +38,14 @@ func parseAbi(abiBytes []byte) (*abi.ABI, error) {
 
 func parseInput(rowInput string) (map[string]interface{}, error) {
 	var input map[string]interface{}
-	if err := json.Unmarshal([]byte(rowInput), &input); err != nil {
+	dec := json.NewDecoder(strings.NewReader(rowInput))
+	dec.UseNumber()
+	if err := dec.Decode(&input); err != nil {
 		return nil, output.NewError(output.SerializationError, "failed to unmarshal arguments", err)
+	}
+	var trailing interface{}
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, output.NewError(output.SerializationError, "failed to unmarshal arguments: trailing data", err)
 	}
 	return input, nil
 }
@@ -73,8 +79,73 @@ func ParseOutput(targetAbi *abi.ABI, targetMethod string, result string) (string
 	return "{" + strings.Join(tupleStr, " ") + "}", nil
 }
 
+// parseIntegerArg parses a string or json.Number as a base-10 integer,
+// enforcing exact bit-width and signedness bounds before converting to the
+// concrete Go type expected by go-ethereum's ABI packer.
+func parseIntegerArg(arg interface{}, bitSize int, signed bool) (interface{}, error) {
+	var raw string
+	switch v := arg.(type) {
+	case string:
+		raw = v
+	case json.Number:
+		raw = v.String()
+	default:
+		return nil, ErrInvalidArg
+	}
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return nil, ErrInvalidArg
+	}
+	bi, ok := new(big.Int).SetString(raw, 10)
+	if !ok {
+		return nil, ErrInvalidArg
+	}
+	if bitSize <= 0 || bitSize > 256 || bitSize%8 != 0 {
+		return nil, ErrInvalidArg
+	}
+
+	if !signed {
+		if bi.Sign() < 0 || bi.BitLen() > bitSize {
+			return nil, ErrInvalidArg
+		}
+		switch bitSize {
+		case 8:
+			return uint8(bi.Uint64()), nil
+		case 16:
+			return uint16(bi.Uint64()), nil
+		case 32:
+			return uint32(bi.Uint64()), nil
+		case 64:
+			return bi.Uint64(), nil
+		default:
+			return bi, nil
+		}
+	}
+
+	limit := new(big.Int).Lsh(big.NewInt(1), uint(bitSize-1))
+	minVal := new(big.Int).Neg(limit)
+	maxVal := new(big.Int).Sub(limit, big.NewInt(1))
+	if bi.Cmp(minVal) < 0 || bi.Cmp(maxVal) > 0 {
+		return nil, ErrInvalidArg
+	}
+	switch bitSize {
+	case 8:
+		return int8(bi.Int64()), nil
+	case 16:
+		return int16(bi.Int64()), nil
+	case 32:
+		return int32(bi.Int64()), nil
+	case 64:
+		return bi.Int64(), nil
+	default:
+		return bi, nil
+	}
+}
+
 // parseInputArgument parses input's argument as golang variable
 func parseInputArgument(t *abi.Type, arg interface{}) (interface{}, error) {
+	if arg == nil {
+		return nil, ErrInvalidArg
+	}
 	switch t.T {
 	default:
 		return nil, ErrInvalidArg
@@ -112,10 +183,14 @@ func parseInputArgument(t *abi.Type, arg interface{}) (interface{}, error) {
 			return nil, ErrInvalidArg
 		}
 
+		s := reflect.ValueOf(arg)
+		if s.Len() != t.Size {
+			return nil, ErrInvalidArg
+		}
+
 		arrayType := reflect.ArrayOf(t.Size, t.Elem.GetType())
 		array := reflect.New(arrayType).Elem()
 
-		s := reflect.ValueOf(arg)
 		for i := 0; i < s.Len(); i++ {
 			ele, err := parseInputArgument(t.Elem, s.Index(i).Interface())
 			if err != nil {
@@ -145,115 +220,11 @@ func parseInputArgument(t *abi.Type, arg interface{}) (interface{}, error) {
 
 	// support both number & string input
 	case abi.IntTy:
-		var ok bool
-		var err error
-
-		k := reflect.TypeOf(arg).Kind()
-		if k != reflect.String && k != reflect.Float64 {
-			return nil, ErrInvalidArg
-		}
-
-		var value int64
-		switch t.Size {
-		default:
-			if k == reflect.String {
-				arg, ok = new(big.Int).SetString(arg.(string), 10)
-				if !ok {
-					return nil, ErrInvalidArg
-				}
-			} else {
-				arg = big.NewInt(int64(arg.(float64)))
-			}
-		case 8:
-			if k == reflect.String {
-				value, err = strconv.ParseInt(arg.(string), 10, 8)
-				arg = int8(value)
-			} else {
-				arg = int8(arg.(float64))
-			}
-		case 16:
-			if k == reflect.String {
-				value, err = strconv.ParseInt(arg.(string), 10, 16)
-				arg = int16(value)
-			} else {
-				arg = int16(arg.(float64))
-			}
-		case 32:
-			if k == reflect.String {
-				value, err = strconv.ParseInt(arg.(string), 10, 32)
-				arg = int32(value)
-			} else {
-				arg = int32(arg.(float64))
-			}
-		case 64:
-			if k == reflect.String {
-				arg, err = strconv.ParseInt(arg.(string), 10, 64)
-			} else {
-				arg = int64(arg.(float64))
-			}
-		}
-
-		if err != nil {
-			return nil, err
-		}
+		return parseIntegerArg(arg, t.Size, true)
 
 	// support both number & string input
 	case abi.UintTy:
-		var ok bool
-		var err error
-
-		k := reflect.TypeOf(arg).Kind()
-		if k != reflect.String && k != reflect.Float64 {
-			return nil, ErrInvalidArg
-		}
-
-		var value uint64
-		switch t.Size {
-		default:
-			if k == reflect.String {
-				arg, ok = new(big.Int).SetString(arg.(string), 10)
-				if !ok {
-					return nil, ErrInvalidArg
-				}
-			} else {
-				arg = big.NewInt(int64(arg.(float64)))
-			}
-
-			if arg.(*big.Int).Cmp(big.NewInt(0)) < 0 {
-				return nil, ErrInvalidArg
-			}
-		case 8:
-			if k == reflect.String {
-				value, err = strconv.ParseUint(arg.(string), 10, 8)
-				arg = uint8(value)
-			} else {
-				arg = uint8(arg.(float64))
-			}
-		case 16:
-			if k == reflect.String {
-				value, err = strconv.ParseUint(arg.(string), 10, 16)
-				arg = uint16(value)
-			} else {
-				arg = uint16(arg.(float64))
-			}
-		case 32:
-			if k == reflect.String {
-				value, err = strconv.ParseUint(arg.(string), 10, 32)
-				arg = uint32(value)
-			} else {
-				arg = uint32(arg.(float64))
-			}
-		case 64:
-			if k == reflect.String {
-				arg, err = strconv.ParseUint(arg.(string), 10, 64)
-			} else {
-				arg = uint64(arg.(float64))
-			}
-		}
-
-		if err != nil {
-			return nil, err
-		}
+		return parseIntegerArg(arg, t.Size, false)
 
 	case abi.BytesTy:
 		if reflect.TypeOf(arg).Kind() != reflect.String {

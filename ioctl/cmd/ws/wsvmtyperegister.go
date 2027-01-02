@@ -33,7 +33,7 @@ func init() {
 }
 
 func registerVmType(name string) (any, error) {
-	caller, err := NewContractCaller(vmTypeABI, vmTypeAddress)
+	caller, err := NewContractCaller(vmTypeABI, config.ReadConfig.WsVmTypeContract)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to create contract caller")
 	}

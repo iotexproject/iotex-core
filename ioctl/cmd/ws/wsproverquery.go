@@ -59,7 +59,7 @@ func init() {
 }
 
 func queryProver(proverID *big.Int) (any, error) {
-	caller, err := NewContractCaller(proverStoreABI, proverStoreAddress)
+	caller, err := NewContractCaller(proverStoreABI, config.ReadConfig.WsProverStoreContract)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to new contract caller")
 	}
@@ -116,7 +116,7 @@ func queryProver(proverID *big.Int) (any, error) {
 }
 
 func queryProverVmType(proverID, vmType *big.Int) (string, error) {
-	caller, err := NewContractCaller(proverStoreABI, proverStoreAddress)
+	caller, err := NewContractCaller(proverStoreABI, config.ReadConfig.WsProverStoreContract)
 	if err != nil {
 		return "", errors.Wrap(err, "failed to new contract caller")
 	}

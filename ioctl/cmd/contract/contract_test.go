@@ -7,6 +7,8 @@ package contract
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"testing"
@@ -14,6 +16,9 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/stretchr/testify/require"
+
+	"github.com/iotexproject/iotex-core/v2/ioctl/output"
+	"github.com/iotexproject/iotex-core/v2/ioctl/util"
 )
 
 func TestParseAbiFile(t *testing.T) {
@@ -196,4 +201,86 @@ func TestParseOutputArgument(t *testing.T) {
 		r.True(ok)
 		r.Equal(test.expect, result)
 	}
+}
+
+func TestParseInputArgumentHardening(t *testing.T) {
+	r := require.New(t)
+	maxU256 := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
+	overU256 := new(big.Int).Lsh(big.NewInt(1), 256)
+	overI64 := new(big.Int).Lsh(big.NewInt(1), 63)
+
+	// Unquoted large JSON uint256 preserves exact precision (no float64 loss or ARM64 int64 saturation).
+	m, err := parseInput(`{"x":` + maxU256.String() + `,"y":` + overI64.String() + `}`)
+	r.NoError(err)
+	u256Ty, err := abi.NewType("uint256", "", nil)
+	r.NoError(err)
+	gotMax, err := parseInputArgument(&u256Ty, m["x"])
+	r.NoError(err)
+	r.Equal(0, maxU256.Cmp(gotMax.(*big.Int)))
+	gotOverI64, err := parseInputArgument(&u256Ty, m["y"])
+	r.NoError(err)
+	r.Equal(0, overI64.Cmp(gotOverI64.(*big.Int)))
+
+	// Table-driven bounds, nil, and fixed-array length checks.
+	cases := []struct {
+		name    string
+		abiType string
+		arg     interface{}
+		wantErr bool
+	}{
+		{"nil arg", "uint256", nil, true},
+		{"uint256 overflow", "uint256", json.Number(overU256.String()), true},
+		{"uint256 negative", "uint256", json.Number("-1"), true},
+		{"uint256 float rejected", "uint256", json.Number("1.5"), true},
+		{"uint8 max", "uint8", json.Number("255"), false},
+		{"uint8 overflow", "uint8", json.Number("256"), true},
+		{"uint8 negative", "uint8", json.Number("-1"), true},
+		{"int8 min", "int8", json.Number("-128"), false},
+		{"int8 max", "int8", json.Number("127"), false},
+		{"int8 overflow", "int8", json.Number("128"), true},
+		{"int8 underflow", "int8", json.Number("-129"), true},
+		{"fixed array exact", "uint8[2]", []interface{}{json.Number("1"), json.Number("2")}, false},
+		{"fixed array too short", "uint8[2]", []interface{}{json.Number("1")}, true},
+		{"fixed array too long", "uint8[2]", []interface{}{json.Number("1"), json.Number("2"), json.Number("3")}, true},
+		{"fixed array nil elem", "uint8[2]", []interface{}{json.Number("1"), nil}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ty, err := abi.NewType(tc.abiType, "", nil)
+			r.NoError(err)
+			r.NotPanics(func() {
+				_, err = parseInputArgument(&ty, tc.arg)
+			})
+			if tc.wantErr {
+				r.Error(err)
+			} else {
+				r.NoError(err)
+			}
+		})
+	}
+}
+
+func TestContractPrepareRequiresConfirmation(t *testing.T) {
+	r := require.New(t)
+	origChecker := _solVersionChecker
+	origAssumeYes := _prepareAssumeYes
+	origNonInteractive := output.NonInteractive
+	t.Cleanup(func() {
+		_solVersionChecker = origChecker
+		_prepareAssumeYes = origAssumeYes
+		output.NonInteractive = origNonInteractive
+	})
+
+	_solVersionChecker = func(string) (*util.Solidity, error) {
+		return nil, errors.New("solc not found")
+	}
+	_prepareAssumeYes = false
+	output.NonInteractive = true
+
+	err := prepare()
+	r.Error(err)
+	r.Contains(err.Error(), "use -y flag to skip confirmation")
+	var outErr output.ErrorMessage
+	r.True(errors.As(err, &outErr))
+	r.Equal(output.InputError, outErr.Code)
 }

@@ -84,6 +84,11 @@ var (
 		config.English: "set w3bstream vmType contract address for once",
 		config.Chinese: "一次设置w3bstream vmType合约地址",
 	}
+
+	_flagWsInsecureUsages = map[config.Language]string{
+		config.English: "insecure connection for once (default false)",
+		config.Chinese: "一次不安全的连接（默认为false）",
+	}
 )
 
 var (
@@ -135,6 +140,10 @@ func init() {
 	WsCmd.PersistentFlags().StringVar(
 		&config.ReadConfig.WsVmTypeContract, "vmType-contract",
 		config.ReadConfig.WsVmTypeContract, config.TranslateInLang(_flagVmTypeContractAddressUsages, config.UILanguage),
+	)
+	WsCmd.PersistentFlags().BoolVar(
+		&config.Insecure, "insecure", config.Insecure,
+		config.TranslateInLang(_flagWsInsecureUsages, config.UILanguage),
 	)
 	WsCmd.PersistentFlags().BoolVarP(
 		&AssumeYes, "assume-yes", "y", false, "answer yes for all confirmations",

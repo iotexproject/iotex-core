@@ -6,13 +6,14 @@
 package did
 
 import (
+	"net/url"
 	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/iotexproject/iotex-core/v2/ioctl/config"
 	"github.com/iotexproject/iotex-core/v2/ioctl/output"
-	"github.com/iotexproject/iotex-core/v2/pkg/util/addrutil"
+	"github.com/iotexproject/iotex-core/v2/ioctl/util"
 )
 
 // Multi-language support
@@ -38,20 +39,24 @@ var _didGetCmd = &cobra.Command{
 	},
 }
 
+func normalizeDIDAddress(raw string) (string, error) {
+	ethAddr, err := util.ParseEVMAddress(raw)
+	if err != nil {
+		return "", err
+	}
+	return ethAddr.Hex(), nil
+}
+
 func get(args []string) (err error) {
 	endpoint := args[0]
 	if err := validateResolverEndpoint(endpoint); err != nil {
 		return err
 	}
-	address := args[1]
-	if strings.HasPrefix(address, "io") {
-		ethAddress, err := addrutil.IoAddrToEvmAddr(address)
-		if err != nil {
-			return output.NewError(output.AddressError, "", err)
-		}
-		address = ethAddress.String()
+	address, err := normalizeDIDAddress(args[1])
+	if err != nil {
+		return err
 	}
-	resp, err := resolverHTTPClient().Get(strings.TrimRight(endpoint, "/") + "/did/" + address)
+	resp, err := resolverHTTPClient().Get(strings.TrimRight(endpoint, "/") + "/did/" + url.PathEscape(address))
 	if err != nil {
 		return output.NewError(output.ConvertError, "failed to get request", err)
 	}

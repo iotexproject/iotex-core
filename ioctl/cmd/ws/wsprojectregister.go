@@ -37,7 +37,8 @@ func init() {
 }
 
 func registerProject(projectID int64) (any, error) {
-	caller, err := NewContractCaller(projectRegistrarABI, projectRegistrarAddr)
+	registrarAddr := config.ReadConfig.WsProjectRegisterContract
+	caller, err := NewContractCaller(projectRegistrarABI, registrarAddr)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to create contract caller")
 	}
@@ -51,7 +52,7 @@ func registerProject(projectID int64) (any, error) {
 
 	_, err = caller.CallAndRetrieveResult(funcProjectRegister, []any{big.NewInt(projectID)}, result)
 	if err != nil {
-		return nil, handleCallError(err, "failed to call contract: "+projectRegistrarAddr+"."+funcProjectRegister)
+		return nil, handleCallError(err, "failed to call contract: "+registrarAddr+"."+funcProjectRegister)
 	}
 
 	v, err := result.Result()

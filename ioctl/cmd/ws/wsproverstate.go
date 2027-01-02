@@ -59,7 +59,7 @@ func init() {
 }
 
 func pauseProver(proverID *big.Int) (any, error) {
-	caller, err := NewContractCaller(proverStoreABI, proverStoreAddress)
+	caller, err := NewContractCaller(proverStoreABI, config.ReadConfig.WsProverStoreContract)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to new contract caller")
 	}
@@ -77,7 +77,7 @@ func pauseProver(proverID *big.Int) (any, error) {
 }
 
 func resumeProver(proverID *big.Int) (any, error) {
-	caller, err := NewContractCaller(proverStoreABI, proverStoreAddress)
+	caller, err := NewContractCaller(proverStoreABI, config.ReadConfig.WsProverStoreContract)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to new contract caller")
 	}

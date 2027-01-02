@@ -73,8 +73,8 @@ func formatSignAuthSummary(signer string, delegate common.Address, authNonce uin
 	)
 	if iotexChainID != 0 {
 		summary += fmt.Sprintf("\n  iotexChainID: %d", iotexChainID)
-		if warning := checkEVMChainIDMismatch(iotexChainID, evmChainID); warning != "" {
-			summary += "\n  " + warning
+		if err := checkEVMChainIDMismatch(iotexChainID, evmChainID); err != nil {
+			summary += "\n  WARNING: " + err.Error()
 		}
 	}
 	return summary

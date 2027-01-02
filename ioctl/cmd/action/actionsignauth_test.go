@@ -9,10 +9,15 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/iotexproject/go-pkgs/crypto"
+	"github.com/iotexproject/iotex-address/address"
+	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 
@@ -50,12 +55,80 @@ func TestResolveEVMChainIDWithSource(t *testing.T) {
 func TestCheckEVMChainIDMismatch(t *testing.T) {
 	r := require.New(t)
 
-	r.Empty(checkEVMChainIDMismatch(1, 4689))
-	r.Empty(checkEVMChainIDMismatch(99, 12345))
-	warn := checkEVMChainIDMismatch(1, 4690)
-	r.Contains(warn, "WARNING")
-	r.Contains(warn, "4690")
-	r.Contains(warn, "4689")
+	r.NoError(checkEVMChainIDMismatch(1, 4689))
+	r.NoError(checkEVMChainIDMismatch(99, 12345))
+	err := checkEVMChainIDMismatch(1, 4690)
+	r.Error(err)
+	r.Contains(err.Error(), "4690")
+	r.Contains(err.Error(), "4689")
+}
+
+func TestParseDecimalsResultAndConfirmNote(t *testing.T) {
+	r := require.New(t)
+
+	cases := []struct {
+		name    string
+		hex     string
+		want    uint8
+		wantErr bool
+	}{
+		{"empty defaults to 0", "", 0, false},
+		{"18 decimals", strings.Repeat("0", 62) + "12", 18, false},
+		{"128 unsigned uint8", strings.Repeat("0", 62) + "80", 128, false},
+		{"255 max uint8", strings.Repeat("0", 62) + "ff", 255, false},
+		{"0x prefix accepted", "0x" + strings.Repeat("0", 62) + "06", 6, false},
+		{"short hex rejected", "12", 0, true},
+		{"high byte non-zero rejected", strings.Repeat("0", 60) + "0100", 0, true},
+		{"invalid hex rejected", "zz", 0, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseDecimalsResult(tc.hex)
+			if tc.wantErr {
+				r.Error(err)
+			} else {
+				r.NoError(err)
+				r.Equal(tc.want, got)
+			}
+		})
+	}
+
+	contractAddr, err := address.FromString("io1cl6rl2ev5dfa988qmgzg2x4hfazmp9vn2g66ng")
+	r.NoError(err)
+	note := formatXrc20ConfirmNote("transfer", contractAddr, "1.5", 18, big.NewInt(1500000000000000000))
+	r.Contains(note, "resolved decimals: 18")
+	r.Contains(note, "raw base units: 1500000000000000000")
+}
+
+func TestPrintActionProtoSanitizesUnknownCore(t *testing.T) {
+	r := require.New(t)
+	sk, err := crypto.GenerateKey()
+	r.NoError(err)
+	defer sk.Zero()
+
+	act := &iotextypes.Action{
+		Core: &iotextypes.ActionCore{
+			Version:  1,
+			Nonce:    1,
+			GasLimit: 10000,
+			GasPrice: "1000000000000",
+			Action: &iotextypes.ActionCore_StakeCreate{
+				StakeCreate: &iotextypes.StakeCreate{
+					CandidateName: "evil\x1b[31mname",
+					StakedAmount:  "100",
+					Payload:       []byte("\x1b]0;pwn\x07"),
+				},
+			},
+		},
+		SenderPubKey: sk.PublicKey().Bytes(),
+		Signature:    []byte{0x01, 0x02},
+	}
+
+	out, err := printActionProto(act)
+	r.NoError(err)
+	r.Contains(out, "rawActionCore: ")
+	r.NotContains(out, "\x1b")
+	r.NotContains(out, "\x07")
 }
 
 func TestFormatSignAuthSummary(t *testing.T) {

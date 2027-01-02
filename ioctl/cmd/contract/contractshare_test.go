@@ -10,8 +10,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 )
 
@@ -155,12 +158,12 @@ func TestRename(t *testing.T) {
 	r.True(isExist(dst))
 }
 
-func TestRenameSymlinkMovesLinkNotTarget(t *testing.T) {
+func TestRenameRejectsSymlinkSource(t *testing.T) {
 	r := require.New(t)
 	root := t.TempDir()
 	sharedDir := filepath.Join(root, "shared")
 	outsideDir := filepath.Join(root, "outside")
-	r.NoError(os.MkdirAll(sharedDir, 0750))
+	r.NoError(os.MkdirAll(filepath.Join(sharedDir, "a", "b"), 0750))
 	r.NoError(os.MkdirAll(outsideDir, 0750))
 
 	realFile := filepath.Join(sharedDir, "real.sol")
@@ -168,33 +171,31 @@ func TestRenameSymlinkMovesLinkNotTarget(t *testing.T) {
 	aliasLink := filepath.Join(sharedDir, "alias.sol")
 	r.NoError(os.Symlink("real.sol", aliasLink))
 
-	oldPath, err := safeJoinParentPath(sharedDir, "alias.sol")
-	r.NoError(err)
-	newPath, err := safeJoinRenameDestPath(sharedDir, "alias2.sol")
-	r.NoError(err)
+	// Renaming any symlink source (including relocating a nested relative symlink) must fail.
+	nestedLink := filepath.Join(sharedDir, "a", "b", "rel.sol")
+	r.NoError(os.Symlink(filepath.Join("..", "..", "real.sol"), nestedLink))
 
-	c := make(chan bool, 1)
-	rename(oldPath, newPath, c)
-	r.True(<-c)
+	for _, tc := range []struct {
+		src, dst string
+	}{
+		{"alias.sol", "alias2.sol"},
+		{"a/b/rel.sol", "escaped.sol"},
+	} {
+		oldPath, err := safeJoinParentPath(sharedDir, tc.src)
+		r.NoError(err)
+		newPath, err := safeJoinRenameDestPath(sharedDir, tc.dst)
+		r.NoError(err)
 
-	// real.sol must still exist at its original path.
-	data, err := os.ReadFile(realFile)
-	r.NoError(err)
-	r.Equal("contract Real {}", string(data))
-
-	// alias2.sol must be the symlink pointing to real.sol, and alias.sol is gone.
-	_, err = os.Lstat(aliasLink)
-	r.True(os.IsNotExist(err))
-	fi, err := os.Lstat(filepath.Join(sharedDir, "alias2.sol"))
-	r.NoError(err)
-	r.NotZero(fi.Mode() & os.ModeSymlink)
-	target, err := os.Readlink(filepath.Join(sharedDir, "alias2.sol"))
-	r.NoError(err)
-	r.Equal("real.sol", target)
+		c := make(chan bool, 1)
+		rename(oldPath, newPath, c)
+		r.False(<-c)
+		_, err = os.Lstat(newPath)
+		r.True(os.IsNotExist(err))
+	}
 
 	// Parent symlink escaping sharedDir must still be rejected.
 	r.NoError(os.Symlink(outsideDir, filepath.Join(sharedDir, "escape-dir")))
-	_, err = safeJoinParentPath(sharedDir, "escape-dir/a.sol")
+	_, err := safeJoinParentPath(sharedDir, "escape-dir/a.sol")
 	r.Error(err)
 	r.Contains(err.Error(), "escapes shared directory")
 
@@ -209,6 +210,107 @@ func TestRenameSymlinkMovesLinkNotTarget(t *testing.T) {
 	// Root itself (".") must be rejected for rename.
 	_, err = safeJoinParentPath(sharedDir, ".")
 	r.Error(err)
+}
+
+func TestSafeJoinRejectsDotComponents(t *testing.T) {
+	r := require.New(t)
+	sharedDir := t.TempDir()
+	r.NoError(os.MkdirAll(filepath.Join(sharedDir, ".git"), 0750))
+	r.NoError(os.WriteFile(filepath.Join(sharedDir, ".git", "config"), []byte("[core]"), 0600))
+	r.NoError(os.WriteFile(filepath.Join(sharedDir, ".env"), []byte("SECRET=1"), 0600))
+	r.NoError(os.Symlink(".git/config", filepath.Join(sharedDir, "link-to-git")))
+
+	for _, p := range []string{".git/config", ".env", "sub/.env", "sub/.ssh/id_rsa", ".hidden"} {
+		_, err := safeJoinPath(sharedDir, p)
+		r.Error(err, p)
+		_, err = safeJoinParentPath(sharedDir, p)
+		r.Error(err, p)
+		_, err = safeJoinRenameDestPath(sharedDir, p)
+		r.Error(err, p)
+	}
+
+	// Symlink resolving to a dot-prefixed path must also be rejected.
+	_, err := safeJoinPath(sharedDir, "link-to-git")
+	r.Error(err)
+	_, err = safeJoinRenameDestPath(sharedDir, "link-to-git")
+	r.Error(err)
+}
+
+func TestShareHandlerAuthAndSecurity(t *testing.T) {
+	r := require.New(t)
+	origIDE := _iotexIDE
+	_iotexIDE = "https://ide.iotex.io"
+	t.Cleanup(func() { _iotexIDE = origIDE })
+
+	sharedDir := t.TempDir()
+	r.NoError(os.WriteFile(filepath.Join(sharedDir, "ok.sol"), []byte("contract Ok {}"), 0600))
+	r.NoError(os.WriteFile(filepath.Join(sharedDir, ".env"), []byte("SECRET=1"), 0600))
+	r.NoError(os.Symlink("ok.sol", filepath.Join(sharedDir, "sym.sol")))
+
+	token, err := generateSessionToken()
+	r.NoError(err)
+	r.Len(token, _sessionTokenBytes*2)
+
+	srv := httptest.NewServer(newShareHandler(sharedDir, token, []string{"ok.sol"}))
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	hdr := http.Header{"Origin": {"https://ide.iotex.io"}}
+
+	// Missing and wrong tokens are rejected with 401 before WebSocket upgrade.
+	for _, u := range []string{wsURL, wsURL + "?token=wrong"} {
+		_, resp, err := websocket.DefaultDialer.Dial(u, hdr)
+		r.Error(err)
+		r.NotNil(resp)
+		r.Equal(http.StatusUnauthorized, resp.StatusCode)
+	}
+
+	// Valid token via header connects cleanly and enforces sandbox checks.
+	authHdr := http.Header{
+		"Origin":        {"https://ide.iotex.io"},
+		"X-IoTeX-Token": {token},
+	}
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, authHdr)
+	r.NoError(err)
+	defer conn.Close()
+
+	sendReq := func(req requestMessage) responseMessage {
+		r.NoError(conn.WriteJSON(req))
+		var resp responseMessage
+		r.NoError(conn.ReadJSON(&resp))
+		return resp
+	}
+
+	resp := sendReq(requestMessage{ID: "1", Key: "get", Payload: []interface{}{map[string]interface{}{"path": ".env"}}})
+	r.NotEmpty(resp.Error)
+
+	resp = sendReq(requestMessage{ID: "2", Key: "rename", Payload: []interface{}{map[string]interface{}{"oldPath": "sym.sol", "newPath": "moved.sol"}}})
+	r.NotEmpty(resp.Error)
+	r.Equal(false, resp.Payload)
+
+	resp = sendReq(requestMessage{ID: "3", Key: "get", Payload: []interface{}{map[string]interface{}{"path": "ok.sol"}}})
+	r.Empty(resp.Error)
+
+	// Concurrent connections operating on files stay race-free under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			c, _, err := websocket.DefaultDialer.Dial(wsURL+"?token="+token, hdr)
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			_ = c.WriteJSON(requestMessage{ID: "c", Key: "set", Payload: []interface{}{map[string]interface{}{
+				"path":    "concurrent.sol",
+				"content": "contract C {}",
+			}}})
+			var out responseMessage
+			_ = c.ReadJSON(&out)
+		}(i)
+	}
+	wg.Wait()
 }
 
 func TestExtractPayloadHelpers(t *testing.T) {

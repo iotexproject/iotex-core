@@ -259,8 +259,11 @@ func printActionProto(act *iotextypes.Action) (string, error) {
 		result += "  >\n" +
 			">\n"
 	default:
-		bs, _ := protoV1.Marshal(core)
-		result += string(bs)
+		bs, err := protoV1.Marshal(core)
+		if err != nil {
+			return "", output.NewError(output.SerializationError, "failed to marshal action core", err)
+		}
+		result += fmt.Sprintf("rawActionCore: %s\n", hex.EncodeToString(bs))
 	}
 	result += fmt.Sprintf("senderPubKey: %x\n", act.SenderPubKey) +
 		fmt.Sprintf("signature: %x\n", act.Signature)

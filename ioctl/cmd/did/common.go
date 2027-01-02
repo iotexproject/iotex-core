@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"math/big"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -23,7 +22,6 @@ import (
 	iotexcrypto "github.com/iotexproject/go-pkgs/crypto"
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/account"
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/action"
-	"github.com/iotexproject/iotex-core/v2/ioctl/config"
 	"github.com/iotexproject/iotex-core/v2/ioctl/output"
 	"github.com/iotexproject/iotex-core/v2/ioctl/util"
 	"github.com/iotexproject/iotex-core/v2/pkg/util/addrutil"
@@ -72,65 +70,18 @@ type (
 )
 
 func resolverHTTPClient() *http.Client {
-	return &http.Client{
-		Timeout: _resolverHTTPTimeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= _resolverMaxRedirects {
-				return fmt.Errorf("stopped after %d redirects", _resolverMaxRedirects)
-			}
-			if len(via) > 0 && strings.EqualFold(via[0].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
-				return output.NewError(output.ValidationError,
-					fmt.Sprintf("refusing HTTPS to %s redirect to %s", req.URL.Scheme, req.URL.Host), nil)
-			}
-			return validateResolverEndpoint(req.URL.String())
-		},
-	}
-}
-
-func isLoopbackHost(host string) bool {
-	if strings.EqualFold(host, "localhost") {
-		return true
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		return ip.IsLoopback()
-	}
-	return false
+	return util.NewHardenedHTTPClient(_resolverHTTPTimeout, _resolverMaxRedirects, validateResolverEndpoint)
 }
 
 // validateResolverEndpoint enforces https:// by default and only allows http://
 // for loopback hosts (localhost, 127.0.0.1, ::1) or when --insecure is set.
 func validateResolverEndpoint(endpoint string) error {
-	u, err := url.Parse(strings.TrimSpace(endpoint))
-	if err != nil {
-		return output.NewError(output.ValidationError, "invalid resolver endpoint URL", err)
-	}
-	if u.Host == "" {
-		return output.NewError(output.ValidationError, "resolver endpoint must include a host", nil)
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "https":
-		return nil
-	case "http":
-		if config.Insecure || isLoopbackHost(u.Hostname()) {
-			return nil
-		}
-		return output.NewError(output.ValidationError,
-			"resolver endpoint must use https:// (use --insecure to allow plain http:// for non-loopback hosts)", nil)
-	default:
-		return output.NewError(output.ValidationError,
-			fmt.Sprintf("unsupported resolver endpoint scheme %q (expected https)", u.Scheme), nil)
-	}
+	_, err := util.ValidateHTTPEndpoint(endpoint, "resolver", false)
+	return err
 }
 
 func readBoundedBody(r io.Reader, maxBytes int64) ([]byte, error) {
-	body, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(body)) > maxBytes {
-		return nil, fmt.Errorf("response body exceeds maximum size of %d bytes", maxBytes)
-	}
-	return body, nil
+	return util.ReadBoundedBody(r, maxBytes)
 }
 
 func decodeHash32(name, hexStr string) ([]byte, error) {
@@ -149,7 +100,7 @@ func getPermit(endpoint, address string) (*Permit, error) {
 	if err := validateResolverEndpoint(endpoint); err != nil {
 		return nil, err
 	}
-	resp, err := resolverHTTPClient().Get(strings.TrimRight(endpoint, "/") + "/did/" + address + "/permit")
+	resp, err := resolverHTTPClient().Get(strings.TrimRight(endpoint, "/") + "/did/" + url.PathEscape(address) + "/permit")
 	if err != nil {
 		return nil, err
 	}
@@ -170,8 +121,7 @@ func getPermit(endpoint, address string) (*Permit, error) {
 	return &data, nil
 }
 
-// signType sign typed message
-func signType(key *ecdsa.PrivateKey, separator, hash string) (*Signature, error) {
+func computeEIP712Digest(separator, hash string) ([]byte, error) {
 	separatorBytes, err := decodeHash32("DOMAIN_SEPARATOR", separator)
 	if err != nil {
 		return nil, err
@@ -187,7 +137,15 @@ func signType(key *ecdsa.PrivateKey, separator, hash string) (*Signature, error)
 	data = append(data, hashBytes...)
 	sha := sha3.NewLegacyKeccak256()
 	sha.Write(data)
-	signHash := sha.Sum(nil)
+	return sha.Sum(nil), nil
+}
+
+// signType sign typed message
+func signType(key *ecdsa.PrivateKey, separator, hash string) (*Signature, error) {
+	signHash, err := computeEIP712Digest(separator, hash)
+	if err != nil {
+		return nil, err
+	}
 
 	sig, err := crypto.Sign(signHash, key)
 	if err != nil {
@@ -242,9 +200,14 @@ func loadPublicKey(key *ecdsa.PrivateKey) ([]byte, error) {
 }
 
 func formatPermitSummary(endpoint, addr string, permit *Permit) string {
+	digestLine := ""
+	if digest, err := computeEIP712Digest(permit.Separator, permit.PermitHash); err == nil {
+		digestLine = fmt.Sprintf("\n  signingDigest: %s", hexutil.Encode(digest))
+	}
 	return fmt.Sprintf(
-		"DID permit signing request:\n  endpoint: %s\n  signer: %s\n  DOMAIN_SEPARATOR: %s\n  permitHash: %s",
-		endpoint, addr, permit.Separator, permit.PermitHash,
+		"DID permit signing request:\n  endpoint: %s\n  signer: %s\n  DOMAIN_SEPARATOR: %s\n  permitHash: %s%s\nWARNING: You are signing a raw EIP-712 digest provided by a remote resolver. "+
+			"The underlying permit fields are not verified locally; only proceed if you trust this resolver.",
+		endpoint, addr, permit.Separator, permit.PermitHash, digestLine,
 	)
 }
 

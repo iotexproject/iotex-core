@@ -66,22 +66,24 @@ var wsProject = &cobra.Command{
 	}, config.UILanguage),
 }
 
-// ioctl global configuration
-var (
-	ipfsEndpoint = "ipfs.mainnet.iotex.io"
-)
+const _defaultIPFSEndpoint = "ipfs.mainnet.iotex.io"
+
+func wsIPFSEndpoint() string {
+	if config.ReadConfig.IPFSEndpoint != "" {
+		return config.ReadConfig.IPFSEndpoint
+	}
+	return _defaultIPFSEndpoint
+}
 
 // contracts and abis
 var (
 	//go:embed contracts/abis/ProjectRegistrar.json
 	projectRegistrarJSON []byte
 	projectRegistrarABI  abi.ABI
-	projectRegistrarAddr string
 
 	//go:embed contracts/abis/W3bstreamProject.json
-	projectStoreJSON    []byte
-	projectStoreABI     abi.ABI
-	projectStoreAddress string
+	projectStoreJSON []byte
+	projectStoreABI  abi.ABI
 )
 
 // contract function
@@ -112,12 +114,10 @@ func init() {
 	if err != nil {
 		panic(err)
 	}
-	projectRegistrarAddr = config.ReadConfig.WsProjectRegisterContract
 	projectStoreABI, err = abi.JSON(bytes.NewReader(projectStoreJSON))
 	if err != nil {
 		panic(err)
 	}
-	projectStoreAddress = config.ReadConfig.WsProjectStoreContract
 
 	WsCmd.AddCommand(wsProject)
 }

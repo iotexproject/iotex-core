@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math/big"
 
-	"github.com/iotexproject/iotex-address/address"
 	"github.com/spf13/cobra"
 
 	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/ws"
@@ -51,7 +50,7 @@ func init() {
 func setName(args []string) error {
 	name := args[0]
 
-	ioioIDStore, err := address.FromHex(ioIDStore)
+	ioioIDStore, err := parseIoAddress(ioIDStore)
 	if err != nil {
 		return output.NewError(output.AddressError, "failed to convert ioIDStore address", err)
 	}
@@ -60,8 +59,12 @@ func setName(args []string) error {
 	if err != nil {
 		return output.NewError(output.ConvertError, "failed to read project", err)
 	}
+	projectEthAddr, err := unpackAddressResult(projectAddr)
+	if err != nil {
+		return output.NewError(output.ConvertError, "failed to parse project address", err)
+	}
 
-	caller, err := ws.NewContractCaller(projectABI, projectAddr[0].(address.Address).String())
+	caller, err := ws.NewContractCaller(projectABI, projectEthAddr.Hex())
 	if err != nil {
 		return output.NewError(output.SerializationError, "failed to create contract caller", err)
 	}

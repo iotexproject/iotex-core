@@ -2,7 +2,6 @@ package ws
 
 import (
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/url"
 
@@ -57,13 +56,12 @@ func init() {
 }
 
 func queryMessageStatus(id string, tok string) (string, error) {
-	u := url.URL{
-		Scheme: "http",
-		Host:   config.ReadConfig.WsEndpoint,
-		Path:   "/message/" + id,
+	targetURL, err := buildWsMessageURL(config.ReadConfig.WsEndpoint, "/message/"+url.PathEscape(id), tok != "")
+	if err != nil {
+		return "", err
 	}
 
-	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
+	req, err := http.NewRequest(http.MethodGet, targetURL, nil)
 	if err != nil {
 		return "", errors.Wrap(err, "failed to new http request")
 	}
@@ -72,7 +70,7 @@ func queryMessageStatus(id string, tok string) (string, error) {
 		req.Header.Set("Authorization", tok)
 	}
 
-	rsp, err := http.DefaultClient.Do(req)
+	rsp, err := wsHTTPClient(tok != "").Do(req)
 	if err != nil {
 		return "", errors.Wrap(err, "call w3bstream failed")
 	}
@@ -86,7 +84,7 @@ func queryMessageStatus(id string, tok string) (string, error) {
 		return "", errors.Errorf("responded status code: %d", sc)
 	}
 
-	rspbody, err := io.ReadAll(rsp.Body)
+	rspbody, err := readBoundedWsBody(rsp.Body)
 	if err != nil {
 		return "", errors.Wrap(err, "read responded body failed")
 	}

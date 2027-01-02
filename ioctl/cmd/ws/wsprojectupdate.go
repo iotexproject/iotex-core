@@ -44,10 +44,11 @@ func init() {
 }
 
 func updateProject(projectID *big.Int, filename, hashstr string) (any, error) {
+	endpoint := wsIPFSEndpoint()
 	if !AssumeYes {
 		confirmed, err := output.Confirm(fmt.Sprintf(
 			"Upload project file to IPFS and update project:\n  projectID: %s\n  file: %s\n  ipfsEndpoint: %s\nPlease confirm your action.\n",
-			projectID.String(), filename, ipfsEndpoint,
+			projectID.String(), filename, endpoint,
 		))
 		if err != nil {
 			return nil, output.NewError(output.InputError, "use -y flag to skip confirmation", err)
@@ -57,12 +58,12 @@ func updateProject(projectID *big.Int, filename, hashstr string) (any, error) {
 		}
 	}
 
-	uri, hashval, err := uploadToIPFS(ipfsEndpoint, filename, hashstr)
+	uri, hashval, err := uploadToIPFS(endpoint, filename, hashstr)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to upload project file to ipfs")
 	}
 
-	caller, err := NewContractCaller(projectStoreABI, projectStoreAddress)
+	caller, err := NewContractCaller(projectStoreABI, config.ReadConfig.WsProjectStoreContract)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to create contract caller")
 	}

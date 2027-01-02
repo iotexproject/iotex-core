@@ -59,7 +59,7 @@ func init() {
 }
 
 func pauseProject(projectID *big.Int) (any, error) {
-	caller, err := NewContractCaller(projectStoreABI, projectStoreAddress)
+	caller, err := NewContractCaller(projectStoreABI, config.ReadConfig.WsProjectStoreContract)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to new contract caller")
 	}
@@ -77,7 +77,7 @@ func pauseProject(projectID *big.Int) (any, error) {
 }
 
 func resumeProject(projectID *big.Int) (any, error) {
-	caller, err := NewContractCaller(projectStoreABI, projectStoreAddress)
+	caller, err := NewContractCaller(projectStoreABI, config.ReadConfig.WsProjectStoreContract)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to new contract caller")
 	}

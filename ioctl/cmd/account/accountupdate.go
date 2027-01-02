@@ -8,6 +8,8 @@ package account
 import (
 	"bytes"
 	"fmt"
+	"os"
+	"path/filepath"
 
 	"github.com/ethereum/go-ethereum/accounts/keystore"
 	"github.com/spf13/cobra"
@@ -88,9 +90,8 @@ func accountUpdate(arg string) error {
 		if password != passwordAgain {
 			return output.NewError(output.ValidationError, ErrPasswdNotMatch.Error(), nil)
 		}
-
-		if err := crypto.UpdatePrivateKeyPasswordToPem(filePath, currentPassword, password); err != nil {
-			return output.NewError(output.KeystoreError, "failed to update pem file", err)
+		if err := updateSm2PemPasswordAtomic(filePath, currentPassword, password); err != nil {
+			return err
 		}
 	} else {
 		// find the keystore and update
@@ -132,5 +133,58 @@ func accountUpdate(arg string) error {
 	}
 
 	output.PrintResult(fmt.Sprintf("Account #%s has been updated.", account))
+	return nil
+}
+
+func updateSm2PemPasswordAtomic(filePath, currentPassword, newPassword string) error {
+	if newPassword == "" {
+		return output.NewError(output.ValidationError, "new password cannot be empty for SM2 PEM key", nil)
+	}
+	prvKey, err := crypto.ReadPrivateKeyFromPem(filePath, currentPassword)
+	if err != nil {
+		return output.NewError(output.CryptoError, "error occurs when checking current password", err)
+	}
+	defer prvKey.Zero()
+
+	sm2Key, ok := prvKey.(*crypto.P256sm2PrvKey)
+	if !ok {
+		return output.NewError(output.CryptoError, "PEM key is not an SM2 private key", nil)
+	}
+
+	tmpFile, err := os.CreateTemp(filepath.Dir(filePath), ".sm2-pem-update-*")
+	if err != nil {
+		return output.NewError(output.WriteFileError, "failed to create temporary pem file", err)
+	}
+	tmpPath := tmpFile.Name()
+	keepTmp := false
+	defer func() {
+		if !keepTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmpFile.Chmod(0600); err != nil {
+		_ = tmpFile.Close()
+		return output.NewError(output.WriteFileError, "failed to set permissions on temporary pem file", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return output.NewError(output.WriteFileError, "failed to close temporary pem file", err)
+	}
+
+	if err := crypto.WritePrivateKeyToPem(tmpPath, sm2Key, newPassword); err != nil {
+		return output.NewError(output.KeystoreError, "failed to write updated pem file", err)
+	}
+	if err := os.Chmod(tmpPath, 0600); err != nil {
+		return output.NewError(output.WriteFileError, "failed to set permissions on updated pem file", err)
+	}
+	verified, err := crypto.ReadPrivateKeyFromPem(tmpPath, newPassword)
+	if err != nil {
+		return output.NewError(output.KeystoreError, "failed to verify updated pem file", err)
+	}
+	verified.Zero()
+
+	if err := os.Rename(tmpPath, filePath); err != nil {
+		return output.NewError(output.WriteFileError, "failed to replace pem file", err)
+	}
+	keepTmp = true
 	return nil
 }
