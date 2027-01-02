@@ -6,6 +6,7 @@
 package action
 
 import (
+	"bytes"
 	"math/big"
 	"testing"
 
@@ -161,20 +162,11 @@ func TestSendAction(t *testing.T) {
 
 	t.Run("failed to get privateKey", func(t *testing.T) {
 		expectedErr := errors.New("failed to get privateKey")
-		client.EXPECT().AskToConfirm(gomock.Any()).Return(true, nil).Times(1)
 		client.EXPECT().ReadSecret().Return("", expectedErr).Times(1)
 
 		cmd := NewActionCmd(client)
 		err = SendAction(client, cmd, elp, accAddr.String(), "", 0, false)
 		require.Contains(err.Error(), expectedErr.Error())
-	})
-
-	t.Run("quit before decrypting key", func(t *testing.T) {
-		client.EXPECT().AskToConfirm(gomock.Any()).Return(false, nil).Times(1)
-
-		cmd := NewActionCmd(client)
-		err = SendAction(client, cmd, elp, accAddr.String(), "", 0, false)
-		require.NoError(err)
 	})
 
 	client.EXPECT().APIServiceClient().Return(apiServiceClient, nil).AnyTimes()
@@ -188,22 +180,28 @@ func TestSendAction(t *testing.T) {
 	}).AnyTimes()
 
 	t.Run("sends signed action to blockchain", func(t *testing.T) {
-		client.EXPECT().AskToConfirm(gomock.Any()).Return(true, nil)
+		var out bytes.Buffer
+		cmd := NewActionCmd(client)
+		cmd.SetOut(&out)
+
 		apiServiceClient.EXPECT().GetChainMeta(gomock.Any(), gomock.Any()).Return(chainMetaResponse, nil)
 		apiServiceClient.EXPECT().GetAccount(gomock.Any(), gomock.Any()).Return(accountResponse, nil)
+		client.EXPECT().AskToConfirm(gomock.Any()).DoAndReturn(func(string) (bool, error) {
+			require.NotEmpty(out.String(), "action details must be printed before confirmation prompt")
+			return true, nil
+		})
 		apiServiceClient.EXPECT().SendAction(gomock.Any(), gomock.Any()).Return(&iotexapi.SendActionResponse{}, nil)
 
-		cmd := NewActionCmd(client)
 		err = SendAction(client, cmd, elp, accAddr.String(), passwd, 1, false)
 		require.NoError(err)
 	})
 
 	t.Run("send action with nonce", func(t *testing.T) {
 		mnemonic := "lake stove quarter shove dry matrix hire split wide attract argue core"
-		client.EXPECT().AskToConfirm(gomock.Any()).Return(true, nil)
 		client.EXPECT().HdwalletMnemonic(gomock.Any()).Return(mnemonic, nil)
 		apiServiceClient.EXPECT().GetChainMeta(gomock.Any(), gomock.Any()).Return(chainMetaResponse, nil)
 		apiServiceClient.EXPECT().GetAccount(gomock.Any(), gomock.Any()).Return(accountResponse, nil)
+		client.EXPECT().AskToConfirm(gomock.Any()).Return(true, nil)
 		apiServiceClient.EXPECT().SendAction(gomock.Any(), gomock.Any()).Return(&iotexapi.SendActionResponse{}, nil)
 
 		cmd := NewActionCmd(client)
@@ -212,15 +210,25 @@ func TestSendAction(t *testing.T) {
 	})
 
 	t.Run("quit action command", func(t *testing.T) {
-		client.EXPECT().AskToConfirm(gomock.Any()).Return(false, nil)
-
+		var out bytes.Buffer
 		cmd := NewActionCmd(client)
+		cmd.SetOut(&out)
+
+		apiServiceClient.EXPECT().GetChainMeta(gomock.Any(), gomock.Any()).Return(chainMetaResponse, nil)
+		apiServiceClient.EXPECT().GetAccount(gomock.Any(), gomock.Any()).Return(accountResponse, nil)
+		client.EXPECT().AskToConfirm(gomock.Any()).DoAndReturn(func(string) (bool, error) {
+			require.NotEmpty(out.String(), "action details must be printed before confirmation prompt")
+			return false, nil
+		})
+
 		err = SendAction(client, cmd, elp, accAddr.String(), passwd, 1, false)
 		require.NoError(err)
 	})
 
 	t.Run("failed to ask confirm", func(t *testing.T) {
 		expectedErr := errors.New("failed to ask confirm")
+		apiServiceClient.EXPECT().GetChainMeta(gomock.Any(), gomock.Any()).Return(chainMetaResponse, nil)
+		apiServiceClient.EXPECT().GetAccount(gomock.Any(), gomock.Any()).Return(accountResponse, nil)
 		client.EXPECT().AskToConfirm(gomock.Any()).Return(false, expectedErr)
 
 		cmd := NewActionCmd(client)
@@ -230,7 +238,6 @@ func TestSendAction(t *testing.T) {
 
 	t.Run("failed to pass balance check", func(t *testing.T) {
 		expectedErr := errors.New("failed to pass balance check")
-		client.EXPECT().AskToConfirm(gomock.Any()).Return(true, nil)
 		apiServiceClient.EXPECT().GetChainMeta(gomock.Any(), gomock.Any()).Return(chainMetaResponse, nil)
 		apiServiceClient.EXPECT().GetAccount(gomock.Any(), gomock.Any()).Return(nil, expectedErr)
 
@@ -242,7 +249,6 @@ func TestSendAction(t *testing.T) {
 	t.Run("failed to get nonce", func(t *testing.T) {
 		mnemonic := "lake stove quarter shove dry matrix hire split wide attract argue core"
 		expectedErr := errors.New("failed to get nonce")
-		client.EXPECT().AskToConfirm(gomock.Any()).Return(true, nil)
 		client.EXPECT().HdwalletMnemonic(gomock.Any()).Return(mnemonic, nil)
 		apiServiceClient.EXPECT().GetChainMeta(gomock.Any(), gomock.Any()).Return(chainMetaResponse, nil)
 		apiServiceClient.EXPECT().GetAccount(gomock.Any(), gomock.Any()).Return(nil, expectedErr)
@@ -253,7 +259,6 @@ func TestSendAction(t *testing.T) {
 	})
 	t.Run("failed to get chain meta", func(t *testing.T) {
 		expectedErr := errors.New("failed to get chain meta")
-		client.EXPECT().AskToConfirm(gomock.Any()).Return(true, nil)
 		apiServiceClient.EXPECT().GetChainMeta(gomock.Any(), gomock.Any()).Return(nil, expectedErr)
 
 		cmd := NewActionCmd(client)

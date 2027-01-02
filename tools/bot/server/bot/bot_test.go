@@ -6,11 +6,12 @@
 package bot
 
 import (
-	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/iotexproject/go-pkgs/crypto"
 	"github.com/stretchr/testify/require"
+	uconfig "go.uber.org/config"
 
 	"github.com/iotexproject/iotex-core/v2/tools/bot/config"
 )
@@ -51,10 +52,29 @@ func TestSignerSelectionAndConfigHygiene(t *testing.T) {
 		require.Error(t, svc.start())
 	})
 
-	t.Run("config.yaml has no committed private key", func(t *testing.T) {
-		raw, err := os.ReadFile(filepath.Join("..", "..", "config.yaml"))
+	t.Run("transfer rejects negative or invalid amount", func(t *testing.T) {
+		sk, err := crypto.GenerateKey()
 		require.NoError(t, err)
-		require.NotContains(t, string(raw), "0d4d9b248110257c575ef2e8d93dd53471d9178984482817dcbd6edb607f8cc5")
+		defer sk.Zero()
+
+		for _, amount := range []string{"-1", "-1000000", "not-a-number", ""} {
+			cfg := config.Config{}
+			cfg.Transfer.AmountInRau = amount
+			svc := &Transfer{cfg: cfg}
+			_, err := svc.transfer(sk)
+			require.ErrorContains(t, err, "amount convert error")
+		}
+	})
+
+	t.Run("config.yaml has no committed private keys and enforces TLS", func(t *testing.T) {
+		provider, err := uconfig.NewYAML(uconfig.File(filepath.Join("..", "..", "config.yaml")))
+		require.NoError(t, err)
+		var cfg config.Config
+		require.NoError(t, provider.Get(uconfig.Root).Populate(&cfg))
+		require.Empty(t, cfg.Transfer.Signer)
+		require.Empty(t, cfg.Xrc20.Signer)
+		require.Empty(t, cfg.Execution.Signer)
+		require.False(t, cfg.API.Insecure)
 		require.False(t, config.Default.API.Insecure)
 	})
 }

@@ -250,6 +250,11 @@ func Test_parseInputArgument_Hardening(t *testing.T) {
 		{"int256 underflow", "int256", json.Number(underInt256.String()), nil, true},
 		{"fractional json.Number rejected", "uint256", json.Number("1.5"), nil, true},
 		{"float64 rejected", "uint256", float64(42), nil, true},
+		{"json.Number rejected for string", "string", json.Number("123"), nil, true},
+		{"json.Number rejected for string slice", "string[]", []interface{}{json.Number("123")}, nil, true},
+		{"json.Number rejected for bytes", "bytes", json.Number("123"), nil, true},
+		{"json.Number rejected for bytes32", "bytes32", json.Number("123"), nil, true},
+		{"json.Number rejected for function", "function", json.Number("123"), nil, true},
 	}
 
 	for _, tc := range tests {
@@ -258,11 +263,34 @@ func Test_parseInputArgument_Hardening(t *testing.T) {
 			require.NoError(t, err)
 			got, err := parseInputArgument(&abiT, tc.arg)
 			if tc.wantErr {
-				require.Error(t, err)
+				require.ErrorIs(t, err, ErrInvalidArg)
 				return
 			}
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got)
 		})
 	}
+
+	t.Run("decoded JSON numbers do not panic for string or bytes ABI types", func(t *testing.T) {
+		for _, tc := range []struct {
+			abiType string
+			rawJSON string
+		}{
+			{"string", `{"arg": 123}`},
+			{"string[]", `{"arg": [123]}`},
+			{"bytes", `{"arg": 123}`},
+			{"bytes32", `{"arg": 123}`},
+		} {
+			t.Run(tc.abiType, func(t *testing.T) {
+				parsed, err := parseInput(tc.rawJSON)
+				require.NoError(t, err)
+				abiT, err := abi.NewType(tc.abiType, "", nil)
+				require.NoError(t, err)
+				require.NotPanics(t, func() {
+					_, err = parseInputArgument(&abiT, parsed["arg"])
+				})
+				require.ErrorIs(t, err, ErrInvalidArg)
+			})
+		}
+	})
 }

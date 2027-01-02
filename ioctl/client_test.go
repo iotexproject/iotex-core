@@ -484,6 +484,59 @@ func TestQueryAnalyser(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("rejects https to http redirect downgrade", func(t *testing.T) {
+		hitHTTP := false
+		httpTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hitHTTP = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer httpTarget.Close()
+
+		ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, httpTarget.URL+"/downgraded", http.StatusTemporaryRedirect)
+		}))
+		defer ts.Close()
+
+		c := NewClient(config.Config{AnalyserEndpoint: ts.URL}, "").(*client)
+		c.httpClient = ts.Client()
+		_, err := c.QueryAnalyser(map[string]string{"address": "io1"})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "non-https")
+		require.False(t, hitHTTP, "must not follow redirect downgrade to http")
+	})
+
+	t.Run("allows https redirect and enforces redirect cap", func(t *testing.T) {
+		var ts *httptest.Server
+		ts = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/loop" {
+				http.Redirect(w, r, ts.URL+"/loop", http.StatusTemporaryRedirect)
+				return
+			}
+			if r.URL.Path == "/api.ActionsService.GetActionsByAddress" {
+				http.Redirect(w, r, ts.URL+"/final", http.StatusTemporaryRedirect)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"ok":true}`)
+		}))
+		defer ts.Close()
+
+		c := NewClient(config.Config{AnalyserEndpoint: ts.URL}, "").(*client)
+		c.httpClient = ts.Client()
+		resp, err := c.QueryAnalyser(map[string]string{"address": "io1"})
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		got, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, `{"ok":true}`, string(got))
+
+		// Exceeding 10 redirects is rejected.
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/loop", nil)
+		require.NoError(t, err)
+		via := make([]*http.Request, 10)
+		require.ErrorContains(t, checkHTTPSRedirect(req, via), "10 redirects")
+	})
 }
 
 func writeTempConfig(t *testing.T, cfg *config.Config) string {

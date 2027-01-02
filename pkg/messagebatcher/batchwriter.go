@@ -99,7 +99,7 @@ func (bm *Manager) Stop() error {
 	cancel := bm.cancelHanlders
 	bm.cancelHanlders = nil
 	var stopCh chan struct{}
-	if !bm.stopped && bm.stopCh != nil {
+	if !bm.stopped {
 		bm.stopped = true
 		stopCh = bm.stopCh
 	}
@@ -132,6 +132,10 @@ func (bm *Manager) Put(msg *Message, opts ...Option) error {
 		return err
 	}
 	bm.mu.RLock()
+	if bm.stopped {
+		bm.mu.RUnlock()
+		return errors.New("manager is stopped")
+	}
 	writer, exist := bm.writerMap[id]
 	if exist {
 		// Keep cleanup from closing and evicting the writer until Put returns.
@@ -146,6 +150,9 @@ func (bm *Manager) Put(msg *Message, opts ...Option) error {
 	}
 	bm.mu.Lock()
 	defer bm.mu.Unlock()
+	if bm.stopped {
+		return errors.New("manager is stopped")
+	}
 	// Another Put may have created the writer while we acquired the lock.
 	writer, exist = bm.writerMap[id]
 	if !exist {

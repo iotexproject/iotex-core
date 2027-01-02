@@ -615,4 +615,53 @@ func TestManagerStopBeforeStartAndClosesWriters(t *testing.T) {
 			require.Error(t, w.Put(_messages[0]))
 		}
 	})
+
+	t.Run("put after stop returns error and spawns no writers", func(t *testing.T) {
+		m := NewManager(func(*Message) error { return nil })
+		require.NoError(t, m.Start())
+		require.NoError(t, m.Stop())
+
+		err := m.Put(&Message{ChainID: 1, Data: txProto1}, WithInterval(time.Hour))
+		require.ErrorContains(t, err, "manager is stopped")
+
+		m.mu.RLock()
+		require.Empty(t, m.writerMap)
+		m.mu.RUnlock()
+	})
+
+	t.Run("concurrent put and stop leaves no writers", func(t *testing.T) {
+		for round := 0; round < 20; round++ {
+			m := NewManager(func(*Message) error { return nil })
+			require.NoError(t, m.Start())
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for i := 0; i < 8; i++ {
+				chainID := uint32(i + 1)
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					for j := 0; j < 20; j++ {
+						_ = m.Put(&Message{ChainID: chainID, Data: txProto1}, WithInterval(time.Hour))
+					}
+				}()
+			}
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				runtime.Gosched()
+				require.NoError(t, m.Stop())
+			}()
+
+			close(start)
+			wg.Wait()
+
+			require.ErrorContains(t, m.Put(&Message{ChainID: 99, Data: txProto1}), "manager is stopped")
+			m.mu.RLock()
+			require.Empty(t, m.writerMap)
+			m.mu.RUnlock()
+		}
+	})
 }

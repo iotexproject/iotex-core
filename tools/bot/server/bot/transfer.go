@@ -97,14 +97,14 @@ func (s *Transfer) transfer(pri crypto.PrivateKey) (txhash string, err error) {
 		err = errors.New("failed to get address")
 		return
 	}
+	amount, ok := new(big.Int).SetString(s.cfg.Transfer.AmountInRau, 10)
+	if !ok || amount.Sign() < 0 {
+		err = errors.New("amount convert error")
+		return
+	}
 	gasprice := big.NewInt(0).SetUint64(s.cfg.GasPrice)
 	nonce, err := grpcutil.GetNonce(s.cfg.API.URL, s.cfg.API.Insecure, addr.String())
 	if err != nil {
-		return
-	}
-	amount, ok := new(big.Int).SetString(s.cfg.Transfer.AmountInRau, 10)
-	if !ok {
-		err = errors.New("amount convert error")
 		return
 	}
 	conn, err := grpcutil.ConnectToEndpoint(s.cfg.API.URL, s.cfg.API.Insecure)
