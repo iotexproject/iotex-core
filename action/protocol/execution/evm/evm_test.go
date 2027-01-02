@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"math/big"
@@ -21,6 +22,8 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/core/vm"
 	"github.com/ethereum/go-ethereum/crypto"
+	"github.com/ethereum/go-ethereum/crypto/kzg4844"
+	"github.com/ethereum/go-ethereum/params"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
@@ -803,6 +806,166 @@ func TestNewParamsMalformedContract(t *testing.T) {
 	require.ErrorContains(err, "invalid contract address")
 }
 
+func TestBlobTxKZGSunset(t *testing.T) {
+	// A valid proof for the zero polynomial evaluated at zero.
+	blob := new(kzg4844.Blob)
+	commitment, err := kzg4844.BlobToCommitment(blob)
+	require.NoError(t, err)
+	point := kzg4844.Point{}
+	proof, claim, err := kzg4844.ComputeProof(blob, point)
+	require.NoError(t, err)
+	versionedHash := kzg4844.CalcBlobHashV1(sha256.New(), &commitment)
+	input := append(append(append(append([]byte{}, versionedHash[:]...), point[:]...), claim[:]...), commitment[:]...)
+	input = append(input, proof[:]...)
+	// same length as a valid input, but the proof does not verify
+	badInput := append([]byte{}, input...)
+	badInput[len(badInput)-1] ^= 1
+	g := genesis.TestDefault()
+	g.ToBeEnabledBlockHeight = 6
+	// Each verifier copies calldata to memory, calls 0x0a with 100000 gas and
+	// returns only the call's success flag, ignoring the return data.
+	verifiers := map[string][]byte{
+		"CALL":         common.FromHex("365f5f375f5f365f5f600a620186a0f15f5260205ff3"),
+		"STATICCALL":   common.FromHex("365f5f375f5f365f600a620186a0fa5f5260205ff3"),
+		"DELEGATECALL": common.FromHex("365f5f375f5f365f600a620186a0f45f5260205ff3"),
+	}
+	type result struct {
+		success bool
+		gasUsed uint64
+	}
+	var (
+		origin   = common.BytesToAddress([]byte{0x80})
+		contract = common.BytesToAddress([]byte{0x81})
+		results  = map[uint64]map[string]result{}
+	)
+	for _, height := range []uint64{5, 6} {
+		sunset := g.IsToBeEnabled(height)
+		require.Equal(t, height == 6, sunset)
+		db := newAdapter(t, EnableCancunEVMOption())
+		cfg := *params.AllDevChainProtocolChanges
+		blockCtx := vm.BlockContext{BlockNumber: new(big.Int).SetUint64(height), Time: 1, Random: &common.Hash{}, BlobBaseFee: big.NewInt(1),
+			CanTransfer: CanTransfer, Transfer: MakeTransfer}
+		machine := vm.NewEVM(blockCtx, db, &cfg, vm.Config{})
+		setPrecompiles(machine, protocol.FeatureCtx{DisableBlobAndKZG: sunset})
+		rules := cfg.Rules(blockCtx.BlockNumber, true, blockCtx.Time)
+		// 0x0a stays active and warm after the sunset
+		require.Contains(t, vm.ActivePrecompiles(rules), kzgPrecompileAddr)
+		db.Prepare(rules, origin, common.Address{}, &contract, vm.ActivePrecompiles(rules), nil)
+		require.True(t, db.AddressInAccessList(kzgPrecompileAddr))
+
+		// a transaction calling 0x0a directly
+		output, gasLeft, err := machine.Call(origin, kzgPrecompileAddr, input, 100000, new(uint256.Int))
+		if !sunset {
+			require.NoError(t, err)
+			expected := common.FromHex("000000000000000000000000000000000000000000000000000000000000100073eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001")
+			require.Equal(t, expected, output)
+			require.Equal(t, uint64(50000), 100000-gasLeft)
+		} else {
+			// fails, and like any failing precompile burns all supplied gas
+			require.ErrorIs(t, err, ErrKZGPrecompileDisabled)
+			require.Empty(t, output)
+			require.Zero(t, gasLeft)
+		}
+		// below the point evaluation price, both fail with out of gas
+		_, gasLeft, err = machine.Call(origin, kzgPrecompileAddr, input, 49999, new(uint256.Int))
+		require.ErrorIs(t, err, vm.ErrOutOfGas)
+		require.Zero(t, gasLeft)
+
+		results[height] = map[string]result{}
+		db.CreateAccount(contract)
+		for _, name := range []string{"CALL", "STATICCALL", "DELEGATECALL"} {
+			db.SetCode(contract, verifiers[name])
+			for _, in := range []struct {
+				name string
+				data []byte
+			}{{"valid", input}, {"invalid", badInput}, {"empty", nil}} {
+				db.Prepare(rules, origin, common.Address{}, &contract, vm.ActivePrecompiles(rules), nil)
+				output, gasLeft, err := machine.Call(origin, contract, in.data, 300000, new(uint256.Int))
+				require.NoError(t, err, name)
+				require.Len(t, output, 32, name)
+				results[height][name+"/"+in.name] = result{
+					success: new(big.Int).SetBytes(output).Sign() != 0,
+					gasUsed: 300000 - gasLeft,
+				}
+			}
+		}
+
+		// PUSH0, TSTORE/TLOAD, MCOPY, BLOBHASH, BLOBBASEFEE remain enabled.
+		// Return transient value 42 copied to memory[32], zero blob hash,
+		// and blob base fee 1 in three consecutive words.
+		db.SetCode(contract, common.FromHex("602a5f5d5f5c5f5260205f60205e5f496040524a60605260606020f3"))
+		db.Prepare(rules, origin, common.Address{}, &contract, vm.ActivePrecompiles(rules), nil)
+		output, _, err = machine.Call(origin, contract, nil, 100000, new(uint256.Int))
+		require.NoError(t, err)
+		require.Len(t, output, 96)
+		require.Equal(t, int64(42), new(big.Int).SetBytes(output[:32]).Int64())
+		require.Zero(t, new(big.Int).SetBytes(output[32:64]).Sign())
+		require.Equal(t, int64(1), new(big.Int).SetBytes(output[64:]).Int64())
+	}
+	for _, name := range []string{"CALL", "STATICCALL", "DELEGATECALL"} {
+		pre, post := results[5][name+"/valid"], results[6][name+"/valid"]
+		// a verifier checking only the success flag accepts the proof
+		// before the sunset and rejects it after
+		require.True(t, pre.success, name)
+		require.False(t, post.success, name)
+		// the failing call burns the 100000 forwarded gas instead of 50000
+		require.Equal(t, pre.gasUsed+50000, post.gasUsed, name)
+		for _, in := range []string{"invalid", "empty"} {
+			pre, post := results[5][name+"/"+in], results[6][name+"/"+in]
+			require.False(t, pre.success, name+"/"+in)
+			require.False(t, post.success, name+"/"+in)
+			// warm access and the burned forwarded gas match the pre-sunset cost
+			require.Equal(t, pre.gasUsed, post.gasUsed, name+"/"+in)
+		}
+	}
+	// the shared geth table is untouched: a fresh EVM still runs the real
+	// point evaluation precompile
+	rules := params.AllDevChainProtocolChanges.Rules(big.NewInt(6), true, 1)
+	require.NotEqual(t, disabledKZGPrecompile{}, vm.ActivePrecompiledContracts(rules)[kzgPrecompileAddr])
+}
+
+func TestTraceEVMKZGSunset(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	sm := mock_chainmanager.NewMockStateManager(ctrl)
+	sm.EXPECT().State(gomock.Any(), gomock.Any()).Return(uint64(0), state.ErrStateNotExist).AnyTimes()
+	sm.EXPECT().Snapshot().Return(1).AnyTimes()
+	sm.EXPECT().PutState(gomock.Any(), gomock.Any()).Return(uint64(0), nil).AnyTimes()
+	sm.EXPECT().Revert(gomock.Any()).Return(nil).AnyTimes()
+	g := genesis.TestDefault()
+	g.VanuatuBlockHeight = 1
+	testutil.NormalizeGenesisHeights(&g.Blockchain)
+	g.ToBeEnabledBlockHeight = 6
+	elp := (&action.EnvelopeBuilder{}).SetNonce(1).SetGasPrice(big.NewInt(10)).SetGasLimit(testutil.TestGasLimit).
+		SetAction(action.NewExecution(identityset.Address(28).String(), big.NewInt(0), nil)).Build()
+	for _, height := range []uint64{5, 6} {
+		ctx := protocol.WithActionCtx(context.Background(), protocol.ActionCtx{Caller: identityset.Address(27)})
+		ctx = protocol.WithBlockCtx(ctx, protocol.BlockCtx{
+			BlockHeight:    height,
+			BlockTimeStamp: time.Unix(g.Timestamp, 0).Add(time.Duration(height) * time.Second),
+			Producer:       identityset.Address(27),
+			GasLimit:       testutil.TestGasLimit,
+			BaseFee:        big.NewInt(1),
+		})
+		ctx = genesis.WithGenesisContext(ctx, g)
+		ctx = protocol.WithBlockchainCtx(protocol.WithFeatureCtx(ctx), protocol.BlockchainCtx{ChainID: 1, EvmNetworkID: 100})
+		ctx = WithHelperCtx(ctx, HelperContext{
+			GetBlockHash: func(uint64) (hash.Hash256, error) { return hash.ZeroHash256, nil },
+			GetBlockTime: func(uint64) (time.Time, error) { return time.Time{}, nil },
+		})
+		machine, err := newEVM(ctx, sm, elp)
+		require.NoError(t, err)
+		// empty input: the real precompile rejects the input length, the
+		// sunset placeholder rejects every call
+		_, _, err = machine.Call(common.BytesToAddress(identityset.Address(27).Bytes()), kzgPrecompileAddr, nil, 100000, new(uint256.Int))
+		require.Error(t, err)
+		if height < 6 {
+			require.NotErrorIs(t, err, ErrKZGPrecompileDisabled)
+		} else {
+			require.ErrorIs(t, err, ErrKZGPrecompileDisabled)
+		}
+	}
+}
+
 type slotReaderStateDB struct {
 	stateDB
 	value   common.Hash
@@ -849,4 +1012,81 @@ func TestSlotReaderUnsetSlot(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, make([]byte, 32), got)
 	require.NoError(t, db.Error())
+}
+
+func TestExecuteContractReadOnlySkipsGasChargePreservesGasPriceAndValueCheck(t *testing.T) {
+	r := require.New(t)
+	sm, err := initMockStateManager(gomock.NewController(t))
+	r.NoError(err)
+
+	g := genesis.TestDefault()
+	height := g.HawaiiBlockHeight
+	baseCtx := genesis.WithGenesisContext(context.Background(), g)
+	baseCtx = protocol.WithBlockCtx(baseCtx, protocol.BlockCtx{
+		BlockHeight: height,
+		Producer:    identityset.Address(27),
+		GasLimit:    1_000_000,
+	})
+	baseCtx = protocol.WithBlockchainCtx(baseCtx, protocol.BlockchainCtx{
+		ChainID: 1, EvmNetworkID: 100,
+	})
+
+	// GASPRICE PUSH1 0 MSTORE PUSH1 0x20 PUSH1 0 RETURN
+	gasPriceCode := []byte{0x3a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3}
+	contract := identityset.Address(28)
+	unfundedCaller := identityset.Address(29)
+	gasPrice := big.NewInt(0xe8d4a51000)
+
+	deployCtx := protocol.WithFeatureCtx(protocol.WithActionCtx(baseCtx, protocol.ActionCtx{Caller: identityset.Address(27)}))
+	r.NoError(DeploySystemContracts(deployCtx, sm, []address.Address{contract}, [][]byte{gasPriceCode}))
+
+	makeCtx := func(readOnly bool, depositFn protocol.DepositGas) context.Context {
+		ctx := protocol.WithActionCtx(baseCtx, protocol.ActionCtx{
+			Caller:   unfundedCaller,
+			ReadOnly: readOnly,
+		})
+		ctx = protocol.WithFeatureCtx(ctx)
+		return WithHelperCtx(ctx, HelperContext{
+			GetBlockHash:   func(uint64) (hash.Hash256, error) { return hash.ZeroHash256, nil },
+			GetBlockTime:   func(uint64) (time.Time, error) { return time.Time{}, nil },
+			DepositGasFunc: depositFn,
+		})
+	}
+
+	// 1. ReadOnly + WithSkipGasChargeCtx call with unfunded sender and non-zero
+	// gasPrice succeeds, does not invoke DepositGasFunc, and exposes gasPrice to
+	// the GASPRICE opcode.
+	depositCalled := false
+	roCtx := WithSkipGasChargeCtx(makeCtx(true, func(context.Context, protocol.StateManager, *big.Int, ...protocol.DepositOption) ([]*action.TransactionLog, error) {
+		depositCalled = true
+		return nil, nil
+	}))
+	elpZeroVal := (&action.EnvelopeBuilder{}).SetNonce(1).SetGasPrice(gasPrice).
+		SetGasLimit(100_000).
+		SetAction(action.NewExecution(contract.String(), big.NewInt(0), nil)).Build()
+	retval, receipt, err := ExecuteContract(roCtx, sm, elpZeroVal)
+	r.NoError(err)
+	r.NotNil(receipt)
+	r.Equal(uint64(iotextypes.ReceiptStatus_Success), receipt.Status)
+	r.False(depositCalled)
+	r.Equal(common.BigToHash(gasPrice).Bytes(), retval)
+
+	// 2. ReadOnly + WithSkipGasChargeCtx call with unfunded sender transferring
+	// non-zero value still fails the EVM value transfer balance check.
+	elpNonZeroVal := (&action.EnvelopeBuilder{}).SetNonce(1).SetGasPrice(gasPrice).
+		SetGasLimit(100_000).
+		SetAction(action.NewExecution(contract.String(), big.NewInt(1), nil)).Build()
+	_, _, err = ExecuteContract(roCtx, sm, elpNonZeroVal)
+	r.ErrorIs(err, vm.ErrInsufficientBalance)
+
+	// 3. Non-ReadOnly call (even if marked WithSkipGasChargeCtx) and ReadOnly
+	// call without WithSkipGasChargeCtx both still fail securityDeposit with
+	// action.ErrInsufficientFunds.
+	noopDeposit := func(context.Context, protocol.StateManager, *big.Int, ...protocol.DepositOption) ([]*action.TransactionLog, error) {
+		return nil, nil
+	}
+	_, _, err = ExecuteContract(WithSkipGasChargeCtx(makeCtx(false, noopDeposit)), sm, elpZeroVal)
+	r.ErrorIs(err, action.ErrInsufficientFunds)
+	_, _, err = ExecuteContract(makeCtx(true, noopDeposit), sm, elpZeroVal)
+	r.ErrorIs(err, action.ErrInsufficientFunds)
 }

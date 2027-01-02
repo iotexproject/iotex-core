@@ -387,9 +387,17 @@ func (ctx *rollDPoSCtx) CheckVoteEndorser(
 	if endorserAddr == nil {
 		return errors.New("failed to get address")
 	}
-	fork, err := ctx.chain.Fork(ctx.round.prevHash)
+	prevHash := ctx.round.prevHash
+	if height == ctx.round.height+1 && ctx.chain.TipHeight() >= ctx.round.height {
+		// Commit advances the chain tip before releasing ctx.mutex to broadcast
+		// the block, while ctx.round stays at H until Prepare runs. Fork at the
+		// committed tip (the parent of H+1) instead of round.prevHash (H-1),
+		// which non-archive nodes can no longer fork.
+		prevHash = ctx.chain.TipHash()
+	}
+	fork, err := ctx.chain.Fork(prevHash)
 	if err != nil {
-		return errors.Wrapf(err, "failed to get fork at block %d, hash %x", height, ctx.round.prevHash[:])
+		return errors.Wrapf(err, "failed to get fork at block %d, hash %x", height, prevHash[:])
 	}
 	roundCalc := ctx.roundCalc.Fork(fork)
 	if !roundCalc.IsDelegate(endorserAddr.String(), height) {
@@ -564,8 +572,8 @@ func (ctx *rollDPoSCtx) HasDelegate() bool {
 }
 
 func (ctx *rollDPoSCtx) Proposal() (interface{}, error) {
-	ctx.mutex.RLock()
-	defer ctx.mutex.RUnlock()
+	ctx.mutex.Lock()
+	defer ctx.mutex.Unlock()
 	if len(ctx.priKeys) == 0 {
 		return nil, nil
 	}
@@ -598,10 +606,34 @@ func (ctx *rollDPoSCtx) Proposal() (interface{}, error) {
 				log.Hex("lock", ctx.round.HashOfBlockInLock()))
 			return nil, nil
 		}
+		if _, err := ctx.round.checkSigning(PROPOSAL, ctx.round.HashOfBlockInLock()); err != nil {
+			// Skip proposing without returning an error so ConsensusFSM.prepare
+			// does not busy-loop and this node still participates in voting.
+			ctx.logger().Warn("skip proposing: already signed a conflicting proposal in this round",
+				log.Hex("lock", ctx.round.HashOfBlockInLock()), zap.Error(err))
+			return nil, nil
+		}
 		return ctx.endorseBlockProposal(newBlockProposal(
 			ctx.round.Block(ctx.round.HashOfBlockInLock()),
 			ctx.round.ProofOfLock(),
 		), privateKey)
+	}
+	if blk := ctx.round.CachedMintedBlock(); blk != nil {
+		blkHash := blk.HashBlock()
+		if _, err := ctx.round.checkSigning(PROPOSAL, blkHash[:]); err != nil {
+			// Skip proposing without returning an error so ConsensusFSM.prepare
+			// does not busy-loop and this node still participates in voting.
+			ctx.logger().Warn("skip proposing: already signed a conflicting proposal in this round",
+				log.Hex("block", blkHash[:]), zap.Error(err))
+			return nil, nil
+		}
+	} else {
+		if err := ctx.round.checkBeforeMintProposal(); err != nil {
+			// Skip proposing without returning an error so ConsensusFSM.prepare
+			// does not busy-loop and this node still participates in voting.
+			ctx.logger().Warn("skip proposing: already signed a proposal in this round", zap.Error(err))
+			return nil, nil
+		}
 	}
 	return ctx.mintNewBlock(privateKey)
 }
@@ -854,8 +886,8 @@ func (ctx *rollDPoSCtx) NewProposalEndorsement(msg interface{}) (interface{}, er
 func (ctx *rollDPoSCtx) NewLockEndorsement(
 	msg interface{},
 ) (interface{}, error) {
-	ctx.mutex.RLock()
-	defer ctx.mutex.RUnlock()
+	ctx.mutex.Lock()
+	defer ctx.mutex.Unlock()
 	blkHash, err := ctx.verifyVote(
 		msg,
 		[]ConsensusVoteTopic{PROPOSAL, COMMIT}, // commit is counted as one proposal
@@ -869,14 +901,33 @@ func (ctx *rollDPoSCtx) NewLockEndorsement(
 				// unreachable while AddVoteEndorsement moves the lock on every polka
 				return nil, errors.Errorf("refuse to lock on %x while locked on %x", blkHash, ctx.round.HashOfBlockInLock())
 			}
+			if bytes.Equal(ctx.round.lockBroadcasted, blkHash) {
+				return nil, nil
+			}
+			if bytes.Equal(ctx.round.lockSignedHash, blkHash) && len(ctx.round.lockPending) > 0 {
+				retry := make([]*EndorsedConsensusMessage, len(ctx.round.lockPending))
+				copy(retry, ctx.round.lockPending)
+				return retry, nil
+			}
 			ctx.loggerWithStats().Debug("Locked", log.Hex("block", blkHash))
-			return ctx.newEndorsement(
+			en, err := ctx.newEndorsement(
 				blkHash,
 				LOCK,
 				ctx.round.StartTime().Add(
 					ctx.AcceptBlockTTL(ctx.round.height)+ctx.AcceptProposalEndorsementTTL(ctx.round.height),
 				),
 			)
+			if err != nil {
+				return nil, err
+			}
+			ctx.round.lockSignedHash = append([]byte(nil), blkHash...)
+			if len(en) == 0 {
+				ctx.round.lockPending = nil
+				ctx.round.lockBroadcasted = append([]byte(nil), blkHash...)
+				return en, nil
+			}
+			ctx.round.lockPending = append([]*EndorsedConsensusMessage(nil), en...)
+			return en, nil
 		}
 		ctx.loggerWithStats().Debug("Unlocked")
 	}
@@ -931,21 +982,61 @@ func (ctx *rollDPoSCtx) NewPreCommitEndorsement(
 }
 
 func (ctx *rollDPoSCtx) Commit(msg interface{}) (bool, error) {
+	pendingBlock, roundStartTime, committed, err := ctx.commitLocked(msg)
+	if err != nil || !committed {
+		return committed, err
+	}
+	if pendingBlock == nil {
+		// the height is already committed, e.g. by block sync, so the round is done
+		return true, nil
+	}
+	// Run proto serialization and P2P block broadcast outside ctx.mutex so
+	// concurrent consensus readers/Prepare(H+1) are not blocked.
+	if blkProto := pendingBlock.ConvertToBlockPb(); blkProto != nil {
+		if err := ctx.broadcastHandler(blkProto); err != nil {
+			ctx.Logger().Error(
+				"error when broadcasting blkProto",
+				zap.Error(err),
+				zap.Uint64("block", pendingBlock.Height()),
+			)
+		}
+	} else {
+		ctx.Logger().Panic(
+			"error when converting a block into a proto msg",
+			zap.Uint64("block", pendingBlock.Height()),
+		)
+	}
+
+	_consensusDurationMtc.WithLabelValues().Set(float64(time.Since(roundStartTime)))
+	if pendingBlock.Height() > 1 {
+		prevBlkProposeTime, err := ctx.chain.BlockProposeTime(pendingBlock.Height() - 1)
+		if err != nil {
+			ctx.Logger().Error("Error when getting the previous block header.",
+				zap.Error(err),
+				zap.Uint64("height", pendingBlock.Height()-1),
+			)
+		}
+		_blockIntervalMtc.WithLabelValues().Set(float64(pendingBlock.Timestamp().Sub(prevBlkProposeTime)))
+	}
+	return true, nil
+}
+
+func (ctx *rollDPoSCtx) commitLocked(msg interface{}) (*block.Block, time.Time, bool, error) {
 	ctx.mutex.Lock()
 	defer ctx.mutex.Unlock()
 	blkHash, err := ctx.verifyVote(msg, []ConsensusVoteTopic{COMMIT})
 	switch errors.Cause(err) {
 	case ErrInsufficientEndorsements:
-		return false, nil
+		return nil, time.Time{}, false, nil
 	case nil:
 		ctx.loggerWithStats().Debug("Ready to commit")
 	default:
-		return false, err
+		return nil, time.Time{}, false, err
 	}
 	// this is redudant check for now, as we only accept endorsements of the received blocks
 	pendingBlock := ctx.round.Block(blkHash)
 	if pendingBlock == nil {
-		return false, nil
+		return nil, time.Time{}, false, nil
 	}
 	if ctx.round.Height()%100 == 0 {
 		ctx.logger().Info("consensus reached", zap.Uint64("blockHeight", ctx.round.Height()))
@@ -959,52 +1050,27 @@ func (ctx *rollDPoSCtx) Commit(msg interface{}) (bool, error) {
 			ctx.AcceptBlockTTL(ctx.round.height)+ctx.AcceptProposalEndorsementTTL(ctx.round.height)+ctx.AcceptLockEndorsementTTL(ctx.round.height),
 		),
 	); err != nil {
-		return false, errors.Wrap(err, "failed to add endorsements to block")
+		return nil, time.Time{}, false, errors.Wrap(err, "failed to add endorsements to block")
 	}
 
-	// Commit and broadcast the pending block
+	// Commit the pending block
 	if err := ctx.chain.CommitBlock(pendingBlock); err != nil {
 		switch {
 		case errors.Is(err, blockchain.ErrInvalidTipHeight):
 			// the height is already committed, e.g. by block sync, so the round is done
-			return true, nil
+			return nil, time.Time{}, true, nil
 		case errors.Is(err, blockchain.ErrPaused):
 			ctx.logger().Info("chain is paused, block will not be committed")
-			return false, nil
+			return nil, time.Time{}, false, nil
 		default:
 			log.L().Error("error when committing the block", zap.Error(err))
-			return false, errors.Wrap(err, "error when committing a block")
+			return nil, time.Time{}, false, errors.Wrap(err, "error when committing a block")
 		}
 	}
+	// Warm the next epoch's known delegates before releasing ctx.mutex so gossip
+	// admission never sees a window at an epoch boundary where new delegates are unknown.
 	ctx.roundCalc.warmNextEpochOnCommit(pendingBlock.Height())
-	// Broadcast the committed block to the network
-	if blkProto := pendingBlock.ConvertToBlockPb(); blkProto != nil {
-		if err := ctx.broadcastHandler(blkProto); err != nil {
-			ctx.logger().Error(
-				"error when broadcasting blkProto",
-				zap.Error(err),
-				zap.Uint64("block", pendingBlock.Height()),
-			)
-		}
-	} else {
-		ctx.logger().Panic(
-			"error when converting a block into a proto msg",
-			zap.Uint64("block", pendingBlock.Height()),
-		)
-	}
-
-	_consensusDurationMtc.WithLabelValues().Set(float64(time.Since(ctx.round.roundStartTime)))
-	if pendingBlock.Height() > 1 {
-		prevBlkProposeTime, err := ctx.chain.BlockProposeTime(pendingBlock.Height() - 1)
-		if err != nil {
-			ctx.logger().Error("Error when getting the previous block header.",
-				zap.Error(err),
-				zap.Uint64("height", pendingBlock.Height()-1),
-			)
-		}
-		_blockIntervalMtc.WithLabelValues().Set(float64(pendingBlock.Timestamp().Sub(prevBlkProposeTime)))
-	}
-	return true, nil
+	return pendingBlock, ctx.round.roundStartTime, true, nil
 }
 
 func (ctx *rollDPoSCtx) encodeAndBroadcast(ecm *EndorsedConsensusMessage) error {
@@ -1015,22 +1081,92 @@ func (ctx *rollDPoSCtx) encodeAndBroadcast(ecm *EndorsedConsensusMessage) error 
 	return ctx.broadcastHandler(msg)
 }
 
+func isLockVoteMessage(ecm *EndorsedConsensusMessage) bool {
+	if ecm == nil {
+		return false
+	}
+	vote, ok := ecm.Document().(*ConsensusVote)
+	return ok && vote.Topic() == LOCK
+}
+
+func sameLockVoteMessage(a, b *EndorsedConsensusMessage) bool {
+	if a == b {
+		return true
+	}
+	if a == nil || b == nil || a.Height() != b.Height() {
+		return false
+	}
+	va, oka := a.Document().(*ConsensusVote)
+	vb, okb := b.Document().(*ConsensusVote)
+	if !oka || !okb || va.Topic() != LOCK || vb.Topic() != LOCK {
+		return false
+	}
+	if !bytes.Equal(va.BlockHash(), vb.BlockHash()) {
+		return false
+	}
+	ea, eb := a.Endorsement(), b.Endorsement()
+	if ea == nil || eb == nil || ea.Endorser() == nil || eb.Endorser() == nil {
+		return false
+	}
+	return bytes.Equal(ea.Endorser().Bytes(), eb.Endorser().Bytes()) &&
+		ea.Timestamp().Equal(eb.Timestamp())
+}
+
+func (ctx *rollDPoSCtx) markLockBroadcastedLocked(sent []*EndorsedConsensusMessage) {
+	if ctx.round == nil || len(ctx.round.lockPending) == 0 {
+		return
+	}
+	remaining := ctx.round.lockPending[:0]
+	for _, pending := range ctx.round.lockPending {
+		delivered := false
+		for _, s := range sent {
+			if sameLockVoteMessage(pending, s) {
+				delivered = true
+				break
+			}
+		}
+		if !delivered {
+			remaining = append(remaining, pending)
+		}
+	}
+	if len(remaining) == 0 {
+		ctx.round.lockPending = nil
+		ctx.round.lockBroadcasted = append([]byte(nil), ctx.round.lockSignedHash...)
+	} else {
+		ctx.round.lockPending = remaining
+	}
+}
+
 func (ctx *rollDPoSCtx) Broadcast(endorsedMsg interface{}) {
 	ctx.mutex.RLock()
-	defer ctx.mutex.RUnlock()
+	roundRef := ctx.round
+	var sentLockMsgs []*EndorsedConsensusMessage
 	switch em := endorsedMsg.(type) {
 	case *EndorsedConsensusMessage:
 		if err := ctx.encodeAndBroadcast(em); err != nil {
 			ctx.loggerWithStats().Error("fail to broadcast", zap.Error(err))
+		} else if isLockVoteMessage(em) {
+			sentLockMsgs = append(sentLockMsgs, em)
 		}
 	case []*EndorsedConsensusMessage:
 		for _, e := range em {
 			if err := ctx.encodeAndBroadcast(e); err != nil {
 				ctx.loggerWithStats().Error("fail to broadcast", zap.Error(err))
+			} else if isLockVoteMessage(e) {
+				sentLockMsgs = append(sentLockMsgs, e)
 			}
 		}
 	default:
 		ctx.loggerWithStats().Error("invalid message type", zap.Any("message", em))
+	}
+	ctx.mutex.RUnlock()
+
+	if len(sentLockMsgs) > 0 && roundRef != nil {
+		ctx.mutex.Lock()
+		if ctx.round == roundRef {
+			ctx.markLockBroadcastedLocked(sentLockMsgs)
+		}
+		ctx.mutex.Unlock()
 	}
 }
 
@@ -1278,6 +1414,11 @@ func (ctx *rollDPoSCtx) mintNewBlock(privateKey crypto.PrivateKey) (*EndorsedCon
 	var err error
 	blk := ctx.round.CachedMintedBlock()
 	if blk == nil {
+		// If a PROPOSAL was already signed in this (height, round) and no
+		// cached block is available, refuse to mint a conflicting proposal.
+		if err := ctx.round.checkBeforeMintProposal(); err != nil {
+			return nil, err
+		}
 		// in case that there is no cached block in eManagerDB, it mints a new block.
 		blk, err = ctx.chain.MintNewBlock(ctx.round.StartTime(), privateKey, ctx.round.PrevHash())
 		if err != nil {
@@ -1304,6 +1445,12 @@ func (ctx *rollDPoSCtx) hasDelegate() bool {
 }
 
 func (ctx *rollDPoSCtx) endorseBlockProposal(proposal *blockProposal, privateKey crypto.PrivateKey) (*EndorsedConsensusMessage, error) {
+	if proposal.block != nil {
+		blkHash := proposal.block.HashBlock()
+		if err := ctx.round.recordSigning(PROPOSAL, blkHash[:]); err != nil {
+			return nil, err
+		}
+	}
 	ens, err := endorsement.Endorse(proposal, ctx.round.StartTime(), privateKey)
 	if err != nil {
 		return nil, err

@@ -1,0 +1,2 @@
+# NIST ACVP vectors (see README.md); the repository root ignores *.gz.
+!acvp-*.json.gz

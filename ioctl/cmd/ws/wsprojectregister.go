@@ -20,7 +20,7 @@ var wsProjectRegisterCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		out, err := registerProject(int64(projectID.Value().(uint64)))
 		if err != nil {
-			return output.PrintError(err)
+			return handleCommandError(err)
 		}
 		output.PrintResult(output.JSONString(out))
 		return nil
@@ -51,7 +51,7 @@ func registerProject(projectID int64) (any, error) {
 
 	_, err = caller.CallAndRetrieveResult(funcProjectRegister, []any{big.NewInt(projectID)}, result)
 	if err != nil {
-		return nil, errors.Wrapf(err, "failed to call contract: %s.%s", projectRegistrarAddr, funcProjectRegister)
+		return nil, handleCallError(err, "failed to call contract: "+projectRegistrarAddr+"."+funcProjectRegister)
 	}
 
 	v, err := result.Result()

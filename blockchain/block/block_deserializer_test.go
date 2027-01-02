@@ -10,8 +10,14 @@ import (
 
 	"github.com/iotexproject/go-pkgs/hash"
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
+	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/iotexproject/iotex-core/v2/action"
 )
 
 func TestBlockDeserializer(t *testing.T) {
@@ -133,5 +139,94 @@ func TestBlockDuplicateFooterEndorsements(t *testing.T) {
 		blk, err = bd.DeserializeBlock(raw)
 		require.NoError(t, err)
 		require.Len(t, blk.Endorsements(), n)
+	}
+}
+
+func TestParallelBodyDecodeDeterministicError(t *testing.T) {
+	r := require.New(t)
+	bd := &Deserializer{}
+
+	pb := proto.Clone(&_pbBlock).(*iotextypes.Block)
+	pb.Body.Actions = make([]*iotextypes.Action, 64)
+	for i := range pb.Body.Actions {
+		pb.Body.Actions[i] = _pbBlock.Body.Actions[0]
+	}
+	// Put two distinct failures at index 5 (short signature) and index 40 (nil action).
+	badSig := proto.Clone(_pbBlock.Body.Actions[0]).(*iotextypes.Action)
+	badSig.Signature = []byte{1, 2, 3}
+	pb.Body.Actions[5] = badSig
+	pb.Body.Actions[40] = nil
+
+	for iter := 0; iter < 50; iter++ {
+		_, err := bd.FromBlockProto(pb)
+		r.Error(err)
+		r.ErrorContains(err, "invalid signature length = 3")
+	}
+}
+
+func TestParallelBodyDecodeRecoversPanic(t *testing.T) {
+	r := require.New(t)
+	bd := &Deserializer{}
+	core, logs := observer.New(zapcore.ErrorLevel)
+	defer zap.ReplaceGlobals(zap.New(core))()
+
+	makeBody := func(n int) *iotextypes.BlockBody {
+		acts := make([]*iotextypes.Action, n)
+		for i := range acts {
+			a := proto.Clone(_pbBlock.Body.Actions[0]).(*iotextypes.Action)
+			a.Core.Nonce = uint64(i)
+			acts[i] = a
+		}
+		return &iotextypes.BlockBody{Actions: acts}
+	}
+
+	// 1. Panic inside a parallel worker goroutine returns an error and logs stack at Error level.
+	body := makeBody(32)
+	_, err := bd.fromBodyProtoWith(body, func(deser *action.Deserializer, actPb *iotextypes.Action) (*action.SealedEnvelope, error) {
+		if actPb.GetCore().GetNonce() == 20 {
+			panic("boom-20")
+		}
+		return deser.ActionToSealedEnvelope(actPb)
+	})
+	r.Error(err)
+	r.ErrorContains(err, "panic deserializing action 20: boom-20")
+	entries := logs.TakeAll()
+	r.Len(entries, 1)
+	r.Equal(zapcore.ErrorLevel, entries[0].Level)
+	ctxMap := entries[0].ContextMap()
+	r.Equal(int64(20), ctxMap["index"])
+	r.Equal("boom-20", ctxMap["panic"])
+	r.Contains(ctxMap["stack"], "decodeActionSafe")
+
+	// 2. Earlier error (index 5) wins deterministically over later panic (index 20).
+	for iter := 0; iter < 50; iter++ {
+		_, err = bd.fromBodyProtoWith(body, func(deser *action.Deserializer, actPb *iotextypes.Action) (*action.SealedEnvelope, error) {
+			switch actPb.GetCore().GetNonce() {
+			case 5:
+				return nil, errors.New("early-err-5")
+			case 20:
+				panic("late-panic-20")
+			default:
+				return deser.ActionToSealedEnvelope(actPb)
+			}
+		})
+		r.Error(err)
+		r.ErrorContains(err, "early-err-5")
+	}
+
+	// 3. Earlier panic (index 5) wins deterministically over later error (index 20).
+	for iter := 0; iter < 50; iter++ {
+		_, err = bd.fromBodyProtoWith(body, func(deser *action.Deserializer, actPb *iotextypes.Action) (*action.SealedEnvelope, error) {
+			switch actPb.GetCore().GetNonce() {
+			case 5:
+				panic("early-panic-5")
+			case 20:
+				return nil, errors.New("late-err-20")
+			default:
+				return deser.ActionToSealedEnvelope(actPb)
+			}
+		})
+		r.Error(err)
+		r.ErrorContains(err, "panic deserializing action 5: early-panic-5")
 	}
 }

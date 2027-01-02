@@ -74,6 +74,7 @@ func jwtSign() error {
 	if err != nil {
 		return err
 	}
+	defer prvKey.Zero()
 	pubKey := prvKey.PublicKey()
 	addr := pubKey.Address()
 
@@ -83,7 +84,6 @@ func jwtSign() error {
 	if err != nil {
 		return output.NewError(output.CryptoError, "failed to sign JWT token", err)
 	}
-	prvKey.Zero()
 
 	// format output
 	input["iat"] = strconv.FormatInt(now, 10)

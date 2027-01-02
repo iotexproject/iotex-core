@@ -281,7 +281,7 @@ func (b *BoltDBVersioned) commitBatch(version uint64, ve, nve []*batch.WriteInfo
 		err      error
 		nonDBErr bool
 	)
-	for c := uint8(0); c < b.db.config.NumRetries; c++ {
+	for c := 0; c < max(1, int(b.db.config.NumRetries)); c++ {
 		buckets := make(map[string]*bolt.Bucket)
 		if err = b.db.db.Update(func(tx *bolt.Tx) error {
 			// create/check metadata of all namespaces

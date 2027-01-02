@@ -6,8 +6,6 @@
 package did
 
 import (
-	"io"
-	"net/http"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -42,6 +40,9 @@ var _didGetCmd = &cobra.Command{
 
 func get(args []string) (err error) {
 	endpoint := args[0]
+	if err := validateResolverEndpoint(endpoint); err != nil {
+		return err
+	}
 	address := args[1]
 	if strings.HasPrefix(address, "io") {
 		ethAddress, err := addrutil.IoAddrToEvmAddr(address)
@@ -50,13 +51,13 @@ func get(args []string) (err error) {
 		}
 		address = ethAddress.String()
 	}
-	resp, err := http.Get(endpoint + "/did/" + address)
+	resp, err := resolverHTTPClient().Get(strings.TrimRight(endpoint, "/") + "/did/" + address)
 	if err != nil {
 		return output.NewError(output.ConvertError, "failed to get request", err)
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := readBoundedBody(resp.Body, _resolverMaxResponseBytes)
 	if err != nil {
 		return output.NewError(output.ConvertError, "failed to read response", err)
 	}

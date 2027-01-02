@@ -1,6 +1,7 @@
 package ws
 
 import (
+	"fmt"
 	"math/big"
 
 	"github.com/pkg/errors"
@@ -24,7 +25,7 @@ var wsProjectUpdateCmd = &cobra.Command{
 			projectFileHash.Value().(string),
 		)
 		if err != nil {
-			return output.PrintError(err)
+			return handleCommandError(err)
 		}
 		output.PrintResult("project updated")
 		output.PrintResult(output.JSONString(out))
@@ -43,6 +44,19 @@ func init() {
 }
 
 func updateProject(projectID *big.Int, filename, hashstr string) (any, error) {
+	if !AssumeYes {
+		confirmed, err := output.Confirm(fmt.Sprintf(
+			"Upload project file to IPFS and update project:\n  projectID: %s\n  file: %s\n  ipfsEndpoint: %s\nPlease confirm your action.\n",
+			projectID.String(), filename, ipfsEndpoint,
+		))
+		if err != nil {
+			return nil, output.NewError(output.InputError, "use -y flag to skip confirmation", err)
+		}
+		if !confirmed {
+			return nil, ErrUserCancelled
+		}
+	}
+
 	uri, hashval, err := uploadToIPFS(ipfsEndpoint, filename, hashstr)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to upload project file to ipfs")
@@ -52,11 +66,13 @@ func updateProject(projectID *big.Int, filename, hashstr string) (any, error) {
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to create contract caller")
 	}
+	// Already confirmed before uploading to IPFS; avoid prompting a second time.
+	caller.SetAssumeYes(true)
 
 	result := NewContractResult(&projectStoreABI, eventProjectConfigUpdated, new(contracts.W3bstreamProjectProjectConfigUpdated))
 	_, err = caller.CallAndRetrieveResult(funcUpdateProjectConfig, []any{projectID, uri, hashval}, result)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to update project config")
+		return nil, handleCallError(err, "failed to update project config")
 	}
 
 	_v, err := result.Result()

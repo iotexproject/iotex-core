@@ -88,6 +88,9 @@ func NewCountingIndexNX(kv KVStore, name []byte) (CountingIndex, error) {
 		// do not take a failed read as a missing index, which would reset its size
 		return nil, errors.Wrapf(err, "failed to read size of counting index %x", name)
 	}
+	if len(total) < 8 {
+		return nil, errors.Wrapf(ErrInvalid, "corrupted counting index 0x%x size length %d", name, len(total))
+	}
 
 	return &countingIndex{
 		kvStore: kvRange,
@@ -114,6 +117,9 @@ func LoadCountingIndex(kv KVStoreWithRange, name []byte) (CountingIndex, error) 
 	case err != nil:
 		return nil, errors.Wrapf(err, "failed to read size of counting index %x", name)
 	}
+	if len(total) < 8 {
+		return nil, errors.Wrapf(ErrInvalid, "corrupted counting index 0x%x size length %d", name, len(total))
+	}
 	return &countingIndex{
 		kvStore: kv,
 		bucket:  bucket,
@@ -123,6 +129,9 @@ func LoadCountingIndex(kv KVStoreWithRange, name []byte) (CountingIndex, error) 
 
 // GetCountingIndex return an existing counting index
 func GetCountingIndex(kv KVStore, name []byte) (CountingIndex, error) {
+	if kv == nil {
+		return nil, errors.Wrap(ErrInvalid, "KVStore object is nil")
+	}
 	kvRange, ok := kv.(KVStoreWithRange)
 	if !ok {
 		return nil, errors.New("counting index can only be created from KVStoreWithRange")
@@ -130,8 +139,15 @@ func GetCountingIndex(kv KVStore, name []byte) (CountingIndex, error) {
 	bucket := string(name)
 	// check if the index exist or not
 	total, err := kv.Get(bucket, CountKey)
-	if errors.Cause(err) == ErrNotExist || total == nil {
+	switch {
+	case errors.Cause(err) == ErrNotExist || errors.Cause(err) == ErrBucketNotExist:
 		return nil, errors.Wrapf(err, "counting index 0x%x doesn't exist", name)
+	case err != nil:
+		return nil, errors.Wrapf(err, "failed to read size of counting index %x", name)
+	case total == nil:
+		return nil, errors.Wrapf(ErrNotExist, "counting index 0x%x doesn't exist", name)
+	case len(total) < 8:
+		return nil, errors.Wrapf(ErrInvalid, "corrupted counting index 0x%x size length %d", name, len(total))
 	}
 	return &countingIndex{
 		kvStore: kvRange,

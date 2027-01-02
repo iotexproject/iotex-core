@@ -94,12 +94,22 @@ func VerifyEndorsement(doc Document, en *Endorsement) bool {
 	if doc == nil || en == nil || en.endorser == nil {
 		return false
 	}
-	hash, err := hashDocWithTime(doc, en.Timestamp())
+	h, err := hashDocWithTime(doc, en.Timestamp())
 	if err != nil {
 		return false
 	}
-
-	return en.Endorser().Verify(hash, en.Signature())
+	if !isNativeSecp256k1PubKey(en.endorser) {
+		return en.endorser.Verify(h, en.Signature())
+	}
+	pub := en.endorser.Bytes()
+	if hasVerifiedEndorsementSig(h, pub, en.signature) {
+		return true
+	}
+	if !en.endorser.Verify(h, en.signature) {
+		return false
+	}
+	putVerifiedEndorsementSig(h, pub, en.signature)
+	return true
 }
 
 // Timestamp returns the signature time

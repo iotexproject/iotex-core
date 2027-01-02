@@ -29,7 +29,6 @@ import (
 
 	"github.com/iotexproject/iotex-core/v2/action"
 	"github.com/iotexproject/iotex-core/v2/action/protocol"
-	"github.com/iotexproject/iotex-core/v2/action/protocol/account"
 	pollingabi "github.com/iotexproject/iotex-core/v2/action/protocol/poll/ethabi"
 	rewardingabi "github.com/iotexproject/iotex-core/v2/action/protocol/rewarding/ethabi"
 	rolldposabi "github.com/iotexproject/iotex-core/v2/action/protocol/rolldpos/ethabi"
@@ -573,7 +572,7 @@ func (svr *web3Handler) blobBaseFee() (interface{}, error) {
 	if err != nil {
 		return nil, err
 	}
-	return bigIntToHex(protocol.CalcBlobFee(protocol.CalcExcessBlobGas(blk.Block.ExcessBlobGas(), blk.Block.BlobGasUsed()))), nil
+	return bigIntToHex(protocol.CalcBlobFee(protocol.CalcExcessBlobGasForHeight(svr.coreService.Genesis().Blockchain, blk.Block.Height()+1, blk.Block.ExcessBlobGas(), blk.Block.BlobGasUsed()))), nil
 }
 
 func (svr *web3Handler) getBlockNumber() (interface{}, error) {
@@ -667,6 +666,9 @@ func (svr *web3Handler) getTransactionCount(in *gjson.Result) (interface{}, erro
 }
 
 func (svr *web3Handler) call(ctx context.Context, in *gjson.Result) (interface{}, error) {
+	if overrides := in.Get("params.2"); overrides.Exists() && overrides.Type != gjson.Null && !(overrides.IsObject() && len(overrides.Map()) == 0) {
+		return nil, status.Error(codes.Unimplemented, "state overrides are not supported")
+	}
 	callMsg, err := parseCallObject(in)
 	if err != nil {
 		return nil, err
@@ -746,9 +748,11 @@ func (svr *web3Handler) call(ctx context.Context, in *gjson.Result) (interface{}
 		}
 		return "0x" + ret, nil
 	}
+	elp, err := callMsg.toCallEnvelope()
+	if err != nil {
+		return nil, err
+	}
 	var (
-		elp = (&action.EnvelopeBuilder{}).SetAction(action.NewExecution(to, callMsg.Value, data)).
-			SetGasLimit(callMsg.Gas).Build()
 		ret     string
 		receipt *iotextypes.Receipt
 	)
@@ -760,11 +764,14 @@ func (svr *web3Handler) call(ctx context.Context, in *gjson.Result) (interface{}
 	if err != nil {
 		return nil, err
 	}
-	if receipt != nil && receipt.Status == uint64(iotextypes.ReceiptStatus_ErrExecutionReverted) {
-		if len(receipt.GetExecutionRevertMsg()) == 0 {
-			return "0x" + ret, status.Error(codes.InvalidArgument, "execution reverted")
+	if receipt != nil && receipt.Status != uint64(iotextypes.ReceiptStatus_Success) {
+		if receipt.Status == uint64(iotextypes.ReceiptStatus_ErrExecutionReverted) {
+			if len(receipt.GetExecutionRevertMsg()) == 0 {
+				return "0x" + ret, status.Error(codes.InvalidArgument, "execution reverted")
+			}
+			return "0x" + ret, status.Error(codes.InvalidArgument, "execution reverted: "+receipt.GetExecutionRevertMsg())
 		}
-		return "0x" + ret, status.Error(codes.InvalidArgument, "execution reverted: "+receipt.GetExecutionRevertMsg())
+		return nil, receiptStatusError(receipt.Status)
 	}
 	return "0x" + ret, nil
 }
@@ -1165,36 +1172,24 @@ func (svr *web3Handler) getTransactionReceipt(in *gjson.Result) (interface{}, er
 	if err != nil {
 		return nil, err
 	}
-	txLogMap := make(map[hash.Hash256][]*action.TransactionLog)
-	for _, tlog := range tlogs.GetLogs() {
-		logs := make([]*action.TransactionLog, 0, len(tlog.Transactions))
-		for _, tx := range tlog.Transactions {
-			amount, ok := big.NewInt(0).SetString(tx.Amount, 10)
-			if !ok {
-				return nil, errors.Wrapf(errUnkownType, "failed to convert amount %s to big.Int", tx.Amount)
+	var txLogCounts map[hash.Hash256]uint32
+	if len(tlogs.GetLogs()) > 0 {
+		txLogCounts = make(map[hash.Hash256]uint32, len(tlogs.GetLogs()))
+		for _, tlog := range tlogs.GetLogs() {
+			for _, tx := range tlog.Transactions {
+				if _, ok := big.NewInt(0).SetString(tx.Amount, 10); !ok {
+					return nil, errors.Wrapf(errUnkownType, "failed to convert amount %s to big.Int", tx.Amount)
+				}
 			}
-			logs = append(logs, &action.TransactionLog{
-				Type:      tx.Type,
-				Amount:    amount,
-				Sender:    tx.Sender,
-				Recipient: tx.Recipient,
-			})
+			txLogCounts[hash.Hash256(tlog.ActionHash)] = uint32(len(tlog.Transactions))
 		}
-		txLogMap[hash.Hash256(tlog.ActionHash)] = logs
 	}
 
 	blkWithReceipt, err := svr.coreService.BlockByHeight(blk.Height())
 	if err != nil {
 		return nil, errors.Wrapf(errInvalidBlock, "failed to get block by height %d", blk.Height())
 	}
-	var logIndex uint32
-	for _, r := range blkWithReceipt.Receipts {
-		logIndex += uint32(len(r.Logs()))
-		if r.TxIndex < receipt.TxIndex {
-			logIndex += uint32(len(txLogMap[r.ActionHash]))
-		}
-	}
-	transferLogs, err := receipt.TransferLogs(account.ProtocolAddr().String(), logIndex)
+	transferLogs, cumulativeGasUsed, err := receiptTransferLogsAndCumulativeGas(blkWithReceipt.Receipts, receipt, -1, txLogCounts)
 	if err != nil {
 		return nil, err
 	}
@@ -1205,14 +1200,15 @@ func (svr *web3Handler) getTransactionReceipt(in *gjson.Result) (interface{}, er
 		logsBloomStr = hex.EncodeToString(logsBloom.Bytes())
 	}
 	return &getReceiptResult{
-		blockHash:       blk.HashBlock(),
-		from:            selp.SenderAddress(),
-		to:              to,
-		contractAddress: contractAddr,
-		logsBloom:       logsBloomStr,
-		receipt:         receipt,
-		txType:          uint(tx.Type()),
-		transferEvents:  transferLogs,
+		blockHash:         blk.HashBlock(),
+		from:              selp.SenderAddress(),
+		to:                to,
+		contractAddress:   contractAddr,
+		logsBloom:         logsBloomStr,
+		receipt:           receipt,
+		txType:            uint(tx.Type()),
+		transferEvents:    transferLogs,
+		cumulativeGasUsed: cumulativeGasUsed,
 	}, nil
 
 }
@@ -1285,15 +1281,22 @@ func (svr *web3Handler) getBlockReceipts(in *gjson.Result) (interface{}, error) 
 			return nil, err
 		}
 
+		transferLogs, cumulativeGasUsed, err := receiptTransferLogsAndCumulativeGas(blk.Receipts, receipt, i, nil)
+		if err != nil {
+			return nil, err
+		}
+
 		// Create receipt result
 		receiptResult := &getReceiptResult{
-			blockHash:       blockHash,
-			from:            selp.SenderAddress(),
-			to:              to,
-			contractAddress: contractAddr,
-			logsBloom:       logsBloomStr,
-			receipt:         receipt,
-			txType:          uint(tx.Type()),
+			blockHash:         blockHash,
+			from:              selp.SenderAddress(),
+			to:                to,
+			contractAddress:   contractAddr,
+			logsBloom:         logsBloomStr,
+			receipt:           receipt,
+			txType:            uint(tx.Type()),
+			transferEvents:    transferLogs,
+			cumulativeGasUsed: cumulativeGasUsed,
 		}
 
 		receipts = append(receipts, receiptResult)

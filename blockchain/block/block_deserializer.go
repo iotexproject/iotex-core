@@ -6,11 +6,18 @@
 package block
 
 import (
+	"runtime"
+	"runtime/debug"
+	"sync"
+	"sync/atomic"
+
 	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/pkg/errors"
+	"go.uber.org/zap"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/pkg/log"
 )
 
 // Deserializer de-serializes a block
@@ -75,19 +82,103 @@ func (bd *Deserializer) DeserializeBlock(buf []byte) (*Block, error) {
 	return b, nil
 }
 
+const _parallelDecodeThreshold = 16
+
 // fromBodyProto converts protobuf to body
 func (bd *Deserializer) fromBodyProto(pbBody *iotextypes.BlockBody) (Body, error) {
+	return bd.fromBodyProtoWith(pbBody, func(deser *action.Deserializer, actPb *iotextypes.Action) (*action.SealedEnvelope, error) {
+		return deser.ActionToSealedEnvelope(actPb)
+	})
+}
+
+func decodeActionSafe(
+	deser *action.Deserializer,
+	actPb *iotextypes.Action,
+	idx int,
+	decode func(*action.Deserializer, *iotextypes.Action) (*action.SealedEnvelope, error),
+) (act *action.SealedEnvelope, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.L().Error("recovered from panic while deserializing action",
+				zap.Int("index", idx),
+				zap.Any("panic", r),
+				zap.ByteString("stack", debug.Stack()),
+			)
+			err = errors.Errorf("panic deserializing action %d: %v", idx, r)
+		}
+	}()
+	return decode(deser, actPb)
+}
+
+func (bd *Deserializer) fromBodyProtoWith(
+	pbBody *iotextypes.BlockBody,
+	decode func(*action.Deserializer, *iotextypes.Action) (*action.SealedEnvelope, error),
+) (Body, error) {
 	b := Body{}
 	if pbBody == nil {
 		return b, errors.New("block body is nil")
 	}
-	for _, actPb := range pbBody.Actions {
-		act, err := (&action.Deserializer{}).SetEvmNetworkID(bd.evmNetworkID).ActionToSealedEnvelope(actPb)
-		if err != nil {
-			return b, errors.Wrap(err, "failed to deserialize block body")
-		}
-		b.Actions = append(b.Actions, act)
+	n := len(pbBody.Actions)
+	if n == 0 {
+		return b, nil
 	}
+	actions := make([]*action.SealedEnvelope, n)
+	workers := runtime.GOMAXPROCS(0)
+	if n < _parallelDecodeThreshold || workers <= 1 {
+		deser := (&action.Deserializer{}).SetEvmNetworkID(bd.evmNetworkID)
+		for i, actPb := range pbBody.Actions {
+			act, err := decodeActionSafe(deser, actPb, i, decode)
+			if err != nil {
+				return b, errors.Wrap(err, "failed to deserialize block body")
+			}
+			actions[i] = act
+		}
+		b.Actions = actions
+		return b, nil
+	}
+	if maxW := (n + 7) / 8; workers > maxW {
+		workers = maxW
+	}
+	if workers > 16 {
+		workers = 16
+	}
+	var (
+		nextIdx  atomic.Int64
+		firstIdx atomic.Int64
+		errMu    sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	firstIdx.Store(int64(n))
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			deser := (&action.Deserializer{}).SetEvmNetworkID(bd.evmNetworkID)
+			for {
+				i := int(nextIdx.Add(1) - 1)
+				if i >= n || int64(i) >= firstIdx.Load() {
+					return
+				}
+				act, err := decodeActionSafe(deser, pbBody.Actions[i], i, decode)
+				if err != nil {
+					errMu.Lock()
+					if int64(i) < firstIdx.Load() {
+						firstIdx.Store(int64(i))
+						firstErr = err
+					}
+					errMu.Unlock()
+					return
+				}
+				actions[i] = act
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return b, errors.Wrap(firstErr, "failed to deserialize block body")
+	}
+	b.Actions = actions
 	return b, nil
 }
 

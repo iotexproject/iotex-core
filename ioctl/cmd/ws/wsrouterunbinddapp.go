@@ -24,7 +24,7 @@ var (
 
 			out, err := unbindDapp(projectID)
 			if err != nil {
-				return output.PrintError(err)
+				return handleCommandError(err)
 			}
 			output.PrintResult(out)
 			return nil
@@ -55,7 +55,7 @@ func unbindDapp(projectID uint64) (string, error) {
 	if _, err = caller.CallAndRetrieveResult(funcUnbindDapp, []any{
 		big.NewInt(int64(projectID)),
 	}, result); err != nil {
-		return "", errors.Wrap(err, "failed to read contract")
+		return "", handleCallError(err, "failed to call contract")
 	}
 	if _, err = result.Result(); err != nil {
 		return "", err

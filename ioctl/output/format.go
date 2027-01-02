@@ -8,8 +8,12 @@ package output
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
+	"os"
 	"strings"
+
+	"github.com/spf13/cobra"
 )
 
 // Format is the target of output-format flag
@@ -232,15 +236,36 @@ func NewError(code ErrorCode, info string, pre error) error {
 	return message
 }
 
-// PrintError prints Error Message in format, only used at top layer of a command
+// Execute scopes the CLI's output settings to one Cobra invocation.
+func Execute(root *cobra.Command) error {
+	previous := activeRoot
+	silent, usage := root.SilenceErrors, root.SilenceUsage
+	activeRoot = root
+	defer func() {
+		activeRoot = previous
+		root.SilenceErrors, root.SilenceUsage = silent, usage
+	}()
+	return root.Execute()
+}
+
+var activeRoot *cobra.Command
+
+// PrintError emits a formatted error and preserves the command's failure status.
 func PrintError(err error) error {
 	if err == nil || Format == "" {
 		return err
 	}
 	newErr := NewError(0, "", err)
 	message := newErr.(ErrorMessage)
-	fmt.Println(message.String())
-	return nil
+	if _, writeErr := fmt.Println(message.String()); writeErr != nil {
+		return fmt.Errorf("%w (failed to write formatted error: %w)", err, writeErr)
+	}
+	// Cobra must still report errors that never reach PrintError, such as bad flags.
+	if activeRoot != nil {
+		activeRoot.SilenceErrors = true
+		activeRoot.SilenceUsage = true
+	}
+	return err
 }
 
 // PrintResult prints result message in format
@@ -271,21 +296,34 @@ func RequireInteractive(prompt string) error {
 	return nil
 }
 
-// Confirm displays a confirmation prompt and waits for user to type "yes".
+// Confirm displays a confirmation prompt to stdout and waits for user to type "yes".
 // In non-interactive mode it returns (false, error). If the user types anything
 // other than "yes", it returns (false, nil). Only returns (true, nil) on "yes".
 func Confirm(info string) (bool, error) {
+	return ConfirmWithWriter(os.Stdout, info)
+}
+
+// ConfirmStderr displays a confirmation prompt to stderr and waits for user to
+// type "yes". Use this for commands whose stdout is captured by scripts
+// (e.g. AUTH=$(ioctl action sign-auth ...)).
+func ConfirmStderr(info string) (bool, error) {
+	return ConfirmWithWriter(os.Stderr, info)
+}
+
+// ConfirmWithWriter displays a confirmation prompt to w and waits for user to
+// type "yes".
+func ConfirmWithWriter(w io.Writer, info string) (bool, error) {
 	if err := RequireInteractive("confirmation"); err != nil {
 		return false, err
 	}
 	message := ConfirmationMessage{Info: info, Options: []string{"yes"}}
-	fmt.Println(message.String())
+	fmt.Fprintln(w, message.String())
 	var confirm string
 	if _, err := fmt.Scanf("%s", &confirm); err != nil {
 		return false, NewError(InputError, "failed to read confirmation", err)
 	}
 	if !strings.EqualFold(confirm, "yes") {
-		PrintResult("quit")
+		fmt.Fprintln(w, StringMessage("quit").String())
 		return false, nil
 	}
 	return true, nil

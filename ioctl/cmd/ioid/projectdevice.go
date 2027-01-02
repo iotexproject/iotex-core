@@ -1,6 +1,7 @@
 package ioid
 
 import (
+	"errors"
 	"fmt"
 	"math/big"
 
@@ -60,7 +61,10 @@ func device(args []string) error {
 		contract},
 	)
 	if err != nil {
-		return output.NewError(output.SerializationError, "failed to call contract", err)
+		if errors.Is(err, ws.ErrUserCancelled) {
+			return nil
+		}
+		return wrapContractCallError(err)
 	}
 
 	fmt.Printf("Set device NFT contract address txHash: %s\n", tx)

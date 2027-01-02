@@ -7,10 +7,16 @@ package block
 
 import (
 	"context"
+	"runtime"
+	"runtime/debug"
 	"sync"
+	"sync/atomic"
+
+	"github.com/pkg/errors"
+	"go.uber.org/zap"
 
 	"github.com/iotexproject/iotex-core/v2/action"
-	"github.com/pkg/errors"
+	"github.com/iotexproject/iotex-core/v2/pkg/log"
 )
 
 // Validator is the interface of validator
@@ -30,13 +36,8 @@ func NewValidator(subsequenceValidator Validator, validators ...action.SealedEnv
 }
 
 func (v *validator) Validate(ctx context.Context, blk *Block) error {
-	actions := blk.Actions
 	// Verify transfers, votes, executions, witness, and secrets
-	errChan := make(chan error, len(actions))
-
-	v.validateActions(ctx, actions, errChan)
-	close(errChan)
-	for err := range errChan {
+	if err := v.validateActions(ctx, blk.Actions); err != nil {
 		return errors.Wrap(err, "failed to validate action")
 	}
 
@@ -46,23 +47,82 @@ func (v *validator) Validate(ctx context.Context, blk *Block) error {
 	return nil
 }
 
+func validateActionSafe(
+	ctx context.Context,
+	sev action.SealedEnvelopeValidator,
+	selp *action.SealedEnvelope,
+	idx int,
+) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.L().Error("recovered from panic while validating action",
+				zap.Int("index", idx),
+				zap.Any("panic", r),
+				zap.ByteString("stack", debug.Stack()),
+			)
+			err = errors.Errorf("panic validating action %d: %v", idx, r)
+		}
+	}()
+	return sev.Validate(ctx, selp)
+}
+
 func (v *validator) validateActions(
 	ctx context.Context,
 	actions []*action.SealedEnvelope,
-	errChan chan error,
-) {
-	var wg sync.WaitGroup
-	for _, selp := range actions {
-		wg.Add(1)
-		go func(s *action.SealedEnvelope) {
-			defer wg.Done()
+) error {
+	n := len(actions)
+	if n == 0 {
+		return nil
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if n <= 4 || workers <= 1 {
+		for i, selp := range actions {
 			for _, sev := range v.validators {
-				if err := sev.Validate(ctx, s); err != nil {
-					errChan <- err
-					return
+				if err := validateActionSafe(ctx, sev, selp, i); err != nil {
+					return err
 				}
 			}
-		}(selp)
+		}
+		return nil
+	}
+	if workers > n {
+		workers = n
+	}
+	if workers > 16 {
+		workers = 16
+	}
+	var (
+		nextIdx  atomic.Int64
+		firstIdx atomic.Int64
+		errMu    sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	firstIdx.Store(int64(n))
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(nextIdx.Add(1) - 1)
+				if i >= n || int64(i) >= firstIdx.Load() {
+					return
+				}
+				s := actions[i]
+				for _, sev := range v.validators {
+					if err := validateActionSafe(ctx, sev, s, i); err != nil {
+						errMu.Lock()
+						if int64(i) < firstIdx.Load() {
+							firstIdx.Store(int64(i))
+							firstErr = err
+						}
+						errMu.Unlock()
+						return
+					}
+				}
+			}
+		}()
 	}
 	wg.Wait()
+	return firstErr
 }
