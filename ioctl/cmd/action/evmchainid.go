@@ -136,6 +136,25 @@ func deriveWeb3Endpoint(grpcEndpoint string, secure bool) string {
 	return fmt.Sprintf("%s://%s", scheme, net.JoinHostPort(host, strconv.Itoa(_web3Port)))
 }
 
+// validateEthChainIDRedirect validates redirect targets when querying eth_chainId.
+func validateEthChainIDRedirect(target string, allowHTTP bool) error {
+	u, err := url.Parse(target)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("invalid redirect URL %q", target)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		if allowHTTP || config.Insecure || util.IsLoopbackHost(u.Hostname()) {
+			return nil
+		}
+		return fmt.Errorf("refusing non-HTTPS redirect to %s", u.Host)
+	default:
+		return fmt.Errorf("unsupported redirect scheme %q", u.Scheme)
+	}
+}
+
 // fetchEthChainID calls eth_chainId on a Web3 JSON-RPC endpoint and parses the
 // hex-encoded result into a uint64.
 func fetchEthChainID(rawURL string) (uint64, error) {
@@ -157,21 +176,7 @@ func fetchEthChainID(rawURL string) (uint64, error) {
 	req.Header.Set("Content-Type", "application/json")
 
 	client := util.NewHardenedHTTPClient(5*time.Second, _maxEthChainIDRedirects, func(target string) error {
-		u, err := url.Parse(target)
-		if err != nil || u.Host == "" {
-			return fmt.Errorf("invalid redirect URL %q", target)
-		}
-		switch strings.ToLower(u.Scheme) {
-		case "https":
-			return nil
-		case "http":
-			if allowHTTP || config.Insecure || util.IsLoopbackHost(u.Hostname()) {
-				return nil
-			}
-			return fmt.Errorf("refusing non-HTTPS redirect to %s", u.Host)
-		default:
-			return fmt.Errorf("unsupported redirect scheme %q", u.Scheme)
-		}
+		return validateEthChainIDRedirect(target, allowHTTP)
 	})
 	resp, err := client.Do(req)
 	if err != nil {

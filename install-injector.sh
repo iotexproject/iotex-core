@@ -28,11 +28,16 @@ VERIFY_SIGNATURE_URL="${VERIFY_SIGNATURE_URL:-}"
 DOWNLOAD_FILE=""
 SIG_FILE=""
 cleanup() {
-    [ -n "${DOWNLOAD_FILE:-}" ] && rm -f "$DOWNLOAD_FILE"
-    [ -n "${SIG_FILE:-}" ] && rm -f "$SIG_FILE"
-    return 0
+    if [ -n "${DOWNLOAD_FILE:-}" ]; then
+        rm -f "$DOWNLOAD_FILE" || true
+    fi
+    if [ -n "${SIG_FILE:-}" ]; then
+        rm -f "$SIG_FILE" || true
+    fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 requireHTTPS() {
     case "$1" in

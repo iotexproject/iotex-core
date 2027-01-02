@@ -15,6 +15,8 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
+
+	"github.com/iotexproject/iotex-core/v2/ioctl/config"
 )
 
 // setEVMChainIDFlag binds the shared _evmChainIDFlag to a throwaway command and
@@ -169,4 +171,32 @@ func TestFetchEthChainID(t *testing.T) {
 		r.Error(err)
 		r.Contains(err.Error(), "unsupported web3 endpoint scheme")
 	})
+}
+
+func TestValidateEthChainIDRedirect(t *testing.T) {
+	r := require.New(t)
+	prevInsecure := config.Insecure
+	t.Cleanup(func() {
+		config.Insecure = prevInsecure
+	})
+	config.Insecure = false
+
+	r.NoError(validateEthChainIDRedirect("https://example.com/rpc", false))
+	r.NoError(validateEthChainIDRedirect("http://example.com/rpc", true))
+	r.NoError(validateEthChainIDRedirect("http://127.0.0.1:15014/rpc", false))
+
+	err := validateEthChainIDRedirect("http://example.com/rpc", false)
+	r.Error(err)
+	r.Contains(err.Error(), "refusing non-HTTPS redirect")
+
+	err = validateEthChainIDRedirect("ftp://example.com/rpc", false)
+	r.Error(err)
+	r.Contains(err.Error(), "unsupported redirect scheme")
+
+	err = validateEthChainIDRedirect("://bad-url", false)
+	r.Error(err)
+	r.Contains(err.Error(), "invalid redirect URL")
+
+	config.Insecure = true
+	r.NoError(validateEthChainIDRedirect("http://example.com/rpc", false))
 }
