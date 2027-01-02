@@ -6,12 +6,30 @@ on:
       - "v[0-9]+.[0-9]+.[0-9]+"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  create-release:
+    name: Create Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Ensure GitHub Release exists
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes ""
+          fi
+
   build:
     name: Release
+    needs: create-release
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     strategy:
       # Keep building the other platforms when one fails, so a single broken
       # job does not leave the release with no binaries at all.
@@ -63,11 +81,11 @@ jobs:
             --platform linux/amd64 \
             -v "${{ github.workspace }}":/src -w /src \
             -e CGO_CFLAGS=-D_LARGEFILE64_SOURCE \
-            -e PACKAGE_VERSION=${{ github.ref_name }} \
-            -e PACKAGE_COMMIT_ID=${{ github.sha }} \
+            -e PACKAGE_VERSION="${GITHUB_REF_NAME}" \
+            -e PACKAGE_COMMIT_ID="${GITHUB_SHA}" \
             -e GIT_STATUS=clean \
-            -e GOTOOLCHAIN=go${GO_VERSION} \
-            golang:1.24.6-bullseye \
+            -e GOTOOLCHAIN="go${GO_VERSION}" \
+            golang:1.24.6-bullseye@sha256:2cdc80dc25edcb96ada1654f73092f2928045d037581fa4aa7c40d18af7dd85a \
             bash -c "git config --global --add safe.directory /src && make build"
 
       - name: make iotex-server/ioctl (macOS)
@@ -80,51 +98,46 @@ jobs:
         run: |
           make ioctl
 
-      - name: Upload iotex-core binaries to release
-        if: startsWith(matrix.os, 'windows-latest') != true
-        uses: svenstaro/upload-release-action@v2
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: ./bin/server
-          asset_name: ${{ matrix.server_artifact_name }}
-          tag: ${{ github.ref }}
-
       - name: Configure iotex-core GPG Linux/MacOS
         if: startsWith(matrix.os, 'windows-latest') != true
+        shell: bash
         env:
           GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
-          export GPG_TTY=$(tty)
-          echo "$GPG_SIGNING_KEY" | gpg --batch --import
-          echo "$GPG_PASSPHRASE" | gpg --passphrase-fd 0 --pinentry-mode loopback --batch -ab ./bin/server
+          export GNUPGHOME="$(mktemp -d /tmp/gnupg.XXXXXX)"
+          chmod 700 "$GNUPGHOME"
+          trap 'gpgconf --kill gpg-agent 2>/dev/null || true; rm -rf "$GNUPGHOME"' EXIT
+          printf '%s\n' "$GPG_SIGNING_KEY" | gpg --batch --import
+          printf '%s\n' "$GPG_PASSPHRASE" | gpg --passphrase-fd 0 --pinentry-mode loopback --batch --yes -ab ./bin/server
 
-      - name: Upload iotex-core signature
+      - name: Upload iotex-core binary and signature
         if: startsWith(matrix.os, 'windows-latest') != true
-        uses: svenstaro/upload-release-action@v2
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          asset_name: ${{ matrix.server_artifact_name }}.asc
-          file: ./bin/server.asc
-          tag: ${{ github.ref }}
-
-      - name: Upload ioctl binaries to release
-        uses: svenstaro/upload-release-action@v2
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: ./bin/ioctl
-          asset_name: ${{ matrix.artifact_name }}
-          tag: ${{ github.ref }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SERVER_ARTIFACT_NAME: ${{ matrix.server_artifact_name }}
+        run: |
+          mkdir -p ./release-assets
+          cp ./bin/server "./release-assets/${SERVER_ARTIFACT_NAME}"
+          cp ./bin/server.asc "./release-assets/${SERVER_ARTIFACT_NAME}.asc"
+          gh release upload "${GITHUB_REF_NAME}" \
+            "./release-assets/${SERVER_ARTIFACT_NAME}" \
+            "./release-assets/${SERVER_ARTIFACT_NAME}.asc" \
+            --clobber
 
       - name: Configure ioctl GPG Linux/MacOS
         if: startsWith(matrix.os, 'windows-latest') != true
+        shell: bash
         env:
           GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
-          export GPG_TTY=$(tty)
-          echo "$GPG_SIGNING_KEY" | gpg --batch --import
-          echo "$GPG_PASSPHRASE" | gpg --passphrase-fd 0 --pinentry-mode loopback --batch -ab ./bin/ioctl
+          export GNUPGHOME="$(mktemp -d /tmp/gnupg.XXXXXX)"
+          chmod 700 "$GNUPGHOME"
+          trap 'gpgconf --kill gpg-agent 2>/dev/null || true; rm -rf "$GNUPGHOME"' EXIT
+          printf '%s\n' "$GPG_SIGNING_KEY" | gpg --batch --import
+          printf '%s\n' "$GPG_PASSPHRASE" | gpg --passphrase-fd 0 --pinentry-mode loopback --batch --yes -ab ./bin/ioctl
 
       - name: Configure ioctl GPG Windows
         if: startsWith(matrix.os, 'windows-latest')
@@ -132,13 +145,31 @@ jobs:
           GPG_SIGNING_KEY: ${{ secrets.GPG_SIGNING_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
-          echo $env:GPG_SIGNING_KEY | gpg --batch --import
-          gpg --passphrase "$env:GPG_PASSPHRASE" --batch --pinentry-mode loopback -ab ./bin/ioctl
+          $gnupgHome = Join-Path ([System.IO.Path]::GetTempPath()) ("gnupg-" + [System.Guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $gnupgHome -Force | Out-Null
+          $env:GNUPGHOME = $gnupgHome
+          try {
+            $env:GPG_SIGNING_KEY | gpg --batch --import
+            if ($LASTEXITCODE -ne 0) { throw "gpg failed with exit code $LASTEXITCODE" }
+            $passFile = Join-Path $gnupgHome 'passphrase'
+            [System.IO.File]::WriteAllText($passFile, $env:GPG_PASSPHRASE, [System.Text.UTF8Encoding]::new($false))
+            gpg --passphrase-file $passFile --pinentry-mode loopback --batch --yes -ab ./bin/ioctl
+            if ($LASTEXITCODE -ne 0) { throw "gpg failed with exit code $LASTEXITCODE" }
+          } finally {
+            gpgconf --kill gpg-agent 2>$null
+            Remove-Item -Path $gnupgHome -Recurse -Force -ErrorAction SilentlyContinue
+          }
 
-      - name: Upload ioctl signature
-        uses: svenstaro/upload-release-action@v2
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          asset_name: ${{ matrix.artifact_name }}.asc
-          file: ./bin/ioctl.asc
-          tag: ${{ github.ref }}
+      - name: Upload ioctl binary and signature
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ARTIFACT_NAME: ${{ matrix.artifact_name }}
+        run: |
+          mkdir -p ./release-assets
+          cp ./bin/ioctl "./release-assets/${ARTIFACT_NAME}"
+          cp ./bin/ioctl.asc "./release-assets/${ARTIFACT_NAME}.asc"
+          gh release upload "${GITHUB_REF_NAME}" \
+            "./release-assets/${ARTIFACT_NAME}" \
+            "./release-assets/${ARTIFACT_NAME}.asc" \
+            --clobber

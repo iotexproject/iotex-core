@@ -1013,3 +1013,80 @@ func TestSlotReaderUnsetSlot(t *testing.T) {
 	require.Equal(t, make([]byte, 32), got)
 	require.NoError(t, db.Error())
 }
+
+func TestExecuteContractReadOnlySkipsGasChargePreservesGasPriceAndValueCheck(t *testing.T) {
+	r := require.New(t)
+	sm, err := initMockStateManager(gomock.NewController(t))
+	r.NoError(err)
+
+	g := genesis.TestDefault()
+	height := g.HawaiiBlockHeight
+	baseCtx := genesis.WithGenesisContext(context.Background(), g)
+	baseCtx = protocol.WithBlockCtx(baseCtx, protocol.BlockCtx{
+		BlockHeight: height,
+		Producer:    identityset.Address(27),
+		GasLimit:    1_000_000,
+	})
+	baseCtx = protocol.WithBlockchainCtx(baseCtx, protocol.BlockchainCtx{
+		ChainID: 1, EvmNetworkID: 100,
+	})
+
+	// GASPRICE PUSH1 0 MSTORE PUSH1 0x20 PUSH1 0 RETURN
+	gasPriceCode := []byte{0x3a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3}
+	contract := identityset.Address(28)
+	unfundedCaller := identityset.Address(29)
+	gasPrice := big.NewInt(0xe8d4a51000)
+
+	deployCtx := protocol.WithFeatureCtx(protocol.WithActionCtx(baseCtx, protocol.ActionCtx{Caller: identityset.Address(27)}))
+	r.NoError(DeploySystemContracts(deployCtx, sm, []address.Address{contract}, [][]byte{gasPriceCode}))
+
+	makeCtx := func(readOnly bool, depositFn protocol.DepositGas) context.Context {
+		ctx := protocol.WithActionCtx(baseCtx, protocol.ActionCtx{
+			Caller:   unfundedCaller,
+			ReadOnly: readOnly,
+		})
+		ctx = protocol.WithFeatureCtx(ctx)
+		return WithHelperCtx(ctx, HelperContext{
+			GetBlockHash:   func(uint64) (hash.Hash256, error) { return hash.ZeroHash256, nil },
+			GetBlockTime:   func(uint64) (time.Time, error) { return time.Time{}, nil },
+			DepositGasFunc: depositFn,
+		})
+	}
+
+	// 1. ReadOnly + WithSkipGasChargeCtx call with unfunded sender and non-zero
+	// gasPrice succeeds, does not invoke DepositGasFunc, and exposes gasPrice to
+	// the GASPRICE opcode.
+	depositCalled := false
+	roCtx := WithSkipGasChargeCtx(makeCtx(true, func(context.Context, protocol.StateManager, *big.Int, ...protocol.DepositOption) ([]*action.TransactionLog, error) {
+		depositCalled = true
+		return nil, nil
+	}))
+	elpZeroVal := (&action.EnvelopeBuilder{}).SetNonce(1).SetGasPrice(gasPrice).
+		SetGasLimit(100_000).
+		SetAction(action.NewExecution(contract.String(), big.NewInt(0), nil)).Build()
+	retval, receipt, err := ExecuteContract(roCtx, sm, elpZeroVal)
+	r.NoError(err)
+	r.NotNil(receipt)
+	r.Equal(uint64(iotextypes.ReceiptStatus_Success), receipt.Status)
+	r.False(depositCalled)
+	r.Equal(common.BigToHash(gasPrice).Bytes(), retval)
+
+	// 2. ReadOnly + WithSkipGasChargeCtx call with unfunded sender transferring
+	// non-zero value still fails the EVM value transfer balance check.
+	elpNonZeroVal := (&action.EnvelopeBuilder{}).SetNonce(1).SetGasPrice(gasPrice).
+		SetGasLimit(100_000).
+		SetAction(action.NewExecution(contract.String(), big.NewInt(1), nil)).Build()
+	_, _, err = ExecuteContract(roCtx, sm, elpNonZeroVal)
+	r.ErrorIs(err, vm.ErrInsufficientBalance)
+
+	// 3. Non-ReadOnly call (even if marked WithSkipGasChargeCtx) and ReadOnly
+	// call without WithSkipGasChargeCtx both still fail securityDeposit with
+	// action.ErrInsufficientFunds.
+	noopDeposit := func(context.Context, protocol.StateManager, *big.Int, ...protocol.DepositOption) ([]*action.TransactionLog, error) {
+		return nil, nil
+	}
+	_, _, err = ExecuteContract(WithSkipGasChargeCtx(makeCtx(false, noopDeposit)), sm, elpZeroVal)
+	r.ErrorIs(err, action.ErrInsufficientFunds)
+	_, _, err = ExecuteContract(makeCtx(true, noopDeposit), sm, elpZeroVal)
+	r.ErrorIs(err, action.ErrInsufficientFunds)
+}

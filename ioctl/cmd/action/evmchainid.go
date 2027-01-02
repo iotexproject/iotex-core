@@ -33,6 +33,12 @@ var _evmChainIDFallback = map[uint32]uint64{
 // api/config.go: HTTPPort). Used when deriving a Web3 URL for a self-hosted node.
 const _web3Port = 15014
 
+const (
+	evmChainIDSourceFlag     = "--evm-chain-id flag"
+	evmChainIDSourceRPC      = "node Web3 eth_chainId"
+	evmChainIDSourceFallback = "offline fallback mapping"
+)
+
 // resolveEVMChainID picks the EVM chain id used to sign an eth-style tx.
 // Precedence:
 //  1. explicit --evm-chain-id flag (ultimate escape hatch, never overridden)
@@ -44,19 +50,36 @@ const _web3Port = 15014
 // A node value of 0, or any fetch error, silently degrades to the fallback so a
 // gRPC-only / offline node still works for the common networks.
 func resolveEVMChainID(iotexChainID uint32, fetchFromNode func() (uint64, error)) (uint64, error) {
+	id, _, err := resolveEVMChainIDWithSource(iotexChainID, fetchFromNode)
+	return id, err
+}
+
+// resolveEVMChainIDWithSource behaves like resolveEVMChainID and additionally
+// returns a human-readable description of where the chain ID came from.
+func resolveEVMChainIDWithSource(iotexChainID uint32, fetchFromNode func() (uint64, error)) (uint64, string, error) {
 	if v := _evmChainIDFlag.Value().(uint64); v != 0 {
-		return v, nil
+		return v, evmChainIDSourceFlag, nil
 	}
 	if fetchFromNode != nil {
 		if v, err := fetchFromNode(); err == nil && v != 0 {
-			return v, nil
+			return v, evmChainIDSourceRPC, nil
 		}
 	}
 	if v, ok := _evmChainIDFallback[iotexChainID]; ok {
-		return v, nil
+		return v, evmChainIDSourceFallback, nil
 	}
-	return 0, output.NewError(output.InputError,
+	return 0, "", output.NewError(output.InputError,
 		fmt.Sprintf("could not determine EVM chain id for iotex chain id %d; set --evm-chain-id explicitly", iotexChainID), nil)
+}
+
+// checkEVMChainIDMismatch returns a warning if iotexChainID is a known IoTeX
+// network whose expected EVM chain ID differs from evmChainID.
+func checkEVMChainIDMismatch(iotexChainID uint32, evmChainID uint64) string {
+	if expected, ok := _evmChainIDFallback[iotexChainID]; ok && expected != evmChainID {
+		return fmt.Sprintf("WARNING: resolved EVM chain ID %d does not match expected %d for IoTeX chain ID %d",
+			evmChainID, expected, iotexChainID)
+	}
+	return ""
 }
 
 // nodeEVMChainID queries the configured node's Web3 JSON-RPC eth_chainId and

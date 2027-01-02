@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/iotexproject/go-pkgs/hash"
+	"github.com/pkg/errors"
 
 	"github.com/iotexproject/iotex-core/v2/blockchain/block"
 	"github.com/iotexproject/iotex-core/v2/db"
@@ -43,20 +44,30 @@ func newFileV2Manager(fds []*fileDAOv2) (*FileV2Manager, error) {
 func (fm *FileV2Manager) Start(ctx context.Context) error {
 	fm.mutex.Lock()
 	defer fm.mutex.Unlock()
+	started := 0
+	cleanup := func() {
+		for j := started - 1; j >= 0; j-- {
+			_ = fm.Indices[j].fd.Stop(ctx)
+		}
+	}
 	for i := range fm.Indices {
 		fd := fm.Indices[i].fd
 		if err := fd.Start(ctx); err != nil {
+			cleanup()
 			return err
 		}
+		started = i + 1
 
 		// check start/end height
 		start, err := fd.Bottom()
 		if err != nil {
+			cleanup()
 			return err
 		}
 
 		end, err := fd.Height()
 		if err != nil {
+			cleanup()
 			return err
 		}
 		fm.Indices[i].start = start
@@ -111,8 +122,15 @@ func (fm *FileV2Manager) GetBlockHeight(hash hash.Hash256) (uint64, error) {
 	fm.mutex.RLock()
 	defer fm.mutex.RUnlock()
 	for _, file := range fm.Indices {
-		if height, err := file.fd.GetBlockHeight(hash); err == nil {
+		height, err := file.fd.GetBlockHeight(hash)
+		if err == nil {
 			return height, nil
+		}
+		if errors.Is(err, ErrDataCorruption) {
+			return 0, err
+		}
+		if cause := errors.Cause(err); cause != db.ErrNotExist && cause != db.ErrBucketNotExist {
+			return 0, err
 		}
 	}
 	return 0, db.ErrNotExist
@@ -123,8 +141,15 @@ func (fm *FileV2Manager) GetBlock(hash hash.Hash256) (*block.Block, error) {
 	fm.mutex.RLock()
 	defer fm.mutex.RUnlock()
 	for _, file := range fm.Indices {
-		if blk, err := file.fd.GetBlock(hash); err == nil {
+		blk, err := file.fd.GetBlock(hash)
+		if err == nil {
 			return blk, nil
+		}
+		if errors.Is(err, ErrDataCorruption) {
+			return nil, err
+		}
+		if cause := errors.Cause(err); cause != db.ErrNotExist && cause != db.ErrBucketNotExist {
+			return nil, err
 		}
 	}
 	return nil, db.ErrNotExist

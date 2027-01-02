@@ -68,6 +68,7 @@ func (b *PebbleDB) Start(_ context.Context) error {
 		return prefixLength
 	}
 	cache := pebble.NewCache(int64(b.config.MemCacheSize))
+	defer cache.Unref()
 	db, err := pebble.Open(b.path, &pebble.Options{
 		Comparer:           comparer,
 		FormatMajorVersion: pebble.FormatPrePebblev1MarkedCompacted,

@@ -813,7 +813,7 @@ func (core *coreService) readContract(
 	if elp.Gas() == 0 || blockGasLimit < elp.Gas() {
 		elp.SetGas(blockGasLimit)
 	}
-	retval, receipt, err := core.simulateExecution(ctx, height, archive, callerAddr, elp)
+	retval, receipt, err := core.simulateExecution(evm.WithSkipGasChargeCtx(ctx), height, archive, callerAddr, elp)
 	if err != nil {
 		return "", nil, simulationError(err)
 	}
@@ -1780,6 +1780,20 @@ func senderAddressString(selp *action.SealedEnvelope) string {
 	return ""
 }
 
+func actionGasFee(selp *action.SealedEnvelope, receipt *action.Receipt) *big.Int {
+	if receipt == nil {
+		return big.NewInt(0)
+	}
+	gasPrice := selp.GasPrice()
+	if receipt.EffectiveGasPrice != nil {
+		gasPrice = receipt.EffectiveGasPrice
+	}
+	if gasPrice == nil {
+		return big.NewInt(0)
+	}
+	return new(big.Int).Mul(gasPrice, new(big.Int).SetUint64(receipt.GasConsumed))
+}
+
 func (core *coreService) committedAction(selp *action.SealedEnvelope, blkHash hash.Hash256, blkHeight uint64) (*iotexapi.ActionInfo, error) {
 	actHash, err := selp.Hash()
 	if err != nil {
@@ -1799,8 +1813,7 @@ func (core *coreService) committedAction(selp *action.SealedEnvelope, blkHash ha
 		return nil, errors.Wrapf(ErrNotFound, "failed to find receipt for action %x", actHash)
 	}
 
-	gas := new(big.Int)
-	gas = gas.Mul(selp.GasPrice(), big.NewInt(int64(receipt.GasConsumed)))
+	gas := actionGasFee(selp, receipt)
 	return &iotexapi.ActionInfo{
 		Action:    selp.Proto(),
 		ActHash:   hex.EncodeToString(actHash[:]),
@@ -1934,7 +1947,7 @@ func (core *coreService) reverseActionsInBlockWithContext(ctx context.Context, b
 			log.Logger("api").With(zap.String("actionHash", hex.EncodeToString(actHash[:]))).Debug("Skipping action due to failing to get receipt")
 			continue
 		}
-		gas := new(big.Int).Mul(selp.GasPrice(), big.NewInt(int64(receipt.GasConsumed)))
+		gas := actionGasFee(selp, receipt)
 		act := &iotexapi.ActionInfo{
 			Action:    selp.Proto(),
 			ActHash:   hex.EncodeToString(actHash[:]),

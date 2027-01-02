@@ -255,3 +255,30 @@ func TestPebbleDB_WriteBatchEntryError(t *testing.T) {
 	_, err = db.Get(_namespace, _k1)
 	r.Error(err)
 }
+
+func TestPebbleDB_StartStopAndOpenFailureCacheUnref(t *testing.T) {
+	r := require.New(t)
+	ctx := context.Background()
+
+	// Verify open failure (read-only on non-existent directory) returns ErrIO cleanly.
+	badCfg := DefaultConfig
+	badCfg.DbPath = t.TempDir() + "/missing-ro-db"
+	badCfg.ReadOnly = true
+	badDB := NewPebbleDB(badCfg)
+	err := badDB.Start(ctx)
+	r.Error(err)
+	r.ErrorIs(err, ErrIO)
+
+	// Verify repeated Start/Stop cycles work cleanly with cache.Unref deferred in Start.
+	cfg := DefaultConfig
+	cfg.DbPath = t.TempDir()
+	for i := 0; i < 3; i++ {
+		p := NewPebbleDB(cfg)
+		r.NoError(p.Start(ctx))
+		r.NoError(p.Put(_namespace, _k1, _v1))
+		got, err := p.Get(_namespace, _k1)
+		r.NoError(err)
+		r.Equal(_v1, got)
+		r.NoError(p.Stop(ctx))
+	}
+}

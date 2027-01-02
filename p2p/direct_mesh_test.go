@@ -714,3 +714,448 @@ func TestAgentDirectConsensusSenderIdentityBlockAndPanicRecovery(t *testing.T) {
 	})
 	r.Equal(int32(1), dispatchCalls.Load())
 }
+
+func TestDirectConsensusRewrappedEnvelopeStillRelaysOnGossipSub(t *testing.T) {
+	r := require.New(t)
+	var validateCalls atomic.Int32
+	var dispatchCalls atomic.Int32
+
+	a := NewAgent(
+		DefaultConfig,
+		1,
+		hash.ZeroHash256,
+		func(_ proto.Message) (bool, error) {
+			if validateCalls.Add(1) > 1 {
+				return false, scheme.ErrDuplicateConsensusBroadcast
+			}
+			return false, nil
+		},
+		func(_ context.Context, _ uint32, _ string, _ proto.Message) {
+			dispatchCalls.Add(1)
+		},
+		nil,
+	).(*agent)
+	a.directConsensusSeen = newConsensusValidationCache(_directMeshSeenCacheSize, _directMeshValidationTTL)
+
+	vote := makeConsensusVoteMsg(55)
+	// Direct mesh receives the vote wrapped in envelope #1 (PeerId="rewrapper", ts=now).
+	directWire := marshalConsensusBroadcast(t, vote, "rewrapper")
+	r.Equal(directFrameValid, a.handleDirectConsensus(context.Background(), "10.0.0.1:47000", directWire))
+	r.Equal(int32(1), validateCalls.Load())
+	r.Equal(int32(1), dispatchCalls.Load())
+
+	// Genuine GossipSub copy arrives wrapped in envelope #2 (different PeerId + Timestamp).
+	// Because directConsensusSeen keys on the canonical inner vote, it hits the cached
+	// entry, relays once on GossipSub, and does NOT double-dispatch or re-validate.
+	time.Sleep(2 * time.Millisecond)
+	gossipWire := marshalConsensusBroadcast(t, vote, "honest-delegate")
+	r.NotEqual(directWire, gossipWire)
+
+	psMsg := &pubsub.Message{Message: &pb.Message{Data: gossipWire, From: []byte("honest-delegate")}}
+	r.Equal(pubsub.ValidationAccept, a.validateBroadcast(context.Background(), peer.ID("honest-delegate"), psMsg, "self", isConsensusTopicMsgType))
+	r.NoError(a.handleBroadcast(context.Background(), peer.ID("honest-delegate"), gossipWire))
+	r.Equal(int32(1), validateCalls.Load())
+	r.Equal(int32(1), dispatchCalls.Load())
+
+	// A second GossipSub copy under a third envelope is ignored (relayed at most once).
+	gossipWire2 := marshalConsensusBroadcast(t, vote, "other-peer")
+	psMsg2 := &pubsub.Message{Message: &pb.Message{Data: gossipWire2, From: []byte("other-peer")}}
+	r.Equal(pubsub.ValidationIgnore, a.validateBroadcast(context.Background(), peer.ID("other-peer"), psMsg2, "self", isConsensusTopicMsgType))
+}
+
+func TestDirectConsensusMeshSkipsLocalInterfaceIPOnWildcardBind(t *testing.T) {
+	r := require.New(t)
+	mesh := newDirectConsensusMesh(
+		"0.0.0.0:47000",
+		"",
+		[]string{"127.0.0.1:47000", "127.0.0.1:47001", "203.0.113.9:47000"},
+		1<<20,
+		func(_ context.Context, _ string, _ []byte) directFrameStatus { return directFrameValid },
+	)
+	got := make([]string, 0, len(mesh.peers))
+	for _, p := range mesh.peers {
+		got = append(got, p.addr)
+	}
+	r.NotContains(got, "127.0.0.1:47000", "wildcard bind must skip local loopback IP on the same listen port")
+	r.Contains(got, "127.0.0.1:47001", "different port on loopback must remain dialable")
+	r.Contains(got, "203.0.113.9:47000")
+}
+
+func TestDirectConsensusVoteResendAfterTTLAccepted(t *testing.T) {
+	r := require.New(t)
+	now := time.Unix(1_700_000_000, 0)
+
+	var validateCalls atomic.Int32
+	var dispatchCalls atomic.Int32
+	var downstreamAccepted atomic.Bool
+
+	a := NewAgent(
+		DefaultConfig,
+		1,
+		hash.ZeroHash256,
+		func(_ proto.Message) (bool, error) {
+			validateCalls.Add(1)
+			return false, nil
+		},
+		func(_ context.Context, _ uint32, _ string, _ proto.Message) {
+			// Simulate consensus rejecting the first delivery (e.g. COMMIT
+			// arrived before its block) and accepting the subsequent resend.
+			if dispatchCalls.Add(1) >= 2 {
+				downstreamAccepted.Store(true)
+			}
+		},
+		nil,
+	).(*agent)
+	cache := newConsensusValidationCache(_directMeshSeenCacheSize, _directMeshValidationTTL)
+	cache.now = func() time.Time { return now }
+	a.directConsensusSeen = cache
+	r.Equal(2*time.Second, _directMeshValidationTTL)
+
+	vote := makeConsensusVoteMsg(77)
+	wire1 := marshalConsensusBroadcast(t, vote, "delegate-a")
+
+	// First delivery via direct mesh + first GossipSub relay succeed.
+	r.Equal(directFrameValid, a.handleDirectConsensus(context.Background(), "10.0.0.1:47000", wire1))
+	psMsg1 := &pubsub.Message{Message: &pb.Message{Data: wire1, From: []byte("delegate-a")}}
+	r.Equal(pubsub.ValidationAccept, a.validateBroadcast(context.Background(), peer.ID("delegate-a"), psMsg1, "self", isConsensusTopicMsgType))
+	r.NoError(a.handleBroadcast(context.Background(), peer.ID("delegate-a"), wire1))
+	r.Equal(int32(1), validateCalls.Load())
+	r.Equal(int32(1), dispatchCalls.Load())
+	r.False(downstreamAccepted.Load())
+
+	// Immediate replay within the 2-second window is suppressed for both delivery and relay.
+	now = now.Add(time.Second)
+	wire2 := marshalConsensusBroadcast(t, vote, "delegate-a")
+	r.Equal(directFrameValid, a.handleDirectConsensus(context.Background(), "10.0.0.1:47000", wire2))
+	psMsg2 := &pubsub.Message{Message: &pb.Message{Data: wire2, From: []byte("delegate-a")}}
+	r.Equal(pubsub.ValidationIgnore, a.validateBroadcast(context.Background(), peer.ID("delegate-a"), psMsg2, "self", isConsensusTopicMsgType))
+	r.Equal(int32(1), dispatchCalls.Load())
+
+	// After the 2-second window elapses, an intentional consensus resend is
+	// re-validated, delivered downstream, and relayed on GossipSub.
+	now = now.Add(2 * time.Second)
+	wire3 := marshalConsensusBroadcast(t, vote, "delegate-a")
+	r.Equal(directFrameValid, a.handleDirectConsensus(context.Background(), "10.0.0.1:47000", wire3))
+	psMsg3 := &pubsub.Message{Message: &pb.Message{Data: wire3, From: []byte("delegate-a")}}
+	r.Equal(pubsub.ValidationAccept, a.validateBroadcast(context.Background(), peer.ID("delegate-a"), psMsg3, "self", isConsensusTopicMsgType))
+	r.Equal(int32(2), validateCalls.Load())
+	r.Equal(int32(2), dispatchCalls.Load())
+	r.True(downstreamAccepted.Load())
+}
+
+func TestDirectConsensusSizeCheckBeforeSharedCache(t *testing.T) {
+	r := require.New(t)
+	var validateCalls atomic.Int32
+	a := NewAgent(
+		DefaultConfig,
+		1,
+		hash.ZeroHash256,
+		func(_ proto.Message) (bool, error) {
+			validateCalls.Add(1)
+			return false, nil
+		},
+		func(_ context.Context, _ uint32, _ string, _ proto.Message) {},
+		nil,
+	).(*agent)
+	a.directConsensusSeen = newConsensusValidationCache(_directMeshSeenCacheSize, _directMeshValidationTTL)
+
+	// Cache a clean vote as valid first.
+	cleanVote := makeConsensusVoteMsg(88)
+	cleanWire := marshalConsensusBroadcast(t, cleanVote, "delegate-a")
+	r.Equal(directFrameValid, a.handleDirectConsensus(context.Background(), "10.0.0.1:47000", cleanWire))
+	r.Equal(int32(1), validateCalls.Load())
+
+	// Construct a copy of the exact same signed vote padded with oversized unknown
+	// fields (> maxDirectConsensusUnknownBytes) and verify both ingress paths
+	// reject it BEFORE hitting the shared valid cache entry.
+	paddedVote := makeConsensusVoteMsg(88)
+	paddedBody, err := proto.Marshal(paddedVote)
+	r.NoError(err)
+	// Append an unknown length-delimited field #99 of 600 bytes (> 512).
+	// Encode field 99 wire tag using varint: (99<<3)|2 = 794 -> [0x9a, 0x06], len 600 -> [0xd8, 0x04].
+	paddedBody = append(paddedBody, 0x9a, 0x06, 0xd8, 0x04)
+	paddedBody = append(paddedBody, make([]byte, 600)...)
+	paddedWire, err := proto.Marshal(&iotexrpc.BroadcastMsg{
+		ChainId:   1,
+		PeerId:    "delegate-a",
+		MsgType:   iotexrpc.MessageType_CONSENSUS,
+		MsgBody:   paddedBody,
+		Timestamp: timestamppb.Now(),
+	})
+	r.NoError(err)
+
+	r.Equal(directFrameMalformed, a.handleDirectConsensus(context.Background(), "10.0.0.1:47000", paddedWire))
+	psMsg := &pubsub.Message{Message: &pb.Message{Data: paddedWire, From: []byte("delegate-a")}}
+	r.Equal(pubsub.ValidationReject, a.validateBroadcast(context.Background(), peer.ID("delegate-a"), psMsg, "self", isConsensusTopicMsgType))
+	r.Equal(int32(1), validateCalls.Load())
+}
+
+func TestDirectConsensusMeshWildcardSkipsHostnameAliases(t *testing.T) {
+	r := require.New(t)
+
+	// Static localhost alias on same listen port is skipped immediately; different port is kept.
+	mesh := newDirectConsensusMesh(
+		"0.0.0.0:47000",
+		"",
+		[]string{"localhost:47000", "LOCALHOST.:47000", "localhost:47001", "self.delegate.example:47000", "203.0.113.9:47000"},
+		1<<20,
+		func(_ context.Context, _ string, _ []byte) directFrameStatus { return directFrameValid },
+	)
+	got := make([]string, 0, len(mesh.peers))
+	for _, p := range mesh.peers {
+		got = append(got, p.addr)
+	}
+	r.NotContains(got, "localhost:47000")
+	r.NotContains(got, "LOCALHOST.:47000")
+	r.Contains(got, "localhost:47001")
+	r.Contains(got, "203.0.113.9:47000")
+
+	// DNS name resolving to a local interface IP on the same listen port must
+	// not be dialed by senderLoop and must not add local IP to allowedIPs.
+	var dialedSelf atomic.Int32
+	dnsMesh := newDirectConsensusMesh(
+		"0.0.0.0:47000",
+		"",
+		[]string{"self.delegate.example:47000"},
+		1<<20,
+		func(_ context.Context, _ string, _ []byte) directFrameStatus { return directFrameValid },
+	)
+	dnsMesh.listenAddr = "" // avoid binding 0.0.0.0:47000 in test while preserving listenPort/localIPs
+	dnsMesh.lookupHost = func(_ context.Context, host string) ([]net.IPAddr, error) {
+		if host == "self.delegate.example" {
+			return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
+		}
+		return nil, errors.New("unknown")
+	}
+	dnsMesh.dialContext = func(_ context.Context, _, addr string) (net.Conn, error) {
+		if addr == "self.delegate.example:47000" {
+			dialedSelf.Add(1)
+		}
+		return nil, errors.New("unexpected dial")
+	}
+	r.NoError(dnsMesh.Start(context.Background()))
+	t.Cleanup(func() { _ = dnsMesh.Stop() })
+
+	r.True(dnsMesh.isPeerSelfAddr("self.delegate.example:47000"))
+	_, allowed := dnsMesh.isAllowedRemote(&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 12345})
+	r.False(allowed, "local interface IP from self hostname alias must not be allowlisted")
+	r.Zero(dialedSelf.Load(), "self hostname alias must not be dialed")
+}
+
+func TestDirectConsensusMeshClosesInboundOnDNSRotationAndBlock(t *testing.T) {
+	r := require.New(t)
+	var currentIP atomic.Value
+	currentIP.Store("127.0.0.1")
+	var blocked atomic.Bool
+
+	listenAddr := freeTCPAddr(t)
+	mesh := newDirectConsensusMesh(listenAddr, "", []string{"delegate.example:47000"}, 1<<20, func(_ context.Context, _ string, _ []byte) directFrameStatus {
+		return directFrameValid
+	})
+	mesh.dnsRefreshInterval = 25 * time.Millisecond
+	mesh.lookupHost = func(_ context.Context, _ string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP(currentIP.Load().(string))}}, nil
+	}
+	mesh.isPeerBlocked = func(_ string) bool {
+		return blocked.Load()
+	}
+	// Prevent outbound senderLoop from dialing delegate.example:47000.
+	mesh.dialContext = func(_ context.Context, _, _ string) (net.Conn, error) {
+		return nil, errors.New("dial disabled in test")
+	}
+	r.NoError(mesh.Start(context.Background()))
+	t.Cleanup(func() { _ = mesh.Stop() })
+
+	// 1. Active inbound connection is closed when DNS rotates away from 127.0.0.1.
+	conn1, err := net.DialTimeout("tcp", listenAddr, time.Second)
+	r.NoError(err)
+	defer conn1.Close()
+	r.Eventually(func() bool { return mesh.inboundConns.Load() == 1 }, time.Second, 10*time.Millisecond)
+
+	currentIP.Store("192.0.2.99")
+	r.Eventually(func() bool { return mesh.inboundConns.Load() == 0 }, 2*time.Second, 15*time.Millisecond,
+		"active inbound connection must close when allowlist rotates away")
+
+	// 2. Rotate back to 127.0.0.1, connect, then block the peer and verify active conn closes.
+	currentIP.Store("127.0.0.1")
+	r.Eventually(func() bool {
+		_, ok := mesh.isAllowedRemote(&net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 1234})
+		return ok
+	}, 2*time.Second, 15*time.Millisecond)
+
+	conn2, err := net.DialTimeout("tcp", listenAddr, time.Second)
+	r.NoError(err)
+	defer conn2.Close()
+	r.Eventually(func() bool { return mesh.inboundConns.Load() == 1 }, time.Second, 10*time.Millisecond)
+
+	blocked.Store(true)
+	mesh.closeDisallowedConns()
+	r.Eventually(func() bool { return mesh.inboundConns.Load() == 0 }, time.Second, 10*time.Millisecond,
+		"active inbound connection must close when peer is blocked")
+
+	// 3. New inbound connection from a blocked peer is rejected at acceptLoop.
+	conn3, err := net.DialTimeout("tcp", listenAddr, time.Second)
+	if err == nil {
+		defer conn3.Close()
+		_ = conn3.SetReadDeadline(time.Now().Add(time.Second))
+		var b [1]byte
+		_, readErr := conn3.Read(b[:])
+		r.Error(readErr, "blocked peer must be closed immediately by acceptLoop")
+	}
+	r.Zero(mesh.inboundConns.Load())
+}
+
+type fakeRemoteAddrConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (f *fakeRemoteAddrConn) RemoteAddr() net.Addr { return f.remote }
+
+func TestDirectConsensusMeshOutboundReconnectsOnDNSRotation(t *testing.T) {
+	r := require.New(t)
+	var currentIP atomic.Value
+	currentIP.Store("192.0.2.10")
+	var dialIPs []string
+	var dialMu sync.Mutex
+	var dialCount atomic.Int32
+
+	mesh := newDirectConsensusMesh("", "", []string{"delegate.example:47000"}, 1<<20, func(_ context.Context, _ string, _ []byte) directFrameStatus {
+		return directFrameValid
+	})
+	mesh.dnsRefreshInterval = 25 * time.Millisecond
+	mesh.lookupHost = func(_ context.Context, _ string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP(currentIP.Load().(string))}}, nil
+	}
+	mesh.dialContext = func(_ context.Context, _, _ string) (net.Conn, error) {
+		ip := currentIP.Load().(string)
+		dialMu.Lock()
+		dialIPs = append(dialIPs, ip)
+		dialMu.Unlock()
+		dialCount.Add(1)
+		c1, c2 := net.Pipe()
+		t.Cleanup(func() { _ = c2.Close() })
+		return &fakeRemoteAddrConn{
+			Conn:   c1,
+			remote: &net.TCPAddr{IP: net.ParseIP(ip), Port: 47000},
+		}, nil
+	}
+	r.NoError(mesh.Start(context.Background()))
+	t.Cleanup(func() { _ = mesh.Stop() })
+
+	r.Eventually(func() bool { return dialCount.Load() >= 1 }, time.Second, 10*time.Millisecond)
+
+	// Rotate DNS to 192.0.2.20; senderLoop must close the stale 192.0.2.10 conn and dial 192.0.2.20.
+	currentIP.Store("192.0.2.20")
+	r.Eventually(func() bool {
+		dialMu.Lock()
+		defer dialMu.Unlock()
+		for _, ip := range dialIPs {
+			if ip == "192.0.2.20" {
+				return true
+			}
+		}
+		return false
+	}, 2*time.Second, 20*time.Millisecond, "senderLoop must reconnect when DNS resolves to a new IP")
+}
+
+func TestDirectConsensusMeshBlockedDNSPeerDoesNotDial(t *testing.T) {
+	r := require.New(t)
+	var dialCount atomic.Int32
+	const blockedIP = "192.0.2.55"
+
+	mesh := newDirectConsensusMesh("", "", []string{"blocked.delegate.example:47000"}, 1<<20, func(_ context.Context, _ string, _ []byte) directFrameStatus {
+		return directFrameValid
+	})
+	mesh.lookupHost = func(_ context.Context, _ string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP(blockedIP)}}, nil
+	}
+	mesh.isPeerBlocked = func(remoteAddr string) bool {
+		host, _, err := net.SplitHostPort(remoteAddr)
+		if err != nil {
+			host = remoteAddr
+		}
+		return host == blockedIP
+	}
+	mesh.dialContext = func(_ context.Context, _, _ string) (net.Conn, error) {
+		dialCount.Add(1)
+		c1, c2 := net.Pipe()
+		t.Cleanup(func() { _ = c2.Close() })
+		return &fakeRemoteAddrConn{
+			Conn:   c1,
+			remote: &net.TCPAddr{IP: net.ParseIP(blockedIP), Port: 47000},
+		}, nil
+	}
+
+	r.NoError(mesh.Start(context.Background()))
+	t.Cleanup(func() { _ = mesh.Stop() })
+
+	// Broadcast frames and wait past a retry tick; senderLoop must skip dialing completely.
+	mesh.Broadcast([]byte("vote-1"))
+	mesh.Broadcast([]byte("vote-2"))
+	time.Sleep(_directMeshRetryInterval + 150*time.Millisecond)
+	r.Zero(dialCount.Load(), "blocked DNS peer must not be dialed")
+}
+
+func TestDirectConsensusMeshStartupDNSOutageRecoversWithoutWaitingRefresh(t *testing.T) {
+	r := require.New(t)
+	var dnsReady atomic.Bool
+	const recoveredIP = "192.0.2.77"
+	received := make(chan string, 1)
+
+	mesh := newDirectConsensusMesh("", "", []string{"flaky.delegate.example:47000"}, 1<<20, func(_ context.Context, _ string, _ []byte) directFrameStatus {
+		return directFrameValid
+	})
+	// Keep the periodic refresh interval long (30s) so recovery must come from
+	// on-demand resolution inside isOutboundConnAllowed, not the background ticker.
+	mesh.dnsRefreshInterval = _directMeshDNSRefreshInterval
+	mesh.lookupHost = func(_ context.Context, _ string) ([]net.IPAddr, error) {
+		if !dnsReady.Load() {
+			return nil, errors.New("temporary DNS outage")
+		}
+		return []net.IPAddr{{IP: net.ParseIP(recoveredIP)}}, nil
+	}
+	mesh.dialContext = func(_ context.Context, _, _ string) (net.Conn, error) {
+		if !dnsReady.Load() {
+			return nil, errors.New("dial failed during DNS outage")
+		}
+		c1, c2 := net.Pipe()
+		go func() {
+			defer c2.Close()
+			var hdr [4]byte
+			if _, err := io.ReadFull(c2, hdr[:]); err != nil {
+				return
+			}
+			sz := int(binary.BigEndian.Uint32(hdr[:]))
+			buf := make([]byte, sz)
+			if _, err := io.ReadFull(c2, buf); err != nil {
+				return
+			}
+			received <- string(buf)
+		}()
+		return &fakeRemoteAddrConn{
+			Conn:   c1,
+			remote: &net.TCPAddr{IP: net.ParseIP(recoveredIP), Port: 47000},
+		}, nil
+	}
+
+	// Start while DNS is down: hostAllowedIPs has no entry for flaky.delegate.example.
+	r.NoError(mesh.Start(context.Background()))
+	t.Cleanup(func() { _ = mesh.Stop() })
+	_, allowedBefore := mesh.isAllowedRemote(&net.TCPAddr{IP: net.ParseIP(recoveredIP), Port: 47000})
+	r.False(allowedBefore)
+
+	// DNS recovers; broadcasting a vote must dial, refresh hostAllowedIPs on demand,
+	// keep the connection open, and deliver the frame well before the 30s ticker.
+	dnsReady.Store(true)
+	mesh.Broadcast([]byte("recovered-vote"))
+
+	select {
+	case msg := <-received:
+		r.Equal("recovered-vote", msg)
+	case <-time.After(3 * time.Second):
+		r.Fail("expected outbound connection to succeed immediately after startup DNS outage recovered")
+	}
+	_, allowedAfter := mesh.isAllowedRemote(&net.TCPAddr{IP: net.ParseIP(recoveredIP), Port: 47000})
+	r.True(allowedAfter)
+}

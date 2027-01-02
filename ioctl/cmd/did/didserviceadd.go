@@ -45,6 +45,9 @@ func addService(args []string) error {
 	if err != nil {
 		return err
 	}
+	if signature == nil {
+		return nil
+	}
 
 	serviceReq := &ServiceAddRequest{
 		Signature:       *signature,

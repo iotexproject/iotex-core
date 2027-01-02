@@ -50,6 +50,9 @@ func deregisterDID(args []string) (err error) {
 	if err != nil {
 		return err
 	}
+	if signature == nil {
+		return nil
+	}
 
 	deleteBytes, err := json.Marshal(&signature)
 	if err != nil {

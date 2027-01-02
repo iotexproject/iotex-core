@@ -7,10 +7,12 @@ package rolldpos
 
 import (
 	"context"
+	"math/big"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/iotexproject/iotex-proto/golang/iotextypes"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -145,6 +147,82 @@ func TestBoltSafetyStore_AtomicLockAndUnlock(t *testing.T) {
 	r.Equal(db.ErrNotExist, errors.Cause(err))
 	_, err = bolt.Get(_eManagerNS, _statusKey)
 	r.Equal(db.ErrNotExist, errors.Cause(err))
+}
+
+func TestLoadLockedBlockVerifiesTxRootAndHeight(t *testing.T) {
+	r := require.New(t)
+	deser := block.NewDeserializer(0)
+	act, err := action.SignedTransfer(
+		identityset.Address(1).String(),
+		identityset.PrivateKey(0),
+		1,
+		big.NewInt(1),
+		nil,
+		100000,
+		big.NewInt(10),
+	)
+	r.NoError(err)
+	blk, err := block.NewTestingBuilder().
+		SetHeight(51).
+		SetTimeStamp(time.Now()).
+		AddActions(act).
+		SignAndBuild(identityset.PrivateKey(0))
+	r.NoError(err)
+	h := blk.HashBlock()
+	r.NoError(blk.VerifyTxRoot())
+
+	persistLock := func(t *testing.T, lockHeight uint64, pbBlk *iotextypes.Block) db.KVStore {
+		t.Helper()
+		tr := require.New(t)
+		kv := db.NewMemKVStore()
+		tr.NoError(kv.Start(context.Background()))
+		t.Cleanup(func() { _ = kv.Stop(context.Background()) })
+
+		ls := &lockState{height: lockHeight, round: 0, status: _locked, blkHash: h[:]}
+		lsBuf, err := ls.serialize()
+		tr.NoError(err)
+		tr.NoError(kv.Put(_eManagerNS, _lockStateKey, lsBuf))
+
+		statusBuf, err := proto.Marshal(&endorsementpb.EndorsementManager{
+			BlkHash: []string{encodeToString(h[:])},
+			BlockEndorsements: []*endorsementpb.BlockEndorsementCollection{
+				{Blk: pbBlk},
+			},
+		})
+		tr.NoError(err)
+		tr.NoError(kv.Put(_eManagerNS, _statusKey, statusBuf))
+		return kv
+	}
+
+	t.Run("accepts valid locked block with matching height and txRoot", func(t *testing.T) {
+		tr := require.New(t)
+		kv := persistLock(t, blk.Height(), blk.ConvertToBlockPb())
+		em, err := newEndorsementManager(kv, deser)
+		tr.NoError(err)
+		c := em.CollectionByBlockHash(h[:])
+		tr.NotNil(c)
+		tr.NotNil(c.Block())
+		tr.Equal(h, c.Block().HashBlock())
+	})
+
+	t.Run("rejects persisted locked block with tampered body actions", func(t *testing.T) {
+		tr := require.New(t)
+		tampered := blk.ConvertToBlockPb()
+		// Keep header identical (same HashBlock) while dropping actions so VerifyTxRoot fails.
+		tampered.Body = &iotextypes.BlockBody{}
+		kv := persistLock(t, blk.Height(), tampered)
+		em, err := newEndorsementManager(kv, deser)
+		tr.NoError(err)
+		tr.Nil(em.CollectionByBlockHash(h[:]), "tampered body must be rejected by VerifyTxRoot")
+	})
+
+	t.Run("rejects persisted locked block with mismatched height", func(t *testing.T) {
+		tr := require.New(t)
+		kv := persistLock(t, blk.Height()+1, blk.ConvertToBlockPb())
+		em, err := newEndorsementManager(kv, deser)
+		tr.NoError(err)
+		tr.Nil(em.CollectionByBlockHash(h[:]), "block whose height does not match lockState.height must be rejected")
+	})
 }
 
 // Upgrading from v2.5.3 while locked: DB has _lockStateKey + full legacy _statusKey

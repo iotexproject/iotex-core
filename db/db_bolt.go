@@ -363,8 +363,7 @@ func (b *BoltDB) Delete(namespace string, key []byte) (err error) {
 		return ErrDBNotStarted
 	}
 
-	numRetries := b.config.NumRetries
-	for c := uint8(0); c < numRetries; c++ {
+	for c := 0; c < max(1, int(b.config.NumRetries)); c++ {
 		if key == nil {
 			err = b.db.Update(func(tx *bolt.Tx) error {
 				if err := tx.DeleteBucket([]byte(namespace)); err != bolt.ErrBucketNotFound {
@@ -499,7 +498,7 @@ func (b *BoltDB) Insert(name []byte, key uint64, value []byte) error {
 	}
 
 	var err error
-	for i := uint8(0); i < b.config.NumRetries; i++ {
+	for i := 0; i < max(1, int(b.config.NumRetries)); i++ {
 		if err = b.db.Update(func(tx *bolt.Tx) error {
 			bucket := tx.Bucket(name)
 			if bucket == nil {
@@ -591,7 +590,7 @@ func (b *BoltDB) Remove(name []byte, key uint64) error {
 	}
 
 	var err error
-	for i := uint8(0); i < b.config.NumRetries; i++ {
+	for i := 0; i < max(1, int(b.config.NumRetries)); i++ {
 		if err = b.db.Update(func(tx *bolt.Tx) error {
 			bucket := tx.Bucket(name)
 			if bucket == nil {
@@ -634,7 +633,7 @@ func (b *BoltDB) Purge(name []byte, key uint64) error {
 	}
 
 	var err error
-	for i := uint8(0); i < b.config.NumRetries; i++ {
+	for i := 0; i < max(1, int(b.config.NumRetries)); i++ {
 		if err = b.db.Update(func(tx *bolt.Tx) error {
 			bucket := tx.Bucket(name)
 			if bucket == nil {

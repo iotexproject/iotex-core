@@ -109,6 +109,10 @@ type (
 		// contracts in place of txCtx.GasPrice; txCtx.GasPrice still prices
 		// the security deposit and its refund
 		evmGasPrice *big.Int
+		// skipGasCharge skips upfront gas-fee balance checks and gas deduction
+		// for read-only calls (e.g. eth_call / ReadContract) that opt in via
+		// WithSkipGasChargeCtx; only ever true when actionCtx.ReadOnly is true.
+		skipGasCharge bool
 	}
 
 	stateDB interface {
@@ -265,6 +269,7 @@ func newParams(
 		actionCtx,
 		helperCtx,
 		evmGasPrice,
+		actionCtx.ReadOnly && hasCtxMark(ctx, skipGasChargeCtxKey{}),
 	}, nil
 }
 
@@ -275,6 +280,17 @@ func (ps *Params) evmTxContext() vm.TxContext {
 		txCtx.GasPrice = new(big.Int).Set(ps.evmGasPrice)
 	}
 	return txCtx
+}
+
+type skipGasChargeCtxKey struct{}
+
+// WithSkipGasChargeCtx marks a read-only call context (such as eth_call /
+// ReadContract) to skip upfront gas-fee balance checks and gas deduction while
+// still exposing the caller's gas price to the EVM (GASPRICE opcode) and
+// enforcing value transfer balances. It only takes effect when ActionCtx.ReadOnly
+// is also true, so consensus paths never skip gas charging.
+func WithSkipGasChargeCtx(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipGasChargeCtxKey{}, struct{}{})
 }
 
 func securityDeposit(ps *Params, stateDB vm.StateDB, gasLimit uint64) error {
@@ -290,6 +306,9 @@ func securityDeposit(ps *Params, stateDB vm.StateDB, gasLimit uint64) error {
 	}
 	if gasLimit < ps.gas {
 		return action.ErrGasLimit
+	}
+	if ps.skipGasCharge {
+		return nil
 	}
 	gasConsumed := uint256.MustFromBig(new(big.Int).Mul(new(big.Int).SetUint64(ps.gas), ps.txCtx.GasPrice))
 	if stateDB.GetBalance(ps.txCtx.Origin).Cmp(gasConsumed) < 0 {
@@ -485,31 +504,33 @@ func ExecuteContract(
 		burnLog     *action.TransactionLog
 		consumedGas = depositGas - remainingGas
 	)
-	if ps.featureCtx.FixDoubleChargeGas {
-		// Refund all deposit and, actual gas fee will be subtracted when depositing gas fee to the rewarding protocol
-		stateDB.AddBalance(ps.txCtx.Origin, uint256.MustFromBig(big.NewInt(0).Mul(big.NewInt(0).SetUint64(depositGas), ps.txCtx.GasPrice)), tracing.BalanceChangeUnspecified)
-	} else {
-		if remainingGas > 0 {
-			remainingValue := new(big.Int).Mul(new(big.Int).SetUint64(remainingGas), ps.txCtx.GasPrice)
-			stateDB.AddBalance(ps.txCtx.Origin, uint256.MustFromBig(remainingValue), tracing.BalanceChangeUnspecified)
-		}
-		if consumedGas > 0 {
-			burnLog = &action.TransactionLog{
-				Type:      iotextypes.TransactionLogType_GAS_FEE,
-				Sender:    ps.actionCtx.Caller.String(),
-				Recipient: "", // burned
-				Amount:    new(big.Int).Mul(new(big.Int).SetUint64(consumedGas), ps.txCtx.GasPrice),
+	if !ps.skipGasCharge {
+		if ps.featureCtx.FixDoubleChargeGas {
+			// Refund all deposit and, actual gas fee will be subtracted when depositing gas fee to the rewarding protocol
+			stateDB.AddBalance(ps.txCtx.Origin, uint256.MustFromBig(big.NewInt(0).Mul(big.NewInt(0).SetUint64(depositGas), ps.txCtx.GasPrice)), tracing.BalanceChangeUnspecified)
+		} else {
+			if remainingGas > 0 {
+				remainingValue := new(big.Int).Mul(new(big.Int).SetUint64(remainingGas), ps.txCtx.GasPrice)
+				stateDB.AddBalance(ps.txCtx.Origin, uint256.MustFromBig(remainingValue), tracing.BalanceChangeUnspecified)
+			}
+			if consumedGas > 0 {
+				burnLog = &action.TransactionLog{
+					Type:      iotextypes.TransactionLogType_GAS_FEE,
+					Sender:    ps.actionCtx.Caller.String(),
+					Recipient: "", // burned
+					Amount:    new(big.Int).Mul(new(big.Int).SetUint64(consumedGas), ps.txCtx.GasPrice),
+				}
 			}
 		}
-	}
-	if consumedGas > 0 {
-		priorityFee, baseFee, err := protocol.SplitGas(ctx, execution, consumedGas)
-		if err != nil {
-			return nil, nil, errors.Wrapf(err, "failed to split gas")
-		}
-		depositLog, err = ps.helperCtx.DepositGasFunc(ctx, sm, baseFee, protocol.PriorityFeeOption(priorityFee))
-		if err != nil {
-			return nil, nil, err
+		if consumedGas > 0 {
+			priorityFee, baseFee, err := protocol.SplitGas(ctx, execution, consumedGas)
+			if err != nil {
+				return nil, nil, errors.Wrapf(err, "failed to split gas")
+			}
+			depositLog, err = ps.helperCtx.DepositGasFunc(ctx, sm, baseFee, protocol.PriorityFeeOption(priorityFee))
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 
