@@ -237,6 +237,43 @@ func TestEstimateGasForAction(t *testing.T) {
 
 	_, err = svr.EstimateGasForAction(context.Background(), nil)
 	require.Contains(err.Error(), action.ErrNilProto.Error())
+
+	// TX_CONTAINER transfer unfolds cleanly and returns the unfolded action's intrinsic gas.
+	sk := identityset.PrivateKey(1).EcdsaPrivateKey().(*ecdsa.PrivateKey)
+	to := common.BytesToAddress(identityset.Address(2).Bytes())
+	tx := gethtypes.MustSignNewTx(sk, gethtypes.LatestSignerForChainID(big.NewInt(int64(svr.EVMNetworkID()))), &gethtypes.DynamicFeeTx{
+		ChainID:   big.NewInt(int64(svr.EVMNetworkID())),
+		Nonce:     1,
+		GasTipCap: big.NewInt(1),
+		GasFeeCap: big.NewInt(2),
+		Gas:       100000,
+		To:        &to,
+		Value:     big.NewInt(1),
+	})
+	raw, err := tx.MarshalBinary()
+	require.NoError(err)
+	_, sig, pubkey, err := action.ExtractTypeSigPubkey(tx)
+	require.NoError(err)
+	containerAct := &iotextypes.Action{
+		Core: &iotextypes.ActionCore{
+			ChainID: 1,
+			Action:  &iotextypes.ActionCore_TxContainer{TxContainer: &iotextypes.TxContainer{Raw: raw}},
+		},
+		SenderPubKey: pubkey.Bytes(),
+		Signature:    sig,
+		Encoding:     iotextypes.Encoding_TX_CONTAINER,
+	}
+	estimatedGas, err = svr.EstimateGasForAction(context.Background(), containerAct)
+	require.NoError(err)
+	require.Equal(action.TransferBaseIntrinsicGas, estimatedGas)
+
+	// Missing staking protocol in registry must return an error instead of panicking.
+	cs := svr.(*coreService)
+	origRegistry := cs.registry
+	cs.registry = protocol.NewRegistry()
+	defer func() { cs.registry = origRegistry }()
+	_, _, err = cs.estimateMigrateStakeGasConsumptionAt(context.Background(), action.NewMigrateStake(1), identityset.Address(1), 0)
+	require.ErrorContains(err, "staking protocol is not registered")
 }
 
 func lossyTxContainerProto(t *testing.T) *iotextypes.Action {

@@ -330,3 +330,132 @@ func TestTxContainerUnfoldRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestTxContainerOuterBindingValidation(t *testing.T) {
+	r := require.New(t)
+	const evmID = 4689
+	deser := (&Deserializer{}).SetEvmNetworkID(evmID)
+	sk := identityset.PrivateKey(1).EcdsaPrivateKey().(*ecdsa.PrivateKey)
+	to := common.BytesToAddress(identityset.Address(5).Bytes())
+
+	validTx := types.MustSignNewTx(sk, types.LatestSignerForChainID(big.NewInt(evmID)), &types.DynamicFeeTx{
+		ChainID: big.NewInt(evmID), Nonce: 1, GasTipCap: big.NewInt(1), GasFeeCap: big.NewInt(2),
+		Gas: 100000, To: &to, Value: big.NewInt(1),
+	})
+	otherTx := types.MustSignNewTx(sk, types.LatestSignerForChainID(big.NewInt(evmID)), &types.DynamicFeeTx{
+		ChainID: big.NewInt(evmID), Nonce: 2, GasTipCap: big.NewInt(1), GasFeeCap: big.NewInt(2),
+		Gas: 100000, To: &to, Value: big.NewInt(1),
+	})
+	_, otherSig, _, err := ExtractTypeSigPubkey(otherTx)
+	r.NoError(err)
+
+	wrongChainTx := types.MustSignNewTx(sk, types.LatestSignerForChainID(big.NewInt(9999)), &types.DynamicFeeTx{
+		ChainID: big.NewInt(9999), Nonce: 1, GasTipCap: big.NewInt(1), GasFeeCap: big.NewInt(2),
+		Gas: 100000, To: &to, Value: big.NewInt(1),
+	})
+
+	// Build an unprotected legacy tx with non-canonical V=0/1.
+	homesteadTx := types.MustSignNewTx(sk, types.HomesteadSigner{}, &types.LegacyTx{
+		Nonce: 1, GasPrice: big.NewInt(1), Gas: 21000, To: &to, Value: big.NewInt(1),
+	})
+	hv, hr, hs := homesteadTx.RawSignatureValues()
+	nonCanonicalTx := types.NewTx(&types.LegacyTx{
+		Nonce: 1, GasPrice: big.NewInt(1), Gas: 21000, To: &to, Value: big.NewInt(1),
+		V: new(big.Int).Sub(hv, big.NewInt(27)), R: hr, S: hs,
+	})
+
+	cases := []struct {
+		name    string
+		build   func() *iotextypes.Action
+		wantErr error
+	}{
+		{
+			name: "mismatched outer signature",
+			build: func() *iotextypes.Action {
+				pb := containerProto(t, validTx)
+				pb.Signature = otherSig
+				return pb
+			},
+			wantErr: ErrInvalidSender,
+		},
+		{
+			name: "flipped recovery ID",
+			build: func() *iotextypes.Action {
+				pb := containerProto(t, validTx)
+				pb.Signature = append([]byte(nil), pb.Signature...)
+				pb.Signature[64] ^= 1
+				return pb
+			},
+			wantErr: ErrInvalidSender,
+		},
+		{
+			name: "mismatched outer sender pubkey",
+			build: func() *iotextypes.Action {
+				pb := containerProto(t, validTx)
+				pb.SenderPubKey = identityset.PrivateKey(2).PublicKey().Bytes()
+				return pb
+			},
+			wantErr: ErrInvalidSender,
+		},
+		{
+			name: "mismatched inner chain ID",
+			build: func() *iotextypes.Action {
+				return containerProto(t, wrongChainTx)
+			},
+			wantErr: ErrChainID,
+		},
+		{
+			name: "non-canonical V in unprotected legacy tx",
+			build: func() *iotextypes.Action {
+				return containerProto(t, nonCanonicalTx)
+			},
+			wantErr: ErrInvalidAct,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := deser.ActionToSealedEnvelope(tc.build())
+			require.ErrorIs(t, err, tc.wantErr)
+		})
+	}
+	r.ErrorIs(validateContainerBinding(&txContainer{tx: validTx}, evmID, nil, nil), ErrInvalidAct)
+}
+
+func TestBuildStakingRewardingRejectsSetCodeTx(t *testing.T) {
+	r := require.New(t)
+	sk := identityset.PrivateKey(1).EcdsaPrivateKey().(*ecdsa.PrivateKey)
+	signer := types.LatestSignerForChainID(big.NewInt(_roundTripEvmNetworkID))
+	auth, err := types.SignSetCode(sk, types.SetCodeAuthorization{
+		ChainID: *uint256.NewInt(_roundTripEvmNetworkID),
+		Address: common.BytesToAddress(identityset.Address(5).Bytes()),
+		Nonce:   1,
+	})
+	r.NoError(err)
+	unstakeData, err := NewUnstake(1, nil).EthData()
+	r.NoError(err)
+	claimData, err := NewClaimFromRewardingFund(big.NewInt(1), nil, nil).EthData()
+	r.NoError(err)
+
+	cases := []struct {
+		name    string
+		to      common.Address
+		data    []byte
+		builder func(*types.Transaction) (Envelope, error)
+	}{
+		{"staking", _stakingProtocolEthAddr, unstakeData, (&EnvelopeBuilder{}).SetChainID(1).BuildStakingAction},
+		{"rewarding", _rewardingProtocolEthAddr, claimData, (&EnvelopeBuilder{}).SetChainID(1).BuildRewardingAction},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := types.MustSignNewTx(sk, signer, &types.SetCodeTx{
+				ChainID: uint256.NewInt(_roundTripEvmNetworkID), Nonce: 1,
+				GasTipCap: uint256.NewInt(1), GasFeeCap: uint256.NewInt(2),
+				Gas: 100000, To: tc.to, Value: uint256.NewInt(0), Data: tc.data,
+				AuthList: []types.SetCodeAuthorization{auth},
+			})
+			_, err := tc.builder(tx)
+			require.ErrorIs(t, err, ErrInvalidAct)
+		})
+	}
+}

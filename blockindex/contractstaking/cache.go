@@ -303,11 +303,19 @@ func (s *contractStakingCache) Clone() stakingCache {
 	}
 	c.deltaBucketTypes = make(map[uint64]*BucketType, len(s.deltaBucketTypes))
 	for k, v := range s.deltaBucketTypes {
-		c.deltaBucketTypes[k] = v.Clone()
+		if v != nil {
+			c.deltaBucketTypes[k] = v.Clone()
+		} else {
+			c.deltaBucketTypes[k] = nil
+		}
 	}
 	c.deltaBuckets = make(map[uint64]*contractstaking.Bucket, len(s.deltaBuckets))
 	for k, v := range s.deltaBuckets {
-		c.deltaBuckets[k] = v.Clone()
+		if v != nil {
+			c.deltaBuckets[k] = v.Clone()
+		} else {
+			c.deltaBuckets[k] = nil
+		}
 	}
 	return c
 }

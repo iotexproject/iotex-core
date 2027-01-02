@@ -176,13 +176,19 @@ func TestSigCacheCrossEncodingAndLoadProtoEquivalence(t *testing.T) {
 	)
 	r.NoError(err)
 
-	// 1. TX_CONTAINER VerifySignature runs Verify directly on a cold cache and
-	// records a Verify-only entry (recovered: false).
+	// 1. TX_CONTAINER loadProto binds outer Signature/SenderPubKey via recovery
+	// (recording a recovered entry, just like ETHEREUM_EIP155), and VerifySignature hits the cache.
 	rawBytes, err := signed.MarshalBinary()
 	r.NoError(err)
 	_, sig, pub, err := ExtractTypeSigPubkey(signed)
 	r.NoError(err)
 	ResetSigCaches()
+
+	rawHash := signer.Hash(signed)
+	// First verify a Verify-only entry upgrades to recovered via TX_CONTAINER loadProto.
+	putVerifiedSecp256k1Sig(rawHash[:], pub.Bytes(), sig)
+	r.False(hasVerifiedSecp256k1Recovery(rawHash[:], pub.Bytes(), sig))
+	r.True(hasVerifiedSecp256k1Sig(rawHash[:], pub.Bytes(), sig))
 
 	containerPb := &iotextypes.Action{
 		Core: &iotextypes.ActionCore{
@@ -198,11 +204,10 @@ func TestSigCacheCrossEncodingAndLoadProtoEquivalence(t *testing.T) {
 	r.NoError(err)
 	r.NoError(containerSelp.VerifySignature())
 
-	rawHash := signer.Hash(signed)
-	r.False(hasVerifiedSecp256k1Recovery(rawHash[:], pub.Bytes(), sig))
+	r.True(hasVerifiedSecp256k1Recovery(rawHash[:], pub.Bytes(), sig))
 	r.True(hasVerifiedSecp256k1Sig(rawHash[:], pub.Bytes(), sig))
 
-	// 2. Unfolded ETHEREUM_EIP155 loadProto upgrades the entry to recovered: true,
+	// 2. Unfolded ETHEREUM_EIP155 loadProto reuses the recovered entry,
 	// and subsequent VerifySignature and ExtractTypeSigPubkey calls hit the cache.
 	elp, err := (&EnvelopeBuilder{}).SetChainID(1).BuildTransfer(signed)
 	r.NoError(err)
@@ -295,15 +300,21 @@ func TestSigCacheCachedSigRejectedWithDifferentPubKey(t *testing.T) {
 			Encoding:     iotextypes.Encoding_TX_CONTAINER,
 		}
 
-		// Warm Verify-only entry via TX_CONTAINER VerifySignature.
+		// Warm recovered entry via TX_CONTAINER loadProto + VerifySignature.
 		ResetSigCaches()
 		containerSelp, err := deser.ActionToSealedEnvelope(containerPb)
 		r.NoError(err)
 		r.NoError(containerSelp.VerifySignature())
 		r.True(hasVerifiedSecp256k1Sig(rawHash[:], pub.Bytes(), sig))
 
-		wrongContainerSelp, err := deser.ActionToSealedEnvelope(wrongContainerPb)
-		r.NoError(err)
+		_, err = deser.ActionToSealedEnvelope(wrongContainerPb)
+		r.ErrorIs(err, ErrInvalidSender)
+		r.False(hasVerifiedSecp256k1Sig(rawHash[:], otherPub.Bytes(), sig))
+
+		// Mutating srcPubkey on a loaded TX_CONTAINER must also fail VerifySignature.
+		wrongContainerSelp := *containerSelp
+		wrongContainerSelp.srcPubkey = otherPub
+		wrongContainerSelp.srcAddress = nil
 		r.ErrorIs(wrongContainerSelp.VerifySignature(), ErrInvalidSender)
 		r.False(hasVerifiedSecp256k1Sig(rawHash[:], otherPub.Bytes(), sig))
 
@@ -394,9 +405,8 @@ func TestSigCacheTxContainerWrongSenderPubKeyColdCache(t *testing.T) {
 				Signature:    sig,
 				Encoding:     iotextypes.Encoding_TX_CONTAINER,
 			}
-			selp, deserErr := deser.ActionToSealedEnvelope(wrongSenderPb)
-			r.NoError(deserErr)
-			r.ErrorIs(selp.VerifySignature(), ErrInvalidSender)
+			_, deserErr := deser.ActionToSealedEnvelope(wrongSenderPb)
+			r.ErrorIs(deserErr, ErrInvalidSender)
 
 			// Neither the declared wrong key nor the true signer key may be cached.
 			r.False(hasVerifiedSecp256k1Sig(rawHash[:], otherPub.Bytes(), sig))

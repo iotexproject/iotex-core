@@ -204,3 +204,42 @@ func TestStateDBWorkingSetStoreDumpWriteQueue(t *testing.T) {
 func TestFactoryWorkingSetStore(t *testing.T) {
 	// TODO: add unit test for factory working set store
 }
+
+func TestStateDBWorkingSetStoreCommittedChildFlushTranslate(t *testing.T) {
+	r := require.New(t)
+	ctx := context.Background()
+	base := db.NewMemKVStore()
+
+	// Parent drops writes to "ns_fork" (simulating pre-fork FlushTranslateOption).
+	parentFlusher, err := db.NewKVStoreFlusher(base, batch.NewCachedBatch(),
+		db.FlushTranslateOption(func(wi *batch.WriteInfo) *batch.WriteInfo {
+			if wi.Namespace() == "ns_fork" {
+				return nil
+			}
+			return wi
+		}),
+	)
+	r.NoError(err)
+	parent := newStateDBWorkingSetStore(parentFlusher, true)
+	r.NoError(parent.Start(ctx))
+	vParent := valueBytes("dropped")
+	r.NoError(parent.PutObject("ns_fork", []byte("k1"), &vParent))
+
+	// Child created atop parent keeps "ns_fork" (post-fork FlushTranslateOption).
+	childFlusher, err := db.NewKVStoreFlusher(parent.KVStore(), batch.NewCachedBatch())
+	r.NoError(err)
+	child := newStateDBWorkingSetStore(childFlusher, true)
+	r.NoError(child.Start(ctx))
+	vChild := valueBytes("kept")
+	r.NoError(child.PutObject("ns_fork", []byte("k2"), &vChild))
+
+	// Parent commits first (dropping k1), then child commits (keeping k2).
+	r.NoError(parent.Commit(ctx, 0))
+	_, err = base.Get("ns_fork", []byte("k1"))
+	r.Error(err)
+
+	r.NoError(child.Commit(ctx, 0))
+	got, err := base.Get("ns_fork", []byte("k2"))
+	r.NoError(err)
+	r.Equal([]byte("kept"), got)
+}

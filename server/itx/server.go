@@ -7,6 +7,7 @@ package itx
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"net/http"
 	"net/http/pprof"
@@ -234,30 +235,37 @@ func (s *Server) Stop(ctx context.Context) error {
 	if s.subModuleCancel != nil {
 		defer s.subModuleCancel()
 	}
+	var errs []error
 	if s.nodeStats != nil {
 		if err := s.nodeStats.Stop(ctx); err != nil {
-			return errors.Wrap(err, "error when stopping node stats")
+			errs = append(errs, errors.Wrap(err, "error when stopping node stats"))
 		}
 	}
-	if err := s.p2pAgent.Stop(ctx); err != nil {
-		// notest
-		return errors.Wrap(err, "error when stopping P2P agent")
+	if s.p2pAgent != nil {
+		if err := s.p2pAgent.Stop(ctx); err != nil {
+			// notest
+			errs = append(errs, errors.Wrap(err, "error when stopping P2P agent"))
+		}
 	}
-	if err := s.dispatcher.Stop(ctx); err != nil {
-		// notest
-		return errors.Wrap(err, "error when stopping dispatcher")
+	if s.dispatcher != nil {
+		if err := s.dispatcher.Stop(ctx); err != nil {
+			// notest
+			errs = append(errs, errors.Wrap(err, "error when stopping dispatcher"))
+		}
 	}
 	for id, cs := range s.chainServicesSnapshot() {
 		if as := s.APIServer(id); as != nil {
 			if err := as.Stop(ctx); err != nil {
-				return errors.Wrapf(err, "error when stopping api server")
+				errs = append(errs, errors.Wrapf(err, "error when stopping api server"))
 			}
 		}
-		if err := cs.Stop(ctx); err != nil {
-			return errors.Wrap(err, "error when stopping blockchain")
+		if cs != nil {
+			if err := cs.Stop(ctx); err != nil {
+				errs = append(errs, errors.Wrap(err, "error when stopping blockchain"))
+			}
 		}
 	}
-	return nil
+	return stderrors.Join(errs...)
 }
 
 // NewSubChainService creates a new chain service in this server.
@@ -412,8 +420,10 @@ func StartServer(ctx context.Context, svr *Server, probeSvr *probe.Server, cfg c
 		port := fmt.Sprintf("127.0.0.1:%d", cfg.System.HTTPAdminPort)
 		adminserv = httputil.NewServer(port, mux)
 		defer func() {
-			if err := adminserv.Shutdown(ctx); err != nil {
-				log.L().Error("Error when serving metrics data.", zap.Error(err))
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := adminserv.Shutdown(shutdownCtx); err != nil {
+				log.L().Error("Error when shutting down admin server.", zap.Error(err))
 			}
 		}()
 		go func() {

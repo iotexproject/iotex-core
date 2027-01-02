@@ -7,9 +7,9 @@
 
 package filedao
 
-import "syscall"
+import "golang.org/x/sys/unix"
 
 // checkReadWrite reports whether the process may read and write the file.
 func checkReadWrite(name string) error {
-	return syscall.Access(name, syscall.O_RDWR)
+	return unix.Access(name, unix.R_OK|unix.W_OK)
 }

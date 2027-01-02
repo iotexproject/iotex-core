@@ -588,3 +588,46 @@ func TestCommitBatch(t *testing.T) {
 	b.Put(_bucket1, _k2, _v1, "test")
 	r.ErrorIs(db.CommitBatch(4, b), ErrInvalid)
 }
+
+func TestVersionedDBVersion0DeleteAndSameVersionBatch(t *testing.T) {
+	r := require.New(t)
+	testPath, err := testutil.PathOfTempFile("test-version-v0")
+	r.NoError(err)
+	defer testutil.CleanupPath(testPath)
+
+	cfg := DefaultConfig
+	cfg.DbPath = testPath
+	vdb := NewBoltDBVersioned(cfg, VnsOption(Namespace{_bucket1, uint32(len(_k1))}))
+	ctx := context.Background()
+	r.NoError(vdb.Start(ctx))
+	defer func() { r.NoError(vdb.Stop(ctx)) }()
+
+	// Put + Delete at version 0 must leave a recognizable version-0 tombstone.
+	r.NoError(vdb.Put(0, _bucket1, _k1, _v1))
+	r.NoError(vdb.Delete(0, _bucket1, _k1))
+	_, err = vdb.Get(0, _bucket1, _k1)
+	r.ErrorIs(err, ErrNotExist)
+	_, err = vdb.Version(_bucket1, _k1)
+	r.ErrorIs(err, ErrDeleted)
+
+	// Re-putting at version 0 clears the version-0 tombstone.
+	r.NoError(vdb.Put(0, _bucket1, _k1, _v2))
+	got, err := vdb.Get(0, _bucket1, _k1)
+	r.NoError(err)
+	r.Equal(_v2, got)
+
+	// Same-version CommitBatch overwrite and [Put, Delete] at an existing version succeed.
+	b := batch.NewBatch()
+	b.Put(_bucket1, _k1, _v3, "put")
+	r.NoError(vdb.CommitBatch(0, b))
+	got, err = vdb.Get(0, _bucket1, _k1)
+	r.NoError(err)
+	r.Equal(_v3, got)
+
+	b.Clear()
+	b.Put(_bucket1, _k1, _v4, "put")
+	b.Delete(_bucket1, _k1, "del")
+	r.NoError(vdb.CommitBatch(0, b))
+	_, err = vdb.Version(_bucket1, _k1)
+	r.ErrorIs(err, ErrDeleted)
+}

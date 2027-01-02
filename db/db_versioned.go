@@ -188,7 +188,7 @@ func (b *BoltDBVersioned) get(version uint64, ns string, key []byte) (uint64, []
 		)
 		if k == nil || bytes.Compare(k, key) == 1 {
 			k, v = c.Prev()
-			if k == nil || bytes.Compare(k, min) <= 0 {
+			if k == nil || bytes.Compare(k, min) < 0 {
 				// cursor is at the beginning/end of the bucket or smaller than minimum key
 				return ErrNotExist
 			}
@@ -374,7 +374,7 @@ func writeVersionedEntry(version uint64, bucket *bolt.Bucket, ve *batch.WriteInf
 	k, _ := c.Seek(maxKey)
 	if k == nil || bytes.Compare(k, maxKey) == 1 {
 		k, _ = c.Prev()
-		if k == nil || bytes.Compare(k, keyForDelete(key, 0)) <= 0 {
+		if k == nil || bytes.Compare(k, keyForDelete(key, 0)) < 0 {
 			// cursor is at the beginning/end of the bucket or smaller than minimum key
 			notexist = true
 		}
@@ -384,9 +384,14 @@ func writeVersionedEntry(version uint64, bucket *bolt.Bucket, ve *batch.WriteInf
 	}
 	switch ve.WriteType() {
 	case batch.Put:
-		if !notexist && version <= last {
+		if !notexist && version < last {
 			// not allowed to perform write on an earlier version
 			return true, errors.Wrapf(ErrInvalid, "cannot write at earlier version %d", version)
+		}
+		if !notexist && version == last {
+			if err := bucket.Delete(keyForDelete(key, version)); err != nil {
+				return false, errors.Wrap(err, ve.Error())
+			}
 		}
 		if err := bucket.Put(keyForWrite(key, version), val); err != nil {
 			return false, errors.Wrap(err, ve.Error())

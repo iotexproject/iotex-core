@@ -122,6 +122,8 @@ type (
 		height                 uint64
 		views                  protocol.Views
 		viewsSnapshots         map[int]int
+		postCommitHooks        []func() error
+		postCommitSnapshots    map[int]int
 		store                  workingSetStore
 		finalized              bool
 		txValidator            *protocol.GenericValidator
@@ -141,6 +143,7 @@ func newWorkingSet(height uint64, views protocol.Views, store workingSetStore, s
 		height:                 height,
 		views:                  views,
 		viewsSnapshots:         make(map[int]int),
+		postCommitSnapshots:    make(map[int]int),
 		mintDeferred:           make(map[string]bool),
 		store:                  store,
 		workingSetStoreFactory: storeFactory,
@@ -409,10 +412,18 @@ func (ws *workingSet) finalizeTx(ctx context.Context) {
 	}
 }
 
+// OnCommit registers a callback to execute only when this workingSet is committed.
+func (ws *workingSet) OnCommit(hook func() error) {
+	if hook != nil {
+		ws.postCommitHooks = append(ws.postCommitHooks, hook)
+	}
+}
+
 func (ws *workingSet) Snapshot() int {
 	id := ws.store.Snapshot()
 	vid := ws.views.Snapshot()
 	ws.viewsSnapshots[id] = vid
+	ws.postCommitSnapshots[id] = len(ws.postCommitHooks)
 
 	return id
 }
@@ -425,7 +436,14 @@ func (ws *workingSet) Revert(snapshot int) error {
 	if err := ws.views.Revert(vid); err != nil {
 		return errors.Wrapf(err, "failed to revert views to snapshot %d", vid)
 	}
-	return ws.store.RevertSnapshot(snapshot)
+	if err := ws.store.RevertSnapshot(snapshot); err != nil {
+		return err
+	}
+	if n, ok := ws.postCommitSnapshots[snapshot]; ok && n <= len(ws.postCommitHooks) {
+		clear(ws.postCommitHooks[n:])
+		ws.postCommitHooks = ws.postCommitHooks[:n]
+	}
+	return nil
 }
 
 // freshAccountConversion happens between UseZeroNonceForFreshAccount height
@@ -458,6 +476,13 @@ func (ws *workingSet) Commit(ctx context.Context, retention uint64) error {
 	if err := protocolCommit(ctx, ws); err != nil {
 		// TODO (zhi): wrap the error and eventually panic it in caller side
 		return err
+	}
+	hooks := ws.postCommitHooks
+	ws.postCommitHooks = nil
+	for _, hook := range hooks {
+		if err := hook(); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1382,31 +1407,24 @@ func (ws *workingSet) validateAndRun(
 			countMintSkip("unfold", nextAction)
 			return true, true, nil, nil
 		}
-		// Unfold replaces the folded container with the native action, but
-		// admission only ran SanityCheck on the container, whose check does not
-		// decode the staking calldata. Re-run the stateless checks on the
-		// unfolded action here, so that an action that is invalid only after
-		// unfolding (e.g. depositToStake with amount 0) is left out of the block
-		// instead of being minted into it.
-		fCtx := protocol.MustGetFeatureCtx(ctx)
-		if err := nextAction.Envelope.SanityCheck(); err != nil && !fCtx.Tolerate(err) {
-			log.L().Info("unfolded action failed sanity check", zap.Uint64("height", ws.height), zap.Error(err))
-			countMintSkip("sanity", nextAction)
+		// checked again on the unfolded action before generic validation so a
+		// sunset blob is skipped without evicting the sender
+		if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && nextAction.HasBlob() {
+			return ws.skipSunsetBlob(ctx, nextAction), false, nil, nil
+		}
+		// Unfold replaces the folded container with the native action, so
+		// re-run GenericValidator.Validate on the unfolded action to catch any
+		// post-unfold failures (SanityCheck, IntrinsicGas, VerifySignature,
+		// SetCodeTxType rules, etc.) before minting it into a block.
+		if err := ws.txValidator.Validate(ctx, nextAction); err != nil {
+			if errors.Is(err, action.ErrNonceTooLow) {
+				countMintSkip("nonce_too_low", nextAction)
+				return false, false, nil, nil
+			}
+			log.L().Info("unfolded action failed generic validation", zap.Uint64("height", ws.height), zap.Error(err))
+			countMintSkip("validate", nextAction)
 			return true, true, nil, nil
 		}
-		if intrinsicGas, err := nextAction.IntrinsicGas(); err != nil {
-			log.L().Info("failed to get unfolded action intrinsic gas", zap.Uint64("height", ws.height), zap.Error(err))
-			countMintSkip("intrinsic_gas", nextAction)
-			return true, true, nil, nil
-		} else if intrinsicGas > nextAction.Gas() {
-			log.L().Info("unfolded action intrinsic gas exceeds gas limit", zap.Uint64("height", ws.height), zap.Uint64("intrinsicGas", intrinsicGas), zap.Uint64("gas", nextAction.Gas()))
-			countMintSkip("intrinsic_gas", nextAction)
-			return true, true, nil, nil
-		}
-	}
-	// checked again on the unfolded action, as the sanity checks above are
-	if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && nextAction.HasBlob() {
-		return ws.skipSunsetBlob(ctx, nextAction), false, nil, nil
 	}
 	// a sender held back by the candidate cap below waits for the next block
 	if sender := nextAction.SenderAddress(); sender != nil && ws.mintDeferred[sender.String()] {

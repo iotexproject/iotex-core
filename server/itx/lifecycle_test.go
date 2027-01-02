@@ -75,6 +75,26 @@ func TestStopWithUnstartedNodeStats(t *testing.T) {
 	}
 }
 
+func TestStopAggregatesErrorsAndStopsAllComponents(t *testing.T) {
+	p2pErr := errors.New("p2p stop error")
+	dispErr := errors.New("dispatcher stop error")
+	dispStopped := false
+	cs := &chainservice.ChainService{}
+	s := &Server{
+		chainservices: map[uint32]*chainservice.ChainService{1: cs},
+		p2pAgent: &lifecycleAgent{
+			stop: func(context.Context) error { return p2pErr },
+		},
+		dispatcher: &lifecycleDispatcher{
+			stop: func(context.Context) error { dispStopped = true; return dispErr },
+		},
+	}
+	err := s.Stop(context.Background())
+	require.ErrorIs(t, err, p2pErr)
+	require.ErrorIs(t, err, dispErr)
+	require.True(t, dispStopped, "dispatcher must still be stopped when p2pAgent.Stop fails")
+}
+
 func TestChainServicesSnapshot(t *testing.T) {
 	cs := &chainservice.ChainService{}
 	s := &Server{chainservices: map[uint32]*chainservice.ChainService{1: cs}}

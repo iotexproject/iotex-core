@@ -262,8 +262,11 @@ func (b *EnvelopeBuilder) BuildExecution(tx *types.Transaction) (Envelope, error
 
 // BuildStakingAction loads staking action into envelope from abi-encoded data
 func (b *EnvelopeBuilder) BuildStakingAction(tx *types.Transaction) (Envelope, error) {
-	if !bytes.Equal(tx.To().Bytes(), _stakingProtocolEthAddr.Bytes()) {
+	if tx.To() == nil || !bytes.Equal(tx.To().Bytes(), _stakingProtocolEthAddr.Bytes()) {
 		return nil, ErrInvalidAct
+	}
+	if tx.Type() == types.SetCodeTxType {
+		return nil, errors.Wrap(ErrInvalidAct, "SetCodeTxType is not supported for staking action")
 	}
 	if err := b.setEnvelopeCommonFields(tx); err != nil {
 		return nil, err
@@ -278,8 +281,11 @@ func (b *EnvelopeBuilder) BuildStakingAction(tx *types.Transaction) (Envelope, e
 
 // BuildRewardingAction loads rewarding action into envelope from abi-encoded data
 func (b *EnvelopeBuilder) BuildRewardingAction(tx *types.Transaction) (Envelope, error) {
-	if !bytes.Equal(tx.To().Bytes(), _rewardingProtocolEthAddr.Bytes()) {
+	if tx.To() == nil || !bytes.Equal(tx.To().Bytes(), _rewardingProtocolEthAddr.Bytes()) {
 		return nil, ErrInvalidAct
+	}
+	if tx.Type() == types.SetCodeTxType {
+		return nil, errors.Wrap(ErrInvalidAct, "SetCodeTxType is not supported for rewarding action")
 	}
 	if err := b.setEnvelopeCommonFields(tx); err != nil {
 		return nil, err

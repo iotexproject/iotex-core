@@ -77,13 +77,16 @@ func (store *stateDBWorkingSetStore) Filter(ns string, cond db.Condition, start,
 func (store *stateDBWorkingSetStore) WriteBatch(bat batch.KVStoreBatch) error {
 	store.lock.Lock()
 	defer store.lock.Unlock()
+	if store.committed {
+		// Once committed, this store's buffer has already been flushed; forward
+		// child batches directly to the base store so they are not re-filtered
+		// through this parent store's height-specific FlushTranslateOption.
+		return store.flusher.BaseKVStore().WriteBatch(bat)
+	}
 	if err := store.flusher.KVStoreWithBuffer().WriteBatch(bat); err != nil {
 		return errors.Wrap(err, "failed to write batch")
 	}
-	if !store.committed {
-		return nil
-	}
-	return store.flusher.Flush()
+	return nil
 }
 
 func (store *stateDBWorkingSetStore) PutObject(ns string, key []byte, obj any) error {

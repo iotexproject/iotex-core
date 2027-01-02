@@ -301,6 +301,8 @@ func TestCheckFiles(t *testing.T) {
 		{"/tmp/chain-0000003.db", "/tmp/chain.db", 0, false},
 		{"/tmp/chain--0000003.db", "/tmp/chain.db", 0, false},
 		{"/tmp/chain-00000003.db", "/tmp/chain.db", 3, true},
+		{"./chain-00000003.db", "chain.db", 3, true},
+		{"-00000003.db", "chain.db", 0, false},
 	}
 
 	for _, v := range auxTests {
@@ -332,5 +334,42 @@ func TestCheckFiles(t *testing.T) {
 	r.Equal(3, len(files))
 	for i := 1; i <= 3; i++ {
 		r.Equal(files[i-1], kthAuxFileName("./filedao_v2.db", uint64(i)))
+	}
+}
+
+func TestFileDAOv2InvalidBlockStoreSizeAndAccess(t *testing.T) {
+	r := require.New(t)
+	deser := block.NewDeserializer(_defaultEVMNetworkID)
+
+	for _, batchSize := range []int{0, -1} {
+		cfg := db.DefaultConfig
+		cfg.DbPath = t.TempDir() + "/bad.db"
+		cfg.BlockStoreBatchSize = batchSize
+		_, err := newFileDAOv2(1, cfg, deser)
+		r.ErrorIs(err, ErrFileInvalid)
+	}
+
+	// On-disk header with BlockStoreSize == 0 must fail Start cleanly.
+	dbPath := t.TempDir() + "/zero-size.db"
+	raw := db.NewBoltDB(db.Config{DbPath: dbPath, NumRetries: 3})
+	ctx := context.Background()
+	r.NoError(raw.Start(ctx))
+	hdrBytes, err := (&FileHeader{Version: FileV2, BlockStoreSize: 0, Start: 1}).Serialize()
+	r.NoError(err)
+	tipBytes, err := (&FileTip{Height: 0}).Serialize()
+	r.NoError(err)
+	r.NoError(raw.Put(_headerDataNs, _fileHeaderKey, hdrBytes))
+	r.NoError(raw.Put(_headerDataNs, _topHeightKey, tipBytes))
+	r.NoError(raw.Stop(ctx))
+
+	fd := openFileDAOv2(db.Config{DbPath: dbPath, NumRetries: 3}, deser)
+	r.ErrorIs(fd.Start(ctx), ErrFileInvalid)
+
+	// Write-only file (0200) must fail fileExists/checkReadWrite for non-root users.
+	if os.Geteuid() != 0 {
+		woPath := t.TempDir() + "/writeonly.db"
+		r.NoError(os.WriteFile(woPath, []byte("x"), 0o200))
+		defer os.Chmod(woPath, 0o600)
+		r.ErrorIs(fileExists(woPath), ErrFileCantAccess)
 	}
 }
