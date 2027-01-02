@@ -23,6 +23,8 @@ import (
 	"github.com/iotexproject/iotex-core/v2/ioctl/util"
 )
 
+const _errCheckCurrentPassword = "error occurs when checking current password"
+
 // Multi-language support
 var (
 	_updateCmdShorts = map[config.Language]string{
@@ -73,10 +75,11 @@ func accountUpdate(arg string) error {
 		if err != nil {
 			return output.NewError(output.InputError, "failed to get current password", err)
 		}
-		_, err = crypto.ReadPrivateKeyFromPem(filePath, currentPassword)
+		prvKey, err := crypto.ReadPrivateKeyFromPem(filePath, currentPassword)
 		if err != nil {
-			return output.NewError(output.CryptoError, "error occurs when checking current password", err)
+			return output.NewError(output.CryptoError, _errCheckCurrentPassword, err)
 		}
+		prvKey.Zero()
 		output.PrintQuery(fmt.Sprintf("#%s: Enter new password\n", account))
 		password, err := util.ReadSecretFromStdin()
 		if err != nil {
@@ -106,7 +109,7 @@ func accountUpdate(arg string) error {
 				}
 				_, err = ks.SignHashWithPassphrase(v, currentPassword, hash.ZeroHash256[:])
 				if err != nil {
-					return output.NewError(output.KeystoreError, "error occurs when checking current password", err)
+					return output.NewError(output.KeystoreError, _errCheckCurrentPassword, err)
 				}
 				output.PrintQuery(fmt.Sprintf("#%s: Enter new password\n", account))
 				password, err := util.ReadSecretFromStdin()
@@ -142,7 +145,7 @@ func updateSm2PemPasswordAtomic(filePath, currentPassword, newPassword string) e
 	}
 	prvKey, err := crypto.ReadPrivateKeyFromPem(filePath, currentPassword)
 	if err != nil {
-		return output.NewError(output.CryptoError, "error occurs when checking current password", err)
+		return output.NewError(output.CryptoError, _errCheckCurrentPassword, err)
 	}
 	defer prvKey.Zero()
 

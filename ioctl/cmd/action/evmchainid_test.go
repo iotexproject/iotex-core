@@ -152,4 +152,21 @@ func TestFetchEthChainID(t *testing.T) {
 		_, err := fetchEthChainID(srv.URL)
 		r.Error(err)
 	})
+
+	t.Run("rejects excessive redirects", func(t *testing.T) {
+		var srv *httptest.Server
+		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			http.Redirect(w, req, srv.URL+"/loop", http.StatusTemporaryRedirect)
+		}))
+		defer srv.Close()
+		_, err := fetchEthChainID(srv.URL)
+		r.Error(err)
+		r.Contains(err.Error(), "stopped after")
+	})
+
+	t.Run("rejects unsupported scheme", func(t *testing.T) {
+		_, err := fetchEthChainID("ftp://example.com")
+		r.Error(err)
+		r.Contains(err.Error(), "unsupported web3 endpoint scheme")
+	})
 }

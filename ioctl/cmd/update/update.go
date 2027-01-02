@@ -35,6 +35,7 @@ var (
 var (
 	_versionType string
 	_assumeYes   bool
+	_execCommand = exec.Command
 )
 
 // UpdateCmd represents the update command
@@ -80,7 +81,7 @@ func update() error {
 			return nil
 		}
 	}
-	cmd := exec.Command("bash", "-c", cmdString)
+	cmd := _execCommand("bash", "-c", "set -o pipefail; "+cmdString)
 	// surface the installer's stdout/stderr so failures are diagnosable instead
 	// of being swallowed behind a generic "failed to update ioctl" message.
 	cmd.Stdout = os.Stdout

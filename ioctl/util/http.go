@@ -74,11 +74,18 @@ func NewHardenedHTTPClient(timeout time.Duration, maxRedirects int, validate fun
 			if len(via) >= maxRedirects {
 				return fmt.Errorf("stopped after %d redirects", maxRedirects)
 			}
-			if len(via) > 0 && strings.EqualFold(via[0].URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
-				return output.NewError(output.ValidationError,
-					fmt.Sprintf("refusing HTTPS to %s redirect to %s", req.URL.Scheme, req.URL.Host), nil)
+			if !strings.EqualFold(req.URL.Scheme, "https") {
+				for _, prev := range via {
+					if strings.EqualFold(prev.URL.Scheme, "https") {
+						return output.NewError(output.ValidationError,
+							fmt.Sprintf("refusing HTTPS to %s redirect to %s", req.URL.Scheme, req.URL.Host), nil)
+					}
+				}
 			}
-			return validate(req.URL.String())
+			if validate != nil {
+				return validate(req.URL.String())
+			}
+			return nil
 		},
 	}
 }

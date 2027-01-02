@@ -88,20 +88,9 @@ func compile(args []string) error {
 		return output.NewError(0, "failed to compile", err)
 	}
 
-	for name := range contracts {
-		if name == contractName {
-			break
-		}
-		nameSplit := strings.Split(name, ":")
-		if nameSplit[len(nameSplit)-1] == contractName {
-			contractName = name
-			break
-		}
-	}
-
-	contract, ok := contracts[contractName]
-	if !ok {
-		return output.NewError(output.CompilerError, fmt.Sprintf("failed to find out contract %s", contractName), nil)
+	contractName, contract, err := selectCompiledContract(contracts, contractName)
+	if err != nil {
+		return err
 	}
 
 	abiByte, err := json.Marshal(contract.Info.AbiDefinition)

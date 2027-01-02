@@ -8,6 +8,8 @@ package update
 import (
 	"errors"
 	"os"
+	"os/exec"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -56,4 +58,43 @@ func TestUpdateConfirmationAndValidation(t *testing.T) {
 	t.Cleanup(func() { _ = stdinR.Close() })
 
 	r.NoError(update())
+}
+
+func TestUpdateUsesPipefail(t *testing.T) {
+	r := require.New(t)
+
+	origVersion := _versionType
+	origAssumeYes := _assumeYes
+	origExec := _execCommand
+	t.Cleanup(func() {
+		_versionType = origVersion
+		_assumeYes = origAssumeYes
+		_execCommand = origExec
+	})
+
+	_assumeYes = true
+	for _, version := range []string{"stable", "unstable"} {
+		t.Run(version, func(t *testing.T) {
+			_versionType = version
+			var gotName string
+			var gotArgs []string
+			_execCommand = func(name string, args ...string) *exec.Cmd {
+				gotName = name
+				gotArgs = append([]string(nil), args...)
+				// Verify pipefail actually propagates upstream pipeline failures.
+				return exec.Command("bash", "-c", "set -o pipefail; false | sh")
+			}
+
+			err := update()
+			r.Error(err)
+			var outErr output.ErrorMessage
+			r.True(errors.As(err, &outErr))
+			r.Equal(output.UpdateError, outErr.Code)
+
+			r.Equal("bash", gotName)
+			r.Len(gotArgs, 2)
+			r.Equal("-c", gotArgs[0])
+			r.True(strings.HasPrefix(gotArgs[1], "set -o pipefail; curl -fsSL "))
+		})
+	}
 }

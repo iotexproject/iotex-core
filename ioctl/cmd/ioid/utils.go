@@ -44,6 +44,14 @@ func unpackAddressResult(vals []interface{}) (common.Address, error) {
 	}
 }
 
+func trimHexPrefix(s string) string {
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		return s[2:]
+	}
+	return s
+}
+
 func readContract(
 	contract address.Address,
 	contractABI abi.ABI,
@@ -59,7 +67,7 @@ func readContract(
 	if err != nil {
 		return nil, err
 	}
-	decoded, err := hex.DecodeString(strings.TrimPrefix(strings.TrimSpace(res), "0x"))
+	decoded, err := hex.DecodeString(trimHexPrefix(res))
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode contract response hex: %w", err)
 	}

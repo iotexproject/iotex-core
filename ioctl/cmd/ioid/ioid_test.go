@@ -73,3 +73,12 @@ func TestParseEVMAddressAndUnpackAddressResult(t *testing.T) {
 	_, err = unpackAddressResult([]interface{}{"wrong-type"})
 	r.Error(err)
 }
+
+func TestTrimHexPrefix(t *testing.T) {
+	r := require.New(t)
+	r.Equal("abcd", trimHexPrefix("0xabcd"))
+	r.Equal("abcd", trimHexPrefix("0Xabcd"))
+	r.Equal("abcd", trimHexPrefix("  0Xabcd\n"))
+	r.Equal("abcd", trimHexPrefix("abcd"))
+	r.Equal("0Xabcd", trimHexPrefix("0x0Xabcd"))
+}

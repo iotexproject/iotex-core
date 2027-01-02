@@ -27,6 +27,7 @@ var (
 var (
 	_prepareAssumeYes  bool
 	_solVersionChecker = util.SolidityVersion
+	_prepareExecCmd    = exec.Command
 )
 
 // ContractPrepareCmd represents the contract prepare command
@@ -62,7 +63,7 @@ func prepare() error {
 				return nil
 			}
 		}
-		cmd := exec.Command("bash", "-c", cmdString)
+		cmd := _prepareExecCmd("bash", "-c", "set -o pipefail; "+cmdString)
 		output.PrintResult("Preparing solidity compiler ...\n")
 
 		err = cmd.Run()

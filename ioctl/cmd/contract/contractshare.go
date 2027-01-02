@@ -32,9 +32,10 @@ const (
 )
 
 var (
-	_iotexIDE  string
-	_fileList  []string
-	_givenPath string
+	_iotexIDE             string
+	_allowUnauthenticated bool
+	_fileList             []string
+	_givenPath            string
 
 	_addr = flag.String("_addr", "localhost:65520", "http service _address")
 
@@ -60,6 +61,10 @@ var (
 		config.English: "set your IoTeX IDE url instance",
 		config.Chinese: "设置自定义IoTeX IDE Url",
 	}
+	_flagAllowUnauthenticatedUsage = map[config.Language]string{
+		config.English: "allow unauthenticated local WebSocket connections (unsafe; for legacy IDE clients that cannot send a session token)",
+		config.Chinese: "允许未认证的本地WebSocket连接(不安全；仅用于无法发送会话令牌的旧版IDE客户端)",
+	}
 )
 
 // _contractShareCmd represents the contract share command
@@ -76,6 +81,7 @@ var _contractShareCmd = &cobra.Command{
 
 func init() {
 	_contractShareCmd.Flags().StringVar(&_iotexIDE, "iotex-ide", "https://ide.iotex.io", config.TranslateInLang(_flagIoTexIDEUrlUsage, config.UILanguage))
+	_contractShareCmd.Flags().BoolVar(&_allowUnauthenticated, "allow-unauthenticated", false, config.TranslateInLang(_flagAllowUnauthenticatedUsage, config.UILanguage))
 }
 
 type requestMessage struct {
@@ -191,22 +197,24 @@ func validateSessionToken(r *http.Request, expected string) bool {
 }
 
 type shareHandler struct {
-	baseDir  string
-	token    string
-	fileList []string
-	fsMu     sync.Mutex
+	baseDir              string
+	token                string
+	allowUnauthenticated bool
+	fileList             []string
+	fsMu                 sync.Mutex
 }
 
-func newShareHandler(baseDir, token string, fileList []string) *shareHandler {
+func newShareHandler(baseDir, token string, fileList []string, allowUnauthenticated bool) *shareHandler {
 	return &shareHandler{
-		baseDir:  baseDir,
-		token:    token,
-		fileList: fileList,
+		baseDir:              baseDir,
+		token:                token,
+		allowUnauthenticated: allowUnauthenticated,
+		fileList:             fileList,
 	}
 }
 
 func (h *shareHandler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
-	if !validateSessionToken(request, h.token) {
+	if !h.allowUnauthenticated && !validateSessionToken(request, h.token) {
 		http.Error(writer, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -460,15 +468,21 @@ func share(args []string) error {
 		return output.NewError(output.ReadFileError, "failed to walk directory", err)
 	}
 
-	sessionToken, err := generateSessionToken()
-	if err != nil {
-		return output.NewError(output.CryptoError, "failed to generate session token", err)
+	var sessionToken string
+	if _allowUnauthenticated {
+		log.Printf("WARNING: --allow-unauthenticated is enabled; any local client or page matching Origin %s can read, write, and rename files under %s without a session token", _iotexIDE, _givenPath)
+		log.Printf("Listening on %s (authentication disabled), Please open your IDE ( %s ) to connect to local files", *_addr, _iotexIDE)
+	} else {
+		sessionToken, err = generateSessionToken()
+		if err != nil {
+			return output.NewError(output.CryptoError, "failed to generate session token", err)
+		}
+		log.Printf("Listening on %s (session token: %s). Authenticate with ws://%s/?token=%s, header X-IoTeX-Token: %s, or header Authorization: Bearer %s. Please open your IDE ( %s ) to connect to local files (pass --allow-unauthenticated for legacy IDE clients that cannot send a token).",
+			*_addr, sessionToken, *_addr, sessionToken, sessionToken, sessionToken, _iotexIDE)
 	}
 
-	log.Printf("Listening on %s (session token: %s), Please open your IDE ( %s ) to connect to local files", *_addr, sessionToken, _iotexIDE)
-
 	mux := http.NewServeMux()
-	mux.Handle("/", newShareHandler(_givenPath, sessionToken, _fileList))
+	mux.Handle("/", newShareHandler(_givenPath, sessionToken, _fileList, _allowUnauthenticated))
 
 	srv := &http.Server{
 		Addr:              *_addr,

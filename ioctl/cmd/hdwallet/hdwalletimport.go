@@ -25,6 +25,7 @@ var (
 		config.English: "import hdwallet using mnemonic",
 		config.Chinese: "通过助记词导入钱包",
 	}
+	_readSecret = util.ReadSecretFromStdin
 )
 
 // _hdwalletImportCmd represents the hdwallet import command
@@ -47,7 +48,7 @@ func hdwalletImport() error {
 
 	output.PrintQuery("Enter 12 mnemonic words you saved, separated by space\n")
 
-	line, err := util.ReadSecretFromStdin()
+	line, err := _readSecret()
 	if err != nil {
 		return output.NewError(output.InputError, "failed to get mnemonic", err)
 	}
@@ -57,12 +58,12 @@ func hdwalletImport() error {
 	}
 
 	output.PrintQuery("Set password\n")
-	password, err := util.ReadSecretFromStdin()
+	password, err := _readSecret()
 	if err != nil {
 		return output.NewError(output.InputError, "failed to get password", err)
 	}
 	output.PrintQuery("Enter password again\n")
-	passwordAgain, err := util.ReadSecretFromStdin()
+	passwordAgain, err := _readSecret()
 	if err != nil {
 		return output.NewError(output.InputError, "failed to get password", err)
 	}

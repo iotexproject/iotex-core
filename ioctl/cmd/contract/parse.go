@@ -151,12 +151,12 @@ func parseInputArgument(t *abi.Type, arg interface{}) (interface{}, error) {
 		return nil, ErrInvalidArg
 
 	case abi.BoolTy:
-		if reflect.TypeOf(arg).Kind() != reflect.Bool {
+		if _, ok := arg.(bool); !ok {
 			return nil, ErrInvalidArg
 		}
 
 	case abi.StringTy:
-		if reflect.TypeOf(arg).Kind() != reflect.String {
+		if _, ok := arg.(string); !ok {
 			return nil, ErrInvalidArg
 		}
 
@@ -227,11 +227,12 @@ func parseInputArgument(t *abi.Type, arg interface{}) (interface{}, error) {
 		return parseIntegerArg(arg, t.Size, false)
 
 	case abi.BytesTy:
-		if reflect.TypeOf(arg).Kind() != reflect.String {
+		s, ok := arg.(string)
+		if !ok {
 			return nil, ErrInvalidArg
 		}
 
-		bytecode, err := decodeBytecode(arg.(string))
+		bytecode, err := decodeBytecode(s)
 		if err != nil {
 			return nil, err
 		}
@@ -245,11 +246,12 @@ func parseInputArgument(t *abi.Type, arg interface{}) (interface{}, error) {
 		arg = bytes.Interface()
 
 	case abi.FixedBytesTy, abi.FunctionTy:
-		if reflect.TypeOf(arg).Kind() != reflect.String {
+		s, ok := arg.(string)
+		if !ok {
 			return nil, ErrInvalidArg
 		}
 
-		bytecode, err := decodeBytecode(arg.(string))
+		bytecode, err := decodeBytecode(s)
 		if err != nil {
 			return nil, err
 		}

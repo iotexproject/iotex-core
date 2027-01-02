@@ -64,21 +64,25 @@ func init() {
 		"force-import", "F", false, config.TranslateInLang(_flagForceImportUsages, config.UILanguage))
 }
 
-func aliasImport(cmd *cobra.Command, args []string) error {
+func parseImportedAliases(format, raw string) (aliases, error) {
 	var importedAliases aliases
-	switch _format {
+	switch format {
 	default:
-		return output.NewError(output.FlagError, fmt.Sprintf("invalid format flag %s", _format), nil)
+		return importedAliases, output.NewError(output.FlagError, fmt.Sprintf("invalid format flag %s", format), nil)
 	case "json":
-		if err := json.Unmarshal([]byte(args[0]), &importedAliases); err != nil {
-			return output.NewError(output.SerializationError, "failed to unmarshal imported aliases", err)
+		if err := json.Unmarshal([]byte(raw), &importedAliases); err != nil {
+			return importedAliases, output.NewError(output.SerializationError, "failed to unmarshal imported aliases", err)
 		}
 	case "yaml":
-		if err := yaml.Unmarshal([]byte(args[0]), &importedAliases); err != nil {
-			return output.NewError(output.SerializationError, "failed to unmarshal imported aliases", err)
+		if err := yaml.Unmarshal([]byte(raw), &importedAliases); err != nil {
+			return importedAliases, output.NewError(output.SerializationError, "failed to unmarshal imported aliases", err)
 		}
 	}
-	for _, importedAlias := range importedAliases.Aliases {
+	return importedAliases, nil
+}
+
+func validateImportedAliases(entries []alias) error {
+	for _, importedAlias := range entries {
 		if importedAlias.Name == "" {
 			return output.NewError(output.ValidationError, "alias name cannot be empty", nil)
 		}
@@ -88,6 +92,17 @@ func aliasImport(cmd *cobra.Command, args []string) error {
 		if err := validator.ValidateAddress(importedAlias.Address); err != nil {
 			return output.NewError(output.ValidationError, fmt.Sprintf("invalid address %q for alias %q", importedAlias.Address, importedAlias.Name), err)
 		}
+	}
+	return nil
+}
+
+func aliasImport(cmd *cobra.Command, args []string) error {
+	importedAliases, err := parseImportedAliases(_format, args[0])
+	if err != nil {
+		return err
+	}
+	if err := validateImportedAliases(importedAliases.Aliases); err != nil {
+		return err
 	}
 	if config.ReadConfig.Aliases == nil {
 		config.ReadConfig.Aliases = make(map[string]string)

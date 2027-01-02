@@ -251,7 +251,7 @@ func TestShareHandlerAuthAndSecurity(t *testing.T) {
 	r.NoError(err)
 	r.Len(token, _sessionTokenBytes*2)
 
-	srv := httptest.NewServer(newShareHandler(sharedDir, token, []string{"ok.sol"}))
+	srv := httptest.NewServer(newShareHandler(sharedDir, token, []string{"ok.sol"}, false))
 	defer srv.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
@@ -264,6 +264,15 @@ func TestShareHandlerAuthAndSecurity(t *testing.T) {
 		r.NotNil(resp)
 		r.Equal(http.StatusUnauthorized, resp.StatusCode)
 	}
+
+	// Valid token via Authorization: Bearer header connects cleanly.
+	bearerHdr := http.Header{
+		"Origin":        {"https://ide.iotex.io"},
+		"Authorization": {"Bearer " + token},
+	}
+	bearerConn, _, err := websocket.DefaultDialer.Dial(wsURL, bearerHdr)
+	r.NoError(err)
+	r.NoError(bearerConn.Close())
 
 	// Valid token via header connects cleanly and enforces sandbox checks.
 	authHdr := http.Header{
@@ -311,6 +320,56 @@ func TestShareHandlerAuthAndSecurity(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestShareHandlerAllowUnauthenticatedFlag(t *testing.T) {
+	r := require.New(t)
+	origIDE := _iotexIDE
+	_iotexIDE = "https://ide.iotex.io"
+	t.Cleanup(func() { _iotexIDE = origIDE })
+
+	// Default flag value must require authentication.
+	flagVal, err := _contractShareCmd.Flags().GetBool("allow-unauthenticated")
+	r.NoError(err)
+	r.False(flagVal)
+
+	sharedDir := t.TempDir()
+	r.NoError(os.WriteFile(filepath.Join(sharedDir, "ok.sol"), []byte("contract Ok {}"), 0600))
+	r.NoError(os.WriteFile(filepath.Join(sharedDir, ".env"), []byte("SECRET=1"), 0600))
+
+	// With allowUnauthenticated=false and empty token, connections are still rejected (fail-closed).
+	closedSrv := httptest.NewServer(newShareHandler(sharedDir, "", []string{"ok.sol"}, false))
+	defer closedSrv.Close()
+	hdr := http.Header{"Origin": {"https://ide.iotex.io"}}
+	_, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(closedSrv.URL, "http"), hdr)
+	r.Error(err)
+	r.NotNil(resp)
+	r.Equal(http.StatusUnauthorized, resp.StatusCode)
+
+	// With allowUnauthenticated=true, unauthenticated clients with matching Origin connect,
+	// while Origin and sandbox restrictions remain enforced.
+	openSrv := httptest.NewServer(newShareHandler(sharedDir, "", []string{"ok.sol"}, true))
+	defer openSrv.Close()
+	openWS := "ws" + strings.TrimPrefix(openSrv.URL, "http")
+
+	_, badOriginResp, err := websocket.DefaultDialer.Dial(openWS, http.Header{"Origin": {"https://evil.example.com"}})
+	r.Error(err)
+	r.NotNil(badOriginResp)
+	r.Equal(http.StatusForbidden, badOriginResp.StatusCode)
+
+	conn, _, err := websocket.DefaultDialer.Dial(openWS, hdr)
+	r.NoError(err)
+	defer conn.Close()
+
+	r.NoError(conn.WriteJSON(requestMessage{ID: "1", Key: "get", Payload: []interface{}{map[string]interface{}{"path": "ok.sol"}}}))
+	var okResp responseMessage
+	r.NoError(conn.ReadJSON(&okResp))
+	r.Empty(okResp.Error)
+
+	r.NoError(conn.WriteJSON(requestMessage{ID: "2", Key: "get", Payload: []interface{}{map[string]interface{}{"path": ".env"}}}))
+	var deniedResp responseMessage
+	r.NoError(conn.ReadJSON(&deniedResp))
+	r.NotEmpty(deniedResp.Error)
 }
 
 func TestExtractPayloadHelpers(t *testing.T) {

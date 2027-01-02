@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"os/exec"
+	"strings"
 	"testing"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
@@ -243,6 +245,11 @@ func TestParseInputArgumentHardening(t *testing.T) {
 		{"fixed array too short", "uint8[2]", []interface{}{json.Number("1")}, true},
 		{"fixed array too long", "uint8[2]", []interface{}{json.Number("1"), json.Number("2"), json.Number("3")}, true},
 		{"fixed array nil elem", "uint8[2]", []interface{}{json.Number("1"), nil}, true},
+		{"json.Number for string rejected", "string", json.Number("123"), true},
+		{"json.Number for string[] rejected", "string[]", []interface{}{json.Number("123")}, true},
+		{"json.Number for bytes rejected", "bytes", json.Number("123"), true},
+		{"json.Number for bytes32 rejected", "bytes32", json.Number("123"), true},
+		{"json.Number for function rejected", "function", json.Number("123"), true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -258,16 +265,38 @@ func TestParseInputArgumentHardening(t *testing.T) {
 			}
 		})
 	}
+
+	// End-to-end JSON decoding via parseInput with numeric values for string/bytes types must return errors cleanly.
+	decoded, err := parseInput(`{"s":123,"arr":[123],"b":123,"fb":123}`)
+	r.NoError(err)
+	for _, tc := range []struct {
+		key     string
+		abiType string
+	}{
+		{"s", "string"},
+		{"arr", "string[]"},
+		{"b", "bytes"},
+		{"fb", "bytes32"},
+	} {
+		ty, err := abi.NewType(tc.abiType, "", nil)
+		r.NoError(err)
+		r.NotPanics(func() {
+			_, err = parseInputArgument(&ty, decoded[tc.key])
+		})
+		r.Error(err, tc.abiType)
+	}
 }
 
 func TestContractPrepareRequiresConfirmation(t *testing.T) {
 	r := require.New(t)
 	origChecker := _solVersionChecker
 	origAssumeYes := _prepareAssumeYes
+	origExec := _prepareExecCmd
 	origNonInteractive := output.NonInteractive
 	t.Cleanup(func() {
 		_solVersionChecker = origChecker
 		_prepareAssumeYes = origAssumeYes
+		_prepareExecCmd = origExec
 		output.NonInteractive = origNonInteractive
 	})
 
@@ -283,4 +312,22 @@ func TestContractPrepareRequiresConfirmation(t *testing.T) {
 	var outErr output.ErrorMessage
 	r.True(errors.As(err, &outErr))
 	r.Equal(output.InputError, outErr.Code)
+
+	// With -y, prepare executes the install pipeline with pipefail enabled.
+	_prepareAssumeYes = true
+	var gotName string
+	var gotArgs []string
+	_prepareExecCmd = func(name string, args ...string) *exec.Cmd {
+		gotName = name
+		gotArgs = append([]string(nil), args...)
+		return exec.Command("bash", "-c", "set -o pipefail; false | sh")
+	}
+	err = prepare()
+	r.Error(err)
+	r.True(errors.As(err, &outErr))
+	r.Equal(output.UpdateError, outErr.Code)
+	r.Equal("bash", gotName)
+	r.Len(gotArgs, 2)
+	r.Equal("-c", gotArgs[0])
+	r.True(strings.HasPrefix(gotArgs[1], "set -o pipefail; curl -fsSL "))
 }

@@ -199,21 +199,26 @@ func TestHdwalletImportDoesNotEchoMnemonic(t *testing.T) {
 	password := "s3cretPass!"
 
 	origFile := _hdWalletConfigFile
-	origStdin, origStdout := os.Stdin, os.Stdout
+	origReadSecret := _readSecret
+	origStdout := os.Stdout
 	t.Cleanup(func() {
 		_hdWalletConfigFile = origFile
-		os.Stdin, os.Stdout = origStdin, origStdout
+		_readSecret = origReadSecret
+		os.Stdout = origStdout
 	})
 
 	_hdWalletConfigFile = filepath.Join(t.TempDir(), "hdwallet")
 
-	inR, inW, err := os.Pipe()
-	r.NoError(err)
-	_, err = inW.WriteString(mnemonic + "\n" + password + "\n" + password + "\n")
-	r.NoError(err)
-	r.NoError(inW.Close())
-	os.Stdin = inR
-	t.Cleanup(func() { _ = inR.Close() })
+	inputs := []string{mnemonic, password, password}
+	idx := 0
+	_readSecret = func() (string, error) {
+		if idx >= len(inputs) {
+			return "", io.EOF
+		}
+		v := inputs[idx]
+		idx++
+		return v, nil
+	}
 
 	outR, outW, err := os.Pipe()
 	r.NoError(err)
@@ -226,6 +231,7 @@ func TestHdwalletImportDoesNotEchoMnemonic(t *testing.T) {
 	r.NoError(outR.Close())
 	r.NoError(err)
 
+	r.Equal(len(inputs), idx)
 	r.NotContains(string(outBytes), mnemonic)
 	r.Contains(string(outBytes), "HDWallet imported successfully")
 
